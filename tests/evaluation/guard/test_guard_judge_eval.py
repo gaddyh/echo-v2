@@ -11,6 +11,7 @@ from echo_v2.services.guard_judge import GuardJudge
 from tests.evaluation.guard.guard_judge_eval_cases import (
     generate_exposure_judge_cases,
     generate_security_judge_cases,
+    select_judge_cases,
 )
 from tests.evaluation.guard.guard_judge_eval_harness import run_real_judge_evaluation
 
@@ -71,6 +72,10 @@ async def _run(guard_type: str) -> None:
     )
     if not cases:
         pytest.fail(f"No judge evaluation cases generated for {guard_type}")
+    generated_case_count = len(cases)
+    requested_limit = os.environ.get("GUARD_JUDGE_EVAL_CASE_LIMIT")
+    if requested_limit:
+        cases = select_judge_cases(cases, int(requested_limit))
     judge, close, provider, model, reasoning_effort = _configured_judge(guard_type)
     try:
         report = await run_real_judge_evaluation(
@@ -80,6 +85,7 @@ async def _run(guard_type: str) -> None:
             model=model,
             reasoning_effort=reasoning_effort,
             session_id=os.environ.get("LANGSMITH_PROJECT_ID") or None,
+            generated_case_count=generated_case_count,
         )
     finally:
         await close()

@@ -18,6 +18,7 @@ from tests.evaluation.guard.guard_judge_eval_cases import (
     JudgeEvalCase,
     generate_exposure_judge_cases,
     generate_security_judge_cases,
+    select_judge_cases,
 )
 from tests.evaluation.guard.guard_judge_eval_harness import (
     JudgeEvalObservation,
@@ -65,6 +66,24 @@ def test_security_cases_derive_from_gold_without_inventing_roles_or_evidence() -
         assert attributed["sender"] != "child"
     assert all(case.analyzer_prompt_version for case in cases)
     assert SECURITY_JUDGE_PROMPT_VERSION == "guard-security-judge-v1"
+
+
+def test_case_limit_samples_all_variant_groups_deterministically() -> None:
+    all_cases = generate_security_judge_cases()
+    first = select_judge_cases(all_cases, 20)
+    second = select_judge_cases(all_cases, 20)
+    assert len(first) == 20
+    assert [case.case_key for case in first] == [case.case_key for case in second]
+    assert {case.variant_group for case in first} == {
+        "correct_assessment",
+        "alternative_reasoning",
+        "reasoning_failure",
+        "evidence_error",
+        "decision_error",
+        "uncertain_decision_error",
+        "child_role_misidentified",
+    }
+    assert select_judge_cases(all_cases, len(all_cases) + 1) == all_cases
 
 
 def test_exposure_cases_respect_gold_decision_and_evidence_limitations() -> None:

@@ -68,6 +68,7 @@ def summarize(
     model: str,
     provider: str,
     reasoning_effort: str | None,
+    generated_case_count: int | None = None,
 ) -> dict[str, Any]:
     verdict_cases = [
         item
@@ -196,6 +197,8 @@ def summarize(
         "reasoning_effort": reasoning_effort,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "case_count": len(cases),
+        "generated_case_count": generated_case_count or len(cases),
+        "case_limit_applied": (generated_case_count or len(cases)) > len(cases),
         "observed_count": len(observations),
         "generation_scope_notes": list(GENERATION_NOTES),
         "gold_annotation_gaps": {
@@ -323,6 +326,7 @@ async def run_real_judge_evaluation(
     model: str,
     reasoning_effort: str | None,
     session_id: str | None = None,
+    generated_case_count: int | None = None,
 ) -> dict[str, Any]:
     concurrency = int(os.environ.get("GUARD_JUDGE_EVAL_CONCURRENCY", "4"))
     if not 1 <= concurrency <= 16:
@@ -404,6 +408,7 @@ async def run_real_judge_evaluation(
         model=model,
         provider=provider,
         reasoning_effort=reasoning_effort,
+        generated_case_count=generated_case_count,
     )
     _write_report(report)
     print(json.dumps(report, ensure_ascii=False, indent=2))

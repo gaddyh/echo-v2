@@ -81,10 +81,10 @@ Load credentials from `.env` and run Security and Exposure independently:
 
 ```bash
 set -a && . ./.env && set +a
-.venv/bin/python -m pytest tests/evaluation/guard/test_guard_judge_eval.py \\
-  -m eval_guard -k security -v -s
-.venv/bin/python -m pytest tests/evaluation/guard/test_guard_judge_eval.py \\
-  -m eval_guard -k exposure -v -s
+GUARD_JUDGE_EVAL_CASE_LIMIT=20 .venv/bin/python -m pytest \\
+  tests/evaluation/guard/test_guard_judge_eval.py -m eval_guard -k security -v -s
+GUARD_JUDGE_EVAL_CASE_LIMIT=20 .venv/bin/python -m pytest \\
+  tests/evaluation/guard/test_guard_judge_eval.py -m eval_guard -k exposure -v -s
 ```
 
 The defaults match production: `GUARD_JUDGE_PROVIDER=openai`, model

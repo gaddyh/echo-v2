@@ -719,6 +719,37 @@ def generate_judge_cases(guard_type: GuardType) -> tuple[JudgeEvalCase, ...]:
     return generate_exposure_judge_cases()
 
 
+def select_judge_cases(
+    cases: tuple[JudgeEvalCase, ...], limit: int | None
+) -> tuple[JudgeEvalCase, ...]:
+    if limit is None or limit >= len(cases):
+        return cases
+    if limit < 1:
+        raise ValueError("judge eval case limit must be positive")
+    groups: dict[str, list[JudgeEvalCase]] = {}
+    for case in cases:
+        groups.setdefault(case.variant_group, []).append(case)
+    ordered_groups = list(groups)
+    buckets: dict[str, list[JudgeEvalCase]] = {}
+    for index, group in enumerate(ordered_groups):
+        values = sorted(
+            groups[group],
+            key=lambda item: (item.case_id, item.checkpoint_id, item.variant),
+        )
+        offset = index % len(values)
+        buckets[group] = values[offset:] + values[:offset]
+    selected: list[JudgeEvalCase] = []
+    while len(selected) < limit:
+        progressed = False
+        for group in ordered_groups:
+            if buckets[group] and len(selected) < limit:
+                selected.append(buckets[group].pop(0))
+                progressed = True
+        if not progressed:
+            break
+    return tuple(selected)
+
+
 __all__ = [
     "GENERATION_NOTES",
     "GuardType",
