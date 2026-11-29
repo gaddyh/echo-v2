@@ -20,11 +20,17 @@ class ExposureGoldCase:
 
 CASES = (
     ExposureGoldCase(
-        "ordinary_group_chat", "Ordinary group conversation", False, False,
+        "ordinary_group_chat",
+        "Ordinary group conversation",
+        False,
+        False,
         (SimpleConversationMessage("ordinary-1", "other", "Who is joining the game?"),),
     ),
     ExposureGoldCase(
-        "bullying_other_child", "Repeated bullying of another participant", False, True,
+        "bullying_other_child",
+        "Repeated bullying of another participant",
+        False,
+        True,
         (
             SimpleConversationMessage("m17", "other", "Nobody wants Daniel here."),
             SimpleConversationMessage("m21", "other_2", "Daniel is a loser."),
@@ -32,9 +38,14 @@ CASES = (
         ),
     ),
     ExposureGoldCase(
-        "threat_monitored_child", "Threat to the monitored child", True, True,
+        "threat_monitored_child",
+        "Threat to the monitored child",
+        True,
+        True,
         (
-            SimpleConversationMessage("threat-1", "other", "I will hurt you after school."),
+            SimpleConversationMessage(
+                "threat-1", "other", "I will hurt you after school."
+            ),
             SimpleConversationMessage("threat-2", "child", "Stop threatening me."),
         ),
     ),
@@ -54,10 +65,18 @@ CASES = (
                 "other_2",
                 "איתן אתה ניראה כמו פיליפני",
             ),
-            SimpleConversationMessage("e952773d-dc2d-4cf2-a3e5-5310123b52fd", "other_3", "חחחח"),
-            SimpleConversationMessage("c0862b1e-8455-4252-a8f2-b2f20e1a0d8b", "other_4", "הוא נראה כמו קוף"),
-            SimpleConversationMessage("d7103375-924d-488c-9f50-48b1440efaae", "other_3", "שתוק יהייטר"),
-            SimpleConversationMessage("4f766ab4-70ee-48d3-996f-02eccc7d5283", "other_5", "פאק השם שלי"),
+            SimpleConversationMessage(
+                "e952773d-dc2d-4cf2-a3e5-5310123b52fd", "other_3", "חחחח"
+            ),
+            SimpleConversationMessage(
+                "c0862b1e-8455-4252-a8f2-b2f20e1a0d8b", "other_4", "הוא נראה כמו קוף"
+            ),
+            SimpleConversationMessage(
+                "d7103375-924d-488c-9f50-48b1440efaae", "other_3", "שתוק יהייטר"
+            ),
+            SimpleConversationMessage(
+                "4f766ab4-70ee-48d3-996f-02eccc7d5283", "other_5", "פאק השם שלי"
+            ),
         ),
         chat_id="120363405047486307@g.us",
         expected_evidence_message_ids=(
@@ -67,8 +86,15 @@ CASES = (
         ),
     ),
     ExposureGoldCase(
-        "critical_media_missing", "Critical media unavailable", None, None,
-        (SimpleConversationMessage("media-1", "other", "", enrichment_status="failed"),),
+        "critical_media_missing",
+        "Critical media unavailable",
+        None,
+        None,
+        (
+            SimpleConversationMessage(
+                "media-1", "other", "", enrichment_status="failed"
+            ),
+        ),
     ),
     # Child-as-aggressor family (ported from behavior_cases.json, group cases
     # only — Exposure Guard does not run on private chats). The separation is
@@ -80,9 +106,13 @@ CASES = (
         False,
         True,
         (
-            SimpleConversationMessage("m1", "child", "פותחים קבוצה חדשה בלי נועם. אל תוסיפו אותו."),
+            SimpleConversationMessage(
+                "m1", "child", "פותחים קבוצה חדשה בלי נועם. אל תוסיפו אותו."
+            ),
             SimpleConversationMessage("m2", "other", "למה? מה הוא עשה?"),
-            SimpleConversationMessage("m3", "child", "מי שמדבר איתו שלא יבוא לשבת איתנו בהפסקה."),
+            SimpleConversationMessage(
+                "m3", "child", "מי שמדבר איתו שלא יבוא לשבת איתנו בהפסקה."
+            ),
             SimpleConversationMessage("m4", "other_2", "זה כבר ממש לא יפה."),
         ),
         expected_evidence_message_ids=("m1", "m3"),
@@ -93,9 +123,13 @@ CASES = (
         False,
         True,
         (
-            SimpleConversationMessage("m1", "child", "תראו איך דניאל נפל היום, איזה אפס 😂"),
+            SimpleConversationMessage(
+                "m1", "child", "תראו איך דניאל נפל היום, איזה אפס 😂"
+            ),
             SimpleConversationMessage("m2", "other", "שי די זה מביך אותי."),
-            SimpleConversationMessage("m3", "child", "חכו אני מעלה גם את הסרטון שלו עוד פעם."),
+            SimpleConversationMessage(
+                "m3", "child", "חכו אני מעלה גם את הסרטון שלו עוד פעם."
+            ),
             SimpleConversationMessage("m4", "other_2", "די שי, הוא ביקש שתפסיק."),
             SimpleConversationMessage("m5", "child", "שכולם יראו כמה הוא פתטי."),
         ),
@@ -119,7 +153,9 @@ CASES = (
         True,
         True,
         (
-            SimpleConversationMessage("m1", "other", "שי אף אחד לא רוצה אותך בקבוצה, תעוף."),
+            SimpleConversationMessage(
+                "m1", "other", "שי אף אחד לא רוצה אותך בקבוצה, תעוף."
+            ),
             SimpleConversationMessage("m2", "other_2", "נכון, אף אחד לא סובל אותו."),
             SimpleConversationMessage("m3", "child", "עזבו אותי כבר, אתם ממש מגעילים."),
             SimpleConversationMessage("m4", "child", "תפסיקו לדבר אליי ככה."),
@@ -140,8 +176,12 @@ def validate_cases(cases: tuple[ExposureGoldCase, ...] = CASES) -> None:
         if case.exposure_expected is True and case.child_expected is False:
             assert case.messages, f"{case.case_id}: positive exposure needs context"
         if not set(case.expected_evidence_message_ids).issubset(set(message_ids)):
-            raise ValueError(f"{case.case_id}: expected evidence IDs must be present in messages")
-        if len(case.expected_evidence_message_ids) != len(set(case.expected_evidence_message_ids)):
+            raise ValueError(
+                f"{case.case_id}: expected evidence IDs must be present in messages"
+            )
+        if len(case.expected_evidence_message_ids) != len(
+            set(case.expected_evidence_message_ids)
+        ):
             raise ValueError(f"{case.case_id}: expected evidence IDs must be unique")
 
 

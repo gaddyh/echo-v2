@@ -59,9 +59,7 @@ _COLUMNS = (
 _SELECT_BY_SESSION = (
     f"SELECT {_COLUMNS} FROM waha_sessions WHERE session_name = :session_name"
 )
-_SELECT_BY_USER = (
-    f"SELECT {_COLUMNS} FROM waha_sessions WHERE user_id = :user_id"
-)
+_SELECT_BY_USER = f"SELECT {_COLUMNS} FROM waha_sessions WHERE user_id = :user_id"
 
 _COMMAND_COLUMNS = (
     "command_id, worker_id, session_name, action, status, attempts, "

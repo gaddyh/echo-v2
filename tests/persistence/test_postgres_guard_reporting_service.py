@@ -230,18 +230,27 @@ async def test_rebuild_day_with_messages(session_factory, clean_db) -> None:
     day_start_utc = datetime.combine(local_day, datetime.min.time(), tz)
 
     await _insert_message(
-        session_factory, user_id=child_id, connection_id=conn_id,
-        chat_id="private-1@c.us", timestamp=day_start_utc + timedelta(hours=2),
+        session_factory,
+        user_id=child_id,
+        connection_id=conn_id,
+        chat_id="private-1@c.us",
+        timestamp=day_start_utc + timedelta(hours=2),
         message_type="text",
     )
     await _insert_message(
-        session_factory, user_id=child_id, connection_id=conn_id,
-        chat_id="group-1@g.us", timestamp=day_start_utc + timedelta(hours=3),
+        session_factory,
+        user_id=child_id,
+        connection_id=conn_id,
+        chat_id="group-1@g.us",
+        timestamp=day_start_utc + timedelta(hours=3),
         message_type="image",
     )
     await _insert_message(
-        session_factory, user_id=child_id, connection_id=conn_id,
-        chat_id="group-1@g.us", timestamp=day_start_utc + timedelta(hours=4),
+        session_factory,
+        user_id=child_id,
+        connection_id=conn_id,
+        chat_id="group-1@g.us",
+        timestamp=day_start_utc + timedelta(hours=4),
         message_type="audio",
     )
 
@@ -252,9 +261,7 @@ async def test_rebuild_day_with_messages(session_factory, clean_db) -> None:
         config=ReportingConfig(default_timezone="Asia/Jerusalem"),
     )
 
-    stats = await service.rebuild_day(
-        child_user_id=child_id, local_date=local_day
-    )
+    stats = await service.rebuild_day(child_user_id=child_id, local_date=local_day)
 
     assert stats.child_user_id == child_id
     assert stats.local_date == local_day
@@ -279,8 +286,11 @@ async def test_rebuild_day_idempotent(session_factory, clean_db) -> None:
     day_start_utc = datetime.combine(local_day, datetime.min.time(), tz)
 
     await _insert_message(
-        session_factory, user_id=child_id, connection_id=conn_id,
-        chat_id="chat-1@c.us", timestamp=day_start_utc + timedelta(hours=2),
+        session_factory,
+        user_id=child_id,
+        connection_id=conn_id,
+        chat_id="chat-1@c.us",
+        timestamp=day_start_utc + timedelta(hours=2),
     )
 
     repo = PostgresGuardDailyStatsRepository(session_factory)
@@ -364,8 +374,11 @@ async def test_rebuild_day_disconnected_child_is_incomplete(
     day_start_utc = datetime.combine(local_day, datetime.min.time(), tz)
 
     await _insert_message(
-        session_factory, user_id=child_id, connection_id=conn_id,
-        chat_id="chat-1@c.us", timestamp=day_start_utc + timedelta(hours=2),
+        session_factory,
+        user_id=child_id,
+        connection_id=conn_id,
+        chat_id="chat-1@c.us",
+        timestamp=day_start_utc + timedelta(hours=2),
     )
 
     repo = PostgresGuardDailyStatsRepository(session_factory)
@@ -456,8 +469,11 @@ async def test_rebuild_day_with_enrichments(session_factory, clean_db) -> None:
 
     # Insert an image message + completed enrichment
     msg_id = await _insert_message(
-        session_factory, user_id=child_id, connection_id=conn_id,
-        chat_id="chat-1@c.us", timestamp=day_start_utc + timedelta(hours=2),
+        session_factory,
+        user_id=child_id,
+        connection_id=conn_id,
+        chat_id="chat-1@c.us",
+        timestamp=day_start_utc + timedelta(hours=2),
         message_type="image",
     )
     await _insert_enrichment(
@@ -476,9 +492,7 @@ async def test_rebuild_day_with_enrichments(session_factory, clean_db) -> None:
     assert stats.images_enriched == 1
 
 
-async def test_rebuild_day_detection_without_alert(
-    session_factory, clean_db
-) -> None:
+async def test_rebuild_day_detection_without_alert(session_factory, clean_db) -> None:
     """A detection that was not delivered (not_sent) is counted as detection but not alert."""
     child_id = await insert_user(session_factory, "+9725000001")
     guardian_id = await insert_user(session_factory, "+9725000002")
@@ -535,8 +549,11 @@ async def test_rebuild_day_with_video_link_document_enrichments(
 
     # Insert a video message + video enrichment
     msg1 = await _insert_message(
-        session_factory, user_id=child_id, connection_id=conn_id,
-        chat_id="chat-1@c.us", timestamp=day_start_utc + timedelta(hours=1),
+        session_factory,
+        user_id=child_id,
+        connection_id=conn_id,
+        chat_id="chat-1@c.us",
+        timestamp=day_start_utc + timedelta(hours=1),
         message_type="video",
     )
     await _insert_enrichment(
@@ -545,9 +562,13 @@ async def test_rebuild_day_with_video_link_document_enrichments(
 
     # Insert a text message (link) + link enrichment
     msg2 = await _insert_message(
-        session_factory, user_id=child_id, connection_id=conn_id,
-        chat_id="chat-1@c.us", timestamp=day_start_utc + timedelta(hours=2),
-        message_type="text", msg_text="https://example.com",
+        session_factory,
+        user_id=child_id,
+        connection_id=conn_id,
+        chat_id="chat-1@c.us",
+        timestamp=day_start_utc + timedelta(hours=2),
+        message_type="text",
+        msg_text="https://example.com",
     )
     await _insert_enrichment(
         session_factory, message_id=msg2, kind="link_summary", status="completed"
@@ -555,8 +576,11 @@ async def test_rebuild_day_with_video_link_document_enrichments(
 
     # Insert a document message + document enrichment
     msg3 = await _insert_message(
-        session_factory, user_id=child_id, connection_id=conn_id,
-        chat_id="chat-1@c.us", timestamp=day_start_utc + timedelta(hours=3),
+        session_factory,
+        user_id=child_id,
+        connection_id=conn_id,
+        chat_id="chat-1@c.us",
+        timestamp=day_start_utc + timedelta(hours=3),
         message_type="document",
     )
     await _insert_enrichment(

@@ -198,7 +198,9 @@ async def test_execute_done_duplicate_after_delete():
 async def test_execute_done_stale_version():
     service, active_repo, _, _, token_service = _make_service()
     session_id, _ = await token_service.issue(USER_ID)
-    active_id = await _setup_chat_and_active(active_repo, service._chat_state_repo, target_version=2)
+    active_id = await _setup_chat_and_active(
+        active_repo, service._chat_state_repo, target_version=2
+    )
 
     result = await service.execute_action(
         session_id=session_id,
@@ -285,13 +287,22 @@ async def test_summary_survives_refresh():
 
     # Done on item 1.
     await service.execute_action(
-        session_id=session_id, user_id=USER_ID, active_id=active_id1,
-        action_id="a1", expected_version=1, action="done",
+        session_id=session_id,
+        user_id=USER_ID,
+        active_id=active_id1,
+        action_id="a1",
+        expected_version=1,
+        action="done",
     )
     # Snooze on item 2.
     await service.execute_action(
-        session_id=session_id, user_id=USER_ID, active_id=active_id2,
-        action_id="a2", expected_version=1, action="snooze", snooze_preset="tomorrow",
+        session_id=session_id,
+        user_id=USER_ID,
+        active_id=active_id2,
+        action_id="a2",
+        expected_version=1,
+        action="snooze",
+        snooze_preset="tomorrow",
     )
 
     # "Refresh" — call list_items again.
@@ -365,8 +376,12 @@ async def test_cross_session_summary_isolation():
 
     # Done in session A.
     result_a = await service.execute_action(
-        session_id=session_a, user_id=USER_ID, active_id=active_id,
-        action_id="a1", expected_version=1, action="done",
+        session_id=session_a,
+        user_id=USER_ID,
+        active_id=active_id,
+        action_id="a1",
+        expected_version=1,
+        action="done",
     )
     assert result_a.outcome == "applied"
     assert result_a.summary.completed == 1
@@ -392,13 +407,22 @@ async def test_multiple_sessions_independent_summaries():
 
     # Session A: done on item 1.
     await service.execute_action(
-        session_id=session_a, user_id=USER_ID, active_id=active_id1,
-        action_id="a1", expected_version=1, action="done",
+        session_id=session_a,
+        user_id=USER_ID,
+        active_id=active_id1,
+        action_id="a1",
+        expected_version=1,
+        action="done",
     )
     # Session B: snooze on item 2.
     await service.execute_action(
-        session_id=session_b, user_id=USER_ID, active_id=active_id2,
-        action_id="b1", expected_version=1, action="snooze", snooze_preset="tomorrow",
+        session_id=session_b,
+        user_id=USER_ID,
+        active_id=active_id2,
+        action_id="b1",
+        expected_version=1,
+        action="snooze",
+        snooze_preset="tomorrow",
     )
 
     # Session A summary: 1 completed, 0 snoozed.
@@ -420,15 +444,24 @@ async def test_snooze_then_done_different_action_ids():
 
     # Snooze first.
     result1 = await service.execute_action(
-        session_id=session_id, user_id=USER_ID, active_id=active_id,
-        action_id="snooze-1", expected_version=1, action="snooze", snooze_preset="tomorrow",
+        session_id=session_id,
+        user_id=USER_ID,
+        active_id=active_id,
+        action_id="snooze-1",
+        expected_version=1,
+        action="snooze",
+        snooze_preset="tomorrow",
     )
     assert result1.outcome == "applied"
 
     # Done with different action_id.
     result2 = await service.execute_action(
-        session_id=session_id, user_id=USER_ID, active_id=active_id,
-        action_id="done-1", expected_version=1, action="done",
+        session_id=session_id,
+        user_id=USER_ID,
+        active_id=active_id,
+        action_id="done-1",
+        expected_version=1,
+        action="done",
     )
     assert result2.outcome == "applied"
     assert result2.summary.completed == 1
@@ -443,8 +476,12 @@ async def test_empty_waiting_list_with_previous_session_completed():
 
     # Complete the item.
     await service.execute_action(
-        session_id=session_id, user_id=USER_ID, active_id=active_id,
-        action_id="a1", expected_version=1, action="done",
+        session_id=session_id,
+        user_id=USER_ID,
+        active_id=active_id,
+        action_id="a1",
+        expected_version=1,
+        action="done",
     )
 
     # List again — should show 0 waiting, 1 completed.
@@ -462,8 +499,12 @@ async def test_execute_action_invalid_action_returns_invalid():
     active_id = await _setup_chat_and_active(active_repo, service._chat_state_repo)
 
     result = await service.execute_action(
-        session_id=session_id, user_id=USER_ID, active_id=active_id,
-        action_id="a1", expected_version=1, action="unknown",
+        session_id=session_id,
+        user_id=USER_ID,
+        active_id=active_id,
+        action_id="a1",
+        expected_version=1,
+        action="unknown",
     )
     assert result is not None
     assert result.outcome == "invalid"
@@ -475,7 +516,9 @@ async def test_list_items_excludes_muted_chats():
 
     service, active_repo, _, _, token_service = _make_service()
     session_id, _ = await token_service.issue(USER_ID)
-    await _setup_chat_and_active(active_repo, service._chat_state_repo, chat_id="muted@c.us")
+    await _setup_chat_and_active(
+        active_repo, service._chat_state_repo, chat_id="muted@c.us"
+    )
 
     # Mute the chat.
     await service._chat_state_repo.upsert_on_message(
@@ -500,8 +543,13 @@ async def test_list_items_excludes_snoozed_items():
 
     # Snooze the item.
     await service.execute_action(
-        session_id=session_id, user_id=USER_ID, active_id=active_id,
-        action_id="s1", expected_version=1, action="snooze", snooze_preset="tomorrow",
+        session_id=session_id,
+        user_id=USER_ID,
+        active_id=active_id,
+        action_id="s1",
+        expected_version=1,
+        action="snooze",
+        snooze_preset="tomorrow",
     )
 
     # List — snoozed item should not be in the actionable list.
@@ -516,8 +564,12 @@ async def test_done_on_nonexistent_active_id_returns_not_found():
     service, _, _, _, token_service = _make_service()
     session_id, _ = await token_service.issue(USER_ID)
     result = await service.execute_action(
-        session_id=session_id, user_id=USER_ID, active_id="nonexistent-uuid",
-        action_id="a1", expected_version=1, action="done",
+        session_id=session_id,
+        user_id=USER_ID,
+        active_id="nonexistent-uuid",
+        action_id="a1",
+        expected_version=1,
+        action="done",
     )
     assert result is not None
     assert result.outcome == "not_found"
@@ -590,9 +642,7 @@ async def test_build_item_uses_contact_name_when_no_chat_name():
     from echo_v2.persistence.contacts import ContactRecord
 
     await service._contact_repo.save(
-        ContactRecord(
-            user_id=USER_ID, display_name="איש קשר", phone_number=phone
-        )
+        ContactRecord(user_id=USER_ID, display_name="איש קשר", phone_number=phone)
     )
     result = await service.list_items(session_id, USER_ID)
     assert result is not None
@@ -938,7 +988,9 @@ def _make_service_with_scheduling(
 
 
 async def test_schedule_send_with_preset_creates_action():
-    service, active_repo, scheduled_repo, _, token_service = _make_service_with_scheduling()
+    service, active_repo, scheduled_repo, _, token_service = (
+        _make_service_with_scheduling()
+    )
     session_id, _ = await token_service.issue(USER_ID)
     active_id = await _setup_chat_and_active(active_repo, service._chat_state_repo)
 
@@ -964,7 +1016,9 @@ async def test_schedule_send_with_preset_creates_action():
 
 async def test_schedule_send_resolves_active_item():
     """After scheduling a message, the active waiting item is resolved."""
-    service, active_repo, _scheduled_repo, _, token_service = _make_service_with_scheduling()
+    service, active_repo, _scheduled_repo, _, token_service = (
+        _make_service_with_scheduling()
+    )
     session_id, _ = await token_service.issue(USER_ID)
     active_id = await _setup_chat_and_active(active_repo, service._chat_state_repo)
 
@@ -983,7 +1037,9 @@ async def test_schedule_send_resolves_active_item():
 
 
 async def test_schedule_send_with_custom_datetime_creates_action():
-    service, active_repo, scheduled_repo, _, token_service = _make_service_with_scheduling()
+    service, active_repo, scheduled_repo, _, token_service = (
+        _make_service_with_scheduling()
+    )
     session_id, _ = await token_service.issue(USER_ID)
     active_id = await _setup_chat_and_active(active_repo, service._chat_state_repo)
 
@@ -1004,7 +1060,9 @@ async def test_schedule_send_with_custom_datetime_creates_action():
 
 
 async def test_schedule_send_same_request_id_returns_duplicate():
-    service, active_repo, scheduled_repo, _, token_service = _make_service_with_scheduling()
+    service, active_repo, scheduled_repo, _, token_service = (
+        _make_service_with_scheduling()
+    )
     session_id, _ = await token_service.issue(USER_ID)
     active_id = await _setup_chat_and_active(active_repo, service._chat_state_repo)
 
@@ -1035,19 +1093,29 @@ async def test_schedule_send_different_request_id_after_resolve_returns_not_foun
     """After the first schedule_send resolves the active item, a second call
     with a different request_id returns not_found (item is already resolved).
     """
-    service, active_repo, scheduled_repo, _, token_service = _make_service_with_scheduling()
+    service, active_repo, scheduled_repo, _, token_service = (
+        _make_service_with_scheduling()
+    )
     session_id, _ = await token_service.issue(USER_ID)
     active_id = await _setup_chat_and_active(active_repo, service._chat_state_repo)
 
     result1 = await service.schedule_send(
-        session_id=session_id, user_id=USER_ID, active_id=active_id,
-        request_id="req-1", message="היי", send_preset="1h",
+        session_id=session_id,
+        user_id=USER_ID,
+        active_id=active_id,
+        request_id="req-1",
+        message="היי",
+        send_preset="1h",
     )
     assert result1.outcome == "scheduled"
     # Active item is now resolved.
     result2 = await service.schedule_send(
-        session_id=session_id, user_id=USER_ID, active_id=active_id,
-        request_id="req-2", message="היי שוב", send_preset="1h",
+        session_id=session_id,
+        user_id=USER_ID,
+        active_id=active_id,
+        request_id="req-2",
+        message="היי שוב",
+        send_preset="1h",
     )
     assert result2.outcome == "not_found"
     actions = await scheduled_repo.list_pending(USER_ID)
@@ -1074,7 +1142,9 @@ async def test_schedule_send_invalid_active_id_returns_not_found():
 
 async def test_schedule_send_cross_user_active_id_returns_not_found():
     """User A scheduling against user B's active item → not_found."""
-    service, active_repo, _scheduled_repo, _, token_service = _make_service_with_scheduling()
+    service, active_repo, _scheduled_repo, _, token_service = (
+        _make_service_with_scheduling()
+    )
     session_id, _ = await token_service.issue(USER_ID)
     # Set up active for user B.
     from echo_v2.ports.whatsapp import MessageDirection
@@ -1205,7 +1275,9 @@ async def test_schedule_send_invalid_session_returns_none():
 async def test_schedule_send_payload_uses_internal_chat_id_not_client_phone():
     """The saved payload must contain the internal chat_id from the active
     row, never a client-supplied recipient."""
-    service, active_repo, scheduled_repo, _, token_service = _make_service_with_scheduling()
+    service, active_repo, scheduled_repo, _, token_service = (
+        _make_service_with_scheduling()
+    )
     session_id, _ = await token_service.issue(USER_ID)
     active_id = await _setup_chat_and_active(active_repo, service._chat_state_repo)
 
@@ -1270,20 +1342,32 @@ async def test_list_items_starred_preserves_oldest_first_within_group():
     from echo_v2.ports.whatsapp import MessageDirection
 
     await service._chat_state_repo.upsert_on_message(
-        user_id=USER_ID, chat_id=chat_old,
-        direction=MessageDirection.INBOUND, observed_at=NOW, next_analysis_at=None,
+        user_id=USER_ID,
+        chat_id=chat_old,
+        direction=MessageDirection.INBOUND,
+        observed_at=NOW,
+        next_analysis_at=None,
     )
     await active_repo.upsert(
-        user_id=USER_ID, chat_id=chat_old, target_version=1,
-        result_id=RESULT_ID, waiting_since=NOW,
+        user_id=USER_ID,
+        chat_id=chat_old,
+        target_version=1,
+        result_id=RESULT_ID,
+        waiting_since=NOW,
     )
     await service._chat_state_repo.upsert_on_message(
-        user_id=USER_ID, chat_id=chat_new,
-        direction=MessageDirection.INBOUND, observed_at=NOW, next_analysis_at=None,
+        user_id=USER_ID,
+        chat_id=chat_new,
+        direction=MessageDirection.INBOUND,
+        observed_at=NOW,
+        next_analysis_at=None,
     )
     await active_repo.upsert(
-        user_id=USER_ID, chat_id=chat_new, target_version=1,
-        result_id=RESULT_ID, waiting_since=NOW + timedelta(hours=1),
+        user_id=USER_ID,
+        chat_id=chat_new,
+        target_version=1,
+        result_id=RESULT_ID,
+        waiting_since=NOW + timedelta(hours=1),
     )
 
     active_old = await active_repo.get(user_id=USER_ID, chat_id=chat_old)
@@ -1337,12 +1421,18 @@ async def test_set_starred_not_found_for_other_user():
     from echo_v2.ports.whatsapp import MessageDirection
 
     await service._chat_state_repo.upsert_on_message(
-        user_id=other_user, chat_id=other_chat,
-        direction=MessageDirection.INBOUND, observed_at=NOW, next_analysis_at=None,
+        user_id=other_user,
+        chat_id=other_chat,
+        direction=MessageDirection.INBOUND,
+        observed_at=NOW,
+        next_analysis_at=None,
     )
     await active_repo.upsert(
-        user_id=other_user, chat_id=other_chat, target_version=1,
-        result_id=RESULT_ID, waiting_since=NOW,
+        user_id=other_user,
+        chat_id=other_chat,
+        target_version=1,
+        result_id=RESULT_ID,
+        waiting_since=NOW,
     )
     other_active = await active_repo.get(user_id=other_user, chat_id=other_chat)
     result = await service.set_starred(session_id, USER_ID, other_active.id, True)
@@ -1602,9 +1692,7 @@ async def test_execute_action_applied_traces_button_click():
     session_id, _ = await token_service.issue(USER_ID)
     active_id = await _setup_chat_and_active(active_repo, service._chat_state_repo)
 
-    with patch.object(
-        service, "_trace_button_click", new=AsyncMock()
-    ) as mock_trace:
+    with patch.object(service, "_trace_button_click", new=AsyncMock()) as mock_trace:
         result = await service.execute_action(
             session_id=session_id,
             user_id=USER_ID,
@@ -1639,9 +1727,7 @@ async def test_execute_action_duplicate_does_not_trace_button_click():
     )
 
     # Retry with same action_id → duplicate, no trace.
-    with patch.object(
-        service, "_trace_button_click", new=AsyncMock()
-    ) as mock_trace:
+    with patch.object(service, "_trace_button_click", new=AsyncMock()) as mock_trace:
         result = await service.execute_action(
             session_id=session_id,
             user_id=USER_ID,
@@ -1664,9 +1750,7 @@ async def test_execute_action_stale_does_not_trace_button_click():
     session_id, _ = await token_service.issue(USER_ID)
     active_id = await _setup_chat_and_active(active_repo, service._chat_state_repo)
 
-    with patch.object(
-        service, "_trace_button_click", new=AsyncMock()
-    ) as mock_trace:
+    with patch.object(service, "_trace_button_click", new=AsyncMock()) as mock_trace:
         result = await service.execute_action(
             session_id=session_id,
             user_id=USER_ID,
@@ -1689,9 +1773,7 @@ async def test_execute_action_applied_without_button_does_not_trace():
     session_id, _ = await token_service.issue(USER_ID)
     active_id = await _setup_chat_and_active(active_repo, service._chat_state_repo)
 
-    with patch.object(
-        service, "_trace_button_click", new=AsyncMock()
-    ) as mock_trace:
+    with patch.object(service, "_trace_button_click", new=AsyncMock()) as mock_trace:
         result = await service.execute_action(
             session_id=session_id,
             user_id=USER_ID,
@@ -1714,9 +1796,7 @@ async def test_schedule_send_scheduled_traces_button_click():
     session_id, _ = await token_service.issue(USER_ID)
     active_id = await _setup_chat_and_active(active_repo, service._chat_state_repo)
 
-    with patch.object(
-        service, "_trace_button_click", new=AsyncMock()
-    ) as mock_trace:
+    with patch.object(service, "_trace_button_click", new=AsyncMock()) as mock_trace:
         result = await service.schedule_send(
             session_id=session_id,
             user_id=USER_ID,
@@ -1751,9 +1831,7 @@ async def test_schedule_send_duplicate_does_not_trace_button_click():
     )
 
     # Retry with same request_id → duplicate, no trace.
-    with patch.object(
-        service, "_trace_button_click", new=AsyncMock()
-    ) as mock_trace:
+    with patch.object(service, "_trace_button_click", new=AsyncMock()) as mock_trace:
         result = await service.schedule_send(
             session_id=session_id,
             user_id=USER_ID,
@@ -1776,11 +1854,15 @@ async def test_trace_button_click_attaches_metadata_when_run_tree_present():
     service, _, _, _, _ = _make_service()
 
     fake_run = MagicMock()
-    with patch(
-        "echo_v2.services.waiting_list_action_service.get_current_run_tree",
-        return_value=fake_run,
-    ), patch.dict(os.environ, {"OBSERVABILITY_HASH_KEY": "test-key-12345"}):
+    with (
+        patch(
+            "echo_v2.services.waiting_list_action_service.get_current_run_tree",
+            return_value=fake_run,
+        ),
+        patch.dict(os.environ, {"OBSERVABILITY_HASH_KEY": "test-key-12345"}),
+    ):
         from echo_v2.observability.privacy import _reset_key_cache
+
         _reset_key_cache()
         await service._trace_button_click(user_id=USER_ID, button="done")
 
@@ -1821,11 +1903,15 @@ async def test_trace_button_click_attaches_phone_and_name_when_resolver_present(
     service._user_info_resolver = fake_resolver
 
     fake_run = MagicMock()
-    with patch(
-        "echo_v2.services.waiting_list_action_service.get_current_run_tree",
-        return_value=fake_run,
-    ), patch.dict(os.environ, {"OBSERVABILITY_HASH_KEY": "test-key-12345"}):
+    with (
+        patch(
+            "echo_v2.services.waiting_list_action_service.get_current_run_tree",
+            return_value=fake_run,
+        ),
+        patch.dict(os.environ, {"OBSERVABILITY_HASH_KEY": "test-key-12345"}),
+    ):
         from echo_v2.observability.privacy import _reset_key_cache
+
         _reset_key_cache()
         await service._trace_button_click(user_id=USER_ID, button="done")
 
@@ -1847,11 +1933,15 @@ async def test_trace_button_click_without_resolver_omits_phone_and_name():
     # _user_info_resolver is None by default in _make_service()
 
     fake_run = MagicMock()
-    with patch(
-        "echo_v2.services.waiting_list_action_service.get_current_run_tree",
-        return_value=fake_run,
-    ), patch.dict(os.environ, {"OBSERVABILITY_HASH_KEY": "test-key-12345"}):
+    with (
+        patch(
+            "echo_v2.services.waiting_list_action_service.get_current_run_tree",
+            return_value=fake_run,
+        ),
+        patch.dict(os.environ, {"OBSERVABILITY_HASH_KEY": "test-key-12345"}),
+    ):
         from echo_v2.observability.privacy import _reset_key_cache
+
         _reset_key_cache()
         await service._trace_button_click(user_id=USER_ID, button="done")
 
@@ -1871,11 +1961,15 @@ async def test_trace_button_outcome_emits_button_specific_trace():
     service, _, _, _, _ = _make_service()
 
     fake_run = MagicMock()
-    with patch(
-        "echo_v2.services.waiting_list_action_service.get_current_run_tree",
-        return_value=fake_run,
-    ), patch.dict(os.environ, {"OBSERVABILITY_HASH_KEY": "test-key-12345"}):
+    with (
+        patch(
+            "echo_v2.services.waiting_list_action_service.get_current_run_tree",
+            return_value=fake_run,
+        ),
+        patch.dict(os.environ, {"OBSERVABILITY_HASH_KEY": "test-key-12345"}),
+    ):
         from echo_v2.observability.privacy import _reset_key_cache
+
         _reset_key_cache()
         await service._trace_button_outcome(
             user_id=USER_ID, button="done", outcome="applied"
@@ -1897,11 +1991,15 @@ async def test_trace_button_outcome_emits_failed_trace():
     service, _, _, _, _ = _make_service()
 
     fake_run = MagicMock()
-    with patch(
-        "echo_v2.services.waiting_list_action_service.get_current_run_tree",
-        return_value=fake_run,
-    ), patch.dict(os.environ, {"OBSERVABILITY_HASH_KEY": "test-key-12345"}):
+    with (
+        patch(
+            "echo_v2.services.waiting_list_action_service.get_current_run_tree",
+            return_value=fake_run,
+        ),
+        patch.dict(os.environ, {"OBSERVABILITY_HASH_KEY": "test-key-12345"}),
+    ):
         from echo_v2.observability.privacy import _reset_key_cache
+
         _reset_key_cache()
         await service._trace_button_outcome(
             user_id=USER_ID, button="snooze", outcome="duplicate"

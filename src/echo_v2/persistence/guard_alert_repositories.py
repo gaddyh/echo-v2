@@ -81,13 +81,17 @@ class PostgresGuardAlertRepository(GuardAlertRepository):
     ) -> list[GuardThresholdState]:
         async with self._session() as session:
             rows = (
-                await session.execute(
-                    select(GuardThresholdStateRow).where(
-                        GuardThresholdStateRow.child_user_id == child_user_id,
-                        GuardThresholdStateRow.chat_id == chat_id,
+                (
+                    await session.execute(
+                        select(GuardThresholdStateRow).where(
+                            GuardThresholdStateRow.child_user_id == child_user_id,
+                            GuardThresholdStateRow.chat_id == chat_id,
+                        )
                     )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return [_state(row) for row in rows]
 
     async def save_threshold_state(self, state: GuardThresholdState) -> None:
@@ -100,7 +104,9 @@ class PostgresGuardAlertRepository(GuardAlertRepository):
                     threshold_family=state.threshold_family,
                     status=state.status.value,
                     episode_start_version=state.episode_start_version,
-                    current_kind=state.current_kind.value if state.current_kind else None,
+                    current_kind=state.current_kind.value
+                    if state.current_kind
+                    else None,
                     last_processed_version=state.last_processed_version,
                     last_supporting_version=state.last_supporting_version,
                     last_supporting_at=state.last_supporting_at,
@@ -113,7 +119,9 @@ class PostgresGuardAlertRepository(GuardAlertRepository):
                     set_={
                         "status": state.status.value,
                         "episode_start_version": state.episode_start_version,
-                        "current_kind": state.current_kind.value if state.current_kind else None,
+                        "current_kind": state.current_kind.value
+                        if state.current_kind
+                        else None,
                         "last_processed_version": state.last_processed_version,
                         "last_supporting_version": state.last_supporting_version,
                         "last_supporting_at": state.last_supporting_at,
@@ -131,7 +139,8 @@ class PostgresGuardAlertRepository(GuardAlertRepository):
             row = (
                 await session.execute(
                     select(GuardAlertEvaluationRow).where(
-                        GuardAlertEvaluationRow.analysis_result_id == analysis_result_id,
+                        GuardAlertEvaluationRow.analysis_result_id
+                        == analysis_result_id,
                         GuardAlertEvaluationRow.guardian_user_id == guardian_user_id,
                     )
                 )
@@ -184,25 +193,35 @@ class PostgresGuardAlertRepository(GuardAlertRepository):
     ) -> GuardAlert | None:
         async with self._session() as session:
             row = (
-                await session.execute(
-                    select(GuardAlertRow)
-                    .where(
-                        GuardAlertRow.guardian_user_id == guardian_user_id,
-                        GuardAlertRow.metadata_json["session_id"].astext == session_id,
+                (
+                    await session.execute(
+                        select(GuardAlertRow)
+                        .where(
+                            GuardAlertRow.guardian_user_id == guardian_user_id,
+                            GuardAlertRow.metadata_json["session_id"].astext
+                            == session_id,
+                        )
+                        .order_by(GuardAlertRow.created_at.desc())
                     )
-                    .order_by(GuardAlertRow.created_at.desc())
                 )
-            ).scalars().first()
+                .scalars()
+                .first()
+            )
             return _alert(row) if row else None
 
     async def list_evaluations_for_chat(
         self, *, child_user_id: str, chat_id: str, limit: int = 500
     ) -> list[GuardAlertEvaluation]:
         async with self._session() as session:
-            stmt = select(GuardAlertEvaluationRow).where(
-                GuardAlertEvaluationRow.child_user_id == child_user_id,
-                GuardAlertEvaluationRow.chat_id == chat_id,
-            ).order_by(GuardAlertEvaluationRow.evaluated_at).limit(limit)
+            stmt = (
+                select(GuardAlertEvaluationRow)
+                .where(
+                    GuardAlertEvaluationRow.child_user_id == child_user_id,
+                    GuardAlertEvaluationRow.chat_id == chat_id,
+                )
+                .order_by(GuardAlertEvaluationRow.evaluated_at)
+                .limit(limit)
+            )
             rows = (await session.execute(stmt)).scalars().all()
             return [_evaluation(row) for row in rows]
 
@@ -210,10 +229,15 @@ class PostgresGuardAlertRepository(GuardAlertRepository):
         self, *, child_user_id: str, chat_id: str, limit: int = 100
     ) -> list[GuardAlert]:
         async with self._session() as session:
-            stmt = select(GuardAlertRow).where(
-                GuardAlertRow.child_user_id == child_user_id,
-                GuardAlertRow.chat_id == chat_id,
-            ).order_by(GuardAlertRow.created_at).limit(limit)
+            stmt = (
+                select(GuardAlertRow)
+                .where(
+                    GuardAlertRow.child_user_id == child_user_id,
+                    GuardAlertRow.chat_id == chat_id,
+                )
+                .order_by(GuardAlertRow.created_at)
+                .limit(limit)
+            )
             rows = (await session.execute(stmt)).scalars().all()
             return [_alert(row) for row in rows]
 
@@ -272,12 +296,15 @@ class InMemoryGuardAlertRepository:
         self, *, child_user_id: str, chat_id: str
     ) -> list[GuardThresholdState]:
         return [
-            state for state in self.states.values()
+            state
+            for state in self.states.values()
             if state.child_user_id == child_user_id and state.chat_id == chat_id
         ]
 
     async def save_threshold_state(self, state: GuardThresholdState) -> None:
-        self.states[(state.child_user_id, state.chat_id, state.threshold_family)] = state
+        self.states[(state.child_user_id, state.chat_id, state.threshold_family)] = (
+            state
+        )
 
     async def get_evaluation(
         self, analysis_result_id: str, guardian_user_id: str
@@ -293,7 +320,11 @@ class InMemoryGuardAlertRepository:
 
     async def get_by_event_key(self, logical_event_key: str) -> GuardAlert | None:
         return next(
-            (alert for alert in self.alerts.values() if alert.logical_event_key == logical_event_key),
+            (
+                alert
+                for alert in self.alerts.values()
+                if alert.logical_event_key == logical_event_key
+            ),
             None,
         )
 
@@ -324,8 +355,10 @@ class InMemoryGuardAlertRepository:
         self, *, child_user_id: str, chat_id: str, limit: int = 500
     ) -> list[GuardAlertEvaluation]:
         rows = [
-            evaluation for evaluation in self.evaluations.values()
-            if evaluation.child_user_id == child_user_id and evaluation.chat_id == chat_id
+            evaluation
+            for evaluation in self.evaluations.values()
+            if evaluation.child_user_id == child_user_id
+            and evaluation.chat_id == chat_id
         ]
         rows.sort(key=lambda item: item.evaluated_at)
         return rows[-limit:]
@@ -334,7 +367,8 @@ class InMemoryGuardAlertRepository:
         self, *, child_user_id: str, chat_id: str, limit: int = 100
     ) -> list[GuardAlert]:
         rows = [
-            alert for alert in self.alerts.values()
+            alert
+            for alert in self.alerts.values()
             if alert.child_user_id == child_user_id and alert.chat_id == chat_id
         ]
         rows.sort(key=lambda item: item.created_at)

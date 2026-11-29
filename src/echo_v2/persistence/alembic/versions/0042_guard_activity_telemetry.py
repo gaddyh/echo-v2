@@ -30,7 +30,11 @@ def upgrade() -> None:
         "guard_simple_assessments",
         sa.Column("input_content_hash", sa.Text(), nullable=True),
     )
-    op.alter_column("guard_parent_attention_delivery", "last_delivered_at", new_column_name="last_scheduled_at")
+    op.alter_column(
+        "guard_parent_attention_delivery",
+        "last_delivered_at",
+        new_column_name="last_scheduled_at",
+    )
     op.create_table(
         "guard_parent_attention_delivery_outcomes",
         sa.Column(
@@ -59,7 +63,9 @@ def upgrade() -> None:
         sa.Column("scheduled_at", sa.TIMESTAMP(timezone=True), nullable=True),
         sa.Column("sent_at", sa.TIMESTAMP(timezone=True), nullable=True),
         sa.Column("failed_at", sa.TIMESTAMP(timezone=True), nullable=True),
-        sa.PrimaryKeyConstraint("assessment_id", name="guard_parent_attention_delivery_outcomes_pkey"),
+        sa.PrimaryKeyConstraint(
+            "assessment_id", name="guard_parent_attention_delivery_outcomes_pkey"
+        ),
         sa.ForeignKeyConstraint(
             ["assessment_id"], ["guard_simple_assessments.id"], ondelete="CASCADE"
         ),
@@ -94,6 +100,10 @@ def downgrade() -> None:
         table_name="guard_parent_attention_delivery_outcomes",
     )
     op.drop_table("guard_parent_attention_delivery_outcomes")
-    op.alter_column("guard_parent_attention_delivery", "last_scheduled_at", new_column_name="last_delivered_at")
+    op.alter_column(
+        "guard_parent_attention_delivery",
+        "last_scheduled_at",
+        new_column_name="last_delivered_at",
+    )
     op.drop_column("guard_simple_assessments", "input_content_hash")
     op.drop_column("guard_simple_assessments", "input_message_ids")

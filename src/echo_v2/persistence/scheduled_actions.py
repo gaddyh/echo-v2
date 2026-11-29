@@ -40,7 +40,9 @@ class ScheduledActionRepository:
     async def save(self, action: ScheduledAction) -> None:
         """Insert or update a scheduled action (upsert on ``id``)."""
 
-    async def create_once(self, action: ScheduledAction) -> tuple[ScheduledAction, bool]:
+    async def create_once(
+        self, action: ScheduledAction
+    ) -> tuple[ScheduledAction, bool]:
         """Insert a scheduled action if its id is absent.
 
         Returns ``(action, created)``. If an action with the same id already
@@ -119,7 +121,9 @@ class InMemoryScheduledActionRepository(ScheduledActionRepository):
     async def save(self, action: ScheduledAction) -> None:
         self._actions[action.id] = action
 
-    async def create_once(self, action: ScheduledAction) -> tuple[ScheduledAction, bool]:
+    async def create_once(
+        self, action: ScheduledAction
+    ) -> tuple[ScheduledAction, bool]:
         existing = self._actions.get(action.id)
         if existing is not None:
             return existing, False
@@ -131,9 +135,9 @@ class InMemoryScheduledActionRepository(ScheduledActionRepository):
 
     async def list_pending(self, user_id: str) -> list[ScheduledAction]:
         pending = [
-            a for a in self._actions.values()
-            if a.user_id == user_id
-            and a.status is ScheduledActionStatus.PENDING
+            a
+            for a in self._actions.values()
+            if a.user_id == user_id and a.status is ScheduledActionStatus.PENDING
         ]
         return sorted(pending, key=lambda a: a.execute_at_utc)
 
@@ -143,9 +147,9 @@ class InMemoryScheduledActionRepository(ScheduledActionRepository):
         lease_seconds: float = 300.0,
     ) -> ScheduledAction | None:
         due = [
-            a for a in self._actions.values()
-            if a.status is ScheduledActionStatus.PENDING
-            and a.execute_at_utc <= now
+            a
+            for a in self._actions.values()
+            if a.status is ScheduledActionStatus.PENDING and a.execute_at_utc <= now
         ]
         if not due:
             return None

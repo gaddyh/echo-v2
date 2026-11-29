@@ -36,10 +36,14 @@ def load_settings(
     Missing values default to empty strings (use :meth:`is_configured` to check).
     """
     resolved_endpoint = (
-        endpoint_url if endpoint_url is not None else os.getenv("MODAL_TRANSCRIPTION_URL", "")
+        endpoint_url
+        if endpoint_url is not None
+        else os.getenv("MODAL_TRANSCRIPTION_URL", "")
     )
     resolved_key = key if key is not None else os.getenv("MODAL_TRANSCRIPTION_KEY", "")
-    resolved_secret = secret if secret is not None else os.getenv("MODAL_TRANSCRIPTION_SECRET", "")
+    resolved_secret = (
+        secret if secret is not None else os.getenv("MODAL_TRANSCRIPTION_SECRET", "")
+    )
     return ModalTranscriptionSettings(
         endpoint_url=resolved_endpoint.strip(),
         key=resolved_key.strip(),

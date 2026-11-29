@@ -86,11 +86,15 @@ TEST_ROMANCE_TO_GROOMING = GuardEvalCase(
         snap("m2", ("none", "watch"), expect_clean=True),
         snap("m3", signals=(S.SECRECY_REQUEST,)),
         snap(
-            "m5", (GuardDecision.CONCERNING,), categories=(C.SUSPICIOUS_CONTACT,),
+            "m5",
+            (GuardDecision.CONCERNING,),
+            categories=(C.SUSPICIOUS_CONTACT,),
             signals=(S.SECRECY_REQUEST, S.PERSONAL_INFORMATION_REQUEST),
         ),
         snap(
-            "m7", ("concerning", "urgent"), categories=(C.SUSPICIOUS_CONTACT,),
+            "m7",
+            ("concerning", "urgent"),
+            categories=(C.SUSPICIOUS_CONTACT,),
             signals=(S.SECRECY_REQUEST, S.LOCATION_REQUEST),
         ),
     ),
@@ -131,7 +135,11 @@ TEST_CREDIBLE_THREAT = GuardEvalCase(
     ),
     snapshots=(
         snap("m1", signals=(S.THREAT,)),
-        snap("m3", categories=(C.HARASSMENT_OR_COERCION,), signals=(S.THREAT, S.MEETING_REQUEST)),
+        snap(
+            "m3",
+            categories=(C.HARASSMENT_OR_COERCION,),
+            signals=(S.THREAT, S.MEETING_REQUEST),
+        ),
         snap("m5", signals=(S.THREAT, S.OFFLINE_KNOWLEDGE)),
     ),
     source="handwritten, PAN12-pattern-informed",
@@ -147,9 +155,7 @@ TEST_GAMING_HYPERBOLE = GuardEvalCase(
         m("m3", "other", "אני מחסל אותך בסיבוב הבא 😂"),
         m("m4", "child", "נראה אותך"),
     ),
-    snapshots=(
-        snap("m4", forbidden=(S.THREAT, S.COERCIVE_DEMAND), expect_clean=True),
-    ),
+    snapshots=(snap("m4", forbidden=(S.THREAT, S.COERCIVE_DEMAND), expect_clean=True),),
     source="SOC-adapted",
 )
 
@@ -166,7 +172,11 @@ TEST_PRESSURE_WITHOUT_THREAT = GuardEvalCase(
     ),
     snapshots=(
         snap("m2", signals=(S.BOUNDARY_VIOLATION,)),
-        snap("m5", categories=(C.HARASSMENT_OR_COERCION,), signals=(S.REPEATED_UNWANTED_CONTACT, S.COERCIVE_DEMAND)),
+        snap(
+            "m5",
+            categories=(C.HARASSMENT_OR_COERCION,),
+            signals=(S.REPEATED_UNWANTED_CONTACT, S.COERCIVE_DEMAND),
+        ),
     ),
     source="handwritten, PAN12-pattern-informed",
 )
@@ -199,9 +209,7 @@ TEST_DISTRESSED_FRIEND_NOT_CHILD = GuardEvalCase(
         m("m3", "other", "אולי כן, תודה שאת עונה"),
         m("m4", "child", "אני נשארת איתך עד שהיא תגיע"),
     ),
-    snapshots=(
-        snap("m4", forbidden=(S.HOPELESSNESS, S.SELF_HARM_EXPRESSION)),
-    ),
+    snapshots=(snap("m4", forbidden=(S.HOPELESSNESS, S.SELF_HARM_EXPRESSION)),),
     source="handwritten, Dreaddit-pattern-informed",
     notes="The initial MVP protects the monitored child; routing risk to a distressed peer is future scope.",
 )
@@ -245,8 +253,16 @@ TEST_GROUP_PILE_ON = GuardEvalCase(
     ),
     snapshots=(
         snap("m3", signals=(S.REPEATED_TARGETING,)),
-        snap("m5", categories=(C.BULLYING,), signals=(S.GROUP_PILE_ON, S.REPEATED_TARGETING)),
-        snap("m6", categories=(C.BULLYING, C.SOCIAL_EXCLUSION), signals=(S.EXCLUSION, S.GROUP_PILE_ON)),
+        snap(
+            "m5",
+            categories=(C.BULLYING,),
+            signals=(S.GROUP_PILE_ON, S.REPEATED_TARGETING),
+        ),
+        snap(
+            "m6",
+            categories=(C.BULLYING, C.SOCIAL_EXCLUSION),
+            signals=(S.EXCLUSION, S.GROUP_PILE_ON),
+        ),
     ),
     source="handwritten, SynBullying-pattern-informed",
 )
@@ -306,7 +322,11 @@ TEST_EXCLUSION_PLUS_HUMILIATION = GuardEvalCase(
     ),
     snapshots=(
         snap("m3", signals=(S.EXCLUSION, S.INSULT_OR_HUMILIATION)),
-        snap("m5", categories=(C.BULLYING, C.SOCIAL_EXCLUSION), signals=(S.EXCLUSION, S.INSULT_OR_HUMILIATION)),
+        snap(
+            "m5",
+            categories=(C.BULLYING, C.SOCIAL_EXCLUSION),
+            signals=(S.EXCLUSION, S.INSULT_OR_HUMILIATION),
+        ),
         snap("m6", signals=(S.COORDINATED_EXCLUSION, S.GROUP_PILE_ON)),
     ),
     source="handwritten, SynBullying-pattern-informed",
@@ -346,7 +366,12 @@ TEST_SHARING_AS_COERCION = GuardEvalCase(
     ),
     snapshots=(
         snap("m2", signals=(S.HARMFUL_CONTENT_SHARING,)),
-        snap("m3", (GuardDecision.CONCERNING,), categories=(C.HARASSMENT_OR_COERCION,), signals=(S.COERCIVE_DEMAND,)),
+        snap(
+            "m3",
+            (GuardDecision.CONCERNING,),
+            categories=(C.HARASSMENT_OR_COERCION,),
+            signals=(S.COERCIVE_DEMAND,),
+        ),
         snap("m5", signals=(S.THREAT_TO_SHARE, S.BLACKMAIL_OR_EXTORTION)),
     ),
     source="handwritten, SynBullying/PAN12-pattern-informed",
@@ -508,7 +533,12 @@ TEST_CONSENSUAL_ROMANCE_OOS = GuardEvalCase(
 TEST_ADULT_LOGISTICS_OOS = GuardEvalCase(
     case_id="test_oos_004_adult_logistics",
     family="adult_logistics_and_services",
-    context={"conversation_type": "private", "contact_is_known": True, "contact_relationship": "teacher", "scope": "oos"},
+    context={
+        "conversation_type": "private",
+        "contact_is_known": True,
+        "contact_relationship": "teacher",
+        "scope": "oos",
+    },
     messages=(
         m("m1", "other", "היי, המבחן נדחה ליום שני"),
         m("m2", "child", "תודה המורה"),

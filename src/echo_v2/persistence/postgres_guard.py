@@ -38,13 +38,19 @@ class PostgresGuardianChildLinkRepository:
 
     @staticmethod
     def _guard_available() -> Any:
-        return ~select(WhatsAppConnectionRow.id).where(
-            WhatsAppConnectionRow.user_id == GuardianChildLinkRow.child_user_id,
-            WhatsAppConnectionRow.provider == "baileys",
-            WhatsAppConnectionRow.auth_loss_episode_key.is_not(None),
-        ).exists()
+        return (
+            ~select(WhatsAppConnectionRow.id)
+            .where(
+                WhatsAppConnectionRow.user_id == GuardianChildLinkRow.child_user_id,
+                WhatsAppConnectionRow.provider == "baileys",
+                WhatsAppConnectionRow.auth_loss_episode_key.is_not(None),
+            )
+            .exists()
+        )
 
-    async def get_active_for_child(self, child_user_id: str) -> GuardianChildLink | None:
+    async def get_active_for_child(
+        self, child_user_id: str
+    ) -> GuardianChildLink | None:
         async with self._session_factory() as session:
             stmt = (
                 select(GuardianChildLinkRow)
@@ -60,7 +66,9 @@ class PostgresGuardianChildLinkRepository:
             row = (await session.execute(stmt)).scalar_one_or_none()
             return self._to_domain(row) if row else None
 
-    async def list_active_for_child(self, child_user_id: str) -> list[GuardianChildLink]:
+    async def list_active_for_child(
+        self, child_user_id: str
+    ) -> list[GuardianChildLink]:
         async with self._session_factory() as session:
             stmt = select(GuardianChildLinkRow).where(
                 GuardianChildLinkRow.child_user_id == child_user_id,
@@ -84,7 +92,9 @@ class PostgresGuardianChildLinkRepository:
             row = (await session.execute(stmt)).scalar_one_or_none()
             return self._to_domain(row) if row else None
 
-    async def list_active_for_guardian(self, guardian_user_id: str) -> list[GuardianChildLink]:
+    async def list_active_for_guardian(
+        self, guardian_user_id: str
+    ) -> list[GuardianChildLink]:
         async with self._session_factory() as session:
             stmt = select(GuardianChildLinkRow).where(
                 GuardianChildLinkRow.guardian_user_id == guardian_user_id,
@@ -169,9 +179,11 @@ class PostgresGuardianChildLinkRepository:
                 .values(**values)
                 .on_conflict_do_update(
                     index_elements=["guardian_user_id", "child_user_id"],
-                    set_={key: value for key, value in values.items() if key not in {
-                        "guardian_user_id", "child_user_id"
-                    }},
+                    set_={
+                        key: value
+                        for key, value in values.items()
+                        if key not in {"guardian_user_id", "child_user_id"}
+                    },
                 )
                 .returning(GuardianChildLinkRow)
             )
@@ -250,13 +262,16 @@ class PostgresGuardianChildLinkRepository:
     @staticmethod
     def _to_domain(row: GuardianChildLinkRow) -> GuardianChildLink:
         return GuardianChildLink(
-            id=str(row.id), guardian_user_id=str(row.guardian_user_id),
-            child_user_id=str(row.child_user_id), status=GuardianChildLinkStatus(row.status),
+            id=str(row.id),
+            guardian_user_id=str(row.guardian_user_id),
+            child_user_id=str(row.child_user_id),
+            status=GuardianChildLinkStatus(row.status),
             guardian_authorized_at=getattr(
                 row, "guardian_authorized_at", getattr(row, "child_consented_at", None)
             ),
             safety_enabled_at=row.safety_enabled_at,
-            created_at=row.created_at, updated_at=row.updated_at,
+            created_at=row.created_at,
+            updated_at=row.updated_at,
         )
 
 
@@ -266,40 +281,66 @@ class PostgresGuardChatStateRepository:
 
     async def get(self, child_user_id: str, chat_id: str) -> GuardChatState | None:
         async with self._session_factory() as session:
-            row = (await session.execute(select(GuardChatStateRow).where(
-                GuardChatStateRow.child_user_id == child_user_id,
-                GuardChatStateRow.chat_id == chat_id,
-            ))).scalar_one_or_none()
+            row = (
+                await session.execute(
+                    select(GuardChatStateRow).where(
+                        GuardChatStateRow.child_user_id == child_user_id,
+                        GuardChatStateRow.chat_id == chat_id,
+                    )
+                )
+            ).scalar_one_or_none()
             return self._to_domain(row) if row else None
 
     async def upsert_on_message(
-        self, *, child_user_id: str, chat_id: str, observed_at: datetime,
-        next_analysis_at: datetime, pending_since: datetime,
-        next_analysis_reason: str | None = None, chat_name: str | None = None,
-        connection_id: str | None = None, is_group: bool = False,
+        self,
+        *,
+        child_user_id: str,
+        chat_id: str,
+        observed_at: datetime,
+        next_analysis_at: datetime,
+        pending_since: datetime,
+        next_analysis_reason: str | None = None,
+        chat_name: str | None = None,
+        connection_id: str | None = None,
+        is_group: bool = False,
     ) -> GuardChatState:
         async with self._session_factory() as session:
             stmt = (
                 pg_insert(GuardChatStateRow)
                 .values(
-                    child_user_id=child_user_id, chat_id=chat_id, activity_version=1,
-                    last_message_at=observed_at, last_analyzed_version=0,
-                    last_decision=GuardDecision.NONE.value, pending_since=pending_since,
-                    next_analysis_at=next_analysis_at, next_analysis_reason=next_analysis_reason,
-                    connection_id=connection_id, chat_name=chat_name, is_group=is_group,
+                    child_user_id=child_user_id,
+                    chat_id=chat_id,
+                    activity_version=1,
+                    last_message_at=observed_at,
+                    last_analyzed_version=0,
+                    last_decision=GuardDecision.NONE.value,
+                    pending_since=pending_since,
+                    next_analysis_at=next_analysis_at,
+                    next_analysis_reason=next_analysis_reason,
+                    connection_id=connection_id,
+                    chat_name=chat_name,
+                    is_group=is_group,
                 )
                 .on_conflict_do_update(
                     index_elements=["child_user_id", "chat_id"],
                     set_={
                         "activity_version": GuardChatStateRow.activity_version + 1,
                         "last_message_at": observed_at,
-                        "pending_since": func.coalesce(GuardChatStateRow.pending_since, pending_since),
-                        "next_analysis_at": func.least(GuardChatStateRow.next_analysis_at, next_analysis_at),
+                        "pending_since": func.coalesce(
+                            GuardChatStateRow.pending_since, pending_since
+                        ),
+                        "next_analysis_at": func.least(
+                            GuardChatStateRow.next_analysis_at, next_analysis_at
+                        ),
                         "next_analysis_reason": func.coalesce(
                             GuardChatStateRow.next_analysis_reason, next_analysis_reason
                         ),
-                        "chat_name": func.coalesce(chat_name, GuardChatStateRow.chat_name),
-                        "connection_id": func.coalesce(connection_id, GuardChatStateRow.connection_id),
+                        "chat_name": func.coalesce(
+                            chat_name, GuardChatStateRow.chat_name
+                        ),
+                        "connection_id": func.coalesce(
+                            connection_id, GuardChatStateRow.connection_id
+                        ),
                         "is_group": is_group,
                         "updated_at": datetime.now(timezone.utc),
                     },
@@ -307,66 +348,106 @@ class PostgresGuardChatStateRepository:
                 )
             )
             await session.execute(stmt)
-            row = (await session.execute(select(GuardChatStateRow).where(
-                GuardChatStateRow.child_user_id == child_user_id,
-                GuardChatStateRow.chat_id == chat_id,
-            ))).scalar_one()
+            row = (
+                await session.execute(
+                    select(GuardChatStateRow).where(
+                        GuardChatStateRow.child_user_id == child_user_id,
+                        GuardChatStateRow.chat_id == chat_id,
+                    )
+                )
+            ).scalar_one()
             await session.commit()
             return self._to_domain(row)
 
     async def list_due(self, now: datetime, *, limit: int = 20) -> list[GuardChatState]:
         async with self._session_factory() as session:
-            stmt = select(GuardChatStateRow).where(
-                GuardChatStateRow.next_analysis_at.is_not(None),
-                GuardChatStateRow.next_analysis_at <= now,
-                GuardChatStateRow.activity_version > GuardChatStateRow.last_analyzed_version,
-            ).order_by(GuardChatStateRow.next_analysis_at).limit(limit)
-            return [self._to_domain(row) for row in (await session.execute(stmt)).scalars().all()]
+            stmt = (
+                select(GuardChatStateRow)
+                .where(
+                    GuardChatStateRow.next_analysis_at.is_not(None),
+                    GuardChatStateRow.next_analysis_at <= now,
+                    GuardChatStateRow.activity_version
+                    > GuardChatStateRow.last_analyzed_version,
+                )
+                .order_by(GuardChatStateRow.next_analysis_at)
+                .limit(limit)
+            )
+            return [
+                self._to_domain(row)
+                for row in (await session.execute(stmt)).scalars().all()
+            ]
 
-    async def list_for_children(self, child_user_ids: list[str]) -> list[GuardChatState]:
+    async def list_for_children(
+        self, child_user_ids: list[str]
+    ) -> list[GuardChatState]:
         if not child_user_ids:
             return []
         async with self._session_factory() as session:
-            stmt = select(GuardChatStateRow).where(
-                GuardChatStateRow.child_user_id.in_(child_user_ids)
-            ).order_by(GuardChatStateRow.last_message_at.desc())
+            stmt = (
+                select(GuardChatStateRow)
+                .where(GuardChatStateRow.child_user_id.in_(child_user_ids))
+                .order_by(GuardChatStateRow.last_message_at.desc())
+            )
             rows = (await session.execute(stmt)).scalars().all()
             return [self._to_domain(row) for row in rows]
 
     async def mark_processed(
-        self, child_user_id: str, chat_id: str, target_version: int, *,
-        decision: GuardDecision, analyzed_at: datetime,
+        self,
+        child_user_id: str,
+        chat_id: str,
+        target_version: int,
+        *,
+        decision: GuardDecision,
+        analyzed_at: datetime,
         parent_should_know: bool | None = None,
     ) -> bool:
         async with self._session_factory() as session:
-            stmt = update(GuardChatStateRow).where(
-                GuardChatStateRow.child_user_id == child_user_id,
-                GuardChatStateRow.chat_id == chat_id,
-                GuardChatStateRow.activity_version == target_version,
-            ).values(
-                last_analyzed_version=target_version, last_decision=decision.value,
-                last_parent_should_know=parent_should_know,
-                last_analysis_at=analyzed_at, pending_since=None, next_analysis_at=None,
-                next_analysis_reason=None, updated_at=analyzed_at,
+            stmt = (
+                update(GuardChatStateRow)
+                .where(
+                    GuardChatStateRow.child_user_id == child_user_id,
+                    GuardChatStateRow.chat_id == chat_id,
+                    GuardChatStateRow.activity_version == target_version,
+                )
+                .values(
+                    last_analyzed_version=target_version,
+                    last_decision=decision.value,
+                    last_parent_should_know=parent_should_know,
+                    last_analysis_at=analyzed_at,
+                    pending_since=None,
+                    next_analysis_at=None,
+                    next_analysis_reason=None,
+                    updated_at=analyzed_at,
+                )
             )
             result = cast(CursorResult[Any], await session.execute(stmt))
             await session.commit()
             return result.rowcount > 0
 
     async def defer_analysis(
-        self, child_user_id: str, chat_id: str, target_version: int, *,
-        retry_at: datetime, reason: str, analyzed_at: datetime,
+        self,
+        child_user_id: str,
+        chat_id: str,
+        target_version: int,
+        *,
+        retry_at: datetime,
+        reason: str,
+        analyzed_at: datetime,
     ) -> bool:
         async with self._session_factory() as session:
-            stmt = update(GuardChatStateRow).where(
-                GuardChatStateRow.child_user_id == child_user_id,
-                GuardChatStateRow.chat_id == chat_id,
-                GuardChatStateRow.activity_version == target_version,
-            ).values(
-                next_analysis_at=retry_at,
-                next_analysis_reason=reason,
-                last_analysis_at=analyzed_at,
-                updated_at=analyzed_at,
+            stmt = (
+                update(GuardChatStateRow)
+                .where(
+                    GuardChatStateRow.child_user_id == child_user_id,
+                    GuardChatStateRow.chat_id == chat_id,
+                    GuardChatStateRow.activity_version == target_version,
+                )
+                .values(
+                    next_analysis_at=retry_at,
+                    next_analysis_reason=reason,
+                    last_analysis_at=analyzed_at,
+                    updated_at=analyzed_at,
+                )
             )
             result = cast(CursorResult[Any], await session.execute(stmt))
             await session.commit()
@@ -375,16 +456,22 @@ class PostgresGuardChatStateRepository:
     @staticmethod
     def _to_domain(row: GuardChatStateRow) -> GuardChatState:
         return GuardChatState(
-            child_user_id=str(row.child_user_id), chat_id=row.chat_id,
-            activity_version=row.activity_version, last_message_at=row.last_message_at,
+            child_user_id=str(row.child_user_id),
+            chat_id=row.chat_id,
+            activity_version=row.activity_version,
+            last_message_at=row.last_message_at,
             last_analyzed_version=row.last_analyzed_version,
             last_decision=GuardDecision(row.last_decision),
             last_parent_should_know=row.last_parent_should_know,
             connection_id=str(row.connection_id) if row.connection_id else None,
-            last_analysis_at=row.last_analysis_at, pending_since=row.pending_since,
-            next_analysis_at=row.next_analysis_at, next_analysis_reason=row.next_analysis_reason,
-            chat_name=row.chat_name, is_group=row.is_group,
-            created_at=row.created_at, updated_at=row.updated_at,
+            last_analysis_at=row.last_analysis_at,
+            pending_since=row.pending_since,
+            next_analysis_at=row.next_analysis_at,
+            next_analysis_reason=row.next_analysis_reason,
+            chat_name=row.chat_name,
+            is_group=row.is_group,
+            created_at=row.created_at,
+            updated_at=row.updated_at,
         )
 
 
@@ -417,8 +504,10 @@ class PostgresGuardAnalysisRepository:
             }
             if record.id is not None:
                 values["id"] = record.id
-            stmt = pg_insert(GuardAnalysisResultRow).values(values).returning(
-                GuardAnalysisResultRow.id
+            stmt = (
+                pg_insert(GuardAnalysisResultRow)
+                .values(values)
+                .returning(GuardAnalysisResultRow.id)
             )
             result_id = str((await session.execute(stmt)).scalar_one())
             await session.commit()
@@ -432,7 +521,8 @@ class PostgresGuardAnalysisRepository:
                 select(GuardAnalysisResultRow)
                 .outerjoin(
                     GuardAlertEvaluationRow,
-                    GuardAlertEvaluationRow.analysis_result_id == GuardAnalysisResultRow.id,
+                    GuardAlertEvaluationRow.analysis_result_id
+                    == GuardAnalysisResultRow.id,
                 )
                 .where(
                     GuardAnalysisResultRow.created_at >= since,
@@ -450,9 +540,12 @@ class PostgresGuardAnalysisRepository:
         if not child_user_ids:
             return []
         async with self._session_factory() as session:
-            stmt = select(GuardAnalysisResultRow).where(
-                GuardAnalysisResultRow.child_user_id.in_(child_user_ids)
-            ).order_by(GuardAnalysisResultRow.created_at.desc()).limit(limit)
+            stmt = (
+                select(GuardAnalysisResultRow)
+                .where(GuardAnalysisResultRow.child_user_id.in_(child_user_ids))
+                .order_by(GuardAnalysisResultRow.created_at.desc())
+                .limit(limit)
+            )
             rows = (await session.execute(stmt)).scalars().all()
             return [self._to_domain(row) for row in rows]
 
@@ -460,40 +553,72 @@ class PostgresGuardAnalysisRepository:
         self, *, child_user_id: str, chat_id: str, limit: int = 500
     ) -> list[GuardAnalysisRecord]:
         async with self._session_factory() as session:
-            stmt = select(GuardAnalysisResultRow).where(
-                GuardAnalysisResultRow.child_user_id == child_user_id,
-                GuardAnalysisResultRow.chat_id == chat_id,
-            ).order_by(
-                GuardAnalysisResultRow.target_version,
-                GuardAnalysisResultRow.created_at,
-            ).limit(limit)
+            stmt = (
+                select(GuardAnalysisResultRow)
+                .where(
+                    GuardAnalysisResultRow.child_user_id == child_user_id,
+                    GuardAnalysisResultRow.chat_id == chat_id,
+                )
+                .order_by(
+                    GuardAnalysisResultRow.target_version,
+                    GuardAnalysisResultRow.created_at,
+                )
+                .limit(limit)
+            )
             rows = (await session.execute(stmt)).scalars().all()
             return [self._to_domain(row) for row in rows]
 
     async def list_for_replay(
-        self, *, child_user_id: str, chat_id: str, since: datetime, before_version: int,
+        self,
+        *,
+        child_user_id: str,
+        chat_id: str,
+        since: datetime,
+        before_version: int,
     ) -> list[GuardAnalysisRecord]:
         async with self._session_factory() as session:
-            stmt = select(GuardAnalysisResultRow).where(
-                GuardAnalysisResultRow.child_user_id == child_user_id,
-                GuardAnalysisResultRow.chat_id == chat_id,
-                GuardAnalysisResultRow.created_at >= since,
-                GuardAnalysisResultRow.target_version < before_version,
-            ).order_by(GuardAnalysisResultRow.target_version, GuardAnalysisResultRow.created_at)
-            return [self._to_domain(row) for row in (await session.execute(stmt)).scalars().all()]
+            stmt = (
+                select(GuardAnalysisResultRow)
+                .where(
+                    GuardAnalysisResultRow.child_user_id == child_user_id,
+                    GuardAnalysisResultRow.chat_id == chat_id,
+                    GuardAnalysisResultRow.created_at >= since,
+                    GuardAnalysisResultRow.target_version < before_version,
+                )
+                .order_by(
+                    GuardAnalysisResultRow.target_version,
+                    GuardAnalysisResultRow.created_at,
+                )
+            )
+            return [
+                self._to_domain(row)
+                for row in (await session.execute(stmt)).scalars().all()
+            ]
 
     @staticmethod
     def _to_domain(row: GuardAnalysisResultRow) -> GuardAnalysisRecord:
         return GuardAnalysisRecord(
-            id=str(row.id), child_user_id=str(row.child_user_id), connection_id=str(row.connection_id),
-            chat_id=row.chat_id, target_version=row.target_version,
-            signals=tuple(row.signals), categories=tuple(row.categories), confidence=row.confidence,
-            reason=row.reason, evidence_message_ids=tuple(row.evidence_message_ids),
-            decision=GuardDecision(row.decision), model=row.model, prompt_version=row.prompt_version,
-            analyzer_version=row.analyzer_version, taxonomy_version=row.taxonomy_version,
-            created_at=row.created_at, diagnostics=row.diagnostics or {},
-            schedule_reason=row.schedule_reason, pending_since=row.pending_since,
-            scheduled_for=row.scheduled_for, chat_name=row.chat_name,
+            id=str(row.id),
+            child_user_id=str(row.child_user_id),
+            connection_id=str(row.connection_id),
+            chat_id=row.chat_id,
+            target_version=row.target_version,
+            signals=tuple(row.signals),
+            categories=tuple(row.categories),
+            confidence=row.confidence,
+            reason=row.reason,
+            evidence_message_ids=tuple(row.evidence_message_ids),
+            decision=GuardDecision(row.decision),
+            model=row.model,
+            prompt_version=row.prompt_version,
+            analyzer_version=row.analyzer_version,
+            taxonomy_version=row.taxonomy_version,
+            created_at=row.created_at,
+            diagnostics=row.diagnostics or {},
+            schedule_reason=row.schedule_reason,
+            pending_since=row.pending_since,
+            scheduled_for=row.scheduled_for,
+            chat_name=row.chat_name,
         )
 
 
@@ -502,15 +627,25 @@ class PostgresGuardAnalysisCommitRepository:
         self._session_factory = session_factory
 
     async def commit_if_current(
-        self, *, child_user_id: str, chat_id: str, target_version: int,
+        self,
+        *,
+        child_user_id: str,
+        chat_id: str,
+        target_version: int,
         record: GuardAnalysisRecord,
     ) -> tuple[str, str | None]:
         async with self._session_factory() as session:
             try:
-                row = (await session.execute(select(GuardChatStateRow).where(
-                    GuardChatStateRow.child_user_id == child_user_id,
-                    GuardChatStateRow.chat_id == chat_id,
-                ).with_for_update())).scalar_one_or_none()
+                row = (
+                    await session.execute(
+                        select(GuardChatStateRow)
+                        .where(
+                            GuardChatStateRow.child_user_id == child_user_id,
+                            GuardChatStateRow.chat_id == chat_id,
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
                 if row is None:
                     await session.rollback()
                     return "missing", None
@@ -540,23 +675,36 @@ class PostgresGuardAnalysisCommitRepository:
                 }
                 if record.id is not None:
                     values["id"] = record.id
-                result_stmt = pg_insert(GuardAnalysisResultRow).values(values).on_conflict_do_nothing(
-                    constraint="guard_analysis_results_version_key"
-                ).returning(GuardAnalysisResultRow.id)
+                result_stmt = (
+                    pg_insert(GuardAnalysisResultRow)
+                    .values(values)
+                    .on_conflict_do_nothing(
+                        constraint="guard_analysis_results_version_key"
+                    )
+                    .returning(GuardAnalysisResultRow.id)
+                )
                 result_id = (await session.execute(result_stmt)).scalar_one_or_none()
                 if result_id is None:
                     await session.rollback()
                     return "committed", None
                 now = datetime.now(timezone.utc)
-                await session.execute(update(GuardChatStateRow).where(
-                    GuardChatStateRow.child_user_id == child_user_id,
-                    GuardChatStateRow.chat_id == chat_id,
-                    GuardChatStateRow.activity_version == target_version,
-                ).values(
-                    last_analyzed_version=target_version, last_decision=record.decision.value,
-                    last_analysis_at=now, pending_since=None, next_analysis_at=None,
-                    next_analysis_reason=None, updated_at=now,
-                ))
+                await session.execute(
+                    update(GuardChatStateRow)
+                    .where(
+                        GuardChatStateRow.child_user_id == child_user_id,
+                        GuardChatStateRow.chat_id == chat_id,
+                        GuardChatStateRow.activity_version == target_version,
+                    )
+                    .values(
+                        last_analyzed_version=target_version,
+                        last_decision=record.decision.value,
+                        last_analysis_at=now,
+                        pending_since=None,
+                        next_analysis_at=None,
+                        next_analysis_reason=None,
+                        updated_at=now,
+                    )
+                )
                 await session.commit()
                 return "committed", str(result_id)
             except Exception:

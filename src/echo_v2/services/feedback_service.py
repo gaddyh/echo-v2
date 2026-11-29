@@ -196,11 +196,14 @@ class WaitingForMeActionService:
             return
         now = now or datetime.now(timezone.utc)
         count = await self._click_repo.increment(
-            user_id=user_id, chat_id=chat_id, now=now,
+            user_id=user_id,
+            chat_id=chat_id,
+            now=now,
         )
         if count >= _NOT_INTERESTED_PERMANENT_THRESHOLD:
             await self._mute_repo.mute_permanent(
-                user_id=user_id, chat_id=chat_id,
+                user_id=user_id,
+                chat_id=chat_id,
             )
         elif count == 3:
             await self._mute_repo.mute_temporary(
@@ -222,7 +225,9 @@ class WaitingForMeActionService:
             )
         _logger.info(
             "action: not_interested snooze user=%s chat=%s click_count=%d",
-            user_id, chat_id, count,
+            user_id,
+            chat_id,
+            count,
         )
 
     async def _reset_not_interested_clicks(
@@ -279,12 +284,15 @@ class WaitingForMeActionService:
         # User re-engaged — reset the not-interested click counter.
         if result.chat_id is not None:
             await self._reset_not_interested_clicks(
-                user_id=user_id, chat_id=result.chat_id,
+                user_id=user_id,
+                chat_id=result.chat_id,
             )
 
         _logger.info(
             "action: handled user=%s active_id=%s version=%d",
-            user_id, active_id, target_version,
+            user_id,
+            active_id,
+            target_version,
         )
         return HandlingOutcome.APPLIED
 
@@ -320,13 +328,15 @@ class WaitingForMeActionService:
             if snooze_until <= now:
                 _logger.warning(
                     "action: snooze_until in the past user=%s active_id=%s",
-                    user_id, active_id,
+                    user_id,
+                    active_id,
                 )
                 return HandlingOutcome.INVALID
             if snooze_until > now + timedelta(days=_MAX_SNOOZE_DAYS):
                 _logger.warning(
                     "action: snooze_until too far user=%s active_id=%s",
-                    user_id, active_id,
+                    user_id,
+                    active_id,
                 )
                 return HandlingOutcome.INVALID
             snoozed_until = snooze_until
@@ -338,7 +348,8 @@ class WaitingForMeActionService:
             except ValueError:
                 _logger.warning(
                     "action: invalid snooze preset %s user=%s",
-                    snooze_preset, user_id,
+                    snooze_preset,
+                    user_id,
                 )
                 return HandlingOutcome.INVALID
         else:
@@ -365,15 +376,19 @@ class WaitingForMeActionService:
         if result.outcome is not HandlingOutcome.APPLIED:
             if result.outcome is HandlingOutcome.STALE:
                 _logger.warning(
-                    "action: snooze stale or not found "
-                    "user=%s active_id=%s version=%d",
-                    user_id, active_id, target_version,
+                    "action: snooze stale or not found user=%s active_id=%s version=%d",
+                    user_id,
+                    active_id,
+                    target_version,
                 )
             return result.outcome
 
         _logger.info(
             "action: snooze user=%s active_id=%s version=%d until=%s",
-            user_id, active_id, target_version, snoozed_until,
+            user_id,
+            active_id,
+            target_version,
+            snoozed_until,
         )
 
         # Schedule a WhatsApp reminder via the existing scheduler infra.
@@ -470,8 +485,7 @@ class WaitingForMeActionService:
             )
         except Exception:
             _logger.exception(
-                "snooze: failed to schedule reminder for user %s, "
-                "snooze still applied",
+                "snooze: failed to schedule reminder for user %s, snooze still applied",
                 user_id,
             )
 
@@ -501,9 +515,10 @@ class WaitingForMeActionService:
         if result.outcome is not HandlingOutcome.APPLIED:
             if result.outcome is HandlingOutcome.STALE:
                 _logger.warning(
-                    "action: dismiss_not_waiting stale "
-                    "user=%s active_id=%s version=%d",
-                    user_id, active_id, target_version,
+                    "action: dismiss_not_waiting stale user=%s active_id=%s version=%d",
+                    user_id,
+                    active_id,
+                    target_version,
                 )
             return result.outcome
 
@@ -523,12 +538,15 @@ class WaitingForMeActionService:
         # feedback above is the durable source of truth; this is a best-effort
         # projection. Non-blocking — the user's dismiss returns immediately.
         self._schedule_false_positive_annotation(
-            result_id=result.result_id, user_id=user_id,
+            result_id=result.result_id,
+            user_id=user_id,
         )
 
         _logger.info(
             "action: dismiss_not_waiting user=%s active_id=%s version=%d",
-            user_id, active_id, target_version,
+            user_id,
+            active_id,
+            target_version,
         )
         return HandlingOutcome.APPLIED
 
@@ -561,19 +579,24 @@ class WaitingForMeActionService:
                 _logger.warning(
                     "action: dismiss_not_interested stale "
                     "user=%s active_id=%s version=%d",
-                    user_id, active_id, target_version,
+                    user_id,
+                    active_id,
+                    target_version,
                 )
             return result.outcome
 
         # Apply the escalating chat snooze (24h → 48h → 1 week → permanent).
         if result.chat_id is not None:
             await self._apply_not_interested_snooze(
-                user_id=user_id, chat_id=result.chat_id,
+                user_id=user_id,
+                chat_id=result.chat_id,
             )
 
         _logger.info(
             "action: dismiss_not_interested user=%s active_id=%s version=%d",
-            user_id, active_id, target_version,
+            user_id,
+            active_id,
+            target_version,
         )
         return HandlingOutcome.APPLIED
 
@@ -614,17 +637,22 @@ class WaitingForMeActionService:
             # User re-engaged — reset the not-interested click counter.
             if result.chat_id is not None:
                 await self._reset_not_interested_clicks(
-                    user_id=user_id, chat_id=result.chat_id,
+                    user_id=user_id,
+                    chat_id=result.chat_id,
                 )
             _logger.info(
                 "action: done user=%s active_id=%s version=%d",
-                user_id, active_id, target_version,
+                user_id,
+                active_id,
+                target_version,
             )
             return HandlingOutcome.APPLIED
         if result.outcome is HandlingOutcome.STALE:
             _logger.warning(
                 "action: done stale user=%s active_id=%s version=%d",
-                user_id, active_id, target_version,
+                user_id,
+                active_id,
+                target_version,
             )
         return result.outcome
 
@@ -671,7 +699,10 @@ class WaitingForMeActionService:
                 _logger.warning(
                     "action: dismiss_with_reason stale "
                     "user=%s active_id=%s version=%d reason=%s",
-                    user_id, active_id, target_version, reason,
+                    user_id,
+                    active_id,
+                    target_version,
+                    reason,
                 )
             return result.outcome
 
@@ -692,18 +723,23 @@ class WaitingForMeActionService:
             # Fire-and-forget: enqueue to the user false-positive annotation
             # queue (same signal as the WhatsApp "לא מחכים לי" path).
             self._schedule_false_positive_annotation(
-                result_id=result.result_id, user_id=user_id,
+                result_id=result.result_id,
+                user_id=user_id,
             )
 
         # Escalating chat snooze for "לא מעניין, שיחכו" (web path).
         if reason == "no_response_required" and result.chat_id is not None:
             await self._apply_not_interested_snooze(
-                user_id=user_id, chat_id=result.chat_id,
+                user_id=user_id,
+                chat_id=result.chat_id,
             )
 
         _logger.info(
             "action: dismiss_with_reason user=%s active_id=%s version=%d reason=%s",
-            user_id, active_id, target_version, reason,
+            user_id,
+            active_id,
+            target_version,
+            reason,
         )
         return HandlingOutcome.APPLIED
 
@@ -717,8 +753,7 @@ class WaitingForMeActionService:
     ) -> HandlingOutcome:
         """Mute a chat (temporary or permanent). This is an action, not feedback."""
         muted_until = (
-            None if permanent
-            else datetime.now(timezone.utc) + timedelta(hours=48)
+            None if permanent else datetime.now(timezone.utc) + timedelta(hours=48)
         )
         result = await self._action_repo.mute_chat_atomic(
             user_id=user_id,
@@ -731,7 +766,9 @@ class WaitingForMeActionService:
             return result.outcome
         _logger.info(
             "action: mute_chat user=%s chat=%s permanent=%s",
-            user_id, chat_id, permanent,
+            user_id,
+            chat_id,
+            permanent,
         )
         return HandlingOutcome.APPLIED
 
@@ -811,10 +848,12 @@ class WaitingForMeActionService:
         run_tree = get_current_run_tree()
         if run_tree is None:
             return None, None
-        run_tree.add_metadata({
-            "user_id_hash": user_id_hash,
-            "feedback_source": "user_false_positive",
-        })
+        run_tree.add_metadata(
+            {
+                "user_id_hash": user_id_hash,
+                "feedback_source": "user_false_positive",
+            }
+        )
         return (
             str(run_tree.id),
             run_tree.start_time.isoformat(),
@@ -847,9 +886,7 @@ class WaitingForMeActionService:
                 conversation=messages,
                 analyzer_decision=result.decision.value,
                 next_owner=(
-                    result.next_owner.value
-                    if result.next_owner is not None
-                    else None
+                    result.next_owner.value if result.next_owner is not None else None
                 ),
                 open_obligation=result.open_obligation,
                 analyzer_reason=result.reason,
@@ -878,8 +915,7 @@ class WaitingForMeActionService:
             )
         except Exception:
             _logger.warning(
-                "failed to enqueue user false-positive annotation "
-                "result_id=%s",
+                "failed to enqueue user false-positive annotation result_id=%s",
                 result_id,
                 exc_info=True,
             )
@@ -951,7 +987,9 @@ class WaitingForMeActionService:
             _logger.warning(
                 "user false-positive: run %s not queryable after %.0fs, "
                 "giving up (result_id=%s)",
-                run_id, max_wait, result_id,
+                run_id,
+                max_wait,
+                result_id,
             )
             return
 
@@ -970,7 +1008,10 @@ class WaitingForMeActionService:
         _logger.info(
             "user false-positive: enqueued run %s to annotation queue %s "
             "(result_id=%s, waited %.1fs)",
-            run_id, queue_id, result_id, elapsed,
+            run_id,
+            queue_id,
+            result_id,
+            elapsed,
         )
 
 
@@ -1011,7 +1052,9 @@ class WaitingForMeFeedbackService:
 
         Returns APPLIED, DUPLICATE, NOT_FOUND, or INVALID.
         """
-        expires_at = datetime.now(timezone.utc) + timedelta(days=SNAPSHOT_RETENTION_DAYS)
+        expires_at = datetime.now(timezone.utc) + timedelta(
+            days=SNAPSHOT_RETENTION_DAYS
+        )
         feedback = await self._feedback_repo.record(
             user_id=user_id,
             chat_id="",
@@ -1025,6 +1068,8 @@ class WaitingForMeFeedbackService:
 
         _logger.info(
             "feedback: verdict=%s user=%s result_id=%s",
-            verdict.value, user_id, result_id,
+            verdict.value,
+            user_id,
+            result_id,
         )
         return HandlingOutcome.APPLIED

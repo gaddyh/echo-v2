@@ -630,6 +630,7 @@ async def test_ws_url_converts_http_to_ws():
 
 async def test_get_authorization_code_success():
     """get_authorization_code returns the code on success."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         assert "getAuthorizationCode" in request.url.path
         return _ok({"status": "ok", "code": "123456"})
@@ -644,6 +645,7 @@ async def test_get_authorization_code_success():
 
 async def test_get_authorization_code_missing_status_raises():
     """get_authorization_code raises when response has no status."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         return _ok({"code": "123456"})
 
@@ -657,6 +659,7 @@ async def test_get_authorization_code_missing_status_raises():
 
 async def test_get_authorization_code_missing_code_raises():
     """get_authorization_code raises when response has status but no code."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         return _ok({"status": "ok"})
 
@@ -670,6 +673,7 @@ async def test_get_authorization_code_missing_code_raises():
 
 async def test_get_authorization_code_non_dict_response_raises():
     """get_authorization_code raises when response is not a dict."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         return _ok(["not", "a", "dict"])
 

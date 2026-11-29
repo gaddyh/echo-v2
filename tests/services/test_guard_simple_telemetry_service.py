@@ -86,7 +86,9 @@ def assessment(
         id=assessment_id,
         parent_should_know=decision,
         child_role=ChildRole.TARGET if decision is True else ChildRole.UNKNOWN,
-        summary="Repeated humiliation." if decision is True else "Ordinary conversation.",
+        summary="Repeated humiliation."
+        if decision is True
+        else "Ordinary conversation.",
         reason="Repeated humiliation despite requests to stop.",
         evidence_message_ids=input_ids[:1] if decision is True else (),
         input_message_ids=input_ids,
@@ -109,7 +111,9 @@ async def setup():
     tokens = WaitingListTokenService(sessions)
     session_id, _ = await tokens.issue(user_id="guardian")
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian", child_user_id="child", now=NOW)
+    await links.upsert_active(
+        guardian_user_id="guardian", child_user_id="child", now=NOW
+    )
     states = InMemoryGuardChatStateRepository()
     await states.upsert_on_message(
         child_user_id="child",
@@ -130,8 +134,12 @@ async def setup():
     await assessments.save(
         assessment("a1", decision=True, input_ids=("m1", "m2"), input_hash=exact_hash)
     )
-    await assessments.save(assessment("a2", decision=False, created_at=NOW - timedelta(hours=2)))
-    await assessments.save(assessment("a3", decision=None, created_at=NOW - timedelta(hours=3)))
+    await assessments.save(
+        assessment("a2", decision=False, created_at=NOW - timedelta(hours=2))
+    )
+    await assessments.save(
+        assessment("a3", decision=None, created_at=NOW - timedelta(hours=3))
+    )
     outcomes = InMemoryParentAttentionDeliveryOutcomeRepository()
     await outcomes.save(
         ParentAttentionDeliveryOutcome(
@@ -162,7 +170,13 @@ async def test_activity_lists_recent_rows_and_confirmed_counter() -> None:
     response = await service.list_activity(session_id=session_id)
 
     assert response is not None
-    assert response.summary == {"analyzed": 3, "yes": 1, "no": 1, "unknown": 1, "notifications": 1}
+    assert response.summary == {
+        "analyzed": 3,
+        "yes": 1,
+        "no": 1,
+        "unknown": 1,
+        "notifications": 1,
+    }
     assert [row["id"] for row in response.analyses] == ["a1", "a2", "a3"]
     assert response.analyses[0]["delivery"]["label"] == "Sent"
     assert response.analyses[0]["uncertainty"] is None
@@ -176,24 +190,26 @@ async def test_activity_lists_recent_rows_and_confirmed_counter() -> None:
 async def test_activity_merges_exposure_without_message_content() -> None:
     service, session_id, _ = await setup()
     exposure = InMemoryGuardExposureAssessmentRepository()
-    await exposure.save(ExposureAssessment(
-        id="e1",
-        significant_exposure=True,
-        category=ExposureCategory.BULLYING,
-        summary="Repeated targeting.",
-        evidence_message_ids=("m1",),
-        reason="Targeted humiliation.",
-        input_message_ids=("m1",),
-        child_user_id="child",
-        connection_id="connection",
-        chat_id="class@g.us",
-        chat_type="group",
-        chat_name="Class group",
-        timezone="UTC",
-        window_start=NOW - timedelta(hours=1),
-        window_end=NOW,
-        created_at=NOW + timedelta(minutes=1),
-    ))
+    await exposure.save(
+        ExposureAssessment(
+            id="e1",
+            significant_exposure=True,
+            category=ExposureCategory.BULLYING,
+            summary="Repeated targeting.",
+            evidence_message_ids=("m1",),
+            reason="Targeted humiliation.",
+            input_message_ids=("m1",),
+            child_user_id="child",
+            connection_id="connection",
+            chat_id="class@g.us",
+            chat_type="group",
+            chat_name="Class group",
+            timezone="UTC",
+            window_start=NOW - timedelta(hours=1),
+            window_end=NOW,
+            created_at=NOW + timedelta(minutes=1),
+        )
+    )
     service._exposure_assessments = exposure
 
     response = await service.list_activity(session_id=session_id, analyzer="exposure")
@@ -236,22 +252,36 @@ async def test_activity_chat_name_filter_spans_analyzers_and_paginates() -> None
         created_at=NOW + timedelta(minutes=3),
     )
     await exposure.save(matching)
-    await exposure.save(replace(matching, id="other-exposure", chat_id="other@g.us", chat_name="Other group"))
+    await exposure.save(
+        replace(
+            matching, id="other-exposure", chat_id="other@g.us", chat_name="Other group"
+        )
+    )
     service._exposure_assessments = exposure
 
     first = await service.list_activity(
-        session_id=session_id, chat_name="  cLaSs  ", limit=2,
-        date_from=NOW - timedelta(hours=4), date_to=NOW + timedelta(minutes=4),
+        session_id=session_id,
+        chat_name="  cLaSs  ",
+        limit=2,
+        date_from=NOW - timedelta(hours=4),
+        date_to=NOW + timedelta(minutes=4),
     )
     assert first is not None
     assert len(first.analyses) == 2
     assert first.summary["analyzed"] == 4
     assert first.next_cursor is not None
-    assert [row["chat_name"] for row in first.analyses] == ["Class group", "Class group"]
+    assert [row["chat_name"] for row in first.analyses] == [
+        "Class group",
+        "Class group",
+    ]
 
     second = await service.list_activity(
-        session_id=session_id, chat_name="class", limit=2, cursor=first.next_cursor,
-        date_from=NOW - timedelta(hours=4), date_to=NOW + timedelta(minutes=4),
+        session_id=session_id,
+        chat_name="class",
+        limit=2,
+        cursor=first.next_cursor,
+        date_from=NOW - timedelta(hours=4),
+        date_to=NOW + timedelta(minutes=4),
     )
     assert second is not None
     assert len(second.analyses) == 2
@@ -272,7 +302,9 @@ async def test_activity_filters_and_cursor_are_scoped_to_linked_children() -> No
     assert response.summary["unknown"] == 1
     assert len(response.analyses) == 1
     assert response.next_cursor is None
-    unauthorized = await service.list_activity(session_id=session_id, child_user_id="other")
+    unauthorized = await service.list_activity(
+        session_id=session_id, child_user_id="other"
+    )
     assert unauthorized is not None and unauthorized.analyses == ()
 
 
@@ -289,7 +321,9 @@ async def test_activity_keeps_all_child_options_when_one_child_is_selected() -> 
     await service._assessments.save(second)
 
     selected = await service.list_activity(session_id=session_id, child_user_id="child")
-    switched = await service.list_activity(session_id=session_id, child_user_id="child-2")
+    switched = await service.list_activity(
+        session_id=session_id, child_user_id="child-2"
+    )
 
     assert selected is not None and switched is not None
     assert [child["id"] for child in selected.children] == ["child", "child-2"]
@@ -301,7 +335,9 @@ async def test_activity_keeps_all_child_options_when_one_child_is_selected() -> 
 async def test_detail_and_context_report_exact_verified_content() -> None:
     service, session_id, _ = await setup()
 
-    uncertain_detail = await service.get_analysis(session_id=session_id, assessment_id="a3")
+    uncertain_detail = await service.get_analysis(
+        session_id=session_id, assessment_id="a3"
+    )
     assert uncertain_detail is not None
     assert uncertain_detail["uncertainty"] == {
         "kind": "empty_context",
@@ -322,11 +358,17 @@ async def test_activity_cursor_and_invalid_or_expired_queries() -> None:
     service, session_id, _ = await setup()
     response = await service.list_activity(session_id=session_id, limit=1)
     assert response is not None and response.next_cursor is not None
-    next_page = await service.list_activity(session_id=session_id, limit=1, cursor=response.next_cursor)
+    next_page = await service.list_activity(
+        session_id=session_id, limit=1, cursor=response.next_cursor
+    )
     assert next_page is not None and next_page.analyses[0]["id"] == "a2"
-    assert await service.list_activity(session_id=session_id, decision="bad") is not None
+    assert (
+        await service.list_activity(session_id=session_id, decision="bad") is not None
+    )
     assert await service.list_activity(session_id="expired") is None
-    equal_bounds = await service.list_activity(session_id=session_id, date_from=NOW, date_to=NOW)
+    equal_bounds = await service.list_activity(
+        session_id=session_id, date_from=NOW, date_to=NOW
+    )
     assert equal_bounds is not None and equal_bounds.analyses[0]["id"] == "a1"
     assert await service.get_analysis(session_id="expired", assessment_id="a1") is None
     assert await service.get_context(session_id="expired", assessment_id="a1") is None
@@ -336,19 +378,25 @@ async def test_legacy_context_is_best_effort_and_missing_assessment_is_hidden() 
     service, session_id, _ = await setup()
 
     context = await service.get_context(session_id=session_id, assessment_id="a2")
-    missing = await service.get_analysis(session_id=session_id, assessment_id="not-found")
+    missing = await service.get_analysis(
+        session_id=session_id, assessment_id="not-found"
+    )
 
     assert context is not None
     assert context["trust"] == "best-effort reconstruction, historical"
     assert missing is None
     other = replace(assessment("other", decision=True), child_user_id="other")
     await service._assessments.save(other)
-    assert await service.get_context(session_id=session_id, assessment_id="other") is None
+    assert (
+        await service.get_context(session_id=session_id, assessment_id="other") is None
+    )
 
     historical = assessment("legacy", decision=None, input_ids=(), input_hash=None)
     historical = replace(historical, window_start=None, window_end=None)
     await service._assessments.save(historical)
-    empty_context = await service.get_context(session_id=session_id, assessment_id="legacy")
+    empty_context = await service.get_context(
+        session_id=session_id, assessment_id="legacy"
+    )
     assert empty_context is not None and empty_context["messages"] == []
 
 
@@ -366,20 +414,30 @@ async def test_context_detects_changed_and_missing_messages() -> None:
 async def test_uncertainty_view_distinguishes_semantic_and_operational_nulls() -> None:
     base = assessment("uncertain", decision=None, input_ids=("m1",))
 
-    assert _uncertainty_view(replace(base, diagnostics={"semantic_uncertainty": True})) == {
+    assert _uncertainty_view(
+        replace(base, diagnostics={"semantic_uncertainty": True})
+    ) == {
         "kind": "semantic",
         "label": "Semantic uncertainty",
     }
-    assert _uncertainty_view(replace(base, diagnostics={"incomplete_media_evidence": True})) == {
+    assert _uncertainty_view(
+        replace(base, diagnostics={"incomplete_media_evidence": True})
+    ) == {
         "kind": "incomplete_media",
         "label": "Operational · incomplete media",
     }
-    assert _uncertainty_view(
-        replace(
-            base,
-            diagnostics={"incomplete_media_evidence": True, "semantic_uncertainty": True},
-        )
-    )["kind"] == "incomplete_media"
+    assert (
+        _uncertainty_view(
+            replace(
+                base,
+                diagnostics={
+                    "incomplete_media_evidence": True,
+                    "semantic_uncertainty": True,
+                },
+            )
+        )["kind"]
+        == "incomplete_media"
+    )
     assert _uncertainty_view(replace(base, input_message_ids=())) == {
         "kind": "empty_context",
         "label": "Operational · empty context",
@@ -392,7 +450,10 @@ async def test_uncertainty_view_distinguishes_semantic_and_operational_nulls() -
         "kind": "operational",
         "label": "Operational uncertainty",
     }
-    assert _uncertainty_view(assessment("positive", decision=True, input_ids=("m1",))) is None
+    assert (
+        _uncertainty_view(assessment("positive", decision=True, input_ids=("m1",)))
+        is None
+    )
 
 
 async def test_delivery_labels_and_helper_projections() -> None:
@@ -407,9 +468,21 @@ async def test_delivery_labels_and_helper_projections() -> None:
         error=None,
     )
     for status, reason, label in (
-        (ParentAttentionOutcomeStatus.NOT_SENT, "pending_evaluation", "Pending evaluation"),
-        (ParentAttentionOutcomeStatus.NOT_SENT, "already_notified", "Skipped · already notified"),
-        (ParentAttentionOutcomeStatus.NOT_SENT, "not_parent_attention", "Not applicable"),
+        (
+            ParentAttentionOutcomeStatus.NOT_SENT,
+            "pending_evaluation",
+            "Pending evaluation",
+        ),
+        (
+            ParentAttentionOutcomeStatus.NOT_SENT,
+            "already_notified",
+            "Skipped · already notified",
+        ),
+        (
+            ParentAttentionOutcomeStatus.NOT_SENT,
+            "not_parent_attention",
+            "Not applicable",
+        ),
         (ParentAttentionOutcomeStatus.NOT_SENT, "disabled", "Skipped"),
         (ParentAttentionOutcomeStatus.SCHEDULED, "scheduled", "Scheduled"),
         (ParentAttentionOutcomeStatus.SENT, "provider_confirmed", "Sent"),

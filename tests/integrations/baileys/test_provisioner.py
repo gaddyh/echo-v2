@@ -68,11 +68,14 @@ async def test_create_uses_opaque_id_and_empty_credentials():
 async def test_status_and_qr_are_normalized():
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/status"):
-            return httpx.Response(200, json={
-                "status": "connected",
-                "provider_raw_status": "open",
-                "account_phone_number": "0546610654",
-            })
+            return httpx.Response(
+                200,
+                json={
+                    "status": "connected",
+                    "provider_raw_status": "open",
+                    "account_phone_number": "0546610654",
+                },
+            )
         return httpx.Response(200, json={"outcome": "qr_ready", "image_base64": "abc"})
 
     client = BaileysClient(
@@ -109,16 +112,22 @@ async def test_unknown_status_maps_to_unknown(raw):
 
 
 async def test_empty_qr_is_a_timeout_and_lifecycle_calls_delegate():
-    responses = iter([
-        {"outcome": "qr_ready"},
-        {},
-        {},
-    ])
+    responses = iter(
+        [
+            {"outcome": "qr_ready"},
+            {},
+            {},
+        ]
+    )
     client = BaileysClient(
         BaileysSettings("http://connector", "secret"),
         httpx.AsyncClient(
             transport=httpx.MockTransport(
-                lambda request: httpx.Response(204) if request.method == "POST" else httpx.Response(200, json=next(responses))
+                lambda request: (
+                    httpx.Response(204)
+                    if request.method == "POST"
+                    else httpx.Response(200, json=next(responses))
+                )
             )
         ),
     )
@@ -131,11 +140,13 @@ async def test_empty_qr_is_a_timeout_and_lifecycle_calls_delegate():
 
 
 async def test_pairing_outcomes_are_normalized():
-    responses = iter([
-        {"outcome": "already_authorized"},
-        {"outcome": "preparing"},
-        {"outcome": "timeout", "message": "not yet"},
-    ])
+    responses = iter(
+        [
+            {"outcome": "already_authorized"},
+            {"outcome": "preparing"},
+            {"outcome": "timeout", "message": "not yet"},
+        ]
+    )
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=next(responses))
@@ -146,7 +157,9 @@ async def test_pairing_outcomes_are_normalized():
     )
     provisioner = BaileysProvisioner(client)
     ref = ConnectionRef("baileys", "c1")
-    assert (await provisioner.get_pairing_qr(ref)).outcome is PairingOutcome.ALREADY_AUTHORIZED
+    assert (
+        await provisioner.get_pairing_qr(ref)
+    ).outcome is PairingOutcome.ALREADY_AUTHORIZED
     assert (await provisioner.get_pairing_qr(ref)).outcome is PairingOutcome.TIMEOUT
     await client.aclose()
 

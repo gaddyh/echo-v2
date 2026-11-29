@@ -294,7 +294,9 @@ async def test_view_details_excludes_acknowledged():
 
     # Acknowledge the item.
     await active_repo.acknowledge(
-        user_id=USER_ID, chat_id=CHAT_ID, acknowledged_at=NOW,
+        user_id=USER_ID,
+        chat_id=CHAT_ID,
+        acknowledged_at=NOW,
     )
 
     event = _make_event(
@@ -317,7 +319,9 @@ async def test_view_details_excludes_snoozed():
 
     future = datetime.now(timezone.utc) + timedelta(hours=10)
     await active_repo.snooze(
-        user_id=USER_ID, chat_id=CHAT_ID, snoozed_until=future,
+        user_id=USER_ID,
+        chat_id=CHAT_ID,
+        snoozed_until=future,
     )
 
     event = _make_event(
@@ -414,7 +418,8 @@ async def test_whatsapp_cards_and_mini_app_return_same_actionable_ids():
     await _setup_chat_state(handler, "c@c.us", version=1)
     id_c = await _setup_active(active_repo, chat_id="c@c.us", result_id="rc")
     await handler._mute_repo.mute_permanent(
-        user_id=USER_ID, chat_id="c@c.us",
+        user_id=USER_ID,
+        chat_id="c@c.us",
     )
     # D — stale (activity_version mismatch, should be excluded)
     await _setup_chat_state(handler, "d@c.us", version=5)
@@ -724,7 +729,8 @@ async def test_dismiss_not_interested_duplicate():
 
     # Duplicate click did not increment the counter twice.
     clicks = await action_service._click_repo.get(
-        user_id=USER_ID, chat_id=CHAT_ID,
+        user_id=USER_ID,
+        chat_id=CHAT_ID,
     )
     assert clicks is not None
     assert clicks.click_count == 1
@@ -780,7 +786,9 @@ async def test_dismiss_not_interested_escalation():
     assert mute is not None
     assert mute.permanent is False
     delta3 = mute.muted_until - before  # type: ignore[operator]
-    assert timedelta(days=6, hours=23, minutes=58) < delta3 < timedelta(days=7, minutes=2)
+    assert (
+        timedelta(days=6, hours=23, minutes=58) < delta3 < timedelta(days=7, minutes=2)
+    )
 
     # Click 4 → permanent mute.
     await _click_not_interested(handler, active_repo, event_id="ni-4")
@@ -824,10 +832,14 @@ async def test_done_resets_clicks():
     """done (web) resets the not-interested counter."""
     _, action_service, _, active_repo, _ = _make_handler()
     await action_service._click_repo.increment(
-        user_id=USER_ID, chat_id=CHAT_ID, now=NOW,
+        user_id=USER_ID,
+        chat_id=CHAT_ID,
+        now=NOW,
     )
     await action_service._click_repo.increment(
-        user_id=USER_ID, chat_id=CHAT_ID, now=NOW,
+        user_id=USER_ID,
+        chat_id=CHAT_ID,
+        now=NOW,
     )
     clicks = await action_service._click_repo.get(user_id=USER_ID, chat_id=CHAT_ID)
     assert clicks is not None
@@ -1048,13 +1060,17 @@ async def test_service_handled_duplicate():
     active_id = await _setup_active(active_repo)
 
     o1 = await action_service.handled(
-        user_id=USER_ID, active_id=active_id, target_version=1,
+        user_id=USER_ID,
+        active_id=active_id,
+        target_version=1,
         provider_message_id="evt-dup",
     )
     assert o1 == HandlingOutcome.APPLIED
 
     o2 = await action_service.handled(
-        user_id=USER_ID, active_id=active_id, target_version=1,
+        user_id=USER_ID,
+        active_id=active_id,
+        target_version=1,
         provider_message_id="evt-dup",
     )
     assert o2 == HandlingOutcome.DUPLICATE
@@ -1065,13 +1081,17 @@ async def test_service_snooze_duplicate():
     active_id = await _setup_active(active_repo)
 
     o1 = await action_service.snooze(
-        user_id=USER_ID, active_id=active_id, target_version=1,
+        user_id=USER_ID,
+        active_id=active_id,
+        target_version=1,
         provider_message_id="evt-dup",
     )
     assert o1 == HandlingOutcome.APPLIED
 
     o2 = await action_service.snooze(
-        user_id=USER_ID, active_id=active_id, target_version=1,
+        user_id=USER_ID,
+        active_id=active_id,
+        target_version=1,
         provider_message_id="evt-dup",
     )
     assert o2 == HandlingOutcome.DUPLICATE
@@ -1082,13 +1102,17 @@ async def test_service_dismiss_not_waiting_duplicate():
     active_id = await _setup_active(active_repo)
 
     o1 = await action_service.dismiss_not_waiting(
-        user_id=USER_ID, active_id=active_id, target_version=1,
+        user_id=USER_ID,
+        active_id=active_id,
+        target_version=1,
         provider_message_id="evt-dup",
     )
     assert o1 == HandlingOutcome.APPLIED
 
     o2 = await action_service.dismiss_not_waiting(
-        user_id=USER_ID, active_id=active_id, target_version=1,
+        user_id=USER_ID,
+        active_id=active_id,
+        target_version=1,
         provider_message_id="evt-dup",
     )
     assert o2 == HandlingOutcome.DUPLICATE
@@ -1099,13 +1123,17 @@ async def test_service_dismiss_not_interested_duplicate():
     active_id = await _setup_active(active_repo)
 
     o1 = await action_service.dismiss_not_interested(
-        user_id=USER_ID, active_id=active_id, target_version=1,
+        user_id=USER_ID,
+        active_id=active_id,
+        target_version=1,
         provider_message_id="evt-dup",
     )
     assert o1 == HandlingOutcome.APPLIED
 
     o2 = await action_service.dismiss_not_interested(
-        user_id=USER_ID, active_id=active_id, target_version=1,
+        user_id=USER_ID,
+        active_id=active_id,
+        target_version=1,
         provider_message_id="evt-dup",
     )
     assert o2 == HandlingOutcome.DUPLICATE
@@ -1296,19 +1324,27 @@ async def test_upsert_resets_acknowledged_at():
     """Upsert on existing active row resets acknowledged_at to None."""
     active_repo = InMemoryWaitingForMeActiveRepository()
     await active_repo.upsert(
-        user_id=USER_ID, chat_id=CHAT_ID,
-        target_version=1, result_id="r1", waiting_since=NOW,
+        user_id=USER_ID,
+        chat_id=CHAT_ID,
+        target_version=1,
+        result_id="r1",
+        waiting_since=NOW,
     )
     await active_repo.acknowledge(
-        user_id=USER_ID, chat_id=CHAT_ID, acknowledged_at=NOW,
+        user_id=USER_ID,
+        chat_id=CHAT_ID,
+        acknowledged_at=NOW,
     )
     active = await active_repo.get(user_id=USER_ID, chat_id=CHAT_ID)
     assert active.acknowledged_at is not None
 
     # Upsert with new version → resets acknowledged_at.
     await active_repo.upsert(
-        user_id=USER_ID, chat_id=CHAT_ID,
-        target_version=2, result_id="r2", waiting_since=NOW,
+        user_id=USER_ID,
+        chat_id=CHAT_ID,
+        target_version=2,
+        result_id="r2",
+        waiting_since=NOW,
     )
     active = await active_repo.get(user_id=USER_ID, chat_id=CHAT_ID)
     assert active.acknowledged_at is None
@@ -1322,8 +1358,11 @@ async def test_apply_if_version_success():
     """apply_if_version updates when version matches."""
     active_repo = InMemoryWaitingForMeActiveRepository()
     active_id = await active_repo.upsert(
-        user_id=USER_ID, chat_id=CHAT_ID,
-        target_version=1, result_id="r1", waiting_since=NOW,
+        user_id=USER_ID,
+        chat_id=CHAT_ID,
+        target_version=1,
+        result_id="r1",
+        waiting_since=NOW,
     )
     now = datetime.now(timezone.utc)
     changed = await active_repo.apply_if_version(
@@ -1341,8 +1380,11 @@ async def test_apply_if_version_stale():
     """apply_if_version returns False when version doesn't match."""
     active_repo = InMemoryWaitingForMeActiveRepository()
     active_id = await active_repo.upsert(
-        user_id=USER_ID, chat_id=CHAT_ID,
-        target_version=2, result_id="r1", waiting_since=NOW,
+        user_id=USER_ID,
+        chat_id=CHAT_ID,
+        target_version=2,
+        result_id="r1",
+        waiting_since=NOW,
     )
     now = datetime.now(timezone.utc)
     changed = await active_repo.apply_if_version(
@@ -1371,8 +1413,11 @@ async def test_get_by_id():
     """get_by_id returns the active item by surrogate id."""
     active_repo = InMemoryWaitingForMeActiveRepository()
     active_id = await active_repo.upsert(
-        user_id=USER_ID, chat_id=CHAT_ID,
-        target_version=1, result_id="r1", waiting_since=NOW,
+        user_id=USER_ID,
+        chat_id=CHAT_ID,
+        target_version=1,
+        result_id="r1",
+        waiting_since=NOW,
     )
     active = await active_repo.get_by_id(active_id)
     assert active is not None
@@ -1470,7 +1515,9 @@ async def test_mute_repo_temporary_expired_cleanup():
     mute_repo = InMemoryChatMuteRepository()
     past = datetime.now(timezone.utc) - timedelta(hours=1)
     await mute_repo.mute_temporary(
-        user_id=USER_ID, chat_id=CHAT_ID, muted_until=past,
+        user_id=USER_ID,
+        chat_id=CHAT_ID,
+        muted_until=past,
     )
     # is_muted should clean up and return False.
     now = datetime.now(timezone.utc)
@@ -1727,7 +1774,8 @@ async def test_digest_request_skips_stale_acknowledged_snoozed_muted():
     await _setup_active(active_repo, chat_id="ack@c.us")
     await _setup_chat_state(handler, "ack@c.us", version=1)
     await active_repo.acknowledge(
-        user_id=USER_ID, chat_id="ack@c.us",
+        user_id=USER_ID,
+        chat_id="ack@c.us",
         acknowledged_at=datetime.now(timezone.utc),
     )
 
@@ -1736,7 +1784,9 @@ async def test_digest_request_skips_stale_acknowledged_snoozed_muted():
     await _setup_chat_state(handler, "snz@c.us", version=1)
     future = datetime.now(timezone.utc) + timedelta(hours=1)
     await active_repo.snooze(
-        user_id=USER_ID, chat_id="snz@c.us", snoozed_until=future,
+        user_id=USER_ID,
+        chat_id="snz@c.us",
+        snoozed_until=future,
     )
 
     # Muted: mute repo has a mute for this chat.
@@ -1850,9 +1900,7 @@ def _patch_annotation_infra(
     """
     monkeypatch.setenv("OBSERVABILITY_HASH_KEY", "test-key-12345")
     fake_client = _FakeTracingClient()
-    monkeypatch.setattr(
-        "echo_v2.services.feedback_service.tracing_client", fake_client
-    )
+    monkeypatch.setattr("echo_v2.services.feedback_service.tracing_client", fake_client)
 
     trace_kwargs: dict[str, Any] = {}
 
@@ -1909,7 +1957,8 @@ def _patch_scheduler_to_track_tasks(
         tasks.append(
             asyncio.create_task(
                 action_service._enqueue_user_annotation(
-                    result_id=result_id, user_id=user_id,
+                    result_id=result_id,
+                    user_id=user_id,
                 )
             )
         )
@@ -1934,7 +1983,8 @@ async def test_dismiss_not_waiting_enqueues_annotation(monkeypatch):
 
     # Patch annotation infra.
     fake_client, trace_kwargs = _patch_annotation_infra(
-        action_service, monkeypatch,
+        action_service,
+        monkeypatch,
     )
     tasks = _patch_scheduler_to_track_tasks(action_service)
 
@@ -2043,7 +2093,8 @@ async def test_dismiss_with_reason_detected_incorrectly_enqueues_annotation(
     active_id = await _setup_active(active_repo, result_id=RESULT_ID)
 
     fake_client, trace_kwargs = _patch_annotation_infra(
-        action_service, monkeypatch,
+        action_service,
+        monkeypatch,
     )
     tasks = _patch_scheduler_to_track_tasks(action_service)
 
@@ -2109,9 +2160,7 @@ async def test_enqueue_polls_until_run_queryable(monkeypatch):
 
     # Patch tracing client with a fake items recorder.
     fake_client = _FakeTracingClient()
-    monkeypatch.setattr(
-        "echo_v2.services.feedback_service.tracing_client", fake_client
-    )
+    monkeypatch.setattr("echo_v2.services.feedback_service.tracing_client", fake_client)
 
     async def _fake_trace(**kwargs: Any) -> tuple[str | None, str | None]:
         return ("run-poll", "2026-09-19T10:00:00+00:00")
@@ -2199,11 +2248,13 @@ async def test_snooze_reminder_validator_active_deleted():
     active_repo = MagicMock()
     active_repo.get_by_id = AsyncMock(return_value=None)
     validator = make_snooze_reminder_validator(active_repo)
-    result = await validator({
-        "active_id": "a1",
-        "target_version": 1,
-        "expected_snoozed_until": "2026-01-01T00:00:00+00:00",
-    })
+    result = await validator(
+        {
+            "active_id": "a1",
+            "target_version": 1,
+            "expected_snoozed_until": "2026-01-01T00:00:00+00:00",
+        }
+    )
     assert result is False
 
 
@@ -2215,11 +2266,13 @@ async def test_snooze_reminder_validator_version_mismatch():
     active_repo = MagicMock()
     active_repo.get_by_id = AsyncMock(return_value=active)
     validator = make_snooze_reminder_validator(active_repo)
-    result = await validator({
-        "active_id": "a1",
-        "target_version": 1,
-        "expected_snoozed_until": "2026-01-01T00:00:00+00:00",
-    })
+    result = await validator(
+        {
+            "active_id": "a1",
+            "target_version": 1,
+            "expected_snoozed_until": "2026-01-01T00:00:00+00:00",
+        }
+    )
     assert result is False
 
 
@@ -2231,11 +2284,13 @@ async def test_snooze_reminder_validator_no_snoozed_until():
     active_repo = MagicMock()
     active_repo.get_by_id = AsyncMock(return_value=active)
     validator = make_snooze_reminder_validator(active_repo)
-    result = await validator({
-        "active_id": "a1",
-        "target_version": 1,
-        "expected_snoozed_until": "2026-01-01T00:00:00+00:00",
-    })
+    result = await validator(
+        {
+            "active_id": "a1",
+            "target_version": 1,
+            "expected_snoozed_until": "2026-01-01T00:00:00+00:00",
+        }
+    )
     assert result is False
 
 
@@ -2247,11 +2302,13 @@ async def test_snooze_reminder_validator_snoozed_until_mismatch():
     active_repo = MagicMock()
     active_repo.get_by_id = AsyncMock(return_value=active)
     validator = make_snooze_reminder_validator(active_repo)
-    result = await validator({
-        "active_id": "a1",
-        "target_version": 1,
-        "expected_snoozed_until": "2026-01-01T00:00:00+00:00",
-    })
+    result = await validator(
+        {
+            "active_id": "a1",
+            "target_version": 1,
+            "expected_snoozed_until": "2026-01-01T00:00:00+00:00",
+        }
+    )
     assert result is False
 
 
@@ -2264,11 +2321,13 @@ async def test_snooze_reminder_validator_all_match():
     active_repo = MagicMock()
     active_repo.get_by_id = AsyncMock(return_value=active)
     validator = make_snooze_reminder_validator(active_repo)
-    result = await validator({
-        "active_id": "a1",
-        "target_version": 1,
-        "expected_snoozed_until": snoozed.isoformat(),
-    })
+    result = await validator(
+        {
+            "active_id": "a1",
+            "target_version": 1,
+            "expected_snoozed_until": snoozed.isoformat(),
+        }
+    )
     assert result is True
 
 
@@ -2284,7 +2343,8 @@ async def test_apply_not_interested_snooze_no_click_repo():
         click_repo=None,
     )
     await action_service._apply_not_interested_snooze(
-        user_id=USER_ID, chat_id=CHAT_ID,
+        user_id=USER_ID,
+        chat_id=CHAT_ID,
     )
 
 
@@ -2297,7 +2357,8 @@ async def test_reset_not_interested_clicks_no_click_repo():
         click_repo=None,
     )
     await action_service._reset_not_interested_clicks(
-        user_id=USER_ID, chat_id=CHAT_ID,
+        user_id=USER_ID,
+        chat_id=CHAT_ID,
     )
 
 
@@ -2309,7 +2370,8 @@ async def test_handled_no_feedback_repo():
     active_repo = InMemoryWaitingForMeActiveRepository()
     mute_repo = InMemoryChatMuteRepository()
     action_repo = InMemoryWaitingForMeActionRepository(
-        active_repo=active_repo, mute_repo=mute_repo,
+        active_repo=active_repo,
+        mute_repo=mute_repo,
     )
     click_repo = InMemoryChatNotInterestedClickRepository()
     action_service = WaitingForMeActionService(
@@ -2699,7 +2761,8 @@ async def test_dismiss_not_waiting_no_feedback_repo():
     active_repo = InMemoryWaitingForMeActiveRepository()
     mute_repo = InMemoryChatMuteRepository()
     action_repo = InMemoryWaitingForMeActionRepository(
-        active_repo=active_repo, mute_repo=mute_repo,
+        active_repo=active_repo,
+        mute_repo=mute_repo,
     )
     action_service = WaitingForMeActionService(
         active_repo=active_repo,
@@ -2930,11 +2993,10 @@ async def test_enqueue_user_annotation_result_none(monkeypatch):
         result_repo=result_repo,
     )
     fake_client = _FakeTracingClient()
-    monkeypatch.setattr(
-        "echo_v2.services.feedback_service.tracing_client", fake_client
-    )
+    monkeypatch.setattr("echo_v2.services.feedback_service.tracing_client", fake_client)
     await action_service._enqueue_user_annotation(
-        result_id="missing", user_id=USER_ID,
+        result_id="missing",
+        user_id=USER_ID,
     )
     assert len(fake_client.annotation_queues.items.calls) == 0
 
@@ -2954,11 +3016,10 @@ async def test_enqueue_user_annotation_no_snapshot(monkeypatch):
         result_repo=result_repo,
     )
     fake_client = _FakeTracingClient()
-    monkeypatch.setattr(
-        "echo_v2.services.feedback_service.tracing_client", fake_client
-    )
+    monkeypatch.setattr("echo_v2.services.feedback_service.tracing_client", fake_client)
     await action_service._enqueue_user_annotation(
-        result_id="r1", user_id=USER_ID,
+        result_id="r1",
+        user_id=USER_ID,
     )
     assert len(fake_client.annotation_queues.items.calls) == 0
 
@@ -2978,11 +3039,10 @@ async def test_enqueue_user_annotation_empty_messages(monkeypatch):
         result_repo=result_repo,
     )
     fake_client = _FakeTracingClient()
-    monkeypatch.setattr(
-        "echo_v2.services.feedback_service.tracing_client", fake_client
-    )
+    monkeypatch.setattr("echo_v2.services.feedback_service.tracing_client", fake_client)
     await action_service._enqueue_user_annotation(
-        result_id="r1", user_id=USER_ID,
+        result_id="r1",
+        user_id=USER_ID,
     )
     assert len(fake_client.annotation_queues.items.calls) == 0
 
@@ -3016,11 +3076,10 @@ async def test_enqueue_user_annotation_run_id_none(monkeypatch):
 
     action_service._trace_user_false_positive = _fake_trace  # type: ignore[method-assign]
     fake_client = _FakeTracingClient()
-    monkeypatch.setattr(
-        "echo_v2.services.feedback_service.tracing_client", fake_client
-    )
+    monkeypatch.setattr("echo_v2.services.feedback_service.tracing_client", fake_client)
     await action_service._enqueue_user_annotation(
-        result_id="r1", user_id=USER_ID,
+        result_id="r1",
+        user_id=USER_ID,
     )
     assert len(fake_client.annotation_queues.items.calls) == 0
 
@@ -3038,11 +3097,10 @@ async def test_enqueue_user_annotation_exception(monkeypatch):
         result_repo=result_repo,
     )
     fake_client = _FakeTracingClient()
-    monkeypatch.setattr(
-        "echo_v2.services.feedback_service.tracing_client", fake_client
-    )
+    monkeypatch.setattr("echo_v2.services.feedback_service.tracing_client", fake_client)
     await action_service._enqueue_user_annotation(
-        result_id="r1", user_id=USER_ID,
+        result_id="r1",
+        user_id=USER_ID,
     )
     assert len(fake_client.annotation_queues.items.calls) == 0
 
@@ -3054,9 +3112,7 @@ async def test_enqueue_with_retry_success(monkeypatch):
     """_enqueue_with_retry enqueues when run is immediately queryable."""
     monkeypatch.setenv("OBSERVABILITY_HASH_KEY", "test-key")
     fake_client = _FakeTracingClient()
-    monkeypatch.setattr(
-        "echo_v2.services.feedback_service.tracing_client", fake_client
-    )
+    monkeypatch.setattr("echo_v2.services.feedback_service.tracing_client", fake_client)
     action_service = WaitingForMeActionService(
         active_repo=MagicMock(),
         action_repo=MagicMock(),
@@ -3086,9 +3142,7 @@ async def test_enqueue_with_retry_timeout(monkeypatch):
     """_enqueue_with_retry gives up after max_wait when run never queryable."""
     monkeypatch.setenv("OBSERVABILITY_HASH_KEY", "test-key")
     fake_client = _FakeTracingClient()
-    monkeypatch.setattr(
-        "echo_v2.services.feedback_service.tracing_client", fake_client
-    )
+    monkeypatch.setattr("echo_v2.services.feedback_service.tracing_client", fake_client)
     action_service = WaitingForMeActionService(
         active_repo=MagicMock(),
         action_repo=MagicMock(),
@@ -3115,9 +3169,7 @@ async def test_enqueue_with_retry_polls_then_succeeds(monkeypatch):
     """_enqueue_with_retry polls multiple times before succeeding."""
     monkeypatch.setenv("OBSERVABILITY_HASH_KEY", "test-key")
     fake_client = _FakeTracingClient()
-    monkeypatch.setattr(
-        "echo_v2.services.feedback_service.tracing_client", fake_client
-    )
+    monkeypatch.setattr("echo_v2.services.feedback_service.tracing_client", fake_client)
     action_service = WaitingForMeActionService(
         active_repo=MagicMock(),
         action_repo=MagicMock(),
@@ -3185,9 +3237,7 @@ async def test_enqueue_with_retry_default_checker_success(monkeypatch):
     monkeypatch.setenv("LANGSMITH_PROJECT_ID", "proj-1")
 
     fake_client = _FakeTracingClient()
-    monkeypatch.setattr(
-        "echo_v2.services.feedback_service.tracing_client", fake_client
-    )
+    monkeypatch.setattr("echo_v2.services.feedback_service.tracing_client", fake_client)
 
     class _FakePaginatorWithItem:
         def __init__(self) -> None:
@@ -3231,9 +3281,7 @@ async def test_enqueue_with_retry_default_checker_exception(monkeypatch):
     monkeypatch.setenv("LANGSMITH_PROJECT_ID", "proj-1")
 
     fake_client = _FakeTracingClient()
-    monkeypatch.setattr(
-        "echo_v2.services.feedback_service.tracing_client", fake_client
-    )
+    monkeypatch.setattr("echo_v2.services.feedback_service.tracing_client", fake_client)
 
     mock_ls_client = MagicMock()
     mock_ls_client.runs.query = AsyncMock(side_effect=RuntimeError("network error"))
@@ -3265,9 +3313,7 @@ async def test_enqueue_with_retry_default_checker_empty_paginator(monkeypatch):
     monkeypatch.setenv("LANGSMITH_PROJECT_ID", "proj-1")
 
     fake_client = _FakeTracingClient()
-    monkeypatch.setattr(
-        "echo_v2.services.feedback_service.tracing_client", fake_client
-    )
+    monkeypatch.setattr("echo_v2.services.feedback_service.tracing_client", fake_client)
 
     class _EmptyPaginator:
         def __aiter__(self):

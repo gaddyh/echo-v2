@@ -73,7 +73,8 @@ def upgrade() -> None:
         ),
         sa.PrimaryKeyConstraint("id", name=op.f("green_instance_pool_pkey")),
         sa.UniqueConstraint(
-            "provider_connection_id", name="uq_green_pool_provider_id",
+            "provider_connection_id",
+            name="uq_green_pool_provider_id",
         ),
         sa.CheckConstraint(
             "state IN ('creating', 'available', 'claimed', 'failed')",

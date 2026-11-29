@@ -75,7 +75,7 @@ class LLMTimeParser:
         "- The output must be in the future relative to now_utc.\n"
         "- If the expression refers to a time today that has already passed, "
         "interpret it as tomorrow.\n"
-        "- Return ONLY a JSON object: {\"utc_datetime\": \"<ISO 8601 UTC>\"}\n"
+        '- Return ONLY a JSON object: {"utc_datetime": "<ISO 8601 UTC>"}\n'
         "- The datetime must end with 'Z' or '+00:00' to indicate UTC.\n"
         "- Do not include any explanation, only the JSON object.\n"
     )
@@ -214,9 +214,7 @@ class CombinedTimeParser:
             )
 
         _logger.info("regex parser failed, falling back to LLM")
-        return await self._llm.parse(
-            text, user_timezone=user_timezone, now_utc=now_utc
-        )
+        return await self._llm.parse(text, user_timezone=user_timezone, now_utc=now_utc)
 
 
 def _parse_llm_output(raw: str, now: datetime) -> datetime:

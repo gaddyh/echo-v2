@@ -64,7 +64,9 @@ async def _count_status_since(
 ) -> int:
     """Count scheduled_actions with given status updated since ``since``."""
     result = await session.execute(
-        select(func.count()).select_from(ScheduledActionRow).where(
+        select(func.count())
+        .select_from(ScheduledActionRow)
+        .where(
             ScheduledActionRow.status == status,
             ScheduledActionRow.updated_at >= since,
         )
@@ -85,7 +87,9 @@ async def _count_overdue_chats(
     """
     threshold = now - timedelta(minutes=grace_minutes)
     result = await session.execute(
-        select(func.count()).select_from(ChatRow).where(
+        select(func.count())
+        .select_from(ChatRow)
+        .where(
             ChatRow.next_analysis_at.is_not(None),
             ChatRow.next_analysis_at <= threshold,
             ChatRow.activity_version > ChatRow.last_processed_version,
@@ -224,7 +228,9 @@ class AlertChecker:
                         if elapsed < self._cooldown:
                             _logger.debug(
                                 "alert suppressed (cooldown %.0fs/%.0fs): %d rules",
-                                elapsed, self._cooldown, len(triggered),
+                                elapsed,
+                                self._cooldown,
+                                len(triggered),
                             )
                         else:
                             await self._send_summary(triggered, now)

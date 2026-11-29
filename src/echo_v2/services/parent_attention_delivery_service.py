@@ -43,7 +43,9 @@ class SchedulingCreator(Protocol):
 
 
 class ExposurePrecedence(Protocol):
-    async def cancel_overlapping_security(self, assessment: SafetyAssessment) -> int: ...
+    async def cancel_overlapping_security(
+        self, assessment: SafetyAssessment
+    ) -> int: ...
 
 
 class ParentAttentionDeliveryService:
@@ -81,7 +83,9 @@ class ParentAttentionDeliveryService:
 
         if not self._enabled:
             if not links:
-                outcome = await self._ensure_outcome(assessment, assessment_id, guardian_user_id="")
+                outcome = await self._ensure_outcome(
+                    assessment, assessment_id, guardian_user_id=""
+                )
                 await self._save_outcome(
                     outcome,
                     status=ParentAttentionOutcomeStatus.NOT_SENT,
@@ -101,7 +105,9 @@ class ParentAttentionDeliveryService:
 
         if assessment.parent_should_know is not True:
             if not links:
-                outcome = await self._ensure_outcome(assessment, assessment_id, guardian_user_id="")
+                outcome = await self._ensure_outcome(
+                    assessment, assessment_id, guardian_user_id=""
+                )
                 await self._save_outcome(
                     outcome,
                     status=ParentAttentionOutcomeStatus.NOT_SENT,
@@ -123,7 +129,9 @@ class ParentAttentionDeliveryService:
             await self._exposure_precedence.cancel_overlapping_security(assessment)
 
         if not links:
-            outcome = await self._ensure_outcome(assessment, assessment_id, guardian_user_id="")
+            outcome = await self._ensure_outcome(
+                assessment, assessment_id, guardian_user_id=""
+            )
             await self._save_outcome(
                 outcome,
                 status=ParentAttentionOutcomeStatus.NOT_SENT,
@@ -160,7 +168,12 @@ class ParentAttentionDeliveryService:
         if any_scheduled:
             return "scheduled"
         # Return the most informative non-scheduled result.
-        for priority in ("duplicate_evidence", "no_guardian_phone", "already_scheduled", "already_sent"):
+        for priority in (
+            "duplicate_evidence",
+            "no_guardian_phone",
+            "already_scheduled",
+            "already_sent",
+        ):
             if priority in results:
                 return priority
         return "no_action"
@@ -194,7 +207,9 @@ class ParentAttentionDeliveryService:
             child_user_id=assessment.child_user_id,
             chat_id=assessment.chat_id,
         )
-        current_evidence = set(current.last_delivered_evidence_ids) if current else set()
+        current_evidence = (
+            set(current.last_delivered_evidence_ids) if current else set()
+        )
         new_evidence = set(assessment.evidence_message_ids) - current_evidence
         if current is not None and current.resolved_at is None and not new_evidence:
             await self._save_outcome(
@@ -276,7 +291,9 @@ class ParentAttentionDeliveryService:
     async def mark_evaluation_failed(
         self, *, assessment_id: str, error: str, guardian_user_id: str = ""
     ) -> None:
-        outcome = await self._outcomes.get(assessment_id, guardian_user_id=guardian_user_id)
+        outcome = await self._outcomes.get(
+            assessment_id, guardian_user_id=guardian_user_id
+        )
         if outcome is None:
             return
         await self._outcomes.save(
@@ -332,7 +349,10 @@ class ParentAttentionDeliveryService:
                 )
                 touched += 1
                 continue
-            if action.status in {ScheduledActionStatus.PENDING, ScheduledActionStatus.IN_PROGRESS}:
+            if action.status in {
+                ScheduledActionStatus.PENDING,
+                ScheduledActionStatus.IN_PROGRESS,
+            }:
                 continue
             if action.status is ScheduledActionStatus.SUCCEEDED:
                 provider_message_id = _provider_message_id(action)
@@ -387,7 +407,9 @@ class ParentAttentionDeliveryService:
     async def _ensure_outcome(
         self, assessment: SafetyAssessment, assessment_id: str, *, guardian_user_id: str
     ) -> ParentAttentionDeliveryOutcome:
-        current = await self._outcomes.get(assessment_id, guardian_user_id=guardian_user_id)
+        current = await self._outcomes.get(
+            assessment_id, guardian_user_id=guardian_user_id
+        )
         if current is not None:
             return current
         now = datetime.now(timezone.utc)

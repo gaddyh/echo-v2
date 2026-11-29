@@ -127,7 +127,9 @@ def build_router(
                 if handled:
                     return
 
-            handle_parent_event = getattr(onboarding_service, "handle_parent_event", None)
+            handle_parent_event = getattr(
+                onboarding_service, "handle_parent_event", None
+            )
             if handle_parent_event is not None and await handle_parent_event(event):
                 return
 
@@ -193,9 +195,7 @@ def build_router(
         try:
             await _dispatch(event)
         except Exception:
-            _logger.exception(
-                "webhook dispatch failed for event %s", event.event_id
-            )
+            _logger.exception("webhook dispatch failed for event %s", event.event_id)
             await inbox_store.fail(event.event_id, "dispatch exception")
             raise
         else:

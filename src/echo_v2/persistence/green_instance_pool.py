@@ -189,7 +189,8 @@ class InMemoryGreenInstancePoolRepository(GreenInstancePoolRepository):
             # consistently returns an unusable state (e.g. authorized).
             # They're cleaned up on the next ensure_capacity (startup).
             active = sum(
-                1 for r in self._rows.values()
+                1
+                for r in self._rows.values()
                 if r.state in ("creating", "available", "failed")
             )
             if active >= target_size:
@@ -303,19 +304,22 @@ class InMemoryGreenInstancePoolRepository(GreenInstancePoolRepository):
 
     async def get_creating_with_credentials(self) -> list[PoolRow]:
         return [
-            r for r in self._rows.values()
+            r
+            for r in self._rows.values()
             if r.state == "creating" and r.provider_connection_id is not None
         ]
 
     async def get_creating_without_credentials(self) -> list[PoolRow]:
         return [
-            r for r in self._rows.values()
+            r
+            for r in self._rows.values()
             if r.state == "creating" and r.provider_connection_id is None
         ]
 
     async def get_failed_with_provider_id(self) -> list[PoolRow]:
         return [
-            r for r in self._rows.values()
+            r
+            for r in self._rows.values()
             if r.state == "failed" and r.provider_connection_id is not None
         ]
 
@@ -362,15 +366,18 @@ class PostgresGreenInstancePoolRepository(GreenInstancePoolRepository):
                 await session.execute(
                     select(func.count())
                     .select_from(GreenInstancePoolRow)
-                    .where(GreenInstancePoolRow.state.in_(("creating", "available", "failed")))
+                    .where(
+                        GreenInstancePoolRow.state.in_(
+                            ("creating", "available", "failed")
+                        )
+                    )
                 )
             ).scalar_one()
             if active >= target_size:
                 return None
             row_id = str(uuid.uuid4())
             await session.execute(
-                pg_insert(GreenInstancePoolRow)
-                .values(id=row_id, state="creating")
+                pg_insert(GreenInstancePoolRow).values(id=row_id, state="creating")
             )
             await session.commit()
             return row_id
@@ -489,48 +496,64 @@ class PostgresGreenInstancePoolRepository(GreenInstancePoolRepository):
     async def get_by_state(self, state: str) -> list[PoolRow]:
         async with self._session_factory() as session:
             rows = (
-                await session.execute(
-                    select(GreenInstancePoolRow).where(
-                        GreenInstancePoolRow.state == state
+                (
+                    await session.execute(
+                        select(GreenInstancePoolRow).where(
+                            GreenInstancePoolRow.state == state
+                        )
                     )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return [self._row_to_domain(r) for r in rows]
 
     async def get_creating_with_credentials(self) -> list[PoolRow]:
         async with self._session_factory() as session:
             rows = (
-                await session.execute(
-                    select(GreenInstancePoolRow).where(
-                        GreenInstancePoolRow.state == "creating",
-                        GreenInstancePoolRow.provider_connection_id.is_not(None),
+                (
+                    await session.execute(
+                        select(GreenInstancePoolRow).where(
+                            GreenInstancePoolRow.state == "creating",
+                            GreenInstancePoolRow.provider_connection_id.is_not(None),
+                        )
                     )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return [self._row_to_domain(r) for r in rows]
 
     async def get_creating_without_credentials(self) -> list[PoolRow]:
         async with self._session_factory() as session:
             rows = (
-                await session.execute(
-                    select(GreenInstancePoolRow).where(
-                        GreenInstancePoolRow.state == "creating",
-                        GreenInstancePoolRow.provider_connection_id.is_(None),
+                (
+                    await session.execute(
+                        select(GreenInstancePoolRow).where(
+                            GreenInstancePoolRow.state == "creating",
+                            GreenInstancePoolRow.provider_connection_id.is_(None),
+                        )
                     )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return [self._row_to_domain(r) for r in rows]
 
     async def get_failed_with_provider_id(self) -> list[PoolRow]:
         async with self._session_factory() as session:
             rows = (
-                await session.execute(
-                    select(GreenInstancePoolRow).where(
-                        GreenInstancePoolRow.state == "failed",
-                        GreenInstancePoolRow.provider_connection_id.is_not(None),
+                (
+                    await session.execute(
+                        select(GreenInstancePoolRow).where(
+                            GreenInstancePoolRow.state == "failed",
+                            GreenInstancePoolRow.provider_connection_id.is_not(None),
+                        )
                     )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return [self._row_to_domain(r) for r in rows]
 
     # --- mapping ----------------------------------------------------------
@@ -546,6 +569,8 @@ class PostgresGreenInstancePoolRepository(GreenInstancePoolRepository):
             credentials=credentials,
             webhook_token_hash=row.webhook_token_hash,
             claimed_by_user_id=(
-                str(row.claimed_by_user_id) if row.claimed_by_user_id is not None else None
+                str(row.claimed_by_user_id)
+                if row.claimed_by_user_id is not None
+                else None
             ),
         )

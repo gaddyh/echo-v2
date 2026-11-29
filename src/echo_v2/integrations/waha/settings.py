@@ -41,9 +41,7 @@ def load_waha_settings(
         heartbeat_timeout_seconds=float(
             source.get("WAHA_WORKER_HEARTBEAT_TIMEOUT_SECONDS", "90")
         ),
-        command_lease_seconds=float(
-            source.get("WAHA_COMMAND_LEASE_SECONDS", "120")
-        ),
+        command_lease_seconds=float(source.get("WAHA_COMMAND_LEASE_SECONDS", "120")),
         command_max_attempts=int(source.get("WAHA_COMMAND_MAX_ATTEMPTS", "5")),
         command_poll_limit=int(source.get("WAHA_COMMAND_POLL_LIMIT", "10")),
         qr_ttl_seconds=float(source.get("WAHA_QR_TTL_SECONDS", "120")),

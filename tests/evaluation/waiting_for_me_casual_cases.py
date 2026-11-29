@@ -45,13 +45,11 @@ _UNC = WaitingForMeDecision.UNCERTAIN
 
 
 CASUAL_ALL_CASES: list[EvalCase] = [
-
     # ======================================================================
     # FAMILY 1 — CASUAL SOCIAL GREETING
     # Pure social questions that technically await a reply but should NOT
     # become responsibility items in Echo. Contrast with actionable asks.
     # ======================================================================
-
     EvalCase(
         id="cql-01",
         description="Pure social wellbeing question",
@@ -66,7 +64,6 @@ CASUAL_ALL_CASES: list[EvalCase] = [
         source_group="social_wellbeing",
         split="dev",
     ),
-
     EvalCase(
         id="cql-02",
         description="Social catch-up after a gap",
@@ -80,13 +77,11 @@ CASUAL_ALL_CASES: list[EvalCase] = [
         source_group="social_catchup",
         split="test",
     ),
-
     # ======================================================================
     # FAMILY 2 — STATUS INQUIRY WITHOUT DEPENDENCY
     # A status question about a third party with NO stated dependency on
     # the answer for the other person's action. Borderline but NWM.
     # ======================================================================
-
     EvalCase(
         id="cql-03",
         description="Status check about a third party, no action blocked",
@@ -103,7 +98,6 @@ CASUAL_ALL_CASES: list[EvalCase] = [
         source_group="father_status_check",
         split="dev",
     ),
-
     EvalCase(
         id="cql-04",
         description="Wellbeing inquiry about a child, no action blocked",
@@ -117,13 +111,11 @@ CASUAL_ALL_CASES: list[EvalCase] = [
         source_group="child_status_check",
         split="test",
     ),
-
     # ======================================================================
     # FAMILY 3 — STATUS INQUIRY WITH DEPENDENCY
     # The same status question, but the other person explicitly states
     # their next action depends on the answer. Contrast pair with family 2.
     # ======================================================================
-
     EvalCase(
         id="cql-05",
         description="Status check with explicit decision dependency",
@@ -140,7 +132,6 @@ CASUAL_ALL_CASES: list[EvalCase] = [
         source_group="father_status_decision",
         split="dev",
     ),
-
     EvalCase(
         id="cql-06",
         description="Wellbeing inquiry with a flight-cancellation dependency",
@@ -156,13 +147,11 @@ CASUAL_ALL_CASES: list[EvalCase] = [
         source_group="child_status_flight",
         split="test",
     ),
-
     # ======================================================================
     # FAMILY 4 — ACTIONABLE REQUEST
     # Concrete asks where the other person needs the user to do something.
     # The "definitely responsibility" anchors.
     # ======================================================================
-
     EvalCase(
         id="cql-07",
         description="Concrete request to pick up the girls from school",
@@ -176,7 +165,6 @@ CASUAL_ALL_CASES: list[EvalCase] = [
         source_group="school_pickup_request",
         split="dev",
     ),
-
     EvalCase(
         id="cql-08",
         description="Concrete request to call back when done",
@@ -187,7 +175,6 @@ CASUAL_ALL_CASES: list[EvalCase] = [
         source_group="callback_request",
         split="test",
     ),
-
     # ======================================================================
     # FAMILY 5 — CONCRETE CHOICE BLOCKED
     # A yes/no or multi-option choice the other person is explicitly
@@ -195,7 +182,6 @@ CASUAL_ALL_CASES: list[EvalCase] = [
     # but leaning WFM: if someone needs your decision to act, it is a
     # responsibility even when the sentence is short and familial.
     # ======================================================================
-
     EvalCase(
         id="cql-09",
         description="Short yes/no choice the other person is blocked on",
@@ -210,7 +196,6 @@ CASUAL_ALL_CASES: list[EvalCase] = [
         source_group="moti_choice",
         split="dev",
     ),
-
     EvalCase(
         id="cql-10",
         description="Multi-option choice that blocks a booking",
@@ -224,13 +209,11 @@ CASUAL_ALL_CASES: list[EvalCase] = [
         source_group="ticket_choice",
         split="test",
     ),
-
     # ======================================================================
     # FAMILY 6 — RHETORICAL / SOCIAL QUESTION
     # A question whose answer has no action consequence — pure social or
     # rhetorical. Contrast with families 4 and 5.
     # ======================================================================
-
     EvalCase(
         id="cql-11",
         description="Social sports chat, no action blocked",
@@ -244,15 +227,12 @@ CASUAL_ALL_CASES: list[EvalCase] = [
         source_group="game_chat",
         split="dev",
     ),
-
     EvalCase(
         id="cql-12",
         description="Catch-up question about a trip, no action blocked",
         messages=[("inbound", "איך היה הטיול בסוף?")],
         expected=_NWM,
-        notes=(
-            "A catch-up question. Answering is social, not a responsibility."
-        ),
+        notes=("A catch-up question. Answering is social, not a responsibility."),
         family="rhetorical_social_question",
         source_group="trip_chat",
         split="test",

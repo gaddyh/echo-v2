@@ -1,6 +1,6 @@
 """Guard Activity page shell."""
 
-GUARD_ACTIVITY_PAGE = r'''<!doctype html>
+GUARD_ACTIVITY_PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Guard Activity</title>
 <style>
@@ -30,6 +30,6 @@ async function loadContext(id){const box=document.getElementById('context');box.
 function closeDetail(){const d=document.getElementById('detail');d.hidden=true;d.innerHTML=''}
 ['child','chat','analyzer','decision','from','to'].forEach(id=>document.getElementById(id).addEventListener('change',resetFilters));
 load();
-</script></body></html>'''
+</script></body></html>"""
 
 __all__ = ["GUARD_ACTIVITY_PAGE"]

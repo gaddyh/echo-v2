@@ -148,13 +148,15 @@ async def test_summary_rewriter_protocol_raises_not_implemented():
 
 async def test_analyzer_calls_rewriter_for_wfm_summary():
     analyzer_response = _mock_openai_response(
-        json.dumps({
-            "next_owner": "user",
-            "open_obligation": "user owes a reply",
-            "confidence": 0.9,
-            "reason": "User must reply.",
-            "summary": "ממתין לאישור תאריך הפגישה",
-        })
+        json.dumps(
+            {
+                "next_owner": "user",
+                "open_obligation": "user owes a reply",
+                "confidence": 0.9,
+                "reason": "User must reply.",
+                "summary": "ממתין לאישור תאריך הפגישה",
+            }
+        )
     )
     rewriter_response = _mock_openai_response("מחכים שתאשר את תאריך הפגישה")
 
@@ -173,13 +175,15 @@ async def test_analyzer_calls_rewriter_for_wfm_summary():
 
 async def test_analyzer_skips_rewriter_for_nwm():
     analyzer_response = _mock_openai_response(
-        json.dumps({
-            "next_owner": "none",
-            "open_obligation": None,
-            "confidence": 0.95,
-            "reason": "Conversation closed.",
-            "summary": None,
-        })
+        json.dumps(
+            {
+                "next_owner": "none",
+                "open_obligation": None,
+                "confidence": 0.95,
+                "reason": "Conversation closed.",
+                "summary": None,
+            }
+        )
     )
     client = _mock_client(analyzer_response)
     rewriter = SummaryRewriter(client=client)
@@ -196,13 +200,15 @@ async def test_analyzer_skips_rewriter_for_nwm():
 
 async def test_analyzer_skips_rewriter_when_summary_is_none():
     analyzer_response = _mock_openai_response(
-        json.dumps({
-            "next_owner": "user",
-            "open_obligation": "user owes a reply",
-            "confidence": 0.9,
-            "reason": "User must reply.",
-            "summary": None,
-        })
+        json.dumps(
+            {
+                "next_owner": "user",
+                "open_obligation": "user owes a reply",
+                "confidence": 0.9,
+                "reason": "User must reply.",
+                "summary": None,
+            }
+        )
     )
     client = _mock_client(analyzer_response)
     rewriter = SummaryRewriter(client=client)
@@ -218,13 +224,15 @@ async def test_analyzer_skips_rewriter_when_summary_is_none():
 
 async def test_analyzer_falls_back_to_original_summary_on_rewrite_error():
     analyzer_response = _mock_openai_response(
-        json.dumps({
-            "next_owner": "user",
-            "open_obligation": "user owes a reply",
-            "confidence": 0.9,
-            "reason": "User must reply.",
-            "summary": "ממתין לאישור תאריך הפגישה",
-        })
+        json.dumps(
+            {
+                "next_owner": "user",
+                "open_obligation": "user owes a reply",
+                "confidence": 0.9,
+                "reason": "User must reply.",
+                "summary": "ממתין לאישור תאריך הפגישה",
+            }
+        )
     )
     client = _mock_client(side_effect=[analyzer_response, RuntimeError("down")])
     rewriter = SummaryRewriter(client=client)
@@ -241,13 +249,15 @@ async def test_analyzer_falls_back_to_original_summary_on_rewrite_error():
 async def test_analyzer_without_rewriter_works_as_before():
     """No rewriter injected — analyzer behaves exactly as before."""
     analyzer_response = _mock_openai_response(
-        json.dumps({
-            "next_owner": "user",
-            "open_obligation": "user owes a reply",
-            "confidence": 0.9,
-            "reason": "User must reply.",
-            "summary": "ממתין לאישור תאריך הפגישה",
-        })
+        json.dumps(
+            {
+                "next_owner": "user",
+                "open_obligation": "user owes a reply",
+                "confidence": 0.9,
+                "reason": "User must reply.",
+                "summary": "ממתין לאישור תאריך הפגישה",
+            }
+        )
     )
     client = _mock_client(analyzer_response)
     analyzer = LLMWaitingForMeAnalyzer(client=client, prompt_version="v4")

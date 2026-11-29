@@ -60,8 +60,14 @@ async def test_two_guardians_get_independent_alert_evaluations_for_one_result() 
 
     loaded_a = await repo.get_evaluation(result_id, "guardian-a")
     loaded_b = await repo.get_evaluation(result_id, "guardian-b")
-    assert loaded_a is not None and loaded_a.outcome is GuardAlertEvaluationOutcome.SCHEDULED
-    assert loaded_b is not None and loaded_b.outcome is GuardAlertEvaluationOutcome.NO_ACTION
+    assert (
+        loaded_a is not None
+        and loaded_a.outcome is GuardAlertEvaluationOutcome.SCHEDULED
+    )
+    assert (
+        loaded_b is not None
+        and loaded_b.outcome is GuardAlertEvaluationOutcome.NO_ACTION
+    )
     assert loaded_a.alert_id == "alert-a"
     assert loaded_b.alert_id is None
 
@@ -69,7 +75,9 @@ async def test_two_guardians_get_independent_alert_evaluations_for_one_result() 
     assert await repo.save_evaluation(eval_guardian_b) is False
 
 
-async def test_two_guardians_get_independent_delivery_outcomes_for_one_assessment() -> None:
+async def test_two_guardians_get_independent_delivery_outcomes_for_one_assessment() -> (
+    None
+):
     """A single assessment can have two independent delivery outcomes, one per guardian."""
     repo = InMemoryParentAttentionDeliveryOutcomeRepository()
     assessment_id = "assessment-1"
@@ -104,7 +112,9 @@ async def test_two_guardians_get_independent_delivery_outcomes_for_one_assessmen
     loaded_a = await repo.get(assessment_id, guardian_user_id="guardian-a")
     loaded_b = await repo.get(assessment_id, guardian_user_id="guardian-b")
     assert loaded_a is not None and loaded_a.status is ParentAttentionOutcomeStatus.SENT
-    assert loaded_b is not None and loaded_b.status is ParentAttentionOutcomeStatus.FAILED
+    assert (
+        loaded_b is not None and loaded_b.status is ParentAttentionOutcomeStatus.FAILED
+    )
     assert loaded_a.provider_message_id == "provider-a"
     assert loaded_b.provider_message_id is None
 

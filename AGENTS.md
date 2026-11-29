@@ -5,6 +5,9 @@
 - **Tests**: `.venv/bin/python -m pytest` (asyncio mode is `auto` — no need to mark async tests)
 - **Coverage gate**: `.venv/bin/python -m pytest --cov --cov-report=term-missing --cov-fail-under=95`
 - **Lint**: `.venv/bin/ruff check src tests`
+- **Format**: `.venv/bin/ruff format src tests` (the codebase is kept fully
+  ruff-format clean — run it on changed files before committing;
+  `--check` verifies without writing)
 - **Type check**: `.venv/bin/mypy` (configured in `pyproject.toml` under `[tool.mypy]`, strict mode)
 
 ### Test selection guidance

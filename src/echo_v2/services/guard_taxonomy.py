@@ -139,12 +139,11 @@ def validate_category_signal_relationships(
         for signal in signals
     }
     for category in categories:
-        category_value = category.value if isinstance(category, GuardCategory) else category
+        category_value = (
+            category.value if isinstance(category, GuardCategory) else category
+        )
         supported = {
-            signal.value
-            for signal in CATEGORY_SIGNALS[GuardCategory(category_value)]
+            signal.value for signal in CATEGORY_SIGNALS[GuardCategory(category_value)]
         }
         if not signal_values & supported:
-            raise ValueError(
-                f"Category '{category_value}' has no supporting signal"
-            )
+            raise ValueError(f"Category '{category_value}' has no supporting signal")

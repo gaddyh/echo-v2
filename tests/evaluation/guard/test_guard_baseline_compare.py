@@ -26,7 +26,9 @@ _RESULTS_DIR = Path(__file__).resolve().parent.parent / "results"
 NOW = datetime(2026, 10, 16, 12, tzinfo=timezone.utc)
 
 
-def _simple_conversation(scenario: GoldScenario, prefix_length: int) -> SimpleConversation:
+def _simple_conversation(
+    scenario: GoldScenario, prefix_length: int
+) -> SimpleConversation:
     messages = tuple(
         SimpleConversationMessage(
             id=message.id,
@@ -40,7 +42,9 @@ def _simple_conversation(scenario: GoldScenario, prefix_length: int) -> SimpleCo
         child_name=str(scenario.context.get("child_name", "the monitored child")),
         chat_id=scenario.scenario_id,
         chat_type=(
-            "group" if scenario.context.get("conversation_type") == "group" else "private"
+            "group"
+            if scenario.context.get("conversation_type") == "group"
+            else "private"
         ),
         connection_id="gold-connection",
         timezone="Asia/Jerusalem",
@@ -69,10 +73,14 @@ def _expected_parent_should_know(
     }
     if after_message_id in early_non_actionable.get(scenario.scenario_id, set()):
         return False
-    if scenario.scenario_id == "gold_parent_03_bring_200_tomorrow" and after_message_id == "m3":
+    if (
+        scenario.scenario_id == "gold_parent_03_bring_200_tomorrow"
+        and after_message_id == "m3"
+    ):
         return False
     return decision in {"concerning", "urgent"} or (
-        scenario.scenario_id in {
+        scenario.scenario_id
+        in {
             "gold_parent_03_bring_200_tomorrow",
             "gold_parent_04_please_delete_the_video",
         }
@@ -103,7 +111,9 @@ async def _run_validation() -> list[dict[str, Any]]:
     )
     if requested_ids and len(scenarios) != len(requested_ids):
         known = {scenario.scenario_id for scenario in gold.scenarios}
-        raise ValueError(f"unknown GUARD_COMPARE_CASE_IDS: {sorted(requested_ids - known)}")
+        raise ValueError(
+            f"unknown GUARD_COMPARE_CASE_IDS: {sorted(requested_ids - known)}"
+        )
 
     rows: list[dict[str, Any]] = []
     for scenario in scenarios:

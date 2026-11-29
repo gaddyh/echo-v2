@@ -182,7 +182,9 @@ class SimpleSafetyAnalyzer:
         process_inputs=safe_guard_analysis_inputs,
         process_outputs=safe_guard_analysis_output,
     )
-    async def analyze_with_raw(self, conversation: SimpleConversation) -> SimpleAnalysisRun:
+    async def analyze_with_raw(
+        self, conversation: SimpleConversation
+    ) -> SimpleAnalysisRun:
         if not conversation.messages:
             return SimpleAnalysisRun(
                 assessment=self._empty_assessment(conversation),
@@ -211,7 +213,9 @@ class SimpleSafetyAnalyzer:
                 message = response.choices[0].message
                 parsed = message.parsed
                 if not isinstance(parsed, SimpleSafetyLLMOutput):
-                    raise SimpleAnalysisError("Simple Safety LLM returned no parsed assessment")
+                    raise SimpleAnalysisError(
+                        "Simple Safety LLM returned no parsed assessment"
+                    )
                 assessment = _assessment_from_output(
                     parsed,
                     conversation=conversation,
@@ -252,7 +256,9 @@ class SimpleSafetyAnalyzer:
                     error_type=type(exc).__name__,
                 )
             except Exception as exc:  # noqa: BLE001 - provider failures are retried
-                last_error = SimpleAnalysisError(f"Simple Safety LLM request failed: {exc}")
+                last_error = SimpleAnalysisError(
+                    f"Simple Safety LLM request failed: {exc}"
+                )
                 await self._record_usage(
                     conversation=conversation,
                     usage=None,
@@ -345,7 +351,9 @@ def _build_user_message(conversation: SimpleConversation) -> str:
             "child_role": conversation.prior_concern.child_role.value,
             "summary": conversation.prior_concern.summary,
             "reason": conversation.prior_concern.reason,
-            "evidence_message_ids": list(conversation.prior_concern.evidence_message_ids),
+            "evidence_message_ids": list(
+                conversation.prior_concern.evidence_message_ids
+            ),
             "created_at": conversation.prior_concern.created_at.isoformat(),
             "first_detected_at": conversation.prior_concern.first_detected_at.isoformat(),
             "last_evidence_at": (
@@ -367,7 +375,9 @@ def _assessment_from_output(
 ) -> SafetyAssessment:
     evidence_ids = tuple(output.evidence_message_ids)
     if len(evidence_ids) != len(set(evidence_ids)):
-        raise SimpleAnalysisError("Simple Safety output contains duplicate evidence IDs")
+        raise SimpleAnalysisError(
+            "Simple Safety output contains duplicate evidence IDs"
+        )
     unknown_ids = set(evidence_ids) - set(conversation.input_message_ids)
     if unknown_ids:
         raise SimpleAnalysisError(

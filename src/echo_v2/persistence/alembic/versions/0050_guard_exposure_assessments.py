@@ -19,7 +19,12 @@ depends_on = None
 def upgrade() -> None:
     op.create_table(
         "guard_exposure_assessments",
-        sa.Column("id", postgresql.UUID(as_uuid=False), server_default=sa.text("gen_random_uuid()"), nullable=False),
+        sa.Column(
+            "id",
+            postgresql.UUID(as_uuid=False),
+            server_default=sa.text("gen_random_uuid()"),
+            nullable=False,
+        ),
         sa.Column("child_user_id", postgresql.UUID(as_uuid=False), nullable=False),
         sa.Column("connection_id", postgresql.UUID(as_uuid=False), nullable=False),
         sa.Column("chat_id", sa.Text(), nullable=False),
@@ -39,13 +44,27 @@ def upgrade() -> None:
         sa.Column("model", sa.Text(), nullable=False),
         sa.Column("prompt_version", sa.Text(), nullable=False),
         sa.Column("analyzer_version", sa.Text(), nullable=False),
-        sa.Column("truncated", sa.Boolean(), server_default=sa.text("false"), nullable=False),
-        sa.Column("omitted_message_count", sa.Integer(), server_default=sa.text("0"), nullable=False),
+        sa.Column(
+            "truncated", sa.Boolean(), server_default=sa.text("false"), nullable=False
+        ),
+        sa.Column(
+            "omitted_message_count",
+            sa.Integer(),
+            server_default=sa.text("0"),
+            nullable=False,
+        ),
         sa.Column("diagnostics", postgresql.JSONB(), nullable=True),
-        sa.Column("created_at", sa.TIMESTAMP(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column(
+            "created_at",
+            sa.TIMESTAMP(timezone=True),
+            server_default=sa.func.now(),
+            nullable=False,
+        ),
         sa.PrimaryKeyConstraint("id", name="guard_exposure_assessments_pkey"),
         sa.ForeignKeyConstraint(["child_user_id"], ["users.id"], ondelete="CASCADE"),
-        sa.ForeignKeyConstraint(["connection_id"], ["whatsapp_connections.id"], ondelete="CASCADE"),
+        sa.ForeignKeyConstraint(
+            ["connection_id"], ["whatsapp_connections.id"], ondelete="CASCADE"
+        ),
         sa.CheckConstraint(
             "category IS NULL OR category IN ('violence', 'bullying', 'sexual_harm', 'coercion')",
             name="guard_exposure_assessments_category_check",

@@ -86,7 +86,10 @@ def test_output_schema_is_strict_and_has_only_simple_fields() -> None:
 def test_user_payload_identifies_child_and_preserves_group_context() -> None:
     payload = _build_user_message(conversation())
 
-    assert '"monitored_child":{"user_id":"child-1","name":"Shay","role":"child"}' in payload
+    assert (
+        '"monitored_child":{"user_id":"child-1","name":"Shay","role":"child"}'
+        in payload
+    )
     assert '"type":"group"' in payload
     assert '"id":"m1"' in payload
 
@@ -114,7 +117,10 @@ def test_prompt_calibrates_urgent_non_physical_risk_and_current_context() -> Non
 
     assert "parent_should_know = true, false, or null" in prompt
     assert "false does not require positive proof of a benign explanation" in prompt
-    assert "a plausible harmful interpretation is not sufficient evidence of harm" in prompt
+    assert (
+        "a plausible harmful interpretation is not sufficient evidence of harm"
+        in prompt
+    )
     assert "quantities, prices, arrival times, or exchanging objects" in prompt
     assert "specific, realistic safety hypothesis" in prompt
     assert "specific, realistic dangerous interpretation remains unresolved" in prompt
@@ -164,31 +170,43 @@ async def test_empty_context_is_uncertain_without_calling_llm() -> None:
 def test_incomplete_media_evidence_true_for_retryable_statuses() -> None:
     """Pending/processing/failed enrichments are incomplete — media might still arrive."""
     for status in ("pending", "processing", "failed"):
-        conv = conversation(messages=(
-            SimpleConversationMessage("m1", "other", "text", enrichment_status=status),
-        ))
+        conv = conversation(
+            messages=(
+                SimpleConversationMessage(
+                    "m1", "other", "text", enrichment_status=status
+                ),
+            )
+        )
         assert conv.incomplete_media_evidence is True, f"status={status}"
 
 
 def test_incomplete_media_evidence_false_for_terminal() -> None:
     """Terminal enrichment (media fundamentally unavailable) is not incomplete —
     retrying won't help and the analyzer should proceed with available text."""
-    conv = conversation(messages=(
-        SimpleConversationMessage(
-            "m1", "other", "a video caption",
-            enrichment_status="terminal",
-            enrichment_error="media reference and download URL are unavailable",
-        ),
-    ))
+    conv = conversation(
+        messages=(
+            SimpleConversationMessage(
+                "m1",
+                "other",
+                "a video caption",
+                enrichment_status="terminal",
+                enrichment_error="media reference and download URL are unavailable",
+            ),
+        )
+    )
     assert conv.incomplete_media_evidence is False
 
 
 def test_incomplete_media_evidence_false_for_completed_and_none() -> None:
     """Completed and no-enrichment messages are not incomplete."""
     for status in (None, "completed"):
-        conv = conversation(messages=(
-            SimpleConversationMessage("m1", "other", "text", enrichment_status=status),
-        ))
+        conv = conversation(
+            messages=(
+                SimpleConversationMessage(
+                    "m1", "other", "text", enrichment_status=status
+                ),
+            )
+        )
         assert conv.incomplete_media_evidence is False, f"status={status}"
 
 
@@ -309,7 +327,9 @@ async def test_analyzer_rejects_missing_parsed_output() -> None:
     client = MagicMock()
     client.chat.completions.parse = AsyncMock(
         return_value=SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content="{}", parsed=None))],
+            choices=[
+                SimpleNamespace(message=SimpleNamespace(content="{}", parsed=None))
+            ],
             usage=None,
         )
     )

@@ -52,7 +52,9 @@ def build_guard_operations_router(
     async def operations_token_exchange(token: str) -> Response:
         resolved = await token_service.resolve(token)
         if resolved is None:
-            return HTMLResponse(content="Guard Activity link expired", headers=_headers())
+            return HTMLResponse(
+                content="Guard Activity link expired", headers=_headers()
+            )
         response = RedirectResponse(
             url="/debug/guard/operations", status_code=303, headers=_headers()
         )

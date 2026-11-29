@@ -55,7 +55,11 @@ class PostgresExposureDeliveryRepository:
                 .values(values)
                 .on_conflict_do_update(
                     index_elements=["guardian_user_id", "child_user_id", "chat_id"],
-                    set_={key: value for key, value in values.items() if key not in {"guardian_user_id", "child_user_id", "chat_id"}},
+                    set_={
+                        key: value
+                        for key, value in values.items()
+                        if key not in {"guardian_user_id", "child_user_id", "chat_id"}
+                    },
                 )
             )
             await session.commit()
@@ -75,16 +79,17 @@ class PostgresExposureDeliveryRepository:
                 await session.execute(
                     select(GuardExposureDeliveryRow)
                     .where(
-                        GuardExposureDeliveryRow.guardian_user_id == state.guardian_user_id,
+                        GuardExposureDeliveryRow.guardian_user_id
+                        == state.guardian_user_id,
                         GuardExposureDeliveryRow.child_user_id == state.child_user_id,
                         GuardExposureDeliveryRow.chat_id == state.chat_id,
                     )
                     .with_for_update()
                 )
             ).scalar_one_or_none()
-            if current is not None and set(current.last_scheduled_evidence_ids).intersection(
-                state.last_scheduled_evidence_ids
-            ):
+            if current is not None and set(
+                current.last_scheduled_evidence_ids
+            ).intersection(state.last_scheduled_evidence_ids):
                 await session.rollback()
                 return False
             await session.execute(
@@ -92,7 +97,11 @@ class PostgresExposureDeliveryRepository:
                 .values(values)
                 .on_conflict_do_update(
                     index_elements=["guardian_user_id", "child_user_id", "chat_id"],
-                    set_={key: value for key, value in values.items() if key not in {"guardian_user_id", "child_user_id", "chat_id"}},
+                    set_={
+                        key: value
+                        for key, value in values.items()
+                        if key not in {"guardian_user_id", "child_user_id", "chat_id"}
+                    },
                 )
             )
             await session.commit()
@@ -106,7 +115,8 @@ class PostgresExposureDeliveryRepository:
                 await session.execute(
                     select(GuardExposureDeliveryOutcomeRow).where(
                         GuardExposureDeliveryOutcomeRow.assessment_id == assessment_id,
-                        GuardExposureDeliveryOutcomeRow.guardian_user_id == guardian_user_id,
+                        GuardExposureDeliveryOutcomeRow.guardian_user_id
+                        == guardian_user_id,
                     )
                 )
             ).scalar_one_or_none()
@@ -136,7 +146,12 @@ class PostgresExposureDeliveryRepository:
                 .values(values)
                 .on_conflict_do_update(
                     index_elements=["assessment_id", "guardian_user_id"],
-                    set_={key: value for key, value in values.items() if key not in {"assessment_id", "guardian_user_id", "created_at"}},
+                    set_={
+                        key: value
+                        for key, value in values.items()
+                        if key
+                        not in {"assessment_id", "guardian_user_id", "created_at"}
+                    },
                 )
             )
             await session.commit()
@@ -164,28 +179,39 @@ class PostgresExposureDeliveryRepository:
                     == ParentAttentionOutcomeStatus.SCHEDULED.value
                 )
             rows = (
-                await session.execute(
-                    select(GuardExposureDeliveryOutcomeRow).where(*filters)
+                (
+                    await session.execute(
+                        select(GuardExposureDeliveryOutcomeRow).where(*filters)
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return [
-                item for item in (_outcome(row) for row in rows)
+                item
+                for item in (_outcome(row) for row in rows)
                 if set(evidence_message_ids).intersection(item.evidence_message_ids)
             ]
 
-    async def list_reconcilable(self, *, limit: int = 100) -> list[ExposureDeliveryOutcome]:
+    async def list_reconcilable(
+        self, *, limit: int = 100
+    ) -> list[ExposureDeliveryOutcome]:
         async with self._session_factory() as session:
             rows = (
-                await session.execute(
-                    select(GuardExposureDeliveryOutcomeRow)
-                    .where(
-                        GuardExposureDeliveryOutcomeRow.status
-                        == ParentAttentionOutcomeStatus.SCHEDULED.value
+                (
+                    await session.execute(
+                        select(GuardExposureDeliveryOutcomeRow)
+                        .where(
+                            GuardExposureDeliveryOutcomeRow.status
+                            == ParentAttentionOutcomeStatus.SCHEDULED.value
+                        )
+                        .order_by(GuardExposureDeliveryOutcomeRow.updated_at)
+                        .limit(max(0, limit))
                     )
-                    .order_by(GuardExposureDeliveryOutcomeRow.updated_at)
-                    .limit(max(0, limit))
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return [_outcome(row) for row in rows]
 
 
@@ -196,10 +222,13 @@ def _state(row: GuardExposureDeliveryRow) -> ExposureDeliveryState:
         chat_id=row.chat_id,
         last_scheduled_assessment_id=(
             str(row.last_scheduled_assessment_id)
-            if row.last_scheduled_assessment_id is not None else None
+            if row.last_scheduled_assessment_id is not None
+            else None
         ),
         last_scheduled_evidence_ids=tuple(row.last_scheduled_evidence_ids),
-        last_action_id=str(row.last_action_id) if row.last_action_id is not None else None,
+        last_action_id=str(row.last_action_id)
+        if row.last_action_id is not None
+        else None,
         updated_at=row.updated_at,
     )
 
@@ -213,7 +242,9 @@ def _outcome(row: GuardExposureDeliveryOutcomeRow) -> ExposureDeliveryOutcome:
         evidence_message_ids=tuple(row.evidence_message_ids),
         status=ParentAttentionOutcomeStatus(row.status),
         reason=row.reason,
-        scheduled_action_id=str(row.scheduled_action_id) if row.scheduled_action_id else None,
+        scheduled_action_id=str(row.scheduled_action_id)
+        if row.scheduled_action_id
+        else None,
         provider_message_id=row.provider_message_id,
         created_at=row.created_at,
         updated_at=row.updated_at,

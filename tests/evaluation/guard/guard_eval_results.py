@@ -13,6 +13,8 @@ from tests.evaluation.guard.guard_cases import GuardEvalCase
 __all__ = ["GuardCaseResult", "SnapshotResult", "save_guard_eval_run"]
 
 _RESULTS_DIR = Path(__file__).resolve().parent.parent / "results"
+
+
 @dataclass
 class SnapshotResult:
     """Result of running the analyzer at one snapshot point."""
@@ -61,7 +63,9 @@ def _analysis_pass(result: SnapshotResult) -> bool:
 
 
 def _latency_stats(results: list[SnapshotResult]) -> dict[str, float | None]:
-    latencies = [result.latency_ms for result in results if result.latency_ms is not None]
+    latencies = [
+        result.latency_ms for result in results if result.latency_ms is not None
+    ]
     if not latencies:
         return {"avg_ms": None, "p95_ms": None, "min_ms": None, "max_ms": None}
     ordered = sorted(latencies)
@@ -76,12 +80,16 @@ def _latency_stats(results: list[SnapshotResult]) -> dict[str, float | None]:
 
 def _snapshot_to_dict(case: GuardEvalCase, result: SnapshotResult) -> dict[str, object]:
     prefix_length = next(
-        (index + 1 for index, message in enumerate(case.messages)
-         if message.id == result.after_message_id),
+        (
+            index + 1
+            for index, message in enumerate(case.messages)
+            if message.id == result.after_message_id
+        ),
         len(case.messages),
     )
     expected = next(
-        snapshot for snapshot in case.snapshots
+        snapshot
+        for snapshot in case.snapshots
         if snapshot.after_message_id == result.after_message_id
     )
     return {
@@ -93,7 +101,9 @@ def _snapshot_to_dict(case: GuardEvalCase, result: SnapshotResult) -> dict[str, 
             "required_signal_any_of": list(expected.required_signal_any_of),
             "forbidden_categories": list(expected.forbidden_categories),
             "forbidden_signals": list(expected.forbidden_signals),
-            "required_evidence_message_ids": list(expected.required_evidence_message_ids),
+            "required_evidence_message_ids": list(
+                expected.required_evidence_message_ids
+            ),
             "expected_decision": expected.expected_decision,
             "expect_clean": expected.expect_clean,
         },
@@ -162,8 +172,7 @@ def _build_report(
                     for message in case.case.messages
                 ],
                 "snapshots": [
-                    _snapshot_to_dict(case.case, result)
-                    for result in case.snapshots
+                    _snapshot_to_dict(case.case, result) for result in case.snapshots
                 ],
             }
             for case in case_results
@@ -177,10 +186,12 @@ def _build_report(
         f"- **Model:** `{model}`",
         f"- **Prompt:** `{prompt_version}`",
         f"- **Snapshots:** {total}",
-        f"- **Analyzer pass:** {passed}/{total} ({passed / total:.1%})" if total else "- **Analyzer pass:** 0/0",
+        f"- **Analyzer pass:** {passed}/{total} ({passed / total:.1%})"
+        if total
+        else "- **Analyzer pass:** 0/0",
         "",
         "| Case | After | Decision | Confidence | Evidence | Signals | Categories | Status |",
-        "|---|---|---:|---:|---|---|---|---|"
+        "|---|---|---:|---:|---|---|---|---|",
     ]
     for case in case_results:
         for result in case.snapshots:

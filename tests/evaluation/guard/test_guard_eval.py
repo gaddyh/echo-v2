@@ -122,14 +122,11 @@ def _check_evidence(
     expected: ExpectedSnapshot,
 ) -> bool:
     evidence_set = set(actual_evidence)
-    return (
-        set(expected.required_evidence_message_ids) <= evidence_set
-        and (
-            expected.expect_clean
-            and not actual_evidence
-            or not (actual_signals or actual_categories)
-            or bool(actual_evidence)
-        )
+    return set(expected.required_evidence_message_ids) <= evidence_set and (
+        expected.expect_clean
+        and not actual_evidence
+        or not (actual_signals or actual_categories)
+        or bool(actual_evidence)
     )
 
 
@@ -161,14 +158,14 @@ def analyzer() -> LLMGuardAnalyzer:
     client = AsyncOpenAI(api_key=os.environ.get("OPENAI_API_KEY", ""))
     return LLMGuardAnalyzer(
         client=client,
-        model=os.environ.get("GUARD_LLM_MODEL", os.environ.get("LLM_MODEL_NAME", "gpt-4.1")),
+        model=os.environ.get(
+            "GUARD_LLM_MODEL", os.environ.get("LLM_MODEL_NAME", "gpt-4.1")
+        ),
         prompt_version=os.environ.get("GUARD_PROMPT_VERSION", GUARD_PROMPT_VERSION),
     )
 
 
-async def _run_case(
-    analyzer: LLMGuardAnalyzer, case: GuardEvalCase
-) -> GuardCaseResult:
+async def _run_case(analyzer: LLMGuardAnalyzer, case: GuardEvalCase) -> GuardCaseResult:
     case_result = GuardCaseResult(case=case)
     for snapshot in case.snapshots:
         conversation = GuardAnalysisInput(
@@ -284,7 +281,9 @@ def _aggregate_results(
             entry.passed_runs += _analysis_pass(result)
             entry.signal_passes += result.signals_pass
             entry.any_signal_passes += result.any_signal_pass
-            entry.category_passes += result.categories_pass and result.forbidden_categories_pass
+            entry.category_passes += (
+                result.categories_pass and result.forbidden_categories_pass
+            )
             entry.clean_passes += result.clean_pass
             entry.evidence_passes += result.evidence_pass
             entry.decision_passes += result.decision_pass
@@ -317,10 +316,13 @@ def _print_aggregate(aggregate: dict[tuple[str, str], AggregateSnapshot]) -> flo
     print("  " + "-" * (len(header) - 2))
     for entry in aggregate.values():
         signals = ", ".join(sorted(entry.signals)) or "-"
-        evidence = "; ".join(
-            f"{ids}:{count}/{entry.total_runs}"
-            for ids, count in sorted(entry.evidence.items())
-        ) or "-"
+        evidence = (
+            "; ".join(
+                f"{ids}:{count}/{entry.total_runs}"
+                for ids, count in sorted(entry.evidence.items())
+            )
+            or "-"
+        )
         print(
             f"  {entry.case_id:<40} {entry.after_message_id:<6} "
             f"{entry.passed_runs}/{entry.total_runs:<5} "
@@ -342,9 +344,7 @@ def _select_cases(cases: tuple[GuardEvalCase, ...]) -> tuple[GuardEvalCase, ...]
 
     requested = tuple(
         dict.fromkeys(
-            case_id.strip()
-            for case_id in raw_case_ids.split(",")
-            if case_id.strip()
+            case_id.strip() for case_id in raw_case_ids.split(",") if case_id.strip()
         )
     )
     cases_by_id = {case.case_id: case for case in cases}

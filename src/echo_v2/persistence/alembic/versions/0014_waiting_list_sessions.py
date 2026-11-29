@@ -31,7 +31,12 @@ depends_on = None
 def upgrade() -> None:
     op.create_table(
         "waiting_list_sessions",
-        sa.Column("id", UUID(as_uuid=False), server_default=sa.text("gen_random_uuid()"), nullable=False),
+        sa.Column(
+            "id",
+            UUID(as_uuid=False),
+            server_default=sa.text("gen_random_uuid()"),
+            nullable=False,
+        ),
         sa.Column("token_hash", sa.LargeBinary, nullable=False),
         sa.Column(
             "user_id",

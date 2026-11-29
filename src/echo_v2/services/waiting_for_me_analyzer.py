@@ -432,9 +432,7 @@ def _parse_llm_output(raw: str, target_version: int) -> WaitingForMeResult:
     try:
         decision = WaitingForMeDecision(decision_str)
     except ValueError as exc:
-        raise AnalysisError(
-            f"LLM returned unknown decision {decision_str!r}"
-        ) from exc
+        raise AnalysisError(f"LLM returned unknown decision {decision_str!r}") from exc
 
     confidence = _parse_confidence(data.get("confidence"))
     reason = _parse_reason(data.get("reason"))

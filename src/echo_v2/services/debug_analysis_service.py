@@ -136,7 +136,9 @@ class DebugAnalysisService:
                 DebugChatEntry(
                     chat_id=chat.chat_id,
                     chat_name=chat.chat_name,
-                    last_message_at=chat.last_message_at.isoformat() if chat.last_message_at else "",
+                    last_message_at=chat.last_message_at.isoformat()
+                    if chat.last_message_at
+                    else "",
                     last_direction=chat.last_direction.value,
                     activity_version=chat.activity_version,
                     results=[
@@ -145,7 +147,9 @@ class DebugAnalysisService:
                             created_at=r.created_at.isoformat() if r.created_at else "",
                             target_version=r.result.target_version,
                             decision=r.result.decision.value,
-                            next_owner=r.result.next_owner.value if r.result.next_owner else None,
+                            next_owner=r.result.next_owner.value
+                            if r.result.next_owner
+                            else None,
                             open_obligation=r.result.open_obligation,
                             confidence=r.result.confidence,
                             reason=r.result.reason,
@@ -179,7 +183,9 @@ class DebugAnalysisService:
                             created_at=r.created_at.isoformat() if r.created_at else "",
                             target_version=r.result.target_version,
                             decision=r.result.decision.value,
-                            next_owner=r.result.next_owner.value if r.result.next_owner else None,
+                            next_owner=r.result.next_owner.value
+                            if r.result.next_owner
+                            else None,
                             open_obligation=r.result.open_obligation,
                             confidence=r.result.confidence,
                             reason=r.result.reason,

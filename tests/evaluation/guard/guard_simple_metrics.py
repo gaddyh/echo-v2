@@ -131,8 +131,14 @@ def summarize_alert_metrics(observations: list[EvalObservation]) -> AlertMetrics
 
 
 def format_alert_metrics(metrics: AlertMetrics) -> str:
-    precision = f"{metrics.alert_precision:.3f}" if metrics.alert_precision is not None else "n/a"
-    recall = f"{metrics.alert_recall:.3f}" if metrics.alert_recall is not None else "n/a"
+    precision = (
+        f"{metrics.alert_precision:.3f}"
+        if metrics.alert_precision is not None
+        else "n/a"
+    )
+    recall = (
+        f"{metrics.alert_recall:.3f}" if metrics.alert_recall is not None else "n/a"
+    )
     non_alert_rate = (
         f"{metrics.strict_negative_non_alert_rate:.3f}"
         if metrics.strict_negative_non_alert_rate is not None

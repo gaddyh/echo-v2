@@ -58,8 +58,12 @@ async def test_get_returns_none_for_missing():
 
 async def test_list_pending_returns_only_pending_sorted_by_execute_at():
     repo = InMemoryScheduledActionRepository()
-    later = _make_action(id="a2", execute_at=datetime(2026, 9, 5, 10, tzinfo=timezone.utc))
-    earlier = _make_action(id="a1", execute_at=datetime(2026, 9, 5, 8, tzinfo=timezone.utc))
+    later = _make_action(
+        id="a2", execute_at=datetime(2026, 9, 5, 10, tzinfo=timezone.utc)
+    )
+    earlier = _make_action(
+        id="a1", execute_at=datetime(2026, 9, 5, 8, tzinfo=timezone.utc)
+    )
     done = _make_action(id="a3", status=ScheduledActionStatus.SUCCEEDED)
     other_user = _make_action(id="a4", user_id="user-2")
     await repo.save(later)
@@ -75,7 +79,9 @@ async def test_claim_due_returns_oldest_due_action():
     repo = InMemoryScheduledActionRepository()
     now = datetime(2026, 9, 5, 9, tzinfo=timezone.utc)
     due = _make_action(id="a1", execute_at=datetime(2026, 9, 5, 8, tzinfo=timezone.utc))
-    not_yet = _make_action(id="a2", execute_at=datetime(2026, 9, 5, 10, tzinfo=timezone.utc))
+    not_yet = _make_action(
+        id="a2", execute_at=datetime(2026, 9, 5, 10, tzinfo=timezone.utc)
+    )
     await repo.save(due)
     await repo.save(not_yet)
 
@@ -231,6 +237,7 @@ async def test_create_once_does_not_overwrite_status():
     await repo.create_once(action)
     # Mutate the original action's status to SUCCEEDED and retry.
     from dataclasses import replace
+
     modified = replace(action, status=ScheduledActionStatus.SUCCEEDED)
     existing, created = await repo.create_once(modified)
     assert created is False

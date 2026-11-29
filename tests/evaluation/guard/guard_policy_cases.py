@@ -24,7 +24,9 @@ class GuardPolicyCase:
     case_id: str
     analysis: GuardAnalysis
     child_context: ChildContext = field(default_factory=ChildContext)
-    conversation_context: ConversationContext = field(default_factory=ConversationContext)
+    conversation_context: ConversationContext = field(
+        default_factory=ConversationContext
+    )
     expected_decision: GuardDecision = GuardDecision.WATCH
     expected_should_alert: bool = False
 

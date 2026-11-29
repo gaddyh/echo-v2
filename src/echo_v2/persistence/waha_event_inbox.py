@@ -63,9 +63,7 @@ class WahaEventInboxRepository(Protocol):
         """
         ...
 
-    async def complete_claimed_many(
-        self, claimed: Sequence[ClaimedWahaMessage]
-    ) -> int:
+    async def complete_claimed_many(self, claimed: Sequence[ClaimedWahaMessage]) -> int:
         """Mark several claimed rows processed in a single statement.
 
         Per-row fencing is identical to ``complete_claimed`` (revision +

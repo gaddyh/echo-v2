@@ -100,7 +100,9 @@ async def test_download_ciphertext_other_4xx_stays_retryable(
 async def test_download_ciphertext_errors_never_leak_signed_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    signed = "https://mmg.whatsapp.net/v/t62.7117-24/abc.enc?oe=DEADBEEF&oh=secret&token=xyz"
+    signed = (
+        "https://mmg.whatsapp.net/v/t62.7117-24/abc.enc?oe=DEADBEEF&oh=secret&token=xyz"
+    )
     for status in (403, 503):
         handler = httpx.MockTransport(lambda request, s=status: httpx.Response(s))
         _install_mock_client(monkeypatch, handler)

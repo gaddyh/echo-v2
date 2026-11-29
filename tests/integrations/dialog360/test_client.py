@@ -47,6 +47,7 @@ async def test_send_text_normalizes_recipient():
 
     def handler(request: httpx.Request) -> httpx.Response:
         import json
+
         body = json.loads(request.content)
         captured["to"] = body["to"]
         return httpx.Response(200, json={"messages": [{"id": "m1"}]})
@@ -112,6 +113,7 @@ async def test_send_template_success():
 
     def handler(request: httpx.Request) -> httpx.Response:
         import json
+
         body = json.loads(request.content)
         captured["type"] = body["type"]
         captured["template"] = body["template"]
@@ -122,7 +124,7 @@ async def test_send_template_success():
         "972500000001",
         "morning_waiting_digest",
         "he",
-        ["גדי", "2", "דנה: \"יש מצב?\""],
+        ["גדי", "2", 'דנה: "יש מצב?"'],
     )
     assert msg_id == "wamid.TPL123"
     assert captured["type"] == "template"
@@ -131,7 +133,7 @@ async def test_send_template_success():
     params = captured["template"]["components"][0]["parameters"]
     assert params[0]["text"] == "גדי"
     assert params[1]["text"] == "2"
-    assert params[2]["text"] == "דנה: \"יש מצב?\""
+    assert params[2]["text"] == 'דנה: "יש מצב?"'
     await client.aclose()
 
 
@@ -154,6 +156,7 @@ async def test_send_template_with_url_suffix():
 
     def handler(request: httpx.Request) -> httpx.Response:
         import json
+
         body = json.loads(request.content)
         captured["components"] = body["template"]["components"]
         return httpx.Response(200, json={"messages": [{"id": "m1"}]})
@@ -181,22 +184,29 @@ async def test_send_template_with_quick_reply_payload():
 
     def handler(request: httpx.Request) -> httpx.Response:
         import json
+
         captured["components"] = json.loads(request.content)["template"]["components"]
         return httpx.Response(200, json={"messages": [{"id": "m2"}]})
 
     client = _make_client(handler)
     await client.send_template(
-        "972500000001", "guard_reconnect_v1", "he", ["אוריה"],
+        "972500000001",
+        "guard_reconnect_v1",
+        "he",
+        ["אוריה"],
         quick_reply_payload="guard:reconnect:request-1",
     )
     button = captured["components"][1]
     assert button["sub_type"] == "quick_reply"
-    assert button["parameters"] == [{"type": "payload", "payload": "guard:reconnect:request-1"}]
+    assert button["parameters"] == [
+        {"type": "payload", "payload": "guard:reconnect:request-1"}
+    ]
     await client.aclose()
 
 
 async def test_send_text_message_id_from_top_level():
     """send_text extracts message_id from top-level field."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"message_id": "wamid.TOP"})
 
@@ -208,6 +218,7 @@ async def test_send_text_message_id_from_top_level():
 
 async def test_send_text_missing_message_id_raises_permanent():
     """send_text with no message_id in response raises PermanentError."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={})
 
@@ -219,6 +230,7 @@ async def test_send_text_missing_message_id_raises_permanent():
 
 async def test_send_template_missing_message_id_raises_permanent():
     """send_template with no message_id raises PermanentError."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={})
 
@@ -230,6 +242,7 @@ async def test_send_template_missing_message_id_raises_permanent():
 
 async def test_send_text_http_error_is_indeterminate():
     """Generic httpx.HTTPError is classified as IndeterminateError."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.HTTPError("generic")
 
@@ -241,6 +254,7 @@ async def test_send_text_http_error_is_indeterminate():
 
 async def test_send_interactive_list_success():
     """send_interactive_list sends and returns message id."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"messages": [{"id": "list-1"}]})
 
@@ -257,6 +271,7 @@ async def test_send_interactive_list_success():
 
 async def test_send_buttons_success():
     """send_buttons sends and returns message id."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"messages": [{"id": "btn-1"}]})
 
@@ -272,6 +287,7 @@ async def test_send_buttons_success():
 
 async def test_aclose_owned_client():
     """aclose closes the client when it was created internally."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"messages": [{"id": "m1"}]})
 

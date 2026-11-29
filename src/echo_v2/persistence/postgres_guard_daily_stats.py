@@ -22,9 +22,7 @@ __all__ = ["PostgresGuardDailyStatsRepository"]
 class PostgresGuardDailyStatsRepository:
     """Postgres-backed daily stats repository with idempotent upsert."""
 
-    def __init__(
-        self, session_factory: async_sessionmaker[AsyncSession]
-    ) -> None:
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
 
     async def upsert(self, stats: GuardDailyStats) -> None:
@@ -43,9 +41,7 @@ class PostgresGuardDailyStatsRepository:
             await session.execute(stmt)
             await session.commit()
 
-    async def get(
-        self, child_user_id: str, local_date: date
-    ) -> GuardDailyStats | None:
+    async def get(self, child_user_id: str, local_date: date) -> GuardDailyStats | None:
         """Fetch a single day's stats for a child."""
         async with self._session_factory() as session:
             result = await session.execute(

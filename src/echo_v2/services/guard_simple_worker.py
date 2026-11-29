@@ -27,7 +27,9 @@ _logger = logging.getLogger("echo_v2.services.guard_simple_worker")
 
 
 class ChildNameResolver(Protocol):
-    async def get_user_info_by_id(self, user_id: str) -> tuple[str, str | None] | None: ...
+    async def get_user_info_by_id(
+        self, user_id: str
+    ) -> tuple[str, str | None] | None: ...
 
 
 class ParentAttentionDelivery(Protocol):
@@ -37,20 +39,29 @@ class ParentAttentionDelivery(Protocol):
 
     async def reconcile_pending(self, *, limit: int) -> int: ...
 
-    async def mark_evaluation_failed(self, *, assessment_id: str, error: str) -> None: ...
+    async def mark_evaluation_failed(
+        self, *, assessment_id: str, error: str
+    ) -> None: ...
 
 
 class ExposureDelivery(Protocol):
-    async def cancel_overlapping_security(self, assessment: SafetyAssessment) -> int: ...
+    async def cancel_overlapping_security(
+        self, assessment: SafetyAssessment
+    ) -> int: ...
 
     async def evaluate_committed(
-        self, *, assessment: ExposureAssessment, assessment_id: str,
+        self,
+        *,
+        assessment: ExposureAssessment,
+        assessment_id: str,
         security_assessment: SafetyAssessment | None = None,
     ) -> str: ...
 
     async def reconcile_pending(self, *, limit: int) -> int: ...
 
-    async def mark_evaluation_failed(self, *, assessment_id: str, error: str) -> None: ...
+    async def mark_evaluation_failed(
+        self, *, assessment_id: str, error: str
+    ) -> None: ...
 
 
 class IncidentEvaluator(Protocol):
@@ -68,7 +79,9 @@ class IncidentEvaluator(Protocol):
 
     async def reconcile_pending(self, *, limit: int) -> int: ...
 
-    async def mark_evaluation_failed(self, *, assessment_id: str, error: str) -> None: ...
+    async def mark_evaluation_failed(
+        self, *, assessment_id: str, error: str
+    ) -> None: ...
 
 
 class GuardSimpleAnalysisWorker:
@@ -172,7 +185,9 @@ class GuardSimpleAnalysisWorker:
         child_name = user_info[1] if user_info and user_info[1] else ""
         _logger.info(
             "guard simple analysis start child_user_id=%s chat_id=%s version=%d",
-            chat.child_user_id, chat.chat_id, chat.activity_version,
+            chat.child_user_id,
+            chat.chat_id,
+            chat.activity_version,
         )
         started = time.perf_counter()
         try:
@@ -205,11 +220,16 @@ class GuardSimpleAnalysisWorker:
             )
             raise
         analysis_ms = (time.perf_counter() - started) * 1000
-        assessment = replace(assessment, chat_type="group" if chat.is_group else "private")
+        assessment = replace(
+            assessment, chat_type="group" if chat.is_group else "private"
+        )
         _logger.info(
             "guard simple assessment prepared child_user_id=%s chat_id=%s parent_should_know=%s reason=%s input_count=%d",
-            chat.child_user_id, chat.chat_id, assessment.parent_should_know,
-            assessment.reason, len(assessment.input_message_ids),
+            chat.child_user_id,
+            chat.chat_id,
+            assessment.parent_should_know,
+            assessment.reason,
+            len(assessment.input_message_ids),
         )
         status, assessment_id = await self._commit.commit_if_current(
             child_user_id=chat.child_user_id,
@@ -237,7 +257,11 @@ class GuardSimpleAnalysisWorker:
                     chat.chat_id,
                     chat.activity_version,
                 )
-        if status in {"committed", "completed"} and assessment_id and self._incident_evaluator is not None:
+        if (
+            status in {"committed", "completed"}
+            and assessment_id
+            and self._incident_evaluator is not None
+        ):
             try:
                 await self._incident_evaluator.evaluate_security(
                     assessment=assessment,
@@ -249,7 +273,11 @@ class GuardSimpleAnalysisWorker:
                     error=str(exc),
                 )
                 raise
-        elif status in {"committed", "completed"} and assessment_id and self._delivery is not None:
+        elif (
+            status in {"committed", "completed"}
+            and assessment_id
+            and self._delivery is not None
+        ):
             try:
                 await self._delivery.evaluate_committed(
                     assessment=assessment,

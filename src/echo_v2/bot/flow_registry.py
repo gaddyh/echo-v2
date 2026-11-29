@@ -60,7 +60,9 @@ class BotFlowRegistry:
         self._scheduling_flow = scheduling_flow
 
     async def active_flow_for(
-        self, event: BotEvent, user_id: str,
+        self,
+        event: BotEvent,
+        user_id: str,
     ) -> bool:
         """If a flow is active, handle the event and return True."""
         # 1. Parent-child onboarding owns contacts from active guardians and
@@ -74,7 +76,8 @@ class BotFlowRegistry:
         if is_onboarding:
             if event.type is BotEventType.TEXT and event.text:
                 handled = await self._onboarding.handle_name_response(
-                    event.user_phone, event.text,
+                    event.user_phone,
+                    event.text,
                 )
                 if handled:
                     return True

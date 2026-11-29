@@ -207,7 +207,9 @@ class InMemoryContactRepository(ContactRepository):
     async def find_by_name(self, user_id: str, name: str) -> ContactRecord | None:
         name_lower = name.lower().strip()
         for (uid, _phone), contact in self._contacts.items():
-            if uid == user_id and contact.display_name.lower().strip().startswith(name_lower):
+            if uid == user_id and contact.display_name.lower().strip().startswith(
+                name_lower
+            ):
                 return contact
         return None
 
@@ -342,10 +344,14 @@ class PostgresContactRepository(ContactRepository):
             # Partial match: user types "זיפוש", matches "זיפוש המהממת".
             # ILIKE with wildcard: prefix match, case-insensitive.
             pattern = f"{name.strip()}%"
-            stmt = select(ContactRow).where(
-                ContactRow.user_id == user_id,
-                ContactRow.display_name.ilike(pattern),
-            ).limit(1)
+            stmt = (
+                select(ContactRow)
+                .where(
+                    ContactRow.user_id == user_id,
+                    ContactRow.display_name.ilike(pattern),
+                )
+                .limit(1)
+            )
             row = (await session.execute(stmt)).scalar_one_or_none()
             if row is None:
                 return None
@@ -489,10 +495,7 @@ class PostgresContactRepository(ContactRepository):
                 ContactRow.phone_number.in_(phones),
             )
             result = await session.execute(stmt)
-            return {
-                row.phone_number: _row_to_record(row)
-                for row in result.scalars()
-            }
+            return {row.phone_number: _row_to_record(row) for row in result.scalars()}
 
 
 def _row_to_record(row: ContactRow) -> ContactRecord:

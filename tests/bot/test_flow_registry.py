@@ -82,7 +82,8 @@ async def test_onboarding_text_handled_returns_true():
     state_repo = _FakeStateRepo(None)
     scheduling = _FakeSchedulingFlow(state_repo)
     registry = BotFlowRegistry(
-        onboarding_service=onboarding, scheduling_flow=scheduling,
+        onboarding_service=onboarding,
+        scheduling_flow=scheduling,
     )
     event = _text_event("Gaddy")
     result = await registry.active_flow_for(event, user_id="user-1")
@@ -98,7 +99,8 @@ async def test_onboarding_text_not_handled_still_returns_true():
     state_repo = _FakeStateRepo(None)
     scheduling = _FakeSchedulingFlow(state_repo)
     registry = BotFlowRegistry(
-        onboarding_service=onboarding, scheduling_flow=scheduling,
+        onboarding_service=onboarding,
+        scheduling_flow=scheduling,
     )
     event = _text_event("whatever")
     result = await registry.active_flow_for(event, user_id="user-1")
@@ -114,7 +116,8 @@ async def test_onboarding_non_text_event_returns_true():
     state_repo = _FakeStateRepo(None)
     scheduling = _FakeSchedulingFlow(state_repo)
     registry = BotFlowRegistry(
-        onboarding_service=onboarding, scheduling_flow=scheduling,
+        onboarding_service=onboarding,
+        scheduling_flow=scheduling,
     )
     event = _button_event()
     result = await registry.active_flow_for(event, user_id="user-1")
@@ -130,7 +133,8 @@ async def test_onboarding_text_empty_returns_true():
     state_repo = _FakeStateRepo(None)
     scheduling = _FakeSchedulingFlow(state_repo)
     registry = BotFlowRegistry(
-        onboarding_service=onboarding, scheduling_flow=scheduling,
+        onboarding_service=onboarding,
+        scheduling_flow=scheduling,
     )
     event = _text_event("")
     result = await registry.active_flow_for(event, user_id="user-1")
@@ -146,12 +150,14 @@ async def test_scheduling_active_context_handles_event():
     """No onboarding; scheduling context is AWAITING_MESSAGE → handle + True."""
     onboarding = _FakeOnboarding(is_onboarding=False)
     ctx = SchedulingFlowContext(
-        user_id="user-1", state=SchedulingFlowState.AWAITING_MESSAGE,
+        user_id="user-1",
+        state=SchedulingFlowState.AWAITING_MESSAGE,
     )
     state_repo = _FakeStateRepo(ctx)
     scheduling = _FakeSchedulingFlow(state_repo)
     registry = BotFlowRegistry(
-        onboarding_service=onboarding, scheduling_flow=scheduling,
+        onboarding_service=onboarding,
+        scheduling_flow=scheduling,
     )
     event = _text_event("schedule this")
     result = await registry.active_flow_for(event, user_id="user-1")
@@ -164,12 +170,14 @@ async def test_scheduling_idle_context_returns_false():
     """No onboarding; scheduling context is IDLE → False (no active flow)."""
     onboarding = _FakeOnboarding(is_onboarding=False)
     ctx = SchedulingFlowContext(
-        user_id="user-1", state=SchedulingFlowState.IDLE,
+        user_id="user-1",
+        state=SchedulingFlowState.IDLE,
     )
     state_repo = _FakeStateRepo(ctx)
     scheduling = _FakeSchedulingFlow(state_repo)
     registry = BotFlowRegistry(
-        onboarding_service=onboarding, scheduling_flow=scheduling,
+        onboarding_service=onboarding,
+        scheduling_flow=scheduling,
     )
     event = _text_event("hello")
     result = await registry.active_flow_for(event, user_id="user-1")
@@ -183,7 +191,8 @@ async def test_no_scheduling_context_returns_false():
     state_repo = _FakeStateRepo(None)
     scheduling = _FakeSchedulingFlow(state_repo)
     registry = BotFlowRegistry(
-        onboarding_service=onboarding, scheduling_flow=scheduling,
+        onboarding_service=onboarding,
+        scheduling_flow=scheduling,
     )
     event = _text_event("hello")
     result = await registry.active_flow_for(event, user_id="user-1")

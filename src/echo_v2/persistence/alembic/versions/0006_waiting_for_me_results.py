@@ -22,14 +22,29 @@ depends_on = None
 def upgrade() -> None:
     op.create_table(
         "waiting_for_me_results",
-        sa.Column("id", UUID(as_uuid=False), primary_key=True, server_default=sa.text("gen_random_uuid()")),
-        sa.Column("user_id", UUID(as_uuid=False), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+        sa.Column(
+            "id",
+            UUID(as_uuid=False),
+            primary_key=True,
+            server_default=sa.text("gen_random_uuid()"),
+        ),
+        sa.Column(
+            "user_id",
+            UUID(as_uuid=False),
+            sa.ForeignKey("users.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
         sa.Column("chat_id", sa.Text, nullable=False),
         sa.Column("target_version", sa.Integer, nullable=False),
         sa.Column("decision", sa.Text, nullable=False),
         sa.Column("confidence", sa.Float, nullable=True),
         sa.Column("reason", sa.Text, nullable=True),
-        sa.Column("created_at", sa.TIMESTAMP(timezone=True), nullable=False, server_default=sa.func.now()),
+        sa.Column(
+            "created_at",
+            sa.TIMESTAMP(timezone=True),
+            nullable=False,
+            server_default=sa.func.now(),
+        ),
         sa.CheckConstraint(
             "decision IN ('waiting_for_me', 'not_waiting_for_me', 'uncertain')",
             name="wfm_decision_check",

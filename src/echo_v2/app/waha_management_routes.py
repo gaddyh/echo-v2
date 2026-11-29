@@ -101,9 +101,7 @@ def build_waha_management_router(
             request.headers.get("authorization")
         )
         if worker_id is None:
-            _logger.warning(
-                "waha management auth rejected reason=invalid_worker_token"
-            )
+            _logger.warning("waha management auth rejected reason=invalid_worker_token")
             raise WahaCallbackAuthError("invalid worker token")
         return worker_id
 
@@ -139,9 +137,7 @@ def build_waha_management_router(
                 headers=_headers(),
             )
         except WahaCallbackBadRequestError as exc:
-            _logger.info(
-                "waha commands rejected reason=malformed detail=%s", exc
-            )
+            _logger.info("waha commands rejected reason=malformed detail=%s", exc)
             return JSONResponse(
                 status_code=400,
                 content={"detail": "invalid payload"},
@@ -166,9 +162,7 @@ def build_waha_management_router(
             len(commands),
             (time.perf_counter() - started) * 1000,
         )
-        return JSONResponse(
-            content={"commands": commands}, headers=_headers()
-        )
+        return JSONResponse(content={"commands": commands}, headers=_headers())
 
     @router.post("/internal/waha/events")
     async def report_event(request: Request) -> JSONResponse:
@@ -197,9 +191,7 @@ def build_waha_management_router(
                 headers=_headers(),
             )
         except WahaCallbackBadRequestError as exc:
-            _logger.info(
-                "waha event rejected reason=malformed detail=%s", exc
-            )
+            _logger.info("waha event rejected reason=malformed detail=%s", exc)
             return JSONResponse(
                 status_code=400,
                 content={"detail": "invalid payload"},

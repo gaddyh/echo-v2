@@ -200,9 +200,7 @@ async def test_pg_action_list_by_session(action_repo, session_factory):
         provider_message_id="evt-pg-session-3",
     )
 
-    actions = await action_repo.list_by_session(
-        user_id=user_id, session_id=session_id
-    )
+    actions = await action_repo.list_by_session(user_id=user_id, session_id=session_id)
     assert len(actions) == 2
     for a in actions:
         assert a.action_payload["waiting_list_session_id"] == session_id
@@ -216,16 +214,19 @@ async def test_pg_mute_temporary(mute_repo, session_factory):
     user_id = await insert_user(session_factory)
 
     future = datetime.now(timezone.utc) + timedelta(hours=24)
-    await mute_repo.mute_temporary(
-        user_id=user_id, chat_id=CHAT_ID, muted_until=future
+    await mute_repo.mute_temporary(user_id=user_id, chat_id=CHAT_ID, muted_until=future)
+
+    assert (
+        await mute_repo.is_muted(
+            user_id=user_id, chat_id=CHAT_ID, now=datetime.now(timezone.utc)
+        )
+        is True
     )
 
-    assert await mute_repo.is_muted(
-        user_id=user_id, chat_id=CHAT_ID, now=datetime.now(timezone.utc)
-    ) is True
-
     after = future + timedelta(hours=1)
-    assert await mute_repo.is_muted(user_id=user_id, chat_id=CHAT_ID, now=after) is False
+    assert (
+        await mute_repo.is_muted(user_id=user_id, chat_id=CHAT_ID, now=after) is False
+    )
 
 
 async def test_pg_mute_permanent(mute_repo, session_factory):
@@ -235,10 +236,16 @@ async def test_pg_mute_permanent(mute_repo, session_factory):
     await mute_repo.mute_permanent(user_id=user_id, chat_id=CHAT_ID)
 
     far_future = datetime.now(timezone.utc) + timedelta(days=365 * 10)
-    assert await mute_repo.is_muted(
-        user_id=user_id, chat_id=CHAT_ID, now=datetime.now(timezone.utc)
-    ) is True
-    assert await mute_repo.is_muted(user_id=user_id, chat_id=CHAT_ID, now=far_future) is True
+    assert (
+        await mute_repo.is_muted(
+            user_id=user_id, chat_id=CHAT_ID, now=datetime.now(timezone.utc)
+        )
+        is True
+    )
+    assert (
+        await mute_repo.is_muted(user_id=user_id, chat_id=CHAT_ID, now=far_future)
+        is True
+    )
 
 
 async def test_pg_mute_get(mute_repo, session_factory):
@@ -270,12 +277,8 @@ async def test_pg_mute_temporary_upsert(mute_repo, session_factory):
     soon = datetime.now(timezone.utc) + timedelta(hours=1)
     later = datetime.now(timezone.utc) + timedelta(hours=48)
 
-    await mute_repo.mute_temporary(
-        user_id=user_id, chat_id=CHAT_ID, muted_until=soon
-    )
-    await mute_repo.mute_temporary(
-        user_id=user_id, chat_id=CHAT_ID, muted_until=later
-    )
+    await mute_repo.mute_temporary(user_id=user_id, chat_id=CHAT_ID, muted_until=soon)
+    await mute_repo.mute_temporary(user_id=user_id, chat_id=CHAT_ID, muted_until=later)
 
     mute = await mute_repo.get(user_id=user_id, chat_id=CHAT_ID)
     assert mute is not None
@@ -287,9 +290,7 @@ async def test_pg_mute_permanent_upsert_over_temporary(mute_repo, session_factor
     user_id = await insert_user(session_factory)
 
     soon = datetime.now(timezone.utc) + timedelta(hours=1)
-    await mute_repo.mute_temporary(
-        user_id=user_id, chat_id=CHAT_ID, muted_until=soon
-    )
+    await mute_repo.mute_temporary(user_id=user_id, chat_id=CHAT_ID, muted_until=soon)
     await mute_repo.mute_permanent(user_id=user_id, chat_id=CHAT_ID)
 
     mute = await mute_repo.get(user_id=user_id, chat_id=CHAT_ID)
@@ -301,9 +302,12 @@ async def test_pg_mute_permanent_upsert_over_temporary(mute_repo, session_factor
 async def test_pg_mute_is_muted_no_row(mute_repo, session_factory):
     """is_muted returns False when no mute row exists."""
     user_id = await insert_user(session_factory)
-    assert await mute_repo.is_muted(
-        user_id=user_id, chat_id=CHAT_ID, now=datetime.now(timezone.utc)
-    ) is False
+    assert (
+        await mute_repo.is_muted(
+            user_id=user_id, chat_id=CHAT_ID, now=datetime.now(timezone.utc)
+        )
+        is False
+    )
 
 
 async def test_pg_mute_is_muted_cleans_expired(mute_repo, session_factory):
@@ -311,13 +315,14 @@ async def test_pg_mute_is_muted_cleans_expired(mute_repo, session_factory):
     user_id = await insert_user(session_factory)
 
     past = datetime.now(timezone.utc) - timedelta(hours=1)
-    await mute_repo.mute_temporary(
-        user_id=user_id, chat_id=CHAT_ID, muted_until=past
-    )
+    await mute_repo.mute_temporary(user_id=user_id, chat_id=CHAT_ID, muted_until=past)
 
-    assert await mute_repo.is_muted(
-        user_id=user_id, chat_id=CHAT_ID, now=datetime.now(timezone.utc)
-    ) is False
+    assert (
+        await mute_repo.is_muted(
+            user_id=user_id, chat_id=CHAT_ID, now=datetime.now(timezone.utc)
+        )
+        is False
+    )
 
     # Row should be cleaned up.
     assert await mute_repo.get(user_id=user_id, chat_id=CHAT_ID) is None
@@ -336,7 +341,9 @@ async def _insert_active(
 ) -> str:
     """Insert a waiting_for_me_active row and return its id (UUID string)."""
     if result_id is None:
-        result_id = await insert_result(session_factory, user_id, chat_id, target_version)
+        result_id = await insert_result(
+            session_factory, user_id, chat_id, target_version
+        )
     async with session_factory() as session:
         await session.execute(
             text(
@@ -344,7 +351,13 @@ async def _insert_active(
                 "(id, user_id, chat_id, target_version, result_id, waiting_since) "
                 "VALUES (gen_random_uuid(), :uid, :cid, :tv, :rid, :now)"
             ),
-            {"uid": user_id, "cid": chat_id, "tv": target_version, "rid": result_id, "now": NOW},
+            {
+                "uid": user_id,
+                "cid": chat_id,
+                "tv": target_version,
+                "rid": result_id,
+                "now": NOW,
+            },
         )
         await session.commit()
     async with session_factory() as session:
@@ -431,9 +444,7 @@ async def test_pg_resolve_by_version_not_found(action_repo, session_factory):
 async def test_pg_resolve_by_version_stale(action_repo, session_factory):
     """STALE: active exists but with different target_version."""
     user_id = await insert_user(session_factory)
-    active_id = await _insert_active(
-        session_factory, user_id=user_id, target_version=2
-    )
+    active_id = await _insert_active(session_factory, user_id=user_id, target_version=2)
 
     res = await action_repo.resolve_and_delete_by_version(
         user_id=user_id,
@@ -492,9 +503,10 @@ async def test_pg_resolve_by_chat_applied(action_repo, session_factory):
     assert res.chat_id == CHAT_ID
     assert res.result_id == result_id
 
-    assert await _count_active_for_chat(
-        session_factory, user_id=user_id, chat_id=CHAT_ID
-    ) == 0
+    assert (
+        await _count_active_for_chat(session_factory, user_id=user_id, chat_id=CHAT_ID)
+        == 0
+    )
 
 
 async def test_pg_resolve_by_chat_not_found(action_repo, session_factory):
@@ -513,9 +525,7 @@ async def test_pg_resolve_by_chat_not_found(action_repo, session_factory):
 async def test_pg_resolve_by_chat_stale_version(action_repo, session_factory):
     """STALE: active exists but with different target_version."""
     user_id = await insert_user(session_factory)
-    active_id = await _insert_active(
-        session_factory, user_id=user_id, target_version=2
-    )
+    active_id = await _insert_active(session_factory, user_id=user_id, target_version=2)
 
     res = await action_repo.resolve_and_delete_by_chat(
         user_id=user_id,
@@ -582,7 +592,11 @@ async def test_pg_resolve_by_chat_deletes_by_chat_scope(action_repo, session_fac
     rid1 = await insert_result(session_factory, user_id, CHAT_ID, 1)
     rid2 = await insert_result(session_factory, user_id, other_chat, 1)
     active_id1 = await _insert_active(
-        session_factory, user_id=user_id, chat_id=CHAT_ID, result_id=rid1, target_version=1
+        session_factory,
+        user_id=user_id,
+        chat_id=CHAT_ID,
+        result_id=rid1,
+        target_version=1,
     )
     active_id2 = await _insert_active(
         session_factory,
@@ -612,9 +626,7 @@ async def test_pg_resolve_by_chat_deletes_by_chat_scope(action_repo, session_fac
 async def test_pg_snooze_active_applied(action_repo, session_factory):
     """APPLIED: active exists with matching version → snoozed_until updated."""
     user_id = await insert_user(session_factory)
-    active_id = await _insert_active(
-        session_factory, user_id=user_id, target_version=1
-    )
+    active_id = await _insert_active(session_factory, user_id=user_id, target_version=1)
 
     snoozed_until = NOW + timedelta(hours=18)
     res = await action_repo.snooze_active(
@@ -652,9 +664,7 @@ async def test_pg_snooze_active_not_found(action_repo, session_factory):
 async def test_pg_snooze_active_stale(action_repo, session_factory):
     """STALE: active exists but with different version."""
     user_id = await insert_user(session_factory)
-    active_id = await _insert_active(
-        session_factory, user_id=user_id, target_version=2
-    )
+    active_id = await _insert_active(session_factory, user_id=user_id, target_version=2)
 
     res = await action_repo.snooze_active(
         user_id=user_id,
@@ -671,9 +681,7 @@ async def test_pg_snooze_active_stale(action_repo, session_factory):
 async def test_pg_snooze_active_duplicate(action_repo, session_factory):
     """DUPLICATE: same provider_message_id twice."""
     user_id = await insert_user(session_factory)
-    active_id = await _insert_active(
-        session_factory, user_id=user_id, target_version=1
-    )
+    active_id = await _insert_active(session_factory, user_id=user_id, target_version=1)
 
     r1 = await action_repo.snooze_active(
         user_id=user_id,
@@ -847,7 +855,9 @@ async def test_pg_unmute_chat_atomic_duplicate(action_repo, mute_repo, session_f
     assert r2.outcome == HandlingOutcome.DUPLICATE
 
 
-async def test_pg_atomic_methods_return_action_command_result(action_repo, session_factory):
+async def test_pg_atomic_methods_return_action_command_result(
+    action_repo, session_factory
+):
     """All atomic methods return ActionCommandResult instances."""
     user_id = await insert_user(session_factory)
     res = await action_repo.mute_chat_atomic(

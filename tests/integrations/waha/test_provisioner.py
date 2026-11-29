@@ -65,9 +65,7 @@ class FakeRepo:
     async def get_by_user(self, user_id: str):
         return self.assignment if user_id == USER else None
 
-    async def enqueue(
-        self, session_name: str, *, worker_id: str, action: str
-    ) -> bool:
+    async def enqueue(self, session_name: str, *, worker_id: str, action: str) -> bool:
         if (session_name, action) in self.enqueued:
             return False
         self.enqueued.append((session_name, action))
@@ -136,9 +134,7 @@ async def test_get_status_without_assignment_fails() -> None:
 
 async def test_get_pairing_qr_already_authorized() -> None:
     provisioner, repo = _provisioner()
-    repo.assignment = replace(
-        repo.assignment, status="connected", raw_status="WORKING"
-    )
+    repo.assignment = replace(repo.assignment, status="connected", raw_status="WORKING")
     result = await provisioner.get_pairing_qr(ConnectionRef("waha", "echo-0001"))
     assert result.outcome is PairingOutcome.ALREADY_AUTHORIZED
 

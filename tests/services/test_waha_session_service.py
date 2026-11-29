@@ -82,7 +82,9 @@ class FakeRepo:
         name = self._by_user.get(user_id)
         return self.rows.get(name) if name else None
 
-    async def _enqueue_locked(self, session_name: str, worker_id: str, action: str) -> bool:
+    async def _enqueue_locked(
+        self, session_name: str, worker_id: str, action: str
+    ) -> bool:
         for command in self.commands.values():
             if (
                 command.session_name == session_name
@@ -101,9 +103,7 @@ class FakeRepo:
         self.commands[command.command_id] = command
         return True
 
-    async def enqueue(
-        self, session_name: str, *, worker_id: str, action: str
-    ) -> bool:
+    async def enqueue(self, session_name: str, *, worker_id: str, action: str) -> bool:
         async with self._lock:
             return await self._enqueue_locked(session_name, worker_id, action)
 
@@ -137,9 +137,7 @@ class FakeRepo:
                         command,
                         status="claimed",
                         claimed_at=now,
-                        lease_expires_at=now.replace(
-                            microsecond=now.microsecond
-                        ),
+                        lease_expires_at=now.replace(microsecond=now.microsecond),
                         attempts=command.attempts + 1,
                     )
                     self.commands[command.command_id] = updated
@@ -175,8 +173,7 @@ class FakeRepo:
         return [
             c
             for c in self.commands.values()
-            if c.session_name == session_name
-            and c.status in ("pending", "claimed")
+            if c.session_name == session_name and c.status in ("pending", "claimed")
         ]
 
     async def apply_lifecycle(
@@ -338,9 +335,7 @@ _SETTINGS = WahaSettings(
 )
 
 
-def _service(
-    repo: FakeRepo, hooks: HooksRecorder | None = None
-) -> WahaSessionService:
+def _service(repo: FakeRepo, hooks: HooksRecorder | None = None) -> WahaSessionService:
     return WahaSessionService(
         sessions=repo,  # type: ignore[arg-type]
         settings=_SETTINGS,
@@ -397,8 +392,10 @@ async def test_status_matrix_starting_working() -> None:
         await _send(
             service,
             _event(
-                "session_status", assignment.session_name,
-                status="STARTING", timestamp=_EPOCH,
+                "session_status",
+                assignment.session_name,
+                status="STARTING",
+                timestamp=_EPOCH,
             ),
         )
         == "ok"
@@ -410,8 +407,10 @@ async def test_status_matrix_starting_working() -> None:
         await _send(
             service,
             _event(
-                "session_status", assignment.session_name,
-                status="WORKING", timestamp=_EPOCH + 5,
+                "session_status",
+                assignment.session_name,
+                status="WORKING",
+                timestamp=_EPOCH + 5,
             ),
         )
         == "ok"
@@ -429,11 +428,21 @@ async def test_stopped_and_failed_map_to_pairing_required_with_notify() -> None:
     service = _service(repo, hooks)
     await _send(
         service,
-        _event("session_status", assignment.session_name, status="WORKING", timestamp=_EPOCH),
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="WORKING",
+            timestamp=_EPOCH,
+        ),
     )
     await _send(
         service,
-        _event("session_status", assignment.session_name, status="STOPPED", timestamp=_EPOCH + 5),
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="STOPPED",
+            timestamp=_EPOCH + 5,
+        ),
     )
     row = await repo.get(assignment.session_name)
     assert row is not None and row.status == "pairing_required"
@@ -441,7 +450,12 @@ async def test_stopped_and_failed_map_to_pairing_required_with_notify() -> None:
 
     await _send(
         service,
-        _event("session_status", assignment.session_name, status="FAILED", timestamp=_EPOCH + 9),
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="FAILED",
+            timestamp=_EPOCH + 9,
+        ),
     )
     row = await repo.get(assignment.session_name)
     assert row is not None and row.status == "pairing_required"
@@ -454,13 +468,20 @@ async def test_unknown_status_is_ignored_without_state_change() -> None:
     service = _service(repo)
     await _send(
         service,
-        _event("session_status", assignment.session_name, status="WORKING", timestamp=_EPOCH),
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="WORKING",
+            timestamp=_EPOCH,
+        ),
     )
     outcome = await _send(
         service,
         _event(
-            "session_status", assignment.session_name,
-            status="SOME_FUTURE_STATUS", timestamp=_EPOCH + 5,
+            "session_status",
+            assignment.session_name,
+            status="SOME_FUTURE_STATUS",
+            timestamp=_EPOCH + 5,
         ),
     )
     assert outcome == "unknown_status"
@@ -474,7 +495,9 @@ async def test_unknown_session_is_safely_ignored() -> None:
     assert (
         await _send(
             service,
-            _event("session_status", "echo-unknown", status="WORKING", timestamp=_EPOCH),
+            _event(
+                "session_status", "echo-unknown", status="WORKING", timestamp=_EPOCH
+            ),
         )
         == "unknown_session"
     )
@@ -490,7 +513,9 @@ async def test_foreign_worker_event_is_rejected() -> None:
     )
     event["worker_id"] = OTHER_WORKER  # claims the authenticated worker...
     with pytest.raises(WahaCallbackForbiddenError, match="different worker"):
-        await _send(service, event, worker_id=OTHER_WORKER)  # ...but the session is not its
+        await _send(
+            service, event, worker_id=OTHER_WORKER
+        )  # ...but the session is not its
     row = await repo.get(assignment.session_name)
     assert row is not None and row.status == "provisioning"
 
@@ -499,7 +524,9 @@ async def test_body_worker_id_mismatch_is_rejected() -> None:
     repo = FakeRepo()
     assignment = await _assigned(repo)
     service = _service(repo)
-    event = _event("session_status", assignment.session_name, status="WORKING", timestamp=_EPOCH)
+    event = _event(
+        "session_status", assignment.session_name, status="WORKING", timestamp=_EPOCH
+    )
     event["worker_id"] = OTHER_WORKER
     with pytest.raises(WahaCallbackForbiddenError, match="does not match"):
         await _send(service, event)
@@ -548,11 +575,21 @@ async def test_duplicate_event_does_not_duplicate_effects() -> None:
     service = _service(repo, hooks)
     await _send(
         service,
-        _event("session_status", assignment.session_name, status="WORKING", timestamp=_EPOCH),
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="WORKING",
+            timestamp=_EPOCH,
+        ),
     )
     outcome = await _send(
         service,
-        _event("session_status", assignment.session_name, status="WORKING", timestamp=_EPOCH),
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="WORKING",
+            timestamp=_EPOCH,
+        ),
     )
     assert outcome == "ok"
     assert hooks.established == [USER]
@@ -564,11 +601,21 @@ async def test_out_of_order_events_apply_newest_only() -> None:
     service = _service(repo)
     await _send(
         service,
-        _event("session_status", assignment.session_name, status="WORKING", timestamp=_EPOCH + 5),
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="WORKING",
+            timestamp=_EPOCH + 5,
+        ),
     )
     outcome = await _send(
         service,
-        _event("session_status", assignment.session_name, status="STARTING", timestamp=_EPOCH),
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="STARTING",
+            timestamp=_EPOCH,
+        ),
     )
     assert outcome == "ok"
     row = await repo.get(assignment.session_name)
@@ -584,7 +631,12 @@ async def test_working_before_connection_row_completes_onboarding() -> None:
     service = _service(repo, hooks)
     outcome = await _send(
         service,
-        _event("session_status", assignment.session_name, status="WORKING", timestamp=_EPOCH),
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="WORKING",
+            timestamp=_EPOCH,
+        ),
     )
     assert outcome == "ok"
     row = await repo.get(assignment.session_name)
@@ -604,7 +656,12 @@ async def test_failed_effect_is_retried_on_duplicate_event() -> None:
     with pytest.raises(WahaCallbackRetryError):
         await _send(
             service,
-            _event("session_status", assignment.session_name, status="WORKING", timestamp=_EPOCH),
+            _event(
+                "session_status",
+                assignment.session_name,
+                status="WORKING",
+                timestamp=_EPOCH,
+            ),
         )
     row = await repo.get(assignment.session_name)
     assert row is not None
@@ -614,7 +671,12 @@ async def test_failed_effect_is_retried_on_duplicate_event() -> None:
     hooks.fail_established = False
     outcome = await _send(
         service,
-        _event("session_status", assignment.session_name, status="WORKING", timestamp=_EPOCH),
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="WORKING",
+            timestamp=_EPOCH,
+        ),
     )
     assert outcome == "ok"
     assert hooks.established == [USER]
@@ -658,7 +720,9 @@ async def test_qr_refresh_delivers_each_new_image() -> None:
     await _send(
         service,
         _event(
-            "qr_ready", assignment.session_name, status="SCAN_QR_CODE",
+            "qr_ready",
+            assignment.session_name,
+            status="SCAN_QR_CODE",
             timestamp=_EPOCH,
             extra={"qr": {"mimetype": "image/png", "data": "cXItMQ=="}},
         ),
@@ -666,7 +730,9 @@ async def test_qr_refresh_delivers_each_new_image() -> None:
     outcome = await _send(
         service,
         _event(
-            "qr_ready", assignment.session_name, status="SCAN_QR_CODE",
+            "qr_ready",
+            assignment.session_name,
+            status="SCAN_QR_CODE",
             timestamp=_EPOCH + 10,
             extra={"qr": {"mimetype": "image/png", "data": "cXItMg=="}},
         ),
@@ -685,7 +751,9 @@ async def test_duplicate_qr_image_not_resent() -> None:
     await _send(
         service,
         _event(
-            "qr_ready", assignment.session_name, status="SCAN_QR_CODE",
+            "qr_ready",
+            assignment.session_name,
+            status="SCAN_QR_CODE",
             timestamp=_EPOCH,
             extra={"qr": {"mimetype": "image/png", "data": "cXItMQ=="}},
         ),
@@ -693,7 +761,9 @@ async def test_duplicate_qr_image_not_resent() -> None:
     outcome = await _send(
         service,
         _event(
-            "qr_ready", assignment.session_name, status="SCAN_QR_CODE",
+            "qr_ready",
+            assignment.session_name,
+            status="SCAN_QR_CODE",
             timestamp=_EPOCH,  # same event retried
             extra={"qr": {"mimetype": "image/png", "data": "cXItMQ=="}},
         ),
@@ -705,7 +775,9 @@ async def test_duplicate_qr_image_not_resent() -> None:
     outcome = await _send(
         service,
         _event(
-            "qr_ready", assignment.session_name, status="SCAN_QR_CODE",
+            "qr_ready",
+            assignment.session_name,
+            status="SCAN_QR_CODE",
             timestamp=_EPOCH + 10,
             extra={"qr": {"mimetype": "image/png", "data": "cXItMQ=="}},
         ),
@@ -724,8 +796,10 @@ async def test_session_status_scan_queues_qr_effect_without_delivery() -> None:
     outcome = await _send(
         service,
         _event(
-            "session_status", assignment.session_name,
-            status="SCAN_QR_CODE", timestamp=_EPOCH,
+            "session_status",
+            assignment.session_name,
+            status="SCAN_QR_CODE",
+            timestamp=_EPOCH,
         ),
     )
     assert outcome == "ok"
@@ -736,7 +810,9 @@ async def test_session_status_scan_queues_qr_effect_without_delivery() -> None:
     outcome = await _send(
         service,
         _event(
-            "qr_ready", assignment.session_name, status="SCAN_QR_CODE",
+            "qr_ready",
+            assignment.session_name,
+            status="SCAN_QR_CODE",
             timestamp=_EPOCH,
             extra={"qr": {"mimetype": "image/png", "data": "cXItMQ=="}},
         ),
@@ -754,20 +830,29 @@ async def test_stale_qr_discarded_after_working() -> None:
     await _send(
         service,
         _event(
-            "qr_ready", assignment.session_name, status="SCAN_QR_CODE",
+            "qr_ready",
+            assignment.session_name,
+            status="SCAN_QR_CODE",
             timestamp=_EPOCH,
             extra={"qr": {"mimetype": "image/png", "data": "cXItMQ=="}},
         ),
     )
     await _send(
         service,
-        _event("session_status", assignment.session_name, status="WORKING", timestamp=_EPOCH + 5),
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="WORKING",
+            timestamp=_EPOCH + 5,
+        ),
     )
     # Old QR event arrives late — its timestamp predates WORKING.
     outcome = await _send(
         service,
         _event(
-            "qr_ready", assignment.session_name, status="SCAN_QR_CODE",
+            "qr_ready",
+            assignment.session_name,
+            status="SCAN_QR_CODE",
             timestamp=_EPOCH + 1,
             extra={"qr": {"mimetype": "image/png", "data": "cXItMw=="}},
         ),
@@ -788,7 +873,9 @@ async def test_concurrent_qr_refreshes_only_newest_delivered() -> None:
     service = _service(repo, hooks)
     # First (older) event applies but its delivery is made to block…
     first_event = _event(
-        "qr_ready", assignment.session_name, status="SCAN_QR_CODE",
+        "qr_ready",
+        assignment.session_name,
+        status="SCAN_QR_CODE",
         timestamp=_EPOCH,
         extra={"qr": {"mimetype": "image/png", "data": "cXItMQ=="}},
     )
@@ -804,7 +891,9 @@ async def test_concurrent_qr_refreshes_only_newest_delivered() -> None:
     second = await _send(
         service,
         _event(
-            "qr_ready", assignment.session_name, status="SCAN_QR_CODE",
+            "qr_ready",
+            assignment.session_name,
+            status="SCAN_QR_CODE",
             timestamp=_EPOCH + 10,
             extra={"qr": {"mimetype": "image/png", "data": "cXItMg=="}},
         ),
@@ -826,7 +915,9 @@ async def test_qr_delivery_failure_raises_retry_and_stays_queued() -> None:
         await _send(
             service,
             _event(
-                "qr_ready", assignment.session_name, status="SCAN_QR_CODE",
+                "qr_ready",
+                assignment.session_name,
+                status="SCAN_QR_CODE",
                 timestamp=_EPOCH,
                 extra={"qr": {"mimetype": "image/png", "data": "cXItMQ=="}},
             ),
@@ -839,7 +930,9 @@ async def test_qr_delivery_failure_raises_retry_and_stays_queued() -> None:
     outcome = await _send(
         service,
         _event(
-            "qr_ready", assignment.session_name, status="SCAN_QR_CODE",
+            "qr_ready",
+            assignment.session_name,
+            status="SCAN_QR_CODE",
             timestamp=_EPOCH,
             extra={"qr": {"mimetype": "image/png", "data": "cXItMQ=="}},
         ),
@@ -856,7 +949,9 @@ async def test_qr_event_for_foreign_worker_rejected() -> None:
         await _send(
             service,
             _event(
-                "qr_ready", assignment.session_name, status="SCAN_QR_CODE",
+                "qr_ready",
+                assignment.session_name,
+                status="SCAN_QR_CODE",
                 timestamp=_EPOCH,
                 extra={"qr": {"mimetype": "image/png", "data": "cXItMQ=="}},
             ),
@@ -1068,7 +1163,12 @@ async def test_reconcile_connection_backfills_and_completes_pending_effect() -> 
     with pytest.raises(WahaCallbackRetryError):
         await _send(
             service,
-            _event("session_status", assignment.session_name, status="WORKING", timestamp=_EPOCH),
+            _event(
+                "session_status",
+                assignment.session_name,
+                status="WORKING",
+                timestamp=_EPOCH,
+            ),
         )
     hooks.fail_established = False
     assert await service.reconcile_connection(USER) == "ok"
@@ -1081,7 +1181,10 @@ async def test_reconcile_connection_without_state() -> None:
     assert await service.reconcile_connection(USER) == "no_assignment"
     await _assigned(repo)
     assert await service.reconcile_connection(USER) == "no_lifecycle_state"
-    assert await service.reconcile_connection("22222222-2222-2222-2222-222222222222") == "no_assignment"
+    assert (
+        await service.reconcile_connection("22222222-2222-2222-2222-222222222222")
+        == "no_assignment"
+    )
 
 
 async def test_effect_without_hooks_is_cleared() -> None:
@@ -1091,7 +1194,12 @@ async def test_effect_without_hooks_is_cleared() -> None:
     assert (
         await _send(
             service,
-            _event("session_status", assignment.session_name, status="WORKING", timestamp=_EPOCH),
+            _event(
+                "session_status",
+                assignment.session_name,
+                status="WORKING",
+                timestamp=_EPOCH,
+            ),
         )
         == "ok"
     )
@@ -1100,7 +1208,9 @@ async def test_effect_without_hooks_is_cleared() -> None:
 
 
 def test_event_datetime_parses_and_falls_back() -> None:
-    assert event_datetime(1795718136.42).timestamp() == pytest.approx(1795718136.42, abs=1)
+    assert event_datetime(1795718136.42).timestamp() == pytest.approx(
+        1795718136.42, abs=1
+    )
     assert event_datetime(None) is not None
     assert event_datetime("not-a-number") is not None
 
@@ -1126,8 +1236,10 @@ async def test_unknown_pending_effect_is_cleared_safely() -> None:
     outcome = await _send(
         service,
         _event(
-            "session_status", assignment.session_name,
-            status="SCAN_QR_CODE", timestamp=_EPOCH,
+            "session_status",
+            assignment.session_name,
+            status="SCAN_QR_CODE",
+            timestamp=_EPOCH,
         ),
     )
     assert outcome == "ok"

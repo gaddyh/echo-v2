@@ -124,9 +124,7 @@ async def test_current_actionable_excludes_stale_version():
 async def test_current_actionable_excludes_acknowledged():
     service, active_repo, chat_state_repo, _ = _make_service()
     await _setup_chat(chat_state_repo, CHAT_ID_A)
-    await _setup_active(
-        active_repo, CHAT_ID_A, acknowledged_at=NOW
-    )
+    await _setup_active(active_repo, CHAT_ID_A, acknowledged_at=NOW)
     items = await service.current_actionable(USER_ID, now=NOW)
     assert len(items) == 0
 
@@ -134,9 +132,7 @@ async def test_current_actionable_excludes_acknowledged():
 async def test_current_actionable_excludes_snoozed():
     service, active_repo, chat_state_repo, _ = _make_service()
     await _setup_chat(chat_state_repo, CHAT_ID_A)
-    await _setup_active(
-        active_repo, CHAT_ID_A, snoozed_until=NOW + timedelta(hours=6)
-    )
+    await _setup_active(active_repo, CHAT_ID_A, snoozed_until=NOW + timedelta(hours=6))
     items = await service.current_actionable(USER_ID, now=NOW)
     assert len(items) == 0
 
@@ -145,9 +141,7 @@ async def test_current_actionable_includes_expired_snooze():
     """An item whose snooze time has passed is actionable again."""
     service, active_repo, chat_state_repo, _ = _make_service()
     await _setup_chat(chat_state_repo, CHAT_ID_A)
-    await _setup_active(
-        active_repo, CHAT_ID_A, snoozed_until=NOW - timedelta(hours=1)
-    )
+    await _setup_active(active_repo, CHAT_ID_A, snoozed_until=NOW - timedelta(hours=1))
     items = await service.current_actionable(USER_ID, now=NOW)
     assert len(items) == 1
 
@@ -178,12 +172,8 @@ async def test_current_actionable_sorted_oldest_first():
     await _setup_chat(chat_state_repo, CHAT_ID_A)
     await _setup_chat(chat_state_repo, CHAT_ID_B)
     # Chat B is older (waiting_since earlier).
-    await _setup_active(
-        active_repo, CHAT_ID_B, waiting_since=NOW - timedelta(hours=5)
-    )
-    await _setup_active(
-        active_repo, CHAT_ID_A, waiting_since=NOW - timedelta(hours=1)
-    )
+    await _setup_active(active_repo, CHAT_ID_B, waiting_since=NOW - timedelta(hours=5))
+    await _setup_active(active_repo, CHAT_ID_A, waiting_since=NOW - timedelta(hours=1))
     items = await service.current_actionable(USER_ID, now=NOW)
     assert len(items) == 2
     assert items[0].chat_id == CHAT_ID_B  # older first

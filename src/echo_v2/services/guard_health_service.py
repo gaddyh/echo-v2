@@ -81,9 +81,7 @@ class GuardHealthService:
         async with self._session_factory() as session:
             connections = await self._query_connections(session)
             connection_summary = self._summarize_connections(connections)
-            messages_1h, latest_msg = await self._count_messages(
-                session, hour_ago
-            )
+            messages_1h, latest_msg = await self._count_messages(session, hour_ago)
             messages_24h, _ = await self._count_messages(session, day_ago)
             sec_1h, sec_24h = await self._count_security(session, hour_ago, day_ago)
             exp_1h, exp_24h = await self._count_exposure(session, hour_ago, day_ago)
@@ -129,9 +127,7 @@ class GuardHealthService:
             connector_events_24h=connector,
         )
 
-    async def _query_connections(
-        self, session: AsyncSession
-    ) -> list[dict[str, Any]]:
+    async def _query_connections(self, session: AsyncSession) -> list[dict[str, Any]]:
         result = await session.execute(
             select(
                 WhatsAppConnectionRow.user_id,
@@ -248,8 +244,7 @@ class GuardHealthService:
             .limit(10)
         )
         return [
-            {"error": (row[0] or "(none)")[:200], "count": row[1]}
-            for row in result
+            {"error": (row[0] or "(none)")[:200], "count": row[1]} for row in result
         ]
 
     async def _stuck_enrichments(
@@ -314,9 +309,7 @@ class GuardHealthService:
         row = result.one()
         return row[0] or 0, float(row[1] or 0)
 
-    async def _guard_alerts(
-        self, session: AsyncSession, day_ago: datetime
-    ) -> int:
+    async def _guard_alerts(self, session: AsyncSession, day_ago: datetime) -> int:
         result = await session.execute(
             select(func.count(GuardAlertRow.id)).where(
                 GuardAlertRow.created_at >= day_ago

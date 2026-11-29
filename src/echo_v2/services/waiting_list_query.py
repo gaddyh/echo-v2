@@ -184,9 +184,7 @@ class WaitingListQueryService:
 
         views: list[WaitingForMeView] = []
         for active in actives:
-            view = await self._build_view(
-                user_id, active, contact_meta=contact_meta
-            )
+            view = await self._build_view(user_id, active, contact_meta=contact_meta)
             views.append(view)
         return views
 

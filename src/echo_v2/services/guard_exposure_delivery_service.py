@@ -30,8 +30,14 @@ from echo_v2.persistence.user_repository import PostgresUserRepository
 
 class SchedulingCreator(Protocol):
     async def create_once(
-        self, *, request_id: str, user_id: str, type: ScheduledActionType,
-        execute_at_utc: datetime, timezone_name: str, payload: dict[str, object],
+        self,
+        *,
+        request_id: str,
+        user_id: str,
+        type: ScheduledActionType,
+        execute_at_utc: datetime,
+        timezone_name: str,
+        payload: dict[str, object],
     ) -> tuple[ScheduledAction, bool]: ...
 
     async def cancel(self, action_id: str, user_id: str) -> bool: ...
@@ -72,14 +78,20 @@ class ExposureDeliveryService:
         links = await self._links.list_active_for_child(assessment.child_user_id)
 
         if not self._enabled:
-            await self._fan_out_terminal(links, assessment, assessment_id, now, reason="disabled")
+            await self._fan_out_terminal(
+                links, assessment, assessment_id, now, reason="disabled"
+            )
             return "disabled"
         if assessment.significant_exposure is not True:
-            await self._fan_out_terminal(links, assessment, assessment_id, now, reason="not_exposure")
+            await self._fan_out_terminal(
+                links, assessment, assessment_id, now, reason="not_exposure"
+            )
             return "not_exposure"
 
         security_rows = await self._security_assessments.list_for_chat(
-            child_user_id=assessment.child_user_id, chat_id=assessment.chat_id, limit=100
+            child_user_id=assessment.child_user_id,
+            chat_id=assessment.chat_id,
+            limit=100,
         )
         if security_assessment is not None:
             security_rows.append(security_assessment)
@@ -88,12 +100,20 @@ class ExposureDeliveryService:
             and _overlaps(assessment.evidence_message_ids, row.evidence_message_ids)
             for row in security_rows
         ):
-            await self._fan_out_terminal(links, assessment, assessment_id, now, reason="security_precedence")
+            await self._fan_out_terminal(
+                links, assessment, assessment_id, now, reason="security_precedence"
+            )
             return "security_precedence"
 
         if not links:
-            outcome = await self._ensure_outcome(assessment, assessment_id, now, guardian_user_id="")
-            await self._save(outcome, status=ParentAttentionOutcomeStatus.NOT_SENT, reason="no_active_link")
+            outcome = await self._ensure_outcome(
+                assessment, assessment_id, now, guardian_user_id=""
+            )
+            await self._save(
+                outcome,
+                status=ParentAttentionOutcomeStatus.NOT_SENT,
+                reason="no_active_link",
+            )
             return "no_active_link"
 
         any_scheduled = False
@@ -111,7 +131,10 @@ class ExposureDeliveryService:
                     any_scheduled = True
             except Exception:  # noqa: BLE001 - isolate per-guardian failures
                 outcome = await self._ensure_outcome(
-                    assessment, assessment_id, now, guardian_user_id=link.guardian_user_id
+                    assessment,
+                    assessment_id,
+                    now,
+                    guardian_user_id=link.guardian_user_id,
                 )
                 await self._save(
                     outcome,
@@ -123,7 +146,12 @@ class ExposureDeliveryService:
 
         if any_scheduled:
             return "scheduled"
-        for priority in ("duplicate_evidence", "no_guardian_phone", "already_scheduled", "already_sent"):
+        for priority in (
+            "duplicate_evidence",
+            "no_guardian_phone",
+            "already_scheduled",
+            "already_sent",
+        ):
             if priority in results:
                 return priority
         return "no_action"
@@ -138,14 +166,20 @@ class ExposureDeliveryService:
         reason: str,
     ) -> None:
         if not links:
-            outcome = await self._ensure_outcome(assessment, assessment_id, now, guardian_user_id="")
-            await self._save(outcome, status=ParentAttentionOutcomeStatus.NOT_SENT, reason=reason)
+            outcome = await self._ensure_outcome(
+                assessment, assessment_id, now, guardian_user_id=""
+            )
+            await self._save(
+                outcome, status=ParentAttentionOutcomeStatus.NOT_SENT, reason=reason
+            )
             return
         for link in links:
             outcome = await self._ensure_outcome(
                 assessment, assessment_id, now, guardian_user_id=link.guardian_user_id
             )
-            await self._save(outcome, status=ParentAttentionOutcomeStatus.NOT_SENT, reason=reason)
+            await self._save(
+                outcome, status=ParentAttentionOutcomeStatus.NOT_SENT, reason=reason
+            )
 
     async def _evaluate_for_guardian(
         self,
@@ -174,20 +208,35 @@ class ExposureDeliveryService:
             chat_id=assessment.chat_id,
             evidence_message_ids=assessment.evidence_message_ids,
         )
-        if any(item.status in {
-            ParentAttentionOutcomeStatus.SCHEDULED,
-            ParentAttentionOutcomeStatus.SENT,
-        } for item in duplicates if item.assessment_id != assessment_id):
-            await self._save(outcome, status=ParentAttentionOutcomeStatus.NOT_SENT, reason="already_notified")
+        if any(
+            item.status
+            in {
+                ParentAttentionOutcomeStatus.SCHEDULED,
+                ParentAttentionOutcomeStatus.SENT,
+            }
+            for item in duplicates
+            if item.assessment_id != assessment_id
+        ):
+            await self._save(
+                outcome,
+                status=ParentAttentionOutcomeStatus.NOT_SENT,
+                reason="already_notified",
+            )
             return "duplicate_evidence"
 
         guardian_phone = await self._users.get_phone_by_id(guardian_user_id)
         if guardian_phone is None:
-            await self._save(outcome, status=ParentAttentionOutcomeStatus.NOT_SENT, reason="no_guardian_phone")
+            await self._save(
+                outcome,
+                status=ParentAttentionOutcomeStatus.NOT_SENT,
+                reason="no_guardian_phone",
+            )
             return "no_guardian_phone"
 
         request_id = f"guard-exposure:{guardian_user_id}:{assessment.child_user_id}:{assessment.chat_id}:{assessment_id}"
-        action_id = str(uuid5(NAMESPACE_URL, f"echo:send:{guardian_user_id}:{request_id}"))
+        action_id = str(
+            uuid5(NAMESPACE_URL, f"echo:send:{guardian_user_id}:{request_id}")
+        )
         reserved = await self._delivery.reserve_state(
             ExposureDeliveryState(
                 guardian_user_id=guardian_user_id,
@@ -225,7 +274,10 @@ class ExposureDeliveryService:
                 "template": {
                     "name": self._template_name,
                     "language": self._template_language,
-                    "body_params": [assessment.chat_name or assessment.chat_id, assessment.summary],
+                    "body_params": [
+                        assessment.chat_name or assessment.chat_id,
+                        assessment.summary,
+                    ],
                 },
             },
         )
@@ -285,13 +337,20 @@ class ExposureDeliveryService:
         guardian_user_id = str(payload.get("guardian_user_id", ""))
         if not assessment_id or not guardian_user_id:
             return False
-        outcome = await self._delivery.get_outcome(assessment_id, guardian_user_id=guardian_user_id)
-        return outcome is not None and outcome.status is ParentAttentionOutcomeStatus.SCHEDULED
+        outcome = await self._delivery.get_outcome(
+            assessment_id, guardian_user_id=guardian_user_id
+        )
+        return (
+            outcome is not None
+            and outcome.status is ParentAttentionOutcomeStatus.SCHEDULED
+        )
 
     async def mark_evaluation_failed(
         self, *, assessment_id: str, error: str, guardian_user_id: str = ""
     ) -> None:
-        outcome = await self._delivery.get_outcome(assessment_id, guardian_user_id=guardian_user_id)
+        outcome = await self._delivery.get_outcome(
+            assessment_id, guardian_user_id=guardian_user_id
+        )
         if outcome is not None:
             await self._save(
                 outcome,
@@ -356,9 +415,16 @@ class ExposureDeliveryService:
         return touched
 
     async def _ensure_outcome(
-        self, assessment: ExposureAssessment, assessment_id: str, now: datetime, *, guardian_user_id: str
+        self,
+        assessment: ExposureAssessment,
+        assessment_id: str,
+        now: datetime,
+        *,
+        guardian_user_id: str,
     ) -> ExposureDeliveryOutcome:
-        current = await self._delivery.get_outcome(assessment_id, guardian_user_id=guardian_user_id)
+        current = await self._delivery.get_outcome(
+            assessment_id, guardian_user_id=guardian_user_id
+        )
         if current is not None:
             return current
         outcome = ExposureDeliveryOutcome(

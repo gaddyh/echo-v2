@@ -19,7 +19,13 @@ class FakeOperationsService:
         self.response = GuardActivityResponse(
             guardian_user_id="guardian",
             generated_at=datetime(2026, 10, 15, tzinfo=timezone.utc),
-            summary={"analyzed": 1, "yes": 1, "no": 0, "unknown": 0, "notifications": 1},
+            summary={
+                "analyzed": 1,
+                "yes": 1,
+                "no": 0,
+                "unknown": 0,
+                "notifications": 1,
+            },
             children=({"id": "child", "name": "Shay"},),
             analyses=(
                 {
@@ -61,8 +67,16 @@ class FakeOpsSnapshot:
             "filters": {"provider": "all", "worker_id": None, "user_id": None},
             "settings": {},
             "sections": {
-                "providers": {"available": True, "providers": [], "connection_summary": {}},
-                "waha_infrastructure": {"available": True, "worker_summary": {}, "workers": []},
+                "providers": {
+                    "available": True,
+                    "providers": [],
+                    "connection_summary": {},
+                },
+                "waha_infrastructure": {
+                    "available": True,
+                    "worker_summary": {},
+                    "workers": [],
+                },
                 "users": {"available": True, "users": []},
                 "ingestion": {"available": True, "waha_inbox": {"current": {}}},
                 "media": {"available": True},
@@ -107,7 +121,13 @@ class FakeErrorView:
             "total_in_window": 1,
             "offset": 0,
             "limit": 50,
-            "aggregates": [{"subsystem": "waha_message_consumer", "category": "inbox_retryable", "count": 1}],
+            "aggregates": [
+                {
+                    "subsystem": "waha_message_consumer",
+                    "category": "inbox_retryable",
+                    "count": 1,
+                }
+            ],
             "notes": "",
         }
 
@@ -147,7 +167,8 @@ async def test_operations_route_requires_session_and_serializes_activity() -> No
             "/api/debug/guard/operations/assessment-1", cookies={"wls": session_id}
         )
         context = await client.get(
-            "/api/debug/guard/operations/assessment-1/context", cookies={"wls": session_id}
+            "/api/debug/guard/operations/assessment-1/context",
+            cookies={"wls": session_id},
         )
         page = await client.get("/debug/guard/operations")
 
@@ -280,7 +301,9 @@ async def test_operations_token_exchange_sets_session_cookie_for_valid_token() -
     _, token = await tokens.issue(user_id="guardian")
     service = FakeOperationsService()
     async with _client(service, tokens) as client:
-        response = await client.get(f"/q/guard/operations/{token}", follow_redirects=False)
+        response = await client.get(
+            f"/q/guard/operations/{token}", follow_redirects=False
+        )
     assert response.status_code == 303
     assert response.headers["location"] == "/debug/guard/operations"
     assert "wls=" in response.headers["set-cookie"]
@@ -295,7 +318,8 @@ async def test_operations_detail_and_context_reject_expired_session() -> None:
             "/api/debug/guard/operations/assessment-1", cookies={"wls": "expired"}
         )
         context = await client.get(
-            "/api/debug/guard/operations/assessment-1/context", cookies={"wls": "expired"}
+            "/api/debug/guard/operations/assessment-1/context",
+            cookies={"wls": "expired"},
         )
     assert detail.status_code == 401
     assert context.status_code == 401
@@ -362,7 +386,9 @@ async def test_admin_user_detail_and_errors_require_admin() -> None:
             params={"subsystem": "waha_message_consumer", "severity": "retryable"},
             cookies={"wls": session_id},
         )
-    async with _client(service, tokens, {"admin"}, FakeOpsSnapshot(), FakeErrorView()) as client:
+    async with _client(
+        service, tokens, {"admin"}, FakeOpsSnapshot(), FakeErrorView()
+    ) as client:
         non_admin = await client.get(
             "/api/debug/guard/admin/users/1234", cookies={"wls": guardian_session}
         )

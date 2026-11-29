@@ -63,7 +63,9 @@ class ExposureDeliveryRepository(Protocol):
         pending_only: bool = False,
     ) -> list[ExposureDeliveryOutcome]: ...
 
-    async def list_reconcilable(self, *, limit: int = 100) -> list[ExposureDeliveryOutcome]: ...
+    async def list_reconcilable(
+        self, *, limit: int = 100
+    ) -> list[ExposureDeliveryOutcome]: ...
 
 
 class InMemoryExposureDeliveryRepository:
@@ -77,16 +79,16 @@ class InMemoryExposureDeliveryRepository:
         return self.states.get((guardian_user_id, child_user_id, chat_id))
 
     async def save_state(self, state: ExposureDeliveryState) -> None:
-        self.states[(state.guardian_user_id, state.child_user_id, state.chat_id)] = replace(
-            state, updated_at=state.updated_at or datetime.now(timezone.utc)
+        self.states[(state.guardian_user_id, state.child_user_id, state.chat_id)] = (
+            replace(state, updated_at=state.updated_at or datetime.now(timezone.utc))
         )
 
     async def reserve_state(self, state: ExposureDeliveryState) -> bool:
         key = (state.guardian_user_id, state.child_user_id, state.chat_id)
         current = self.states.get(key)
-        if current is not None and set(current.last_scheduled_evidence_ids).intersection(
-            state.last_scheduled_evidence_ids
-        ):
+        if current is not None and set(
+            current.last_scheduled_evidence_ids
+        ).intersection(state.last_scheduled_evidence_ids):
             return False
         await self.save_state(state)
         return True
@@ -116,16 +118,26 @@ class InMemoryExposureDeliveryRepository:
             and outcome.child_user_id == child_user_id
             and outcome.chat_id == chat_id
             and evidence.intersection(outcome.evidence_message_ids)
-            and (not pending_only or outcome.status is ParentAttentionOutcomeStatus.SCHEDULED)
+            and (
+                not pending_only
+                or outcome.status is ParentAttentionOutcomeStatus.SCHEDULED
+            )
         ]
 
-    async def list_reconcilable(self, *, limit: int = 100) -> list[ExposureDeliveryOutcome]:
+    async def list_reconcilable(
+        self, *, limit: int = 100
+    ) -> list[ExposureDeliveryOutcome]:
         rows = [
-            outcome for outcome in self.outcomes.values()
+            outcome
+            for outcome in self.outcomes.values()
             if outcome.status is ParentAttentionOutcomeStatus.SCHEDULED
         ]
-        rows.sort(key=lambda item: item.updated_at or datetime.min.replace(tzinfo=timezone.utc))
-        return rows[:max(0, limit)]
+        rows.sort(
+            key=lambda item: (
+                item.updated_at or datetime.min.replace(tzinfo=timezone.utc)
+            )
+        )
+        return rows[: max(0, limit)]
 
 
 __all__ = [

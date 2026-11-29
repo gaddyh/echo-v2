@@ -34,13 +34,13 @@ class TimeParseError(ValueError):
 
 # Hebrew day names → weekday number (Monday=0 ... Sunday=6).
 _HEBREW_DAYS: dict[str, int] = {
-    "ראשון": 6,      # Sunday
-    "שני": 0,        # Monday
-    "שלישי": 1,      # Tuesday
-    "רביעי": 2,      # Wednesday
-    "חמישי": 3,      # Thursday
-    "שישי": 4,       # Friday
-    "שבת": 5,        # Saturday
+    "ראשון": 6,  # Sunday
+    "שני": 0,  # Monday
+    "שלישי": 1,  # Tuesday
+    "רביעי": 2,  # Wednesday
+    "חמישי": 3,  # Thursday
+    "שישי": 4,  # Friday
+    "שבת": 5,  # Saturday
 }
 
 _ENGLISH_DAYS: dict[str, int] = {
@@ -167,9 +167,7 @@ def _valid_hm(hour: int, minute: int) -> bool:
     return 0 <= hour <= 23 and 0 <= minute <= 59
 
 
-def _try_relative_hours(
-    text: str, now_local: datetime
-) -> _ParseResult | None:
+def _try_relative_hours(text: str, now_local: datetime) -> _ParseResult | None:
     """Match 'בעוד שעה' / 'בעוד שעתיים' / 'in 1 hour' / 'in 2 hours'."""
     # Hebrew: בעוד שעה (1 hour), בעוד שעתיים (2 hours), בעוד 3 שעות
     m = re.match(r"^בעוד\s+שעה$", text)
@@ -192,9 +190,7 @@ def _try_relative_hours(
     return None
 
 
-def _try_relative_minutes(
-    text: str, now_local: datetime
-) -> _ParseResult | None:
+def _try_relative_minutes(text: str, now_local: datetime) -> _ParseResult | None:
     """Match 'בעוד חצי שעה' / 'in 30 minutes' / 'in 30 min'."""
     m = re.match(r"^בעוד\s+חצי\s+שעה$", text)
     if m:
@@ -211,9 +207,7 @@ def _try_relative_minutes(
     return None
 
 
-def _try_tomorrow_at_time(
-    text: str, now_local: datetime
-) -> _ParseResult | None:
+def _try_tomorrow_at_time(text: str, now_local: datetime) -> _ParseResult | None:
     """Match 'מחר ב-8' / 'מחר ב8' / 'tomorrow at 8' / 'tomorrow 8:00'."""
     # Hebrew: מחר ב-8 / מחר ב8 / מחר ב-8:30
     m = re.match(r"^מחר\s+ב[-\s]*(.+)$", text)
@@ -221,9 +215,7 @@ def _try_tomorrow_at_time(
         hm = _extract_hour_minute(m.group(1))
         if hm:
             tomorrow = now_local.date() + timedelta(days=1)
-            return _ParseResult(
-                local_dt=datetime.combine(tomorrow, _hm_to_time(*hm))
-            )
+            return _ParseResult(local_dt=datetime.combine(tomorrow, _hm_to_time(*hm)))
 
     # English: tomorrow at 8 / tomorrow 8:00 / tomorrow at 8pm
     m = re.match(r"^tomorrow\s+(?:at\s+)?(.+)$", text, re.IGNORECASE)
@@ -231,16 +223,12 @@ def _try_tomorrow_at_time(
         hm = _extract_hour_minute(m.group(1))
         if hm:
             tomorrow = now_local.date() + timedelta(days=1)
-            return _ParseResult(
-                local_dt=datetime.combine(tomorrow, _hm_to_time(*hm))
-            )
+            return _ParseResult(local_dt=datetime.combine(tomorrow, _hm_to_time(*hm)))
 
     return None
 
 
-def _try_day_name_at_time(
-    text: str, now_local: datetime
-) -> _ParseResult | None:
+def _try_day_name_at_time(text: str, now_local: datetime) -> _ParseResult | None:
     """Match 'יום ראשון ב-10' / 'sunday at 10' / 'sunday 10:00'."""
     # Hebrew: יום <day> ב-<time>
     m = re.match(r"^יום\s+(\S+)\s+ב[-\s]*(.+)$", text)
@@ -265,9 +253,7 @@ def _try_day_name_at_time(
     return None
 
 
-def _try_bare_time(
-    text: str, now_local: datetime
-) -> _ParseResult | None:
+def _try_bare_time(text: str, now_local: datetime) -> _ParseResult | None:
     """Match 'ב-8' / 'at 8' / '8:00' / '8pm' / '20' — time today or tomorrow."""
     hm = _extract_hour_minute(text)
     if hm is None:
@@ -278,16 +264,12 @@ def _try_bare_time(
 
     # If the time has already passed today, schedule for tomorrow.
     if candidate <= now_local.replace(tzinfo=None):
-        candidate = datetime.combine(
-            today + timedelta(days=1), _hm_to_time(*hm)
-        )
+        candidate = datetime.combine(today + timedelta(days=1), _hm_to_time(*hm))
 
     return _ParseResult(local_dt=candidate)
 
 
-def _try_explicit_datetime(
-    text: str, tz: ZoneInfo
-) -> _ParseResult | None:
+def _try_explicit_datetime(text: str, tz: ZoneInfo) -> _ParseResult | None:
     """Match '2026-09-05 08:00' or '2026-09-05T08:00:00'."""
     # Try ISO format.
     for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S"):
@@ -304,6 +286,7 @@ def _try_explicit_datetime(
 
 def _hm_to_time(hour: int, minute: int) -> time:
     from datetime import time as dt_time
+
     return dt_time(hour=hour, minute=minute)
 
 
@@ -318,9 +301,7 @@ def _next_weekday_at_time(
     days_ahead = (target_weekday - current_weekday) % 7
     if days_ahead == 0:
         # Same day — check if the time is still ahead.
-        candidate = datetime.combine(
-            now_local.date(), _hm_to_time(hour, minute)
-        )
+        candidate = datetime.combine(now_local.date(), _hm_to_time(hour, minute))
         if candidate <= now_local.replace(tzinfo=None):
             days_ahead = 7
 

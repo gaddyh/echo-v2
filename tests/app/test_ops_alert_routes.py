@@ -63,11 +63,11 @@ class FakeOpsDigestRepository:
         if not any(d.digest_key == digest.digest_key for d in self._stored):
             self._stored.append(digest)
 
-    async def list_since(
-        self, *, since: datetime, limit: int = 100
-    ) -> list[OpsDigest]:
+    async def list_since(self, *, since: datetime, limit: int = 100) -> list[OpsDigest]:
         return [
-            d for d in self._stored if d.received_at is not None and d.received_at >= since
+            d
+            for d in self._stored
+            if d.received_at is not None and d.received_at >= since
         ][:limit]
 
     async def latest(self) -> OpsDigest | None:
@@ -190,9 +190,7 @@ async def test_ingest_rejects_invalid_payloads() -> None:
 
         bad_body = _digest_payload()
         bad_body["body"] = "not json"
-        r = await client.post(
-            "/internal/ops-alerts", json=bad_body, headers=_auth()
-        )
+        r = await client.post("/internal/ops-alerts", json=bad_body, headers=_auth())
         assert r.status_code == 400
 
         no_one_liner = _digest_payload()

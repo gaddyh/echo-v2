@@ -564,8 +564,10 @@ async def test_e2e_video_through_gemini_and_guard_analyzers_clean():
     finally:
         await openai_client.close()
 
-    print(f"[e2e-guard] safety: parent_should_know={safety.parent_should_know} "
-          f"child_role={safety.child_role.value} summary={safety.summary}")
+    print(
+        f"[e2e-guard] safety: parent_should_know={safety.parent_should_know} "
+        f"child_role={safety.child_role.value} summary={safety.summary}"
+    )
     # A benign video should not trigger a safety concern.
     assert safety.parent_should_know is not True, (
         f"Benign video should not trigger parent_should_know=True: {safety.summary}"
@@ -582,8 +584,10 @@ async def test_e2e_video_through_gemini_and_guard_analyzers_clean():
     finally:
         await openai_client.close()
 
-    print(f"[e2e-guard] exposure: significant={exposure.significant_exposure} "
-          f"category={exposure.category} summary={exposure.summary}")
+    print(
+        f"[e2e-guard] exposure: significant={exposure.significant_exposure} "
+        f"category={exposure.category} summary={exposure.summary}"
+    )
     # A benign video should not trigger a significant exposure event.
     assert exposure.significant_exposure is not True, (
         f"Benign video should not trigger significant_exposure=True: {exposure.summary}"
@@ -620,7 +624,9 @@ async def test_e2e_youtube_summarization_real_gemini():
     summarizer = GeminiVideoSummarizer(
         api_key=os.environ["GEMINI_API_KEY"],
         model=os.environ.get("GEMINI_VIDEO_MODEL", "gemini-3.5-flash-lite"),
-        youtube_max_seconds=int(os.environ.get("GEMINI_VIDEO_YOUTUBE_MAX_SECONDS", "60")),
+        youtube_max_seconds=int(
+            os.environ.get("GEMINI_VIDEO_YOUTUBE_MAX_SECONDS", "60")
+        ),
     )
     try:
         result = await summarizer.summarize_youtube(_YOUTUBE_TEST_URL)

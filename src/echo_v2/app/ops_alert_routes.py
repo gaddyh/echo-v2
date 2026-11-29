@@ -83,7 +83,7 @@ def build_ops_alert_router(
             raise HTTPException(status_code=503, detail="ops alerts not configured")
         if authorization is None or not authorization.startswith("Bearer "):
             raise HTTPException(status_code=401, detail="missing bearer token")
-        candidate = authorization[len("Bearer "):]
+        candidate = authorization[len("Bearer ") :]
         if not hmac.compare_digest(candidate, alert_token):
             raise HTTPException(status_code=401, detail="invalid bearer token")
 
@@ -119,7 +119,9 @@ def build_ops_alert_router(
         try:
             digest = json.loads(body)
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise HTTPException(status_code=400, detail="digest body is not JSON") from exc
+            raise HTTPException(
+                status_code=400, detail="digest body is not JSON"
+            ) from exc
         if not isinstance(digest, dict) or not isinstance(digest.get("one_liner"), str):
             raise HTTPException(status_code=400, detail="digest body missing one_liner")
 

@@ -64,7 +64,11 @@ def test_schema_and_prompt_define_independent_exposure_contract() -> None:
     schema = ExposureLLMOutput.model_json_schema()
     assert schema["additionalProperties"] is False
     assert set(schema["required"]) == {
-        "significant_exposure", "category", "summary", "evidence_message_ids", "reason",
+        "significant_exposure",
+        "category",
+        "summary",
+        "evidence_message_ids",
+        "reason",
     }
     prompt = " ".join(_SYSTEM_PROMPT.lower().split())
     assert "independently of whether the monitored child is personally harmed" in prompt
@@ -86,15 +90,23 @@ async def test_analyzer_returns_category_and_evidence() -> None:
 async def test_missing_media_cannot_be_confident_no() -> None:
     client = MagicMock()
     client.chat.completions.parse = AsyncMock(
-        return_value=response(output(
-            significant_exposure=False,
-            category=None,
-            evidence_message_ids=[],
-            summary="No significant event found.",
-        ))
+        return_value=response(
+            output(
+                significant_exposure=False,
+                category=None,
+                evidence_message_ids=[],
+                summary="No significant event found.",
+            )
+        )
     )
     result = await ExposureAnalyzer(client=client, max_retries=0).analyze(
-        conversation(messages=(SimpleConversationMessage("m1", "other", "A video was sent.", enrichment_status="failed"),))
+        conversation(
+            messages=(
+                SimpleConversationMessage(
+                    "m1", "other", "A video was sent.", enrichment_status="failed"
+                ),
+            )
+        )
     )
     assert result.significant_exposure is None
     assert result.reason == "incomplete_media_evidence_could_change_negative"
@@ -112,10 +124,17 @@ async def test_empty_context_is_unknown_without_llm_call() -> None:
 @pytest.mark.asyncio
 async def test_no_result_can_be_confident_when_media_is_complete() -> None:
     client = MagicMock()
-    client.chat.completions.parse = AsyncMock(return_value=response(output(
-        significant_exposure=False, category=None, evidence_message_ids=[],
-        summary="A normal disagreement.", reason="No meaningful event is present.",
-    )))
+    client.chat.completions.parse = AsyncMock(
+        return_value=response(
+            output(
+                significant_exposure=False,
+                category=None,
+                evidence_message_ids=[],
+                summary="A normal disagreement.",
+                reason="No meaningful event is present.",
+            )
+        )
+    )
     result = await ExposureAnalyzer(client, max_retries=0).analyze(conversation())
     assert result.significant_exposure is False
     assert result.category is None
@@ -128,18 +147,29 @@ async def test_terminal_media_is_not_incomplete() -> None:
     a confident negative exposure assessment — the analyzer should proceed
     with whatever text evidence is available."""
     client = MagicMock()
-    client.chat.completions.parse = AsyncMock(return_value=response(output(
-        significant_exposure=False, category=None, evidence_message_ids=[],
-        summary="No significant event found.", reason="Normal conversation.",
-    )))
+    client.chat.completions.parse = AsyncMock(
+        return_value=response(
+            output(
+                significant_exposure=False,
+                category=None,
+                evidence_message_ids=[],
+                summary="No significant event found.",
+                reason="Normal conversation.",
+            )
+        )
+    )
     result = await ExposureAnalyzer(client, max_retries=0).analyze(
-        conversation(messages=(
-            SimpleConversationMessage(
-                "m1", "other", "A video was sent.",
-                enrichment_status="terminal",
-                enrichment_error="media reference and download URL are unavailable",
-            ),
-        ))
+        conversation(
+            messages=(
+                SimpleConversationMessage(
+                    "m1",
+                    "other",
+                    "A video was sent.",
+                    enrichment_status="terminal",
+                    enrichment_error="media reference and download URL are unavailable",
+                ),
+            )
+        )
     )
     assert result.significant_exposure is False
     assert result.reason == "Normal conversation."
@@ -148,12 +178,16 @@ async def test_terminal_media_is_not_incomplete() -> None:
 @pytest.mark.asyncio
 async def test_analyzer_retries_and_supports_reasoning_models() -> None:
     client = MagicMock()
-    client.chat.completions.parse = AsyncMock(side_effect=[RuntimeError("temporary"), response(output())])
+    client.chat.completions.parse = AsyncMock(
+        side_effect=[RuntimeError("temporary"), response(output())]
+    )
     analyzer = ExposureAnalyzer(client, model="gpt-5-mini", max_retries=1)
     result = await analyzer.analyze(conversation())
     assert result.significant_exposure is True
     assert client.chat.completions.parse.await_count == 2
-    assert client.chat.completions.parse.call_args.kwargs["max_completion_tokens"] == 1200
+    assert (
+        client.chat.completions.parse.call_args.kwargs["max_completion_tokens"] == 1200
+    )
 
 
 @pytest.mark.asyncio
@@ -170,9 +204,14 @@ async def test_missing_parsed_output_and_negative_retries_are_rejected() -> None
     with pytest.raises(ValueError, match="max_retries"):
         ExposureAnalyzer(MagicMock(), max_retries=-1)
     client = MagicMock()
-    client.chat.completions.parse = AsyncMock(return_value=SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content="{}", parsed=None))], usage=None,
-    ))
+    client.chat.completions.parse = AsyncMock(
+        return_value=SimpleNamespace(
+            choices=[
+                SimpleNamespace(message=SimpleNamespace(content="{}", parsed=None))
+            ],
+            usage=None,
+        )
+    )
     with pytest.raises(ExposureAnalysisError, match="no parsed"):
         await ExposureAnalyzer(client, max_retries=0).analyze(conversation())
 
@@ -181,10 +220,14 @@ async def test_missing_parsed_output_and_negative_retries_are_rejected() -> None
 @pytest.mark.asyncio
 async def test_true_output_requires_category_and_unique_evidence() -> None:
     client = MagicMock()
-    client.chat.completions.parse = AsyncMock(return_value=response(output(category=None)))
+    client.chat.completions.parse = AsyncMock(
+        return_value=response(output(category=None))
+    )
     with pytest.raises(ExposureAnalysisError, match="category"):
         await ExposureAnalyzer(client, max_retries=0).analyze(conversation())
-    client.chat.completions.parse = AsyncMock(return_value=response(output(evidence_message_ids=["m17", "m17"])))
+    client.chat.completions.parse = AsyncMock(
+        return_value=response(output(evidence_message_ids=["m17", "m17"]))
+    )
     with pytest.raises(ExposureAnalysisError, match="duplicate"):
         await ExposureAnalyzer(client, max_retries=0).analyze(conversation())
 
@@ -192,6 +235,8 @@ async def test_true_output_requires_category_and_unique_evidence() -> None:
 @pytest.mark.asyncio
 async def test_unknown_evidence_is_rejected() -> None:
     client = MagicMock()
-    client.chat.completions.parse = AsyncMock(return_value=response(output(evidence_message_ids=["missing"])))
+    client.chat.completions.parse = AsyncMock(
+        return_value=response(output(evidence_message_ids=["missing"]))
+    )
     with pytest.raises(ExposureAnalysisError, match="unknown evidence"):
         await ExposureAnalyzer(client, max_retries=0).analyze(conversation())

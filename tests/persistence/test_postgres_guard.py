@@ -64,15 +64,23 @@ async def test_guard_link_and_state_repositories(session_factory, clean_db) -> N
 
     states = PostgresGuardChatStateRepository(session_factory)
     state = await states.upsert_on_message(
-        child_user_id=child, chat_id="group@g.us", observed_at=now,
-        next_analysis_at=now + timedelta(seconds=120), pending_since=now,
-        chat_name="Group", is_group=True,
+        child_user_id=child,
+        chat_id="group@g.us",
+        observed_at=now,
+        next_analysis_at=now + timedelta(seconds=120),
+        pending_since=now,
+        chat_name="Group",
+        is_group=True,
     )
     assert state.activity_version == 1
     await states.upsert_on_message(
-        child_user_id=child, chat_id="group@g.us", observed_at=now + timedelta(seconds=1),
-        next_analysis_at=now + timedelta(seconds=121), pending_since=now + timedelta(seconds=1),
-        chat_name="Group", is_group=True,
+        child_user_id=child,
+        chat_id="group@g.us",
+        observed_at=now + timedelta(seconds=1),
+        next_analysis_at=now + timedelta(seconds=121),
+        pending_since=now + timedelta(seconds=1),
+        chat_name="Group",
+        is_group=True,
     )
     current = await states.get(child, "group@g.us")
     assert current is not None
@@ -81,7 +89,9 @@ async def test_guard_link_and_state_repositories(session_factory, clean_db) -> N
     assert (await states.list_for_children([child]))[0].chat_id == "group@g.us"
 
 
-async def test_active_pair_requires_guardian_authorization_and_safety(session_factory, clean_db) -> None:
+async def test_active_pair_requires_guardian_authorization_and_safety(
+    session_factory, clean_db
+) -> None:
     guardian = await insert_user(session_factory, "+972546610656")
     child = await insert_user(session_factory, "+972546610657")
     links = PostgresGuardianChildLinkRepository(session_factory)
@@ -93,7 +103,10 @@ async def test_active_pair_requires_guardian_authorization_and_safety(session_fa
             {"guardian": guardian, "child": child},
         )
         await session.commit()
-    assert await links.get_active_for_pair(guardian_user_id=guardian, child_user_id=child) is None
+    assert (
+        await links.get_active_for_pair(guardian_user_id=guardian, child_user_id=child)
+        is None
+    )
     async with session_factory() as session:
         await session.execute(
             text("""UPDATE guardian_child_links SET guardian_authorized_at = now(),
@@ -101,7 +114,10 @@ async def test_active_pair_requires_guardian_authorization_and_safety(session_fa
             {"guardian": guardian},
         )
         await session.commit()
-    assert await links.get_active_for_pair(guardian_user_id=guardian, child_user_id=child) is None
+    assert (
+        await links.get_active_for_pair(guardian_user_id=guardian, child_user_id=child)
+        is None
+    )
     async with session_factory() as session:
         await session.execute(
             text("""UPDATE guardian_child_links SET safety_enabled_at = now()
@@ -109,55 +125,92 @@ async def test_active_pair_requires_guardian_authorization_and_safety(session_fa
             {"guardian": guardian},
         )
         await session.commit()
-    assert await links.get_active_for_pair(guardian_user_id=guardian, child_user_id=child) is not None
+    assert (
+        await links.get_active_for_pair(guardian_user_id=guardian, child_user_id=child)
+        is not None
+    )
 
 
-async def test_unverified_reconnect_pauses_guard_without_revoking_parent(session_factory, clean_db) -> None:
+async def test_unverified_reconnect_pauses_guard_without_revoking_parent(
+    session_factory, clean_db
+) -> None:
     guardian = await insert_user(session_factory, "+972546610658")
     child = await insert_user(session_factory, "+972546610659")
     links = PostgresGuardianChildLinkRepository(session_factory)
-    await links.upsert_active(guardian_user_id=guardian, child_user_id=child, now=datetime.now(timezone.utc))
+    await links.upsert_active(
+        guardian_user_id=guardian, child_user_id=child, now=datetime.now(timezone.utc)
+    )
     connection_id = await _connection(session_factory, child)
     async with session_factory() as session:
         await session.execute(
-            text("UPDATE whatsapp_connections SET auth_loss_episode_key='episode-1' WHERE id=:id"),
+            text(
+                "UPDATE whatsapp_connections SET auth_loss_episode_key='episode-1' WHERE id=:id"
+            ),
             {"id": connection_id},
         )
         await session.commit()
     assert await links.get_active_for_child(child) is None
-    assert await links.get_active_for_pair(guardian_user_id=guardian, child_user_id=child) is not None
+    assert (
+        await links.get_active_for_pair(guardian_user_id=guardian, child_user_id=child)
+        is not None
+    )
     async with session_factory() as session:
         await session.execute(
-            text("UPDATE whatsapp_connections SET auth_loss_episode_key=NULL WHERE id=:id"),
+            text(
+                "UPDATE whatsapp_connections SET auth_loss_episode_key=NULL WHERE id=:id"
+            ),
             {"id": connection_id},
         )
         await session.commit()
     assert await links.get_active_for_child(child) is not None
 
 
-async def test_guard_ingestion_and_version_fenced_commit(session_factory, clean_db) -> None:
+async def test_guard_ingestion_and_version_fenced_commit(
+    session_factory, clean_db
+) -> None:
     child = await insert_user(session_factory, "+972546610655")
     connection_id = await _connection(session_factory, child)
     ingestion = PostgresIngestionRepository(session_factory)
     message = Message(
-        id=str(uuid.uuid4()), user_id=child, connection_id=connection_id,
-        chat_id="chat@c.us", provider_message_id="msg-1",
-        direction=MessageDirection.INBOUND, sender_id="sender",
-        timestamp=datetime.now(timezone.utc), text="hello",
+        id=str(uuid.uuid4()),
+        user_id=child,
+        connection_id=connection_id,
+        chat_id="chat@c.us",
+        provider_message_id="msg-1",
+        direction=MessageDirection.INBOUND,
+        sender_id="sender",
+        timestamp=datetime.now(timezone.utc),
+        text="hello",
     )
     assert await ingestion.ingest_if_new(
-        message=message, direction=message.direction, observed_at=message.timestamp,
-        next_analysis_at=message.timestamp, analysis_target=AnalysisTarget.GUARD,
+        message=message,
+        direction=message.direction,
+        observed_at=message.timestamp,
+        next_analysis_at=message.timestamp,
+        analysis_target=AnalysisTarget.GUARD,
     )
     assert not await ingestion.ingest_if_new(
-        message=message, direction=message.direction, observed_at=message.timestamp,
-        next_analysis_at=message.timestamp, analysis_target=AnalysisTarget.GUARD,
+        message=message,
+        direction=message.direction,
+        observed_at=message.timestamp,
+        next_analysis_at=message.timestamp,
+        analysis_target=AnalysisTarget.GUARD,
     )
     record = GuardAnalysisRecord(
-        child_user_id=child, connection_id=connection_id, chat_id=message.chat_id,
-        target_version=1, signals=(), categories=(), confidence=1.0, reason="none",
-        evidence_message_ids=(), decision=GuardDecision.NONE, model="test",
-        prompt_version="test", analyzer_version="test", taxonomy_version="test",
+        child_user_id=child,
+        connection_id=connection_id,
+        chat_id=message.chat_id,
+        target_version=1,
+        signals=(),
+        categories=(),
+        confidence=1.0,
+        reason="none",
+        evidence_message_ids=(),
+        decision=GuardDecision.NONE,
+        model="test",
+        prompt_version="test",
+        analyzer_version="test",
+        taxonomy_version="test",
     )
     commit = PostgresGuardAnalysisCommitRepository(session_factory)
     status, result_id = await commit.commit_if_current(
@@ -165,21 +218,31 @@ async def test_guard_ingestion_and_version_fenced_commit(session_factory, clean_
     )
     assert status == "committed"
     assert result_id is not None
-    state = await PostgresGuardChatStateRepository(session_factory).get(child, message.chat_id)
+    state = await PostgresGuardChatStateRepository(session_factory).get(
+        child, message.chat_id
+    )
     assert state is not None and state.last_analyzed_version == 1
     duplicate_status, _ = await commit.commit_if_current(
         child_user_id=child, chat_id=message.chat_id, target_version=1, record=record
     )
     assert duplicate_status == "committed"
     newer = Message(
-        id=str(uuid.uuid4()), user_id=child, connection_id=connection_id,
-        chat_id=message.chat_id, provider_message_id="msg-2",
-        direction=MessageDirection.INBOUND, sender_id="sender",
-        timestamp=message.timestamp + timedelta(seconds=1), text="new",
+        id=str(uuid.uuid4()),
+        user_id=child,
+        connection_id=connection_id,
+        chat_id=message.chat_id,
+        provider_message_id="msg-2",
+        direction=MessageDirection.INBOUND,
+        sender_id="sender",
+        timestamp=message.timestamp + timedelta(seconds=1),
+        text="new",
     )
     assert await ingestion.ingest_if_new(
-        message=newer, direction=newer.direction, observed_at=newer.timestamp,
-        next_analysis_at=newer.timestamp, analysis_target=AnalysisTarget.GUARD,
+        message=newer,
+        direction=newer.direction,
+        observed_at=newer.timestamp,
+        next_analysis_at=newer.timestamp,
+        analysis_target=AnalysisTarget.GUARD,
     )
     stale_status, _ = await commit.commit_if_current(
         child_user_id=child, chat_id=message.chat_id, target_version=1, record=record
@@ -195,18 +258,28 @@ async def test_message_repository_resolves_old_evidence_message(
     messages = PostgresMessageRepository(session_factory)
     now = datetime.now(timezone.utc)
     evidence = Message(
-        id=str(uuid.uuid4()), user_id=child, connection_id=connection_id,
-        chat_id="chat@c.us", provider_message_id="evidence-message",
-        direction=MessageDirection.INBOUND, sender_id="sender", timestamp=now,
+        id=str(uuid.uuid4()),
+        user_id=child,
+        connection_id=connection_id,
+        chat_id="chat@c.us",
+        provider_message_id="evidence-message",
+        direction=MessageDirection.INBOUND,
+        sender_id="sender",
+        timestamp=now,
         text="old evidence",
     )
     assert await messages.save(evidence)
     for index in range(100):
         recent = Message(
-            id=str(uuid.uuid4()), user_id=child, connection_id=connection_id,
-            chat_id="chat@c.us", provider_message_id=f"recent-{index}",
-            direction=MessageDirection.INBOUND, sender_id="sender",
-            timestamp=now + timedelta(seconds=index + 1), text="recent message",
+            id=str(uuid.uuid4()),
+            user_id=child,
+            connection_id=connection_id,
+            chat_id="chat@c.us",
+            provider_message_id=f"recent-{index}",
+            direction=MessageDirection.INBOUND,
+            sender_id="sender",
+            timestamp=now + timedelta(seconds=index + 1),
+            text="recent message",
         )
         assert await messages.save(recent)
 
@@ -221,31 +294,47 @@ async def test_message_repository_resolves_old_evidence_message(
     assert [message.text for message in evidence_messages] == ["old evidence"]
 
 
-async def test_guard_observation_replay_and_due_state(session_factory, clean_db) -> None:
+async def test_guard_observation_replay_and_due_state(
+    session_factory, clean_db
+) -> None:
     child = await insert_user(session_factory, "+972546610656")
     connection_id = await _connection(session_factory, child)
     state_repo = PostgresGuardChatStateRepository(session_factory)
     now = datetime.now(timezone.utc)
     await state_repo.upsert_on_message(
-        child_user_id=child, chat_id="chat@c.us", observed_at=now,
-        next_analysis_at=now - timedelta(seconds=1), pending_since=now,
-        chat_name=None, is_group=False,
+        child_user_id=child,
+        chat_id="chat@c.us",
+        observed_at=now,
+        next_analysis_at=now - timedelta(seconds=1),
+        pending_since=now,
+        chat_name=None,
+        is_group=False,
     )
     analysis_repo = PostgresGuardAnalysisRepository(session_factory)
     record = GuardAnalysisRecord(
-        child_user_id=child, connection_id=connection_id, chat_id="chat@c.us",
-        target_version=1, signals=("watch_signal",), categories=(), confidence=0.5,
-        reason="watch", evidence_message_ids=(), decision=GuardDecision.WATCH,
-        model="test", prompt_version="p", analyzer_version="a", taxonomy_version="t",
+        child_user_id=child,
+        connection_id=connection_id,
+        chat_id="chat@c.us",
+        target_version=1,
+        signals=("watch_signal",),
+        categories=(),
+        confidence=0.5,
+        reason="watch",
+        evidence_message_ids=(),
+        decision=GuardDecision.WATCH,
+        model="test",
+        prompt_version="p",
+        analyzer_version="a",
+        taxonomy_version="t",
     )
     result_id = await analysis_repo.save(record)
     assert result_id
-    listed = await analysis_repo.list_for_chat(
-        child_user_id=child, chat_id="chat@c.us"
-    )
+    listed = await analysis_repo.list_for_chat(child_user_id=child, chat_id="chat@c.us")
     assert listed[0].id == result_id
     replay = await analysis_repo.list_for_replay(
-        child_user_id=child, chat_id="chat@c.us", since=now - timedelta(hours=1),
+        child_user_id=child,
+        chat_id="chat@c.us",
+        since=now - timedelta(hours=1),
         before_version=2,
     )
     assert len(replay) == 1

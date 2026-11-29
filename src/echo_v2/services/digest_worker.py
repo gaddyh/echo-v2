@@ -80,7 +80,9 @@ class DigestWorker:
         digest_repo: DailyDigestRepository,
         query_service: WaitingListQueryService,
         bot: BotChannel,
-        user_provider: Callable[[], Awaitable[list[tuple[str, str, str | None, str | None]]]],
+        user_provider: Callable[
+            [], Awaitable[list[tuple[str, str, str | None, str | None]]]
+        ],
         token_service: WaitingListTokenService | None = None,
         poll_interval_seconds: float = 300.0,
         template_name: str = "morning_waiting_digest6",
@@ -179,7 +181,8 @@ class DigestWorker:
             except Exception:
                 _logger.exception(
                     "failed to issue waiting-list token for user %s, "
-                    "sending digest without URL button", user_id
+                    "sending digest without URL button",
+                    user_id,
                 )
 
         # Send via bot template (2 params: first_name, count).
@@ -193,9 +196,7 @@ class DigestWorker:
                 url_suffix=url_suffix,
             )
         except IndeterminateError as exc:
-            _logger.warning(
-                "digest send indeterminate for user %s: %s", user_id, exc
-            )
+            _logger.warning("digest send indeterminate for user %s: %s", user_id, exc)
             await self._digest_repo.update_status(
                 digest_id=digest.id,
                 status=DailyDigestStatus.INDETERMINATE,
@@ -203,9 +204,7 @@ class DigestWorker:
             )
             return False
         except PermanentError as exc:
-            _logger.warning(
-                "digest send failed for user %s: %s", user_id, exc
-            )
+            _logger.warning("digest send failed for user %s: %s", user_id, exc)
             await self._digest_repo.update_status(
                 digest_id=digest.id,
                 status=DailyDigestStatus.FAILED,
@@ -213,9 +212,7 @@ class DigestWorker:
             )
             return False
         except Exception:
-            _logger.exception(
-                "digest send unexpected error for user %s", user_id
-            )
+            _logger.exception("digest send unexpected error for user %s", user_id)
             await self._digest_repo.update_status(
                 digest_id=digest.id,
                 status=DailyDigestStatus.FAILED,
@@ -270,7 +267,8 @@ class DigestWorker:
             except Exception:
                 _logger.exception(
                     "failed to issue waiting-list token for user %s, "
-                    "sending digest without URL button", user_id
+                    "sending digest without URL button",
+                    user_id,
                 )
 
         # Send via bot template.
@@ -284,9 +282,7 @@ class DigestWorker:
                 url_suffix=url_suffix,
             )
         except Exception:
-            _logger.exception(
-                "on-demand digest send failed for user %s", user_id
-            )
+            _logger.exception("on-demand digest send failed for user %s", user_id)
             return False
 
         _logger.info(

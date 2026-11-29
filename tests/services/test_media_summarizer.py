@@ -95,7 +95,10 @@ def test_classify_video_url_direct_mkv():
 
 
 def test_classify_video_url_direct_with_query():
-    assert classify_video_url("https://cdn.example.com/video.mp4?token=abc") == "direct_video"
+    assert (
+        classify_video_url("https://cdn.example.com/video.mp4?token=abc")
+        == "direct_video"
+    )
 
 
 def test_classify_video_url_youtube_watch():
@@ -158,7 +161,9 @@ def test_is_video_link_message_pure_youtube_url():
 
 
 def test_is_video_link_message_short_prefix_with_url():
-    assert is_video_link_message("check this: https://cdn.example.com/video.mp4") is True
+    assert (
+        is_video_link_message("check this: https://cdn.example.com/video.mp4") is True
+    )
 
 
 def test_is_video_link_message_long_text_with_url_is_false():
@@ -437,7 +442,9 @@ async def test_summarize_link_fetch_failure_raises(MockClient: MagicMock):
 
     client = MagicMock()
     with pytest.raises(MediaSummaryError, match="link fetch failed"):
-        await summarize_link(client=client, model="gpt-4.1", url="https://example.com/x")
+        await summarize_link(
+            client=client, model="gpt-4.1", url="https://example.com/x"
+        )
 
 
 # --- OpenAIMediaSummarizer end-to-end ---------------------------------------
@@ -798,7 +805,9 @@ async def test_summarize_link_empty_html_uses_url_fallback(MockClient: MagicMock
         "https://www.google.com/search?q=piano+sabrina+carpenter&ibp=video"
     )
     mock_response.headers = {"content-type": "text/html; charset=utf-8"}
-    mock_response.text = "<!doctype html><head><title></title></head><body></body></html>"
+    mock_response.text = (
+        "<!doctype html><head><title></title></head><body></body></html>"
+    )
     mock_response.raise_for_status = MagicMock()
     mock_client.get = AsyncMock(return_value=mock_response)
     mock_client.aclose = AsyncMock()
@@ -825,7 +834,9 @@ async def test_summarize_link_empty_html_no_url_fallback_returns_placeholder(
     mock_response = MagicMock()
     mock_response.url = "https://example.com/empty"
     mock_response.headers = {"content-type": "text/html; charset=utf-8"}
-    mock_response.text = "<!doctype html><head><title></title></head><body></body></html>"
+    mock_response.text = (
+        "<!doctype html><head><title></title></head><body></body></html>"
+    )
     mock_response.raise_for_status = MagicMock()
     mock_client.get = AsyncMock(return_value=mock_response)
     mock_client.aclose = AsyncMock()
@@ -918,7 +929,10 @@ def test_image_placeholder_without_caption():
 def test_document_placeholder_with_file_and_caption():
     from echo_v2.services.media_summarizer import _document_placeholder
 
-    assert _document_placeholder("the report", "report.pdf") == "[document: report.pdf, the report]"
+    assert (
+        _document_placeholder("the report", "report.pdf")
+        == "[document: report.pdf, the report]"
+    )
 
 
 def test_document_placeholder_with_no_parts():
@@ -1014,7 +1028,9 @@ async def test_summarize_link_with_injected_http_client_does_not_close_it(
     mock_response = MagicMock()
     mock_response.url = "https://example.com/page"
     mock_response.headers = {"content-type": "text/html; charset=utf-8"}
-    mock_response.text = "<html><head><title>News</title></head><body><p>Big event</p></body></html>"
+    mock_response.text = (
+        "<html><head><title>News</title></head><body><p>Big event</p></body></html>"
+    )
     mock_response.raise_for_status = MagicMock()
     injected_client.get = AsyncMock(return_value=mock_response)
     injected_client.aclose = AsyncMock()

@@ -106,9 +106,7 @@ def test_run_loop_flushes_until_cancelled() -> None:
     import asyncio
 
     repo = FakeRepo()
-    recorder = OpsMetricsRecorder(
-        repo, flush_interval_seconds=0.01, retention_days=30
-    )
+    recorder = OpsMetricsRecorder(repo, flush_interval_seconds=0.01, retention_days=30)
     recorder.increment("waha.batch.requests", count=1)
 
     async def run() -> None:
@@ -128,9 +126,7 @@ def test_retention_sweep_runs_at_most_hourly() -> None:
     import asyncio
 
     repo = FakeRepo()
-    recorder = OpsMetricsRecorder(
-        repo, flush_interval_seconds=0.01, retention_days=7
-    )
+    recorder = OpsMetricsRecorder(repo, flush_interval_seconds=0.01, retention_days=7)
     asyncio.run(recorder.flush())
     asyncio.run(recorder.flush())
     # Second flush within the hour prunes nothing new.

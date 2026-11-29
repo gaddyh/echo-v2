@@ -127,9 +127,7 @@ async def test_simple_analyzer_records_separate_invocation_per_retry() -> None:
 
     # Two provider attempts → two recorder calls with different invocation_ids.
     assert recorder.record.await_count == 2
-    inv_ids = [
-        call.args[1].invocation_id for call in recorder.record.call_args_list
-    ]
+    inv_ids = [call.args[1].invocation_id for call in recorder.record.call_args_list]
     assert inv_ids[0] != inv_ids[1]
     # First attempt is error, second is success.
     assert recorder.record.call_args_list[0].args[1].status == "error"

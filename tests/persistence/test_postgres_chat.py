@@ -16,7 +16,9 @@ from tests.persistence.conftest import insert_user
 pytestmark = pytest.mark.asyncio
 
 
-async def _seed_connection(session_factory, user_id: str, provider_id: str = "111") -> str:
+async def _seed_connection(
+    session_factory, user_id: str, provider_id: str = "111"
+) -> str:
     """Insert a whatsapp_connections row and return its id."""
     from sqlalchemy import text
 
@@ -140,7 +142,9 @@ async def test_chat_upsert_outbound_sets_next_analysis_at_null(
     assert chat.next_analysis_at is None
 
 
-async def test_chat_upsert_increments_activity_version(chat_state_repo, session_factory):
+async def test_chat_upsert_increments_activity_version(
+    chat_state_repo, session_factory
+):
     user_id = await insert_user(session_factory)
     now = datetime.now(timezone.utc)
     due = now + timedelta(minutes=5)
@@ -221,7 +225,9 @@ async def test_chat_upsert_outbound_after_inbound_schedules_analysis(
 
 
 async def test_chat_get_returns_none_for_unknown(chat_state_repo):
-    result = await chat_state_repo.get("00000000-0000-0000-0000-000000000000", "unknown@c.us")
+    result = await chat_state_repo.get(
+        "00000000-0000-0000-0000-000000000000", "unknown@c.us"
+    )
     assert result is None
 
 
@@ -312,7 +318,9 @@ async def test_list_due_excludes_already_processed(chat_state_repo, session_fact
         next_analysis_at=past + timedelta(minutes=5),
     )
     # Mark as processed
-    await chat_state_repo.mark_processed(user_id, "972501234567@c.us", chat.activity_version)
+    await chat_state_repo.mark_processed(
+        user_id, "972501234567@c.us", chat.activity_version
+    )
     due = await chat_state_repo.list_due(now)
     assert len(due) == 0
 
@@ -636,7 +644,8 @@ async def test_list_for_analysis_no_outbound_returns_last_n(
 
     for i in range(25):
         msg = _make_timed_message(
-            user_id, conn_id,
+            user_id,
+            conn_id,
             direction=MessageDirection.INBOUND,
             text=f"msg-{i}",
             offset_minutes=i,
@@ -644,7 +653,9 @@ async def test_list_for_analysis_no_outbound_returns_last_n(
         await messages_repo.save(msg)
 
     result = await messages_repo.list_for_analysis(
-        user_id=user_id, chat_id="972501234567@c.us", max_no_outbound=20,
+        user_id=user_id,
+        chat_id="972501234567@c.us",
+        max_no_outbound=20,
     )
     assert len(result) == 20
     assert result[0].text == "msg-5"
@@ -658,21 +669,77 @@ async def test_list_for_analysis_with_outbound_returns_context_and_after(
     conn_id = await _seed_connection(session_factory, user_id)
 
     msgs = [
-        _make_timed_message(user_id, conn_id, direction=MessageDirection.INBOUND, text="ctx-1", offset_minutes=0),
-        _make_timed_message(user_id, conn_id, direction=MessageDirection.INBOUND, text="ctx-2", offset_minutes=1),
-        _make_timed_message(user_id, conn_id, direction=MessageDirection.INBOUND, text="ctx-3", offset_minutes=2),
-        _make_timed_message(user_id, conn_id, direction=MessageDirection.INBOUND, text="ctx-4", offset_minutes=3),
-        _make_timed_message(user_id, conn_id, direction=MessageDirection.INBOUND, text="ctx-5", offset_minutes=4),
-        _make_timed_message(user_id, conn_id, direction=MessageDirection.INBOUND, text="ctx-6", offset_minutes=5),
-        _make_timed_message(user_id, conn_id, direction=MessageDirection.OUTBOUND, text="reply", offset_minutes=6),
-        _make_timed_message(user_id, conn_id, direction=MessageDirection.INBOUND, text="after-1", offset_minutes=7),
-        _make_timed_message(user_id, conn_id, direction=MessageDirection.INBOUND, text="after-2", offset_minutes=8),
+        _make_timed_message(
+            user_id,
+            conn_id,
+            direction=MessageDirection.INBOUND,
+            text="ctx-1",
+            offset_minutes=0,
+        ),
+        _make_timed_message(
+            user_id,
+            conn_id,
+            direction=MessageDirection.INBOUND,
+            text="ctx-2",
+            offset_minutes=1,
+        ),
+        _make_timed_message(
+            user_id,
+            conn_id,
+            direction=MessageDirection.INBOUND,
+            text="ctx-3",
+            offset_minutes=2,
+        ),
+        _make_timed_message(
+            user_id,
+            conn_id,
+            direction=MessageDirection.INBOUND,
+            text="ctx-4",
+            offset_minutes=3,
+        ),
+        _make_timed_message(
+            user_id,
+            conn_id,
+            direction=MessageDirection.INBOUND,
+            text="ctx-5",
+            offset_minutes=4,
+        ),
+        _make_timed_message(
+            user_id,
+            conn_id,
+            direction=MessageDirection.INBOUND,
+            text="ctx-6",
+            offset_minutes=5,
+        ),
+        _make_timed_message(
+            user_id,
+            conn_id,
+            direction=MessageDirection.OUTBOUND,
+            text="reply",
+            offset_minutes=6,
+        ),
+        _make_timed_message(
+            user_id,
+            conn_id,
+            direction=MessageDirection.INBOUND,
+            text="after-1",
+            offset_minutes=7,
+        ),
+        _make_timed_message(
+            user_id,
+            conn_id,
+            direction=MessageDirection.INBOUND,
+            text="after-2",
+            offset_minutes=8,
+        ),
     ]
     for m in msgs:
         await messages_repo.save(m)
 
     result = await messages_repo.list_for_analysis(
-        user_id=user_id, chat_id="972501234567@c.us", context_messages=5,
+        user_id=user_id,
+        chat_id="972501234567@c.us",
+        context_messages=5,
     )
     assert len(result) == 8
     assert result[0].text == "ctx-2"
@@ -684,7 +751,8 @@ async def test_list_for_analysis_empty_chat(messages_repo, session_factory):
     await _seed_connection(session_factory, user_id)
 
     result = await messages_repo.list_for_analysis(
-        user_id=user_id, chat_id="972501234567@c.us",
+        user_id=user_id,
+        chat_id="972501234567@c.us",
     )
     assert result == []
 
@@ -696,19 +764,63 @@ async def test_list_for_analysis_multiple_outbounds_uses_last(
     conn_id = await _seed_connection(session_factory, user_id)
 
     msgs = [
-        _make_timed_message(user_id, conn_id, direction=MessageDirection.INBOUND, text="old-1", offset_minutes=0),
-        _make_timed_message(user_id, conn_id, direction=MessageDirection.OUTBOUND, text="old-reply", offset_minutes=1),
-        _make_timed_message(user_id, conn_id, direction=MessageDirection.INBOUND, text="old-2", offset_minutes=2),
-        _make_timed_message(user_id, conn_id, direction=MessageDirection.INBOUND, text="ctx-1", offset_minutes=3),
-        _make_timed_message(user_id, conn_id, direction=MessageDirection.INBOUND, text="ctx-2", offset_minutes=4),
-        _make_timed_message(user_id, conn_id, direction=MessageDirection.OUTBOUND, text="new-reply", offset_minutes=5),
-        _make_timed_message(user_id, conn_id, direction=MessageDirection.INBOUND, text="after", offset_minutes=6),
+        _make_timed_message(
+            user_id,
+            conn_id,
+            direction=MessageDirection.INBOUND,
+            text="old-1",
+            offset_minutes=0,
+        ),
+        _make_timed_message(
+            user_id,
+            conn_id,
+            direction=MessageDirection.OUTBOUND,
+            text="old-reply",
+            offset_minutes=1,
+        ),
+        _make_timed_message(
+            user_id,
+            conn_id,
+            direction=MessageDirection.INBOUND,
+            text="old-2",
+            offset_minutes=2,
+        ),
+        _make_timed_message(
+            user_id,
+            conn_id,
+            direction=MessageDirection.INBOUND,
+            text="ctx-1",
+            offset_minutes=3,
+        ),
+        _make_timed_message(
+            user_id,
+            conn_id,
+            direction=MessageDirection.INBOUND,
+            text="ctx-2",
+            offset_minutes=4,
+        ),
+        _make_timed_message(
+            user_id,
+            conn_id,
+            direction=MessageDirection.OUTBOUND,
+            text="new-reply",
+            offset_minutes=5,
+        ),
+        _make_timed_message(
+            user_id,
+            conn_id,
+            direction=MessageDirection.INBOUND,
+            text="after",
+            offset_minutes=6,
+        ),
     ]
     for m in msgs:
         await messages_repo.save(m)
 
     result = await messages_repo.list_for_analysis(
-        user_id=user_id, chat_id="972501234567@c.us", context_messages=2,
+        user_id=user_id,
+        chat_id="972501234567@c.us",
+        context_messages=2,
     )
     assert len(result) == 4
     assert result[0].text == "ctx-1"
@@ -796,7 +908,9 @@ async def test_wfm_list_recent_respects_limit(wfm_repo, session_factory):
         )
 
     results = await wfm_repo.list_recent(
-        user_id=user_id, chat_id="chat-1@c.us", limit=3,
+        user_id=user_id,
+        chat_id="chat-1@c.us",
+        limit=3,
     )
     assert len(results) == 3
     assert results[0].target_version == 5
@@ -926,7 +1040,9 @@ async def test_wfm_active_upsert_inserts_new(wfm_active_repo, session_factory):
     assert row.result_id == result_id
 
 
-async def test_wfm_active_upsert_preserves_waiting_since(wfm_active_repo, session_factory):
+async def test_wfm_active_upsert_preserves_waiting_since(
+    wfm_active_repo, session_factory
+):
     user_id = await insert_user(session_factory)
     result_id_1 = await _seed_wfm_result(session_factory, user_id, version=1)
     result_id_2 = await _seed_wfm_result(session_factory, user_id, version=2)
@@ -976,7 +1092,9 @@ async def test_wfm_active_delete(wfm_active_repo, session_factory):
     assert row is None
 
 
-async def test_wfm_active_delete_returns_false_if_not_exists(wfm_active_repo, session_factory):
+async def test_wfm_active_delete_returns_false_if_not_exists(
+    wfm_active_repo, session_factory
+):
     user_id = await insert_user(session_factory)
     deleted = await wfm_active_repo.delete(user_id=user_id, chat_id="chat-1@c.us")
     assert deleted is False
@@ -1019,23 +1137,43 @@ async def test_wfm_active_acknowledge_and_snooze(wfm_active_repo, session_factor
         result_id=result_id,
         waiting_since=now,
     )
-    assert await wfm_active_repo.acknowledge(
-        user_id=user_id, chat_id="chat-1@c.us", acknowledged_at=now,
-    ) is True
-    assert await wfm_active_repo.snooze(
-        user_id=user_id, chat_id="chat-1@c.us", snoozed_until=now + timedelta(hours=1),
-    ) is True
+    assert (
+        await wfm_active_repo.acknowledge(
+            user_id=user_id,
+            chat_id="chat-1@c.us",
+            acknowledged_at=now,
+        )
+        is True
+    )
+    assert (
+        await wfm_active_repo.snooze(
+            user_id=user_id,
+            chat_id="chat-1@c.us",
+            snoozed_until=now + timedelta(hours=1),
+        )
+        is True
+    )
 
     row = await wfm_active_repo.get(user_id=user_id, chat_id="chat-1@c.us")
     assert row.acknowledged_at is not None
     assert row.snoozed_until is not None
 
-    assert await wfm_active_repo.acknowledge(
-        user_id=user_id, chat_id="missing@c.us", acknowledged_at=now,
-    ) is False
-    assert await wfm_active_repo.snooze(
-        user_id=user_id, chat_id="missing@c.us", snoozed_until=now,
-    ) is False
+    assert (
+        await wfm_active_repo.acknowledge(
+            user_id=user_id,
+            chat_id="missing@c.us",
+            acknowledged_at=now,
+        )
+        is False
+    )
+    assert (
+        await wfm_active_repo.snooze(
+            user_id=user_id,
+            chat_id="missing@c.us",
+            snoozed_until=now,
+        )
+        is False
+    )
 
 
 async def test_wfm_active_expired_snoozes_and_clear(wfm_active_repo, session_factory):
@@ -1052,23 +1190,33 @@ async def test_wfm_active_expired_snoozes_and_clear(wfm_active_repo, session_fac
         waiting_since=now,
     )
     await wfm_active_repo.snooze(
-        user_id=user_id, chat_id="chat-1@c.us", snoozed_until=now - timedelta(minutes=5),
+        user_id=user_id,
+        chat_id="chat-1@c.us",
+        snoozed_until=now - timedelta(minutes=5),
     )
 
     expired = await wfm_active_repo.list_expired_snoozes(now=now)
     assert len(expired) == 1
     assert expired[0].chat_id == "chat-1@c.us"
 
-    assert await wfm_active_repo.clear_snooze(
-        user_id=user_id, chat_id="chat-1@c.us",
-    ) is True
+    assert (
+        await wfm_active_repo.clear_snooze(
+            user_id=user_id,
+            chat_id="chat-1@c.us",
+        )
+        is True
+    )
     row = await wfm_active_repo.get(user_id=user_id, chat_id="chat-1@c.us")
     assert row.snoozed_until is None
     assert await wfm_active_repo.list_expired_snoozes(now=now) == []
 
-    assert await wfm_active_repo.clear_snooze(
-        user_id=user_id, chat_id="missing@c.us",
-    ) is False
+    assert (
+        await wfm_active_repo.clear_snooze(
+            user_id=user_id,
+            chat_id="missing@c.us",
+        )
+        is False
+    )
 
 
 async def test_wfm_active_apply_if_version(wfm_active_repo, session_factory):
@@ -1085,19 +1233,25 @@ async def test_wfm_active_apply_if_version(wfm_active_repo, session_factory):
         waiting_since=now,
     )
     # Version mismatch — no mutation.
-    assert await wfm_active_repo.apply_if_version(
-        active_id=active_id,
-        user_id=user_id,
-        target_version=99,
-        mutate={"acknowledged_at": now},
-    ) is False
+    assert (
+        await wfm_active_repo.apply_if_version(
+            active_id=active_id,
+            user_id=user_id,
+            target_version=99,
+            mutate={"acknowledged_at": now},
+        )
+        is False
+    )
     # Version match — mutation applied.
-    assert await wfm_active_repo.apply_if_version(
-        active_id=active_id,
-        user_id=user_id,
-        target_version=1,
-        mutate={"acknowledged_at": now},
-    ) is True
+    assert (
+        await wfm_active_repo.apply_if_version(
+            active_id=active_id,
+            user_id=user_id,
+            target_version=1,
+            mutate={"acknowledged_at": now},
+        )
+        is True
+    )
     row = await wfm_active_repo.get_by_id(active_id)
     assert row.acknowledged_at is not None
 
@@ -1139,8 +1293,12 @@ async def test_wfm_result_get_by_id(session_factory, clean_db):
 
 async def test_wfm_active_list_active(wfm_active_repo, session_factory):
     user_id = await insert_user(session_factory)
-    result_id_1 = await _seed_wfm_result(session_factory, user_id, chat_id="chat-1@c.us", version=5)
-    result_id_2 = await _seed_wfm_result(session_factory, user_id, chat_id="chat-2@c.us", version=3)
+    result_id_1 = await _seed_wfm_result(
+        session_factory, user_id, chat_id="chat-1@c.us", version=5
+    )
+    result_id_2 = await _seed_wfm_result(
+        session_factory, user_id, chat_id="chat-2@c.us", version=3
+    )
 
     await wfm_active_repo.upsert(
         user_id=user_id,
@@ -1193,7 +1351,9 @@ async def test_wfm_active_delete_if_version_succeeds(wfm_active_repo, session_fa
     assert row is None
 
 
-async def test_wfm_active_delete_if_version_stale_returns_none(wfm_active_repo, session_factory):
+async def test_wfm_active_delete_if_version_stale_returns_none(
+    wfm_active_repo, session_factory
+):
     """delete_if_version returns None when version doesn't match."""
     user_id = await insert_user(session_factory)
     result_id = await _seed_wfm_result(session_factory, user_id)
@@ -1220,7 +1380,9 @@ async def test_wfm_active_delete_if_version_stale_returns_none(wfm_active_repo, 
     assert row is not None
 
 
-async def test_wfm_active_delete_if_version_wrong_user_returns_none(wfm_active_repo, session_factory):
+async def test_wfm_active_delete_if_version_wrong_user_returns_none(
+    wfm_active_repo, session_factory
+):
     """delete_if_version returns None when user_id doesn't match."""
     user_id = await insert_user(session_factory)
     result_id = await _seed_wfm_result(session_factory, user_id)
@@ -1244,7 +1406,9 @@ async def test_wfm_active_delete_if_version_wrong_user_returns_none(wfm_active_r
     assert deleted is None
 
 
-async def test_wfm_active_delete_if_version_nonexistent_returns_none(wfm_active_repo, session_factory):
+async def test_wfm_active_delete_if_version_nonexistent_returns_none(
+    wfm_active_repo, session_factory
+):
     """delete_if_version returns None when the row doesn't exist."""
     user_id = await insert_user(session_factory)
     deleted = await wfm_active_repo.delete_if_version(
@@ -1355,31 +1519,35 @@ async def test_message_get_latest_inbound(session_factory, clean_db):
     message_repo = PostgresMessageRepository(session_factory)
 
     # Save an outbound message
-    await message_repo.save(Message(
-        id=str(uuid.uuid4()),
-        user_id=user_id,
-        connection_id=conn_id,
-        chat_id="chat-1@c.us",
-        provider_message_id="msg-1",
-        direction=MessageDirection.OUTBOUND,
-        sender_id="me",
-        timestamp=datetime(2026, 9, 12, 10, 0, 0, tzinfo=timezone.utc),
-        message_type="text",
-        text="my reply",
-    ))
+    await message_repo.save(
+        Message(
+            id=str(uuid.uuid4()),
+            user_id=user_id,
+            connection_id=conn_id,
+            chat_id="chat-1@c.us",
+            provider_message_id="msg-1",
+            direction=MessageDirection.OUTBOUND,
+            sender_id="me",
+            timestamp=datetime(2026, 9, 12, 10, 0, 0, tzinfo=timezone.utc),
+            message_type="text",
+            text="my reply",
+        )
+    )
     # Save an inbound message after it
-    await message_repo.save(Message(
-        id=str(uuid.uuid4()),
-        user_id=user_id,
-        connection_id=conn_id,
-        chat_id="chat-1@c.us",
-        provider_message_id="msg-2",
-        direction=MessageDirection.INBOUND,
-        sender_id="them",
-        timestamp=datetime(2026, 9, 12, 10, 5, 0, tzinfo=timezone.utc),
-        message_type="text",
-        text="their reply",
-    ))
+    await message_repo.save(
+        Message(
+            id=str(uuid.uuid4()),
+            user_id=user_id,
+            connection_id=conn_id,
+            chat_id="chat-1@c.us",
+            provider_message_id="msg-2",
+            direction=MessageDirection.INBOUND,
+            sender_id="them",
+            timestamp=datetime(2026, 9, 12, 10, 5, 0, tzinfo=timezone.utc),
+            message_type="text",
+            text="their reply",
+        )
+    )
 
     latest = await message_repo.get_latest_inbound(
         user_id=user_id,
@@ -1389,7 +1557,9 @@ async def test_message_get_latest_inbound(session_factory, clean_db):
     assert latest.text == "their reply"
 
 
-async def test_message_get_latest_inbound_returns_none_if_empty(session_factory, clean_db):
+async def test_message_get_latest_inbound_returns_none_if_empty(
+    session_factory, clean_db
+):
     from echo_v2.persistence.postgres_chat import PostgresMessageRepository
 
     user_id = await insert_user(session_factory)
@@ -1413,31 +1583,35 @@ async def test_message_list_recent_for_chat(session_factory, clean_db):
         direction = (
             MessageDirection.INBOUND if i % 2 == 0 else MessageDirection.OUTBOUND
         )
-        await message_repo.save(Message(
+        await message_repo.save(
+            Message(
+                id=str(uuid.uuid4()),
+                user_id=user_id,
+                connection_id=conn_id,
+                chat_id="chat-1@c.us",
+                provider_message_id=f"pm-{i}",
+                direction=direction,
+                sender_id=None,
+                timestamp=datetime(2026, 9, 12, 10, i, 0, tzinfo=timezone.utc),
+                message_type="text",
+                text=f"message {i}",
+            )
+        )
+    # A message in another chat must not leak in.
+    await message_repo.save(
+        Message(
             id=str(uuid.uuid4()),
             user_id=user_id,
             connection_id=conn_id,
-            chat_id="chat-1@c.us",
-            provider_message_id=f"pm-{i}",
-            direction=direction,
+            chat_id="other@c.us",
+            provider_message_id="pm-other",
+            direction=MessageDirection.INBOUND,
             sender_id=None,
-            timestamp=datetime(2026, 9, 12, 10, i, 0, tzinfo=timezone.utc),
+            timestamp=datetime(2026, 9, 12, 11, 0, 0, tzinfo=timezone.utc),
             message_type="text",
-            text=f"message {i}",
-        ))
-    # A message in another chat must not leak in.
-    await message_repo.save(Message(
-        id=str(uuid.uuid4()),
-        user_id=user_id,
-        connection_id=conn_id,
-        chat_id="other@c.us",
-        provider_message_id="pm-other",
-        direction=MessageDirection.INBOUND,
-        sender_id=None,
-        timestamp=datetime(2026, 9, 12, 11, 0, 0, tzinfo=timezone.utc),
-        message_type="text",
-        text="other chat",
-    ))
+            text="other chat",
+        )
+    )
 
     messages = await message_repo.list_recent_for_chat(
         user_id=user_id,
@@ -1480,24 +1654,22 @@ async def _seed_chat_row(session_factory, user_id, chat_id="chat-1@c.us", versio
     from echo_v2.persistence.orm import ChatRow
 
     async with session_factory() as session:
-        stmt = (
-            insert(ChatRow)
-            .values(
-                user_id=user_id,
-                chat_id=chat_id,
-                activity_version=version,
-                last_message_at=datetime.now(timezone.utc),
-                last_direction="inbound",
-                next_analysis_at=datetime.now(timezone.utc) - timedelta(minutes=5),
-                last_processed_version=0,
-            )
+        stmt = insert(ChatRow).values(
+            user_id=user_id,
+            chat_id=chat_id,
+            activity_version=version,
+            last_message_at=datetime.now(timezone.utc),
+            last_direction="inbound",
+            next_analysis_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+            last_processed_version=0,
         )
         await session.execute(stmt)
         await session.commit()
 
 
 async def test_commit_if_current_commits_on_matching_version(
-    commit_repo, session_factory,
+    commit_repo,
+    session_factory,
 ):
     """When version matches, result + active + mark_processed all commit."""
     from echo_v2.domain.waiting_for_me import (
@@ -1529,6 +1701,7 @@ async def test_commit_if_current_commits_on_matching_version(
 
     # Result persisted
     from echo_v2.persistence.postgres_chat import PostgresWaitingForMeResultRepository
+
     result_repo = PostgresWaitingForMeResultRepository(session_factory)
     results = await result_repo.list_recent(user_id=user_id, chat_id="chat-1@c.us")
     assert len(results) == 1
@@ -1536,6 +1709,7 @@ async def test_commit_if_current_commits_on_matching_version(
 
     # Active state created
     from echo_v2.persistence.postgres_chat import PostgresWaitingForMeActiveRepository
+
     active_repo = PostgresWaitingForMeActiveRepository(session_factory)
     active = await active_repo.get(user_id=user_id, chat_id="chat-1@c.us")
     assert active is not None
@@ -1543,6 +1717,7 @@ async def test_commit_if_current_commits_on_matching_version(
 
     # Chat marked processed
     from echo_v2.persistence.postgres_chat import PostgresChatStateRepository
+
     chat_repo = PostgresChatStateRepository(session_factory)
     chat = await chat_repo.get(user_id, "chat-1@c.us")
     assert chat is not None
@@ -1551,7 +1726,8 @@ async def test_commit_if_current_commits_on_matching_version(
 
 
 async def test_commit_if_current_persists_analysis_versions(
-    commit_repo, session_factory,
+    commit_repo,
+    session_factory,
 ):
     """Critical: commit_if_current (production path) saves model/prompt/analyzer version."""
     from echo_v2.domain.waiting_for_me import (
@@ -1585,6 +1761,7 @@ async def test_commit_if_current_persists_analysis_versions(
     assert outcome.result_id is not None
 
     from echo_v2.persistence.postgres_chat import PostgresWaitingForMeResultRepository
+
     result_repo = PostgresWaitingForMeResultRepository(session_factory)
     results = await result_repo.list_recent(user_id=user_id, chat_id="chat-1@c.us")
     assert len(results) == 1
@@ -1594,7 +1771,8 @@ async def test_commit_if_current_persists_analysis_versions(
 
 
 async def test_commit_if_current_returns_stale_on_version_mismatch(
-    commit_repo, session_factory,
+    commit_repo,
+    session_factory,
 ):
     """When version changed, nothing is written."""
     from echo_v2.domain.waiting_for_me import (
@@ -1626,13 +1804,15 @@ async def test_commit_if_current_returns_stale_on_version_mismatch(
 
     # Nothing persisted
     from echo_v2.persistence.postgres_chat import PostgresWaitingForMeResultRepository
+
     result_repo = PostgresWaitingForMeResultRepository(session_factory)
     results = await result_repo.list_recent(user_id=user_id, chat_id="chat-1@c.us")
     assert len(results) == 0
 
 
 async def test_commit_if_current_returns_missing_when_chat_deleted(
-    commit_repo, session_factory,
+    commit_repo,
+    session_factory,
 ):
     """When chat row doesn't exist, nothing is written."""
     from echo_v2.domain.waiting_for_me import (
@@ -1664,7 +1844,8 @@ async def test_commit_if_current_returns_missing_when_chat_deleted(
 
 
 async def test_commit_if_current_deletes_active_on_not_waiting(
-    commit_repo, session_factory,
+    commit_repo,
+    session_factory,
 ):
     """NOT_WAITING_FOR_ME → active state deleted, result persisted."""
     from echo_v2.domain.waiting_for_me import (
@@ -1679,6 +1860,7 @@ async def test_commit_if_current_deletes_active_on_not_waiting(
     # Seed an existing active state from a previous analysis at version=1
     result_id = await _seed_wfm_result(session_factory, user_id, version=1)
     from echo_v2.persistence.postgres_chat import PostgresWaitingForMeActiveRepository
+
     active_repo = PostgresWaitingForMeActiveRepository(session_factory)
     await active_repo.upsert(
         user_id=user_id,
@@ -1711,7 +1893,8 @@ async def test_commit_if_current_deletes_active_on_not_waiting(
 
 
 async def test_commit_if_current_preserves_waiting_since(
-    commit_repo, session_factory,
+    commit_repo,
+    session_factory,
 ):
     """Re-analysis with WAITING_FOR_ME preserves waiting_since."""
     from echo_v2.domain.waiting_for_me import (
@@ -1740,12 +1923,14 @@ async def test_commit_if_current_preserves_waiting_since(
     )
 
     from echo_v2.persistence.postgres_chat import PostgresWaitingForMeActiveRepository
+
     active_repo = PostgresWaitingForMeActiveRepository(session_factory)
     first_active = await active_repo.get(user_id=user_id, chat_id="chat-1@c.us")
     assert first_active is not None
 
     # Bump version (new message)
     from echo_v2.persistence.postgres_chat import PostgresChatStateRepository
+
     chat_repo = PostgresChatStateRepository(session_factory)
     await chat_repo.upsert_on_message(
         user_id=user_id,
@@ -1793,7 +1978,9 @@ async def test_message_update_text_succeeds(messages_repo, session_factory):
 
     # Verify the text was updated.
     result = await messages_repo.list_recent_for_chat(
-        user_id=user_id, chat_id=msg.chat_id, limit=1,
+        user_id=user_id,
+        chat_id=msg.chat_id,
+        limit=1,
     )
     assert len(result) == 1
     assert result[0].text == "transcribed text"
@@ -1829,6 +2016,7 @@ async def test_ingest_if_new_returns_true_for_new_message(session_factory, clean
 
     # Chat state should exist.
     from echo_v2.persistence.postgres_chat import PostgresChatStateRepository
+
     chat_repo = PostgresChatStateRepository(session_factory)
     chat = await chat_repo.get(user_id, msg.chat_id)
     assert chat is not None
@@ -1867,6 +2055,7 @@ async def test_ingest_if_new_returns_false_for_duplicate(session_factory, clean_
 
     # Chat state should still be version 1 (not incremented).
     from echo_v2.persistence.postgres_chat import PostgresChatStateRepository
+
     chat_repo = PostgresChatStateRepository(session_factory)
     chat = await chat_repo.get(user_id, msg.chat_id)
     assert chat is not None
@@ -1874,7 +2063,8 @@ async def test_ingest_if_new_returns_false_for_duplicate(session_factory, clean_
 
 
 async def test_ingest_if_new_increments_version_on_second_new_message(
-    session_factory, clean_db,
+    session_factory,
+    clean_db,
 ):
     """A second new message increments activity_version to 2."""
     from echo_v2.persistence.postgres_chat import PostgresIngestionRepository
@@ -1902,6 +2092,7 @@ async def test_ingest_if_new_increments_version_on_second_new_message(
     )
 
     from echo_v2.persistence.postgres_chat import PostgresChatStateRepository
+
     chat_repo = PostgresChatStateRepository(session_factory)
     chat = await chat_repo.get(user_id, msg1.chat_id)
     assert chat is not None
@@ -1928,6 +2119,7 @@ async def test_ingest_if_new_with_chat_name(session_factory, clean_db):
     assert inserted is True
 
     from echo_v2.persistence.postgres_chat import PostgresChatStateRepository
+
     chat_repo = PostgresChatStateRepository(session_factory)
     chat = await chat_repo.get(user_id, msg.chat_id)
     assert chat is not None
@@ -1972,6 +2164,7 @@ async def test_ingest_if_new_rolls_back_on_exception(session_factory, clean_db):
 
     # No chat state should exist for the valid user.
     from echo_v2.persistence.postgres_chat import PostgresChatStateRepository
+
     chat_repo = PostgresChatStateRepository(session_factory)
     chat = await chat_repo.get(user_id, msg.chat_id)
     assert chat is None
@@ -1991,7 +2184,9 @@ async def test_wfm_result_repo_with_shared_session(session_factory, clean_db):
     user_id = await insert_user(session_factory)
 
     async with session_factory() as shared_session:
-        repo = PostgresWaitingForMeResultRepository(session_factory, session=shared_session)
+        repo = PostgresWaitingForMeResultRepository(
+            session_factory, session=shared_session
+        )
         result_id = await repo.save(
             user_id=user_id,
             chat_id="chat-1@c.us",
@@ -2021,7 +2216,9 @@ async def test_wfm_active_repo_with_shared_session(session_factory, clean_db):
     result_id = await _seed_wfm_result(session_factory, user_id)
 
     async with session_factory() as shared_session:
-        repo = PostgresWaitingForMeActiveRepository(session_factory, session=shared_session)
+        repo = PostgresWaitingForMeActiveRepository(
+            session_factory, session=shared_session
+        )
         active_id = await repo.upsert(
             user_id=user_id,
             chat_id="chat-1@c.us",

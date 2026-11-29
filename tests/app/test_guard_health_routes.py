@@ -49,7 +49,10 @@ def _snapshot() -> HealthSnapshot:
             }
         ],
         failed_enrichments_24h=2,
-        pipeline_events_1h={"media.enrichment.completed": 4, "media.enrichment.failed": 4},
+        pipeline_events_1h={
+            "media.enrichment.completed": 4,
+            "media.enrichment.failed": 4,
+        },
         ai_usage_events_1h=34,
         ai_usage_cost_1h=0.0791,
         ai_usage_events_24h=36,
@@ -159,6 +162,7 @@ async def test_expired_session_rejected() -> None:
 
 class _MockRow:
     """Mock row that supports attribute access by name."""
+
     def __init__(self, **kwargs):
         for k, v in kwargs.items():
             setattr(self, k, v)
@@ -232,10 +236,24 @@ async def test_health_service_snapshot_from_mock_session() -> None:
     # 19. connector events
     results = [
         # 1. connections - accessed by attribute (row.user_id, etc.)
-        _MockResult(rows=[
-            _MockRow(user_id="child-1", connection_status="connected", provider="baileys", updated_at=now, baileys_state_version=42),
-            _MockRow(user_id="child-2", connection_status="provisioning", provider="baileys", updated_at=now, baileys_state_version=None),
-        ]),
+        _MockResult(
+            rows=[
+                _MockRow(
+                    user_id="child-1",
+                    connection_status="connected",
+                    provider="baileys",
+                    updated_at=now,
+                    baileys_state_version=42,
+                ),
+                _MockRow(
+                    user_id="child-2",
+                    connection_status="provisioning",
+                    provider="baileys",
+                    updated_at=now,
+                    baileys_state_version=None,
+                ),
+            ]
+        ),
         # 2. messages 1h
         _MockResult(one=(56, now)),
         # 3. messages 24h
@@ -255,11 +273,17 @@ async def test_health_service_snapshot_from_mock_session() -> None:
         # 10. terminal errors
         _MockResult(rows=[("media download URL is unavailable", 35)]),
         # 11. stuck enrichments - accessed by attribute
-        _MockResult(rows=[
-            _MockRow(id="cf581a38-aa35-4237-8132-62cc19a93254",
-                     message_id="8a4dd8bc-7286-405a-b334-5240a528090e",
-                     created_at=now, updated_at=now, lease_expires_at=None),
-        ]),
+        _MockResult(
+            rows=[
+                _MockRow(
+                    id="cf581a38-aa35-4237-8132-62cc19a93254",
+                    message_id="8a4dd8bc-7286-405a-b334-5240a528090e",
+                    created_at=now,
+                    updated_at=now,
+                    lease_expires_at=None,
+                ),
+            ]
+        ),
         # 12. failed enrichments count
         _MockResult(scalar=2),
         # 13. pipeline events

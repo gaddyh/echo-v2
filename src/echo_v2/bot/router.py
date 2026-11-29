@@ -68,15 +68,23 @@ class CommandHandlers(Protocol):
     """
 
     async def handle_responsibility_done(
-        self, event: BotEvent, active_id: str,
+        self,
+        event: BotEvent,
+        active_id: str,
     ) -> None: ...
 
     async def handle_responsibility_snooze(
-        self, event: BotEvent, active_id: str, preset: str | None,
+        self,
+        event: BotEvent,
+        active_id: str,
+        preset: str | None,
     ) -> None: ...
 
     async def handle_responsibility_dismiss(
-        self, event: BotEvent, active_id: str, reason: str | None,
+        self,
+        event: BotEvent,
+        active_id: str,
+        reason: str | None,
     ) -> None: ...
 
     async def handle_responsibility_list(self, event: BotEvent) -> None: ...
@@ -115,7 +123,9 @@ class OnboardingEntry(Protocol):
 
     async def handle_onboarding_info(self, phone: str) -> None: ...
 
-    async def handle_guard_reconnect(self, phone: str, request_id: str | None) -> None: ...
+    async def handle_guard_reconnect(
+        self, phone: str, request_id: str | None
+    ) -> None: ...
 
     async def handle_guard_reconnect_qr(self, phone: str, request_id: str) -> None: ...
 
@@ -130,7 +140,9 @@ class FlowRegistry(Protocol):
     """
 
     async def active_flow_for(
-        self, event: BotEvent, user_id: str,
+        self,
+        event: BotEvent,
+        user_id: str,
     ) -> bool:
         """If a flow is active, handle the event and return True.
 
@@ -222,7 +234,8 @@ class BotCommandRouter:
         if self._flow_registry is not None:
             user_id = user_info[0]
             handled = await self._flow_registry.active_flow_for(
-                event, user_id,
+                event,
+                user_id,
             )
             if handled:
                 _logger.info("bot route=active_flow phone_hash=%s", phone_hash)
@@ -233,25 +246,34 @@ class BotCommandRouter:
         await self._fallback(event)
 
     async def _dispatch_command(
-        self, command: BotCommand, event: BotEvent,
+        self,
+        command: BotCommand,
+        event: BotEvent,
     ) -> None:
         """Dispatch a typed command to the appropriate handler."""
         match command:
             case ResponsibilityDone(responsibility_id=active_id):
                 await self._handlers.handle_responsibility_done(
-                    event, active_id,
+                    event,
+                    active_id,
                 )
             case ResponsibilitySnooze(
-                responsibility_id=active_id, preset=preset,
+                responsibility_id=active_id,
+                preset=preset,
             ):
                 await self._handlers.handle_responsibility_snooze(
-                    event, active_id, preset,
+                    event,
+                    active_id,
+                    preset,
                 )
             case ResponsibilityDismiss(
-                responsibility_id=active_id, reason=reason,
+                responsibility_id=active_id,
+                reason=reason,
             ):
                 await self._handlers.handle_responsibility_dismiss(
-                    event, active_id, reason,
+                    event,
+                    active_id,
+                    reason,
                 )
             case ResponsibilityList():
                 await self._handlers.handle_responsibility_list(event)
@@ -260,9 +282,13 @@ class BotCommandRouter:
             case GuardOpen():
                 await self._handlers.handle_guard_open(event)
             case GuardReconnect(request_id=request_id):
-                await self._onboarding.handle_guard_reconnect(event.user_phone, request_id)
+                await self._onboarding.handle_guard_reconnect(
+                    event.user_phone, request_id
+                )
             case GuardReconnectQr(request_id=request_id):
-                await self._onboarding.handle_guard_reconnect_qr(event.user_phone, request_id)
+                await self._onboarding.handle_guard_reconnect_qr(
+                    event.user_phone, request_id
+                )
             case ListDone():
                 await self._handlers.handle_list_done(event)
             case OnboardingCode():

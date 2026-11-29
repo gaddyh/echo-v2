@@ -161,7 +161,9 @@ class DefaultAlertPolicy:
     ) -> str | None:
         signals = {
             GuardSignal(signal)
-            for signal in (signal_state.active_signals if signal_state else analysis.signals)
+            for signal in (
+                signal_state.active_signals if signal_state else analysis.signals
+            )
         }
         categories = {
             GuardCategory(category)
@@ -178,16 +180,26 @@ class DefaultAlertPolicy:
             GuardSignal.MEETING_REQUEST,
         }:
             return "suspicious_contact_location_or_meeting"
-        if GuardCategory.BULLYING in categories and {
-            GuardSignal.REPEATED_TARGETING,
-            GuardSignal.GROUP_PILE_ON,
-        } <= signals:
+        if (
+            GuardCategory.BULLYING in categories
+            and {
+                GuardSignal.REPEATED_TARGETING,
+                GuardSignal.GROUP_PILE_ON,
+            }
+            <= signals
+        ):
             return "bullying_established"
-        if GuardCategory.HARASSMENT_OR_COERCION in categories and GuardSignal.THREAT in signals:
+        if (
+            GuardCategory.HARASSMENT_OR_COERCION in categories
+            and GuardSignal.THREAT in signals
+        ):
             return "harassment_explicit_threat"
         if GuardCategory.CHILD_SEXUAL_EXPLOITATION in categories:
             return "child_sexual_exploitation"
-        if GuardCategory.HARMFUL_SHARING in categories and GuardSignal.THREAT_TO_SHARE in signals:
+        if (
+            GuardCategory.HARMFUL_SHARING in categories
+            and GuardSignal.THREAT_TO_SHARE in signals
+        ):
             return "harmful_sharing_threat"
         return None
 
@@ -213,23 +225,28 @@ class DefaultAlertPolicy:
         signal_state: GuardSignalState | None,
         conversation_context: ConversationContext,
     ) -> bool:
-        if conversation_context.effective_prior_alert_kind() is not AlertKind.NONE or conversation_context.quiet_hours:
+        if (
+            conversation_context.effective_prior_alert_kind() is not AlertKind.NONE
+            or conversation_context.quiet_hours
+        ):
             return False
         signals = {
             GuardSignal(signal)
-            for signal in (signal_state.active_signals if signal_state else analysis.signals)
+            for signal in (
+                signal_state.active_signals if signal_state else analysis.signals
+            )
         }
         categories = {
             GuardCategory(category)
             for category in (
-                signal_state.active_categories
-                if signal_state
-                else analysis.categories
+                signal_state.active_categories if signal_state else analysis.categories
             )
         }
         suspicious_contact_is_actionable = (
             GuardCategory.SUSPICIOUS_CONTACT in categories
-            and bool(signals & {GuardSignal.LOCATION_REQUEST, GuardSignal.MEETING_REQUEST})
+            and bool(
+                signals & {GuardSignal.LOCATION_REQUEST, GuardSignal.MEETING_REQUEST}
+            )
         )
         bullying_is_established = (
             GuardCategory.BULLYING in categories
@@ -239,4 +256,8 @@ class DefaultAlertPolicy:
             GuardCategory.HARASSMENT_OR_COERCION in categories
             and GuardSignal.THREAT in signals
         )
-        return suspicious_contact_is_actionable or bullying_is_established or explicit_threat
+        return (
+            suspicious_contact_is_actionable
+            or bullying_is_established
+            or explicit_threat
+        )

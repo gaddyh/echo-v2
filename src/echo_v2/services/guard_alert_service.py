@@ -154,7 +154,9 @@ class GuardAlertService:
                     continue
                 if family == state.threshold_family and outcome.should_alert:
                     continue
-                updated = self._advance_negative_state(state, record.target_version, current)
+                updated = self._advance_negative_state(
+                    state, record.target_version, current
+                )
                 await alerts.save_threshold_state(updated)
 
             should_alert = False
@@ -192,9 +194,13 @@ class GuardAlertService:
                         updated_at=current,
                     )
                     await alerts.save_threshold_state(state)
-                    episode_start_version = state.episode_start_version or record.target_version
+                    episode_start_version = (
+                        state.episode_start_version or record.target_version
+                    )
                 else:
-                    episode_start_version = state.episode_start_version or record.target_version
+                    episode_start_version = (
+                        state.episode_start_version or record.target_version
+                    )
             else:
                 episode_start_version = record.target_version
 
@@ -232,7 +238,9 @@ class GuardAlertService:
                         detected_at=record.created_at or current,
                         now=current,
                     )
-                    await uow.scheduled_actions.create_once(self._scheduled_action(alert, guardian_phone))
+                    await uow.scheduled_actions.create_once(
+                        self._scheduled_action(alert, guardian_phone)
+                    )
                     await alerts.save_alert(alert)
                     await alerts.save_evaluation(
                         GuardAlertEvaluation(
@@ -275,7 +283,9 @@ class GuardAlertService:
     async def reconcile_pending(self, *, limit: int = 20) -> int:
         if not self._enabled:
             return 0
-        since = self._rollout_started_at or datetime.now(timezone.utc) - timedelta(hours=24)
+        since = self._rollout_started_at or datetime.now(timezone.utc) - timedelta(
+            hours=24
+        )
         records = await self._analyses.list_needing_alert_evaluation(
             since=since, limit=limit
         )
@@ -301,12 +311,16 @@ class GuardAlertService:
         )
         if link is None:
             if alert_id:
-                await self._alerts.update_alert_status(alert_id, GuardAlertStatus.SUPPRESSED.value)
+                await self._alerts.update_alert_status(
+                    alert_id, GuardAlertStatus.SUPPRESSED.value
+                )
             return False
         expires_at = _parse_datetime(payload.get("expires_at"))
         if expires_at is None or datetime.now(timezone.utc) >= expires_at:
             if alert_id:
-                await self._alerts.update_alert_status(alert_id, GuardAlertStatus.EXPIRED.value)
+                await self._alerts.update_alert_status(
+                    alert_id, GuardAlertStatus.EXPIRED.value
+                )
             return False
         return True
 
@@ -337,7 +351,11 @@ class GuardAlertService:
         alert_id = str(uuid.uuid5(_NAMESPACE, event_key))
         action_id = str(uuid.uuid5(_NAMESPACE, f"{event_key}:action"))
         session_id, raw_token = await self._tokens.issue(guardian_user_id)
-        category = outcome.threshold_family.replace("_", " ") if outcome.threshold_family else "safety concern"
+        category = (
+            outcome.threshold_family.replace("_", " ")
+            if outcome.threshold_family
+            else "safety concern"
+        )
         summary = f"Guard detected a potentially concerning {category}."
         ttl = self._urgent_ttl if kind is GuardAlertKind.URGENT else self._notify_ttl
         return GuardAlert(
@@ -366,7 +384,9 @@ class GuardAlertService:
             },
         )
 
-    def _scheduled_action(self, alert: GuardAlert, guardian_phone: str) -> ScheduledAction:
+    def _scheduled_action(
+        self, alert: GuardAlert, guardian_phone: str
+    ) -> ScheduledAction:
         return ScheduledAction(
             id=alert.scheduled_action_id,
             user_id=alert.guardian_user_id,
@@ -388,7 +408,9 @@ class GuardAlertService:
                     "name": self._template_name,
                     "language": self._template_language,
                     "body_params": [alert.summary],
-                    "url_suffix": alert.metadata["review_token"] if alert.metadata else "",
+                    "url_suffix": alert.metadata["review_token"]
+                    if alert.metadata
+                    else "",
                 },
             },
         )
@@ -422,7 +444,11 @@ class GuardAlertService:
 
     @staticmethod
     def _prior_kind(states: list[GuardThresholdState]) -> Any:
-        kinds = [state.current_kind for state in states if state.status is GuardThresholdStateStatus.ACTIVE]
+        kinds = [
+            state.current_kind
+            for state in states
+            if state.status is GuardThresholdStateStatus.ACTIVE
+        ]
         if any(kind is GuardAlertKind.URGENT for kind in kinds):
             return AlertKind.URGENT
         if any(kind is GuardAlertKind.NOTIFY for kind in kinds):

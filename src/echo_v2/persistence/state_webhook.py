@@ -117,8 +117,7 @@ class InMemoryStateWebhookRepository:
 
         conn_before = await self._connection_repo.get(connection_ref)
         was_connected = (
-            conn_before is not None
-            and conn_before.status == ConnectionStatus.CONNECTED
+            conn_before is not None and conn_before.status == ConnectionStatus.CONNECTED
         )
         await self._connection_repo.update_status(connection_ref, status, raw)
         return StateWebhookResult(claimed=True, was_connected=was_connected)

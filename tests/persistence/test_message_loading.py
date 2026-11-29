@@ -49,12 +49,19 @@ async def _seed_conversation(repo, messages):
 
 async def test_no_outbound_returns_last_n():
     repo = InMemoryMessageRepository()
-    msgs = [_make_message(direction=MessageDirection.INBOUND, text=f"msg-{i}", offset_minutes=i) for i in range(25)]
+    msgs = [
+        _make_message(
+            direction=MessageDirection.INBOUND, text=f"msg-{i}", offset_minutes=i
+        )
+        for i in range(25)
+    ]
     for m in msgs:
         await repo.save(m)
 
     result = await repo.list_for_analysis(
-        user_id="user-1", chat_id="972501234567@c.us", max_no_outbound=20,
+        user_id="user-1",
+        chat_id="972501234567@c.us",
+        max_no_outbound=20,
     )
     assert len(result) == 20
     # Ascending order
@@ -64,12 +71,19 @@ async def test_no_outbound_returns_last_n():
 
 async def test_no_outbound_fewer_than_max_returns_all():
     repo = InMemoryMessageRepository()
-    msgs = [_make_message(direction=MessageDirection.INBOUND, text=f"msg-{i}", offset_minutes=i) for i in range(3)]
+    msgs = [
+        _make_message(
+            direction=MessageDirection.INBOUND, text=f"msg-{i}", offset_minutes=i
+        )
+        for i in range(3)
+    ]
     for m in msgs:
         await repo.save(m)
 
     result = await repo.list_for_analysis(
-        user_id="user-1", chat_id="972501234567@c.us", max_no_outbound=20,
+        user_id="user-1",
+        chat_id="972501234567@c.us",
+        max_no_outbound=20,
     )
     assert len(result) == 3
 
@@ -80,21 +94,41 @@ async def test_no_outbound_fewer_than_max_returns_all():
 async def test_with_outbound_returns_context_and_after():
     repo = InMemoryMessageRepository()
     msgs = [
-        _make_message(direction=MessageDirection.INBOUND, text="ctx-1", offset_minutes=0),
-        _make_message(direction=MessageDirection.INBOUND, text="ctx-2", offset_minutes=1),
-        _make_message(direction=MessageDirection.INBOUND, text="ctx-3", offset_minutes=2),
-        _make_message(direction=MessageDirection.INBOUND, text="ctx-4", offset_minutes=3),
-        _make_message(direction=MessageDirection.INBOUND, text="ctx-5", offset_minutes=4),
-        _make_message(direction=MessageDirection.INBOUND, text="ctx-6", offset_minutes=5),
-        _make_message(direction=MessageDirection.OUTBOUND, text="reply", offset_minutes=6),
-        _make_message(direction=MessageDirection.INBOUND, text="after-1", offset_minutes=7),
-        _make_message(direction=MessageDirection.INBOUND, text="after-2", offset_minutes=8),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="ctx-1", offset_minutes=0
+        ),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="ctx-2", offset_minutes=1
+        ),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="ctx-3", offset_minutes=2
+        ),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="ctx-4", offset_minutes=3
+        ),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="ctx-5", offset_minutes=4
+        ),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="ctx-6", offset_minutes=5
+        ),
+        _make_message(
+            direction=MessageDirection.OUTBOUND, text="reply", offset_minutes=6
+        ),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="after-1", offset_minutes=7
+        ),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="after-2", offset_minutes=8
+        ),
     ]
     for m in msgs:
         await repo.save(m)
 
     result = await repo.list_for_analysis(
-        user_id="user-1", chat_id="972501234567@c.us", context_messages=5,
+        user_id="user-1",
+        chat_id="972501234567@c.us",
+        context_messages=5,
     )
     # 5 context (ctx-2..ctx-6) + outbound + 2 after = 8
     assert len(result) == 8
@@ -105,15 +139,23 @@ async def test_with_outbound_returns_context_and_after():
 async def test_context_messages_smaller_than_available():
     repo = InMemoryMessageRepository()
     msgs = [
-        _make_message(direction=MessageDirection.INBOUND, text="pre-1", offset_minutes=0),
-        _make_message(direction=MessageDirection.OUTBOUND, text="reply", offset_minutes=1),
-        _make_message(direction=MessageDirection.INBOUND, text="after", offset_minutes=2),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="pre-1", offset_minutes=0
+        ),
+        _make_message(
+            direction=MessageDirection.OUTBOUND, text="reply", offset_minutes=1
+        ),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="after", offset_minutes=2
+        ),
     ]
     for m in msgs:
         await repo.save(m)
 
     result = await repo.list_for_analysis(
-        user_id="user-1", chat_id="972501234567@c.us", context_messages=5,
+        user_id="user-1",
+        chat_id="972501234567@c.us",
+        context_messages=5,
     )
     # Only 1 message before outbound, so all 3 returned
     assert len(result) == 3
@@ -125,7 +167,8 @@ async def test_context_messages_smaller_than_available():
 async def test_empty_chat_returns_empty():
     repo = InMemoryMessageRepository()
     result = await repo.list_for_analysis(
-        user_id="user-1", chat_id="972501234567@c.us",
+        user_id="user-1",
+        chat_id="972501234567@c.us",
     )
     assert result == []
 
@@ -136,7 +179,9 @@ async def test_empty_chat_returns_empty():
 async def test_filters_by_user_and_chat():
     repo = InMemoryMessageRepository()
     msgs_user1 = [
-        _make_message(direction=MessageDirection.INBOUND, text="u1-msg", offset_minutes=0),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="u1-msg", offset_minutes=0
+        ),
     ]
     msgs_user2 = [
         _make_message(
@@ -150,7 +195,8 @@ async def test_filters_by_user_and_chat():
         await repo.save(m)
 
     result = await repo.list_for_analysis(
-        user_id="user-1", chat_id="972501234567@c.us",
+        user_id="user-1",
+        chat_id="972501234567@c.us",
     )
     assert len(result) == 1
     assert result[0].text == "u1-msg"
@@ -162,19 +208,35 @@ async def test_filters_by_user_and_chat():
 async def test_multiple_outbounds_uses_last():
     repo = InMemoryMessageRepository()
     msgs = [
-        _make_message(direction=MessageDirection.INBOUND, text="old-1", offset_minutes=0),
-        _make_message(direction=MessageDirection.OUTBOUND, text="old-reply", offset_minutes=1),
-        _make_message(direction=MessageDirection.INBOUND, text="old-2", offset_minutes=2),
-        _make_message(direction=MessageDirection.INBOUND, text="ctx-1", offset_minutes=3),
-        _make_message(direction=MessageDirection.INBOUND, text="ctx-2", offset_minutes=4),
-        _make_message(direction=MessageDirection.OUTBOUND, text="new-reply", offset_minutes=5),
-        _make_message(direction=MessageDirection.INBOUND, text="after", offset_minutes=6),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="old-1", offset_minutes=0
+        ),
+        _make_message(
+            direction=MessageDirection.OUTBOUND, text="old-reply", offset_minutes=1
+        ),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="old-2", offset_minutes=2
+        ),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="ctx-1", offset_minutes=3
+        ),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="ctx-2", offset_minutes=4
+        ),
+        _make_message(
+            direction=MessageDirection.OUTBOUND, text="new-reply", offset_minutes=5
+        ),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="after", offset_minutes=6
+        ),
     ]
     for m in msgs:
         await repo.save(m)
 
     result = await repo.list_for_analysis(
-        user_id="user-1", chat_id="972501234567@c.us", context_messages=2,
+        user_id="user-1",
+        chat_id="972501234567@c.us",
+        context_messages=2,
     )
     # 2 context (ctx-1, ctx-2) + new-reply + after = 4
     assert len(result) == 4

@@ -63,7 +63,9 @@ async def test_save_encrypts_credentials_at_rest(connections_repo, session_facto
     async with session_factory() as session:
         row = (
             await session.execute(
-                text("SELECT credentials FROM whatsapp_connections WHERE provider='green'")
+                text(
+                    "SELECT credentials FROM whatsapp_connections WHERE provider='green'"
+                )
             )
         ).scalar_one()
     # IdentityCredentialCipher is a no-op, so this is plaintext here — but
@@ -93,12 +95,29 @@ async def test_get_by_provider_id(connections_repo, session_factory):
     assert fetched.ref.provider_connection_id == "111"
 
 
-async def test_upsert_on_user_provider_replaces_fields(connections_repo, session_factory):
+async def test_upsert_on_user_provider_replaces_fields(
+    connections_repo, session_factory
+):
     """Reconnect: same user + provider, new provider_connection_id → same row, fields replaced."""
     user_id = await insert_user(session_factory)
 
-    await connections_repo.save(_stored(user_id=user_id, ref=ConnectionRef("green", "111"), token="tok1", webhook_token="wh1"))
-    await connections_repo.save(_stored(user_id=user_id, ref=ConnectionRef("green", "222"), token="tok2", webhook_token="wh2", status=ConnectionStatus.CONNECTING))
+    await connections_repo.save(
+        _stored(
+            user_id=user_id,
+            ref=ConnectionRef("green", "111"),
+            token="tok1",
+            webhook_token="wh1",
+        )
+    )
+    await connections_repo.save(
+        _stored(
+            user_id=user_id,
+            ref=ConnectionRef("green", "222"),
+            token="tok2",
+            webhook_token="wh2",
+            status=ConnectionStatus.CONNECTING,
+        )
+    )
 
     # Only one row for (user_id, green).
     fetched = await connections_repo.get_by_user(user_id)
@@ -112,29 +131,41 @@ async def test_upsert_on_user_provider_replaces_fields(connections_repo, session
 async def test_unique_user_provider_constraint(connections_repo, session_factory):
     """Two different providers for the same user are allowed; same provider twice upserts."""
     user_id = await insert_user(session_factory)
-    await connections_repo.save(_stored(user_id=user_id, ref=ConnectionRef("green", "111")))
-    await connections_repo.save(_stored(user_id=user_id, ref=ConnectionRef("twilio", "222")))
+    await connections_repo.save(
+        _stored(user_id=user_id, ref=ConnectionRef("green", "111"))
+    )
+    await connections_repo.save(
+        _stored(user_id=user_id, ref=ConnectionRef("twilio", "222"))
+    )
 
     green = await connections_repo.get_by_provider_id("green", "111")
     twilio = await connections_repo.get_by_provider_id("twilio", "222")
     assert green is not None and twilio is not None
 
 
-async def test_unique_provider_connection_id_constraint(connections_repo, session_factory):
+async def test_unique_provider_connection_id_constraint(
+    connections_repo, session_factory
+):
     """Two users with the same (provider, provider_connection_id) must conflict."""
     from sqlalchemy.exc import IntegrityError
 
     user_a = await insert_user(session_factory, phone="+972500000001")
     user_b = await insert_user(session_factory, phone="+972500000002")
 
-    await connections_repo.save(_stored(user_id=user_a, ref=ConnectionRef("green", "shared")))
+    await connections_repo.save(
+        _stored(user_id=user_a, ref=ConnectionRef("green", "shared"))
+    )
     with pytest.raises(IntegrityError):
-        await connections_repo.save(_stored(user_id=user_b, ref=ConnectionRef("green", "shared")))
+        await connections_repo.save(
+            _stored(user_id=user_b, ref=ConnectionRef("green", "shared"))
+        )
 
 
 async def test_update_status(connections_repo, session_factory):
     user_id = await insert_user(session_factory)
-    await connections_repo.save(_stored(user_id=user_id, status=ConnectionStatus.CONNECTING))
+    await connections_repo.save(
+        _stored(user_id=user_id, status=ConnectionStatus.CONNECTING)
+    )
 
     await connections_repo.update_status(
         ConnectionRef("green", "111"),
@@ -157,4 +188,6 @@ async def test_get_credentials(connections_repo, session_factory):
 
 
 async def test_get_credentials_returns_none_for_unknown(connections_repo):
-    assert await connections_repo.get_credentials(ConnectionRef("green", "nope")) is None
+    assert (
+        await connections_repo.get_credentials(ConnectionRef("green", "nope")) is None
+    )

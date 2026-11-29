@@ -70,6 +70,7 @@ def _capture_logs(level: int = logging.INFO) -> Iterator[list[str]]:
         logger.removeHandler(handler)
         logger.setLevel(previous_level)
 
+
 SESSION = "gaddy-test"
 MESSAGE_ID = "AC3B05AF332C19A84A8C9EF9C0B1FDD3"
 GROUP_JID = "972544998652-1584868277@g.us"
@@ -343,9 +344,7 @@ async def test_sha_mismatch_rejected_nothing_persisted() -> None:
 async def test_invalid_payloads_rejected(payload: dict[str, Any]) -> None:
     inbox, workers = FakeWahaEventInbox(), FakeWahaWorkers()
     async with _client(inbox, workers) as client:
-        r = await client.post(
-            "/internal/waha/batch", json=payload, headers=_auth()
-        )
+        r = await client.post("/internal/waha/batch", json=payload, headers=_auth())
         assert r.status_code == 400
     assert inbox.stored == {}
 
@@ -379,9 +378,7 @@ async def test_invalid_json_rejected() -> None:
 async def test_batch_payload_must_be_object() -> None:
     inbox, workers = FakeWahaEventInbox(), FakeWahaWorkers()
     async with _client(inbox, workers) as client:
-        r = await client.post(
-            "/internal/waha/batch", json=[1, 2], headers=_auth()
-        )
+        r = await client.post("/internal/waha/batch", json=[1, 2], headers=_auth())
         assert r.status_code == 400
         assert r.json()["detail"] == "payload must be an object"
 
@@ -409,9 +406,7 @@ async def test_oversized_body_rejected_413() -> None:
 
 async def test_too_many_messages_rejected_413() -> None:
     inbox, workers = FakeWahaEventInbox(), FakeWahaWorkers()
-    messages = [
-        _message_payload(message_id=f"M-{i}", seq=i) for i in range(3)
-    ]
+    messages = [_message_payload(message_id=f"M-{i}", seq=i) for i in range(3)]
     async with _client(inbox, workers, max_messages=2) as client:
         r = await client.post(
             "/internal/waha/batch", json=_batch_payload(messages), headers=_auth()
@@ -738,7 +733,9 @@ async def test_registration_auth_and_db_failure() -> None:
 # --- streaming body limit ------------------------------------------------------
 
 
-def _streaming_request(chunks: list[bytes], headers: list[tuple[bytes, bytes]] | None = None):
+def _streaming_request(
+    chunks: list[bytes], headers: list[tuple[bytes, bytes]] | None = None
+):
     queue = list(chunks)
 
     async def receive():
@@ -1030,9 +1027,7 @@ async def test_rejected_and_failed_batches_record_failure_events() -> None:
         assert invalid.status_code == 400
         oversized = await client.post(
             "/internal/waha/batch",
-            json=_batch_payload(
-                [_message_payload() for _ in range(5)], batch_id="big"
-            ),
+            json=_batch_payload([_message_payload() for _ in range(5)], batch_id="big"),
             headers=_auth(),
             # Force 413 through the message-count cap instead of body size.
         )

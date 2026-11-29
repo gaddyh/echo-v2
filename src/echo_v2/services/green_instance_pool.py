@@ -171,13 +171,14 @@ class GreenInstancePool:
                 await self._repo.delete_row(row.id)
                 continue
             conn = await self._connection_repo.get_by_provider_id(
-                "green", row.provider_connection_id,
+                "green",
+                row.provider_connection_id,
             )
             if conn is not None:
                 # Claim was finalized on the connection side — delete pool row.
                 _logger.info(
-                    "pool recovery: claimed row %s has matching connection, "
-                    "finalizing", row.id,
+                    "pool recovery: claimed row %s has matching connection, finalizing",
+                    row.id,
                 )
                 await self._repo.delete_row(row.id)
                 continue
@@ -187,7 +188,8 @@ class GreenInstancePool:
                 continue
             api_token = row.credentials.data.decode("utf-8")
             state = await self._safe_get_state(
-                row.provider_connection_id, api_token,
+                row.provider_connection_id,
+                api_token,
             )
             if state == "notAuthorized":
                 _logger.info(
@@ -198,7 +200,8 @@ class GreenInstancePool:
             else:
                 _logger.info(
                     "pool recovery: claimed row %s state=%s, cleaning up",
-                    row.id, state,
+                    row.id,
+                    state,
                 )
                 await self._best_effort_delete_green(row.provider_connection_id)
                 await self._repo.delete_row(row.id)
@@ -210,7 +213,8 @@ class GreenInstancePool:
                 continue
             api_token = row.credentials.data.decode("utf-8")
             state = await self._safe_get_state(
-                row.provider_connection_id, api_token,
+                row.provider_connection_id,
+                api_token,
             )
             if state == "notAuthorized":
                 _logger.info(
@@ -221,7 +225,8 @@ class GreenInstancePool:
             else:
                 _logger.info(
                     "pool recovery: creating row %s state=%s, marking failed",
-                    row.id, state,
+                    row.id,
+                    state,
                 )
                 await self._best_effort_delete_green(row.provider_connection_id)
                 await self._repo.mark_failed(row.id)
@@ -249,13 +254,15 @@ class GreenInstancePool:
                 continue
             api_token = row.credentials.data.decode("utf-8")
             state = await self._safe_get_state(
-                row.provider_connection_id, api_token,
+                row.provider_connection_id,
+                api_token,
             )
             if state == "notAuthorized":
                 _logger.info(
                     "pool recovery: failed row %s is now notAuthorized, "
                     "marking available (id=%s)",
-                    row.id, row.provider_connection_id,
+                    row.id,
+                    row.provider_connection_id,
                 )
                 await self._repo.mark_available(row.id)
                 continue
@@ -263,7 +270,9 @@ class GreenInstancePool:
             _logger.info(
                 "pool recovery: failed row %s still not ready (state=%s), "
                 "cleaning up (id=%s)",
-                row.id, state, row.provider_connection_id,
+                row.id,
+                state,
+                row.provider_connection_id,
             )
             await self._best_effort_delete_green(row.provider_connection_id)
             await self._repo.delete_row(row.id)
@@ -337,34 +346,43 @@ class GreenInstancePool:
 
         token_hash = _sha256(webhook_token)
         await self._repo.mark_created(
-            row_id, created.ref, created.credentials, token_hash,
+            row_id,
+            created.ref,
+            created.credentials,
+            token_hash,
         )
         _logger.info(
             "pool: instance created for row %s id=%s",
-            row_id, created.ref.provider_connection_id,
+            row_id,
+            created.ref.provider_connection_id,
         )
 
         api_token = created.credentials.data.decode("utf-8")
         ready = await self._wait_until_ready(
-            created.ref.provider_connection_id, api_token,
+            created.ref.provider_connection_id,
+            api_token,
         )
         if ready:
             await self._repo.mark_available(row_id)
             _logger.info(
                 "pool: row %s available (id=%s)",
-                row_id, created.ref.provider_connection_id,
+                row_id,
+                created.ref.provider_connection_id,
             )
         else:
             _logger.warning(
                 "pool: row %s not ready, cleaning up (id=%s)",
-                row_id, created.ref.provider_connection_id,
+                row_id,
+                created.ref.provider_connection_id,
             )
             await self._best_effort_delete_green(created.ref.provider_connection_id)
             await self._repo.mark_failed(row_id)
         return True
 
     async def _wait_until_ready(
-        self, id_instance: str, api_token: str,
+        self,
+        id_instance: str,
+        api_token: str,
     ) -> bool:
         """Poll ``getStateInstance`` until ``notAuthorized``.
 
@@ -380,14 +398,16 @@ class GreenInstancePool:
         for _ in range(self._ready_max_attempts):
             try:
                 state = await self._green_client.get_state_instance(
-                    id_instance, api_token,
+                    id_instance,
+                    api_token,
                 )
                 if state == "notAuthorized":
                     return True
                 if state == "authorized":
                     _logger.warning(
                         "pool: instance %s is authorized during warmup "
-                        "(not a fresh slot)", id_instance,
+                        "(not a fresh slot)",
+                        id_instance,
                     )
                     return False
             except Exception:
@@ -402,29 +422,36 @@ class GreenInstancePool:
     # --- helpers ----------------------------------------------------------
 
     async def _safe_get_state(
-        self, id_instance: str, api_token: str,
+        self,
+        id_instance: str,
+        api_token: str,
     ) -> str | None:
         try:
             return await self._green_client.get_state_instance(
-                id_instance, api_token,
+                id_instance,
+                api_token,
             )
         except Exception:
             _logger.exception(
-                "pool recovery: getStateInstance failed for %s", id_instance,
+                "pool recovery: getStateInstance failed for %s",
+                id_instance,
             )
             return None
 
     async def _best_effort_delete_green(
-        self, provider_connection_id: str,
+        self,
+        provider_connection_id: str,
     ) -> None:
         ref = ConnectionRef(
-            provider="green", provider_connection_id=provider_connection_id,
+            provider="green",
+            provider_connection_id=provider_connection_id,
         )
         try:
             await self._provisioner.delete_connection(ref)
         except Exception:
             _logger.exception(
-                "pool: best-effort delete failed for %s", provider_connection_id,
+                "pool: best-effort delete failed for %s",
+                provider_connection_id,
             )
 
 

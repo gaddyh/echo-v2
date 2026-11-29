@@ -524,7 +524,9 @@ def test_result_from_output_same_without_id_raises() -> None:
 
 
 def test_matcher_assessment_from_safety() -> None:
-    safety = _make_safety(summary="Pain", reason="test", evidence_message_ids=("msg-1",))
+    safety = _make_safety(
+        summary="Pain", reason="test", evidence_message_ids=("msg-1",)
+    )
     ma = MatcherAssessment.from_safety(safety)
     assert ma.summary == "Pain"
     assert ma.reason == "test"
@@ -541,7 +543,9 @@ def test_matcher_assessment_from_safety_defaults_created_at() -> None:
 
 
 def test_matcher_assessment_from_exposure() -> None:
-    exposure = _make_exposure(summary="Violent", reason="test", evidence_message_ids=("msg-1",))
+    exposure = _make_exposure(
+        summary="Violent", reason="test", evidence_message_ids=("msg-1",)
+    )
     ma = MatcherAssessment.from_exposure(exposure)
     assert ma.summary == "Violent"
     assert ma.reason == "test"

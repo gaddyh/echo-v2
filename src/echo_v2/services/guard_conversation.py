@@ -42,7 +42,9 @@ class GuardConversation:
 
 
 class GuardConversationBuilder:
-    def __init__(self, message_repo: MessageRepository, *, max_messages: int = 100) -> None:
+    def __init__(
+        self, message_repo: MessageRepository, *, max_messages: int = 100
+    ) -> None:
         self._messages = message_repo
         self._max_messages = max_messages
 
@@ -110,7 +112,9 @@ class GuardConversationBuilder:
             ),
             participant_diagnostics=tuple(diagnostics),
             connection_id=connection_id,
-            latest_message_at=max((message.timestamp for message in messages), default=None),
+            latest_message_at=max(
+                (message.timestamp for message in messages), default=None
+            ),
         )
 
 
@@ -156,14 +160,23 @@ class SimpleGuardConversationBuilder:
         messages = list(window.messages)
         _logger.info(
             "guard conversation window child_user_id=%s chat_id=%s count=%d truncated=%s",
-            child_user_id, chat_id, len(messages), window.truncated,
+            child_user_id,
+            chat_id,
+            len(messages),
+            window.truncated,
         )
-        enriched = await self._enrichment.enrich(messages) if self._enrichment is not None else None
+        enriched = (
+            await self._enrichment.enrich(messages)
+            if self._enrichment is not None
+            else None
+        )
         enriched_by_id = {item.message.id: item for item in enriched or ()}
         connections = set(window.connection_ids)
         identity_reasons: list[str] = []
         if any(connection != connection_id for connection in connections):
-            identity_reasons.append("message connection does not match monitored connection")
+            identity_reasons.append(
+                "message connection does not match monitored connection"
+            )
         if window.unknown_sender_count:
             identity_reasons.append("inbound sender attribution is missing")
 
@@ -194,24 +207,32 @@ class SimpleGuardConversationBuilder:
                 SimpleConversationMessage(
                     id=message.id,
                     sender=role,
-                    text=(enriched_message.effective_text if enriched_message else message.text or ""),
+                    text=(
+                        enriched_message.effective_text
+                        if enriched_message
+                        else message.text or ""
+                    ),
                     timestamp=message.timestamp,
                     enrichment_version=(
                         enriched_message.enrichment.enrichment_version
-                        if enriched_message and enriched_message.enrichment else None
+                        if enriched_message and enriched_message.enrichment
+                        else None
                     ),
                     enrichment_status=(
                         enriched_message.enrichment.status.value
-                        if enriched_message and enriched_message.enrichment else None
+                        if enriched_message and enriched_message.enrichment
+                        else None
                     ),
                     enrichment_error=(
                         enriched_message.enrichment.error
-                        if enriched_message and enriched_message.enrichment else None
+                        if enriched_message and enriched_message.enrichment
+                        else None
                     ),
                     next_retry_at=(
                         enriched_message.enrichment.next_retry_at
                         or enriched_message.enrichment.lease_expires_at
-                        if enriched_message and enriched_message.enrichment else None
+                        if enriched_message and enriched_message.enrichment
+                        else None
                     ),
                 )
             )
@@ -227,7 +248,11 @@ class SimpleGuardConversationBuilder:
             window_end=window_end,
             monitored_child_role="child",
             chat_name=next(
-                (message.chat_name for message in reversed(messages) if message.chat_name),
+                (
+                    message.chat_name
+                    for message in reversed(messages)
+                    if message.chat_name
+                ),
                 chat_id,
             ),
             messages=tuple(simple_messages),
@@ -240,9 +265,9 @@ class SimpleGuardConversationBuilder:
 
 
 def _aware_utc(value: datetime) -> datetime:
-    return (value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)).astimezone(
-        timezone.utc
-    )
+    return (
+        value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    ).astimezone(timezone.utc)
 
 
 def _zone_or_fallback(value: str) -> ZoneInfo:

@@ -178,8 +178,11 @@ class OpsCenterService:
         async with self._session_factory() as session:
             for name, builder, kwargs in (
                 ("providers", self._providers, {}),
-                ("waha_infrastructure", self._waha_infrastructure,
-                 {"worker_id": worker_id}),
+                (
+                    "waha_infrastructure",
+                    self._waha_infrastructure,
+                    {"worker_id": worker_id},
+                ),
                 ("users", self._users_section, {"user_id": user_id}),
                 ("ingestion", self._ingestion, {}),
                 ("media", self._media, {}),
@@ -272,9 +275,7 @@ class OpsCenterService:
             "notifications_failed_period": notifications.get("summary", {}).get(
                 "failed"
             ),
-            "estimated_ai_cost_period": costs.get("overview", {}).get(
-                "total_cost_usd"
-            ),
+            "estimated_ai_cost_period": costs.get("overview", {}).get("total_cost_usd"),
             # Current backlog (always live)
             "messages_pending_processing": (
                 _opt(
@@ -362,38 +363,42 @@ class OpsCenterService:
             backlog = (
                 waha_backlog
                 if provider == "waha"
-                else baileys_backlog if provider == "baileys" else None
+                else baileys_backlog
+                if provider == "baileys"
+                else None
             )
-            providers.append({
-                "provider": provider,
-                "assigned_connections": row["assigned"],
-                "users": row["users"],
-                "connected": row["connected"],
-                "pairing_required": row["pairing_required"],
-                "provisioning": row["provisioning"],
-                "degraded_or_blocked": row["degraded_or_blocked"],
-                "stale": row["stale"],
-                "last_status_change": row["last_status_change"],
-                "messages_period": messages.get("messages"),
-                "incoming_period": messages.get("incoming"),
-                "phone_sent_period": messages.get("phone_sent"),
-                "group_messages_period": messages.get("group_messages"),
-                "private_messages_period": messages.get("private_messages"),
-                "last_whatsapp_at": messages.get("last_whatsapp_at"),
-                "last_ingested_at": messages.get("last_ingested_at"),
-                "device_to_ingest_p50_s": messages.get("device_to_ingest_p50_s"),
-                "device_to_ingest_p95_s": messages.get("device_to_ingest_p95_s"),
-                "pending_backlog": backlog.get("pending") if backlog else None,
-                "failed_backlog": (
-                    (backlog.get("failed_retryable") or 0)
-                    + (backlog.get("failed_exhausted") or 0)
-                    if backlog
-                    else None
-                ),
-                "oldest_pending_at": (
-                    backlog.get("oldest_pending_at") if backlog else None
-                ),
-            })
+            providers.append(
+                {
+                    "provider": provider,
+                    "assigned_connections": row["assigned"],
+                    "users": row["users"],
+                    "connected": row["connected"],
+                    "pairing_required": row["pairing_required"],
+                    "provisioning": row["provisioning"],
+                    "degraded_or_blocked": row["degraded_or_blocked"],
+                    "stale": row["stale"],
+                    "last_status_change": row["last_status_change"],
+                    "messages_period": messages.get("messages"),
+                    "incoming_period": messages.get("incoming"),
+                    "phone_sent_period": messages.get("phone_sent"),
+                    "group_messages_period": messages.get("group_messages"),
+                    "private_messages_period": messages.get("private_messages"),
+                    "last_whatsapp_at": messages.get("last_whatsapp_at"),
+                    "last_ingested_at": messages.get("last_ingested_at"),
+                    "device_to_ingest_p50_s": messages.get("device_to_ingest_p50_s"),
+                    "device_to_ingest_p95_s": messages.get("device_to_ingest_p95_s"),
+                    "pending_backlog": backlog.get("pending") if backlog else None,
+                    "failed_backlog": (
+                        (backlog.get("failed_retryable") or 0)
+                        + (backlog.get("failed_exhausted") or 0)
+                        if backlog
+                        else None
+                    ),
+                    "oldest_pending_at": (
+                        backlog.get("oldest_pending_at") if backlog else None
+                    ),
+                }
+            )
         summary = {
             key: sum(row[key] or 0 for row in rows)
             for key in ("assigned", "connected", "pairing_required", "stale")
@@ -546,43 +551,45 @@ class OpsCenterService:
                 if row["health"] == "degraded"
                 else "starting"
             )
-            workers.append({
-                "worker_id": wid,
-                "region": row["region"],
-                "agent_version": row["agent_version"],
-                "management_protocol": row["management_protocol"],
-                "management_capable": row["management_protocol"] >= 1,
-                "reported_health": row["health"],
-                "derived_availability": derived,
-                "heartbeat_age_seconds": heartbeat_age,
-                "first_registered_at": row["first_registered_at"],
-                "max_sessions": row["max_sessions"],
-                "assigned_sessions": assigned_sessions,
-                "reported_active_sessions": row["active_sessions"],
-                "capacity_utilization": (
-                    round(assigned_sessions / row["max_sessions"], 3)
-                    if row["max_sessions"]
-                    else None
-                ),
-                "session_count_mismatch": (
-                    abs(assigned_sessions - row["active_sessions"])
-                    if row["active_sessions"] is not None
-                    else None
-                ),
-                "reported_pending_backlog": row["pending"],
-                "pending_commands": cmd.get("pending", 0),
-                "claimed_commands": cmd.get("claimed", 0),
-                "expired_command_leases": cmd.get("expired_leases", 0),
-                "failed_commands": cmd.get("failed", 0),
-                "completed_commands": cmd.get("completed", 0),
-                "oldest_outstanding_command_at": cmd.get("oldest_outstanding_at"),
-                "sessions_with_pending_effects": assigned_by_worker.get(wid, {}).get(
-                    "pending_effects", 0
-                ),
-                "resources": row["resources"],
-                "resources_observed_at": row["resources_observed_at"],
-                "resources_available": row["resources"] is not None,
-            })
+            workers.append(
+                {
+                    "worker_id": wid,
+                    "region": row["region"],
+                    "agent_version": row["agent_version"],
+                    "management_protocol": row["management_protocol"],
+                    "management_capable": row["management_protocol"] >= 1,
+                    "reported_health": row["health"],
+                    "derived_availability": derived,
+                    "heartbeat_age_seconds": heartbeat_age,
+                    "first_registered_at": row["first_registered_at"],
+                    "max_sessions": row["max_sessions"],
+                    "assigned_sessions": assigned_sessions,
+                    "reported_active_sessions": row["active_sessions"],
+                    "capacity_utilization": (
+                        round(assigned_sessions / row["max_sessions"], 3)
+                        if row["max_sessions"]
+                        else None
+                    ),
+                    "session_count_mismatch": (
+                        abs(assigned_sessions - row["active_sessions"])
+                        if row["active_sessions"] is not None
+                        else None
+                    ),
+                    "reported_pending_backlog": row["pending"],
+                    "pending_commands": cmd.get("pending", 0),
+                    "claimed_commands": cmd.get("claimed", 0),
+                    "expired_command_leases": cmd.get("expired_leases", 0),
+                    "failed_commands": cmd.get("failed", 0),
+                    "completed_commands": cmd.get("completed", 0),
+                    "oldest_outstanding_command_at": cmd.get("oldest_outstanding_at"),
+                    "sessions_with_pending_effects": assigned_by_worker.get(
+                        wid, {}
+                    ).get("pending_effects", 0),
+                    "resources": row["resources"],
+                    "resources_observed_at": row["resources_observed_at"],
+                    "resources_available": row["resources"] is not None,
+                }
+            )
 
         eligible = [
             w
@@ -591,9 +598,15 @@ class OpsCenterService:
         ]
         summary = {
             "registered": len(workers),
-            "healthy": sum(1 for w in workers if w["derived_availability"] == "healthy"),
-            "starting": sum(1 for w in workers if w["derived_availability"] == "starting"),
-            "degraded": sum(1 for w in workers if w["derived_availability"] == "degraded"),
+            "healthy": sum(
+                1 for w in workers if w["derived_availability"] == "healthy"
+            ),
+            "starting": sum(
+                1 for w in workers if w["derived_availability"] == "starting"
+            ),
+            "degraded": sum(
+                1 for w in workers if w["derived_availability"] == "degraded"
+            ),
             "stale": sum(1 for w in workers if w["derived_availability"] == "stale"),
             "management_capable": sum(1 for w in workers if w["management_capable"]),
             "eligible_capacity": sum(w["max_sessions"] for w in eligible),
@@ -858,72 +871,79 @@ class OpsCenterService:
             inactive_hours = (
                 (now - last_ingest).total_seconds() / 3600 if last_ingest else None
             )
-            rows.append({
-                "user_id": uid,
-                "display_name": conn["first_name"] or _mask_phone(conn["phone_number"]),
-                "provider": conn["provider"],
-                "connection_id": str(conn["id"]),
-                "worker_id": session_row["worker_id"] if session_row else None,
-                "worker_available": (
-                    worker_available if conn["provider"] == "waha" else None
-                ),
-                "persisted_status": conn["connection_status"],
-                "provider_raw_status": conn["provider_raw_status"],
-                "status_age_seconds": status_age,
-                "last_authenticated_at": conn["last_authenticated_at"],
-                "connection_created_at": (
-                    session_row["allocated_at"] if session_row else conn["created_at"]
-                ),
-                "messages_period": msg.get("messages", 0),
-                "incoming_period": msg.get("incoming", 0),
-                "phone_sent_period": msg.get("phone_sent", 0),
-                "group_messages_period": msg.get("group_messages", 0),
-                "last_whatsapp_at": msg.get("last_whatsapp_at"),
-                "last_ingested_at": last_ingest,
-                "inbox_pending": inbox.get("pending", 0) if inbox else 0,
-                "inbox_failed_retryable": (
-                    inbox.get("failed_retryable", 0) if inbox else 0
-                ),
-                "inbox_failed_exhausted": (
-                    inbox.get("failed_exhausted", 0) if inbox else 0
-                ),
-                "inbox_expired_leases": (
-                    inbox.get("expired_leases", 0) if inbox else 0
-                ),
-                "oldest_pending_at": inbox.get("oldest_pending_at"),
-                "media_discovered_period": media.get("media_discovered", 0),
-                "media_failed_period": media.get("media_failed", 0),
-                "last_security_analysis_at": sec.get("last_at"),
-                "last_exposure_analysis_at": exp.get("last_at"),
-                "scheduled_analyses": chat.get("scheduled", 0),
-                "overdue_analyses": chat.get("overdue", 0),
-                "alerts_period": incident_stats.get(uid, 0),
-                "notifications_sent_period": notification_stats.get(uid, 0),
-                # Separated operational states — a connected session is NOT
-                # necessarily verified, and verification is NOT monitoring.
-                "whatsapp_connected": conn["connection_status"] == "connected",
-                "account_identity_at": (
-                    session_row.get("account_identity_at") if session_row else None
-                ),
-                "account_identity_available": bool(
-                    session_row and session_row.get("account_phone")
-                ),
-                "child_verified": uid in verified_children,
-                "guard_monitoring_active": bool(
-                    sec.get("last_at") or exp.get("last_at") or (chat.get("scheduled", 0) or 0) > 0
-                    or (chat.get("overdue", 0) or 0) > 0
-                ),
-                "monitoring_health": monitoring_health,
-                "monitoring_health_reason": health_reason,
-                "inactive_hours": inactive_hours,
-                "message_activity": (
-                    "active"
-                    if inactive_hours is not None and inactive_hours < 24
-                    else "inactive"
-                    if inactive_hours is not None
-                    else "no_messages"
-                ),
-            })
+            rows.append(
+                {
+                    "user_id": uid,
+                    "display_name": conn["first_name"]
+                    or _mask_phone(conn["phone_number"]),
+                    "provider": conn["provider"],
+                    "connection_id": str(conn["id"]),
+                    "worker_id": session_row["worker_id"] if session_row else None,
+                    "worker_available": (
+                        worker_available if conn["provider"] == "waha" else None
+                    ),
+                    "persisted_status": conn["connection_status"],
+                    "provider_raw_status": conn["provider_raw_status"],
+                    "status_age_seconds": status_age,
+                    "last_authenticated_at": conn["last_authenticated_at"],
+                    "connection_created_at": (
+                        session_row["allocated_at"]
+                        if session_row
+                        else conn["created_at"]
+                    ),
+                    "messages_period": msg.get("messages", 0),
+                    "incoming_period": msg.get("incoming", 0),
+                    "phone_sent_period": msg.get("phone_sent", 0),
+                    "group_messages_period": msg.get("group_messages", 0),
+                    "last_whatsapp_at": msg.get("last_whatsapp_at"),
+                    "last_ingested_at": last_ingest,
+                    "inbox_pending": inbox.get("pending", 0) if inbox else 0,
+                    "inbox_failed_retryable": (
+                        inbox.get("failed_retryable", 0) if inbox else 0
+                    ),
+                    "inbox_failed_exhausted": (
+                        inbox.get("failed_exhausted", 0) if inbox else 0
+                    ),
+                    "inbox_expired_leases": (
+                        inbox.get("expired_leases", 0) if inbox else 0
+                    ),
+                    "oldest_pending_at": inbox.get("oldest_pending_at"),
+                    "media_discovered_period": media.get("media_discovered", 0),
+                    "media_failed_period": media.get("media_failed", 0),
+                    "last_security_analysis_at": sec.get("last_at"),
+                    "last_exposure_analysis_at": exp.get("last_at"),
+                    "scheduled_analyses": chat.get("scheduled", 0),
+                    "overdue_analyses": chat.get("overdue", 0),
+                    "alerts_period": incident_stats.get(uid, 0),
+                    "notifications_sent_period": notification_stats.get(uid, 0),
+                    # Separated operational states — a connected session is NOT
+                    # necessarily verified, and verification is NOT monitoring.
+                    "whatsapp_connected": conn["connection_status"] == "connected",
+                    "account_identity_at": (
+                        session_row.get("account_identity_at") if session_row else None
+                    ),
+                    "account_identity_available": bool(
+                        session_row and session_row.get("account_phone")
+                    ),
+                    "child_verified": uid in verified_children,
+                    "guard_monitoring_active": bool(
+                        sec.get("last_at")
+                        or exp.get("last_at")
+                        or (chat.get("scheduled", 0) or 0) > 0
+                        or (chat.get("overdue", 0) or 0) > 0
+                    ),
+                    "monitoring_health": monitoring_health,
+                    "monitoring_health_reason": health_reason,
+                    "inactive_hours": inactive_hours,
+                    "message_activity": (
+                        "active"
+                        if inactive_hours is not None and inactive_hours < 24
+                        else "inactive"
+                        if inactive_hours is not None
+                        else "no_messages"
+                    ),
+                }
+            )
         return {
             "available": True,
             "users": rows,
@@ -2122,9 +2142,7 @@ class OpsCenterService:
             {"user_id": user_id, "since": since},
         )
 
-    async def _user_inbox(
-        self, session: AsyncSession, user_id: str
-    ) -> dict[str, Any]:
+    async def _user_inbox(self, session: AsyncSession, user_id: str) -> dict[str, Any]:
         rows = await self._rows(
             session,
             """

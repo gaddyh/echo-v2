@@ -23,7 +23,9 @@ __all__ = ["build_guard_demo_router"]
 
 _REVIEWER_COOKIE = "guard_eval_reviewer"
 _DEMO_FIXTURE_PATH = Path(__file__).parent / "static" / "guard_demo_scenarios.json"
-_DEMO_FIXTURE_PATH_HE = Path(__file__).parent / "static" / "guard_demo_scenarios_he.json"
+_DEMO_FIXTURE_PATH_HE = (
+    Path(__file__).parent / "static" / "guard_demo_scenarios_he.json"
+)
 
 
 def _headers() -> dict[str, str]:
@@ -120,7 +122,10 @@ def build_guard_demo_router(
                 "status": admission.run.status.value,
                 "duplicate": admission.duplicate,
             },
-            headers={**_headers(), "Location": f"/api/demo/guard/live/runs/{admission.run.id}"},
+            headers={
+                **_headers(),
+                "Location": f"/api/demo/guard/live/runs/{admission.run.id}",
+            },
         )
         return response
 

@@ -36,7 +36,10 @@ class GuardianChildLink:
 
     @property
     def is_guard_enabled(self) -> bool:
-        return self.status == GuardianChildLinkStatus.ACTIVE and self.safety_enabled_at is not None
+        return (
+            self.status == GuardianChildLinkStatus.ACTIVE
+            and self.safety_enabled_at is not None
+        )
 
 
 @dataclass

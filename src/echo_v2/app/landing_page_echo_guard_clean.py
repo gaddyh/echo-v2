@@ -10,11 +10,12 @@ Integration contract (unchanged):
 
 The preference dropdown is optional and posted as ``preference`` when selected.
 """
+
 from __future__ import annotations
 
 __all__ = ["LANDING_PAGE"]
 
-LANDING_PAGE = r'''<!DOCTYPE html>
+LANDING_PAGE = r"""<!DOCTYPE html>
 
 <html dir="rtl" lang="he">
 <head>
@@ -73,4 +74,4 @@ form.addEventListener('submit', async (event)=>{
 });
 function showError(message){errEl.textContent=message;errEl.style.display='block';submitBtn.disabled=false;submitBtn.textContent='שריינו לי מקום';}
 </script></body></html>
-'''
+"""

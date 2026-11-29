@@ -38,7 +38,10 @@ def matcher() -> IncidentMatcher:
 
     return IncidentMatcher(
         client=AsyncOpenAI(api_key=os.environ.get("OPENAI_API_KEY", "")),
-        model=os.environ.get("INCIDENT_MATCHER_LLM_MODEL", os.environ.get("GUARD_LLM_MODEL_NAME", "gpt-4.1")),
+        model=os.environ.get(
+            "INCIDENT_MATCHER_LLM_MODEL",
+            os.environ.get("GUARD_LLM_MODEL_NAME", "gpt-4.1"),
+        ),
     )
 
 
@@ -71,20 +74,30 @@ async def test_incident_matcher_gold_cases(matcher: IncidentMatcher) -> None:
                     f"got {result.decision.value}, expected {spec.expected_decision.value}"
                 )
             # SAME/ESCALATION must return a valid incident_id; NEW must return None
-            if result.decision is IncidentMatchDecision.NEW_INCIDENT and result.incident_id is not None:
+            if (
+                result.decision is IncidentMatchDecision.NEW_INCIDENT
+                and result.incident_id is not None
+            ):
                 failures.append(
                     f"{case.case_id}@{spec.assessment_id}: "
                     f"NEW_INCIDENT returned incident_id={result.incident_id}, expected None"
                 )
             if (
-                result.decision in (IncidentMatchDecision.SAME_INCIDENT, IncidentMatchDecision.SIGNIFICANT_ESCALATION)
+                result.decision
+                in (
+                    IncidentMatchDecision.SAME_INCIDENT,
+                    IncidentMatchDecision.SIGNIFICANT_ESCALATION,
+                )
                 and not result.incident_id
             ):
                 failures.append(
                     f"{case.case_id}@{spec.assessment_id}: "
                     f"{result.decision.value} returned incident_id=None, expected a valid id"
                 )
-            if spec.expected_incident_id and result.incident_id != spec.expected_incident_id:
+            if (
+                spec.expected_incident_id
+                and result.incident_id != spec.expected_incident_id
+            ):
                 failures.append(
                     f"{case.case_id}@{spec.assessment_id}: "
                     f"got incident_id={result.incident_id}, expected {spec.expected_incident_id}"
@@ -109,18 +122,24 @@ async def test_incident_matcher_gold_cases(matcher: IncidentMatcher) -> None:
                 IncidentMatchDecision.SIGNIFICANT_ESCALATION,
             ):
                 idx = next(
-                    (i for i, inc in enumerate(incidents) if inc.id == result.incident_id),
+                    (
+                        i
+                        for i, inc in enumerate(incidents)
+                        if inc.id == result.incident_id
+                    ),
                     None,
                 )
                 if idx is not None:
                     existing = incidents[idx]
                     new_evidence = tuple(
-                        set(existing.evidence_message_ids) | set(spec.evidence_message_ids)
+                        set(existing.evidence_message_ids)
+                        | set(spec.evidence_message_ids)
                     )
                     # On escalation, update severity_summary to the new summary
                     new_severity = (
                         spec.summary
-                        if result.decision is IncidentMatchDecision.SIGNIFICANT_ESCALATION
+                        if result.decision
+                        is IncidentMatchDecision.SIGNIFICANT_ESCALATION
                         else existing.severity_summary
                     )
                     incidents[idx] = replace(

@@ -71,9 +71,7 @@ class PostgresWebhookDedupStore:
                 "(the provider_webhook_events.connection_id column is NOT NULL)."
             )
         if provider is None:
-            raise ValueError(
-                "PostgresWebhookDedupStore.claim requires provider."
-            )
+            raise ValueError("PostgresWebhookDedupStore.claim requires provider.")
 
         async with self._session() as session:
             stmt = (

@@ -26,8 +26,7 @@ def upgrade() -> None:
         sa.Column("onboarding_status", sa.Text, nullable=True),
     )
     op.execute(
-        "UPDATE users SET onboarding_status = 'active' "
-        "WHERE account_status = 'active'"
+        "UPDATE users SET onboarding_status = 'active' WHERE account_status = 'active'"
     )
 
 

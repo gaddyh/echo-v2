@@ -26,7 +26,9 @@ from tests.persistence.conftest import insert_user
 pytestmark = pytest.mark.asyncio
 
 
-async def test_guard_alert_and_action_commit_atomically(session_factory, clean_db) -> None:
+async def test_guard_alert_and_action_commit_atomically(
+    session_factory, clean_db
+) -> None:
     guardian = await insert_user(session_factory, "+972546610661")
     child = await insert_user(session_factory, "+972546610662")
     now = datetime.now(timezone.utc)
@@ -119,28 +121,44 @@ async def test_guard_alert_and_action_commit_atomically(session_factory, clean_d
             session_id="session-guardian", guardian_user_id=guardian
         )
         assert loaded is not None and loaded.id == alert.id
-        assert await uow.guard_alerts.get_by_session_id(
-            session_id="session-guardian", guardian_user_id=child
-        ) is None
-        assert await uow.guard_alerts.save_evaluation(
-            GuardAlertEvaluation(
-                analysis_result_id=result_id,
-                guardian_user_id=guardian,
-                child_user_id=child,
-                chat_id="chat@c.us",
-                target_version=1,
-                policy_version="test",
-                outcome=GuardAlertEvaluationOutcome.SCHEDULED,
-                evaluated_at=now,
-                alert_id=alert.id,
+        assert (
+            await uow.guard_alerts.get_by_session_id(
+                session_id="session-guardian", guardian_user_id=child
             )
-        ) is True
-        assert len(await uow.guard_alerts.list_alerts_for_chat(
-            child_user_id=child, chat_id="chat@c.us"
-        )) == 1
-        assert len(await uow.guard_alerts.list_evaluations_for_chat(
-            child_user_id=child, chat_id="chat@c.us"
-        )) == 1
+            is None
+        )
+        assert (
+            await uow.guard_alerts.save_evaluation(
+                GuardAlertEvaluation(
+                    analysis_result_id=result_id,
+                    guardian_user_id=guardian,
+                    child_user_id=child,
+                    chat_id="chat@c.us",
+                    target_version=1,
+                    policy_version="test",
+                    outcome=GuardAlertEvaluationOutcome.SCHEDULED,
+                    evaluated_at=now,
+                    alert_id=alert.id,
+                )
+            )
+            is True
+        )
+        assert (
+            len(
+                await uow.guard_alerts.list_alerts_for_chat(
+                    child_user_id=child, chat_id="chat@c.us"
+                )
+            )
+            == 1
+        )
+        assert (
+            len(
+                await uow.guard_alerts.list_evaluations_for_chat(
+                    child_user_id=child, chat_id="chat@c.us"
+                )
+            )
+            == 1
+        )
 
     async with session_factory() as session:
         row = (

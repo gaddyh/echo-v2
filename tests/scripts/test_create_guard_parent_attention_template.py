@@ -23,7 +23,9 @@ def test_security_template_is_recognizable_and_has_no_button() -> None:
     assert payload["name"] == SECURITY_TEMPLATE_NAME
     components = payload["components"]
     assert isinstance(components, list)
-    header = next(component for component in components if component["type"] == "HEADER")
+    header = next(
+        component for component in components if component["type"] == "HEADER"
+    )
     assert header["text"] == "התראת בטיחות אישית"
     body = _body(payload)
     assert body["text"] == (
@@ -37,7 +39,9 @@ def test_exposure_template_is_calm_and_neutral() -> None:
     assert payload["name"] == EXPOSURE_TEMPLATE_NAME
     components = payload["components"]
     assert isinstance(components, list)
-    header = next(component for component in components if component["type"] == "HEADER")
+    header = next(
+        component for component in components if component["type"] == "HEADER"
+    )
     assert header["text"] == "עדכון על סביבת הקבוצה"
     body = _body(payload)
     assert body["text"] == (

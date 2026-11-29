@@ -32,15 +32,21 @@ __all__ = [
 
 @runtime_checkable
 class GuardianChildLinkRepository(Protocol):
-    async def get_active_for_child(self, child_user_id: str) -> GuardianChildLink | None: ...
+    async def get_active_for_child(
+        self, child_user_id: str
+    ) -> GuardianChildLink | None: ...
 
-    async def list_active_for_child(self, child_user_id: str) -> list[GuardianChildLink]: ...
+    async def list_active_for_child(
+        self, child_user_id: str
+    ) -> list[GuardianChildLink]: ...
 
     async def get_active_for_pair(
         self, *, guardian_user_id: str, child_user_id: str
     ) -> GuardianChildLink | None: ...
 
-    async def list_active_for_guardian(self, guardian_user_id: str) -> list[GuardianChildLink]: ...
+    async def list_active_for_guardian(
+        self, guardian_user_id: str
+    ) -> list[GuardianChildLink]: ...
 
     async def list_all_active(self) -> list[GuardianChildLink]: ...
 
@@ -95,9 +101,13 @@ class GuardChatStateRepository(Protocol):
         is_group: bool = False,
     ) -> GuardChatState: ...
 
-    async def list_due(self, now: datetime, *, limit: int = 20) -> list[GuardChatState]: ...
+    async def list_due(
+        self, now: datetime, *, limit: int = 20
+    ) -> list[GuardChatState]: ...
 
-    async def list_for_children(self, child_user_ids: list[str]) -> list[GuardChatState]: ...
+    async def list_for_children(
+        self, child_user_ids: list[str]
+    ) -> list[GuardChatState]: ...
 
     async def mark_processed(
         self,
@@ -201,13 +211,18 @@ class InMemoryGuardianChildLinkRepository:
     def __init__(self) -> None:
         self._links: dict[tuple[str, str], GuardianChildLink] = {}
 
-    async def get_active_for_child(self, child_user_id: str) -> GuardianChildLink | None:
+    async def get_active_for_child(
+        self, child_user_id: str
+    ) -> GuardianChildLink | None:
         links = await self.list_active_for_child(child_user_id)
         return links[0] if links else None
 
-    async def list_active_for_child(self, child_user_id: str) -> list[GuardianChildLink]:
+    async def list_active_for_child(
+        self, child_user_id: str
+    ) -> list[GuardianChildLink]:
         return [
-            link for link in self._links.values()
+            link
+            for link in self._links.values()
             if link.child_user_id == child_user_id and link.is_guard_enabled
         ]
 
@@ -216,13 +231,19 @@ class InMemoryGuardianChildLinkRepository:
     ) -> GuardianChildLink | None:
         link = self._links.get((guardian_user_id, child_user_id))
         return (
-            link if link is not None and link.is_guard_enabled
-            and link.guardian_authorized_at is not None else None
+            link
+            if link is not None
+            and link.is_guard_enabled
+            and link.guardian_authorized_at is not None
+            else None
         )
 
-    async def list_active_for_guardian(self, guardian_user_id: str) -> list[GuardianChildLink]:
+    async def list_active_for_guardian(
+        self, guardian_user_id: str
+    ) -> list[GuardianChildLink]:
         return [
-            link for link in self._links.values()
+            link
+            for link in self._links.values()
             if link.guardian_user_id == guardian_user_id and link.is_guard_enabled
         ]
 
@@ -233,7 +254,8 @@ class InMemoryGuardianChildLinkRepository:
         self, guardian_user_id: str
     ) -> list[GuardianChildLink]:
         return [
-            link for link in self._links.values()
+            link
+            for link in self._links.values()
             if link.guardian_user_id == guardian_user_id
             and link.status is GuardianChildLinkStatus.PENDING
         ]
@@ -242,7 +264,11 @@ class InMemoryGuardianChildLinkRepository:
         self, *, guardian_user_id: str, child_user_id: str
     ) -> GuardianChildLink | None:
         link = self._links.get((guardian_user_id, child_user_id))
-        return link if link is not None and link.status is GuardianChildLinkStatus.PENDING else None
+        return (
+            link
+            if link is not None and link.status is GuardianChildLinkStatus.PENDING
+            else None
+        )
 
     async def get_pending_for_child(
         self, child_user_id: str
@@ -254,8 +280,10 @@ class InMemoryGuardianChildLinkRepository:
         self, child_user_id: str
     ) -> list[GuardianChildLink]:
         return [
-            link for link in self._links.values()
-            if link.child_user_id == child_user_id and link.status is GuardianChildLinkStatus.PENDING
+            link
+            for link in self._links.values()
+            if link.child_user_id == child_user_id
+            and link.status is GuardianChildLinkStatus.PENDING
         ]
 
     def _upsert(
@@ -278,7 +306,9 @@ class InMemoryGuardianChildLinkRepository:
             guardian_authorized_at=(
                 guardian_authorized_at
                 if guardian_authorized_at is not None
-                else existing.guardian_authorized_at if existing else None
+                else existing.guardian_authorized_at
+                if existing
+                else None
             ),
             safety_enabled_at=safety_enabled_at,
             created_at=existing.created_at if existing else now,
@@ -385,8 +415,11 @@ class InMemoryGuardChatStateRepository:
                 activity_version=existing.activity_version + 1,
                 last_message_at=observed_at,
                 pending_since=existing.pending_since or pending_since,
-                next_analysis_at=min(existing.next_analysis_at or next_analysis_at, next_analysis_at),
-                next_analysis_reason=existing.next_analysis_reason or next_analysis_reason,
+                next_analysis_at=min(
+                    existing.next_analysis_at or next_analysis_at, next_analysis_at
+                ),
+                next_analysis_reason=existing.next_analysis_reason
+                or next_analysis_reason,
                 chat_name=chat_name or existing.chat_name,
                 connection_id=connection_id or existing.connection_id,
                 is_group=is_group,
@@ -399,7 +432,8 @@ class InMemoryGuardChatStateRepository:
 
     async def list_due(self, now: datetime, *, limit: int = 20) -> list[GuardChatState]:
         due = [
-            state for state in self._states.values()
+            state
+            for state in self._states.values()
             if state.next_analysis_at is not None
             and state.next_analysis_at <= now
             and state.activity_version > state.last_analyzed_version
@@ -407,9 +441,13 @@ class InMemoryGuardChatStateRepository:
         due.sort(key=lambda state: state.next_analysis_at or now)
         return due[:limit]
 
-    async def list_for_children(self, child_user_ids: list[str]) -> list[GuardChatState]:
+    async def list_for_children(
+        self, child_user_ids: list[str]
+    ) -> list[GuardChatState]:
         allowed = set(child_user_ids)
-        return [state for state in self._states.values() if state.child_user_id in allowed]
+        return [
+            state for state in self._states.values() if state.child_user_id in allowed
+        ]
 
     async def mark_processed(
         self,
@@ -439,16 +477,25 @@ class InMemoryGuardChatStateRepository:
         return True
 
     async def defer_analysis(  # pragma: no cover - exercised by queue integration tests
-        self, child_user_id: str, chat_id: str, target_version: int, *,
-        retry_at: datetime, reason: str, analyzed_at: datetime,
+        self,
+        child_user_id: str,
+        chat_id: str,
+        target_version: int,
+        *,
+        retry_at: datetime,
+        reason: str,
+        analyzed_at: datetime,
     ) -> bool:
         key = (child_user_id, chat_id)
         state = self._states.get(key)
         if state is None or state.activity_version != target_version:
             return False
         self._states[key] = replace(
-            state, next_analysis_at=retry_at, next_analysis_reason=reason,
-            last_analysis_at=analyzed_at, updated_at=analyzed_at,
+            state,
+            next_analysis_at=retry_at,
+            next_analysis_reason=reason,
+            last_analysis_at=analyzed_at,
+            updated_at=analyzed_at,
         )
         return True
 
@@ -521,7 +568,9 @@ class InMemoryGuardAnalysisRepository:
             record
             for record in sorted(
                 self.records,
-                key=lambda item: item.created_at or datetime.min.replace(tzinfo=timezone.utc),
+                key=lambda item: (
+                    item.created_at or datetime.min.replace(tzinfo=timezone.utc)
+                ),
             )
             if record.created_at is not None and record.created_at >= since
         ][:limit]
@@ -536,7 +585,8 @@ class InMemoryGuardAnalysisRepository:
     ) -> list[GuardAnalysisRecord]:
         return sorted(
             [
-                record for record in self.records
+                record
+                for record in self.records
                 if record.child_user_id == child_user_id
                 and record.chat_id == chat_id
                 and record.target_version < before_version
@@ -551,15 +601,25 @@ class InMemoryGuardAnalysisRepository:
     ) -> list[GuardAnalysisRecord]:
         allowed = set(child_user_ids)
         rows = [record for record in self.records if record.child_user_id in allowed]
-        rows.sort(key=lambda record: record.created_at or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+        rows.sort(
+            key=lambda record: (
+                record.created_at or datetime.min.replace(tzinfo=timezone.utc)
+            ),
+            reverse=True,
+        )
         return rows[:limit]
 
     async def list_for_chat(
         self, *, child_user_id: str, chat_id: str, limit: int = 500
     ) -> list[GuardAnalysisRecord]:
         rows = [
-            record for record in self.records
+            record
+            for record in self.records
             if record.child_user_id == child_user_id and record.chat_id == chat_id
         ]
-        rows.sort(key=lambda record: record.created_at or datetime.min.replace(tzinfo=timezone.utc))
+        rows.sort(
+            key=lambda record: (
+                record.created_at or datetime.min.replace(tzinfo=timezone.utc)
+            )
+        )
         return rows[-limit:]

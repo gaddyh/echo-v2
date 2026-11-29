@@ -54,7 +54,9 @@ async def test_reserve_acquires_then_in_progress_then_completed():
     assert r2.status == ReserveStatus.IN_PROGRESS
     assert r2.owner_token is None
 
-    await store.put_success("k", r1.owner_token, SuccessOutcome(value=1, attempts=1, duration_ms=1.0))
+    await store.put_success(
+        "k", r1.owner_token, SuccessOutcome(value=1, attempts=1, duration_ms=1.0)
+    )
     r3 = await store.reserve("k")
     assert r3.status == ReserveStatus.COMPLETED
 
@@ -76,7 +78,9 @@ async def test_put_success_resolves_waiter():
     wait_task = asyncio.create_task(waiter())
     await asyncio.sleep(0)  # let waiter suspend on the future
 
-    await store.put_success("k", r.owner_token, SuccessOutcome(value=42, attempts=1, duration_ms=1.0))
+    await store.put_success(
+        "k", r.owner_token, SuccessOutcome(value=42, attempts=1, duration_ms=1.0)
+    )
 
     outcome = await wait_task
     assert isinstance(outcome, SuccessOutcome)
@@ -1177,7 +1181,9 @@ async def test_put_failure_without_waiter():
     store: InMemoryIdempotencyStore[int] = InMemoryIdempotencyStore()
     r = await store.reserve("k")
     await store.put_failure(
-        "k", r.owner_token, PermanentFailureOutcome(error_type="PermanentError", error_message="x")
+        "k",
+        r.owner_token,
+        PermanentFailureOutcome(error_type="PermanentError", error_message="x"),
     )
     outcome = await store.get("k")
     assert isinstance(outcome, PermanentFailureOutcome)
@@ -1188,7 +1194,9 @@ async def test_put_indeterminate_without_waiter():
     store: InMemoryIdempotencyStore[int] = InMemoryIdempotencyStore()
     r = await store.reserve("k")
     await store.put_indeterminate(
-        "k", r.owner_token, IndeterminateOutcome(error_type="TimeoutError", error_message="t")
+        "k",
+        r.owner_token,
+        IndeterminateOutcome(error_type="TimeoutError", error_message="t"),
     )
     outcome = await store.get("k")
     assert isinstance(outcome, IndeterminateOutcome)

@@ -37,13 +37,24 @@ def upgrade() -> None:
         "guard_parent_attention_delivery",
         sa.Column("child_user_id", postgresql.UUID(as_uuid=False), nullable=False),
         sa.Column("chat_id", sa.Text(), nullable=False),
-        sa.Column("last_delivered_assessment_id", postgresql.UUID(as_uuid=False), nullable=True),
+        sa.Column(
+            "last_delivered_assessment_id",
+            postgresql.UUID(as_uuid=False),
+            nullable=True,
+        ),
         sa.Column("last_delivered_evidence_ids", postgresql.JSONB(), nullable=False),
         sa.Column("last_delivered_at", sa.TIMESTAMP(timezone=True), nullable=True),
         sa.Column("last_action_id", postgresql.UUID(as_uuid=False), nullable=True),
         sa.Column("resolved_at", sa.TIMESTAMP(timezone=True), nullable=True),
-        sa.Column("updated_at", sa.TIMESTAMP(timezone=True), server_default=sa.func.now(), nullable=False),
-        sa.PrimaryKeyConstraint("child_user_id", "chat_id", name="guard_parent_attention_delivery_pkey"),
+        sa.Column(
+            "updated_at",
+            sa.TIMESTAMP(timezone=True),
+            server_default=sa.func.now(),
+            nullable=False,
+        ),
+        sa.PrimaryKeyConstraint(
+            "child_user_id", "chat_id", name="guard_parent_attention_delivery_pkey"
+        ),
         sa.ForeignKeyConstraint(["child_user_id"], ["users.id"], ondelete="CASCADE"),
         sa.ForeignKeyConstraint(
             ["last_delivered_assessment_id"],

@@ -42,13 +42,25 @@ async def test_in_memory_exposure_queries_and_decision_filters() -> None:
     await repo.save(item(False, "no"))
     await repo.save(item(None, "unknown"))
     assert (await repo.get("yes")) is not None
-    assert len(await repo.list_for_children(child_user_ids=["child"], decision="yes")) == 1
-    assert len(await repo.list_for_children(child_user_ids=["child"], decision="no")) == 1
-    assert len(await repo.list_for_children(child_user_ids=["child"], decision="unknown")) == 1
+    assert (
+        len(await repo.list_for_children(child_user_ids=["child"], decision="yes")) == 1
+    )
+    assert (
+        len(await repo.list_for_children(child_user_ids=["child"], decision="no")) == 1
+    )
+    assert (
+        len(await repo.list_for_children(child_user_ids=["child"], decision="unknown"))
+        == 1
+    )
     assert await repo.list_for_children(child_user_ids=["child"], limit=0) == []
-    assert await repo.list_for_children(child_user_ids=["child"], before=(NOW, "unknown"))
+    assert await repo.list_for_children(
+        child_user_ids=["child"], before=(NOW, "unknown")
+    )
     assert (await repo.count_for_children(child_user_ids=["child"])) == {
-        "analyzed": 3, "yes": 1, "no": 1, "unknown": 1,
+        "analyzed": 3,
+        "yes": 1,
+        "no": 1,
+        "unknown": 1,
     }
 
 
@@ -56,14 +68,25 @@ async def test_in_memory_exposure_commit_fences_state() -> None:
     states = InMemoryGuardChatStateRepository()
     repo = InMemoryGuardExposureAssessmentRepository(states)
     stale, stale_id = await repo.commit_if_current(
-        child_user_id="child", chat_id="group@g.us", target_version=1, assessment=item(True),
+        child_user_id="child",
+        chat_id="group@g.us",
+        target_version=1,
+        assessment=item(True),
     )
     assert (stale, stale_id) == ("stale", None)
     await states.upsert_on_message(
-        child_user_id="child", chat_id="group@g.us", observed_at=NOW,
-        next_analysis_at=NOW, pending_since=NOW, connection_id="connection", is_group=True,
+        child_user_id="child",
+        chat_id="group@g.us",
+        observed_at=NOW,
+        next_analysis_at=NOW,
+        pending_since=NOW,
+        connection_id="connection",
+        is_group=True,
     )
     committed, item_id = await repo.commit_if_current(
-        child_user_id="child", chat_id="group@g.us", target_version=1, assessment=item(True),
+        child_user_id="child",
+        chat_id="group@g.us",
+        target_version=1,
+        assessment=item(True),
     )
     assert committed == "committed" and item_id is not None

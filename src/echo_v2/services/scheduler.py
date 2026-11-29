@@ -136,27 +136,19 @@ class Scheduler:
             )
         except IndeterminateError as exc:
             # The service already marked the action INDETERMINATE.
-            _logger.warning(
-                "scheduler action %s indeterminate: %s", action.id, exc
-            )
+            _logger.warning("scheduler action %s indeterminate: %s", action.id, exc)
         except PermanentError as exc:
             # The service already marked the action FAILED.
-            _logger.warning(
-                "scheduler action %s failed: %s", action.id, exc
-            )
+            _logger.warning("scheduler action %s failed: %s", action.id, exc)
         except RetryableError as exc:
             # Transient error — the service did not mark the action.
             # Mark as failed so it doesn't stay IN_PROGRESS forever.
             await self._action_repo.mark_failed(action.id, str(exc))
-            _logger.warning(
-                "scheduler action %s retryable error: %s", action.id, exc
-            )
+            _logger.warning("scheduler action %s retryable error: %s", action.id, exc)
         except ApplicationError as exc:
             # Expected application error — mark as failed.
             await self._action_repo.mark_failed(action.id, str(exc))
-            _logger.warning(
-                "scheduler action %s application error: %s", action.id, exc
-            )
+            _logger.warning("scheduler action %s application error: %s", action.id, exc)
         except Exception as exc:
             # Unexpected error during an external write — we don't know
             # if the side effect happened. Mark as indeterminate to

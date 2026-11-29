@@ -3,6 +3,7 @@
 All tests mock the ``google.genai`` client and the httpx streaming
 download — no network access required.
 """
+
 from __future__ import annotations
 
 import socket
@@ -62,7 +63,8 @@ async def test_happy_path_returns_summary() -> None:
 
     with (
         patch.object(
-            httpx.AsyncClient, "stream",
+            httpx.AsyncClient,
+            "stream",
             return_value=_FakeStreamContext(_make_stream_response(video_bytes)),
         ),
         patch.object(GeminiVideoSummarizer, "_assert_safe_url"),
@@ -93,7 +95,8 @@ async def test_empty_response_raises() -> None:
 
     with (
         patch.object(
-            httpx.AsyncClient, "stream",
+            httpx.AsyncClient,
+            "stream",
             return_value=_FakeStreamContext(_make_stream_response(video_bytes)),
         ),
         patch.object(GeminiVideoSummarizer, "_assert_safe_url"),
@@ -120,7 +123,8 @@ async def test_none_response_raises() -> None:
 
     with (
         patch.object(
-            httpx.AsyncClient, "stream",
+            httpx.AsyncClient,
+            "stream",
             return_value=_FakeStreamContext(_make_stream_response(video_bytes)),
         ),
         patch.object(GeminiVideoSummarizer, "_assert_safe_url"),
@@ -146,10 +150,17 @@ async def test_oversized_video_raises_too_large() -> None:
     summarizer = GeminiVideoSummarizer(api_key="test-key", max_bytes=100)
     oversized = b"\x00" * 500
 
-    with patch.object(
-        httpx.AsyncClient, "stream",
-        return_value=_FakeStreamContext(_make_stream_response(oversized, chunk_size=100)),
-    ), patch.object(GeminiVideoSummarizer, "_assert_safe_url"), pytest.raises(VideoTooLargeError, match="exceeded size cap"):
+    with (
+        patch.object(
+            httpx.AsyncClient,
+            "stream",
+            return_value=_FakeStreamContext(
+                _make_stream_response(oversized, chunk_size=100)
+            ),
+        ),
+        patch.object(GeminiVideoSummarizer, "_assert_safe_url"),
+        pytest.raises(VideoTooLargeError, match="exceeded size cap"),
+    ):
         await summarizer.summarize_media(
             download_url="https://media.test/big.mp4",
             mime_type="video/mp4",
@@ -178,10 +189,15 @@ async def test_oversized_video_does_not_buffer_whole_file() -> None:
                 consumed += len(chunk)
                 yield chunk
 
-    with patch.object(
-        httpx.AsyncClient, "stream",
-        return_value=_FakeStreamContext(_CountingStreamResponse()),
-    ), patch.object(GeminiVideoSummarizer, "_assert_safe_url"), pytest.raises(VideoTooLargeError):
+    with (
+        patch.object(
+            httpx.AsyncClient,
+            "stream",
+            return_value=_FakeStreamContext(_CountingStreamResponse()),
+        ),
+        patch.object(GeminiVideoSummarizer, "_assert_safe_url"),
+        pytest.raises(VideoTooLargeError),
+    ):
         await summarizer.summarize_media(
             download_url="https://media.test/huge.mp4",
             mime_type="video/mp4",
@@ -219,7 +235,8 @@ async def test_caption_passed_as_context() -> None:
 
     with (
         patch.object(
-            httpx.AsyncClient, "stream",
+            httpx.AsyncClient,
+            "stream",
             return_value=_FakeStreamContext(_make_stream_response(video_bytes)),
         ),
         patch.object(GeminiVideoSummarizer, "_assert_safe_url"),
@@ -255,9 +272,7 @@ async def test_default_max_bytes_is_15mb() -> None:
 
 async def test_close_closes_owned_http_client() -> None:
     http_client = AsyncMock(spec=httpx.AsyncClient)
-    summarizer = GeminiVideoSummarizer(
-        api_key="test-key", http_client=http_client
-    )
+    summarizer = GeminiVideoSummarizer(api_key="test-key", http_client=http_client)
     await summarizer.close()
     http_client.aclose.assert_awaited_once()
 
@@ -269,14 +284,13 @@ async def test_close_noop_without_http_client() -> None:
 
 
 async def test_custom_model_used() -> None:
-    summarizer = GeminiVideoSummarizer(
-        api_key="test-key", model="gemini-3.5-flash"
-    )
+    summarizer = GeminiVideoSummarizer(api_key="test-key", model="gemini-3.5-flash")
     video_bytes = b"\x00" * 50
 
     with (
         patch.object(
-            httpx.AsyncClient, "stream",
+            httpx.AsyncClient,
+            "stream",
             return_value=_FakeStreamContext(_make_stream_response(video_bytes)),
         ),
         patch.object(GeminiVideoSummarizer, "_assert_safe_url"),
@@ -315,7 +329,9 @@ async def test_youtube_happy_path_returns_summary() -> None:
         mock_client.aio.models.generate_content = _capture_generate
         mock_client_cls.return_value = mock_client
 
-        result = await summarizer.summarize_youtube("https://www.youtube.com/watch?v=abc123")
+        result = await summarizer.summarize_youtube(
+            "https://www.youtube.com/watch?v=abc123"
+        )
 
     assert result.kind == "video"
     assert result.model == "gemini-3.5-flash-lite"
@@ -323,6 +339,7 @@ async def test_youtube_happy_path_returns_summary() -> None:
     # The contents should be a Content with a Part carrying file_data + video_metadata.
     content = captured_contents[0]
     from google.genai import types as _types
+
     assert isinstance(content, _types.Content)
     assert len(content.parts) == 2
     video_part = content.parts[0]
@@ -382,31 +399,43 @@ async def test_youtube_video_metadata_unavailable_raises() -> None:
         mock_client.aio.models.generate_content = _raise_type_error
         mock_client_cls.return_value = mock_client
 
-        with pytest.raises(MediaSummaryError, match="youtube video_metadata unavailable"):
+        with pytest.raises(
+            MediaSummaryError, match="youtube video_metadata unavailable"
+        ):
             await summarizer.summarize_youtube("https://www.youtube.com/watch?v=abc123")
 
 
 # --- SSRF guard tests -------------------------------------------------------
 
 
-def _public_addrinfo(host: str, port: int | None = None) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+def _public_addrinfo(
+    host: str, port: int | None = None
+) -> list[tuple[int, int, int, str, tuple[str, int]]]:
     """Fake getaddrinfo returning a public IP (8.8.8.8)."""
     return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", port or 443))]
 
 
-def _private_addrinfo(host: str, port: int | None = None) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+def _private_addrinfo(
+    host: str, port: int | None = None
+) -> list[tuple[int, int, int, str, tuple[str, int]]]:
     """Fake getaddrinfo returning a private IP (10.0.0.1)."""
     return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", port or 443))]
 
 
-def _loopback_addrinfo(host: str, port: int | None = None) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+def _loopback_addrinfo(
+    host: str, port: int | None = None
+) -> list[tuple[int, int, int, str, tuple[str, int]]]:
     """Fake getaddrinfo returning a loopback IP (127.0.0.1)."""
     return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port or 443))]
 
 
-def _linklocal_addrinfo(host: str, port: int | None = None) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+def _linklocal_addrinfo(
+    host: str, port: int | None = None
+) -> list[tuple[int, int, int, str, tuple[str, int]]]:
     """Fake getaddrinfo returning a link-local IP (169.254.169.254)."""
-    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port or 443))]
+    return [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port or 443))
+    ]
 
 
 async def test_ssrf_rejects_http_scheme() -> None:
@@ -415,17 +444,26 @@ async def test_ssrf_rejects_http_scheme() -> None:
 
 
 async def test_ssrf_rejects_localhost() -> None:
-    with patch("socket.getaddrinfo", side_effect=_loopback_addrinfo), pytest.raises(MediaSummaryError, match="SSRF guard rejected"):
+    with (
+        patch("socket.getaddrinfo", side_effect=_loopback_addrinfo),
+        pytest.raises(MediaSummaryError, match="SSRF guard rejected"),
+    ):
         GeminiVideoSummarizer._assert_safe_url("https://localhost/video.mp4")
 
 
 async def test_ssrf_rejects_private_ip() -> None:
-    with patch("socket.getaddrinfo", side_effect=_private_addrinfo), pytest.raises(MediaSummaryError, match="SSRF guard rejected"):
+    with (
+        patch("socket.getaddrinfo", side_effect=_private_addrinfo),
+        pytest.raises(MediaSummaryError, match="SSRF guard rejected"),
+    ):
         GeminiVideoSummarizer._assert_safe_url("https://internal.example.com/video.mp4")
 
 
 async def test_ssrf_rejects_link_local_metadata() -> None:
-    with patch("socket.getaddrinfo", side_effect=_linklocal_addrinfo), pytest.raises(MediaSummaryError, match="SSRF guard rejected"):
+    with (
+        patch("socket.getaddrinfo", side_effect=_linklocal_addrinfo),
+        pytest.raises(MediaSummaryError, match="SSRF guard rejected"),
+    ):
         GeminiVideoSummarizer._assert_safe_url("https://metadata.example.com/video.mp4")
 
 
@@ -436,8 +474,13 @@ async def test_ssrf_accepts_public_ip() -> None:
 
 
 async def test_ssrf_rejects_dns_failure() -> None:
-    with patch("socket.getaddrinfo", side_effect=socket.gaierror("no such host")), pytest.raises(MediaSummaryError, match="DNS resolution failed"):
-        GeminiVideoSummarizer._assert_safe_url("https://nonexistent.example.com/video.mp4")
+    with (
+        patch("socket.getaddrinfo", side_effect=socket.gaierror("no such host")),
+        pytest.raises(MediaSummaryError, match="DNS resolution failed"),
+    ):
+        GeminiVideoSummarizer._assert_safe_url(
+            "https://nonexistent.example.com/video.mp4"
+        )
 
 
 async def test_ssrf_rejects_redirect_to_private_ip() -> None:
@@ -453,7 +496,9 @@ async def test_ssrf_rejects_redirect_to_private_ip() -> None:
 
     redirect_response.aread = _redirect_aread
 
-    def _addrinfo_by_host(host: str, port: int | None = None) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+    def _addrinfo_by_host(
+        host: str, port: int | None = None
+    ) -> list[tuple[int, int, int, str, tuple[str, int]]]:
         # First hop (cdn.example.com) is public; redirect target (internal.evil.com) is private.
         if "internal" in host:
             return _private_addrinfo(host, port)
@@ -461,7 +506,8 @@ async def test_ssrf_rejects_redirect_to_private_ip() -> None:
 
     with (
         patch.object(
-            httpx.AsyncClient, "stream",
+            httpx.AsyncClient,
+            "stream",
             return_value=_FakeStreamContext(redirect_response),
         ),
         patch("socket.getaddrinfo", side_effect=_addrinfo_by_host),
@@ -509,7 +555,8 @@ async def test_ssrf_follows_safe_redirect() -> None:
 
     with (
         patch.object(
-            httpx.AsyncClient, "stream",
+            httpx.AsyncClient,
+            "stream",
             return_value=_RedirectThenFinalContext(),
         ),
         patch("socket.getaddrinfo", side_effect=_public_addrinfo),
@@ -552,7 +599,8 @@ async def test_ssrf_rejects_redirect_with_no_location() -> None:
 
     with (
         patch.object(
-            httpx.AsyncClient, "stream",
+            httpx.AsyncClient,
+            "stream",
             return_value=_FakeStreamContext(redirect_response),
         ),
         patch("socket.getaddrinfo", side_effect=_public_addrinfo),

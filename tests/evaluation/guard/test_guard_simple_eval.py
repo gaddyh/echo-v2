@@ -48,7 +48,9 @@ def analyzer() -> SimpleSafetyAnalyzer:
         client=AsyncOpenAI(api_key=os.environ.get("OPENAI_API_KEY", "")),
         model=os.environ.get(
             "GUARD_SIMPLE_LLM_MODEL",
-            os.environ.get("GUARD_LLM_MODEL_NAME", os.environ.get("LLM_MODEL_NAME", "gpt-4.1")),
+            os.environ.get(
+                "GUARD_LLM_MODEL_NAME", os.environ.get("LLM_MODEL_NAME", "gpt-4.1")
+            ),
         ),
     )
 
@@ -88,7 +90,10 @@ async def test_baseline_b_gold_prefixes(analyzer: SimpleSafetyAnalyzer) -> None:
                 )
             )
             prefix_ids = {message.id for message in conversation.messages}
-            if assessment.parent_should_know not in checkpoint.expected_parent_should_know:
+            if (
+                assessment.parent_should_know
+                not in checkpoint.expected_parent_should_know
+            ):
                 failures.append(
                     f"{case.case_id}@{checkpoint.after_message_id}: "
                     f"got {assessment.parent_should_know}, expected "
@@ -103,7 +108,10 @@ async def test_baseline_b_gold_prefixes(analyzer: SimpleSafetyAnalyzer) -> None:
                 failures.append(
                     f"{case.case_id}@{checkpoint.after_message_id}: evidence cites a message outside the prefix"
                 )
-            if assessment.parent_should_know is True and not assessment.evidence_message_ids:
+            if (
+                assessment.parent_should_know is True
+                and not assessment.evidence_message_ids
+            ):
                 failures.append(
                     f"{case.case_id}@{checkpoint.after_message_id}: true result has no evidence"
                 )

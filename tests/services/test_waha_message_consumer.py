@@ -120,7 +120,7 @@ class FakeRepository:
             ClaimedWahaMessage(message=row, revision=1, worker_id=worker_id)
             for row in self.rows[:batch_size]
         ]
-        self.rows = self.rows[len(claimed):]
+        self.rows = self.rows[len(claimed) :]
         self.claimed.extend(claimed)
         return claimed
 
@@ -130,9 +130,7 @@ class FakeRepository:
             return True
         return False
 
-    async def complete_claimed_many(
-        self, claimed: Sequence[ClaimedWahaMessage]
-    ) -> int:
+    async def complete_claimed_many(self, claimed: Sequence[ClaimedWahaMessage]) -> int:
         done = 0
         for item in claimed:
             if self.complete_result:
@@ -231,9 +229,7 @@ async def test_history_suppression_needs_no_connection() -> None:
     """Suppressed rows complete even without a mapped session connection —
     nothing resolves, schedules or enriches them."""
     repo = FakeRepository([_history_row()])
-    processed = await _consumer(
-        repo, FakeConnections(None), FakeIngestion()
-    ).run_once()
+    processed = await _consumer(repo, FakeConnections(None), FakeIngestion()).run_once()
 
     assert processed == 1
     assert len(repo.completed) == 1
@@ -273,7 +269,9 @@ async def test_old_catchup_message_without_sync_marker_is_ingested() -> None:
     )
     repo = FakeRepository([row])
     ingestion = FakeIngestion()
-    processed = await _consumer(repo, FakeConnections(_stored_connection()), ingestion).run_once()
+    processed = await _consumer(
+        repo, FakeConnections(_stored_connection()), ingestion
+    ).run_once()
 
     assert processed == 1
     assert len(ingestion.calls) == 1

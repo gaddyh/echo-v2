@@ -81,10 +81,12 @@ def _service(events: list[AiUsageEvent]) -> CostAnalyticsService:
 
 
 async def test_tier_usage_aggregates_per_pool_per_day() -> None:
-    service = _service([
-        _event(model="gpt-5.6-luna", prompt=1_000_000),
-        _event(model="gpt-5.4", prompt=200_000, child="child-2"),
-    ])
+    service = _service(
+        [
+            _event(model="gpt-5.6-luna", prompt=1_000_000),
+            _event(model="gpt-5.4", prompt=200_000, child="child-2"),
+        ]
+    )
     report = await service.tier_usage(
         date_from=datetime(2026, 11, 10, tzinfo=timezone.utc),
         date_to=datetime(2026, 11, 11, tzinfo=timezone.utc),
@@ -98,10 +100,12 @@ async def test_tier_usage_aggregates_per_pool_per_day() -> None:
 
 async def test_tier_usage_break_even_users() -> None:
     """2 users, 100K tokens/day each → mini breaks even at 10M/100K=100."""
-    service = _service([
-        _event(model="gpt-5.6-luna", prompt=100_000, child="child-1"),
-        _event(model="gpt-5.6-luna", prompt=100_000, child="child-2"),
-    ])
+    service = _service(
+        [
+            _event(model="gpt-5.6-luna", prompt=100_000, child="child-1"),
+            _event(model="gpt-5.6-luna", prompt=100_000, child="child-2"),
+        ]
+    )
     report = await service.tier_usage(
         date_from=datetime(2026, 11, 10, tzinfo=timezone.utc),
         date_to=datetime(2026, 11, 11, tzinfo=timezone.utc),
@@ -115,10 +119,12 @@ async def test_tier_usage_break_even_users() -> None:
 
 
 async def test_tier_usage_ignores_non_openai_and_zero_tokens() -> None:
-    service = _service([
-        _event(model="gemini-3.5-flash-lite", prompt=999_999, provider="google"),
-        _event(model="gpt-5.6-luna", prompt=0, completion=0),
-    ])
+    service = _service(
+        [
+            _event(model="gemini-3.5-flash-lite", prompt=999_999, provider="google"),
+            _event(model="gpt-5.6-luna", prompt=0, completion=0),
+        ]
+    )
     report = await service.tier_usage(
         date_from=datetime(2026, 11, 10, tzinfo=timezone.utc),
         date_to=datetime(2026, 11, 11, tzinfo=timezone.utc),
@@ -128,9 +134,11 @@ async def test_tier_usage_ignores_non_openai_and_zero_tokens() -> None:
 
 
 async def test_tier_usage_reports_unmapped_models() -> None:
-    service = _service([
-        _event(model="gpt-9-future", prompt=5_000),
-    ])
+    service = _service(
+        [
+            _event(model="gpt-9-future", prompt=5_000),
+        ]
+    )
     report = await service.tier_usage(
         date_from=datetime(2026, 11, 10, tzinfo=timezone.utc),
         date_to=datetime(2026, 11, 11, tzinfo=timezone.utc),
@@ -140,10 +148,12 @@ async def test_tier_usage_reports_unmapped_models() -> None:
 
 async def test_tier_usage_fills_missing_days_with_zero() -> None:
     """A day with only large-pool events still shows 0 for the mini pool."""
-    service = _service([
-        _event(model="gpt-5.4", prompt=10_000, day="2026-11-10"),
-        _event(model="gpt-5.6-luna", prompt=10_000, day="2026-11-11"),
-    ])
+    service = _service(
+        [
+            _event(model="gpt-5.4", prompt=10_000, day="2026-11-10"),
+            _event(model="gpt-5.6-luna", prompt=10_000, day="2026-11-11"),
+        ]
+    )
     report = await service.tier_usage(
         date_from=datetime(2026, 11, 10, tzinfo=timezone.utc),
         date_to=datetime(2026, 11, 12, tzinfo=timezone.utc),
@@ -160,9 +170,11 @@ async def test_tier_usage_fills_missing_days_with_zero() -> None:
 async def test_tier_usage_counts_prompt_plus_completion(
     prompt: int, completion: int, expected_tokens: int
 ) -> None:
-    service = _service([
-        _event(model="gpt-5.6-luna", prompt=prompt, completion=completion),
-    ])
+    service = _service(
+        [
+            _event(model="gpt-5.6-luna", prompt=prompt, completion=completion),
+        ]
+    )
     report = await service.tier_usage(
         date_from=datetime(2026, 11, 10, tzinfo=timezone.utc),
         date_to=datetime(2026, 11, 11, tzinfo=timezone.utc),

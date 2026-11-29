@@ -43,16 +43,20 @@ async def test_reconnect_template_delivery_records_safe_event() -> None:
     service, bot = _make_bot_service()
     repository = FakeBaileysEventRepository()
     service._baileys_event_repo = repository
-    action = _make_bot_action(payload={
-        "chat_id": "972500000001",
-        "template": {
-            "name": "guard_reconnect_v1", "language": "he", "body_params": ["Child"],
-            "quick_reply_payload": "guard:reconnect:request-1",
-        },
-        "baileys_event_id": "event-1",
-        "reconnect_request_id": "request-1",
-        "reconnect_child_id": "child-id",
-    })
+    action = _make_bot_action(
+        payload={
+            "chat_id": "972500000001",
+            "template": {
+                "name": "guard_reconnect_v1",
+                "language": "he",
+                "body_params": ["Child"],
+                "quick_reply_payload": "guard:reconnect:request-1",
+            },
+            "baileys_event_id": "event-1",
+            "reconnect_request_id": "request-1",
+            "reconnect_child_id": "child-id",
+        }
+    )
     await service._action_repo.save(action)
     await service.execute(action)
     assert repository.recorded == [("reconnect.template_sent", "child-id", "request-1")]
@@ -61,20 +65,29 @@ async def test_reconnect_template_delivery_records_safe_event() -> None:
 
 
 async def test_reconnect_template_failure_records_only_safe_error_kind() -> None:
-    service, _bot = _make_bot_service(bot=FakeBot(fail_with=PermanentError("sensitive-details")))
+    service, _bot = _make_bot_service(
+        bot=FakeBot(fail_with=PermanentError("sensitive-details"))
+    )
     repository = FakeBaileysEventRepository()
     service._baileys_event_repo = repository
-    action = _make_bot_action(payload={
-        "chat_id": "972500000001",
-        "template": {
-            "name": "guard_reconnect_v1", "language": "he", "body_params": ["Child"],
-            "quick_reply_payload": "guard:reconnect:request-1",
-        },
-        "baileys_event_id": "event-1", "reconnect_request_id": "request-1",
-        "reconnect_child_id": "child-id",
-    })
+    action = _make_bot_action(
+        payload={
+            "chat_id": "972500000001",
+            "template": {
+                "name": "guard_reconnect_v1",
+                "language": "he",
+                "body_params": ["Child"],
+                "quick_reply_payload": "guard:reconnect:request-1",
+            },
+            "baileys_event_id": "event-1",
+            "reconnect_request_id": "request-1",
+            "reconnect_child_id": "child-id",
+        }
+    )
     await service._action_repo.save(action)
     with pytest.raises(PermanentError):
         await service.execute(action)
-    assert repository.recorded == [("reconnect.template_failed", "child-id", "request-1")]
+    assert repository.recorded == [
+        ("reconnect.template_failed", "child-id", "request-1")
+    ]
     assert repository.sent == []

@@ -186,9 +186,7 @@ async def download_file(url: str, target_path: Path) -> None:
                 raise MediaUnavailableError(
                     f"media no longer available (HTTP {status})"
                 ) from exc
-            raise TranscriptionError(
-                f"media download returned HTTP {status}"
-            ) from exc
+            raise TranscriptionError(f"media download returned HTTP {status}") from exc
         except httpx.HTTPError as exc:
             raise TranscriptionError(
                 f"media download failed ({type(exc).__name__})"

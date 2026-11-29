@@ -24,9 +24,7 @@ def _make_app(
 ) -> tuple[FastAPI, InMemoryWaitlistRepository]:
     repo = InMemoryWaitlistRepository()
     app = FastAPI()
-    app.include_router(
-        build_landing_router(waitlist_repo=repo, bot_phone=bot_phone)
-    )
+    app.include_router(build_landing_router(waitlist_repo=repo, bot_phone=bot_phone))
     return app, repo
 
 
@@ -44,7 +42,10 @@ async def test_landing_page_serves_echo_guard_kids_html():
     assert resp.status_code == 200
     assert "text/html" in resp.headers.get("content-type", "")
     assert "Echo Guard" in resp.text
-    assert '<span dir="ltr">Echo <span style="color:#7558e9">Guard</span></span>' in resp.text
+    assert (
+        '<span dir="ltr">Echo <span style="color:#7558e9">Guard</span></span>'
+        in resp.text
+    )
     assert "לפעמים טוב" in resp.text
     assert 'id="signup"' in resp.text
     assert "שמירת טיוטת מייל" in resp.text
@@ -124,10 +125,12 @@ async def test_waitlist_duplicate_returns_same_response():
     app, _ = _make_app()
     async with _client(app) as client:
         first = await client.post(
-            "/api/waitlist", json={"name": "דנה", "phone": "0546610653"},
+            "/api/waitlist",
+            json={"name": "דנה", "phone": "0546610653"},
         )
         second = await client.post(
-            "/api/waitlist", json={"name": "אחר", "phone": "0546610653"},
+            "/api/waitlist",
+            json={"name": "אחר", "phone": "0546610653"},
         )
     assert first.status_code == second.status_code == 200
     assert first.json() == second.json()
@@ -137,7 +140,8 @@ async def test_waitlist_invalid_phone_returns_422():
     app, repo = _make_app()
     async with _client(app) as client:
         resp = await client.post(
-            "/api/waitlist", json={"name": "דנה", "phone": "123456"},
+            "/api/waitlist",
+            json={"name": "דנה", "phone": "123456"},
         )
     assert resp.status_code == 422
     assert await repo.list_all() == []
@@ -147,7 +151,8 @@ async def test_waitlist_empty_name_returns_422():
     app, _ = _make_app()
     async with _client(app) as client:
         resp = await client.post(
-            "/api/waitlist", json={"name": "   ", "phone": "0546610653"},
+            "/api/waitlist",
+            json={"name": "   ", "phone": "0546610653"},
         )
     assert resp.status_code == 422
 
@@ -205,7 +210,8 @@ async def test_waitlist_rate_limit_per_phone():
             )
             assert resp.status_code == 200
         resp = await client.post(
-            "/api/waitlist", json={"name": "שלישי", "phone": "0546610653"},
+            "/api/waitlist",
+            json={"name": "שלישי", "phone": "0546610653"},
         )
     assert resp.status_code == 429
 
@@ -355,8 +361,7 @@ async def test_guard_v2_all_signup_ctas_open_whatsapp_directly():
         resp = await client.get("/guard-v2")
     html = resp.text
     join_url = (
-        f"https://wa.me/{_BOT_PHONE}"
-        f"?text={quote('היי, אני רוצה להצטרף לאקו גארד')}"
+        f"https://wa.me/{_BOT_PHONE}?text={quote('היי, אני רוצה להצטרף לאקו גארד')}"
     )
     # The nav, hero, and join-section CTAs all deep-link into WhatsApp.
     assert html.count(f'href="{join_url}"') == 3
@@ -444,9 +449,9 @@ async def test_landing_page_has_og_tags_and_counter():
         resp = await client.get("/")
     assert resp.status_code == 200
     html = resp.text
-    assert 'og:title' in html
-    assert 'og:image' in html
-    assert '{{BASE_URL}}' not in html  # template substituted
+    assert "og:title" in html
+    assert "og:image" in html
+    assert "{{BASE_URL}}" not in html  # template substituted
     assert 'content="/og-guard-v2.png"' in html
     assert "לפעמים טוב" in html
     # The landing page uses 50 as the default counter before live volume exists.
@@ -513,16 +518,24 @@ async def test_notifier_fires_on_new_signup():
     calls: list[dict] = []
 
     class FakeNotifier:
-        async def notify(self, *, name, phone, willingness_to_pay=None,
-                         preference=None, children_count=None, children_ages=None):
-            calls.append(
-                {"name": name, "phone": phone, "wtp": willingness_to_pay}
-            )
+        async def notify(
+            self,
+            *,
+            name,
+            phone,
+            willingness_to_pay=None,
+            preference=None,
+            children_count=None,
+            children_ages=None,
+        ):
+            calls.append({"name": name, "phone": phone, "wtp": willingness_to_pay})
 
     repo = InMemoryWaitlistRepository()
     app = FastAPI()
     app.include_router(
-        build_landing_router(waitlist_repo=repo, bot_phone=_BOT_PHONE, notifier=FakeNotifier())
+        build_landing_router(
+            waitlist_repo=repo, bot_phone=_BOT_PHONE, notifier=FakeNotifier()
+        )
     )
     async with _client(app) as client:
         resp = await client.post(
@@ -542,21 +555,33 @@ async def test_notifier_silent_on_duplicate():
     calls: list[dict] = []
 
     class FakeNotifier:
-        async def notify(self, *, name, phone, willingness_to_pay=None,
-                         preference=None, children_count=None, children_ages=None):
+        async def notify(
+            self,
+            *,
+            name,
+            phone,
+            willingness_to_pay=None,
+            preference=None,
+            children_count=None,
+            children_ages=None,
+        ):
             calls.append({"name": name})
 
     repo = InMemoryWaitlistRepository()
     app = FastAPI()
     app.include_router(
-        build_landing_router(waitlist_repo=repo, bot_phone=_BOT_PHONE, notifier=FakeNotifier())
+        build_landing_router(
+            waitlist_repo=repo, bot_phone=_BOT_PHONE, notifier=FakeNotifier()
+        )
     )
     async with _client(app) as client:
         await client.post(
-            "/api/waitlist", json={"name": "דנה", "phone": "0546610653"},
+            "/api/waitlist",
+            json={"name": "דנה", "phone": "0546610653"},
         )
         await client.post(
-            "/api/waitlist", json={"name": "אחר", "phone": "0546610653"},
+            "/api/waitlist",
+            json={"name": "אחר", "phone": "0546610653"},
         )
     # Only the first (new) signup triggers a notification.
     assert len(calls) == 1
@@ -565,18 +590,29 @@ async def test_notifier_silent_on_duplicate():
 
 async def test_notifier_failure_does_not_break_signup():
     class BoomNotifier:
-        async def notify(self, *, name, phone, willingness_to_pay=None,
-                         preference=None, children_count=None, children_ages=None):
+        async def notify(
+            self,
+            *,
+            name,
+            phone,
+            willingness_to_pay=None,
+            preference=None,
+            children_count=None,
+            children_ages=None,
+        ):
             raise RuntimeError("boom")
 
     repo = InMemoryWaitlistRepository()
     app = FastAPI()
     app.include_router(
-        build_landing_router(waitlist_repo=repo, bot_phone=_BOT_PHONE, notifier=BoomNotifier())
+        build_landing_router(
+            waitlist_repo=repo, bot_phone=_BOT_PHONE, notifier=BoomNotifier()
+        )
     )
     async with _client(app) as client:
         resp = await client.post(
-            "/api/waitlist", json={"name": "דנה", "phone": "0546610653"},
+            "/api/waitlist",
+            json={"name": "דנה", "phone": "0546610653"},
         )
     assert resp.status_code == 200
     signups = await repo.list_all()
@@ -588,19 +624,33 @@ async def test_notifier_receives_echo_guard_children_fields():
     calls: list[dict] = []
 
     class FakeNotifier:
-        async def notify(self, *, name, phone, willingness_to_pay=None,
-                         preference=None, children_count=None, children_ages=None):
-            calls.append({
-                "name": name, "phone": phone, "wtp": willingness_to_pay,
-                "preference": preference,
-                "children_count": children_count,
-                "children_ages": children_ages,
-            })
+        async def notify(
+            self,
+            *,
+            name,
+            phone,
+            willingness_to_pay=None,
+            preference=None,
+            children_count=None,
+            children_ages=None,
+        ):
+            calls.append(
+                {
+                    "name": name,
+                    "phone": phone,
+                    "wtp": willingness_to_pay,
+                    "preference": preference,
+                    "children_count": children_count,
+                    "children_ages": children_ages,
+                }
+            )
 
     repo = InMemoryWaitlistRepository()
     app = FastAPI()
     app.include_router(
-        build_landing_router(waitlist_repo=repo, bot_phone=_BOT_PHONE, notifier=FakeNotifier())
+        build_landing_router(
+            waitlist_repo=repo, bot_phone=_BOT_PHONE, notifier=FakeNotifier()
+        )
     )
     async with _client(app) as client:
         resp = await client.post(

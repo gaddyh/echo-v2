@@ -104,7 +104,9 @@ def _due_action(
 async def test_recover_resets_stale_in_progress():
     scheduler, action_repo, _ = _make_scheduler(lease_seconds=60)
     old_claim = datetime.now(timezone.utc) - timedelta(seconds=120)
-    await action_repo.save(_due_action(status=ScheduledActionStatus.IN_PROGRESS, claimed_at=old_claim))
+    await action_repo.save(
+        _due_action(status=ScheduledActionStatus.IN_PROGRESS, claimed_at=old_claim)
+    )
     await action_repo.save(
         _due_action(
             id="act-2",

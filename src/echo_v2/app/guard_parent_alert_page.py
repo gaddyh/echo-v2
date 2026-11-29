@@ -5,7 +5,7 @@ from __future__ import annotations
 __all__ = ["GUARD_PARENT_ALERT_EXPIRED_PAGE", "GUARD_PARENT_ALERT_PAGE"]
 
 
-GUARD_PARENT_ALERT_PAGE = r'''<!doctype html>
+GUARD_PARENT_ALERT_PAGE = r"""<!doctype html>
 <html lang="he" dir="rtl">
 <head>
 <meta charset="utf-8">
@@ -26,8 +26,8 @@ async function load(){const response=await fetch('/api/guard/alert');if(response
 load();
 </script>
 </body>
-</html>'''
+</html>"""
 
 
-GUARD_PARENT_ALERT_EXPIRED_PAGE = r'''<!doctype html>
-<html lang="he" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>הקישור אינו זמין</title><style>body{font-family:system-ui,sans-serif;background:#f2f5f7;color:#17202a;margin:0}.wrap{max-width:520px;margin:auto;padding:48px 20px;text-align:center}.card{background:#fff;border:1px solid #dfe6eb;border-radius:16px;padding:28px}.muted{color:#647480}</style></head><body><main class="wrap"><section class="card"><h1>הקישור אינו זמין</h1><p class="muted">הקישור להתרעה פג או שכבר נעשה בו שימוש.</p></section></main></body></html>'''
+GUARD_PARENT_ALERT_EXPIRED_PAGE = r"""<!doctype html>
+<html lang="he" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>הקישור אינו זמין</title><style>body{font-family:system-ui,sans-serif;background:#f2f5f7;color:#17202a;margin:0}.wrap{max-width:520px;margin:auto;padding:48px 20px;text-align:center}.card{background:#fff;border:1px solid #dfe6eb;border-radius:16px;padding:28px}.muted{color:#647480}</style></head><body><main class="wrap"><section class="card"><h1>הקישור אינו זמין</h1><p class="muted">הקישור להתרעה פג או שכבר נעשה בו שימוש.</p></section></main></body></html>"""

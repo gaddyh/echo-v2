@@ -48,9 +48,13 @@ class StubMatcher(IncidentMatcher):
     lock) sees the first worker's incident → SAME.
     """
 
-    def __init__(self, decision: IncidentMatchDecision = IncidentMatchDecision.NEW_INCIDENT) -> None:
+    def __init__(
+        self, decision: IncidentMatchDecision = IncidentMatchDecision.NEW_INCIDENT
+    ) -> None:
         self._override = decision
-        self.calls: list[tuple[str, MatcherAssessment, tuple[IncidentCandidate, ...]]] = []
+        self.calls: list[
+            tuple[str, MatcherAssessment, tuple[IncidentCandidate, ...]]
+        ] = []
 
     async def match(
         self,
@@ -87,7 +91,9 @@ class StubUsers:
         return f"+9725000{user_id[-6:]}"
 
 
-async def _insert_user(session_factory: async_sessionmaker[AsyncSession], phone: str) -> str:
+async def _insert_user(
+    session_factory: async_sessionmaker[AsyncSession], phone: str
+) -> str:
     async with session_factory() as session:
         result = await session.execute(
             text("INSERT INTO users (phone_number) VALUES (:p) RETURNING id"),
@@ -179,7 +185,9 @@ async def tracker_deps(
     }
 
 
-async def test_concurrent_new_produces_one_incident_one_schedule(tracker_deps: dict[str, Any]) -> None:
+async def test_concurrent_new_produces_one_incident_one_schedule(
+    tracker_deps: dict[str, Any],
+) -> None:
     """Two concurrent evaluate_security calls for the same child/chat → one incident + one schedule."""
     matcher = StubMatcher(IncidentMatchDecision.NEW_INCIDENT)
     tracker = IncidentTracker(
@@ -207,17 +215,25 @@ async def test_concurrent_new_produces_one_incident_one_schedule(tracker_deps: d
     # The advisory lock serializes them; the second sees the first's incident.
     scheduled_count = sum(1 for r in results if r == "scheduled")
     suppressed_count = sum(
-        1 for r in results if isinstance(r, str) and r in ("suppressed", "already_processed")
+        1
+        for r in results
+        if isinstance(r, str) and r in ("suppressed", "already_processed")
     )
     assert scheduled_count == 1, f"Expected exactly 1 scheduled, got {results}"
-    assert suppressed_count == 1, f"Expected 1 suppressed/already_processed, got {results}"
+    assert suppressed_count == 1, (
+        f"Expected 1 suppressed/already_processed, got {results}"
+    )
 
     # Verify only one incident in the DB
-    active = await tracker_deps["incidents_repo"].list_active(child_id, "chat-001", "security")
+    active = await tracker_deps["incidents_repo"].list_active(
+        child_id, "chat-001", "security"
+    )
     assert len(active) == 1
 
     # Verify only one scheduled action
-    actions = await tracker_deps["scheduling_repo"].list_pending(tracker_deps["guardian_id"])
+    actions = await tracker_deps["scheduling_repo"].list_pending(
+        tracker_deps["guardian_id"]
+    )
     assert len(actions) == 1
 
 
@@ -239,30 +255,40 @@ async def test_repeated_same_suppresses(tracker_deps: dict[str, Any]) -> None:
 
     # First call → NEW
     result1 = await tracker.evaluate_security(
-        assessment=_make_safety(summary="Bullying", evidence=("msg-1",), child_id=child_id),
+        assessment=_make_safety(
+            summary="Bullying", evidence=("msg-1",), child_id=child_id
+        ),
         assessment_id="assess-001",
     )
     assert result1 == "scheduled"
 
     # Get the incident id
-    active = await tracker_deps["incidents_repo"].list_active(child_id, "chat-001", "security")
+    active = await tracker_deps["incidents_repo"].list_active(
+        child_id, "chat-001", "security"
+    )
     assert len(active) == 1
 
     # Second call → SAME (matcher returns SAME for the existing incident)
     matcher_same = StubMatcher(IncidentMatchDecision.SAME_INCIDENT)
     tracker._matcher = matcher_same
     result2 = await tracker.evaluate_security(
-        assessment=_make_safety(summary="More bullying", evidence=("msg-2",), child_id=child_id),
+        assessment=_make_safety(
+            summary="More bullying", evidence=("msg-2",), child_id=child_id
+        ),
         assessment_id="assess-002",
     )
     assert result2 == "suppressed"
 
     # Still only one incident
-    active = await tracker_deps["incidents_repo"].list_active(child_id, "chat-001", "security")
+    active = await tracker_deps["incidents_repo"].list_active(
+        child_id, "chat-001", "security"
+    )
     assert len(active) == 1
 
     # Still only one scheduled action
-    actions = await tracker_deps["scheduling_repo"].list_pending(tracker_deps["guardian_id"])
+    actions = await tracker_deps["scheduling_repo"].list_pending(
+        tracker_deps["guardian_id"]
+    )
     assert len(actions) == 1
 
 
@@ -284,11 +310,15 @@ async def test_escalation_schedules_new_version(tracker_deps: dict[str, Any]) ->
 
     # First call → NEW
     await tracker.evaluate_security(
-        assessment=_make_safety(summary="Bullying", evidence=("msg-1",), child_id=child_id),
+        assessment=_make_safety(
+            summary="Bullying", evidence=("msg-1",), child_id=child_id
+        ),
         assessment_id="assess-001",
     )
 
-    active = await tracker_deps["incidents_repo"].list_active(child_id, "chat-001", "security")
+    active = await tracker_deps["incidents_repo"].list_active(
+        child_id, "chat-001", "security"
+    )
     assert len(active) == 1
     incident_id = active[0].id
     assert active[0].notification_version == 1
@@ -297,7 +327,9 @@ async def test_escalation_schedules_new_version(tracker_deps: dict[str, Any]) ->
     matcher_esc = StubMatcher(IncidentMatchDecision.SIGNIFICANT_ESCALATION)
     tracker._matcher = matcher_esc
     result = await tracker.evaluate_security(
-        assessment=_make_safety(summary="Knife threat", evidence=("msg-2",), child_id=child_id),
+        assessment=_make_safety(
+            summary="Knife threat", evidence=("msg-2",), child_id=child_id
+        ),
         assessment_id="assess-002",
     )
     assert result == "escalation_scheduled"
@@ -309,11 +341,15 @@ async def test_escalation_schedules_new_version(tracker_deps: dict[str, Any]) ->
     assert updated.severity_summary == "Knife threat"
 
     # Two scheduled actions (v1 + v2)
-    actions = await tracker_deps["scheduling_repo"].list_pending(tracker_deps["guardian_id"])
+    actions = await tracker_deps["scheduling_repo"].list_pending(
+        tracker_deps["guardian_id"]
+    )
     assert len(actions) == 2
 
 
-async def test_closed_recurrence_creates_linked_incident(tracker_deps: dict[str, Any]) -> None:
+async def test_closed_recurrence_creates_linked_incident(
+    tracker_deps: dict[str, Any],
+) -> None:
     """Matcher returns SAME for a closed incident → new linked incident + alert."""
     child_id = tracker_deps["child_id"]
 
@@ -350,13 +386,17 @@ async def test_closed_recurrence_creates_linked_incident(tracker_deps: dict[str,
     )
 
     result = await tracker.evaluate_security(
-        assessment=_make_safety(summary="Bullying again", evidence=("msg-new",), child_id=child_id),
+        assessment=_make_safety(
+            summary="Bullying again", evidence=("msg-new",), child_id=child_id
+        ),
         assessment_id="assess-001",
     )
     assert result == "recurrence_scheduled"
 
     # A new incident was created, linked to the closed one
-    active = await tracker_deps["incidents_repo"].list_active(child_id, "chat-001", "security")
+    active = await tracker_deps["incidents_repo"].list_active(
+        child_id, "chat-001", "security"
+    )
     assert len(active) == 1
     new_incident = active[0]
     assert new_incident.id != "inc-closed"
@@ -364,11 +404,15 @@ async def test_closed_recurrence_creates_linked_incident(tracker_deps: dict[str,
     assert new_incident.notification_version == 1
 
     # One scheduled action for the recurrence
-    actions = await tracker_deps["scheduling_repo"].list_pending(tracker_deps["guardian_id"])
+    actions = await tracker_deps["scheduling_repo"].list_pending(
+        tracker_deps["guardian_id"]
+    )
     assert len(actions) == 1
 
 
-async def test_scheduling_failure_rolls_back_incident(tracker_deps: dict[str, Any]) -> None:
+async def test_scheduling_failure_rolls_back_incident(
+    tracker_deps: dict[str, Any],
+) -> None:
     """If scheduling fails, the UoW rolls back — no incident, no schedule."""
     from echo_v2.domain.scheduling import ScheduledAction
     from echo_v2.persistence.scheduled_actions import ScheduledActionRepository
@@ -377,7 +421,9 @@ async def test_scheduling_failure_rolls_back_incident(tracker_deps: dict[str, An
     class FailingSchedulingRepo(ScheduledActionRepository):
         """ScheduledActionRepository that always fails create_once."""
 
-        async def create_once(self, action: ScheduledAction) -> tuple[ScheduledAction, bool]:
+        async def create_once(
+            self, action: ScheduledAction
+        ) -> tuple[ScheduledAction, bool]:
             raise RuntimeError("scheduler down")
 
         async def get(self, action_id: str) -> ScheduledAction | None:
@@ -400,7 +446,9 @@ async def test_scheduling_failure_rolls_back_incident(tracker_deps: dict[str, An
     def failing_uow_factory() -> PostgresUnitOfWork:
         original = original_factory()
         # Create a FailingUoW with the same session_factory
-        return FailingUoW(original._session_factory, original._cipher, original._lease_seconds)
+        return FailingUoW(
+            original._session_factory, original._cipher, original._lease_seconds
+        )
 
     matcher = StubMatcher(IncidentMatchDecision.NEW_INCIDENT)
     tracker = IncidentTracker(
@@ -422,9 +470,13 @@ async def test_scheduling_failure_rolls_back_incident(tracker_deps: dict[str, An
         )
 
     # No incident saved — UoW rolled back
-    active = await tracker_deps["incidents_repo"].list_active(child_id, "chat-001", "security")
+    active = await tracker_deps["incidents_repo"].list_active(
+        child_id, "chat-001", "security"
+    )
     assert len(active) == 0
 
     # No scheduled action
-    actions = await tracker_deps["scheduling_repo"].list_pending(tracker_deps["guardian_id"])
+    actions = await tracker_deps["scheduling_repo"].list_pending(
+        tracker_deps["guardian_id"]
+    )
     assert len(actions) == 0

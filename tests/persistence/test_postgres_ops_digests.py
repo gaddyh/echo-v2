@@ -64,9 +64,7 @@ async def test_record_is_idempotent_on_digest_key(
     await repo.record(_digest("k-dup", one_liner="second"))
 
     async with session_factory() as session:
-        rows = await session.execute(
-            select(func.count()).select_from(OpsDigestRow)
-        )
+        rows = await session.execute(select(func.count()).select_from(OpsDigestRow))
         assert rows.scalar_one() == 1
 
     latest = await repo.latest()
@@ -75,5 +73,7 @@ async def test_record_is_idempotent_on_digest_key(
     assert latest.one_liner == "first"
 
 
-async def test_latest_returns_none_when_empty(repo: PostgresOpsDigestRepository) -> None:
+async def test_latest_returns_none_when_empty(
+    repo: PostgresOpsDigestRepository,
+) -> None:
     assert await repo.latest() is None

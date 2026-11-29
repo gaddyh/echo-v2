@@ -73,7 +73,9 @@ async def test_put_success_round_trip(idempotency_repo):
 async def test_put_failure_round_trip(idempotency_repo):
     r = await idempotency_repo.reserve("k5")
     await idempotency_repo.put_failure(
-        "k5", r.owner_token, PermanentFailureOutcome(error_type="ValueError", error_message="bad")
+        "k5",
+        r.owner_token,
+        PermanentFailureOutcome(error_type="ValueError", error_message="bad"),
     )
     outcome = await idempotency_repo.get("k5")
     assert isinstance(outcome, PermanentFailureOutcome)
@@ -84,7 +86,9 @@ async def test_put_failure_round_trip(idempotency_repo):
 async def test_put_indeterminate_round_trip(idempotency_repo):
     r = await idempotency_repo.reserve("k6")
     await idempotency_repo.put_indeterminate(
-        "k6", r.owner_token, IndeterminateOutcome(error_type="TimeoutError", error_message="timed out")
+        "k6",
+        r.owner_token,
+        IndeterminateOutcome(error_type="TimeoutError", error_message="timed out"),
     )
     outcome = await idempotency_repo.get("k6")
     assert isinstance(outcome, IndeterminateOutcome)

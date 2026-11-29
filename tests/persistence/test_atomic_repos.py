@@ -330,7 +330,9 @@ async def test_mute_chat_atomic_applied_temporary():
     assert result.outcome is HandlingOutcome.APPLIED
 
     is_muted = await mute_repo.is_muted(
-        user_id="user-1", chat_id="chat-1", now=NOW,
+        user_id="user-1",
+        chat_id="chat-1",
+        now=NOW,
     )
     assert is_muted is True
 
@@ -349,7 +351,9 @@ async def test_mute_chat_atomic_applied_permanent():
     assert result.outcome is HandlingOutcome.APPLIED
 
     is_muted = await mute_repo.is_muted(
-        user_id="user-1", chat_id="chat-1", now=NOW + timedelta(days=365),
+        user_id="user-1",
+        chat_id="chat-1",
+        now=NOW + timedelta(days=365),
     )
     assert is_muted is True
 
@@ -394,7 +398,9 @@ async def test_unmute_chat_atomic_applied():
     assert result.outcome is HandlingOutcome.APPLIED
 
     is_muted = await mute_repo.is_muted(
-        user_id="user-1", chat_id="chat-1", now=NOW,
+        user_id="user-1",
+        chat_id="chat-1",
+        now=NOW,
     )
     assert is_muted is False
 

@@ -39,10 +39,17 @@ def upgrade() -> None:
     # 1. Surrogate id on waiting_for_me_active.
     op.add_column(
         "waiting_for_me_active",
-        sa.Column("id", UUID(as_uuid=False), server_default=sa.text("gen_random_uuid()"), nullable=False),
+        sa.Column(
+            "id",
+            UUID(as_uuid=False),
+            server_default=sa.text("gen_random_uuid()"),
+            nullable=False,
+        ),
     )
     # Drop old composite PK, add surrogate PK, add UNIQUE on old PK.
-    op.execute("ALTER TABLE waiting_for_me_active DROP CONSTRAINT waiting_for_me_active_pkey")
+    op.execute(
+        "ALTER TABLE waiting_for_me_active DROP CONSTRAINT waiting_for_me_active_pkey"
+    )
     op.execute("ALTER TABLE waiting_for_me_active ADD PRIMARY KEY (id)")
     op.create_unique_constraint(
         "uq_wfm_active_user_chat",
@@ -69,7 +76,9 @@ def upgrade() -> None:
         new_column_name="provider_message_id",
     )
     # Recreate the dedup unique constraints with the new column name.
-    op.drop_constraint("uq_wfm_feedback_event", "waiting_for_me_feedback", type_="unique")
+    op.drop_constraint(
+        "uq_wfm_feedback_event", "waiting_for_me_feedback", type_="unique"
+    )
     op.create_unique_constraint(
         "uq_wfm_feedback_message",
         "waiting_for_me_feedback",
@@ -83,7 +92,9 @@ def upgrade() -> None:
     )
 
     # 4. Update verdict check to include 'uncertain'.
-    op.drop_constraint("wfm_feedback_verdict_check", "waiting_for_me_feedback", type_="check")
+    op.drop_constraint(
+        "wfm_feedback_verdict_check", "waiting_for_me_feedback", type_="check"
+    )
     op.create_check_constraint(
         "wfm_feedback_verdict_check",
         "waiting_for_me_feedback",
@@ -102,7 +113,9 @@ def downgrade() -> None:
     op.drop_column("waiting_for_me_results", "conversation_snapshot")
 
     # 4. Restore old verdict check.
-    op.drop_constraint("wfm_feedback_verdict_check", "waiting_for_me_feedback", type_="check")
+    op.drop_constraint(
+        "wfm_feedback_verdict_check", "waiting_for_me_feedback", type_="check"
+    )
     op.create_check_constraint(
         "wfm_feedback_verdict_check",
         "waiting_for_me_feedback",
@@ -110,13 +123,17 @@ def downgrade() -> None:
     )
 
     # 3. Rename back.
-    op.drop_constraint("uq_wfm_actions_message", "waiting_for_me_actions", type_="unique")
+    op.drop_constraint(
+        "uq_wfm_actions_message", "waiting_for_me_actions", type_="unique"
+    )
     op.create_unique_constraint(
         "uq_wfm_actions_event",
         "waiting_for_me_actions",
         ["user_id", "provider_event_id"],
     )
-    op.drop_constraint("uq_wfm_feedback_message", "waiting_for_me_feedback", type_="unique")
+    op.drop_constraint(
+        "uq_wfm_feedback_message", "waiting_for_me_feedback", type_="unique"
+    )
     op.create_unique_constraint(
         "uq_wfm_feedback_event",
         "waiting_for_me_feedback",
@@ -134,10 +151,16 @@ def downgrade() -> None:
     )
 
     # 2. Drop semantic dedup.
-    op.drop_constraint("uq_wfm_feedback_user_result", "waiting_for_me_feedback", type_="unique")
+    op.drop_constraint(
+        "uq_wfm_feedback_user_result", "waiting_for_me_feedback", type_="unique"
+    )
 
     # 1. Restore composite PK.
-    op.drop_constraint("uq_wfm_active_user_chat", "waiting_for_me_active", type_="unique")
-    op.execute("ALTER TABLE waiting_for_me_active DROP CONSTRAINT waiting_for_me_active_pkey")
+    op.drop_constraint(
+        "uq_wfm_active_user_chat", "waiting_for_me_active", type_="unique"
+    )
+    op.execute(
+        "ALTER TABLE waiting_for_me_active DROP CONSTRAINT waiting_for_me_active_pkey"
+    )
     op.execute("ALTER TABLE waiting_for_me_active ADD PRIMARY KEY (user_id, chat_id)")
     op.drop_column("waiting_for_me_active", "id")

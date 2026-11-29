@@ -20,7 +20,12 @@ class ParentAttentionDeliveryRepository(Protocol):
     async def save(self, state: ParentAttentionDeliveryState) -> None: ...
 
     async def resolve(
-        self, *, guardian_user_id: str, child_user_id: str, chat_id: str, resolved_at: datetime | None = None
+        self,
+        *,
+        guardian_user_id: str,
+        child_user_id: str,
+        chat_id: str,
+        resolved_at: datetime | None = None,
     ) -> None: ...
 
 
@@ -33,9 +38,13 @@ class ParentAttentionDeliveryOutcomeRepository(Protocol):
         self, assessment_ids: list[str]
     ) -> list[ParentAttentionDeliveryOutcome]: ...
 
-    async def list_pending_evaluation(self, *, limit: int = 100) -> list[ParentAttentionDeliveryOutcome]: ...
+    async def list_pending_evaluation(
+        self, *, limit: int = 100
+    ) -> list[ParentAttentionDeliveryOutcome]: ...
 
-    async def list_reconcilable(self, *, limit: int = 100) -> list[ParentAttentionDeliveryOutcome]: ...
+    async def list_reconcilable(
+        self, *, limit: int = 100
+    ) -> list[ParentAttentionDeliveryOutcome]: ...
 
     async def count_sent(
         self,
@@ -59,13 +68,22 @@ class InMemoryParentAttentionDeliveryRepository:
         return self.states.get((guardian_user_id, child_user_id, chat_id))
 
     async def save(self, state: ParentAttentionDeliveryState) -> None:
-        self.states[(state.guardian_user_id, state.child_user_id, state.chat_id)] = state
+        self.states[(state.guardian_user_id, state.child_user_id, state.chat_id)] = (
+            state
+        )
 
     async def resolve(
-        self, *, guardian_user_id: str, child_user_id: str, chat_id: str, resolved_at: datetime | None = None
+        self,
+        *,
+        guardian_user_id: str,
+        child_user_id: str,
+        chat_id: str,
+        resolved_at: datetime | None = None,
     ) -> None:
         current = await self.get(
-            guardian_user_id=guardian_user_id, child_user_id=child_user_id, chat_id=chat_id
+            guardian_user_id=guardian_user_id,
+            child_user_id=child_user_id,
+            chat_id=chat_id,
         )
         if current is not None:
             self.states[(guardian_user_id, child_user_id, chat_id)] = replace(
@@ -87,17 +105,24 @@ class InMemoryParentAttentionDeliveryOutcomeRepository:
     ) -> list[ParentAttentionDeliveryOutcome]:
         ids = set(assessment_ids)
         return [
-            outcome for outcome in self.outcomes.values()
+            outcome
+            for outcome in self.outcomes.values()
             if outcome.assessment_id in ids
         ]
 
-    async def list_pending_evaluation(self, *, limit: int = 100) -> list[ParentAttentionDeliveryOutcome]:
+    async def list_pending_evaluation(
+        self, *, limit: int = 100
+    ) -> list[ParentAttentionDeliveryOutcome]:
         rows = [
             outcome
             for outcome in self.outcomes.values()
             if outcome.reason == "pending_evaluation"
         ]
-        rows.sort(key=lambda item: item.created_at or datetime.min.replace(tzinfo=timezone.utc))
+        rows.sort(
+            key=lambda item: (
+                item.created_at or datetime.min.replace(tzinfo=timezone.utc)
+            )
+        )
         return rows[: max(0, limit)]
 
     async def list_reconcilable(
@@ -108,7 +133,11 @@ class InMemoryParentAttentionDeliveryOutcomeRepository:
             for outcome in self.outcomes.values()
             if outcome.status.value == "scheduled"
         ]
-        rows.sort(key=lambda item: item.updated_at or datetime.min.replace(tzinfo=timezone.utc))
+        rows.sort(
+            key=lambda item: (
+                item.updated_at or datetime.min.replace(tzinfo=timezone.utc)
+            )
+        )
         return rows[: max(0, limit)]
 
     async def count_sent(
@@ -124,8 +153,16 @@ class InMemoryParentAttentionDeliveryOutcomeRepository:
             outcome.status.value == "sent"
             and outcome.child_user_id in allowed
             and (chat_id is None or outcome.chat_id == chat_id)
-            and (created_after is None or (outcome.sent_at or datetime.min.replace(tzinfo=timezone.utc)) >= created_after)
-            and (created_before is None or (outcome.sent_at or datetime.max.replace(tzinfo=timezone.utc)) < created_before)
+            and (
+                created_after is None
+                or (outcome.sent_at or datetime.min.replace(tzinfo=timezone.utc))
+                >= created_after
+            )
+            and (
+                created_before is None
+                or (outcome.sent_at or datetime.max.replace(tzinfo=timezone.utc))
+                < created_before
+            )
             for outcome in self.outcomes.values()
         )
 

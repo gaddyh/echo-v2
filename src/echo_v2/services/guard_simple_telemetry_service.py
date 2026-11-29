@@ -43,7 +43,9 @@ _MAX_PAGE_SIZE = 50
 
 
 class UserInfoResolver(Protocol):
-    async def get_user_info_by_id(self, user_id: str) -> tuple[str, str | None] | None: ...
+    async def get_user_info_by_id(
+        self, user_id: str
+    ) -> tuple[str, str | None] | None: ...
 
 
 @dataclass(frozen=True)
@@ -117,15 +119,19 @@ class GuardSimpleTelemetryService:
         normalized_decision = _normalize_decision(decision)
         before = _decode_cursor(cursor) if cursor else None
         page_size = max(1, min(limit, _MAX_PAGE_SIZE))
-        child_rows = [] if analyzer == "exposure" else await self._assessments.list_for_children(
-            child_user_ids=child_ids,
-            created_after=start,
-            created_before=end,
-            chat_id=chat_id,
-            chat_name=chat_name,
-            decision=normalized_decision,
-            limit=page_size + 1,
-            before=before,
+        child_rows = (
+            []
+            if analyzer == "exposure"
+            else await self._assessments.list_for_children(
+                child_user_ids=child_ids,
+                created_after=start,
+                created_before=end,
+                chat_id=chat_id,
+                chat_name=chat_name,
+                decision=normalized_decision,
+                limit=page_size + 1,
+                before=before,
+            )
         )
         exposure_rows = []
         if analyzer != "child" and self._exposure_assessments is not None:
@@ -139,12 +145,26 @@ class GuardSimpleTelemetryService:
                 limit=page_size + 1,
                 before=before,
             )
-        all_rows = [(item, "child") for item in child_rows] + [(item, "exposure") for item in exposure_rows]
-        all_rows.sort(key=lambda pair: (pair[0].created_at or datetime.min.replace(tzinfo=timezone.utc), pair[0].id or ""), reverse=True)
+        all_rows = [(item, "child") for item in child_rows] + [
+            (item, "exposure") for item in exposure_rows
+        ]
+        all_rows.sort(
+            key=lambda pair: (
+                pair[0].created_at or datetime.min.replace(tzinfo=timezone.utc),
+                pair[0].id or "",
+            ),
+            reverse=True,
+        )
         has_more = len(all_rows) > page_size
         all_rows = all_rows[:page_size]
         rows = [item for item, _ in all_rows]
-        outcome_rows, states, child_names, parent_names, incident_rows = await asyncio.gather(
+        (
+            outcome_rows,
+            states,
+            child_names,
+            parent_names,
+            incident_rows,
+        ) = await asyncio.gather(
             self._outcomes.list_for_assessments(
                 [assessment.id for assessment in rows if assessment.id is not None]
             ),
@@ -157,12 +177,16 @@ class GuardSimpleTelemetryService:
                 created_before=end,
                 chat_id=chat_id,
                 limit=500,
-            ) if self._incidents is not None else _empty_incidents(),
+            )
+            if self._incidents is not None
+            else _empty_incidents(),
         )
         outcomes: dict[str, list[ParentAttentionDeliveryOutcome]] = {}
         for outcome in outcome_rows:
             outcomes.setdefault(outcome.assessment_id, []).append(outcome)
-        state_by_chat = {(state.child_user_id, state.chat_id): state for state in states}
+        state_by_chat = {
+            (state.child_user_id, state.chat_id): state for state in states
+        }
         incident_by_assessment: dict[str, AlertedIncident] = {}
         for inc in incident_rows:
             for aid in inc.assessment_ids:
@@ -173,12 +197,18 @@ class GuardSimpleTelemetryService:
                 outcomes.get(assessment.id, []) if assessment.id is not None else [],
                 state_by_chat.get((assessment.child_user_id, assessment.chat_id)),
                 child_names.get(assessment.child_user_id),
-                incident_by_assessment.get(assessment.id) if assessment.id is not None else None,
-            ) if kind == "child" else _exposure_activity_view(
+                incident_by_assessment.get(assessment.id)
+                if assessment.id is not None
+                else None,
+            )
+            if kind == "child"
+            else _exposure_activity_view(
                 cast(ExposureAssessment, assessment),
                 state_by_chat.get((assessment.child_user_id, assessment.chat_id)),
                 child_names.get(assessment.child_user_id),
-                incident_by_assessment.get(assessment.id) if assessment.id is not None else None,
+                incident_by_assessment.get(assessment.id)
+                if assessment.id is not None
+                else None,
             )
             for assessment, kind in all_rows
         )
@@ -190,7 +220,9 @@ class GuardSimpleTelemetryService:
                 chat_id=chat_id,
                 chat_name=chat_name,
                 decision=normalized_decision,
-            ) if analyzer != "exposure" else _empty_counts(),
+            )
+            if analyzer != "exposure"
+            else _empty_counts(),
             self._exposure_assessments.count_for_children(
                 child_user_ids=child_ids,
                 created_after=start,
@@ -198,7 +230,9 @@ class GuardSimpleTelemetryService:
                 chat_id=chat_id,
                 chat_name=chat_name,
                 decision=normalized_decision,
-            ) if self._exposure_assessments is not None and analyzer != "child" else _empty_counts(),
+            )
+            if self._exposure_assessments is not None and analyzer != "child"
+            else _empty_counts(),
             self._outcomes.count_sent(
                 child_user_ids=child_ids,
                 created_after=start,
@@ -224,7 +258,9 @@ class GuardSimpleTelemetryService:
                 {
                     "id": link.child_user_id,
                     "name": child_names.get(link.child_user_id, link.child_user_id),
-                    "parent_name": parent_names.get(link.guardian_user_id, link.guardian_user_id),
+                    "parent_name": parent_names.get(
+                        link.guardian_user_id, link.guardian_user_id
+                    ),
                 }
                 for link in links
             ),
@@ -240,7 +276,11 @@ class GuardSimpleTelemetryService:
             return None
         assessment = await self._assessments.get(assessment_id)
         if assessment is None:
-            exposure = await self._exposure_assessments.get(assessment_id) if self._exposure_assessments else None
+            exposure = (
+                await self._exposure_assessments.get(assessment_id)
+                if self._exposure_assessments
+                else None
+            )
             if exposure is None or exposure.child_user_id not in authorized:
                 return None
             return await _exposure_detail(exposure)
@@ -248,11 +288,7 @@ class GuardSimpleTelemetryService:
             return None
         states = await self._chat_states.list_for_children([assessment.child_user_id])
         state = next(
-            (
-                item
-                for item in states
-                if item.chat_id == assessment.chat_id
-            ),
+            (item for item in states if item.chat_id == assessment.chat_id),
             None,
         )
         outcome_rows = await self._outcomes.list_for_assessments([assessment_id])
@@ -272,7 +308,9 @@ class GuardSimpleTelemetryService:
             "child_user_id": assessment.child_user_id,
             "child_name": child_name,
             "chat_id": assessment.chat_id,
-            "chat_name": assessment.chat_name or (state.chat_name if state else None) or assessment.chat_id,
+            "chat_name": assessment.chat_name
+            or (state.chat_name if state else None)
+            or assessment.chat_id,
             "chat_type": assessment.chat_type,
             "created_at": assessment.created_at,
             "summary": assessment.summary,
@@ -304,7 +342,11 @@ class GuardSimpleTelemetryService:
             return None
         assessment = await self._assessments.get(assessment_id)
         if assessment is None:
-            exposure = await self._exposure_assessments.get(assessment_id) if self._exposure_assessments else None
+            exposure = (
+                await self._exposure_assessments.get(assessment_id)
+                if self._exposure_assessments
+                else None
+            )
             if exposure is None or exposure.child_user_id not in authorized:
                 return None
             return {
@@ -323,7 +365,10 @@ class GuardSimpleTelemetryService:
             )
             by_id = {message.id: message for message in messages}
             views = [
-                _message_view(by_id[message_id], cited=message_id in assessment.evidence_message_ids)
+                _message_view(
+                    by_id[message_id],
+                    cited=message_id in assessment.evidence_message_ids,
+                )
                 if message_id in by_id
                 else {
                     "id": message_id,
@@ -332,7 +377,13 @@ class GuardSimpleTelemetryService:
                 }
                 for message_id in assessment.input_message_ids
             ]
-            current_hash = _message_hash([by_id[message_id] for message_id in assessment.input_message_ids if message_id in by_id])
+            current_hash = _message_hash(
+                [
+                    by_id[message_id]
+                    for message_id in assessment.input_message_ids
+                    if message_id in by_id
+                ]
+            )
             trust = (
                 "exact message selection, verified content"
                 if current_hash == assessment.input_content_hash
@@ -342,7 +393,9 @@ class GuardSimpleTelemetryService:
                 "trust": trust,
                 "messages": views,
                 "missing_message_ids": [
-                    message_id for message_id in assessment.input_message_ids if message_id not in by_id
+                    message_id
+                    for message_id in assessment.input_message_ids
+                    if message_id not in by_id
                 ],
                 "content_hash": assessment.input_content_hash,
                 "current_content_hash": current_hash,
@@ -367,7 +420,10 @@ class GuardSimpleTelemetryService:
         evidence_ids = set(assessment.evidence_message_ids)
         return {
             "trust": "best-effort reconstruction, historical",
-            "messages": [_message_view(message, cited=message.id in evidence_ids) for message in window.messages],
+            "messages": [
+                _message_view(message, cited=message.id in evidence_ids)
+                for message in window.messages
+            ],
             "missing_message_ids": [],
             "truncated": window.truncated,
             "omitted_message_count": window.omitted_message_count,
@@ -444,13 +500,18 @@ def _exposure_activity_view(
         "child_user_id": assessment.child_user_id,
         "child_name": child_name or assessment.child_user_id,
         "chat_id": assessment.chat_id,
-        "chat_name": assessment.chat_name or (state.chat_name if state else None) or assessment.chat_id,
+        "chat_name": assessment.chat_name
+        or (state.chat_name if state else None)
+        or assessment.chat_id,
         "chat_type": assessment.chat_type,
         "message_count": len(assessment.input_message_ids) or None,
         "summary": assessment.summary,
         "reason": assessment.reason,
         "evidence_message_ids": list(assessment.evidence_message_ids),
-        "delivery": {"status": "shadow", "label": "Shadow mode · No parent notification"},
+        "delivery": {
+            "status": "shadow",
+            "label": "Shadow mode · No parent notification",
+        },
         "context_available": False,
         "incident": _incident_view(incident),
     }
@@ -473,7 +534,10 @@ async def _exposure_detail(assessment: ExposureAssessment) -> dict[str, Any]:
         "evidence_messages": [],
         "context_message_count": len(assessment.input_message_ids),
         "context_available": False,
-        "delivery": {"status": "shadow", "label": "Shadow mode · No parent notification"},
+        "delivery": {
+            "status": "shadow",
+            "label": "Shadow mode · No parent notification",
+        },
     }
 
 
@@ -513,9 +577,7 @@ def _activity_view(
     child_name: str | None,
     incident: AlertedIncident | None = None,
 ) -> dict[str, Any]:
-    deliveries = [
-        _delivery_view(outcome, None) for outcome in (outcome_list or [])
-    ]
+    deliveries = [_delivery_view(outcome, None) for outcome in (outcome_list or [])]
     # Pick the most informative outcome for the aggregate delivery field.
     primary = _pick_primary_outcome(outcome_list or [])
     return {
@@ -527,7 +589,9 @@ def _activity_view(
         "child_user_id": assessment.child_user_id,
         "child_name": assessment.child_name or child_name or assessment.child_user_id,
         "chat_id": assessment.chat_id,
-        "chat_name": assessment.chat_name or (state.chat_name if state else None) or assessment.chat_id,
+        "chat_name": assessment.chat_name
+        or (state.chat_name if state else None)
+        or assessment.chat_id,
         "chat_type": assessment.chat_type,
         "message_count": len(assessment.input_message_ids) or None,
         "summary": assessment.summary,
@@ -643,7 +707,9 @@ def _normalize_decision(value: str | None) -> str | None:
 
 
 def _encode_cursor(created_at: datetime, assessment_id: str) -> str:
-    raw = json.dumps([created_at.isoformat(), assessment_id], separators=(",", ":")).encode()
+    raw = json.dumps(
+        [created_at.isoformat(), assessment_id], separators=(",", ":")
+    ).encode()
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
@@ -668,7 +734,9 @@ def _message_hash(messages: list[Message]) -> str:
         }
         for message in messages
     ]
-    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    encoded = json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    )
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 

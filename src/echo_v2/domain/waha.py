@@ -389,7 +389,7 @@ def parse_worker_token(token: str) -> tuple[str, str] | None:
     """Split a worker token into ``(worker_id, secret)`` or ``None``."""
     if not token.startswith(_WORKER_TOKEN_PREFIX):
         return None
-    remainder = token[len(_WORKER_TOKEN_PREFIX):]
+    remainder = token[len(_WORKER_TOKEN_PREFIX) :]
     worker_id, separator, secret = remainder.partition("_")
     if not separator or not worker_id or not secret:
         return None

@@ -264,9 +264,15 @@ class GuardReportingService:
             total_exposure_detections=sum(row.exposure_detections for row in rows),
             total_security_alerts_sent=sum(row.security_alerts_sent for row in rows),
             total_exposure_alerts_sent=sum(row.exposure_alerts_sent for row in rows),
-            protected_days=sum(1 for row in rows if row.coverage_status == CoverageStatus.PROTECTED),
-            attention_days=sum(1 for row in rows if row.coverage_status == CoverageStatus.ATTENTION),
-            incomplete_days=sum(1 for row in rows if row.coverage_status == CoverageStatus.INCOMPLETE),
+            protected_days=sum(
+                1 for row in rows if row.coverage_status == CoverageStatus.PROTECTED
+            ),
+            attention_days=sum(
+                1 for row in rows if row.coverage_status == CoverageStatus.ATTENTION
+            ),
+            incomplete_days=sum(
+                1 for row in rows if row.coverage_status == CoverageStatus.INCOMPLETE
+            ),
             coverage_health_pct=(healthy / total * 100.0) if total else 0.0,
         )
 
@@ -336,8 +342,10 @@ class GuardReportingService:
                 guard_assessments=point.guard_assessments + row.guard_assessments,
                 security_detections=point.security_detections + row.security_detections,
                 exposure_detections=point.exposure_detections + row.exposure_detections,
-                security_alerts_sent=point.security_alerts_sent + row.security_alerts_sent,
-                exposure_alerts_sent=point.exposure_alerts_sent + row.exposure_alerts_sent,
+                security_alerts_sent=point.security_alerts_sent
+                + row.security_alerts_sent,
+                exposure_alerts_sent=point.exposure_alerts_sent
+                + row.exposure_alerts_sent,
             )
         return [by_date[d] for d in sorted(by_date)]
 
@@ -562,15 +570,11 @@ class GuardReportingService:
         )
 
         # Alert delivery counts
-        security_alerts_sent = sum(
-            1 for o in security_outcomes if o.status == "sent"
+        security_alerts_sent = sum(1 for o in security_outcomes if o.status == "sent")
+        exposure_alerts_sent = sum(1 for o in exposure_outcomes if o.status == "sent")
+        alerts_failed = sum(1 for o in security_outcomes if o.status == "failed") + sum(
+            1 for o in exposure_outcomes if o.status == "failed"
         )
-        exposure_alerts_sent = sum(
-            1 for o in exposure_outcomes if o.status == "sent"
-        )
-        alerts_failed = sum(
-            1 for o in security_outcomes if o.status == "failed"
-        ) + sum(1 for o in exposure_outcomes if o.status == "failed")
 
         # Pipeline failures
         analysis_failures = sum(

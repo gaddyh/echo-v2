@@ -131,7 +131,9 @@ async def test_stale_heartbeat_unavailable(
     # No heartbeat for 120s (timeout is 90s).
     async with session_factory() as db:
         await db.execute(
-            text("UPDATE waha_workers SET last_seen_at = now() - interval '120 seconds'")
+            text(
+                "UPDATE waha_workers SET last_seen_at = now() - interval '120 seconds'"
+            )
         )
         await db.commit()
 
@@ -139,9 +141,9 @@ async def test_stale_heartbeat_unavailable(
     assert worker.health == "ok"
     assert worker.available is False
     # A larger timeout window still considers it fresh.
-    assert (
-        await registry.list_workers(heartbeat_timeout_seconds=300)
-    )[0].available is True
+    assert (await registry.list_workers(heartbeat_timeout_seconds=300))[
+        0
+    ].available is True
 
 
 async def test_degraded_health_unavailable_despite_fresh_heartbeat(
@@ -185,9 +187,7 @@ async def test_clock_skew_reported_heartbeat_not_authoritative(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     # Worker clock is a day ahead — availability must not be affected.
-    await registry.register(
-        _registration(reported_heartbeat=NOW + timedelta(days=1))
-    )
+    await registry.register(_registration(reported_heartbeat=NOW + timedelta(days=1)))
     assert (await registry.list_workers())[0].available is True
     assert (await registry.list_workers())[0].reported_heartbeat == NOW + timedelta(
         days=1
@@ -195,12 +195,12 @@ async def test_clock_skew_reported_heartbeat_not_authoritative(
 
     # Worker clock a day behind — also irrelevant once Echo stops receiving
     # heartbeats.
-    await registry.register(
-        _registration(reported_heartbeat=NOW - timedelta(days=1))
-    )
+    await registry.register(_registration(reported_heartbeat=NOW - timedelta(days=1)))
     async with session_factory() as db:
         await db.execute(
-            text("UPDATE waha_workers SET last_seen_at = now() - interval '120 seconds'")
+            text(
+                "UPDATE waha_workers SET last_seen_at = now() - interval '120 seconds'"
+            )
         )
         await db.commit()
     worker = (await registry.list_workers())[0]
@@ -232,9 +232,7 @@ async def test_heartbeat_timeout_is_configurable(
 async def test_management_registration_issues_token_once(
     registry: PostgresWahaWorkerRegistry,
 ) -> None:
-    first = await registry.register(
-        _registration(management_protocol=1)
-    )
+    first = await registry.register(_registration(management_protocol=1))
     assert first.first is True
     assert first.issued_worker_token is not None
     token = first.issued_worker_token
@@ -245,9 +243,7 @@ async def test_management_registration_issues_token_once(
     assert plain.issued_worker_token is None
 
     # Re-registration with management support does not re-issue (idempotent).
-    again = await registry.register(
-        _registration(management_protocol=1)
-    )
+    again = await registry.register(_registration(management_protocol=1))
     assert again.first is False
     assert again.issued_worker_token is None
 
@@ -262,13 +258,12 @@ async def test_management_registration_issues_token_once(
 async def test_verify_worker_token_round_trip(
     registry: PostgresWahaWorkerRegistry,
 ) -> None:
-    result = await registry.register(
-        _registration(management_protocol=1)
-    )
+    result = await registry.register(_registration(management_protocol=1))
     assert result.issued_worker_token is not None
-    assert await registry.verify_worker_token(
-        f"Bearer {result.issued_worker_token}"
-    ) == "waha-01-8e3dfc4bab32"
+    assert (
+        await registry.verify_worker_token(f"Bearer {result.issued_worker_token}")
+        == "waha-01-8e3dfc4bab32"
+    )
     # Wrong / malformed / foreign tokens fail closed.
     assert await registry.verify_worker_token("Bearer wt_nope_nope") is None
     assert await registry.verify_worker_token("Bearer garbage") is None

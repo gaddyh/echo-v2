@@ -99,7 +99,9 @@ def _to_domain(row: AiUsageEventRow) -> AiUsageEvent:
         total_tokens=row.total_tokens,
         usage_details=dict(row.usage_details or {}),
         estimated_cost_usd=(
-            Decimal(row.estimated_cost_usd) if row.estimated_cost_usd is not None else None
+            Decimal(row.estimated_cost_usd)
+            if row.estimated_cost_usd is not None
+            else None
         ),
         price_version=row.price_version,
         provider_request_id=row.provider_request_id,

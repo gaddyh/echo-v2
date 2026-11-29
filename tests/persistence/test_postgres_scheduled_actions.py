@@ -66,13 +66,19 @@ async def test_get_returns_none_for_missing(scheduled_actions_repo):
     assert await scheduled_actions_repo.get(str(uuid.uuid4())) is None
 
 
-async def test_list_pending_sorted_by_execute_at(scheduled_actions_repo, session_factory):
+async def test_list_pending_sorted_by_execute_at(
+    scheduled_actions_repo, session_factory
+):
     user_id = await insert_user(session_factory)
     await scheduled_actions_repo.save(
-        _make_action(user_id, id=_A2, execute_at=datetime(2026, 9, 5, 10, tzinfo=timezone.utc))
+        _make_action(
+            user_id, id=_A2, execute_at=datetime(2026, 9, 5, 10, tzinfo=timezone.utc)
+        )
     )
     await scheduled_actions_repo.save(
-        _make_action(user_id, id=_A1, execute_at=datetime(2026, 9, 5, 8, tzinfo=timezone.utc))
+        _make_action(
+            user_id, id=_A1, execute_at=datetime(2026, 9, 5, 8, tzinfo=timezone.utc)
+        )
     )
     await scheduled_actions_repo.save(
         _make_action(user_id, id=_A3, status=ScheduledActionStatus.SUCCEEDED)
@@ -85,10 +91,14 @@ async def test_claim_due_returns_oldest_due(scheduled_actions_repo, session_fact
     user_id = await insert_user(session_factory)
     now = datetime(2026, 9, 5, 9, tzinfo=timezone.utc)
     await scheduled_actions_repo.save(
-        _make_action(user_id, id=_A1, execute_at=datetime(2026, 9, 5, 8, tzinfo=timezone.utc))
+        _make_action(
+            user_id, id=_A1, execute_at=datetime(2026, 9, 5, 8, tzinfo=timezone.utc)
+        )
     )
     await scheduled_actions_repo.save(
-        _make_action(user_id, id=_A2, execute_at=datetime(2026, 9, 5, 10, tzinfo=timezone.utc))
+        _make_action(
+            user_id, id=_A2, execute_at=datetime(2026, 9, 5, 10, tzinfo=timezone.utc)
+        )
     )
     claimed = await scheduled_actions_repo.claim_due(now)
     assert claimed is not None
@@ -97,7 +107,9 @@ async def test_claim_due_returns_oldest_due(scheduled_actions_repo, session_fact
     assert claimed.claimed_at is not None
 
 
-async def test_claim_due_returns_none_when_nothing_due(scheduled_actions_repo, session_factory):
+async def test_claim_due_returns_none_when_nothing_due(
+    scheduled_actions_repo, session_factory
+):
     user_id = await insert_user(session_factory)
     now = datetime(2026, 9, 5, 8, tzinfo=timezone.utc)
     await scheduled_actions_repo.save(
@@ -149,7 +161,9 @@ async def test_mark_indeterminate(scheduled_actions_repo, session_factory):
     assert action.error == "timeout"
 
 
-async def test_mark_terminal_ignores_non_in_progress(scheduled_actions_repo, session_factory):
+async def test_mark_terminal_ignores_non_in_progress(
+    scheduled_actions_repo, session_factory
+):
     """Late terminal writes to PENDING (recovered) actions are no-ops."""
     user_id = await insert_user(session_factory)
     await scheduled_actions_repo.save(_make_action(user_id))  # PENDING
@@ -173,7 +187,9 @@ async def test_cancel_wrong_user_returns_false(scheduled_actions_repo, session_f
     assert await scheduled_actions_repo.cancel(_ACT1, other_user) is False
 
 
-async def test_cancel_non_pending_returns_false(scheduled_actions_repo, session_factory):
+async def test_cancel_non_pending_returns_false(
+    scheduled_actions_repo, session_factory
+):
     user_id = await insert_user(session_factory)
     await scheduled_actions_repo.save(
         _make_action(user_id, status=ScheduledActionStatus.IN_PROGRESS)
@@ -181,12 +197,16 @@ async def test_cancel_non_pending_returns_false(scheduled_actions_repo, session_
     assert await scheduled_actions_repo.cancel(_ACT1, user_id) is False
 
 
-async def test_recover_stale_resets_old_in_progress(scheduled_actions_repo, session_factory):
+async def test_recover_stale_resets_old_in_progress(
+    scheduled_actions_repo, session_factory
+):
     user_id = await insert_user(session_factory)
     now = datetime(2026, 9, 5, 12, tzinfo=timezone.utc)
     old_claim = now - timedelta(seconds=600)
     await scheduled_actions_repo.save(
-        _make_action(user_id, status=ScheduledActionStatus.IN_PROGRESS, claimed_at=old_claim)
+        _make_action(
+            user_id, status=ScheduledActionStatus.IN_PROGRESS, claimed_at=old_claim
+        )
     )
     await scheduled_actions_repo.save(
         _make_action(
@@ -198,9 +218,13 @@ async def test_recover_stale_resets_old_in_progress(scheduled_actions_repo, sess
     )
     recovered = await scheduled_actions_repo.recover_stale(now, lease_seconds=300)
     assert recovered == 1
-    assert (await scheduled_actions_repo.get(_ACT1)).status is ScheduledActionStatus.PENDING
+    assert (
+        await scheduled_actions_repo.get(_ACT1)
+    ).status is ScheduledActionStatus.PENDING
     assert (await scheduled_actions_repo.get(_ACT1)).claimed_at is None
-    assert (await scheduled_actions_repo.get(_ACT2)).status is ScheduledActionStatus.IN_PROGRESS
+    assert (
+        await scheduled_actions_repo.get(_ACT2)
+    ).status is ScheduledActionStatus.IN_PROGRESS
 
 
 async def test_save_upserts_on_conflict(scheduled_actions_repo, session_factory):
@@ -209,6 +233,9 @@ async def test_save_upserts_on_conflict(scheduled_actions_repo, session_factory)
     await scheduled_actions_repo.save(action)
     # Save again with updated status.
     from dataclasses import replace
-    await scheduled_actions_repo.save(replace(action, status=ScheduledActionStatus.SUCCEEDED))
+
+    await scheduled_actions_repo.save(
+        replace(action, status=ScheduledActionStatus.SUCCEEDED)
+    )
     fetched = await scheduled_actions_repo.get(_ACT1)
     assert fetched.status is ScheduledActionStatus.SUCCEEDED

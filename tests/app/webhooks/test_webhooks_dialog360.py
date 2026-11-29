@@ -30,43 +30,57 @@ def _text_payload(
     from_phone: str = "972500000001",
 ) -> dict:
     return {
-        "entry": [{
-            "changes": [{
-                "value": {
-                    "messages": [{
-                        "id": msg_id,
-                        "from": from_phone,
-                        "type": "text",
-                        "text": {"body": body},
-                        "timestamp": "1700000000",
-                    }],
-                    "contacts": [
-                        {"profile": {"name": "Test"}, "wa_id": from_phone}
-                    ],
-                }
-            }]
-        }]
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "messages": [
+                                {
+                                    "id": msg_id,
+                                    "from": from_phone,
+                                    "type": "text",
+                                    "text": {"body": body},
+                                    "timestamp": "1700000000",
+                                }
+                            ],
+                            "contacts": [
+                                {"profile": {"name": "Test"}, "wa_id": from_phone}
+                            ],
+                        }
+                    }
+                ]
+            }
+        ]
     }
 
 
 def _contact_payload(msg_id: str = "wamid.CONTACT1") -> dict:
     return {
-        "entry": [{
-            "changes": [{
-                "value": {
-                    "messages": [{
-                        "id": msg_id,
-                        "from": "972500000001",
-                        "type": "contacts",
-                        "contacts": [{
-                            "name": {"formatted_name": "Dana"},
-                            "phones": [{"wa_id": "972526610653"}],
-                        }],
-                    }],
-                    "contacts": [{"wa_id": "972500000001"}],
-                }
-            }]
-        }]
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "messages": [
+                                {
+                                    "id": msg_id,
+                                    "from": "972500000001",
+                                    "type": "contacts",
+                                    "contacts": [
+                                        {
+                                            "name": {"formatted_name": "Dana"},
+                                            "phones": [{"wa_id": "972526610653"}],
+                                        }
+                                    ],
+                                }
+                            ],
+                            "contacts": [{"wa_id": "972500000001"}],
+                        }
+                    }
+                ]
+            }
+        ]
     }
 
 
@@ -120,7 +134,9 @@ def test_text_message_dispatched(client):
 
 def test_contact_message_dispatched(client):
     c, flow = client
-    resp = c.post("/webhooks/bot/dialog360", json=_contact_payload(), headers=AUTH_HEADER)
+    resp = c.post(
+        "/webhooks/bot/dialog360", json=_contact_payload(), headers=AUTH_HEADER
+    )
     assert resp.status_code == 200
     assert resp.json()["status"] == "received"
     assert len(flow.handled) == 1
@@ -144,13 +160,17 @@ def test_duplicate_message_deduplicated(client):
 def test_status_update_ignored(client):
     c, flow = client
     payload = {
-        "entry": [{
-            "changes": [{
-                "value": {
-                    "statuses": [{"id": "wamid.S1", "status": "delivered"}],
-                }
-            }]
-        }]
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "statuses": [{"id": "wamid.S1", "status": "delivered"}],
+                        }
+                    }
+                ]
+            }
+        ]
     }
     resp = c.post("/webhooks/bot/dialog360", json=payload, headers=AUTH_HEADER)
     assert resp.status_code == 200
@@ -313,7 +333,9 @@ def test_feedback_handler_intercepts_dispatch():
         )
     )
     with TestClient(app) as c:
-        resp = c.post("/webhooks/bot/dialog360", json=_text_payload(), headers=AUTH_HEADER)
+        resp = c.post(
+            "/webhooks/bot/dialog360", json=_text_payload(), headers=AUTH_HEADER
+        )
         assert resp.status_code == 200
         assert resp.json()["status"] == "received"
         assert len(feedback.handled) == 1
@@ -333,7 +355,9 @@ def test_feedback_handler_does_not_intercept_when_not_handled():
         )
     )
     with TestClient(app) as c:
-        resp = c.post("/webhooks/bot/dialog360", json=_text_payload(), headers=AUTH_HEADER)
+        resp = c.post(
+            "/webhooks/bot/dialog360", json=_text_payload(), headers=AUTH_HEADER
+        )
         assert resp.status_code == 200
         assert resp.json()["status"] == "received"
         assert len(feedback.handled) == 1

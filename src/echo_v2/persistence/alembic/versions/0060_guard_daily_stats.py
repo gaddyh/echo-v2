@@ -40,38 +40,77 @@ def upgrade() -> None:
         sa.Column("local_date", sa.Date(), nullable=False),
         sa.Column("timezone", sa.Text(), nullable=False),
         # Message counts
-        sa.Column("messages_received", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column(
+            "messages_received", sa.Integer(), nullable=False, server_default="0"
+        ),
         sa.Column("private_messages", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("group_messages", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column("active_private_chats", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column("active_group_chats", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column(
+            "active_private_chats", sa.Integer(), nullable=False, server_default="0"
+        ),
+        sa.Column(
+            "active_group_chats", sa.Integer(), nullable=False, server_default="0"
+        ),
         # Media received counts
         sa.Column("images_received", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("videos_received", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("audio_received", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("links_received", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column("documents_received", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column(
+            "documents_received", sa.Integer(), nullable=False, server_default="0"
+        ),
         # Media enriched counts
         sa.Column("images_enriched", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("videos_enriched", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("audio_enriched", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("links_enriched", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column("documents_enriched", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column(
+            "documents_enriched", sa.Integer(), nullable=False, server_default="0"
+        ),
         # Assessment + detection counts
-        sa.Column("guard_assessments", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column("security_detections", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column("exposure_detections", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column(
+            "guard_assessments", sa.Integer(), nullable=False, server_default="0"
+        ),
+        sa.Column(
+            "security_detections", sa.Integer(), nullable=False, server_default="0"
+        ),
+        sa.Column(
+            "exposure_detections", sa.Integer(), nullable=False, server_default="0"
+        ),
         # Alert delivery counts
-        sa.Column("security_alerts_sent", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column("exposure_alerts_sent", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column(
+            "security_alerts_sent", sa.Integer(), nullable=False, server_default="0"
+        ),
+        sa.Column(
+            "exposure_alerts_sent", sa.Integer(), nullable=False, server_default="0"
+        ),
         sa.Column("alerts_failed", sa.Integer(), nullable=False, server_default="0"),
         # Failure counts
-        sa.Column("analysis_failures", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column("media_enrichment_failures", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column(
+            "analysis_failures", sa.Integer(), nullable=False, server_default="0"
+        ),
+        sa.Column(
+            "media_enrichment_failures",
+            sa.Integer(),
+            nullable=False,
+            server_default="0",
+        ),
         # Coverage
-        sa.Column("coverage_health", sa.Boolean(), nullable=False, server_default=sa.text("true")),
-        sa.Column("security_attention", sa.Boolean(), nullable=False, server_default=sa.text("false")),
-        sa.Column("coverage_status", sa.Text(), nullable=False, server_default="protected"),
+        sa.Column(
+            "coverage_health",
+            sa.Boolean(),
+            nullable=False,
+            server_default=sa.text("true"),
+        ),
+        sa.Column(
+            "security_attention",
+            sa.Boolean(),
+            nullable=False,
+            server_default=sa.text("false"),
+        ),
+        sa.Column(
+            "coverage_status", sa.Text(), nullable=False, server_default="protected"
+        ),
         sa.Column("connection_seconds", sa.Integer(), nullable=True),
         sa.Column(
             "updated_at",
@@ -102,6 +141,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_index("ix_guard_daily_stats_coverage_status", table_name="guard_daily_stats")
+    op.drop_index(
+        "ix_guard_daily_stats_coverage_status", table_name="guard_daily_stats"
+    )
     op.drop_index("ix_guard_daily_stats_local_date", table_name="guard_daily_stats")
     op.drop_table("guard_daily_stats")

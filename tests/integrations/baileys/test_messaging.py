@@ -28,9 +28,7 @@ async def test_send_message_delegates_provider_connection_id() -> None:
     )
 
     assert result == "baileys-msg-1"
-    assert client.calls == [
-        ("connection-1", "15551234567@s.whatsapp.net", "hello")
-    ]
+    assert client.calls == [("connection-1", "15551234567@s.whatsapp.net", "hello")]
 
 
 async def test_send_message_translates_green_phone_jid() -> None:
@@ -43,6 +41,4 @@ async def test_send_message_translates_green_phone_jid() -> None:
         "hello",
     )
 
-    assert client.calls == [
-        ("connection-1", "15551234567@s.whatsapp.net", "hello")
-    ]
+    assert client.calls == [("connection-1", "15551234567@s.whatsapp.net", "hello")]

@@ -343,13 +343,14 @@ class PostgresWaitingForMeActionRepository:
                 sel_stmt = select(WaitingForMeActiveRow).where(
                     WaitingForMeActiveRow.id == active_id,
                 )
-                active = (
-                    await session.execute(sel_stmt)
-                ).scalar_one_or_none()
+                active = (await session.execute(sel_stmt)).scalar_one_or_none()
                 if active is None:
                     await session.rollback()
                     return ActionCommandResult(outcome=HandlingOutcome.NOT_FOUND)
-                if str(active.user_id) != user_id or active.target_version != target_version:
+                if (
+                    str(active.user_id) != user_id
+                    or active.target_version != target_version
+                ):
                     await session.rollback()
                     return ActionCommandResult(outcome=HandlingOutcome.STALE)
 

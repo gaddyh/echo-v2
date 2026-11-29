@@ -16,8 +16,12 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("waitlist_signups", sa.Column("children_count", sa.Text(), nullable=True))
-    op.add_column("waitlist_signups", sa.Column("children_ages", sa.Text(), nullable=True))
+    op.add_column(
+        "waitlist_signups", sa.Column("children_count", sa.Text(), nullable=True)
+    )
+    op.add_column(
+        "waitlist_signups", sa.Column("children_ages", sa.Text(), nullable=True)
+    )
 
 
 def downgrade() -> None:

@@ -102,6 +102,7 @@ async def _setup_chat_with_active(
 def _make_user_provider(users):
     async def provider():
         return users
+
     return provider
 
 
@@ -179,7 +180,9 @@ async def test_digest_sent_when_in_window_and_has_active():
         message_repo=message_repo,
         contact_repo=contact_repo,
         bot=bot,
-        user_provider=_make_user_provider([(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]),
+        user_provider=_make_user_provider(
+            [(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]
+        ),
     )
     sent = await worker.run_once(now_utc=NOW)
     assert sent == 1
@@ -194,6 +197,7 @@ async def test_digest_sent_when_in_window_and_has_active():
     digest = await digest_repo.get(user_id=USER_ID, local_date=date(2026, 9, 12))
     assert digest is not None
     from echo_v2.domain.digest import DailyDigestStatus
+
     assert digest.status == DailyDigestStatus.SENT
     assert digest.item_count == 1
 
@@ -213,7 +217,9 @@ async def test_digest_empty_when_no_active():
         message_repo=message_repo,
         contact_repo=contact_repo,
         bot=bot,
-        user_provider=_make_user_provider([(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]),
+        user_provider=_make_user_provider(
+            [(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]
+        ),
     )
     sent = await worker.run_once(now_utc=NOW)
     assert sent == 0
@@ -223,6 +229,7 @@ async def test_digest_empty_when_no_active():
     digest = await digest_repo.get(user_id=USER_ID, local_date=date(2026, 9, 12))
     assert digest is not None
     from echo_v2.domain.digest import DailyDigestStatus
+
     assert digest.status == DailyDigestStatus.EMPTY
 
 
@@ -246,7 +253,9 @@ async def test_digest_skipped_when_already_sent_today():
         message_repo=message_repo,
         contact_repo=contact_repo,
         bot=bot,
-        user_provider=_make_user_provider([(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]),
+        user_provider=_make_user_provider(
+            [(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]
+        ),
     )
     sent = await worker.run_once(now_utc=NOW)
     assert sent == 0
@@ -274,7 +283,9 @@ async def test_digest_skipped_when_outside_window():
         message_repo=message_repo,
         contact_repo=contact_repo,
         bot=bot,
-        user_provider=_make_user_provider([(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]),
+        user_provider=_make_user_provider(
+            [(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]
+        ),
     )
 
     sent = await worker.run_once(now_utc=noon_utc)
@@ -304,12 +315,15 @@ async def test_digest_indeterminate_on_send_error():
         message_repo=message_repo,
         contact_repo=contact_repo,
         bot=bot,
-        user_provider=_make_user_provider([(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]),
+        user_provider=_make_user_provider(
+            [(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]
+        ),
     )
     sent = await worker.run_once(now_utc=NOW)
     assert sent == 0
 
     from echo_v2.domain.digest import DailyDigestStatus
+
     digest = await digest_repo.get(user_id=USER_ID, local_date=date(2026, 9, 12))
     assert digest is not None
     assert digest.status == DailyDigestStatus.INDETERMINATE
@@ -333,12 +347,15 @@ async def test_digest_failed_on_permanent_error():
         message_repo=message_repo,
         contact_repo=contact_repo,
         bot=bot,
-        user_provider=_make_user_provider([(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]),
+        user_provider=_make_user_provider(
+            [(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]
+        ),
     )
     sent = await worker.run_once(now_utc=NOW)
     assert sent == 0
 
     from echo_v2.domain.digest import DailyDigestStatus
+
     digest = await digest_repo.get(user_id=USER_ID, local_date=date(2026, 9, 12))
     assert digest is not None
     assert digest.status == DailyDigestStatus.FAILED
@@ -371,12 +388,15 @@ async def test_stale_active_excluded_from_digest():
         message_repo=message_repo,
         contact_repo=contact_repo,
         bot=bot,
-        user_provider=_make_user_provider([(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]),
+        user_provider=_make_user_provider(
+            [(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]
+        ),
     )
     sent = await worker.run_once(now_utc=NOW)
     assert sent == 0  # no current active → empty
 
     from echo_v2.domain.digest import DailyDigestStatus
+
     digest = await digest_repo.get(user_id=USER_ID, local_date=date(2026, 9, 12))
     assert digest is not None
     assert digest.status == DailyDigestStatus.EMPTY
@@ -415,10 +435,15 @@ async def test_run_once_continues_on_user_error():
     contact_repo = InMemoryContactRepository()
     bot = FakeBot()
 
-    await _setup_chat_with_active(chat_state_repo, active_repo, chat_id="972509999999@c.us")
+    await _setup_chat_with_active(
+        chat_state_repo, active_repo, chat_id="972509999999@c.us"
+    )
 
     async def user_provider():
-        return [("bad-user", "bad-phone", "Asia/Jerusalem", None), (USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]
+        return [
+            ("bad-user", "bad-phone", "Asia/Jerusalem", None),
+            (USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי"),
+        ]
 
     worker = _make_worker(
         digest_repo=digest_repo,
@@ -476,7 +501,9 @@ async def test_digest_excludes_acknowledged_items():
     await _setup_chat_with_active(chat_state_repo, active_repo)
     # Acknowledge the item.
     await active_repo.acknowledge(
-        user_id=USER_ID, chat_id="972508765432@c.us", acknowledged_at=NOW,
+        user_id=USER_ID,
+        chat_id="972508765432@c.us",
+        acknowledged_at=NOW,
     )
 
     worker = _make_worker(
@@ -486,7 +513,9 @@ async def test_digest_excludes_acknowledged_items():
         message_repo=message_repo,
         contact_repo=contact_repo,
         bot=bot,
-        user_provider=_make_user_provider([(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]),
+        user_provider=_make_user_provider(
+            [(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]
+        ),
     )
     sent = await worker.run_once(now_utc=NOW)
     assert sent == 0  # no items → no digest sent
@@ -506,7 +535,9 @@ async def test_digest_excludes_snoozed_items():
     await _setup_chat_with_active(chat_state_repo, active_repo)
     future = datetime.now(timezone.utc) + timedelta(hours=10)
     await active_repo.snooze(
-        user_id=USER_ID, chat_id="972508765432@c.us", snoozed_until=future,
+        user_id=USER_ID,
+        chat_id="972508765432@c.us",
+        snoozed_until=future,
     )
 
     worker = _make_worker(
@@ -516,7 +547,9 @@ async def test_digest_excludes_snoozed_items():
         message_repo=message_repo,
         contact_repo=contact_repo,
         bot=bot,
-        user_provider=_make_user_provider([(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]),
+        user_provider=_make_user_provider(
+            [(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]
+        ),
     )
     sent = await worker.run_once(now_utc=datetime.now(timezone.utc))
     assert sent == 0
@@ -544,7 +577,9 @@ async def test_digest_excludes_muted_chats():
         message_repo=message_repo,
         contact_repo=contact_repo,
         bot=bot,
-        user_provider=_make_user_provider([(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]),
+        user_provider=_make_user_provider(
+            [(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]
+        ),
         mute_repo=mute_repo,
     )
     sent = await worker.run_once(now_utc=NOW)
@@ -576,7 +611,9 @@ async def test_digest_run_once_exception_continues():
         message_repo=message_repo,
         contact_repo=contact_repo,
         bot=bot,
-        user_provider=_make_user_provider([("bad-user", USER_PHONE, "Asia/Jerusalem", "גדי")]),
+        user_provider=_make_user_provider(
+            [("bad-user", USER_PHONE, "Asia/Jerusalem", "גדי")]
+        ),
     )
     sent = await worker.run_once(now_utc=NOW)
     assert sent == 0
@@ -601,7 +638,9 @@ async def test_digest_unexpected_error_marks_failed():
         message_repo=message_repo,
         contact_repo=contact_repo,
         bot=bot,
-        user_provider=_make_user_provider([(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]),
+        user_provider=_make_user_provider(
+            [(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]
+        ),
     )
     sent = await worker.run_once(now_utc=NOW)
     assert sent == 0
@@ -629,10 +668,12 @@ async def test_digest_run_once_continues_on_user_exception():
         message_repo=message_repo,
         contact_repo=contact_repo,
         bot=bot,
-        user_provider=_make_user_provider([
-            ("user-bad", USER_PHONE, "Invalid/Zone", "בדיקה"),
-            (USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי"),
-        ]),
+        user_provider=_make_user_provider(
+            [
+                ("user-bad", USER_PHONE, "Invalid/Zone", "בדיקה"),
+                (USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי"),
+            ]
+        ),
     )
     sent = await worker.run_once(now_utc=NOW)
     # user-bad raises, user-1 succeeds.
@@ -660,7 +701,9 @@ async def test_digest_uses_query_service_when_provided():
         message_repo=message_repo,
         contact_repo=contact_repo,
         bot=bot,
-        user_provider=_make_user_provider([(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]),
+        user_provider=_make_user_provider(
+            [(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]
+        ),
         mute_repo=mute_repo,
     )
     sent = await worker.run_once(now_utc=NOW)
@@ -698,7 +741,9 @@ async def test_digest_token_issue_failure_still_sends():
         message_repo=message_repo,
         contact_repo=contact_repo,
         bot=bot,
-        user_provider=_make_user_provider([(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]),
+        user_provider=_make_user_provider(
+            [(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]
+        ),
         token_service=token_service,
     )
     sent = await worker.run_once(now_utc=NOW)
@@ -731,7 +776,9 @@ async def test_digest_with_token_service_sends_url_suffix():
         message_repo=message_repo,
         contact_repo=contact_repo,
         bot=bot,
-        user_provider=_make_user_provider([(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]),
+        user_provider=_make_user_provider(
+            [(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]
+        ),
         token_service=token_service,
     )
     sent = await worker.run_once(now_utc=NOW)
@@ -757,7 +804,9 @@ async def test_digest_no_first_name_uses_fallback():
         message_repo=message_repo,
         contact_repo=contact_repo,
         bot=bot,
-        user_provider=_make_user_provider([(USER_ID, USER_PHONE, "Asia/Jerusalem", None)]),
+        user_provider=_make_user_provider(
+            [(USER_ID, USER_PHONE, "Asia/Jerusalem", None)]
+        ),
     )
     sent = await worker.run_once(now_utc=NOW)
     assert sent == 1
@@ -1000,7 +1049,9 @@ async def test_send_digest_for_user_token_service_raises():
 
 
 @patch.object(DigestWorker, "run_once", new_callable=AsyncMock)
-async def test_run_loop_continues_on_run_once_exception(mock_run_once: AsyncMock) -> None:
+async def test_run_loop_continues_on_run_once_exception(
+    mock_run_once: AsyncMock,
+) -> None:
     """When run_once raises an exception, loop continues (sleep then run_once again)."""
     mock_run_once.side_effect = ValueError("boom")
 
@@ -1112,7 +1163,9 @@ async def test_run_once_propagates_cancelled_error():
         message_repo=message_repo,
         contact_repo=contact_repo,
         bot=bot,
-        user_provider=_make_user_provider([(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]),
+        user_provider=_make_user_provider(
+            [(USER_ID, USER_PHONE, "Asia/Jerusalem", "גדי")]
+        ),
     )
 
     with (

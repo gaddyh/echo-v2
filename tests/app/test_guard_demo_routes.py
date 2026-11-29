@@ -43,16 +43,31 @@ class FakeLiveCompare:
     def __init__(self) -> None:
         now = datetime.now(timezone.utc)
         self.run = GuardEvalRun(
-            id="run-1", scenario_id=EXPECTED_HEBREW_SCENARIOS[0], requester_key="key",
-            request_id="request", gold_version="5", gold_label="gold",
-            status=GuardEvalRunStatus.COMPLETED, model="model", prompt_version="prompt",
-            analyzer_version="analyzer", taxonomy_version="v1", created_at=now,
+            id="run-1",
+            scenario_id=EXPECTED_HEBREW_SCENARIOS[0],
+            requester_key="key",
+            request_id="request",
+            gold_version="5",
+            gold_label="gold",
+            status=GuardEvalRunStatus.COMPLETED,
+            model="model",
+            prompt_version="prompt",
+            analyzer_version="analyzer",
+            taxonomy_version="v1",
+            created_at=now,
         )
         self.snapshot = GuardEvalSnapshot(
-            id="snapshot-1", run_id="run-1", scenario_id=self.run.scenario_id,
-            ordinal=0, after_message_id="m2", expected={"decision": "none"},
-            actual={"decision": "watch"}, diff={"difference": True, "failure": True},
-            has_difference=True, failure=True, created_at=now,
+            id="snapshot-1",
+            run_id="run-1",
+            scenario_id=self.run.scenario_id,
+            ordinal=0,
+            after_message_id="m2",
+            expected={"decision": "none"},
+            actual={"decision": "watch"},
+            diff={"difference": True, "failure": True},
+            has_difference=True,
+            failure=True,
+            created_at=now,
         )
         self.judgment = None
 
@@ -60,16 +75,22 @@ class FakeLiveCompare:
         return (self.run,)
 
     async def get(self, run_id):
-        return GuardEvalRunBundle(self.run, (self.snapshot,), (self.judgment,) if self.judgment else ())
+        return GuardEvalRunBundle(
+            self.run, (self.snapshot,), (self.judgment,) if self.judgment else ()
+        )
 
     async def start(self, **kwargs):
         return GuardEvalAdmission(run=self.run, allowed=True)
 
     async def set_judgment(self, **kwargs):
         self.judgment = GuardEvalJudgment(
-            snapshot_id=kwargs["snapshot_id"], reviewer_key=kwargs["reviewer_key"],
-            label=kwargs["label"], note=kwargs["note"], reason=kwargs["reason"],
-            created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc),
+            snapshot_id=kwargs["snapshot_id"],
+            reviewer_key=kwargs["reviewer_key"],
+            label=kwargs["label"],
+            note=kwargs["note"],
+            reason=kwargs["reason"],
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc),
         )
         return self.judgment
 
@@ -165,7 +186,9 @@ async def test_hebrew_demo_data_uses_hebrew_fixture() -> None:
     payload = response.json()
     assert payload["version"] == 5
     assert payload["kind"] == "echo_guard_demo_gold_set"
-    assert [scenario["id"] for scenario in payload["scenarios"]] == EXPECTED_HEBREW_SCENARIOS
+    assert [
+        scenario["id"] for scenario in payload["scenarios"]
+    ] == EXPECTED_HEBREW_SCENARIOS
     assert payload["scenarios"][0]["title"] == "הוא יודע איפה היא מחכה"
     assert response.headers["cache-control"] == "no-store"
 

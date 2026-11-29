@@ -129,7 +129,8 @@ def _category_breakdown(case_results: list[CaseResult]) -> dict:
     for label in _LABELS:
         total = sum(1 for cr in case_results if cr.case.expected == label)
         correct = sum(
-            1 for cr in case_results
+            1
+            for cr in case_results
             if cr.case.expected == label and cr.actual == cr.case.expected
         )
         key = _SHORT[label]
@@ -150,9 +151,7 @@ def _case_to_dict(cr: CaseResult) -> dict:
         "family": cr.case.family,
         "source_group": cr.case.source_group,
         "split": cr.case.split,
-        "messages": [
-            {"direction": d, "text": t} for d, t in cr.case.messages
-        ],
+        "messages": [{"direction": d, "text": t} for d, t in cr.case.messages],
         "expected": cr.case.expected.value,
         "actual": cr.actual.value if cr.actual else None,
         "pass": cr.actual == cr.case.expected if cr.actual else False,
@@ -229,7 +228,8 @@ def _build_markdown_report(
     for label_val in _LABELS:
         cat_total = sum(1 for cr in case_results if cr.case.expected == label_val)
         cat_correct = sum(
-            1 for cr in case_results
+            1
+            for cr in case_results
             if cr.case.expected == label_val and cr.actual == cr.case.expected
         )
         cat_acc = f"{cat_correct / cat_total:.0%}" if cat_total else "—"
@@ -258,7 +258,8 @@ def _build_markdown_report(
         row = [f"**{_SHORT[expected]}**"]
         for actual in _LABELS:
             count = sum(
-                1 for cr in case_results
+                1
+                for cr in case_results
                 if cr.case.expected == expected and cr.actual == actual
             )
             row.append(str(count) if count else "·")
@@ -266,8 +267,12 @@ def _build_markdown_report(
 
     # Per-case table
     lines += ["", "## Per-Case Results", ""]
-    lines.append("| Status | ID | Msgs | Expected | Actual | Conf | Latency | Description |")
-    lines.append("|--------|----|------|----------|--------|------|---------|-------------|")
+    lines.append(
+        "| Status | ID | Msgs | Expected | Actual | Conf | Latency | Description |"
+    )
+    lines.append(
+        "|--------|----|------|----------|--------|------|---------|-------------|"
+    )
     for cr in case_results:
         if cr.error:
             status = "ERR"
@@ -364,16 +369,20 @@ def save_eval_run(
     run_dir.mkdir(parents=True, exist_ok=True)
 
     # Compute summary stats.
-    correct = sum(
-        1 for cr in case_results if cr.actual == cr.case.expected
-    )
+    correct = sum(1 for cr in case_results if cr.actual == cr.case.expected)
     errors = sum(1 for cr in case_results if cr.error or cr.actual is None)
     total = len(case_results)
     accuracy = correct / total if total > 0 else 0.0
 
     # Build and save JSON.
     json_output = _build_json_output(
-        run_id, label, model, case_results, accuracy, correct, errors,
+        run_id,
+        label,
+        model,
+        case_results,
+        accuracy,
+        correct,
+        errors,
         prompt_version=prompt_version,
     )
     # Enrich cases with parsed fields.
@@ -389,7 +398,13 @@ def save_eval_run(
 
     # Build and save Markdown.
     markdown = _build_markdown_report(
-        run_id, label, model, case_results, accuracy, correct, errors,
+        run_id,
+        label,
+        model,
+        case_results,
+        accuracy,
+        correct,
+        errors,
         prompt_version=prompt_version,
     )
     md_path = run_dir / "report.md"

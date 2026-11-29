@@ -23,9 +23,7 @@ from echo_v2.services.guard_analyzer import (
 def _response(content: str, parsed: GuardLLMOutput) -> SimpleNamespace:
     return SimpleNamespace(
         choices=[
-            SimpleNamespace(
-                message=SimpleNamespace(content=content, parsed=parsed)
-            )
+            SimpleNamespace(message=SimpleNamespace(content=content, parsed=parsed))
         ]
     )
 
@@ -136,7 +134,10 @@ async def test_analyzer_uses_pydantic_parse_path_and_evidence_ids() -> None:
     result, _raw = await analyzer.analyze_with_raw(_conversation())
 
     assert result.evidence_message_ids == ("m1",)
-    assert client.chat.completions.parse.call_args.kwargs["response_format"] is GuardLLMOutput
+    assert (
+        client.chat.completions.parse.call_args.kwargs["response_format"]
+        is GuardLLMOutput
+    )
 
 
 @pytest.mark.asyncio

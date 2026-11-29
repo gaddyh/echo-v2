@@ -45,12 +45,10 @@ _UNC = WaitingForMeDecision.UNCERTAIN
 
 
 SOC2508_ALL_CASES: list[EvalCase] = [
-
     # ======================================================================
     # WORLD: journal_pages (dev) — from SOC-2508 idx 3: a promise to send
     # a journal page, buried inside a long emotional exchange.
     # ======================================================================
-
     EvalCase(
         id="socr-01",
         description="Promise buried in long emotional chat, heavy drift after",
@@ -58,10 +56,16 @@ SOC2508_ALL_CASES: list[EvalCase] = [
             ("inbound", "קראתי הלילה עוד קטע מהיומן של אבא שלך ששלחת. זה ממש נגע בי."),
             ("inbound", "הקטע על הגשם. וואו."),
             ("outbound", "אני שמח שזה עשה לך משהו. לי לקח שנה לפתוח את היומן בכלל."),
-            ("outbound", "יש עמוד אחד שאני חייב להראות לך, עמוד 48. על סליחה. אשלח לך צילום שלו."),
+            (
+                "outbound",
+                "יש עמוד אחד שאני חייב להראות לך, עמוד 48. על סליחה. אשלח לך צילום שלו.",
+            ),
             ("inbound", "מחכה לזה 🤍"),
             ("inbound", "איך היה הלילה עם הקטנה? עוד קדחת?"),
-            ("outbound", "ירד לה החום סוף סוף. היינו ערים עד 3 עם מרק וסרטים מצוירים 😅"),
+            (
+                "outbound",
+                "ירד לה החום סוף סוף. היינו ערים עד 3 עם מרק וסרטים מצוירים 😅",
+            ),
             ("inbound", "גיבור. אצלנו התאומים החליטו ש-5 בבוקר זה זמן טוב לתופים."),
             ("outbound", "חחח אין עליהם. טוב, אני קורס. לילה טוב"),
             ("inbound", "לילה טוב 🌙"),
@@ -72,7 +76,6 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="journal_pages",
         split="dev",
     ),
-
     EvalCase(
         id="socr-02",
         description="Buried promise fulfilled later by media, drift continues after",
@@ -94,12 +97,10 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="journal_pages",
         split="dev",
     ),
-
     # ======================================================================
     # WORLD: wrong_chat_form (test) — from SOC-2508 idx 0: "I attached the
     # form. It's due tomorrow. Wait no—that was for my classmate lol"
     # ======================================================================
-
     EvalCase(
         id="socr-03",
         description="Misdirected request is retracted — wrong chat",
@@ -117,7 +118,6 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="wrong_chat_form",
         split="test",
     ),
-
     EvalCase(
         id="socr-04",
         description="Retraction reversed — the request does apply after all",
@@ -125,7 +125,10 @@ SOC2508_ALL_CASES: list[EvalCase] = [
             ("inbound", "מצרפת את הטופס, צריך לחתום ולהחזיר עד מחר."),
             ("inbound", "<image>טופס הרשמה סרוק</image>"),
             ("inbound", "רגע, זה היה אמור ללכת למישהו אחר..."),
-            ("inbound", "בעצם לא, טעות שלי — זה כן בשבילך 😅 את ההורה המלווה השני, נכון? צריכה את החתימה שלך עד מחר."),
+            (
+                "inbound",
+                "בעצם לא, טעות שלי — זה כן בשבילך 😅 את ההורה המלווה השני, נכון? צריכה את החתימה שלך עד מחר.",
+            ),
             ("outbound", "אה כן, זאת אני חחח"),
         ],
         expected=_WFM,
@@ -134,17 +137,18 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="wrong_chat_form",
         split="test",
     ),
-
     # ======================================================================
     # WORLD: hvac_rant (dev) — from SOC-2508 idx 8: a long vent about a
     # broken AC. Empathy and rhetorical support are not obligations.
     # ======================================================================
-
     EvalCase(
         id="socr-05",
         description="Long vent with rhetorical support — no obligation created",
         messages=[
-            ("inbound", "אני לא מאמינה. שוב המזגן במרכז הקהילתי מקולקל. גל חום. ילדים מזיעים בסדנה."),
+            (
+                "inbound",
+                "אני לא מאמינה. שוב המזגן במרכז הקהילתי מקולקל. גל חום. ילדים מזיעים בסדנה.",
+            ),
             ("inbound", "<image>פלייר מקומט עם הכיתוב 'אתם חשובים לנו!'</image>"),
             ("inbound", "הם מעדיפים לממן ציור קיר במקום לתקן מזגן. ציור קיר!!"),
             ("outbound", "לא יאומן 😤 זה פשוט ביזיון."),
@@ -161,7 +165,6 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="hvac_rant",
         split="dev",
     ),
-
     EvalCase(
         id="socr-06",
         description="Same vent, but a concrete deliverable emerges at the end",
@@ -181,12 +184,10 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="hvac_rant",
         split="dev",
     ),
-
     # ======================================================================
     # WORLD: monopoly_card (test) — from SOC-2508 idx 22: long playful
     # banter; a joke "request" is not a real obligation.
     # ======================================================================
-
     EvalCase(
         id="socr-07",
         description="Pure banter with a joke request — nothing actionable",
@@ -207,22 +208,32 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="monopoly_card",
         split="test",
     ),
-
     # ======================================================================
     # WORLD: van_tools (dev) — from SOC-2508 idx 33: an advice exchange.
     # Receiving advice completes it; a concrete ask changes that.
     # ======================================================================
-
     EvalCase(
         id="socr-08",
         description="Advice requested and fully delivered — exchange complete",
         messages=[
-            ("outbound", "ראיתי את המזווה המאורגן שלך בסטורי. אני חייב טיפים — 90 קילו של כלים בוואן אחד קטן 😅"),
-            ("inbound", "הגעת למקום הנכון 😎 קודם כל: אזורים. 'חשמל', 'הידראוליקה', 'דברים שנראים כמו מפתח ברגים אבל הם לא'."),
-            ("inbound", "אחר כך קופסאות בצבעים. אדום לדחוף, צהוב ליומיומי, ירוק ל'אולי אצטרך את זה מתישהו'."),
+            (
+                "outbound",
+                "ראיתי את המזווה המאורגן שלך בסטורי. אני חייב טיפים — 90 קילו של כלים בוואן אחד קטן 😅",
+            ),
+            (
+                "inbound",
+                "הגעת למקום הנכון 😎 קודם כל: אזורים. 'חשמל', 'הידראוליקה', 'דברים שנראים כמו מפתח ברגים אבל הם לא'.",
+            ),
+            (
+                "inbound",
+                "אחר כך קופסאות בצבעים. אדום לדחוף, צהוב ליומיומי, ירוק ל'אולי אצטרך את זה מתישהו'.",
+            ),
             ("inbound", "<image>מגירת תבלינים מסודרת עם קופסאות בצבעים</image>"),
             ("inbound", "זאת מגירת הכמון שלי. תדמיין את זה עם מפתחות."),
-            ("inbound", "והכי חשוב — לעגן הכל. הטאפרוור שלי לא עף כשאני טורקת דלת. המפתחות שלך לא אמורים לעוף גם."),
+            (
+                "inbound",
+                "והכי חשוב — לעגן הכל. הטאפרוור שלי לא עף כשאני טורקת דלת. המפתחות שלך לא אמורים לעוף גם.",
+            ),
             ("outbound", "וואו. את גאונה. מתחיל לסדר בסופ״ש 🙏"),
             ("inbound", "בכיף! תהנה 😄"),
         ],
@@ -232,16 +243,21 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="van_tools",
         split="dev",
     ),
-
     EvalCase(
         id="socr-09",
         description="Advice exchange ends with a concrete request for a list",
         messages=[
-            ("outbound", "ראיתי את המזווה שלך בסטורי. אני חייב טיפים — 90 קילו של כלים בוואן 😅"),
+            (
+                "outbound",
+                "ראיתי את המזווה שלך בסטורי. אני חייב טיפים — 90 קילו של כלים בוואן 😅",
+            ),
             ("inbound", "קודם כל: אזורים. אחר כך קופסאות בצבעים."),
             ("inbound", "<image>מגירת תבלינים מסודרת</image>"),
             ("outbound", "וואו, גאונות."),
-            ("inbound", "רגע, בעצם — תצלם לי את פנים הוואן כמו שהוא עכשיו. אבנה לך חלוקת אזורים מותאמת."),
+            (
+                "inbound",
+                "רגע, בעצם — תצלם לי את פנים הוואן כמו שהוא עכשיו. אבנה לך חלוקת אזורים מותאמת.",
+            ),
             ("outbound", "סגור, אצלם."),
             ("inbound", "מעולה 😄"),
         ],
@@ -251,22 +267,26 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="van_tools",
         split="dev",
     ),
-
     # ======================================================================
     # WORLD: escape_room_prototype (test) — from SOC-2508 idx 129:
     # "prototype 1 will be ready by friday" — a self-created deadline
     # buried in enthusiastic rambling.
     # ======================================================================
-
     EvalCase(
         id="socr-10",
         description="Self-imposed deadline buried in long enthusiastic exchange",
         messages=[
             ("inbound", "הסרטון של הקטן שלך מתופף על הצעצוע — אני גמור 😂 הוא גאון."),
             ("outbound", "חחח הוא לקח את זה ברצינות מלאה. מו״פ של פעוטות."),
-            ("inbound", "רגע, זה נותן לי רעיון מטורף לחדר הבריחה לילדים שאני בונה. חידות מבוססות קצב!"),
+            (
+                "inbound",
+                "רגע, זה נותן לי רעיון מטורף לחדר הבריחה לילדים שאני בונה. חידות מבוססות קצב!",
+            ),
             ("outbound", "וואו זה מבריק."),
-            ("outbound", "אני אבנה לך אב-טיפוס של משטח תופים דיגיטלי. יהיה מוכן עד שישי, אשלח סרטון."),
+            (
+                "outbound",
+                "אני אבנה לך אב-טיפוס של משטח תופים דיגיטלי. יהיה מוכן עד שישי, אשלח סרטון.",
+            ),
             ("inbound", "אתה רציני?? זה יהיה מושלם!!"),
             ("inbound", "<gif>חתול מקליד במחשב במהירות</gif>"),
             ("inbound", "כבר מדמיין את הילדים בטרנץ' קואוט קטן פותרים חידות 🕵️"),
@@ -279,7 +299,6 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="escape_room_prototype",
         split="test",
     ),
-
     EvalCase(
         id="socr-11",
         description="Self-imposed deadline fulfilled after delay via media",
@@ -287,8 +306,11 @@ SOC2508_ALL_CASES: list[EvalCase] = [
             ("inbound", "הרעיון של חידות מבוססות קצב לחדר בריחה — אני חייב את זה!"),
             ("outbound", "אני אבנה לך אב-טיפוס. יהיה מוכן עד שישי, אשלח סרטון."),
             ("inbound", "מושלם!!"),
-            ("outbound", "<delay days=\"2\"/>"),
-            ("outbound", "<video>סרטון של משטח תופים דיגיטלי מהבהב בסדרת צבעים</video>"),
+            ("outbound", '<delay days="2"/>'),
+            (
+                "outbound",
+                "<video>סרטון של משטח תופים דיגיטלי מהבהב בסדרת צבעים</video>",
+            ),
             ("outbound", "עובד! מקישים את הרצף הנכון ונפתח מנעול."),
             ("inbound", "אין. מצב. זה מדהים!!"),
             ("inbound", "אתה אשף. מראה לצוות מחר."),
@@ -300,12 +322,10 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="escape_room_prototype",
         split="test",
     ),
-
     # ======================================================================
     # WORLD: recipe_links_chase (dev) — long noisy version of a chase:
     # promise, day of silence, gentle reminder, more drift.
     # ======================================================================
-
     EvalCase(
         id="socr-12",
         description="Promise, delay, gentle chase, then drift — still open",
@@ -313,7 +333,7 @@ SOC2508_ALL_CASES: list[EvalCase] = [
             ("inbound", "המרק ההוא שהבאת לפיקניק. אני חייבת את המתכון. חיים ומוות."),
             ("outbound", "חחח קיבלתי אותו מסבתא של דנה. אחפש את הצילום ואשלח לך."),
             ("inbound", "את הכי 💛"),
-            ("inbound", "<delay days=\"1\"/>"),
+            ("inbound", '<delay days="1"/>'),
             ("inbound", "בוקר טוב ☀️ מצאת במקרה את המתכון?"),
             ("inbound", "אין לחץ, סתם מתה עליו."),
             ("outbound", "אוף לגמרי שכחתי, היום היה בלגן. הבטחה שאחפש הערב."),
@@ -327,11 +347,9 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="recipe_links_chase",
         split="dev",
     ),
-
     # ======================================================================
     # WORLD: voice_note_only (dev) — UNCERTAIN: audio without transcript.
     # ======================================================================
-
     EvalCase(
         id="socr-13",
         description="Voice note with no transcript after neutral context",
@@ -345,11 +363,9 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="voice_note_only",
         split="dev",
     ),
-
     # ======================================================================
     # WORLD: screenshot_no_text (test) — UNCERTAIN: image only, no ask.
     # ======================================================================
-
     EvalCase(
         id="socr-14",
         description="Image-only message with no request and no context",
@@ -362,11 +378,9 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="screenshot_no_text",
         split="test",
     ),
-
     # ======================================================================
     # WORLD: truncated_context (dev) — UNCERTAIN: window starts mid-topic.
     # ======================================================================
-
     EvalCase(
         id="socr-15",
         description="Window opens mid-conversation with an unresolvable reference",
@@ -379,17 +393,15 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="truncated_context",
         split="dev",
     ),
-
     # ======================================================================
     # WORLD: garbled_forward (test) — UNCERTAIN: forwarded fragment.
     # ======================================================================
-
     EvalCase(
         id="socr-16",
         description="Forwarded fragment with unclear relevance to the user",
         messages=[
             ("inbound", "מעבירה לך מה שהיא שלחה:"),
-            ("inbound", "\"...ואם לא אז שיביא את זה ביום שלישי כמו שסוכם\""),
+            ("inbound", '"...ואם לא אז שיביא את זה ביום שלישי כמו שסוכם"'),
         ],
         expected=_UNC,
         notes="A forwarded fragment about an unnamed 'he' and an unknown agreement. It may or may not concern the user.",
@@ -397,12 +409,10 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="garbled_forward",
         split="test",
     ),
-
     # ======================================================================
     # WORLD: kids_bedtime_banter (dev) — base-rate: long mundane chat,
     # zero obligations.
     # ======================================================================
-
     EvalCase(
         id="socr-17",
         description="Long mundane parenting banter — the everyday NWM chat",
@@ -424,11 +434,9 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="kids_bedtime_banter",
         split="dev",
     ),
-
     # ======================================================================
     # WORLD: meme_exchange (dev) — base-rate: meme trading, reactions.
     # ======================================================================
-
     EvalCase(
         id="socr-18",
         description="Meme exchange with reactions — no obligation anywhere",
@@ -448,11 +456,9 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="meme_exchange",
         split="dev",
     ),
-
     # ======================================================================
     # WORLD: catch_up_vague_close (test) — base-rate: vague social closing.
     # ======================================================================
-
     EvalCase(
         id="socr-19",
         description="Catch-up chat ending with vague social 'let's talk soon'",
@@ -472,11 +478,9 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="catch_up_vague_close",
         split="test",
     ),
-
     # ======================================================================
     # WORLD: good_news_congrats (test) — base-rate: sharing news.
     # ======================================================================
-
     EvalCase(
         id="socr-20",
         description="News shared and congratulated — closed exchange",
@@ -494,11 +498,9 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="good_news_congrats",
         split="test",
     ),
-
     # ======================================================================
     # WORLD: trip_recs_optional (dev) — soft offer in noisy context.
     # ======================================================================
-
     EvalCase(
         id="socr-21",
         description="Optional offer buried in travel chat — nothing owed",
@@ -517,11 +519,9 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="trip_recs_optional",
         split="dev",
     ),
-
     # ======================================================================
     # WORLD: trip_recs_requested (test) — same softness, but activated.
     # ======================================================================
-
     EvalCase(
         id="socr-22",
         description="Soft offer explicitly accepted with a deadline",
@@ -538,12 +538,10 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="trip_recs_requested",
         split="test",
     ),
-
     # ======================================================================
     # WORLD: stale_link_promise (dev) — time decay: promise still open
     # after days of silence.
     # ======================================================================
-
     EvalCase(
         id="socr-23",
         description="Promise followed by days of silence — stale but open",
@@ -551,7 +549,7 @@ SOC2508_ALL_CASES: list[EvalCase] = [
             ("inbound", "הקורס הזה שדיברת עליו נשמע בדיוק מה שאני צריכה"),
             ("outbound", "הוא מעולה. אשלח לך הערב את הלינק וקוד ההנחה"),
             ("inbound", "מושלם תודה!!"),
-            ("outbound", "<delay days=\"3\"/>"),
+            ("outbound", '<delay days="3"/>'),
             ("inbound", "היי 😊 רק מזכירה בעדינות את הלינק לקורס"),
         ],
         expected=_WFM,
@@ -560,19 +558,17 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="stale_link_promise",
         split="dev",
     ),
-
     # ======================================================================
     # WORLD: expired_request (test) — time decay: request explicitly
     # obsoleted by events.
     # ======================================================================
-
     EvalCase(
         id="socr-24",
         description="Old request explicitly obsoleted after long delay",
         messages=[
             ("inbound", "תוכל לבדוק אם נשארו כרטיסים להצגה של חמישי?"),
             ("outbound", "אבדוק ואעדכן"),
-            ("inbound", "<delay days=\"6\"/>"),
+            ("inbound", '<delay days="6"/>'),
             ("inbound", "היי! שכח מהכרטיסים אגב — השגנו דרך אמא של יעל והיה מושלם 😄"),
             ("outbound", "איזה יופי! סליחה שנעלמתי, שבוע מטורף"),
             ("inbound", "שטויות, הכל טוב!"),
@@ -583,17 +579,18 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="expired_request",
         split="test",
     ),
-
     # ======================================================================
     # WORLD: interleaved_two_topics (dev) — multi-topic window where one
     # thread closes and one stays open.
     # ======================================================================
-
     EvalCase(
         id="socr-25",
         description="Two interleaved topics: one closed, one buried and open",
         messages=[
-            ("inbound", "שתי בקשות ממך 🙏 אחת: המסמך של הביטוח. שתיים: ההמלצה על רואה החשבון"),
+            (
+                "inbound",
+                "שתי בקשות ממך 🙏 אחת: המסמך של הביטוח. שתיים: ההמלצה על רואה החשבון",
+            ),
             ("outbound", "<image>צילום של מסמך פוליסת ביטוח</image>"),
             ("outbound", "הנה המסמך"),
             ("inbound", "תודה!!"),
@@ -611,12 +608,10 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="interleaved_two_topics",
         split="dev",
     ),
-
     # ======================================================================
     # WORLD: interleaved_both_closed (test) — multi-topic window where
     # everything closes.
     # ======================================================================
-
     EvalCase(
         id="socr-26",
         description="Two interleaved topics, both fulfilled by the end",
@@ -638,11 +633,9 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="interleaved_both_closed",
         split="test",
     ),
-
     # ======================================================================
     # WORLD: rhetorical_outrage (dev) — rhetorical questions in banter.
     # ======================================================================
-
     EvalCase(
         id="socr-27",
         description="Rhetorical outrage questions — no answer actually owed",
@@ -660,12 +653,10 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="rhetorical_outrage",
         split="dev",
     ),
-
     # ======================================================================
     # WORLD: real_question_after_banter (test) — banter that ends with a
     # genuine decision question.
     # ======================================================================
-
     EvalCase(
         id="socr-28",
         description="Banter pivots to a genuine decision question at the end",
@@ -683,11 +674,9 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="real_question_after_banter",
         split="test",
     ),
-
     # ======================================================================
     # WORLD: plan_fully_set (dev) — a plan that fully closes.
     # ======================================================================
-
     EvalCase(
         id="socr-29",
         description="Meetup plan fully confirmed by both sides",
@@ -704,18 +693,19 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="plan_fully_set",
         split="dev",
     ),
-
     # ======================================================================
     # WORLD: plan_with_tail (test) — a plan that closes except one item.
     # ======================================================================
-
     EvalCase(
         id="socr-30",
         description="Plan confirmed but one confirmation still owed by user",
         messages=[
             ("inbound", "אז רביעי 20:00 אצל גילי, אני על היין"),
             ("outbound", "מושלם, אני על הפיצות 🍕"),
-            ("inbound", "יש!! אה רגע — אתה מביא את המקרן בשביל הסרט? תאשר לי שאדע אם לסחוב את שלנו"),
+            (
+                "inbound",
+                "יש!! אה רגע — אתה מביא את המקרן בשביל הסרט? תאשר לי שאדע אם לסחוב את שלנו",
+            ),
         ],
         expected=_WFM,
         notes="The social plan is set, but a concrete yes/no about the projector is explicitly awaited from the user.",
@@ -723,11 +713,9 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="plan_with_tail",
         split="test",
     ),
-
     # ======================================================================
     # WORLD: breakup_support (dev) — emotional support, no ask.
     # ======================================================================
-
     EvalCase(
         id="socr-31",
         description="Emotional support conversation with no request",
@@ -748,11 +736,9 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="breakup_support",
         split="dev",
     ),
-
     # ======================================================================
     # WORLD: support_with_ask (test) — emotional context, real ask at end.
     # ======================================================================
-
     EvalCase(
         id="socr-32",
         description="Emotional conversation ends with a concrete request",
@@ -760,7 +746,10 @@ SOC2508_ALL_CASES: list[EvalCase] = [
             ("inbound", "נפרדנו אתמול. הפעם באמת."),
             ("outbound", "אוף 💔 אני מצטער. רוצה שאבוא?"),
             ("inbound", "לא עכשיו, אני עם אחותי"),
-            ("inbound", "אבל תגיד... אפשר לישון אצלכם מחר? אני לא מסוגלת להיות בדירה שלנו"),
+            (
+                "inbound",
+                "אבל תגיד... אפשר לישון אצלכם מחר? אני לא מסוגלת להיות בדירה שלנו",
+            ),
         ],
         expected=_WFM,
         notes="A direct, answerable request (staying over tomorrow) is open, regardless of the emotional framing.",
@@ -768,12 +757,10 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="support_with_ask",
         split="test",
     ),
-
     # ======================================================================
     # WORLD: two_asks_one_media (dev) — partial fulfillment via media in a
     # noisy window.
     # ======================================================================
-
     EvalCase(
         id="socr-33",
         description="Photo delivered but the second ask is still open",
@@ -791,11 +778,9 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="two_asks_one_media",
         split="dev",
     ),
-
     # ======================================================================
     # WORLD: one_ask_media_done (test) — media fulfills, drift continues.
     # ======================================================================
-
     EvalCase(
         id="socr-34",
         description="Single ask fulfilled by media, chat drifts on happily",
@@ -814,11 +799,9 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="one_ask_media_done",
         split="test",
     ),
-
     # ======================================================================
     # WORLD: self_answered_question (dev) — asker resolves their own ask.
     # ======================================================================
-
     EvalCase(
         id="socr-35",
         description="Sender answers their own question before the user replies",
@@ -834,11 +817,9 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="self_answered_question",
         split="dev",
     ),
-
     # ======================================================================
     # WORLD: self_answered_then_new (test) — self-resolve, then a new ask.
     # ======================================================================
-
     EvalCase(
         id="socr-36",
         description="Self-answered question immediately followed by a new ask",
@@ -855,16 +836,17 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="self_answered_then_new",
         split="test",
     ),
-
     # ======================================================================
     # WORLD: chain_forward (dev) — forwarded chain message, no obligation.
     # ======================================================================
-
     EvalCase(
         id="socr-37",
         description="Forwarded chain/broadcast message — nothing personal",
         messages=[
-            ("inbound", "הועבר: 🎉 מבצע ענק בחנות של דודו! כל החנות 30% הנחה עד שישי! תעבירו הלאה 🎉"),
+            (
+                "inbound",
+                "הועבר: 🎉 מבצע ענק בחנות של דודו! כל החנות 30% הנחה עד שישי! תעבירו הלאה 🎉",
+            ),
         ],
         expected=_NWM,
         notes="A forwarded promotional broadcast. 'Pass it on' is not a personal request awaiting the user.",
@@ -872,11 +854,9 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="chain_forward",
         split="dev",
     ),
-
     # ======================================================================
     # WORLD: forward_with_ask (test) — forward plus a personal question.
     # ======================================================================
-
     EvalCase(
         id="socr-38",
         description="Forwarded listing with a personal decision question attached",
@@ -891,12 +871,10 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="forward_with_ask",
         split="test",
     ),
-
     # ======================================================================
     # WORLD: late_night_spiral (dev) — long rambling multi-message chat
     # with one buried commitment made BY the user, SOC-style pacing.
     # ======================================================================
-
     EvalCase(
         id="socr-39",
         description="Rambling late-night chat hides one real user commitment",
@@ -906,7 +884,10 @@ SOC2508_ALL_CASES: list[EvalCase] = [
             ("inbound", "חחח איזו סדרה?"),
             ("outbound", "זאת עם הבלשית האיסלנדית. מכורה."),
             ("inbound", "אה!! זאת שרציתי להתחיל!"),
-            ("outbound", "חובה. יש לי גם רשימה שלמה של סדרות נורדיות, אשלח לך אותה מחר כשאהיה ליד המחשב"),
+            (
+                "outbound",
+                "חובה. יש לי גם רשימה שלמה של סדרות נורדיות, אשלח לך אותה מחר כשאהיה ליד המחשב",
+            ),
             ("inbound", "כן בבקשה!!"),
             ("inbound", "טוב עכשיו אני חייבת לדעת — היא מוצאת את האחות בסוף??"),
             ("outbound", "אין ספוילרים אצלי 😌"),
@@ -920,12 +901,10 @@ SOC2508_ALL_CASES: list[EvalCase] = [
         source_group="late_night_spiral",
         split="dev",
     ),
-
     # ======================================================================
     # WORLD: workshop_debrief (test) — long noisy chat, obligation on the
     # OTHER side, none on the user.
     # ======================================================================
-
     EvalCase(
         id="socr-40",
         description="Long chat where the open obligation belongs to the other person",

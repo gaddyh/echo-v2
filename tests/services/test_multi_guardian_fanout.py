@@ -87,7 +87,9 @@ class FakeScheduling:
         return action, True
 
 
-def assessment(*, evidence: tuple[str, ...], parent_should_know: bool | None) -> SafetyAssessment:
+def assessment(
+    *, evidence: tuple[str, ...], parent_should_know: bool | None
+) -> SafetyAssessment:
     return SafetyAssessment(
         parent_should_know=parent_should_know,
         child_role=ChildRole.TARGET,
@@ -107,8 +109,12 @@ def assessment(*, evidence: tuple[str, ...], parent_should_know: bool | None) ->
 async def test_two_guardians_independent_outcomes_partial_failure() -> None:
     """Guardian-a schedules successfully; guardian-b fails; both have independent outcomes."""
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-a", child_user_id="child", now=NOW)
-    await links.upsert_active(guardian_user_id="guardian-b", child_user_id="child", now=NOW)
+    await links.upsert_active(
+        guardian_user_id="guardian-a", child_user_id="child", now=NOW
+    )
+    await links.upsert_active(
+        guardian_user_id="guardian-b", child_user_id="child", now=NOW
+    )
 
     outcomes = InMemoryParentAttentionDeliveryOutcomeRepository()
     scheduling = SelectiveFailingScheduling()
@@ -149,8 +155,12 @@ async def test_two_guardians_independent_outcomes_partial_failure() -> None:
 async def test_retry_failed_guardian_independently() -> None:
     """After partial failure, retrying only re-evaluates the failed guardian."""
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-a", child_user_id="child", now=NOW)
-    await links.upsert_active(guardian_user_id="guardian-b", child_user_id="child", now=NOW)
+    await links.upsert_active(
+        guardian_user_id="guardian-a", child_user_id="child", now=NOW
+    )
+    await links.upsert_active(
+        guardian_user_id="guardian-b", child_user_id="child", now=NOW
+    )
 
     outcomes = InMemoryParentAttentionDeliveryOutcomeRepository()
     failing_scheduling = SelectiveFailingScheduling()
@@ -166,19 +176,25 @@ async def test_retry_failed_guardian_independently() -> None:
     )
 
     # First evaluation: guardian-a succeeds, guardian-b fails.
-    assert await delivery.evaluate_committed(
-        assessment=assessment(evidence=("m1",), parent_should_know=True),
-        assessment_id="a1",
-    ) == "scheduled"
+    assert (
+        await delivery.evaluate_committed(
+            assessment=assessment(evidence=("m1",), parent_should_know=True),
+            assessment_id="a1",
+        )
+        == "scheduled"
+    )
     assert len(failing_scheduling.actions) == 1
 
     # Retry with a working scheduler.
     working_scheduling = FakeScheduling()
     delivery._scheduling = working_scheduling
-    assert await delivery.evaluate_committed(
-        assessment=assessment(evidence=("m1",), parent_should_know=True),
-        assessment_id="a1",
-    ) == "scheduled"
+    assert (
+        await delivery.evaluate_committed(
+            assessment=assessment(evidence=("m1",), parent_should_know=True),
+            assessment_id="a1",
+        )
+        == "scheduled"
+    )
 
     # Guardian-a was already scheduled (not re-scheduled).
     # Guardian-b was failed and is now scheduled.
@@ -198,8 +214,12 @@ async def test_retry_failed_guardian_independently() -> None:
 async def test_two_guardians_both_succeed() -> None:
     """Both guardians schedule independently with separate actions and request IDs."""
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-a", child_user_id="child", now=NOW)
-    await links.upsert_active(guardian_user_id="guardian-b", child_user_id="child", now=NOW)
+    await links.upsert_active(
+        guardian_user_id="guardian-a", child_user_id="child", now=NOW
+    )
+    await links.upsert_active(
+        guardian_user_id="guardian-b", child_user_id="child", now=NOW
+    )
 
     outcomes = InMemoryParentAttentionDeliveryOutcomeRepository()
     scheduling = FakeScheduling()
@@ -214,16 +234,25 @@ async def test_two_guardians_both_succeed() -> None:
         enabled=True,
     )
 
-    assert await delivery.evaluate_committed(
-        assessment=assessment(evidence=("m1",), parent_should_know=True),
-        assessment_id="a1",
-    ) == "scheduled"
+    assert (
+        await delivery.evaluate_committed(
+            assessment=assessment(evidence=("m1",), parent_should_know=True),
+            assessment_id="a1",
+        )
+        == "scheduled"
+    )
 
     # Both guardians have independent SCHEDULED outcomes.
     outcome_a = await outcomes.get("a1", guardian_user_id="guardian-a")
     outcome_b = await outcomes.get("a1", guardian_user_id="guardian-b")
-    assert outcome_a is not None and outcome_a.status is ParentAttentionOutcomeStatus.SCHEDULED
-    assert outcome_b is not None and outcome_b.status is ParentAttentionOutcomeStatus.SCHEDULED
+    assert (
+        outcome_a is not None
+        and outcome_a.status is ParentAttentionOutcomeStatus.SCHEDULED
+    )
+    assert (
+        outcome_b is not None
+        and outcome_b.status is ParentAttentionOutcomeStatus.SCHEDULED
+    )
     assert outcome_a.scheduled_action_id != outcome_b.scheduled_action_id
 
     # Two separate actions were created.
@@ -337,8 +366,12 @@ async def test_exposure_partial_failure_isolates_per_guardian() -> None:
     from echo_v2.services.guard_exposure_delivery_service import ExposureDeliveryService
 
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-a", child_user_id="child", now=NOW)
-    await links.upsert_active(guardian_user_id="guardian-b", child_user_id="child", now=NOW)
+    await links.upsert_active(
+        guardian_user_id="guardian-a", child_user_id="child", now=NOW
+    )
+    await links.upsert_active(
+        guardian_user_id="guardian-b", child_user_id="child", now=NOW
+    )
 
     class FailingForB:
         def __init__(self):
@@ -391,6 +424,12 @@ async def test_exposure_partial_failure_isolates_per_guardian() -> None:
     assert result == "scheduled"
     outcome_a = await delivery_repo.get_outcome("e1", guardian_user_id="guardian-a")
     outcome_b = await delivery_repo.get_outcome("e1", guardian_user_id="guardian-b")
-    assert outcome_a is not None and outcome_a.status is ParentAttentionOutcomeStatus.SCHEDULED
-    assert outcome_b is not None and outcome_b.status is ParentAttentionOutcomeStatus.FAILED
+    assert (
+        outcome_a is not None
+        and outcome_a.status is ParentAttentionOutcomeStatus.SCHEDULED
+    )
+    assert (
+        outcome_b is not None
+        and outcome_b.status is ParentAttentionOutcomeStatus.FAILED
+    )
     assert outcome_b.reason == "delivery_evaluation_error"

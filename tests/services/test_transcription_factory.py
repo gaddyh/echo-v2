@@ -14,12 +14,15 @@ def test_build_transcriber_returns_none_when_not_configured():
     fake_settings.api_key = None
     fake_settings.api_secret = None
 
-    with patch(
-        "echo_v2.services.transcription_factory.load_settings",
-        return_value=fake_settings,
-    ), patch(
-        "echo_v2.services.transcription_factory.is_configured",
-        return_value=False,
+    with (
+        patch(
+            "echo_v2.services.transcription_factory.load_settings",
+            return_value=fake_settings,
+        ),
+        patch(
+            "echo_v2.services.transcription_factory.is_configured",
+            return_value=False,
+        ),
     ):
         result = build_transcriber()
     assert result is None
@@ -34,15 +37,19 @@ def test_build_transcriber_builds_modal_when_configured():
 
     mock_transcriber = MagicMock()
 
-    with patch(
-        "echo_v2.services.transcription_factory.load_settings",
-        return_value=fake_settings,
-    ), patch(
-        "echo_v2.services.transcription_factory.is_configured",
-        return_value=True,
-    ), patch(
-        "echo_v2.integrations.modal.transcriber.ModalWhisperTranscriber",
-        return_value=mock_transcriber,
+    with (
+        patch(
+            "echo_v2.services.transcription_factory.load_settings",
+            return_value=fake_settings,
+        ),
+        patch(
+            "echo_v2.services.transcription_factory.is_configured",
+            return_value=True,
+        ),
+        patch(
+            "echo_v2.integrations.modal.transcriber.ModalWhisperTranscriber",
+            return_value=mock_transcriber,
+        ),
     ):
         result = build_transcriber()
     assert result is mock_transcriber

@@ -139,7 +139,6 @@ SANITY_CASES: list[EvalCase] = [
         messages=[("inbound", "When can we meet?")],
         expected=WaitingForMeDecision.WAITING_FOR_ME,
     ),
-
     # --- NOT_WAITING_FOR_ME: closings, info, user's turn done -------------
     EvalCase(
         id="nwm-01",
@@ -205,7 +204,6 @@ SANITY_CASES: list[EvalCase] = [
         messages=[("inbound", "מעולה!")],
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
     ),
-
     # --- NOT_WAITING_FOR_ME: ambiguous replies where the other person must clarify ---
     # The product question is "is it me or not?" — if the other person's reply
     # is vague, media-only, or doesn't answer the user's question, the next
@@ -262,7 +260,6 @@ SANITY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="'Sounds good' to 'Tuesday or Thursday?' doesn't pick a day. The other person must clarify, not the user.",
     ),
-
     # --- Mixed: conversation with context ---------------------------------
     EvalCase(
         id="mix-01",
@@ -304,11 +301,9 @@ SANITY_CASES: list[EvalCase] = [
         ],
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
     ),
-
     # --- Long realistic conversations (5-10 messages) ---------------------
     # These simulate real WhatsApp threads with natural back-and-forth,
     # tangents, and the kind of messiness actual conversations have.
-
     EvalCase(
         id="long-01",
         description="Project negotiation ends with open question to user",
@@ -601,7 +596,10 @@ SOC_CASES: list[EvalCase] = [
             ("outbound", "כן, אחרת זה יישמע שרירותי."),
             ("outbound", "אנסח לך פסקה קצרה אחרי ארוחת הצהריים."),
             ("inbound", "מעולה, תודה."),
-            ("outbound", "הנה ניסוח: אנחנו מעדכנים את המחירים בעקבות העלייה בעלויות..."),
+            (
+                "outbound",
+                "הנה ניסוח: אנחנו מעדכנים את המחירים בעקבות העלייה בעלויות...",
+            ),
             ("inbound", "מצוין, לוקח את זה."),
         ],
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
@@ -638,4 +636,3 @@ SOC_CASES: list[EvalCase] = [
 
 # Union of all cases — kept for backward compatibility.
 EVAL_CASES: list[EvalCase] = SANITY_CASES + SOC_CASES
-

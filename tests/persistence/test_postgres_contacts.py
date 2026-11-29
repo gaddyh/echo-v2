@@ -22,7 +22,9 @@ async def contacts_repo(session_factory, clean_db):
 async def test_postgres_save_and_find_by_phone(contacts_repo, session_factory):
     user_id = await insert_user(session_factory)
     await contacts_repo.save(
-        ContactRecord(user_id=user_id, display_name="Alice", phone_number="+972501234567")
+        ContactRecord(
+            user_id=user_id, display_name="Alice", phone_number="+972501234567"
+        )
     )
     found = await contacts_repo.find_by_phone(user_id, "+972501234567")
     assert found is not None
@@ -226,9 +228,7 @@ async def test_set_tags_creates_new_contact(contacts_repo, session_factory):
 async def test_set_tags_updates_existing(contacts_repo, session_factory):
     """Update existing contact tags."""
     user_id = await insert_user(session_factory)
-    await contacts_repo.set_tags(
-        user_id, "+111", tags=["work"], display_name="Alice"
-    )
+    await contacts_repo.set_tags(user_id, "+111", tags=["work"], display_name="Alice")
 
     record = await contacts_repo.set_tags(
         user_id, "+111", tags=["personal", "friend"], display_name="Alice"
@@ -258,9 +258,7 @@ async def test_set_tags_normalizes(contacts_repo, session_factory):
 async def test_set_tags_clears_with_empty_list(contacts_repo, session_factory):
     """Clear tags with empty list."""
     user_id = await insert_user(session_factory)
-    await contacts_repo.set_tags(
-        user_id, "+111", tags=["work"], display_name="Alice"
-    )
+    await contacts_repo.set_tags(user_id, "+111", tags=["work"], display_name="Alice")
 
     record = await contacts_repo.set_tags(
         user_id, "+111", tags=[], display_name="Alice"
@@ -328,9 +326,7 @@ async def test_get_contact_metadata_returns_record(contacts_repo, session_factor
     await contacts_repo.set_label(
         user_id, "+111", color_label="red", display_name="Alice"
     )
-    await contacts_repo.set_tags(
-        user_id, "+111", tags=["work"], display_name="Alice"
-    )
+    await contacts_repo.set_tags(user_id, "+111", tags=["work"], display_name="Alice")
 
     metadata = await contacts_repo.get_contact_metadata(user_id, {"+111"})
     assert "+111" in metadata
@@ -351,9 +347,7 @@ async def test_get_contact_metadata_returns_none_for_missing(
     assert metadata == {}
 
 
-async def test_get_contact_metadata_multiple_phones(
-    contacts_repo, session_factory
-):
+async def test_get_contact_metadata_multiple_phones(contacts_repo, session_factory):
     """Returns dict with only existing contacts."""
     user_id = await insert_user(session_factory)
     await contacts_repo.save(

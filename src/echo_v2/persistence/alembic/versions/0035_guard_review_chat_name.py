@@ -16,7 +16,9 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("guard_analysis_results", sa.Column("chat_name", sa.Text(), nullable=True))
+    op.add_column(
+        "guard_analysis_results", sa.Column("chat_name", sa.Text(), nullable=True)
+    )
 
 
 def downgrade() -> None:

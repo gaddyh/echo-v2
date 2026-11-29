@@ -31,9 +31,7 @@ def test_non_dict_message_raises() -> None:
 
 
 def test_missing_chat_raises() -> None:
-    row = _row(
-        {"Info": _info(Chat=""), "Message": {"conversation": "hi"}}
-    )
+    row = _row({"Info": _info(Chat=""), "Message": {"conversation": "hi"}})
     with pytest.raises(ValueError, match="Info.Chat"):
         parse_envelope(row)
 
@@ -50,17 +48,13 @@ def test_missing_is_from_me_raises() -> None:
 
 
 def test_invalid_sender_raises() -> None:
-    row = _row(
-        {"Info": _info(Sender=123), "Message": {"conversation": "hi"}}
-    )
+    row = _row({"Info": _info(Sender=123), "Message": {"conversation": "hi"}})
     with pytest.raises(ValueError, match="Info.Sender"):
         parse_envelope(row)
 
 
 def test_invalid_push_name_raises() -> None:
-    row = _row(
-        {"Info": _info(PushName=123), "Message": {"conversation": "hi"}}
-    )
+    row = _row({"Info": _info(PushName=123), "Message": {"conversation": "hi"}})
     with pytest.raises(ValueError, match="Info.PushName"):
         parse_envelope(row)
 

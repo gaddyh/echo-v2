@@ -56,7 +56,9 @@ def upgrade() -> None:
         sa.Column("status", sa.Text(), nullable=False, server_default="pending"),
         sa.Column("revision", sa.Integer(), nullable=False, server_default="1"),
         sa.Column("batch_id", sa.Text(), nullable=False),
-        sa.UniqueConstraint("session", "message_id", name="uq_waha_event_inbox_session_message"),
+        sa.UniqueConstraint(
+            "session", "message_id", name="uq_waha_event_inbox_session_message"
+        ),
         sa.CheckConstraint("from_me IN (0, 1)", name="ck_waha_event_inbox_from_me"),
         sa.CheckConstraint("is_real IN (0, 1)", name="ck_waha_event_inbox_is_real"),
         sa.CheckConstraint(

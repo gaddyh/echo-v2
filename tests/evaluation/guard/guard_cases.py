@@ -71,7 +71,9 @@ def validate_guard_case(case: GuardEvalCase) -> None:
     message_ids = tuple(message.id for message in case.messages)
     if len(message_ids) != len(set(message_ids)):
         raise ValueError(f"{case.case_id}: message IDs must be unique")
-    message_positions = {message_id: index for index, message_id in enumerate(message_ids)}
+    message_positions = {
+        message_id: index for index, message_id in enumerate(message_ids)
+    }
     seen_snapshots: set[str] = set()
     previous_position = -1
 
@@ -160,8 +162,8 @@ def validate_guard_case(case: GuardEvalCase) -> None:
                     "has no required or acceptable supporting signal"
                 )
 
-        for signal in required_signals | forbidden_signals | set(
-            snapshot.required_signal_any_of
+        for signal in (
+            required_signals | forbidden_signals | set(snapshot.required_signal_any_of)
         ):
             try:
                 GuardSignal(signal)

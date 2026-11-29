@@ -53,9 +53,9 @@ class PostgresGuardSimpleAssessmentRepository:
             values["id"] = assessment.id
         async with self._session_factory() as session:
             result = await session.execute(
-                pg_insert(GuardSimpleAssessmentRow).values(values).returning(
-                    GuardSimpleAssessmentRow.id
-                )
+                pg_insert(GuardSimpleAssessmentRow)
+                .values(values)
+                .returning(GuardSimpleAssessmentRow.id)
             )
             assessment_id = str(result.scalar_one())
             await session.commit()
@@ -77,19 +77,23 @@ class PostgresGuardSimpleAssessmentRepository:
     ) -> list[SafetyAssessment]:
         async with self._session_factory() as session:
             rows = (
-                await session.execute(
-                    select(GuardSimpleAssessmentRow)
-                    .where(
-                        GuardSimpleAssessmentRow.child_user_id == child_user_id,
-                        GuardSimpleAssessmentRow.chat_id == chat_id,
+                (
+                    await session.execute(
+                        select(GuardSimpleAssessmentRow)
+                        .where(
+                            GuardSimpleAssessmentRow.child_user_id == child_user_id,
+                            GuardSimpleAssessmentRow.chat_id == chat_id,
+                        )
+                        .order_by(
+                            desc(GuardSimpleAssessmentRow.created_at),
+                            desc(GuardSimpleAssessmentRow.id),
+                        )
+                        .limit(max(0, limit))
                     )
-                    .order_by(
-                        desc(GuardSimpleAssessmentRow.created_at),
-                        desc(GuardSimpleAssessmentRow.id),
-                    )
-                    .limit(max(0, limit))
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return [_to_domain(row) for row in reversed(rows)]
 
     async def list_for_children(
@@ -106,7 +110,9 @@ class PostgresGuardSimpleAssessmentRepository:
     ) -> list[SafetyAssessment]:
         if not child_user_ids or limit <= 0:
             return []
-        filters: list[Any] = [GuardSimpleAssessmentRow.child_user_id.in_(child_user_ids)]
+        filters: list[Any] = [
+            GuardSimpleAssessmentRow.child_user_id.in_(child_user_ids)
+        ]
         if created_after is not None:
             filters.append(GuardSimpleAssessmentRow.created_at >= created_after)
         if created_before is not None:
@@ -114,7 +120,11 @@ class PostgresGuardSimpleAssessmentRepository:
         if chat_id is not None:
             filters.append(GuardSimpleAssessmentRow.chat_id == chat_id)
         if chat_name and chat_name.strip():
-            filters.append(GuardSimpleAssessmentRow.chat_name.icontains(chat_name.strip(), autoescape=True))
+            filters.append(
+                GuardSimpleAssessmentRow.chat_name.icontains(
+                    chat_name.strip(), autoescape=True
+                )
+            )
         if decision == "yes":
             filters.append(GuardSimpleAssessmentRow.parent_should_know.is_(True))
         elif decision == "no":
@@ -134,16 +144,20 @@ class PostgresGuardSimpleAssessmentRepository:
             )
         async with self._session_factory() as session:
             rows = (
-                await session.execute(
-                    select(GuardSimpleAssessmentRow)
-                    .where(*filters)
-                    .order_by(
-                        GuardSimpleAssessmentRow.created_at.desc(),
-                        GuardSimpleAssessmentRow.id.desc(),
+                (
+                    await session.execute(
+                        select(GuardSimpleAssessmentRow)
+                        .where(*filters)
+                        .order_by(
+                            GuardSimpleAssessmentRow.created_at.desc(),
+                            GuardSimpleAssessmentRow.id.desc(),
+                        )
+                        .limit(limit)
                     )
-                    .limit(limit)
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return [_to_domain(row) for row in rows]
 
     async def count_for_children(
@@ -158,7 +172,9 @@ class PostgresGuardSimpleAssessmentRepository:
     ) -> dict[str, int]:
         if not child_user_ids:
             return {"analyzed": 0, "yes": 0, "no": 0, "unknown": 0}
-        filters: list[Any] = [GuardSimpleAssessmentRow.child_user_id.in_(child_user_ids)]
+        filters: list[Any] = [
+            GuardSimpleAssessmentRow.child_user_id.in_(child_user_ids)
+        ]
         if created_after is not None:
             filters.append(GuardSimpleAssessmentRow.created_at >= created_after)
         if created_before is not None:
@@ -166,7 +182,11 @@ class PostgresGuardSimpleAssessmentRepository:
         if chat_id is not None:
             filters.append(GuardSimpleAssessmentRow.chat_id == chat_id)
         if chat_name and chat_name.strip():
-            filters.append(GuardSimpleAssessmentRow.chat_name.icontains(chat_name.strip(), autoescape=True))
+            filters.append(
+                GuardSimpleAssessmentRow.chat_name.icontains(
+                    chat_name.strip(), autoescape=True
+                )
+            )
         if decision == "yes":
             filters.append(GuardSimpleAssessmentRow.parent_should_know.is_(True))
         elif decision == "no":
@@ -175,11 +195,16 @@ class PostgresGuardSimpleAssessmentRepository:
             filters.append(GuardSimpleAssessmentRow.parent_should_know.is_(None))
         async with self._session_factory() as session:
             rows = (
-                await session.execute(
-                    select(GuardSimpleAssessmentRow.parent_should_know)
-                    .where(*filters)
+                (
+                    await session.execute(
+                        select(GuardSimpleAssessmentRow.parent_should_know).where(
+                            *filters
+                        )
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return {
                 "analyzed": len(rows),
                 "yes": sum(value is True for value in rows),
@@ -217,7 +242,11 @@ class PostgresGuardSimpleAssessmentRepository:
             return _to_domain(row) if row is not None else None
 
     async def resolve(
-        self, *, assessment_id: str, resolved_by: str, resolved_at: datetime | None = None
+        self,
+        *,
+        assessment_id: str,
+        resolved_by: str,
+        resolved_at: datetime | None = None,
     ) -> bool:
         async with self._session_factory() as session:
             result = cast(
@@ -301,10 +330,9 @@ class PostgresGuardSimpleAssessmentRepository:
             if isinstance(retry_at_value, str):
                 retry_at_value = datetime.fromisoformat(retry_at_value)
             retry_at = retry_at_value
-            retryable = (
-                assessment.diagnostics.get("retryable_media_evidence") is True
-                and isinstance(retry_at, datetime)
-            )
+            retryable = assessment.diagnostics.get(
+                "retryable_media_evidence"
+            ) is True and isinstance(retry_at, datetime)
             values_for_state: dict[str, Any] = {
                 "last_parent_should_know": assessment.parent_should_know,
                 "last_analysis_at": now,

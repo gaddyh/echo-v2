@@ -102,7 +102,9 @@ def _build_openai_client() -> tuple[Any, AsyncOpenAI]:
     raw_client = AsyncOpenAI(api_key=api_key)
 
     tracing_enabled = os.environ.get("LANGSMITH_TRACING", "false").lower() in (
-        "1", "true", "yes",
+        "1",
+        "true",
+        "yes",
     )
     if tracing_enabled:
         # While developing observability, show all inputs/outputs in LangSmith.
@@ -338,7 +340,9 @@ def create_app() -> FastAPI:
 
     baileys_event_consumer: BaileysConnectionStateConsumer | None = None
     if os.environ.get("BAILEYS_EVENT_CONSUMER_ENABLED", "false").lower() in (
-        "1", "true", "yes"
+        "1",
+        "true",
+        "yes",
     ):
         baileys_event_consumer = BaileysConnectionStateConsumer(
             repos.baileys_events,
@@ -365,13 +369,19 @@ def create_app() -> FastAPI:
     _logger.info("Echo bot chat excluded from analysis: %s", bot_chat_id)
 
     guard_shadow_enabled = os.environ.get("GUARD_SHADOW_ENABLED", "false").lower() in (
-        "1", "true", "yes"
+        "1",
+        "true",
+        "yes",
     )
     guard_alerts_enabled = os.environ.get("GUARD_ALERTS_ENABLED", "true").lower() in (
-        "1", "true", "yes"
+        "1",
+        "true",
+        "yes",
     )
     guard_simple_enabled = os.environ.get("GUARD_SIMPLE_ENABLED", "false").lower() in (
-        "1", "true", "yes"
+        "1",
+        "true",
+        "yes",
     )
     ingestion_service = ChatIngestionService(
         repos.ingestion,
@@ -395,7 +405,9 @@ def create_app() -> FastAPI:
 
     baileys_message_consumer: BaileysMessageConsumer | None = None
     if os.environ.get("BAILEYS_MESSAGE_CONSUMER_ENABLED", "false").lower() in (
-        "1", "true", "yes"
+        "1",
+        "true",
+        "yes",
     ):
         baileys_message_consumer = BaileysMessageConsumer(
             repos.baileys_events,
@@ -419,7 +431,9 @@ def create_app() -> FastAPI:
     waha_message_consumer: WahaMessageConsumer | None = None
     waha_media_resolver: WahaMediaUrlResolver | None = None
     if os.environ.get("WAHA_MESSAGE_CONSUMER_ENABLED", "false").lower() in (
-        "1", "true", "yes"
+        "1",
+        "true",
+        "yes",
     ):
         waha_media_resolver = WahaMediaUrlResolver(
             repos.waha_event_inbox,
@@ -466,27 +480,36 @@ def create_app() -> FastAPI:
     )
 
     gemini_video_enabled = os.environ.get("GEMINI_VIDEO_ENABLED", "false").lower() in (
-        "1", "true", "yes"
+        "1",
+        "true",
+        "yes",
     )
     gemini_api_key = os.environ.get("GEMINI_API_KEY")
-    video_link_enabled = os.environ.get("VIDEO_LINK_ENRICHMENT_ENABLED", "false").lower() in (
-        "1", "true", "yes"
-    )
+    video_link_enabled = os.environ.get(
+        "VIDEO_LINK_ENRICHMENT_ENABLED", "false"
+    ).lower() in ("1", "true", "yes")
     video_summarizer = None
     if gemini_video_enabled and gemini_api_key:
         video_summarizer = GeminiVideoSummarizer(
             api_key=gemini_api_key,
             model=os.environ.get("GEMINI_VIDEO_MODEL", "gemini-3.5-flash-lite"),
-            max_bytes=int(os.environ.get("GEMINI_VIDEO_MAX_BYTES", str(15 * 1024 * 1024))),
-            youtube_max_seconds=int(os.environ.get("GEMINI_VIDEO_YOUTUBE_MAX_SECONDS", "60")),
+            max_bytes=int(
+                os.environ.get("GEMINI_VIDEO_MAX_BYTES", str(15 * 1024 * 1024))
+            ),
+            youtube_max_seconds=int(
+                os.environ.get("GEMINI_VIDEO_YOUTUBE_MAX_SECONDS", "60")
+            ),
             recorder=ai_usage_recorder,
         )
         _logger.info("gemini video summarizer built: model=%s", video_summarizer._model)
     elif gemini_video_enabled:
-        _logger.warning("GEMINI_VIDEO_ENABLED is set but GEMINI_API_KEY is missing — videos will use placeholder")
+        _logger.warning(
+            "GEMINI_VIDEO_ENABLED is set but GEMINI_API_KEY is missing — videos will use placeholder"
+        )
 
     media_summarizer = OpenAIMediaSummarizer(
-        client=openai_client, video_summarizer=video_summarizer,
+        client=openai_client,
+        video_summarizer=video_summarizer,
         recorder=ai_usage_recorder,
     )
     _logger.info("media summarizer built: %s", type(media_summarizer).__name__)
@@ -507,16 +530,20 @@ def create_app() -> FastAPI:
         enrichment_version=os.environ.get("MEDIA_ENRICHMENT_VERSION", "2026-10-17.1"),
         lease_seconds=int(os.environ.get("MEDIA_ENRICHMENT_LEASE_SECONDS", "300")),
         max_attempts=int(os.environ.get("MEDIA_ENRICHMENT_MAX_ATTEMPTS", "3")),
-        retry_base_seconds=int(os.environ.get("MEDIA_ENRICHMENT_RETRY_BASE_SECONDS", "60")),
+        retry_base_seconds=int(
+            os.environ.get("MEDIA_ENRICHMENT_RETRY_BASE_SECONDS", "60")
+        ),
         pipeline_events=repos.pipeline_events,
         video_enrichment_version=(
             os.environ.get("VIDEO_ENRICHMENT_VERSION", "2026-10-23.video.1")
-            if gemini_video_enabled else None
+            if gemini_video_enabled
+            else None
         ),
         video_link_enabled=video_link_enabled,
         video_link_enrichment_version=(
             os.environ.get("VIDEO_LINK_ENRICHMENT_VERSION", "2026-10-24.video_link.1")
-            if video_link_enabled else None
+            if video_link_enabled
+            else None
         ),
     )
 
@@ -559,7 +586,9 @@ def create_app() -> FastAPI:
         chat_state_repo=repos.chat_state,
         processor=analysis_processor,
         commit_repo=repos.analysis_commit,
-        poll_interval_seconds=float(os.environ.get("CHAT_ANALYSIS_POLL_INTERVAL", "60")),
+        poll_interval_seconds=float(
+            os.environ.get("CHAT_ANALYSIS_POLL_INTERVAL", "60")
+        ),
         judge=judge,
         excluded_chat_ids=excluded_chat_ids,
     )
@@ -580,7 +609,9 @@ def create_app() -> FastAPI:
         processor=guard_processor,
         commit_repo=repos.guard_analysis_commit,
         telemetry=repos.guard_analysis_telemetry,
-        poll_interval_seconds=float(os.environ.get("GUARD_ANALYSIS_POLL_INTERVAL", "10")),
+        poll_interval_seconds=float(
+            os.environ.get("GUARD_ANALYSIS_POLL_INTERVAL", "10")
+        ),
         excluded_chat_ids=excluded_chat_ids,
     )
 
@@ -611,7 +642,9 @@ def create_app() -> FastAPI:
         commit_repo=repos.guard_simple_assessments,
         users=user_repo,
         exposure_repo=repos.guard_exposure_assessments,
-        poll_interval_seconds=float(os.environ.get("GUARD_SIMPLE_ANALYSIS_POLL_INTERVAL", "10")),
+        poll_interval_seconds=float(
+            os.environ.get("GUARD_SIMPLE_ANALYSIS_POLL_INTERVAL", "10")
+        ),
         excluded_chat_ids=excluded_chat_ids,
         pipeline_events=repos.pipeline_events,
     )
@@ -644,7 +677,9 @@ def create_app() -> FastAPI:
             os.environ.get("GUARD_EVAL_STALE_AFTER_SECONDS", "1800")
         ),
     )
-    chat_analysis_enabled = os.environ.get("CHAT_ANALYSIS_ENABLED", "false").lower() in (
+    chat_analysis_enabled = os.environ.get(
+        "CHAT_ANALYSIS_ENABLED", "false"
+    ).lower() in (
         "1",
         "true",
         "yes",
@@ -682,8 +717,12 @@ def create_app() -> FastAPI:
         enabled=guard_alerts_enabled,
         template_name=os.environ.get("GUARD_ALERT_TEMPLATE_NAME", "guard_alert_v1"),
         template_language=os.environ.get("GUARD_ALERT_TEMPLATE_LANGUAGE", "he"),
-        quiet_period_seconds=int(os.environ.get("GUARD_ALERT_EPISODE_QUIET_SECONDS", "1800")),
-        notify_ttl_seconds=int(os.environ.get("GUARD_ALERT_NOTIFY_TTL_SECONDS", "3600")),
+        quiet_period_seconds=int(
+            os.environ.get("GUARD_ALERT_EPISODE_QUIET_SECONDS", "1800")
+        ),
+        notify_ttl_seconds=int(
+            os.environ.get("GUARD_ALERT_NOTIFY_TTL_SECONDS", "3600")
+        ),
         urgent_ttl_seconds=int(os.environ.get("GUARD_ALERT_URGENT_TTL_SECONDS", "900")),
     )
     exposure_delivery = ExposureDeliveryService(
@@ -696,7 +735,9 @@ def create_app() -> FastAPI:
         template_name=os.environ.get(
             "GUARD_EXPOSURE_ALERT_TEMPLATE_NAME", "guard_exposure_alert_he"
         ),
-        template_language=os.environ.get("GUARD_EXPOSURE_ALERT_TEMPLATE_LANGUAGE", "he"),
+        template_language=os.environ.get(
+            "GUARD_EXPOSURE_ALERT_TEMPLATE_LANGUAGE", "he"
+        ),
         enabled=os.environ.get("GUARD_EXPOSURE_DELIVERY_ENABLED", "false").lower()
         in ("1", "true", "yes"),
     )
@@ -712,7 +753,9 @@ def create_app() -> FastAPI:
         template_name=os.environ.get(
             "GUARD_SECURITY_ALERT_TEMPLATE_NAME", "guard_security_alert_he"
         ),
-        template_language=os.environ.get("GUARD_SECURITY_ALERT_TEMPLATE_LANGUAGE", "he"),
+        template_language=os.environ.get(
+            "GUARD_SECURITY_ALERT_TEMPLATE_LANGUAGE", "he"
+        ),
         enabled=os.environ.get("GUARD_SIMPLE_DELIVERY_ENABLED", "false").lower()
         in ("1", "true", "yes"),
     )
@@ -755,7 +798,9 @@ def create_app() -> FastAPI:
             exposure_template_language=os.environ.get(
                 "GUARD_EXPOSURE_ALERT_TEMPLATE_LANGUAGE", "he"
             ),
-            close_after_hours=int(os.environ.get("GUARD_INCIDENT_CLOSE_AFTER_HOURS", "24")),
+            close_after_hours=int(
+                os.environ.get("GUARD_INCIDENT_CLOSE_AFTER_HOURS", "24")
+            ),
             recurrence_link_window_days=int(
                 os.environ.get("GUARD_INCIDENT_RECURRENCE_WINDOW_DAYS", "30")
             ),
@@ -778,7 +823,9 @@ def create_app() -> FastAPI:
         scheduling_service.set_guard_send_validator(_guard_send_validator)
     else:
         guard_worker.set_alert_processor(guard_alert_service)
-        scheduling_service.set_guard_send_validator(guard_alert_service.validate_before_send)
+        scheduling_service.set_guard_send_validator(
+            guard_alert_service.validate_before_send
+        )
 
     # Shared name resolver — used by the query service (for current_views)
     # and by the action service (for contact creation fallback).
@@ -812,10 +859,7 @@ def create_app() -> FastAPI:
                 UserRow.onboarding_status == "active",
             )
             rows = (await session.execute(stmt)).scalars().all()
-            return [
-                (str(r.id), r.phone_number, r.timezone, r.first_name)
-                for r in rows
-            ]
+            return [(str(r.id), r.phone_number, r.timezone, r.first_name) for r in rows]
 
     digest_worker = DigestWorker(
         digest_repo=repos.daily_digests,
@@ -1139,9 +1183,7 @@ def create_app() -> FastAPI:
             flush_interval_seconds=float(
                 os.environ.get("OPS_METRICS_FLUSH_SECONDS", "60")
             ),
-            retention_days=int(
-                os.environ.get("OPS_METRICS_RETENTION_DAYS", "30")
-            ),
+            retention_days=int(os.environ.get("OPS_METRICS_RETENTION_DAYS", "30")),
         )
 
     waha_router = build_waha_router(
@@ -1182,7 +1224,9 @@ def create_app() -> FastAPI:
         while True:
             try:
                 pending, failed, oldest = await repos.waha_event_inbox.backlog_stats()
-                ops_metrics_recorder.gauge("waha.inbox.pending", pending, provider="waha")
+                ops_metrics_recorder.gauge(
+                    "waha.inbox.pending", pending, provider="waha"
+                )
                 ops_metrics_recorder.gauge("waha.inbox.failed", failed, provider="waha")
                 if oldest is not None:
                     ops_metrics_recorder.gauge(
@@ -1209,7 +1253,12 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        nonlocal scheduler_task, analysis_worker_task, guard_worker_task, guard_simple_worker_task, digest_worker_task
+        nonlocal \
+            scheduler_task, \
+            analysis_worker_task, \
+            guard_worker_task, \
+            guard_simple_worker_task, \
+            digest_worker_task
         nonlocal daily_stats_worker_task
         nonlocal snooze_worker_task, alert_checker_task
         nonlocal pool_warmup_task, baileys_event_consumer_task
@@ -1220,7 +1269,9 @@ def create_app() -> FastAPI:
         try:
             recovered_guard_runs = await guard_live_compare.recover_stale_runs()
             if recovered_guard_runs:
-                _logger.info("recovered %d stale Guard Live Compare runs", recovered_guard_runs)
+                _logger.info(
+                    "recovered %d stale Guard Live Compare runs", recovered_guard_runs
+                )
         except Exception:
             _logger.exception("Guard Live Compare recovery failed on startup")
         try:
@@ -1275,9 +1326,7 @@ def create_app() -> FastAPI:
 
         # Start daily stats worker only if explicitly enabled.
         if daily_stats_enabled:
-            daily_stats_worker_task = asyncio.create_task(
-                daily_stats_worker.run_loop()
-            )
+            daily_stats_worker_task = asyncio.create_task(daily_stats_worker.run_loop())
             _logger.info("daily stats worker loop started")
 
         # Start alert checker if enabled.
@@ -1480,7 +1529,8 @@ def create_app() -> FastAPI:
     notifier: Dialog360WaitlistNotifier | None = None
     if owner_phone:
         notifier = Dialog360WaitlistNotifier(
-            bot=d360_client, owner_phone=owner_phone,
+            bot=d360_client,
+            owner_phone=owner_phone,
         )
         _logger.info("waitlist notifier enabled for %s", owner_phone)
     else:

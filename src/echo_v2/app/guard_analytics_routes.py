@@ -80,9 +80,7 @@ def build_guard_analytics_router(
             date_to=date_to,
             child_user_id=child_id,
         )
-        return JSONResponse(
-            content=jsonable_encoder(result), headers=_headers()
-        )
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
 
     @router.get("/api/admin/guard/analytics/children")
     async def children(
@@ -133,7 +131,9 @@ def build_guard_analytics_router(
         date_from, date_to = _parse_period(period)
         # Use UTC start/end of day for cost queries.
         start = datetime.combine(date_from, time.min, tzinfo=timezone.utc)
-        end = datetime.combine(date_to + timedelta(days=1), time.min, tzinfo=timezone.utc)
+        end = datetime.combine(
+            date_to + timedelta(days=1), time.min, tzinfo=timezone.utc
+        )
         breakdown = await cost_service.costs(
             date_from=start,
             date_to=end,
@@ -163,11 +163,11 @@ def build_guard_analytics_router(
         await _require_admin_async(wls)
         date_from, date_to = _parse_period(period)
         start = datetime.combine(date_from, time.min, tzinfo=timezone.utc)
-        end = datetime.combine(date_to + timedelta(days=1), time.min, tzinfo=timezone.utc)
-        report = await cost_service.tier_usage(date_from=start, date_to=end)
-        return JSONResponse(
-            content=jsonable_encoder(report), headers=_headers()
+        end = datetime.combine(
+            date_to + timedelta(days=1), time.min, tzinfo=timezone.utc
         )
+        report = await cost_service.tier_usage(date_from=start, date_to=end)
+        return JSONResponse(content=jsonable_encoder(report), headers=_headers())
 
     @router.get("/api/admin/guard/analytics/daily")
     async def daily(
@@ -182,9 +182,7 @@ def build_guard_analytics_router(
             date_to=date_to,
             child_user_id=child_id,
         )
-        return JSONResponse(
-            content=jsonable_encoder(series), headers=_headers()
-        )
+        return JSONResponse(content=jsonable_encoder(series), headers=_headers())
 
     @router.post("/api/admin/guard/analytics/rebuild")
     async def rebuild(
@@ -195,16 +193,18 @@ def build_guard_analytics_router(
     ) -> JSONResponse:
         await _require_admin_async(wls)
         if date_from is None or date_to is None:
-            raise HTTPException(status_code=400, detail="date_from and date_to required")
+            raise HTTPException(
+                status_code=400, detail="date_from and date_to required"
+            )
         if child_id is None:
-            raise HTTPException(status_code=400, detail="child_id required (rebuild is per-child)")
+            raise HTTPException(
+                status_code=400, detail="child_id required (rebuild is per-child)"
+            )
         results = await reporting_service.rebuild_range(
             child_user_id=child_id,
             date_from=date_from,
             date_to=date_to,
         )
-        return JSONResponse(
-            content={"rebuilt": len(results)}, headers=_headers()
-        )
+        return JSONResponse(content={"rebuilt": len(results)}, headers=_headers())
 
     return router

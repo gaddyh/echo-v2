@@ -69,7 +69,9 @@ class GuardEvalRepository(Protocol):
         failure: bool,
     ) -> GuardEvalSnapshot: ...
 
-    async def complete_run(self, run_id: str, *, now: datetime | None = None) -> GuardEvalRun | None: ...
+    async def complete_run(
+        self, run_id: str, *, now: datetime | None = None
+    ) -> GuardEvalRun | None: ...
 
     async def fail_run(
         self, run_id: str, *, error: str, now: datetime | None = None
@@ -120,7 +122,9 @@ class PostgresGuardEvalRepository:
             hour=0, minute=0, second=0, microsecond=0
         )
         async with self._session_factory() as session, session.begin():
-            await session.execute(select(func.pg_advisory_xact_lock(_ADMISSION_LOCK_KEY)))
+            await session.execute(
+                select(func.pg_advisory_xact_lock(_ADMISSION_LOCK_KEY))
+            )
             duplicate = (
                 await session.execute(
                     select(GuardEvalRunRow).where(
@@ -152,12 +156,16 @@ class PostgresGuardEvalRepository:
                     await session.execute(
                         select(func.count())
                         .select_from(GuardEvalRunRow)
-                        .where(GuardEvalRunRow.status == GuardEvalRunStatus.RUNNING.value)
+                        .where(
+                            GuardEvalRunRow.status == GuardEvalRunStatus.RUNNING.value
+                        )
                     )
                 ).scalar_one()
             )
             if active >= max_active:
-                return GuardEvalAdmission(run=None, allowed=False, reason="active_limit")
+                return GuardEvalAdmission(
+                    run=None, allowed=False, reason="active_limit"
+                )
             daily = int(
                 (
                     await session.execute(
@@ -183,7 +191,9 @@ class PostgresGuardEvalRepository:
                 ).scalar_one()
             )
             if requester_count >= requester_limit:
-                return GuardEvalAdmission(run=None, allowed=False, reason="requester_limit")
+                return GuardEvalAdmission(
+                    run=None, allowed=False, reason="requester_limit"
+                )
             row = (
                 await session.execute(
                     pg_insert(GuardEvalRunRow)
@@ -224,7 +234,7 @@ class PostgresGuardEvalRepository:
                         error="run recovered after executor timeout",
                         completed_at=current,
                     )
-                )
+                ),
             )
             await session.commit()
             return int(result.rowcount or 0)
@@ -263,13 +273,17 @@ class PostgresGuardEvalRepository:
             await session.commit()
             return self._snapshot(row)
 
-    async def complete_run(self, run_id: str, *, now: datetime | None = None) -> GuardEvalRun | None:
+    async def complete_run(
+        self, run_id: str, *, now: datetime | None = None
+    ) -> GuardEvalRun | None:
         return await self._finish(run_id, GuardEvalRunStatus.COMPLETED, now=now)
 
     async def fail_run(
         self, run_id: str, *, error: str, now: datetime | None = None
     ) -> GuardEvalRun | None:
-        return await self._finish(run_id, GuardEvalRunStatus.FAILED, error=error, now=now)
+        return await self._finish(
+            run_id, GuardEvalRunStatus.FAILED, error=error, now=now
+        )
 
     async def _finish(
         self,
@@ -305,19 +319,30 @@ class PostgresGuardEvalRepository:
             if run is None:
                 return None
             snapshots = (
-                await session.execute(
-                    select(GuardEvalSnapshotRow)
-                    .where(GuardEvalSnapshotRow.run_id == run_id)
-                    .order_by(GuardEvalSnapshotRow.ordinal)
+                (
+                    await session.execute(
+                        select(GuardEvalSnapshotRow)
+                        .where(GuardEvalSnapshotRow.run_id == run_id)
+                        .order_by(GuardEvalSnapshotRow.ordinal)
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             snapshot_ids = [str(snapshot.id) for snapshot in snapshots]
             judgments = (
-                await session.execute(
-                    select(GuardEvalJudgmentRow)
-                    .where(GuardEvalJudgmentRow.snapshot_id.in_(snapshot_ids))
+                (
+                    await session.execute(
+                        select(GuardEvalJudgmentRow).where(
+                            GuardEvalJudgmentRow.snapshot_id.in_(snapshot_ids)
+                        )
+                    )
                 )
-            ).scalars().all() if snapshot_ids else []
+                .scalars()
+                .all()
+                if snapshot_ids
+                else []
+            )
             return GuardEvalRunBundle(
                 run=self._run(run),
                 snapshots=tuple(self._snapshot(row) for row in snapshots),
@@ -328,7 +353,11 @@ class PostgresGuardEvalRepository:
         self, *, scenario_id: str | None = None, limit: int = 20
     ) -> tuple[GuardEvalRun, ...]:
         async with self._session_factory() as session:
-            statement = select(GuardEvalRunRow).order_by(GuardEvalRunRow.created_at.desc()).limit(limit)
+            statement = (
+                select(GuardEvalRunRow)
+                .order_by(GuardEvalRunRow.created_at.desc())
+                .limit(limit)
+            )
             if scenario_id is not None:
                 statement = statement.where(GuardEvalRunRow.scenario_id == scenario_id)
             rows = (await session.execute(statement)).scalars().all()
@@ -346,7 +375,9 @@ class PostgresGuardEvalRepository:
         async with self._session_factory() as session:
             if (
                 await session.execute(
-                    select(GuardEvalSnapshotRow.id).where(GuardEvalSnapshotRow.id == snapshot_id)
+                    select(GuardEvalSnapshotRow.id).where(
+                        GuardEvalSnapshotRow.id == snapshot_id
+                    )
                 )
             ).scalar_one_or_none() is None:
                 return None

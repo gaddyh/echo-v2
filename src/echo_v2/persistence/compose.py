@@ -198,7 +198,9 @@ def build_postgres_repos(settings: DBSettings) -> PostgresRepos:
     guard_exposure_assessments = PostgresGuardExposureAssessmentRepository(factory)
     guard_exposure_delivery = PostgresExposureDeliveryRepository(factory)
     parent_attention_delivery = PostgresParentAttentionDeliveryRepository(factory)
-    parent_attention_delivery_outcomes = PostgresParentAttentionDeliveryOutcomeRepository(factory)
+    parent_attention_delivery_outcomes = (
+        PostgresParentAttentionDeliveryOutcomeRepository(factory)
+    )
     guard_alerts = PostgresGuardAlertRepository(factory)
     guard_feedback = PostgresGuardFeedbackRepository(factory)
     guard_eval = PostgresGuardEvalRepository(factory)

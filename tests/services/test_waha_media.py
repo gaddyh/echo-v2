@@ -231,15 +231,11 @@ async def test_resolver_decrypts_and_returns_file_url(
 ) -> None:
     row = _audio_row()
     ciphertext, _mk, _fs, _fl = _encrypt_media(PLAINTEXT)
-    monkeypatch.setattr(
-        waha_media, "download_ciphertext", _fake_download(ciphertext)
-    )
-    resolver = WahaMediaUrlResolver(
-        FakeInbox(row), cache_dir=tmp_path / "media"
-    )
+    monkeypatch.setattr(waha_media, "download_ciphertext", _fake_download(ciphertext))
+    resolver = WahaMediaUrlResolver(FakeInbox(row), cache_dir=tmp_path / "media")
     url = await resolver.resolve(_domain_message("waha:gaddy-test:AUDIO-1"))
     assert url is not None and url.startswith("file://")
-    content = Path(url[len("file://"):]).read_bytes()
+    content = Path(url[len("file://") :]).read_bytes()
     assert content == PLAINTEXT
 
     # Second resolve is served from the content-addressed cache.

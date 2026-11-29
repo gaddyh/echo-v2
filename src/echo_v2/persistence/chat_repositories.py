@@ -185,8 +185,11 @@ class InMemoryMessageRepository:
 
         # Filter to this chat, ordered by (timestamp, id) for determinism.
         chat_msgs = sorted(
-            (m for m in self._messages.values()
-             if m.user_id == user_id and m.chat_id == chat_id),
+            (
+                m
+                for m in self._messages.values()
+                if m.user_id == user_id and m.chat_id == chat_id
+            ),
             key=lambda m: (m.timestamp, m.id),
         )
         if not chat_msgs:
@@ -216,10 +219,13 @@ class InMemoryMessageRepository:
         from echo_v2.ports.whatsapp import MessageDirection
 
         chat_msgs = sorted(
-            (m for m in self._messages.values()
-             if m.user_id == user_id
-             and m.chat_id == chat_id
-             and m.direction == MessageDirection.INBOUND),
+            (
+                m
+                for m in self._messages.values()
+                if m.user_id == user_id
+                and m.chat_id == chat_id
+                and m.direction == MessageDirection.INBOUND
+            ),
             key=lambda m: (m.timestamp, m.id),
         )
         return chat_msgs[-1] if chat_msgs else None
@@ -232,11 +238,14 @@ class InMemoryMessageRepository:
         limit: int = 8,
     ) -> list[Message]:
         chat_msgs = sorted(
-            (m for m in self._messages.values()
-             if m.user_id == user_id and m.chat_id == chat_id),
+            (
+                m
+                for m in self._messages.values()
+                if m.user_id == user_id and m.chat_id == chat_id
+            ),
             key=lambda m: (m.timestamp, m.id),
         )
-        return chat_msgs[-max(0, limit):] if limit else []
+        return chat_msgs[-max(0, limit) :] if limit else []
 
     async def list_for_chat_window(
         self,
@@ -259,9 +268,11 @@ class InMemoryMessageRepository:
         )
         omitted = max(0, len(messages) - max(0, limit))
         return MessageWindow(
-            messages=tuple(messages[-max(0, limit):]) if limit else (),
+            messages=tuple(messages[-max(0, limit) :]) if limit else (),
             omitted_message_count=omitted,
-            connection_ids=tuple(sorted({message.connection_id for message in messages})),
+            connection_ids=tuple(
+                sorted({message.connection_id for message in messages})
+            ),
             unknown_sender_count=sum(
                 1
                 for message in messages
@@ -513,7 +524,11 @@ class InMemoryChatStateRepository:
             and chat.next_analysis_at <= now
             and chat.activity_version > chat.last_processed_version
         ]
-        due.sort(key=lambda c: c.next_analysis_at or datetime.min.replace(tzinfo=timezone.utc))
+        due.sort(
+            key=lambda c: (
+                c.next_analysis_at or datetime.min.replace(tzinfo=timezone.utc)
+            )
+        )
         return due[:limit]
 
     async def list_all_for_user(self, *, user_id: str) -> list[ChatState]:
@@ -625,7 +640,9 @@ class InMemoryWaitingForMeResultRepository:
         import uuid
 
         row_id = str(uuid.uuid4())
-        self._results.append((user_id, chat_id, row_id, datetime.now(timezone.utc), result))
+        self._results.append(
+            (user_id, chat_id, row_id, datetime.now(timezone.utc), result)
+        )
         return row_id
 
     async def get_by_id(self, result_id: str) -> WaitingForMeResult | None:
@@ -642,7 +659,8 @@ class InMemoryWaitingForMeResultRepository:
         limit: int = 10,
     ) -> list[WaitingForMeResult]:
         matching = [
-            r for (uid, cid, _rid, _ts, r) in self._results
+            r
+            for (uid, cid, _rid, _ts, r) in self._results
             if uid == user_id and cid == chat_id
         ]
         return list(reversed(matching))[:limit]
@@ -911,11 +929,7 @@ class InMemoryWaitingForMeActiveRepository:
         ]
 
     async def list_all_for_user(self, *, user_id: str) -> list[WaitingForMeActive]:
-        return [
-            row
-            for (uid, _cid), row in self._rows.items()
-            if uid == user_id
-        ]
+        return [row for (uid, _cid), row in self._rows.items() if uid == user_id]
 
     async def acknowledge(
         self,
@@ -1058,8 +1072,7 @@ class AnalysisCommitRepository(Protocol):
         chat_id: str,
         target_version: int,
         analysis: PreparedAnalysis,
-    ) -> AnalysisCommitOutcome:
-        ...
+    ) -> AnalysisCommitOutcome: ...
 
 
 class InMemoryAnalysisCommitRepository:

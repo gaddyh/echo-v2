@@ -72,6 +72,7 @@ class FakeProvisioner:
 
     async def create_connection(self, config) -> CreatedConnection:
         from echo_v2.ports.whatsapp import ConnectionRef, ProviderCredentials
+
         self.create_calls.append(config)
         if self.should_fail and self.fail_count <= 0:
             raise RuntimeError("createInstance boom")
@@ -215,7 +216,8 @@ async def test_two_parallel_claims_get_different_instances():
         await repo.mark_available(row_id)
 
     results = await asyncio.gather(
-        repo.claim("user-1"), repo.claim("user-2"),
+        repo.claim("user-1"),
+        repo.claim("user-2"),
     )
     assert results[0] is not None
     assert results[1] is not None
@@ -320,6 +322,7 @@ async def test_fill_to_target_backs_off_on_create_failure():
     )
 
     import time as _time
+
     start = _time.monotonic()
     await pool._fill_to_target()
     elapsed = _time.monotonic() - start
@@ -374,10 +377,9 @@ async def test_credentials_persisted_before_ready_poll(pool_setup):
     await pool._create_one(row_id)
 
     # After create_one, the row should have credentials (mark_created was called).
-    creating_or_available = (
-        await repo.get_by_state("creating")
-        + await repo.get_by_state("available")
-    )
+    creating_or_available = await repo.get_by_state(
+        "creating"
+    ) + await repo.get_by_state("available")
     assert len(creating_or_available) == 1
     row = creating_or_available[0]
     assert row.provider_connection_id == "inst-1"

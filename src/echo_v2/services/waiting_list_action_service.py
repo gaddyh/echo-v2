@@ -65,9 +65,7 @@ _logger = logging.getLogger("echo_v2.services.waiting_list")
 class UserInfoResolver(Protocol):
     """Resolve user_id to (phone, first_name) for trace metadata."""
 
-    async def get_user_info_by_id(
-        self, user_id: str
-    ) -> tuple[str, str | None] | None:
+    async def get_user_info_by_id(self, user_id: str) -> tuple[str, str | None] | None:
         """Return (phone_number, first_name) or ``None`` if not found."""
         ...
 
@@ -300,7 +298,9 @@ class WaitingListActionService:
         if resolved is None or resolved.user_id != user_id:
             return None
 
-        active = await self._active_repo.get_by_id(active_id) if self._active_repo else None
+        active = (
+            await self._active_repo.get_by_id(active_id) if self._active_repo else None
+        )
         if active is None or active.user_id != user_id:
             return None
 
@@ -464,7 +464,11 @@ class WaitingListActionService:
         # For stale, include the current item state.
         item = None
         if outcome == HandlingOutcome.STALE:
-            active = await self._active_repo.get_by_id(active_id) if self._active_repo else None
+            active = (
+                await self._active_repo.get_by_id(active_id)
+                if self._active_repo
+                else None
+            )
             if active is not None:
                 view = await self._query_service.build_view_for_active(user_id, active)
                 now = datetime.now(timezone.utc)
@@ -527,9 +531,7 @@ class WaitingListActionService:
 
         # Check for duplicate first — the active item may already be
         # resolved from a previous call with the same request_id.
-        existing = await self._scheduling_service.get_by_request_id(
-            request_id, user_id
-        )
+        existing = await self._scheduling_service.get_by_request_id(request_id, user_id)
         if existing is not None:
             return SendResponse(
                 outcome="duplicate",

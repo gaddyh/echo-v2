@@ -70,9 +70,16 @@ _SHORT = {
 
 # Box-drawing characters for rich tables.
 _BOX = {
-    "tl": "┌", "tr": "┐", "bl": "└", "br": "┘",
-    "h": "─", "v": "│",
-    "lt": "├", "rt": "┤", "tt": "┬", "bt": "┴",
+    "tl": "┌",
+    "tr": "┐",
+    "bl": "└",
+    "br": "┘",
+    "h": "─",
+    "v": "│",
+    "lt": "├",
+    "rt": "┤",
+    "tt": "┬",
+    "bt": "┴",
     "cross": "┼",
 }
 
@@ -113,9 +120,7 @@ def analyzer() -> LLMWaitingForMeAnalyzer:
     )
 
 
-async def _run_case(
-    analyzer: LLMWaitingForMeAnalyzer, case: EvalCase
-) -> CaseResult:
+async def _run_case(analyzer: LLMWaitingForMeAnalyzer, case: EvalCase) -> CaseResult:
     """Run a single case, return a CaseResult with raw LLM response."""
     conv = _build_conversation(case)
     t0 = time.perf_counter()
@@ -141,13 +146,33 @@ async def _run_case(
 def _print_summary_table(results, correct, errors, accuracy):
     """Print the top-level summary table."""
     total = len(results)
-    wfm_total = sum(1 for r in results if r[0].expected == WaitingForMeDecision.WAITING_FOR_ME)
-    nwm_total = sum(1 for r in results if r[0].expected == WaitingForMeDecision.NOT_WAITING_FOR_ME)
-    unc_total = sum(1 for r in results if r[0].expected == WaitingForMeDecision.UNCERTAIN)
+    wfm_total = sum(
+        1 for r in results if r[0].expected == WaitingForMeDecision.WAITING_FOR_ME
+    )
+    nwm_total = sum(
+        1 for r in results if r[0].expected == WaitingForMeDecision.NOT_WAITING_FOR_ME
+    )
+    unc_total = sum(
+        1 for r in results if r[0].expected == WaitingForMeDecision.UNCERTAIN
+    )
 
-    wfm_correct = sum(1 for r in results if r[0].expected == WaitingForMeDecision.WAITING_FOR_ME and r[1] == r[0].expected)
-    nwm_correct = sum(1 for r in results if r[0].expected == WaitingForMeDecision.NOT_WAITING_FOR_ME and r[1] == r[0].expected)
-    unc_correct = sum(1 for r in results if r[0].expected == WaitingForMeDecision.UNCERTAIN and r[1] == r[0].expected)
+    wfm_correct = sum(
+        1
+        for r in results
+        if r[0].expected == WaitingForMeDecision.WAITING_FOR_ME
+        and r[1] == r[0].expected
+    )
+    nwm_correct = sum(
+        1
+        for r in results
+        if r[0].expected == WaitingForMeDecision.NOT_WAITING_FOR_ME
+        and r[1] == r[0].expected
+    )
+    unc_correct = sum(
+        1
+        for r in results
+        if r[0].expected == WaitingForMeDecision.UNCERTAIN and r[1] == r[0].expected
+    )
 
     print()
     _print_table_header("Evaluation Summary", ["Metric", "Value"])
@@ -157,9 +182,24 @@ def _print_summary_table(results, correct, errors, accuracy):
         ("Errors", str(errors)),
         ("Accuracy", f"{accuracy:.1%}"),
         ("", ""),
-        ("WAITING_FOR_ME", f"{wfm_correct}/{wfm_total} ({wfm_correct/wfm_total:.0%})" if wfm_total else "0/0"),
-        ("NOT_WAITING_FOR_ME", f"{nwm_correct}/{nwm_total} ({nwm_correct/nwm_total:.0%})" if nwm_total else "0/0"),
-        ("UNCERTAIN", f"{unc_correct}/{unc_total} ({unc_correct/unc_total:.0%})" if unc_total else "0/0"),
+        (
+            "WAITING_FOR_ME",
+            f"{wfm_correct}/{wfm_total} ({wfm_correct / wfm_total:.0%})"
+            if wfm_total
+            else "0/0",
+        ),
+        (
+            "NOT_WAITING_FOR_ME",
+            f"{nwm_correct}/{nwm_total} ({nwm_correct / nwm_total:.0%})"
+            if nwm_total
+            else "0/0",
+        ),
+        (
+            "UNCERTAIN",
+            f"{unc_correct}/{unc_total} ({unc_correct / unc_total:.0%})"
+            if unc_total
+            else "0/0",
+        ),
     ]
     _print_table_rows(rows)
     print()
@@ -168,7 +208,10 @@ def _print_summary_table(results, correct, errors, accuracy):
 def _print_confusion_matrix(matrix):
     """Print the confusion matrix as a rich table."""
     print()
-    _print_table_header("Confusion Matrix (rows=expected, cols=actual)", ["Expected \\ Actual"] + [_SHORT[d] for d in _LABELS])
+    _print_table_header(
+        "Confusion Matrix (rows=expected, cols=actual)",
+        ["Expected \\ Actual"] + [_SHORT[d] for d in _LABELS],
+    )
     for expected in _LABELS:
         row = [_SHORT[expected]]
         for actual in _LABELS:
@@ -181,7 +224,10 @@ def _print_confusion_matrix(matrix):
 def _print_per_case_table(results):
     """Print per-case results as a rich table."""
     print()
-    _print_table_header("Per-Case Results", ["Status", "ID", "Msgs", "Expected", "Actual", "Description"])
+    _print_table_header(
+        "Per-Case Results",
+        ["Status", "ID", "Msgs", "Expected", "Actual", "Description"],
+    )
     rows = []
     for case, actual, error in results:
         if error:
@@ -193,7 +239,16 @@ def _print_per_case_table(results):
         else:
             status = "FAIL"
             actual_str = _SHORT.get(actual, "?")
-        rows.append((status, case.id, str(len(case.messages)), _SHORT[case.expected], actual_str, case.description[:50]))
+        rows.append(
+            (
+                status,
+                case.id,
+                str(len(case.messages)),
+                _SHORT[case.expected],
+                actual_str,
+                case.description[:50],
+            )
+        )
     _print_table_rows(rows)
     print()
 
@@ -320,7 +375,10 @@ async def _run_eval_suite(
     model = os.environ.get("LLM_MODEL_NAME", "gpt-4.1")
     prompt_version = os.environ.get("WFM_PROMPT_VERSION", DEFAULT_PROMPT_VERSION)
     run_id = save_eval_run(
-        label, model, case_results, prompt_version=prompt_version,
+        label,
+        model,
+        case_results,
+        prompt_version=prompt_version,
     )
     print(f"\n  Results saved: run_id={run_id} (prompt={prompt_version})")
     print(f"  → tests/evaluation/results/{run_id}_{label.lower().replace(' ', '_')}/")

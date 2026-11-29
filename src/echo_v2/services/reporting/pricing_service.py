@@ -121,8 +121,7 @@ def _parse_config(raw: dict[str, Any], *, source: str) -> PricingConfig:
         google = _parse_token_rates(raw["google"])
         modal = raw["modal"]
         modal_gpu = {
-            gpu: _to_decimal(rate)
-            for gpu, rate in modal["gpu_second_usd"].items()
+            gpu: _to_decimal(rate) for gpu, rate in modal["gpu_second_usd"].items()
         }
         audio_cost = modal["audio_cost"]
         fallbacks = raw["estimation_fallbacks"]
@@ -240,7 +239,11 @@ class PricingService:
         cost = (
             (Decimal(non_cached_input) * rates.input_per_million / Decimal(1_000_000))
             + (Decimal(cached) * rates.cached_input_per_million / Decimal(1_000_000))
-            + (Decimal(cache_write) * rates.cache_write_per_million / Decimal(1_000_000))
+            + (
+                Decimal(cache_write)
+                * rates.cache_write_per_million
+                / Decimal(1_000_000)
+            )
             + (Decimal(completion) * rates.output_per_million / Decimal(1_000_000))
         )
         return cost, cost_source

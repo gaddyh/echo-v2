@@ -74,6 +74,7 @@ class WhatsAppConnectionRepository:
     async def get_by_user(self, user_id: str) -> StoredConnection | None: ...
     async def list_for_provider(self, provider: str) -> list[StoredConnection]:
         raise NotImplementedError
+
     async def get_by_provider_id(
         self,
         provider: str,

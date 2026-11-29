@@ -171,7 +171,9 @@ async def tracker() -> IncidentTracker:
     )
 
 
-async def test_mikush_eight_assessments_one_incident_one_alert(tracker: IncidentTracker) -> None:
+async def test_mikush_eight_assessments_one_incident_one_alert(
+    tracker: IncidentTracker,
+) -> None:
     """Mikush's 8 YES assessments → 1 incident, 1 alert per guardian, 7 suppressed."""
     results: list[str] = []
     for spec in MIKUSH_ASSESSMENTS:
@@ -183,12 +185,14 @@ async def test_mikush_eight_assessments_one_incident_one_alert(tracker: Incident
         print(f"{spec['assessment_id']}: {result}")
 
     # First assessment should schedule (NEW)
-    assert results[0] == "scheduled", f"First assessment should be NEW, got {results[0]}"
+    assert results[0] == "scheduled", (
+        f"First assessment should be NEW, got {results[0]}"
+    )
 
     # Remaining 7 should be suppressed (SAME)
     for i, result in enumerate(results[1:], 1):
         assert result == "suppressed", (
-            f"Assessment {i+1} should be suppressed (SAME), got {result}"
+            f"Assessment {i + 1} should be suppressed (SAME), got {result}"
         )
 
     # Exactly 1 scheduled alert (for 1 guardian)
@@ -209,13 +213,20 @@ async def test_mikush_eight_assessments_one_incident_one_alert(tracker: Incident
 
     # All unique evidence IDs accumulated
     expected_evidence = {
-        "efec6d14", "8f3dba0a", "e1037919", "ccfd85eb",
-        "0ad92584", "8791b8cb", "06a45b02",
+        "efec6d14",
+        "8f3dba0a",
+        "e1037919",
+        "ccfd85eb",
+        "0ad92584",
+        "8791b8cb",
+        "06a45b02",
     }
     assert set(active[0].evidence_message_ids) == expected_evidence
 
 
-async def test_distinct_new_issue_produces_second_alert(tracker: IncidentTracker) -> None:
+async def test_distinct_new_issue_produces_second_alert(
+    tracker: IncidentTracker,
+) -> None:
     """After Mikush, a distinct new issue → 2nd incident + 2nd alert."""
     # First: replay all 8 Mikush assessments
     for spec in MIKUSH_ASSESSMENTS:

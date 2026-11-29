@@ -790,6 +790,7 @@ class FakeSchedulingService:
             }
         )
         from echo_v2.domain.scheduling import ScheduledAction, ScheduledActionStatus
+
         return ScheduledAction(
             id="sched-1",
             user_id=user_id,
@@ -830,6 +831,7 @@ async def test_snooze_schedules_reminder():
     assert len(sched.created) == 1
     created = sched.created[0]
     from echo_v2.domain.scheduling import ScheduledActionType
+
     assert created["type"] is ScheduledActionType.SEND_BOT_MESSAGE
     assert created["execute_at_utc"] == NOW + timedelta(hours=1)
     assert created["payload"]["chat_id"] == "972500000001"
@@ -844,7 +846,10 @@ async def test_snooze_schedules_reminder():
     assert created["payload"]["kind"] == "waiting_for_me_reminder"
     assert created["payload"]["active_id"] == active_id
     assert created["payload"]["target_version"] == 1
-    assert created["payload"]["expected_snoozed_until"] == (NOW + timedelta(hours=1)).isoformat()
+    assert (
+        created["payload"]["expected_snoozed_until"]
+        == (NOW + timedelta(hours=1)).isoformat()
+    )
 
 
 async def test_snooze_schedules_reminder_with_token():
@@ -893,9 +898,11 @@ async def test_snooze_without_scheduling_service_does_not_schedule():
 
 async def test_snooze_scheduling_failure_does_not_fail_snooze():
     """If scheduling fails, the snooze action still succeeds."""
+
     class FailingSchedulingService(FakeSchedulingService):
         async def create(self, **kwargs):
             raise RuntimeError("scheduler down")
+
     sched = FailingSchedulingService()
     service, active_repo, _, _ = _make_service(
         scheduling_service=sched,
@@ -919,8 +926,10 @@ async def test_snooze_scheduling_failure_does_not_fail_snooze():
 
 async def test_snooze_scheduling_no_phone_skips_reminder():
     """If user_phone_lookup returns None, no reminder is scheduled."""
+
     async def no_phone(_user_id: str) -> str | None:
         return None
+
     sched = FakeSchedulingService()
     service, active_repo, _, _ = _make_service(
         scheduling_service=sched,
@@ -964,8 +973,10 @@ async def test_snooze_scheduling_no_name_lookup_uses_fallback():
 
 async def test_snooze_scheduling_no_name_uses_fallback():
     """If chat_name_lookup returns None, the reminder uses 'לקוח' fallback."""
+
     async def no_name(_user_id: str, _chat_id: str) -> str | None:
         return None
+
     sched = FakeSchedulingService()
     service, active_repo, _, _ = _make_service(
         scheduling_service=sched,
@@ -997,7 +1008,9 @@ async def test_snooze_reminder_validator_sends_when_active_matches():
     active_id = await _setup_active(active_repo)
     snoozed_until = NOW + timedelta(hours=1)
     await active_repo.snooze(
-        user_id=USER_ID, chat_id=CHAT_ID, snoozed_until=snoozed_until,
+        user_id=USER_ID,
+        chat_id=CHAT_ID,
+        snoozed_until=snoozed_until,
     )
 
     validator = make_snooze_reminder_validator(active_repo)
@@ -1019,7 +1032,9 @@ async def test_snooze_reminder_validator_skips_when_done():
     active_id = await _setup_active(active_repo)
     snoozed_until = NOW + timedelta(hours=1)
     await active_repo.snooze(
-        user_id=USER_ID, chat_id=CHAT_ID, snoozed_until=snoozed_until,
+        user_id=USER_ID,
+        chat_id=CHAT_ID,
+        snoozed_until=snoozed_until,
     )
     # Delete the active item (simulating done).
     await active_repo.delete(user_id=USER_ID, chat_id=CHAT_ID)
@@ -1043,7 +1058,9 @@ async def test_snooze_reminder_validator_skips_on_version_change():
     active_id = await _setup_active(active_repo, target_version=1)
     snoozed_until = NOW + timedelta(hours=1)
     await active_repo.snooze(
-        user_id=USER_ID, chat_id=CHAT_ID, snoozed_until=snoozed_until,
+        user_id=USER_ID,
+        chat_id=CHAT_ID,
+        snoozed_until=snoozed_until,
     )
     # Simulate a new message bumping the version.
     await active_repo.upsert(
@@ -1074,11 +1091,15 @@ async def test_snooze_reminder_validator_skips_on_resnooze():
     old_snoozed = NOW + timedelta(hours=1)
     new_snoozed = NOW + timedelta(hours=3)
     await active_repo.snooze(
-        user_id=USER_ID, chat_id=CHAT_ID, snoozed_until=old_snoozed,
+        user_id=USER_ID,
+        chat_id=CHAT_ID,
+        snoozed_until=old_snoozed,
     )
     # Re-snooze to a different time.
     await active_repo.snooze(
-        user_id=USER_ID, chat_id=CHAT_ID, snoozed_until=new_snoozed,
+        user_id=USER_ID,
+        chat_id=CHAT_ID,
+        snoozed_until=new_snoozed,
     )
 
     validator = make_snooze_reminder_validator(active_repo)

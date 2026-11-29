@@ -23,7 +23,11 @@ class FakeGreenClient:
 
     async def send_message(self, id_instance, api_token, chat_id, message):
         self.calls.append(
-            ("send_message", (id_instance, api_token), {"chat_id": chat_id, "message": message})
+            (
+                "send_message",
+                (id_instance, api_token),
+                {"chat_id": chat_id, "message": message},
+            )
         )
         return self.send_response_id
 

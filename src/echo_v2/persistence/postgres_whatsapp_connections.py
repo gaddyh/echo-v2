@@ -121,7 +121,8 @@ class PostgresWhatsAppConnectionRepository(WhatsAppConnectionRepository):
         async with self._session() as session:
             stmt = select(WhatsAppConnectionRow).where(
                 WhatsAppConnectionRow.provider == ref.provider,
-                WhatsAppConnectionRow.provider_connection_id == ref.provider_connection_id,
+                WhatsAppConnectionRow.provider_connection_id
+                == ref.provider_connection_id,
             )
             row = (await session.execute(stmt)).scalar_one_or_none()
             return self._row_to_domain(row) if row else None
@@ -136,9 +137,11 @@ class PostgresWhatsAppConnectionRepository(WhatsAppConnectionRepository):
 
     async def list_for_provider(self, provider: str) -> list[StoredConnection]:
         async with self._session() as session:
-            stmt = select(WhatsAppConnectionRow).where(
-                WhatsAppConnectionRow.provider == provider
-            ).order_by(WhatsAppConnectionRow.updated_at.desc())
+            stmt = (
+                select(WhatsAppConnectionRow)
+                .where(WhatsAppConnectionRow.provider == provider)
+                .order_by(WhatsAppConnectionRow.updated_at.desc())
+            )
             rows = (await session.execute(stmt)).scalars().all()
             return [self._row_to_domain(row) for row in rows]
 
@@ -167,7 +170,8 @@ class PostgresWhatsAppConnectionRepository(WhatsAppConnectionRepository):
                 update(WhatsAppConnectionRow)
                 .where(
                     WhatsAppConnectionRow.provider == ref.provider,
-                    WhatsAppConnectionRow.provider_connection_id == ref.provider_connection_id,
+                    WhatsAppConnectionRow.provider_connection_id
+                    == ref.provider_connection_id,
                 )
                 .values(
                     connection_status=status.value,
@@ -179,11 +183,10 @@ class PostgresWhatsAppConnectionRepository(WhatsAppConnectionRepository):
 
     async def get_credentials(self, ref: ConnectionRef) -> ProviderCredentials | None:
         async with self._session() as session:
-            stmt = select(
-                WhatsAppConnectionRow.credentials
-            ).where(
+            stmt = select(WhatsAppConnectionRow.credentials).where(
                 WhatsAppConnectionRow.provider == ref.provider,
-                WhatsAppConnectionRow.provider_connection_id == ref.provider_connection_id,
+                WhatsAppConnectionRow.provider_connection_id
+                == ref.provider_connection_id,
             )
             ciphertext = (await session.execute(stmt)).scalar_one_or_none()
             if ciphertext is None:

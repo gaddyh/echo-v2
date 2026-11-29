@@ -89,7 +89,9 @@ class PostgresScheduledActionRepository(ScheduledActionRepository):
             )
             await session.execute(stmt)
 
-    async def create_once(self, action: ScheduledAction) -> tuple[ScheduledAction, bool]:
+    async def create_once(
+        self, action: ScheduledAction
+    ) -> tuple[ScheduledAction, bool]:
         """Insert if absent. Returns ``(action, created)``.
 
         Uses ``ON CONFLICT (id) DO NOTHING`` so a retry never overwrites an
@@ -127,9 +129,7 @@ class PostgresScheduledActionRepository(ScheduledActionRepository):
 
     async def get(self, action_id: str) -> ScheduledAction | None:
         async with self._session() as session:
-            stmt = select(ScheduledActionRow).where(
-                ScheduledActionRow.id == action_id
-            )
+            stmt = select(ScheduledActionRow).where(ScheduledActionRow.id == action_id)
             row = (await session.execute(stmt)).scalar_one_or_none()
             return self._row_to_domain(row) if row else None
 
@@ -185,7 +185,11 @@ class PostgresScheduledActionRepository(ScheduledActionRepository):
             )
             await session.execute(stmt_update)
             # Return a domain object reflecting the new state.
-            return self._row_to_domain(row, override_status=ScheduledActionStatus.IN_PROGRESS, override_claimed_at=now_utc)
+            return self._row_to_domain(
+                row,
+                override_status=ScheduledActionStatus.IN_PROGRESS,
+                override_claimed_at=now_utc,
+            )
 
     async def mark_succeeded(
         self,
@@ -247,7 +251,8 @@ class PostgresScheduledActionRepository(ScheduledActionRepository):
             stmt = (
                 update(ScheduledActionRow)
                 .where(
-                    ScheduledActionRow.status == ScheduledActionStatus.IN_PROGRESS.value,
+                    ScheduledActionRow.status
+                    == ScheduledActionStatus.IN_PROGRESS.value,
                     ScheduledActionRow.claimed_at < threshold,
                 )
                 .values(
@@ -277,7 +282,9 @@ class PostgresScheduledActionRepository(ScheduledActionRepository):
             stmt = (
                 update(ScheduledActionRow)
                 .where(ScheduledActionRow.id == action_id)
-                .where(ScheduledActionRow.status == ScheduledActionStatus.IN_PROGRESS.value)
+                .where(
+                    ScheduledActionRow.status == ScheduledActionStatus.IN_PROGRESS.value
+                )
                 .values(
                     status=status.value,
                     result=result,

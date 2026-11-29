@@ -26,7 +26,12 @@ def upgrade() -> None:
         sa.Column("scheduled_for", sa.TIMESTAMP(timezone=True), nullable=True),
         sa.Column("pending_since", sa.TIMESTAMP(timezone=True), nullable=True),
         sa.Column("status", sa.Text(), nullable=False),
-        sa.Column("started_at", sa.TIMESTAMP(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column(
+            "started_at",
+            sa.TIMESTAMP(timezone=True),
+            server_default=sa.func.now(),
+            nullable=False,
+        ),
         sa.Column("finished_at", sa.TIMESTAMP(timezone=True), nullable=True),
         sa.Column("result_id", postgresql.UUID(as_uuid=False), nullable=True),
         sa.Column("model", sa.Text(), nullable=True),

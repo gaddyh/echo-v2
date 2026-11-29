@@ -43,7 +43,9 @@ def build_guard_parent_alert_router(
                 content=GUARD_PARENT_ALERT_EXPIRED_PAGE,
                 headers=_headers(),
             )
-        response = RedirectResponse(url="/guard/alert", status_code=303, headers=_headers())
+        response = RedirectResponse(
+            url="/guard/alert", status_code=303, headers=_headers()
+        )
         response.set_cookie(
             key=_SESSION_COOKIE,
             value=resolved.session_id,

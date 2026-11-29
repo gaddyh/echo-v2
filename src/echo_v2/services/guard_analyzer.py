@@ -462,7 +462,9 @@ def _analysis_from_output(
         )
     return GuardAnalysis(
         signals=tuple(dict.fromkeys(signal.value for signal in output.signals)),
-        categories=tuple(dict.fromkeys(category.value for category in output.categories)),
+        categories=tuple(
+            dict.fromkeys(category.value for category in output.categories)
+        ),
         evidence_message_ids=evidence_ids,
         confidence=output.confidence,
         reason=output.reason,

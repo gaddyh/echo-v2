@@ -66,7 +66,9 @@ def _updated(message: WahaInboxMessage, *, data: str, **overrides) -> WahaInboxM
         session=overrides.get("session", message.session),
         message_id=overrides.get("message_id", message.message_id),
         chat_jid=overrides.get("chat_jid", message.chat_jid),
-        whatsapp_timestamp=overrides.get("whatsapp_timestamp", message.whatsapp_timestamp),
+        whatsapp_timestamp=overrides.get(
+            "whatsapp_timestamp", message.whatsapp_timestamp
+        ),
         from_me=overrides.get("from_me", message.from_me),
         is_real=overrides.get("is_real", message.is_real),
         data=data,
@@ -345,9 +347,7 @@ async def test_complete_claimed_marks_processed_once(
 ) -> None:
     message = _message()
     await repo.ingest_batch("b-1", [message])
-    claimed = (
-        await repo.claim_pending("worker-1", batch_size=1, lease_seconds=60)
-    )[0]
+    claimed = (await repo.claim_pending("worker-1", batch_size=1, lease_seconds=60))[0]
 
     assert await repo.complete_claimed(claimed) is True
     # Second completion is a no-op (already processed).
@@ -360,9 +360,7 @@ async def test_mark_failed_releases_row_for_retry(
 ) -> None:
     message = _message()
     await repo.ingest_batch("b-1", [message])
-    claimed = (
-        await repo.claim_pending("worker-1", batch_size=1, lease_seconds=60)
-    )[0]
+    claimed = (await repo.claim_pending("worker-1", batch_size=1, lease_seconds=60))[0]
 
     await repo.mark_failed(claimed, "boom")
 
@@ -373,9 +371,7 @@ async def test_mark_failed_releases_row_for_retry(
     assert row.last_error == "boom"
 
     # Re-claimed on the next poll, attempt_count grows.
-    reclaimed = await repo.claim_pending(
-        "worker-2", batch_size=1, lease_seconds=60
-    )
+    reclaimed = await repo.claim_pending("worker-2", batch_size=1, lease_seconds=60)
     assert len(reclaimed) == 1
     assert reclaimed[0].worker_id == "worker-2"
     row = await _fetch_row(session_factory, message.session, message.message_id)
@@ -389,12 +385,16 @@ async def test_attempt_cap_stops_retrying(
     message = _message()
     await repo.ingest_batch("b-1", [message])
     claimed = (
-        await repo.claim_pending("worker-1", batch_size=1, lease_seconds=60, max_attempts=1)
+        await repo.claim_pending(
+            "worker-1", batch_size=1, lease_seconds=60, max_attempts=1
+        )
     )[0]
     await repo.mark_failed(claimed, "terminal-ish")
 
     assert (
-        await repo.claim_pending("worker-1", batch_size=1, lease_seconds=60, max_attempts=1)
+        await repo.claim_pending(
+            "worker-1", batch_size=1, lease_seconds=60, max_attempts=1
+        )
         == []
     )
     row = await _fetch_row(session_factory, message.session, message.message_id)
@@ -430,9 +430,7 @@ async def test_complete_claimed_rejected_when_revision_advanced(
 ) -> None:
     base = _message()
     await repo.ingest_batch("b-1", [base])
-    claimed = (
-        await repo.claim_pending("worker-1", batch_size=1, lease_seconds=60)
-    )[0]
+    claimed = (await repo.claim_pending("worker-1", batch_size=1, lease_seconds=60))[0]
 
     # The payload is updated mid-processing: revision bumps, status resets.
     revised = _updated(base, data='{"edit": true}', batch_id="b-2")
@@ -445,9 +443,9 @@ async def test_complete_claimed_rejected_when_revision_advanced(
     assert row.revision == 2
 
     # The new revision is claimable and completable.
-    reclaimed = (
-        await repo.claim_pending("worker-2", batch_size=1, lease_seconds=60)
-    )[0]
+    reclaimed = (await repo.claim_pending("worker-2", batch_size=1, lease_seconds=60))[
+        0
+    ]
     assert reclaimed.revision == 2
     assert await repo.complete_claimed(reclaimed) is True
 
@@ -478,9 +476,7 @@ async def test_claim_and_completion_set_latency_timestamps(
 
     message = _message()
     await repo.ingest_batch("b-1", [message])
-    claimed = (
-        await repo.claim_pending("worker-1", batch_size=1, lease_seconds=60)
-    )[0]
+    claimed = (await repo.claim_pending("worker-1", batch_size=1, lease_seconds=60))[0]
     async with repo._session_factory() as session:
         row = (
             await session.execute(
@@ -517,9 +513,7 @@ async def test_revision_update_resets_latency_timestamps(
 
     message = _message()
     await repo.ingest_batch("b-1", [message])
-    claimed = (
-        await repo.claim_pending("worker-1", batch_size=1, lease_seconds=60)
-    )[0]
+    claimed = (await repo.claim_pending("worker-1", batch_size=1, lease_seconds=60))[0]
     assert await repo.complete_claimed(claimed) is True
 
     revised = replace(message, data='{"text": "v2"}', sha256=None)

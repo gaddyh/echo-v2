@@ -23,7 +23,9 @@ async def test_client_calls_connector_with_bearer_and_paths():
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         if request.url.path == "/connections":
-            return httpx.Response(201, json={"connection_id": "c1", "status": "provisioning"})
+            return httpx.Response(
+                201, json={"connection_id": "c1", "status": "provisioning"}
+            )
         if request.url.path.endswith("/unpair"):
             return httpx.Response(204)
         return httpx.Response(200, json={"status": "connected"})
@@ -34,7 +36,9 @@ async def test_client_calls_connector_with_bearer_and_paths():
     await client.unpair("c1")
     assert requests[0].headers["authorization"] == "Bearer secret"
     assert [request.url.path for request in requests] == [
-        "/connections", "/connections/c1/status", "/connections/c1/unpair"
+        "/connections",
+        "/connections/c1/status",
+        "/connections/c1/unpair",
     ]
     await client.aclose()
 
@@ -77,7 +81,9 @@ async def test_get_media_url_and_resolver_use_reference() -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        return httpx.Response(200, json={"media_download_url": "https://media.test/signed"})
+        return httpx.Response(
+            200, json={"media_download_url": "https://media.test/signed"}
+        )
 
     client = _client(handler)
     reference = "baileys:c1:message-1"
@@ -92,7 +98,10 @@ async def test_get_media_url_and_resolver_use_reference() -> None:
         sender_id=None,
         media_reference=reference,
     )
-    assert await BaileysMediaUrlResolver(client).resolve(message) == "https://media.test/signed"
+    assert (
+        await BaileysMediaUrlResolver(client).resolve(message)
+        == "https://media.test/signed"
+    )
     assert requests[0].url.params["reference"] == reference
     await client.aclose()
 

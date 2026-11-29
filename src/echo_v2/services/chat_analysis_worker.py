@@ -234,7 +234,9 @@ class ChatAnalysisProcessor:
     ) -> PreparedAnalysis:
         _logger.info(
             "wfm analysis start user_id=%s chat_id=%s version=%d",
-            user_id, chat_id, target_version,
+            user_id,
+            chat_id,
+            target_version,
         )
         messages = await self._messages.list_for_analysis(
             user_id=user_id,
@@ -243,13 +245,27 @@ class ChatAnalysisProcessor:
             max_no_outbound=self._max_no_outbound,
         )
 
-        _logger.info("wfm messages loaded user_id=%s chat_id=%s count=%d", user_id, chat_id, len(messages))
-        effective_text: dict[str, str] = {message.id: message.text or "" for message in messages}
+        _logger.info(
+            "wfm messages loaded user_id=%s chat_id=%s count=%d",
+            user_id,
+            chat_id,
+            len(messages),
+        )
+        effective_text: dict[str, str] = {
+            message.id: message.text or "" for message in messages
+        }
         enrichment_views = None
         if self._enrichment is not None:
-            _logger.info("wfm enrichment start user_id=%s chat_id=%s count=%d", user_id, chat_id, len(messages))
+            _logger.info(
+                "wfm enrichment start user_id=%s chat_id=%s count=%d",
+                user_id,
+                chat_id,
+                len(messages),
+            )
             enrichment_views = await self._enrichment.enrich(messages)
-            _logger.info("wfm enrichment complete user_id=%s chat_id=%s", user_id, chat_id)
+            _logger.info(
+                "wfm enrichment complete user_id=%s chat_id=%s", user_id, chat_id
+            )
             effective_text = {
                 view.message.id: view.effective_text for view in enrichment_views
             }
@@ -272,7 +288,12 @@ class ChatAnalysisProcessor:
                 for m in messages
             ],
         )
-        _logger.info("wfm analyzer start user_id=%s chat_id=%s input_count=%d", user_id, chat_id, len(messages))
+        _logger.info(
+            "wfm analyzer start user_id=%s chat_id=%s input_count=%d",
+            user_id,
+            chat_id,
+            len(messages),
+        )
         result = await self._analyzer.analyze(conversation)
         _logger.info(
             "analysis for chat %s/%s (version %d): %s (confidence=%s)",
@@ -325,9 +346,13 @@ class ChatAnalysisProcessor:
                 if url:
                     message.media_download_url = url
             except Exception as exc:  # noqa: BLE001 - media is best-effort
-                _logger.warning("media URL refresh failed for message %s: %s", message.id, exc)
+                _logger.warning(
+                    "media URL refresh failed for message %s: %s", message.id, exc
+                )
 
-    async def _transcribe_audio_messages(self, messages: list[Message]) -> list[Message]:
+    async def _transcribe_audio_messages(
+        self, messages: list[Message]
+    ) -> list[Message]:
         """Transcribe audio messages that have a download URL but no text.
 
         For each message with ``message_type == "audio"``, ``text is None``,
@@ -382,8 +407,7 @@ class ChatAnalysisProcessor:
                         msg = dataclasses.replace(msg, text=transcript)
                 except Exception:
                     _logger.exception(
-                        "audio transcription failed for message %s; "
-                        "using text=None",
+                        "audio transcription failed for message %s; using text=None",
                         msg.id,
                     )
             result_messages.append(msg)
@@ -450,8 +474,7 @@ class ChatAnalysisProcessor:
                         msg = dataclasses.replace(msg, text=summary.text)
                 except Exception:
                     _logger.exception(
-                        "media summarization failed for message %s; "
-                        "using text=None",
+                        "media summarization failed for message %s; using text=None",
                         msg.id,
                     )
             result_messages.append(msg)
@@ -506,8 +529,7 @@ class ChatAnalysisProcessor:
                 msg = dataclasses.replace(msg, text=new_text)
             except Exception:
                 _logger.exception(
-                    "link summarization failed for message %s; "
-                    "keeping original text",
+                    "link summarization failed for message %s; keeping original text",
                     msg.id,
                 )
             result_messages.append(msg)
@@ -646,10 +668,12 @@ class ChatAnalysisWorker:
 
         run_tree = get_current_run_tree()
         if run_tree is not None:
-            run_tree.add_metadata({
-                "user_id_hash": correlation_id(str(chat.user_id)),
-                "chat_id_hash": correlation_id(str(chat.chat_id)),
-            })
+            run_tree.add_metadata(
+                {
+                    "user_id_hash": correlation_id(str(chat.user_id)),
+                    "chat_id_hash": correlation_id(str(chat.chat_id)),
+                }
+            )
 
         # Process (outside any transaction — no lock held)
         prepared = await self._processor.process(
@@ -679,8 +703,7 @@ class ChatAnalysisWorker:
                 await self._run_judge(prepared)
         elif outcome.status == "stale":
             _logger.info(
-                "chat %s/%s version changed during processing (%d), "
-                "discarding result",
+                "chat %s/%s version changed during processing (%d), discarding result",
                 chat.user_id,
                 chat.chat_id,
                 version_being_processed,

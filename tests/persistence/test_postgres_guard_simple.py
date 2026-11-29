@@ -107,7 +107,9 @@ async def test_assessments_are_isolated_and_resolution_is_separate(
         )
     )
 
-    current = await repository.latest_unresolved(child_user_id=child, chat_id="group@g.us")
+    current = await repository.latest_unresolved(
+        child_user_id=child, chat_id="group@g.us"
+    )
     assert current is not None
     assert current.id == result_id
     assert current.parent_should_know is True
@@ -115,9 +117,10 @@ async def test_assessments_are_isolated_and_resolution_is_separate(
     assert await repository.resolve(
         assessment_id=result_id, resolved_by="guardian", resolved_at=NOW
     )
-    assert await repository.latest_unresolved(
-        child_user_id=child, chat_id="group@g.us"
-    ) is None
+    assert (
+        await repository.latest_unresolved(child_user_id=child, chat_id="group@g.us")
+        is None
+    )
     listed = await repository.list_for_chat(child_user_id=child, chat_id="group@g.us")
     assert len(listed) == 3
     assert listed[0].resolved_at == NOW
@@ -126,7 +129,9 @@ async def test_assessments_are_isolated_and_resolution_is_separate(
         child_user_ids=[child], chat_name="class", limit=10
     )
     assert len(filtered) == 3
-    counts = await repository.count_for_children(child_user_ids=[child], chat_name="class")
+    counts = await repository.count_for_children(
+        child_user_ids=[child], chat_name="class"
+    )
     assert counts == {"analyzed": 3, "yes": 1, "no": 1, "unknown": 1}
     uncertain = await repository.list_for_children(
         child_user_ids=[child], chat_name="class", decision="uncertain", limit=10
@@ -169,10 +174,12 @@ async def test_postgres_message_window_reports_bounds_connections_and_unknown_se
 
 
 def test_guard_diagnostics_are_json_safe() -> None:
-    value = _json_safe_diagnostics({
-        "retry_at": NOW,
-        "items": (NOW, {"nested": NOW}),
-    })
+    value = _json_safe_diagnostics(
+        {
+            "retry_at": NOW,
+            "items": (NOW, {"nested": NOW}),
+        }
+    )
     assert value == {
         "retry_at": NOW.isoformat(),
         "items": [NOW.isoformat(), {"nested": NOW.isoformat()}],

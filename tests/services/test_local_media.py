@@ -20,14 +20,18 @@ def test_local_media_root_honors_env(
     assert local_media_root() == tmp_path.resolve()
 
 
-def test_reads_file_inside_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_reads_file_inside_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("WAHA_MEDIA_CACHE_DIR", str(tmp_path))
     media = tmp_path / "audio-abc.ogg"
     media.write_bytes(b"payload")
     assert read_local_media_url(media.as_uri()) == b"payload"
 
 
-def test_rejects_path_outside_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rejects_path_outside_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root = tmp_path / "cache"
     root.mkdir()
     monkeypatch.setenv("WAHA_MEDIA_CACHE_DIR", str(root))
@@ -50,7 +54,9 @@ def test_rejects_existing_file_outside_root(
         read_local_media_url(passwd.as_uri())
 
 
-def test_rejects_symlink_escape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rejects_symlink_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root = tmp_path / "cache"
     root.mkdir()
     monkeypatch.setenv("WAHA_MEDIA_CACHE_DIR", str(root))

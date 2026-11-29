@@ -80,9 +80,7 @@ def test_rejects_wrong_event_type_and_provider() -> None:
             _payload(event_type="message"), inbox_id=7
         )
     with pytest.raises(ValueError, match="provider"):
-        BaileysConnectionStateEvent.from_payload(
-            _payload(provider="green"), inbox_id=7
-        )
+        BaileysConnectionStateEvent.from_payload(_payload(provider="green"), inbox_id=7)
 
 
 @pytest.mark.parametrize(
@@ -129,7 +127,10 @@ def _message_payload(**overrides: object) -> dict[str, object]:
         "timestamp": "2026-10-03T00:00:00Z",
         "kind": "audio",
         "text": None,
-        "sender": {"canonical_id": "15551234567@s.whatsapp.net", "display_name": "Alice"},
+        "sender": {
+            "canonical_id": "15551234567@s.whatsapp.net",
+            "display_name": "Alice",
+        },
         "media_reference": "message:msg",
         "media_download_url": "https://connector.test/media/connection/message%3Amsg?expires=1&signature=x",
         "media_mime_type": "audio/ogg",
@@ -191,7 +192,14 @@ def test_message_parser_rejects_wrong_envelope(field: str, value: object) -> Non
 def test_message_parser_rejects_invalid_optional_metadata() -> None:
     from echo_v2.integrations.baileys.events import BaileysMessageEvent
 
-    for field in ("text", "chat_name", "media_reference", "media_download_url", "media_mime_type", "media_file_name"):
+    for field in (
+        "text",
+        "chat_name",
+        "media_reference",
+        "media_download_url",
+        "media_mime_type",
+        "media_file_name",
+    ):
         with pytest.raises(ValueError, match=field):
             BaileysMessageEvent.from_payload(_message_payload(**{field: 1}))
 
