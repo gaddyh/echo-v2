@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from sqlalchemy import or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -21,13 +22,24 @@ from echo_v2.persistence.orm import GuardJudgeEvaluationRow
 
 class GuardJudgeEvaluationRepository(Protocol):
     async def claim_due(
-        self, *, limit: int = 20, lease_seconds: int = 120
+        self, *, limit: int = 20, lease_seconds: int = 300
     ) -> list[GuardJudgeOutboxJob]: ...
+
+    async def reserve_daily_budget(
+        self,
+        job: GuardJudgeOutboxJob,
+        *,
+        daily_limit_usd: float | None,
+        reservation_usd: float,
+    ) -> bool: ...
+
+    async def defer_for_budget(self, job: GuardJudgeOutboxJob) -> bool: ...
 
     async def save_judgment(
         self,
         job_id: str,
         *,
+        lease_token: str,
         result: dict[str, Any],
         judge_model: str,
         judge_provider: str,
@@ -40,9 +52,9 @@ class GuardJudgeEvaluationRepository(Protocol):
         estimated_cost_usd: float | None,
         price_version: str | None,
         queue_id: str | None,
-    ) -> None: ...
+    ) -> bool: ...
 
-    async def mark_completed(self, job_id: str) -> None: ...
+    async def mark_completed(self, job_id: str, *, lease_token: str) -> bool: ...
 
     async def retry_or_fail(
         self,
@@ -52,9 +64,13 @@ class GuardJudgeEvaluationRepository(Protocol):
         max_attempts: int,
         backoff_seconds: int,
         queue_stage: bool = False,
-    ) -> None: ...
+    ) -> bool: ...
 
-    async def skip(self, job_id: str, *, reason: str) -> None: ...
+    async def skip(self, job: GuardJudgeOutboxJob, *, reason: str) -> bool: ...
+
+    async def cleanup_terminal_before(
+        self, *, cutoff: datetime, limit: int = 500
+    ) -> int: ...
 
 
 async def enqueue_guard_judge_job(
@@ -86,12 +102,15 @@ async def enqueue_guard_judge_job(
     )
 
 
+_BUDGET_LOCK_KEY = 0x4543484F5F474A42
+
+
 class PostgresGuardJudgeEvaluationRepository:
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
 
     async def claim_due(
-        self, *, limit: int = 20, lease_seconds: int = 120
+        self, *, limit: int = 20, lease_seconds: int = 300
     ) -> list[GuardJudgeOutboxJob]:
         now = datetime.now(timezone.utc)
         async with self._session_factory() as session:
@@ -123,6 +142,7 @@ class PostgresGuardJudgeEvaluationRepository:
             jobs = []
             for row in rows:
                 row.status = "running"
+                row.lease_token = str(uuid4())
                 row.lease_expires_at = now + timedelta(seconds=lease_seconds)
                 if row.judge_result is None:
                     row.attempt_count += 1
@@ -133,10 +153,93 @@ class PostgresGuardJudgeEvaluationRepository:
             await session.commit()
             return jobs
 
+    async def reserve_daily_budget(
+        self,
+        job: GuardJudgeOutboxJob,
+        *,
+        daily_limit_usd: float | None,
+        reservation_usd: float,
+    ) -> bool:
+        now = datetime.now(timezone.utc)
+        today = now.date()
+        async with self._session_factory() as session:
+            await session.execute(select(func.pg_advisory_xact_lock(_BUDGET_LOCK_KEY)))
+            row = (
+                await session.execute(
+                    select(GuardJudgeEvaluationRow)
+                    .where(GuardJudgeEvaluationRow.id == UUID(job.id))
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if (
+                row is None
+                or row.status != "running"
+                or str(row.lease_token) != job.lease_token
+                or row.lease_expires_at is None
+                or row.lease_expires_at <= now
+            ):
+                await session.rollback()
+                return False
+            if daily_limit_usd is None:
+                await session.commit()
+                return True
+            if row.budget_date == today and row.reserved_cost_usd is not None:
+                await session.commit()
+                return True
+            already_reserved = await session.scalar(
+                select(
+                    func.coalesce(
+                        func.sum(GuardJudgeEvaluationRow.reserved_cost_usd), 0
+                    )
+                ).where(GuardJudgeEvaluationRow.budget_date == today)
+            )
+            reserved = Decimal(str(already_reserved or 0))
+            amount = Decimal(str(reservation_usd))
+            if reserved + amount > Decimal(str(daily_limit_usd)):
+                await session.rollback()
+                return False
+            row.budget_date = today
+            row.reserved_cost_usd = amount
+            row.updated_at = now
+            await session.commit()
+            return True
+
+    async def defer_for_budget(self, job: GuardJudgeOutboxJob) -> bool:
+        now = datetime.now(timezone.utc)
+        tomorrow = datetime.combine(
+            now.date() + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc
+        )
+        async with self._session_factory() as session:
+            row = (
+                await session.execute(
+                    select(GuardJudgeEvaluationRow)
+                    .where(GuardJudgeEvaluationRow.id == UUID(job.id))
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if (
+                row is None
+                or row.status != "running"
+                or str(row.lease_token) != job.lease_token
+                or row.lease_expires_at is None
+                or row.lease_expires_at <= now
+            ):
+                await session.rollback()
+                return False
+            row.status = "pending"
+            row.next_attempt_at = tomorrow
+            row.lease_expires_at = None
+            row.lease_token = None
+            row.last_error = "daily cost limit reached"
+            row.updated_at = now
+            await session.commit()
+            return True
+
     async def save_judgment(
         self,
         job_id: str,
         *,
+        lease_token: str,
         result: dict[str, Any],
         judge_model: str,
         judge_provider: str,
@@ -149,13 +252,26 @@ class PostgresGuardJudgeEvaluationRepository:
         estimated_cost_usd: float | None,
         price_version: str | None,
         queue_id: str | None,
-    ) -> None:
+    ) -> bool:
         now = datetime.now(timezone.utc)
         async with self._session_factory() as session:
-            row = await session.get(GuardJudgeEvaluationRow, UUID(job_id))
-            if row is None or row.status != "running" or row.judge_result is not None:
+            row = (
+                await session.execute(
+                    select(GuardJudgeEvaluationRow)
+                    .where(GuardJudgeEvaluationRow.id == UUID(job_id))
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if (
+                row is None
+                or row.status != "running"
+                or str(row.lease_token) != lease_token
+                or row.lease_expires_at is None
+                or row.lease_expires_at <= now
+                or row.judge_result is not None
+            ):
                 await session.rollback()
-                return
+                return False
             row.judge_result = _json_safe(result)
             row.judge_model = judge_model
             row.judge_provider = judge_provider
@@ -170,25 +286,46 @@ class PostgresGuardJudgeEvaluationRepository:
                 if estimated_cost_usd is not None
                 else None
             )
+            if estimated_cost_usd is not None:
+                row.reserved_cost_usd = Decimal(str(estimated_cost_usd))
+                row.budget_date = row.budget_date or now.date()
             row.price_version = price_version
             row.queue_id = queue_id
             row.status = "queue_pending" if queue_id else "completed"
             row.lease_expires_at = None
             row.next_attempt_at = now
             row.updated_at = now
+            row.lease_token = None
             await session.commit()
+            return True
 
-    async def mark_completed(self, job_id: str) -> None:
+    async def mark_completed(self, job_id: str, *, lease_token: str) -> bool:
+        now = datetime.now(timezone.utc)
         async with self._session_factory() as session:
-            row = await session.get(GuardJudgeEvaluationRow, UUID(job_id))
-            if row is None or row.judge_result is None:
+            row = (
+                await session.execute(
+                    select(GuardJudgeEvaluationRow)
+                    .where(GuardJudgeEvaluationRow.id == UUID(job_id))
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if (
+                row is None
+                or row.judge_result is None
+                or row.status != "running"
+                or str(row.lease_token) != lease_token
+                or row.lease_expires_at is None
+                or row.lease_expires_at <= now
+            ):
                 await session.rollback()
-                return
+                return False
             row.status = "completed"
             row.lease_expires_at = None
+            row.lease_token = None
             row.last_error = None
-            row.updated_at = datetime.now(timezone.utc)
+            row.updated_at = now
             await session.commit()
+            return True
 
     async def retry_or_fail(
         self,
@@ -198,38 +335,101 @@ class PostgresGuardJudgeEvaluationRepository:
         max_attempts: int,
         backoff_seconds: int,
         queue_stage: bool = False,
-    ) -> None:
+    ) -> bool:
         attempts = job.queue_attempt_count if queue_stage else job.attempt_count
         status = "queue_pending" if queue_stage else "pending"
         now = datetime.now(timezone.utc)
         async with self._session_factory() as session:
-            row = await session.get(GuardJudgeEvaluationRow, UUID(job.id))
-            if row is None:
+            row = (
+                await session.execute(
+                    select(GuardJudgeEvaluationRow)
+                    .where(GuardJudgeEvaluationRow.id == UUID(job.id))
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if (
+                row is None
+                or row.status != "running"
+                or str(row.lease_token) != job.lease_token
+                or row.lease_expires_at is None
+                or row.lease_expires_at <= now
+            ):
                 await session.rollback()
-                return
+                return False
             row.status = status if attempts < max_attempts else "failed"
             row.last_error = error[:500]
             row.lease_expires_at = None
+            row.lease_token = None
             row.next_attempt_at = now + timedelta(seconds=backoff_seconds)
             row.updated_at = now
             await session.commit()
+            return True
 
-    async def skip(self, job_id: str, *, reason: str) -> None:
+    async def cleanup_terminal_before(
+        self, *, cutoff: datetime, limit: int = 500
+    ) -> int:
         async with self._session_factory() as session:
-            row = await session.get(GuardJudgeEvaluationRow, UUID(job_id))
-            if row is None:
+            old_ids = list(
+                (
+                    await session.execute(
+                        select(GuardJudgeEvaluationRow.id)
+                        .where(
+                            GuardJudgeEvaluationRow.status.in_(
+                                ("completed", "failed", "skipped")
+                            ),
+                            GuardJudgeEvaluationRow.created_at < cutoff,
+                        )
+                        .order_by(GuardJudgeEvaluationRow.created_at)
+                        .limit(limit)
+                        .with_for_update(skip_locked=True)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if not old_ids:
                 await session.rollback()
-                return
+                return 0
+            await session.execute(
+                delete(GuardJudgeEvaluationRow).where(
+                    GuardJudgeEvaluationRow.id.in_(old_ids)
+                )
+            )
+            await session.commit()
+            return len(old_ids)
+
+    async def skip(self, job: GuardJudgeOutboxJob, *, reason: str) -> bool:
+        now = datetime.now(timezone.utc)
+        async with self._session_factory() as session:
+            row = (
+                await session.execute(
+                    select(GuardJudgeEvaluationRow)
+                    .where(GuardJudgeEvaluationRow.id == UUID(job.id))
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if (
+                row is None
+                or row.status != "running"
+                or str(row.lease_token) != job.lease_token
+                or row.lease_expires_at is None
+                or row.lease_expires_at <= now
+            ):
+                await session.rollback()
+                return False
             row.status = "skipped"
             row.last_error = reason[:500]
             row.lease_expires_at = None
-            row.updated_at = datetime.now(timezone.utc)
+            row.lease_token = None
+            row.updated_at = now
             await session.commit()
+            return True
 
 
 class InMemoryGuardJudgeEvaluationRepository:
     def __init__(self) -> None:
         self.jobs: list[GuardJudgeOutboxJob] = []
+        self._budget_lock = asyncio.Lock()
 
     async def enqueue(
         self,
@@ -274,15 +474,19 @@ class InMemoryGuardJudgeEvaluationRepository:
                 status="pending",
                 attempt_count=0,
                 queue_attempt_count=0,
+                created_at=datetime.now(timezone.utc),
             )
         )
 
     async def claim_due(
-        self, *, limit: int = 20, lease_seconds: int = 120
+        self, *, limit: int = 20, lease_seconds: int = 300
     ) -> list[GuardJudgeOutboxJob]:
         claimed = []
+        now = datetime.now(timezone.utc)
         for index, job in enumerate(self.jobs):
             if job.status not in {"pending", "queue_pending", "running"}:
+                continue
+            if job.next_attempt_at is not None and job.next_attempt_at > now:
                 continue
             if (
                 job.status == "running"
@@ -296,8 +500,8 @@ class InMemoryGuardJudgeEvaluationRepository:
                 attempt_count=job.attempt_count + (job.judge_result is None),
                 queue_attempt_count=job.queue_attempt_count
                 + (job.judge_result is not None),
-                lease_expires_at=datetime.now(timezone.utc)
-                + timedelta(seconds=lease_seconds),
+                lease_token=str(uuid4()),
+                lease_expires_at=now + timedelta(seconds=lease_seconds),
             )
             self.jobs[index] = claimed_job
             claimed.append(claimed_job)
@@ -305,10 +509,82 @@ class InMemoryGuardJudgeEvaluationRepository:
                 break
         return claimed
 
-    async def save_judgment(self, job_id: str, **values: Any) -> None:
+    async def reserve_daily_budget(
+        self,
+        job: GuardJudgeOutboxJob,
+        *,
+        daily_limit_usd: float | None,
+        reservation_usd: float,
+    ) -> bool:
+        async with self._budget_lock:
+            current_day = datetime.now(timezone.utc).date()
+            reserved = sum(
+                item.reserved_cost_usd or 0
+                for item in self.jobs
+                if item.budget_date == current_day
+            )
+            current = next((item for item in self.jobs if item.id == job.id), None)
+            if (
+                current is None
+                or current.lease_token != job.lease_token
+                or current.lease_expires_at is None
+                or current.lease_expires_at <= datetime.now(timezone.utc)
+            ):
+                return False
+            if (
+                current.budget_date == current_day
+                and current.reserved_cost_usd is not None
+            ):
+                return True
+            if (
+                daily_limit_usd is not None
+                and reserved + reservation_usd > daily_limit_usd
+            ):
+                return False
+            self._update(
+                job.id,
+                budget_date=current_day,
+                reserved_cost_usd=reservation_usd,
+            )
+            return True
+
+    async def defer_for_budget(self, job: GuardJudgeOutboxJob) -> bool:
+        current = next((item for item in self.jobs if item.id == job.id), None)
+        now = datetime.now(timezone.utc)
+        if (
+            current is None
+            or current.lease_token != job.lease_token
+            or current.lease_expires_at is None
+            or current.lease_expires_at <= now
+        ):
+            return False
+        tomorrow = datetime.combine(
+            now.date() + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc
+        )
+        self._update(
+            job.id,
+            status="pending",
+            next_attempt_at=tomorrow,
+            lease_expires_at=None,
+            lease_token=None,
+            last_error="daily cost limit reached",
+        )
+        return True
+
+    async def save_judgment(
+        self, job_id: str, *, lease_token: str, **values: Any
+    ) -> bool:
         for index, job in enumerate(self.jobs):
-            if job.id == job_id and job.judge_result is None:
+            if (
+                job.id == job_id
+                and job.lease_token == lease_token
+                and job.lease_expires_at is not None
+                and job.lease_expires_at > datetime.now(timezone.utc)
+                and job.judge_result is None
+            ):
                 result = values["result"]
+                actual = values["estimated_cost_usd"]
+                actual = float(actual) if actual is not None else None
                 self.jobs[index] = replace(
                     job,
                     judge_result=result,
@@ -319,11 +595,31 @@ class InMemoryGuardJudgeEvaluationRepository:
                     queue_id=values["queue_id"],
                     status="queue_pending" if values["queue_id"] else "completed",
                     lease_expires_at=None,
+                    lease_token=None,
+                    reserved_cost_usd=(
+                        actual if actual is not None else job.reserved_cost_usd
+                    ),
                 )
-                return
+                return True
+        return False
 
-    async def mark_completed(self, job_id: str) -> None:
-        self._update(job_id, status="completed", lease_expires_at=None, last_error=None)
+    async def mark_completed(self, job_id: str, *, lease_token: str) -> bool:
+        current = next((job for job in self.jobs if job.id == job_id), None)
+        if (
+            current is None
+            or current.lease_token != lease_token
+            or current.lease_expires_at is None
+            or current.lease_expires_at <= datetime.now(timezone.utc)
+        ):
+            return False
+        self._update(
+            job_id,
+            status="completed",
+            lease_expires_at=None,
+            lease_token=None,
+            last_error=None,
+        )
+        return True
 
     async def retry_or_fail(
         self,
@@ -333,7 +629,15 @@ class InMemoryGuardJudgeEvaluationRepository:
         max_attempts: int,
         backoff_seconds: int,
         queue_stage: bool = False,
-    ) -> None:
+    ) -> bool:
+        current = next((item for item in self.jobs if item.id == job.id), None)
+        if (
+            current is None
+            or current.lease_token != job.lease_token
+            or current.lease_expires_at is None
+            or current.lease_expires_at <= datetime.now(timezone.utc)
+        ):
+            return False
         attempts = job.queue_attempt_count if queue_stage else job.attempt_count
         self._update(
             job.id,
@@ -341,11 +645,48 @@ class InMemoryGuardJudgeEvaluationRepository:
             if attempts < max_attempts
             else "failed",
             lease_expires_at=None,
+            lease_token=None,
+            next_attempt_at=datetime.now(timezone.utc)
+            + timedelta(seconds=backoff_seconds),
             last_error=error,
         )
+        return True
 
-    async def skip(self, job_id: str, *, reason: str) -> None:
-        self._update(job_id, status="skipped", lease_expires_at=None, last_error=reason)
+    async def cleanup_terminal_before(
+        self, *, cutoff: datetime, limit: int = 500
+    ) -> int:
+        removed = 0
+        retained = []
+        for job in self.jobs:
+            expired = (
+                job.status in {"completed", "failed", "skipped"}
+                and job.created_at is not None
+                and job.created_at < cutoff
+            )
+            if expired and removed < limit:
+                removed += 1
+            else:
+                retained.append(job)
+        self.jobs = retained
+        return removed
+
+    async def skip(self, job: GuardJudgeOutboxJob, *, reason: str) -> bool:
+        current = next((item for item in self.jobs if item.id == job.id), None)
+        if (
+            current is None
+            or current.lease_token != job.lease_token
+            or current.lease_expires_at is None
+            or current.lease_expires_at <= datetime.now(timezone.utc)
+        ):
+            return False
+        self._update(
+            job.id,
+            status="skipped",
+            lease_expires_at=None,
+            lease_token=None,
+            last_error=reason,
+        )
+        return True
 
     def _update(self, job_id: str, **values: Any) -> None:
         for index, job in enumerate(self.jobs):
@@ -375,6 +716,12 @@ def _to_job(row: GuardJudgeEvaluationRow) -> GuardJudgeOutboxJob:
         queue_attempt_count=row.queue_attempt_count,
         next_attempt_at=row.next_attempt_at,
         lease_expires_at=row.lease_expires_at,
+        lease_token=str(row.lease_token) if row.lease_token is not None else None,
+        created_at=row.created_at,
+        reserved_cost_usd=(
+            float(row.reserved_cost_usd) if row.reserved_cost_usd is not None else None
+        ),
+        budget_date=row.budget_date,
         judge_result=row.judge_result,
         judge_model=row.judge_model,
         judge_provider=row.judge_provider,

@@ -55,6 +55,9 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.Column("lease_expires_at", sa.TIMESTAMP(timezone=True), nullable=True),
+        sa.Column("lease_token", postgresql.UUID(as_uuid=False), nullable=True),
+        sa.Column("reserved_cost_usd", sa.Numeric(12, 6), nullable=True),
+        sa.Column("budget_date", sa.Date(), nullable=True),
         sa.Column("judge_result", postgresql.JSONB(), nullable=True),
         sa.Column("judge_model", sa.Text(), nullable=True),
         sa.Column("judge_provider", sa.Text(), nullable=True),
@@ -102,9 +105,17 @@ def upgrade() -> None:
         "guard_judge_evaluations",
         ["status", "next_attempt_at"],
     )
+    op.create_index(
+        "ix_guard_judge_evaluations_created",
+        "guard_judge_evaluations",
+        ["status", "created_at"],
+    )
 
 
 def downgrade() -> None:
+    op.drop_index(
+        "ix_guard_judge_evaluations_created", table_name="guard_judge_evaluations"
+    )
     op.drop_index(
         "ix_guard_judge_evaluations_due", table_name="guard_judge_evaluations"
     )

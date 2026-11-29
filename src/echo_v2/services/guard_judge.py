@@ -249,11 +249,20 @@ class GuardJudge:
             raise ValueError("timeout_seconds must be positive")
         if provider not in ("openai", "google"):
             raise ValueError("unsupported Guard judge provider")
+        if not model.strip():
+            raise ValueError("judge model must be non-empty")
+        if reasoning_effort is not None and reasoning_effort.lower() not in {
+            "minimal",
+            "low",
+            "medium",
+            "high",
+        }:
+            raise ValueError("unsupported judge reasoning effort")
         self.guard_type = guard_type
         self._client = client
         self._provider = provider
         self._model = model
-        self._reasoning_effort = reasoning_effort
+        self._reasoning_effort = reasoning_effort.lower() if reasoning_effort else None
         self._recorder = recorder
         self._pricing = PricingService()
         self._max_retries = max_retries
@@ -281,6 +290,42 @@ class GuardJudge:
     @property
     def prompt_version(self) -> str:
         return self._prompt_version
+
+    @property
+    def max_retries(self) -> int:
+        return self._max_retries
+
+    @property
+    def timeout_seconds(self) -> float:
+        return self._timeout_seconds
+
+    def estimate_max_call_cost(
+        self,
+        *,
+        serialized_input: str,
+        analyzer_output: dict[str, Any],
+        analyzer_policy: str,
+    ) -> float:
+        request = json.dumps(
+            {
+                "production_analyzer_input": serialized_input,
+                "production_analyzer_output": analyzer_output,
+                "production_analyzer_policy": analyzer_policy,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+            default=str,
+        )
+        estimated_prompt_tokens = (
+            len(request) + len(self._system_prompt) + 1
+        ) // 2 + 250
+        cost, _ = self._pricing.estimate_token_cost(
+            provider=self._provider,
+            model=self._model,
+            prompt_tokens=estimated_prompt_tokens,
+            completion_tokens=1200,
+        )
+        return float(cost or 0) * 1.25
 
     @traceable(
         name="guard.judge",

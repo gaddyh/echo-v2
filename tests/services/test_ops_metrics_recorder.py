@@ -122,6 +122,26 @@ def test_run_loop_flushes_until_cancelled() -> None:
     assert repo.flushed  # the loop flushed at least once
 
 
+def test_additional_retention_callback_runs_best_effort() -> None:
+    repo = FakeRepo()
+    calls: list[str] = []
+
+    async def cleanup() -> int:
+        calls.append("called")
+        return 3
+
+    recorder = OpsMetricsRecorder(repo, retention_cleanup=cleanup)
+    asyncio.run(recorder.flush())
+    asyncio.run(recorder.flush())
+    assert calls == ["called"]
+
+    async def failing_cleanup() -> int:
+        raise RuntimeError("cleanup db unavailable")
+
+    recorder = OpsMetricsRecorder(FakeRepo(), retention_cleanup=failing_cleanup)
+    assert asyncio.run(recorder.flush()) == 0
+
+
 def test_retention_sweep_runs_at_most_hourly() -> None:
     import asyncio
 

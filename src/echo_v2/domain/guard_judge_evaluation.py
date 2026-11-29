@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from enum import Enum
 from typing import Any
 
@@ -58,6 +58,11 @@ class GuardJudgeOutboxJob:
     queue_attempt_count: int
     next_attempt_at: datetime | None = None
     lease_expires_at: datetime | None = None
+    lease_token: str | None = None
+    created_at: datetime | None = None
+    reserved_cost_usd: float | None = None
+    budget_date: date | None = None
+    last_error: str | None = None
     judge_result: dict[str, Any] | None = None
     judge_model: str | None = None
     judge_provider: str | None = None

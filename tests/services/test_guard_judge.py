@@ -106,7 +106,11 @@ async def test_security_judge_receives_exact_input_and_complete_analyzer_output(
     parsed = security_result()
     client.chat.completions.parse = AsyncMock(return_value=response(parsed))
     judge = GuardJudge(
-        guard_type="security", client=client, model="gpt-test", max_retries=0
+        guard_type="security",
+        client=client,
+        model="gpt-test",
+        reasoning_effort="high",
+        max_retries=0,
     )
     current_conversation = conversation()
     actual_input = security_input(current_conversation)
@@ -134,9 +138,10 @@ async def test_security_judge_receives_exact_input_and_complete_analyzer_output(
         context_hash="input-hash",
     )
 
-    sent = json.loads(
-        client.chat.completions.parse.await_args.kwargs["messages"][1]["content"]
-    )
+    call = client.chat.completions.parse.await_args.kwargs
+    sent = json.loads(call["messages"][1]["content"])
+    assert call["model"] == "gpt-test"
+    assert call["reasoning_effort"] == "high"
     assert sent["production_analyzer_input"] == actual_input
     assert sent["production_analyzer_output"] == analyzer_output
     assert sent["production_analyzer_policy"] == "production security policy"
@@ -194,6 +199,56 @@ async def test_exposure_judge_receives_exact_exposure_input_and_output() -> None
     assert sent["production_analyzer_output"] == analyzer_output
     assert "prior Child Guard concerns" in _EXPOSURE_PROMPT
     assert result.verdict is GuardJudgeVerdict.CORRECT
+
+
+@pytest.mark.asyncio
+async def test_google_provider_receives_model_and_reasoning_effort() -> None:
+    from google.genai import types
+
+    parsed = {
+        "verdict": "correct",
+        "score": 1.0,
+        "failure_categories": [],
+        "explanation": "The negative Exposure assessment is supported.",
+        "expected_correction": None,
+        "evidence_message_ids": [],
+    }
+    client = MagicMock()
+    client.aio.models.generate_content = AsyncMock(
+        return_value=SimpleNamespace(
+            text=json.dumps(parsed),
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=40,
+                candidates_token_count=20,
+                total_token_count=60,
+            ),
+        )
+    )
+    judge = GuardJudge(
+        guard_type="exposure",
+        client=client,
+        provider="google",
+        model="gemini-test",
+        reasoning_effort="high",
+        max_retries=0,
+    )
+
+    result = await judge.evaluate(
+        serialized_input=exposure_input(conversation(chat_type="group")),
+        analyzer_output={"significant_exposure": False, "evidence_message_ids": []},
+        assessment_id="google-assessment",
+        analyzer_model="exposure-model",
+        analyzer_prompt_version="exposure-prompt-v1",
+        analyzer_version="exposure-analyzer-v1",
+        analyzer_policy="exposure policy",
+        policy_version="exposure-policy-v1",
+        context_hash="google-hash",
+    )
+
+    kwargs = client.aio.models.generate_content.await_args.kwargs
+    assert kwargs["model"] == "gemini-test"
+    assert kwargs["config"].thinking_config.thinking_level == types.ThinkingLevel.HIGH
+    assert result.provider == "google"
 
 
 @pytest.mark.asyncio

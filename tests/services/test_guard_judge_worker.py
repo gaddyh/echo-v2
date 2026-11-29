@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
-from decimal import Decimal
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -89,6 +87,10 @@ class FakeJudge:
     model = "judge-model"
     provider = "openai"
     prompt_version = "guard-security-judge-v1"
+    max_retries = 0
+
+    def estimate_max_call_cost(self, **kwargs) -> float:
+        return 0.001
 
     def __init__(self, events: list[str], release: asyncio.Event) -> None:
         self.events = events
@@ -123,6 +125,12 @@ class FakeJudge:
         )
 
 
+class FailingJudge(FakeJudge):
+    async def evaluate(self, **kwargs):
+        self.events.append("judge-started")
+        raise TimeoutError("judge provider timed out")
+
+
 class FakeDelivery:
     def __init__(self, events: list[str]) -> None:
         self.events = events
@@ -150,6 +158,11 @@ class FakeTracing:
 
     def create_feedback(self, **kwargs) -> None:
         self.feedback.append(kwargs)
+
+
+class FailingTracing(FakeTracing):
+    def create_feedback(self, **kwargs) -> None:
+        raise RuntimeError("LangSmith unavailable")
 
 
 @pytest.mark.asyncio
@@ -213,6 +226,139 @@ async def test_judge_runs_after_alert_path_and_queues_potential_missed_case(
     )
 
 
+@pytest.mark.asyncio
+async def test_provider_failure_does_not_block_assessment_or_alert_delivery() -> None:
+    states = InMemoryGuardChatStateRepository()
+    await states.upsert_on_message(
+        child_user_id="child",
+        chat_id="chat@c.us",
+        observed_at=NOW,
+        next_analysis_at=NOW,
+        pending_since=NOW,
+        connection_id="connection",
+    )
+    assessments = InMemoryGuardSimpleAssessmentRepository()
+    outbox = InMemoryGuardJudgeEvaluationRepository()
+    events: list[str] = []
+    judge = FailingJudge(events, asyncio.Event())
+    worker = GuardSimpleAnalysisWorker(
+        state_repo=states,
+        processor=FakeProcessor(),
+        commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
+            states,
+            assessments,
+            InMemoryParentAttentionDeliveryOutcomeRepository(),
+            judge_evaluations=outbox,
+        ),
+        users=FakeUsers(),
+        delivery=FakeDelivery(events),
+        security_judge=judge,
+        judge_evaluations=outbox,
+    )
+
+    assert await worker.run_once()
+    assert events[0] == "alert-evaluated"
+    await asyncio.wait_for(_wait_until_judge_started(events), timeout=1)
+    await worker.drain_judge_tasks()
+    assert len(assessments.assessments) == 1
+    assert outbox.jobs[0].status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_judge_result_database_failure_does_not_block_alerts() -> None:
+    class FailingSaveRepository(InMemoryGuardJudgeEvaluationRepository):
+        async def save_judgment(self, *args, **kwargs):
+            raise RuntimeError("judge results database unavailable")
+
+    states = InMemoryGuardChatStateRepository()
+    await states.upsert_on_message(
+        child_user_id="child",
+        chat_id="chat@c.us",
+        observed_at=NOW,
+        next_analysis_at=NOW,
+        pending_since=NOW,
+        connection_id="connection",
+    )
+    assessments = InMemoryGuardSimpleAssessmentRepository()
+    outbox = FailingSaveRepository()
+    events: list[str] = []
+    release = asyncio.Event()
+    release.set()
+    worker = GuardSimpleAnalysisWorker(
+        state_repo=states,
+        processor=FakeProcessor(),
+        commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
+            states,
+            assessments,
+            InMemoryParentAttentionDeliveryOutcomeRepository(),
+            judge_evaluations=outbox,
+        ),
+        users=FakeUsers(),
+        delivery=FakeDelivery(events),
+        security_judge=FakeJudge(events, release),
+        judge_evaluations=outbox,
+    )
+
+    assert await worker.run_once()
+    await worker.drain_judge_tasks()
+    assert events[0] == "alert-evaluated"
+    assert len(assessments.assessments) == 1
+    assert outbox.jobs[0].status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_langsmith_failure_keeps_evaluation_retryable_without_alert_effects(
+    monkeypatch,
+) -> None:
+    import echo_v2.services.guard_simple_worker as worker_module
+
+    states = InMemoryGuardChatStateRepository()
+    await states.upsert_on_message(
+        child_user_id="child",
+        chat_id="chat@c.us",
+        observed_at=NOW,
+        next_analysis_at=NOW,
+        pending_since=NOW,
+        connection_id="connection",
+    )
+    assessments = InMemoryGuardSimpleAssessmentRepository()
+    outbox = InMemoryGuardJudgeEvaluationRepository()
+    events: list[str] = []
+    release = asyncio.Event()
+    release.set()
+    judge = FakeJudge(events, release)
+    tracing = FailingTracing()
+    tracing.annotation_queues.items.create = AsyncMock(
+        side_effect=RuntimeError("LangSmith down")
+    )
+    monkeypatch.setattr(worker_module, "tracing_client", tracing)
+    worker = GuardSimpleAnalysisWorker(
+        state_repo=states,
+        processor=FakeProcessor(),
+        commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
+            states,
+            assessments,
+            InMemoryParentAttentionDeliveryOutcomeRepository(),
+            judge_evaluations=outbox,
+        ),
+        users=FakeUsers(),
+        delivery=FakeDelivery(events),
+        security_judge=judge,
+        judge_evaluations=outbox,
+        potential_missed_queue_id="missed-queue",
+    )
+
+    assert await worker.run_once()
+    await worker.drain_judge_tasks()
+    assert await worker.run_once()
+    await worker.drain_judge_tasks()
+    assert events[0] == "alert-evaluated"
+    assert len(assessments.assessments) == 1
+    assert outbox.jobs[0].judge_result is not None
+    assert outbox.jobs[0].status == "queue_pending"
+    assert len([event for event in events if event == "judge-started"]) == 1
+
+
 async def _wait_until_judge_started(events: list[str]) -> None:
     while "judge-started" not in events:
         await asyncio.sleep(0)
@@ -252,31 +398,3 @@ async def test_disabled_judges_do_not_change_existing_processor_contract() -> No
         users=FakeUsers(),
     )
     assert await worker.run_once()
-
-
-@pytest.mark.asyncio
-async def test_daily_judge_cost_limit_uses_recorded_guard_judge_usage() -> None:
-    class UsageEvents:
-        async def list_for_range(self, **kwargs):
-            return [
-                SimpleNamespace(
-                    operation="guard_security_judge",
-                    estimated_cost_usd=Decimal("10.01"),
-                ),
-                SimpleNamespace(
-                    operation="guard_security", estimated_cost_usd=Decimal(80)
-                ),
-            ]
-
-    states = InMemoryGuardChatStateRepository()
-    worker = GuardSimpleAnalysisWorker(
-        state_repo=states,
-        processor=FakeProcessor(),
-        commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
-            states, InMemoryGuardSimpleAssessmentRepository()
-        ),
-        users=FakeUsers(),
-        ai_usage_events=UsageEvents(),
-        daily_cost_limit_usd=10.0,
-    )
-    assert await worker._daily_judge_cost_limit_reached()

@@ -126,6 +126,62 @@ async def test_assessment_commit_enqueues_judge_snapshot_atomically(
     assert queued.configured_judge_model == "judge-model"
 
 
+async def test_judge_outbox_failure_does_not_rollback_security_assessment(
+    session_factory, clean_db, monkeypatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import echo_v2.persistence.postgres_guard_simple as persistence_module
+
+    child = await insert_user(session_factory, "+972546610693")
+    connection_id = await connection(session_factory, child)
+    from sqlalchemy import text
+
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO guard_chat_state "
+                "(child_user_id, chat_id, activity_version, last_message_at, "
+                "connection_id, pending_since, next_analysis_at, is_group) "
+                "VALUES (:child, 'group@g.us', 1, :at, :connection, :at, :at, true)"
+            ),
+            {"child": child, "connection": connection_id, "at": NOW},
+        )
+        await session.commit()
+    monkeypatch.setattr(
+        persistence_module,
+        "enqueue_guard_judge_job",
+        AsyncMock(side_effect=RuntimeError("outbox unavailable")),
+    )
+    assessment_repo = PostgresGuardSimpleAssessmentRepository(session_factory)
+    status, assessment_id = await assessment_repo.commit_if_current(
+        child_user_id=child,
+        chat_id="group@g.us",
+        target_version=1,
+        assessment=assessment(
+            child, connection_id, parent_should_know=True, created_at=NOW
+        ),
+        judge_job=GuardJudgeJobPayload(
+            guard_type="security",
+            serialized_input='{"messages":[]}',
+            analyzer_output={"parent_should_know": True},
+            analyzer_model="model",
+            analyzer_prompt_version="prompt",
+            analyzer_version="analyzer",
+            analyzer_policy="policy",
+            context_hash="hash",
+            judge_prompt_version="judge-prompt",
+            judge_model="judge",
+            judge_provider="openai",
+        ),
+    )
+    assert status == "committed" and assessment_id
+    assert await assessment_repo.get(assessment_id) is not None
+    assert (
+        await PostgresGuardJudgeEvaluationRepository(session_factory).claim_due() == []
+    )
+
+
 async def test_assessments_are_isolated_and_resolution_is_separate(
     session_factory, clean_db
 ) -> None:

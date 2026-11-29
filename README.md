@@ -470,7 +470,9 @@ pytest -m eval -k judge -v -s      # Judge eval harness (real API calls)
 | `GUARD_JUDGE_RANDOM_AUDIT_SAMPLE_RATE` | No | `0.05` | Fraction of correct judge verdicts routed to the random-audit queue |
 | `GUARD_JUDGE_TIMEOUT_SECONDS` | No | `60` | Per-attempt judge request timeout |
 | `GUARD_JUDGE_MAX_RETRIES` | No | `1` | Bounded retries for judge provider/schema failures |
-| `GUARD_JUDGE_DAILY_COST_LIMIT_USD` | No | `10.0` | Stop starting judge calls when recorded daily Guard judge usage reaches this USD estimate (one in-flight call can cross the cap) |
+| `GUARD_JUDGE_DAILY_COST_LIMIT_USD` | No | `10.0` | Daily estimate budget enforced with database reservations across workers; provider billing may differ from token-based estimates |
+| `GUARD_JUDGE_RETENTION_DAYS` | No | `30` | Retention for terminal judge snapshots/results in Postgres; active/retryable jobs are retained |
+| `GUARD_JUDGE_JOB_LEASE_SECONDS` | No | `300` | Outbox claim lease; raised automatically if needed to cover configured timeout/retries |
 | `GUARD_JUDGE_POTENTIAL_MISSED_QUEUE_ID` | No | — | LangSmith queue for likely missed concerns/exposures; create the queues with `scripts/setup_guard_judge_queues.py` |
 | `GUARD_JUDGE_DISAGREEMENT_QUEUE_ID` | No | — | LangSmith queue for other incorrect/uncertain judge verdicts |
 | `GUARD_JUDGE_RANDOM_AUDIT_QUEUE_ID` | No | — | LangSmith queue for random audits, including model agreement |

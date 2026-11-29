@@ -23,7 +23,6 @@ from echo_v2.domain.guard_judge_evaluation import (
 from echo_v2.domain.guard_simple import SafetyAssessment, SimpleConversation
 from echo_v2.domain.pipeline_event import PipelineEvent
 from echo_v2.observability.tracing import tracing_client
-from echo_v2.persistence.ai_usage_events import AiUsageEventRepository
 from echo_v2.persistence.guard_exposure_repositories import (
     GuardExposureAssessmentRepository,
 )
@@ -122,9 +121,10 @@ class GuardSimpleAnalysisWorker:
         disagreement_queue_id: str = "",
         random_audit_queue_id: str = "",
         langsmith_project_id: str = "",
-        ai_usage_events: AiUsageEventRepository | None = None,
         judge_evaluations: GuardJudgeEvaluationRepository | None = None,
         daily_cost_limit_usd: float | None = 10.0,
+        judge_job_lease_seconds: int = 300,
+        judge_retention_days: int = 30,
     ) -> None:
         self._state = state_repo
         self._processor = processor
@@ -154,9 +154,15 @@ class GuardSimpleAnalysisWorker:
         self._random_audit_queue_id = random_audit_queue_id
         if daily_cost_limit_usd is not None and daily_cost_limit_usd < 0:
             raise ValueError("daily_cost_limit_usd must be non-negative")
+        if judge_job_lease_seconds <= 0:
+            raise ValueError("judge_job_lease_seconds must be positive")
+        if judge_retention_days < 1:
+            raise ValueError("judge_retention_days must be positive")
+        self._judge_retention_days = judge_retention_days
+        self._last_judge_retention_sweep: datetime | None = None
         self._langsmith_project_id = langsmith_project_id
-        self._ai_usage_events = ai_usage_events
         self._judge_evaluations = judge_evaluations
+        self._judge_job_lease_seconds = judge_job_lease_seconds
         self._daily_cost_limit = (
             Decimal(str(daily_cost_limit_usd))
             if daily_cost_limit_usd is not None
@@ -505,12 +511,25 @@ class GuardSimpleAnalysisWorker:
             or self._judge_tasks
         ):
             return False
-        jobs = await self._judge_evaluations.claim_due(limit=1)
+        jobs = await self._judge_evaluations.claim_due(
+            limit=1, lease_seconds=self._judge_job_lease_seconds
+        )
         for job in jobs:
             task = asyncio.create_task(self._evaluate_judge_job(job))
             self._judge_tasks.add(task)
-            task.add_done_callback(self._judge_tasks.discard)
+            task.add_done_callback(self._judge_task_done)
         return bool(jobs)
+
+    def _judge_task_done(self, task: asyncio.Task[None]) -> None:
+        self._judge_tasks.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            _logger.error(
+                "unhandled Guard judge task error",
+                exc_info=(type(error), error, error.__traceback__),
+            )
 
     async def _evaluate_judge_job(self, job: GuardJudgeOutboxJob) -> None:
         assert self._judge_evaluations is not None
@@ -530,18 +549,33 @@ class GuardSimpleAnalysisWorker:
             or judge.prompt_version != job.judge_prompt_version
         ):
             await self._judge_evaluations.skip(
-                job.id, reason="configured judge changed or disabled"
+                job, reason="configured judge changed or disabled"
             )
             await self._record_judge_event(job, status="skipped")
             return
 
         async with self._judge_call_semaphore:
             try:
-                if await self._daily_judge_cost_limit_reached():
-                    await self._judge_evaluations.skip(
-                        job.id, reason="daily cost limit reached"
-                    )
-                    await self._record_judge_event(job, status="cost_limit")
+                estimated_call_cost = judge.estimate_max_call_cost(
+                    serialized_input=job.serialized_input,
+                    analyzer_output=job.analyzer_output,
+                    analyzer_policy=job.analyzer_policy,
+                )
+                reserved_cost = estimated_call_cost * 2 * (judge.max_retries + 1)
+                if not await self._judge_evaluations.reserve_daily_budget(
+                    job,
+                    daily_limit_usd=(
+                        float(self._daily_cost_limit)
+                        if self._daily_cost_limit is not None
+                        else None
+                    ),
+                    reservation_usd=reserved_cost,
+                ):
+                    deferred = await self._judge_evaluations.defer_for_budget(job)
+                    if deferred:
+                        await self._record_judge_event(
+                            job, status="cost_limit_deferred"
+                        )
                     return
                 result = await judge.evaluate(
                     serialized_input=job.serialized_input,
@@ -576,8 +610,9 @@ class GuardSimpleAnalysisWorker:
         if not result.run_id or not result.run_start_time:
             queue_id = None
         try:
-            await self._judge_evaluations.save_judgment(
+            saved = await self._judge_evaluations.save_judgment(
                 job.id,
+                lease_token=job.lease_token or "",
                 result=_judge_result_payload(result),
                 judge_model=result.model,
                 judge_provider=result.provider,
@@ -591,6 +626,11 @@ class GuardSimpleAnalysisWorker:
                 price_version=result.price_version,
                 queue_id=queue_id,
             )
+            if not saved:
+                _logger.warning(
+                    "Guard judge lost lease before result save job_id=%s", job.id
+                )
+                return
         except Exception as exc:
             _logger.exception("failed to persist Guard judge result job_id=%s", job.id)
             await self._judge_evaluations.retry_or_fail(
@@ -605,7 +645,8 @@ class GuardSimpleAnalysisWorker:
             return
         if result.run_id:
             try:
-                tracing_client.create_feedback(
+                await asyncio.to_thread(
+                    tracing_client.create_feedback,
                     run_id=result.run_id,
                     key=f"guard_{job.guard_type}_judge_verdict",
                     score=result.score,
@@ -623,7 +664,9 @@ class GuardSimpleAnalysisWorker:
     async def _route_saved_judgment(self, job: GuardJudgeOutboxJob) -> None:
         assert self._judge_evaluations is not None
         if not job.queue_id or not job.judge_run_id or not job.judge_run_start_time:
-            await self._judge_evaluations.mark_completed(job.id)
+            await self._judge_evaluations.mark_completed(
+                job.id, lease_token=job.lease_token or ""
+            )
             return
         try:
             await tracing_client.annotation_queues.items.create(
@@ -636,9 +679,13 @@ class GuardSimpleAnalysisWorker:
                         "start_time": job.judge_run_start_time,
                     }
                 ],
+                timeout=30.0,
             )
-            await self._judge_evaluations.mark_completed(job.id)
-            await self._record_judge_event(job, status="queue_routed")
+            completed = await self._judge_evaluations.mark_completed(
+                job.id, lease_token=job.lease_token or ""
+            )
+            if completed:
+                await self._record_judge_event(job, status="queue_routed")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -734,26 +781,31 @@ class GuardSimpleAnalysisWorker:
             )
         )
 
-    async def _daily_judge_cost_limit_reached(self) -> bool:
-        if self._ai_usage_events is None or self._daily_cost_limit is None:
-            return False
+    async def cleanup_judge_evaluations(self) -> int:
+        if self._judge_evaluations is None:
+            return 0
         now = datetime.now(timezone.utc)
-        start = datetime.combine(now.date(), datetime.min.time(), tzinfo=timezone.utc)
-        events = await self._ai_usage_events.list_for_range(
-            date_from=start,
-            date_to=start + timedelta(days=1),
-            limit=100_000,
-        )
-        total = sum(
-            (
-                event.estimated_cost_usd
-                for event in events
-                if event.operation in {"guard_security_judge", "guard_exposure_judge"}
-                and event.estimated_cost_usd is not None
-            ),
-            Decimal(0),
-        )
-        return total >= self._daily_cost_limit
+        if self._last_judge_retention_sweep is not None and (
+            now - self._last_judge_retention_sweep < timedelta(hours=24)
+        ):
+            return 0
+        try:
+            deleted = await self._judge_evaluations.cleanup_terminal_before(
+                cutoff=now - timedelta(days=self._judge_retention_days),
+                limit=500,
+            )
+        except Exception:
+            _logger.exception("Guard judge retention cleanup failed")
+            return 0
+        self._last_judge_retention_sweep = now
+        if deleted:
+            _logger.info("Guard judge retention cleanup deleted_rows=%d", deleted)
+        return deleted
+
+    async def run_retention_loop(self) -> None:  # pragma: no cover - lifecycle loop
+        while True:
+            await self.cleanup_judge_evaluations()
+            await asyncio.sleep(3600)
 
     async def drain_judge_tasks(self, timeout_seconds: float = 5.0) -> None:
         if not self._judge_tasks:
