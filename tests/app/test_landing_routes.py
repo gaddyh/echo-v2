@@ -2,20 +2,31 @@
 
 from __future__ import annotations
 
+from html import escape
+from urllib.parse import quote
+
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from echo_v2.app.landing_routes import build_landing_router
+from echo_v2.app.landing_routes import _build_whatsapp_join_url, build_landing_router
 from echo_v2.persistence.waitlist import InMemoryWaitlistRepository
 
-pytestmark = pytest.mark.asyncio
+# asyncio_mode=auto in pyproject.toml handles async tests; no pytestmark needed.
+
+# The Echo bot's default WhatsApp number (mirrors main.py's ECHO_BOT_PHONE
+# default) — used to build the /guard-v2 signup deep link.
+_BOT_PHONE = "972559937256"
 
 
-def _make_app() -> tuple[FastAPI, InMemoryWaitlistRepository]:
+def _make_app(
+    bot_phone: str = _BOT_PHONE,
+) -> tuple[FastAPI, InMemoryWaitlistRepository]:
     repo = InMemoryWaitlistRepository()
     app = FastAPI()
-    app.include_router(build_landing_router(waitlist_repo=repo))
+    app.include_router(
+        build_landing_router(waitlist_repo=repo, bot_phone=bot_phone)
+    )
     return app, repo
 
 
@@ -293,33 +304,109 @@ async def test_guard_landing_page_remains_available():
     assert html.index('id="trust-title"') < html.index('class="fineprint"')
 
 
-async def test_guard_v2_landing_page_uses_security_and_exposure_copy():
+async def test_guard_v2_landing_page_serves_marketing_page():
     app, _ = _make_app()
     async with _client(app) as client:
         resp = await client.get("/guard-v2")
     assert resp.status_code == 200
+    assert "text/html" in resp.headers.get("content-type", "")
     html = resp.text
-    assert "לדעת לפני שמשהו מסוכן" in html
-    assert "גם כשהילד לא מספר" in html
-    assert "מה קורה לילד" in html
-    assert "מה קורה סביבו" in html
-    assert "Security" in html
-    assert "Exposure" in html
-    assert "מכשירים מקושרים וסריקת QR" in html
-    assert "בלי להתקין אפליקציה נפרדת ובלי לקנות חומרה" in html
+    # Marketing copy: new headline and pricing.
+    assert "לדעת כשהילד שלך צריך אותך" in html
+    assert "גם כשהוא לא מספר" in html
+    assert "חודש ראשון חינם" in html
+    assert "לאחר מכן, רק 29 ₪ לחודש" in html
+    assert "חודש ראשון במתנה" in html
+    assert "מה קורה לילד, ומה קורה סביבו" in html
+    assert "כשהילד עצמו מעורב" in html
+    assert "כשמשהו חמור קורה בקבוצה" in html
+    # WhatsApp onboarding steps.
+    assert "שולחים הודעה לאקו" in html
+    assert "מקשרים את הוואטסאפ של הילד" in html
+    assert "מקבלים התראות" in html
+    # Transparency copy.
     assert "חיבור WhatsApp לא רשמי" in html
     assert "שירותי AI בענן" in html
     assert "המחשה בלבד" in html
-    assert "signup-disclosure" in html
-    assert "עדכנו אותי כשהפיילוט נפתח" in html
+    # No waitlist form — signup happens directly in WhatsApp.
+    assert 'id="signup"' not in html
+    assert "wl-preference" not in html
+    assert "/api/waitlist" not in html
+    assert "<script" not in html
+    # OG image and privacy route preserved.
+    assert 'content="/og-guard-v3.png"' in html
     assert 'src="/og-guard-v3.png"' in html
     assert 'href="/guard/privacy"' in html
-    assert "wl-preference" not in html
-    assert "preference" not in html.split("<script>", 1)[1]
-    assert html.index('class="hero-outcomes"') < html.index('class="hero-art"')
+    # Security headers.
+    assert resp.headers.get("x-content-type-options") == "nosniff"
+    assert "default-src 'self'" in resp.headers.get("content-security-policy", "")
+    # No unresolved template placeholders remain.
+    assert "{{" not in html
+    # Section order: signals → layers → how → join → trust.
+    assert html.index('id="signals"') < html.index('id="layers"')
     assert html.index('id="layers"') < html.index('id="how"')
     assert html.index('id="how"') < html.index('id="join"')
     assert html.index('id="join"') < html.index('id="trust"')
+
+
+async def test_guard_v2_all_signup_ctas_open_whatsapp_directly():
+    app, _ = _make_app()
+    async with _client(app) as client:
+        resp = await client.get("/guard-v2")
+    html = resp.text
+    join_url = (
+        f"https://wa.me/{_BOT_PHONE}"
+        f"?text={quote('היי, אני רוצה להצטרף לאקו גארד')}"
+    )
+    # The nav, hero, and join-section CTAs all deep-link into WhatsApp.
+    assert html.count(f'href="{join_url}"') == 3
+    assert html.count("https://wa.me/") == 3
+    for label in (
+        "מתחילים בחינם",
+        "מתחילים חודש ניסיון חינם",
+        "אני רוצה להצטרף לאקו גארד",
+    ):
+        assert label in html
+    # The pre-filled message is URL-encoded, not raw Hebrew.
+    assert "?text=היי" not in html
+    assert "%D7%94%D7%99%D7%99%2C%20" in html
+
+
+async def test_guard_v2_join_url_uses_bot_phone_config():
+    app, _ = _make_app(bot_phone="+972546610653")
+    async with _client(app) as client:
+        resp = await client.get("/guard-v2")
+    # The phone comes from the Echo bot configuration; a "+" prefix is
+    # normalized away for the wa.me link.
+    assert 'href="https://wa.me/972546610653?' in resp.text
+
+
+async def test_guard_v2_landing_does_not_query_waitlist_count(monkeypatch):
+    app, repo = _make_app()
+
+    async def _boom() -> int:
+        raise AssertionError("waitlist count must not be queried on /guard-v2")
+
+    monkeypatch.setattr(repo, "count", _boom)
+    async with _client(app) as client:
+        resp = await client.get("/guard-v2")
+    assert resp.status_code == 200
+
+
+def test_guard_v2_join_url_uses_exact_onboarding_phrase():
+    from echo_v2.services.onboarding import _GUARD_JOIN_PHRASE
+
+    url = _build_whatsapp_join_url(_BOT_PHONE)
+    assert url == escape(
+        f"https://wa.me/{_BOT_PHONE}?text={quote(_GUARD_JOIN_PHRASE)}",
+        quote=True,
+    )
+
+
+def test_build_landing_router_rejects_invalid_bot_phone():
+    repo = InMemoryWaitlistRepository()
+    with pytest.raises(ValueError, match="invalid ECHO_BOT_PHONE"):
+        build_landing_router(waitlist_repo=repo, bot_phone="not-a-phone")
 
 
 async def test_guard_v2_signup_persists_child_details_without_legacy_signals():
@@ -435,7 +522,7 @@ async def test_notifier_fires_on_new_signup():
     repo = InMemoryWaitlistRepository()
     app = FastAPI()
     app.include_router(
-        build_landing_router(waitlist_repo=repo, notifier=FakeNotifier())
+        build_landing_router(waitlist_repo=repo, bot_phone=_BOT_PHONE, notifier=FakeNotifier())
     )
     async with _client(app) as client:
         resp = await client.post(
@@ -462,7 +549,7 @@ async def test_notifier_silent_on_duplicate():
     repo = InMemoryWaitlistRepository()
     app = FastAPI()
     app.include_router(
-        build_landing_router(waitlist_repo=repo, notifier=FakeNotifier())
+        build_landing_router(waitlist_repo=repo, bot_phone=_BOT_PHONE, notifier=FakeNotifier())
     )
     async with _client(app) as client:
         await client.post(
@@ -485,7 +572,7 @@ async def test_notifier_failure_does_not_break_signup():
     repo = InMemoryWaitlistRepository()
     app = FastAPI()
     app.include_router(
-        build_landing_router(waitlist_repo=repo, notifier=BoomNotifier())
+        build_landing_router(waitlist_repo=repo, bot_phone=_BOT_PHONE, notifier=BoomNotifier())
     )
     async with _client(app) as client:
         resp = await client.post(
@@ -513,7 +600,7 @@ async def test_notifier_receives_echo_guard_children_fields():
     repo = InMemoryWaitlistRepository()
     app = FastAPI()
     app.include_router(
-        build_landing_router(waitlist_repo=repo, notifier=FakeNotifier())
+        build_landing_router(waitlist_repo=repo, bot_phone=_BOT_PHONE, notifier=FakeNotifier())
     )
     async with _client(app) as client:
         resp = await client.post(
