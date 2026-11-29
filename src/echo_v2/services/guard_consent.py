@@ -55,8 +55,6 @@ PRIVACY_POLICY_SHA256 = (
     "2073225d63b8181e64db488de43fbfc462084cd43b8edb2a7f07fae0b12594ce"
 )
 
-CONSENT_MESSAGE_VERSION = "2026-11-29.auth.2"
-
 PRIVACY_POLICY_FILE = (
     Path(__file__).resolve().parent.parent / "app" / "static" / "privacy.html"
 )

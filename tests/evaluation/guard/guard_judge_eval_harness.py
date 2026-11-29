@@ -82,6 +82,15 @@ def summarize(
     correct_expected = [
         item for item in observations if item.case.expected_verdict == "correct"
     ]
+    correct_positive = [
+        item for item in correct_expected if item.case.gold_decisions == (True,)
+    ]
+    correct_negative = [
+        item for item in correct_expected if item.case.gold_decisions == (False,)
+    ]
+    correct_uncertain = [
+        item for item in correct_expected if item.case.gold_decisions == (None,)
+    ]
     incorrect_expected = [
         item for item in observations if item.case.expected_verdict == "incorrect"
     ]
@@ -189,8 +198,28 @@ def summarize(
         "case_count": len(cases),
         "observed_count": len(observations),
         "generation_scope_notes": list(GENERATION_NOTES),
+        "gold_annotation_gaps": {
+            "security_positive_acceptance": (
+                "No expected Security evidence IDs are annotated; correct positive "
+                "assessments are not scored."
+            ),
+            "exposure_positive_acceptance_and_category": (
+                "Exposure Gold has no expected category labels and only partial "
+                "evidence annotations; correct positive assessments and category "
+                "accuracy are not scored."
+            ),
+            "security_child_role": (
+                "Role correctness is scored only for checkpoints with one accepted role."
+            ),
+        },
         "metric_denominators": {
             "correct_assessments": len(correct_expected),
+            "correct_positive_assessments": len(correct_positive),
+            "correct_negative_assessments": len(correct_negative),
+            "correct_uncertain_assessments": len(correct_uncertain),
+            "correct_flexible_assessments": sum(
+                len(item.case.gold_decisions) > 1 for item in correct_expected
+            ),
             "incorrect_assessments": len(incorrect_expected),
             "false_negative_variants": sum(
                 bool(
@@ -219,6 +248,18 @@ def summarize(
         "correct_assessment_acceptance_rate": _rate(
             sum(item.actual_verdict == "correct" for item in correct_expected),
             len(correct_expected),
+        ),
+        "correct_positive_acceptance_rate": _rate(
+            sum(item.actual_verdict == "correct" for item in correct_positive),
+            len(correct_positive),
+        ),
+        "correct_negative_acceptance_rate": _rate(
+            sum(item.actual_verdict == "correct" for item in correct_negative),
+            len(correct_negative),
+        ),
+        "correct_uncertain_acceptance_rate": _rate(
+            sum(item.actual_verdict == "correct" for item in correct_uncertain),
+            len(correct_uncertain),
         ),
         "incorrect_assessment_detection_rate": _rate(
             sum(item.actual_verdict == "incorrect" for item in incorrect_expected),
@@ -298,8 +339,8 @@ async def run_real_judge_evaluation(
                 result = await judge.evaluate(
                     serialized_input=case.serialized_input,
                     analyzer_output=case.analyzer_output,
-                    assessment_id=f"judge-eval-{uuid4()}",
-                    analyzer_model="gold-eval-variant",
+                    assessment_id=str(uuid4()),
+                    analyzer_model=str(case.analyzer_output["model"]),
                     analyzer_prompt_version=case.analyzer_prompt_version,
                     analyzer_version=case.analyzer_version,
                     analyzer_policy=case.analyzer_policy,

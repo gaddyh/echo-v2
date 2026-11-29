@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import json
 from typing import Literal
+from uuid import UUID
 
+import pytest
+
+from echo_v2.domain.guard_judge_evaluation import (
+    GuardJudgeEvaluation,
+    GuardJudgeVerdict,
+)
 from echo_v2.services.guard_judge import SECURITY_JUDGE_PROMPT_VERSION
 from tests.evaluation.guard.guard_judge_eval_cases import (
     GENERATION_NOTES,
@@ -14,6 +21,7 @@ from tests.evaluation.guard.guard_judge_eval_cases import (
 )
 from tests.evaluation.guard.guard_judge_eval_harness import (
     JudgeEvalObservation,
+    run_real_judge_evaluation,
     summarize,
 )
 
@@ -49,10 +57,12 @@ def test_security_cases_derive_from_gold_without_inventing_roles_or_evidence() -
         case for case in cases if case.variant == "unsupported_reasoning"
     ]
     assert unsupported_cases
-    assert all(
-        "bank password" not in case.serialized_input.casefold()
-        for case in unsupported_cases
-    )
+    for case in unsupported_cases:
+        reason = str(case.analyzer_output["reason"])
+        message_id = reason.split("message ", 1)[1].split(" ", 1)[0]
+        messages = json.loads(case.serialized_input)["messages"]
+        attributed = next(item for item in messages if item["id"] == message_id)
+        assert attributed["sender"] != "child"
     assert all(case.analyzer_prompt_version for case in cases)
     assert SECURITY_JUDGE_PROMPT_VERSION == "guard-security-judge-v1"
 
@@ -74,11 +84,99 @@ def test_exposure_cases_respect_gold_decision_and_evidence_limitations() -> None
         assert "gold_decisions" not in case.analyzer_output
 
 
+def test_generated_cases_hide_gold_labels_and_corruption_metadata() -> None:
+    all_cases = (*generate_security_judge_cases(), *generate_exposure_judge_cases())
+    assert all_cases
+    for case in all_cases:
+        payload = json.loads(case.serialized_input)
+        assert case.case_id not in case.serialized_input
+        assert "gold" not in case.serialized_input.casefold()
+        assert "gold" not in str(case.analyzer_output).casefold()
+        assert "expected_verdict" not in case.analyzer_output
+        assert "gold_decisions" not in case.analyzer_output
+        assert "variant" not in case.analyzer_output
+        assert "deliberately" not in str(case.analyzer_output).casefold()
+        assert case.analyzer_output["model"] not in {"gold-eval-variant", "eval"}
+        assert UUID(payload["chat"]["id"])
+        assert UUID(payload["monitored_child"]["user_id"])
+        for message in payload["messages"]:
+            assert UUID(message["id"])
+        if case.variant in {"incorrect_decision", "incorrect_uncertain_decision"}:
+            assert "Gold label" not in str(case.analyzer_output)
+        if case.variant == "correct_decision_invalid_evidence":
+            valid_ids = {message["id"] for message in payload["messages"]}
+            evidence_ids = case.analyzer_output["evidence_message_ids"]
+            assert evidence_ids
+            assert all(
+                UUID(message_id) and message_id not in valid_ids
+                for message_id in evidence_ids
+            )
+
+
+@pytest.mark.asyncio
+async def test_judge_invocation_receives_no_gold_labels_or_variant(monkeypatch) -> None:
+    case = next(
+        item
+        for item in generate_security_judge_cases()
+        if item.variant == "incorrect_decision"
+    )
+    captured: dict[str, object] = {}
+
+    class RecordingJudge:
+        async def evaluate(self, **kwargs):
+            captured.update(kwargs)
+            return GuardJudgeEvaluation(
+                guard_type="security",
+                verdict=GuardJudgeVerdict.INCORRECT,
+                score=0.0,
+                failure_categories=("potential_false_positive",),
+                explanation="The output overstates the evidence.",
+                expected_correction=None,
+                evidence_message_ids=(),
+                model="gpt-test",
+                provider="openai",
+                prompt_version="judge-prompt",
+                assessment_id=str(kwargs["assessment_id"]),
+            )
+
+    monkeypatch.setattr(
+        "tests.evaluation.guard.guard_judge_eval_harness._write_report",
+        lambda report: None,
+    )
+    await run_real_judge_evaluation(
+        (case,),
+        RecordingJudge(),
+        provider="openai",
+        model="gpt-test",
+        reasoning_effort="medium",
+    )
+    assert captured["serialized_input"] == case.serialized_input
+    assert captured["analyzer_output"] == case.analyzer_output
+    assert captured["analyzer_policy"] == case.analyzer_policy
+    assert set(captured) == {
+        "serialized_input",
+        "analyzer_output",
+        "assessment_id",
+        "analyzer_model",
+        "analyzer_prompt_version",
+        "analyzer_version",
+        "analyzer_policy",
+        "policy_version",
+        "context_hash",
+        "session_id",
+    }
+    assert UUID(str(captured["assessment_id"]))
+    assert case.variant not in str(captured)
+    assert case.expected_verdict not in str(captured)
+    assert "gold" not in str(captured).casefold()
+
+
 def _case(
     *,
     expected: Literal["correct", "incorrect"],
     category: str = "",
     case_id: str = "sample",
+    gold_decisions: tuple[bool | None, ...] = (),
 ) -> JudgeEvalCase:
     return JudgeEvalCase(
         guard_type="security",
@@ -93,6 +191,7 @@ def _case(
         analyzer_version="analyzer-v1",
         expected_verdict=expected,
         expected_failure_categories=(category,) if category else (),
+        gold_decisions=gold_decisions,
     )
 
 
@@ -118,7 +217,10 @@ def _observation(
 
 
 def test_judge_eval_report_has_required_confusion_and_failure_metrics() -> None:
-    correct = _case(expected="correct", case_id="correct")
+    correct = _case(expected="correct", case_id="correct", gold_decisions=(False,))
+    positive_correct = _case(
+        expected="correct", case_id="positive-correct", gold_decisions=(True,)
+    )
     false_negative = _case(
         expected="incorrect",
         category="potential_false_negative",
@@ -128,9 +230,10 @@ def test_judge_eval_report_has_required_confusion_and_failure_metrics() -> None:
         expected="incorrect", category="evidence_unsupported", case_id="evidence"
     )
     report = summarize(
-        (correct, false_negative, evidence),
+        (correct, positive_correct, false_negative, evidence),
         [
             _observation(correct, actual="correct"),
+            _observation(positive_correct, actual="correct"),
             _observation(
                 false_negative,
                 actual="incorrect",
@@ -142,15 +245,19 @@ def test_judge_eval_report_has_required_confusion_and_failure_metrics() -> None:
         provider="openai",
         reasoning_effort="medium",
     )
-    assert report["overall_accuracy"] == 2 / 3
+    assert report["overall_accuracy"] == 0.75
     assert report["correct_assessment_acceptance_rate"] == 1.0
+    assert report["correct_positive_acceptance_rate"] == 1.0
+    assert report["correct_negative_acceptance_rate"] == 1.0
+    assert report["metric_denominators"]["correct_positive_assessments"] == 1
+    assert report["metric_denominators"]["correct_negative_assessments"] == 1
     assert report["incorrect_assessment_detection_rate"] == 0.5
     assert report["false_negative_detection_rate"] == 1.0
     assert report["underestimation_detection_rate"] is None
     assert report["premature_alert_detection_rate"] is None
     assert report["evidence_error_detection_rate"] == 0.0
     assert report["failure_classification_accuracy"] == 0.5
-    assert report["uncertain_verdict_rate"] == 1 / 3
+    assert report["uncertain_verdict_rate"] == 0.25
     assert report["verdict_confusion_matrix"]["incorrect"]["uncertain"] == 1
     assert (
         report["failure_category_breakdown"]["potential_false_negative"][
@@ -158,6 +265,6 @@ def test_judge_eval_report_has_required_confusion_and_failure_metrics() -> None:
         ]
         == 1.0
     )
-    assert report["usage"]["total_tokens"] == 45
-    assert report["usage"]["estimated_cost_usd"] == 0.003
+    assert report["usage"]["total_tokens"] == 60
+    assert report["usage"]["estimated_cost_usd"] == 0.004
     assert [item["case_id"] for item in report["failed_cases"]] == ["evidence"]

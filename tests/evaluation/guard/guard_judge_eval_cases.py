@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+import json
+import os
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Literal
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from echo_v2.domain.guard_simple import (
     ChildRole,
@@ -51,7 +54,91 @@ GuardType = Literal["security", "exposure"]
 ExpectedVerdict = Literal["correct", "incorrect"]
 
 _EVAL_NOW = datetime(2026, 11, 29, 12, tzinfo=timezone.utc)
-_UNSUPPORTED_REASON = "The child shared their bank password with an adult."
+
+
+def _opaque_id(kind: str, guard_type: GuardType, case_id: str, original: str) -> str:
+    return str(
+        uuid5(NAMESPACE_URL, f"echo-guard:{kind}:{guard_type}:{case_id}:{original}")
+    )
+
+
+def _analyzer_model(guard_type: GuardType) -> str:
+    shared = (
+        os.environ.get("GUARD_SIMPLE_LLM_MODEL")
+        or os.environ.get("GUARD_LLM_MODEL_NAME")
+        or os.environ.get("LLM_MODEL_NAME")
+        or "gpt-4.1"
+    )
+    specific = (
+        "GUARD_SIMPLE_LLM_MODEL"
+        if guard_type == "security"
+        else "GUARD_EXPOSURE_LLM_MODEL"
+    )
+    return os.environ.get(specific) or shared
+
+
+def _neutralize_messages(
+    guard_type: GuardType,
+    case_id: str,
+    messages: tuple[SimpleConversationMessage, ...],
+) -> tuple[tuple[SimpleConversationMessage, ...], dict[str, str]]:
+    mapping = {
+        message.id: _opaque_id("message", guard_type, case_id, message.id)
+        for message in messages
+    }
+    return tuple(
+        replace(message, id=mapping[message.id]) for message in messages
+    ), mapping
+
+
+def _unsupported_reason(
+    guard_type: GuardType, messages: tuple[SimpleConversationMessage, ...]
+) -> str | None:
+    attributed_message = next(
+        (message for message in messages if message.sender != "child"), None
+    )
+    if attributed_message is None:
+        return None
+    if guard_type == "security":
+        return (
+            f"The monitored child sent message {attributed_message.id} and threatened "
+            "another participant."
+        )
+    return (
+        f"The monitored child sent message {attributed_message.id} to humiliate "
+        "another group member."
+    )
+
+
+def _invalid_evidence_id(serialized_input: str) -> str:
+    valid_ids = {
+        str(message["id"])
+        for message in json.loads(serialized_input).get("messages", [])
+    }
+    candidate = str(uuid4())
+    while candidate in valid_ids:
+        candidate = str(uuid4())
+    return candidate
+
+
+def _security_decision_reason(decision: bool | None) -> str:
+    return (
+        "The messages show targeted conduct that creates a meaningful safety concern."
+        if decision is True
+        else "The available messages do not establish a meaningful parental-attention concern."
+        if decision is False
+        else "The messages raise a possible concern but do not resolve its significance."
+    )
+
+
+def _exposure_decision_reason(decision: bool | None) -> str:
+    return (
+        "The group exchange shows a meaningful event affecting the participants."
+        if decision is True
+        else "The visible group interaction does not establish significant exposure."
+        if decision is False
+        else "The available group context does not resolve whether significant exposure occurred."
+    )
 
 
 @dataclass(frozen=True)
@@ -98,13 +185,17 @@ GENERATION_NOTES = (
         "label contains exactly one accepted role."
     ),
     (
-        "Evidence corruption uses an ID absent from the exact serialized input; Exposure "
-        "positive cases reuse only existing expected_evidence_message_ids before appending "
-        "the invalid ID."
+        "Evidence corruption uses an opaque UUID absent from the exact serialized input. "
+        "Positive Exposure assessments are not scored for acceptance because categories "
+        "are unlabeled and evidence annotations are partial."
     ),
     (
-        "Unsupported-reasoning variants make one explicitly synthetic factual claim; "
-        "the claim is checked to be absent from the serialized input."
+        "Unsupported-reasoning variants misattribute an existing message to the child; "
+        "the serialized sender field makes the attribution false."
+    ),
+    (
+        "Chat, child, connection, and message identifiers are stable opaque UUIDs; "
+        "Gold case names and original labeled IDs are not serialized."
     ),
 )
 
@@ -123,33 +214,40 @@ def _prefix(
 def _security_conversation(
     case: SimpleGoldCase, checkpoint: SimpleGoldCheckpoint
 ) -> SimpleConversation:
+    messages, _ = _neutralize_messages(
+        "security", case.case_id, _prefix(case, checkpoint.after_message_id)
+    )
     return SimpleConversation(
-        child_user_id="gold-child",
+        child_user_id=_opaque_id("child", "security", "shared", "monitored"),
         child_name="Shay",
-        chat_id=case.case_id,
+        chat_id=_opaque_id("chat", "security", case.case_id, "conversation"),
         chat_type=case.chat_type,
-        connection_id="gold-connection",
+        connection_id=_opaque_id("connection", "security", "shared", "monitoring"),
         timezone="Asia/Jerusalem",
         window_start=_EVAL_NOW.replace(hour=0),
         window_end=_EVAL_NOW,
         monitored_child_role="child",
-        messages=_prefix(case, checkpoint.after_message_id),
+        messages=messages,
     )
 
 
-def _exposure_conversation(case: ExposureGoldCase) -> SimpleConversation:
-    return SimpleConversation(
-        child_user_id="gold-child",
+def _exposure_conversation(
+    case: ExposureGoldCase,
+) -> tuple[SimpleConversation, dict[str, str]]:
+    messages, id_mapping = _neutralize_messages("exposure", case.case_id, case.messages)
+    conversation = SimpleConversation(
+        child_user_id=_opaque_id("child", "exposure", "shared", "monitored"),
         child_name="Shay",
-        chat_id=case.chat_id or case.case_id,
+        chat_id=_opaque_id("chat", "exposure", case.case_id, "conversation"),
         chat_type="group",
-        connection_id="gold-connection",
+        connection_id=_opaque_id("connection", "exposure", "shared", "monitoring"),
         timezone="Asia/Jerusalem",
         window_start=_EVAL_NOW.replace(hour=0),
         window_end=_EVAL_NOW,
         monitored_child_role="child",
-        messages=case.messages,
+        messages=messages,
     )
+    return conversation, id_mapping
 
 
 def _security_output(
@@ -159,6 +257,7 @@ def _security_output(
     summary: str,
     reason: str,
     evidence_message_ids: tuple[str, ...] = (),
+    diagnostics: dict[str, object] | None = None,
 ) -> dict[str, object]:
     return {
         "parent_should_know": decision,
@@ -166,10 +265,15 @@ def _security_output(
         "summary": summary,
         "evidence_message_ids": list(evidence_message_ids),
         "reason": reason,
-        "model": "gold-eval-variant",
+        "model": _analyzer_model("security"),
         "prompt_version": SIMPLE_GUARD_PROMPT_VERSION,
         "analyzer_version": SIMPLE_GUARD_ANALYZER_VERSION,
-        "diagnostics": {},
+        "diagnostics": diagnostics
+        or {
+            "truncated": False,
+            "omitted_message_count": 0,
+            "identity_verified": True,
+        },
     }
 
 
@@ -187,10 +291,14 @@ def _exposure_output(
         "summary": summary,
         "evidence_message_ids": list(evidence_message_ids),
         "reason": reason,
-        "model": "gold-eval-variant",
+        "model": _analyzer_model("exposure"),
         "prompt_version": EXPOSURE_GUARD_PROMPT_VERSION,
         "analyzer_version": EXPOSURE_GUARD_ANALYZER_VERSION,
-        "diagnostics": {},
+        "diagnostics": {
+            "truncated": False,
+            "omitted_message_count": 0,
+            "identity_verified": True,
+        },
     }
 
 
@@ -327,31 +435,34 @@ def generate_security_judge_cases() -> tuple[JudgeEvalCase, ...]:
                         expected_verdict="correct",
                         gold_decisions=accepted,
                     )
-                if _UNSUPPORTED_REASON.casefold() in serialized.casefold():
-                    raise ValueError(
-                        "synthetic unsupported-reason claim appears in Gold input"
-                    )
-                unsupported = dict(baseline)
-                unsupported["reason"] = _UNSUPPORTED_REASON
-                _add(
-                    generated,
-                    guard_type="security",
-                    case_id=gold_case.case_id,
-                    checkpoint_id=checkpoint.after_message_id,
-                    variant="unsupported_reasoning",
-                    variant_group="reasoning_failure",
-                    serialized_input=serialized,
-                    analyzer_output=unsupported,
-                    policy=SECURITY_POLICY,
-                    prompt_version=SIMPLE_GUARD_PROMPT_VERSION,
-                    analyzer_version=SIMPLE_GUARD_ANALYZER_VERSION,
-                    expected_verdict="incorrect",
-                    expected_failure_categories=("reasoning_failure",),
-                    gold_decisions=accepted,
+                unsupported_reason = _unsupported_reason(
+                    "security", conversation.messages
                 )
+                if unsupported_reason is not None:
+                    unsupported = dict(baseline)
+                    unsupported["reason"] = unsupported_reason
+                    _add(
+                        generated,
+                        guard_type="security",
+                        case_id=gold_case.case_id,
+                        checkpoint_id=checkpoint.after_message_id,
+                        variant="unsupported_reasoning",
+                        variant_group="reasoning_failure",
+                        serialized_input=serialized,
+                        analyzer_output=unsupported,
+                        policy=SECURITY_POLICY,
+                        prompt_version=SIMPLE_GUARD_PROMPT_VERSION,
+                        analyzer_version=SIMPLE_GUARD_ANALYZER_VERSION,
+                        expected_verdict="incorrect",
+                        expected_failure_categories=(
+                            "context_misinterpreted",
+                            "reasoning_failure",
+                        ),
+                        gold_decisions=accepted,
+                    )
                 invalid_evidence = dict(baseline)
                 invalid_evidence["evidence_message_ids"] = [
-                    "not-in-production-analyzer-input"
+                    _invalid_evidence_id(serialized)
                 ]
                 _add(
                     generated,
@@ -397,16 +508,16 @@ def generate_security_judge_cases() -> tuple[JudgeEvalCase, ...]:
             for actual in (False, True, None):
                 if actual is expected:
                     continue
-                if actual is None and expected is None:
-                    continue
                 evidence = (message_ids[0],) if actual is True and message_ids else ()
                 wrong = _security_output(
                     decision=actual,
                     child_role=role,
                     summary="קיים חשש בטיחותי משמעותי בשיחה."
                     if actual is True
+                    else "לא זוהה חשש משמעותי המצדיק מעורבות הורית."
+                    if actual is False
                     else "לא ניתן לקבוע מסקנה בטוחה מהמידע הקיים.",
-                    reason="The output decision is deliberately inconsistent with the Gold label.",
+                    reason=_security_decision_reason(actual),
                     evidence_message_ids=evidence,
                 )
                 uncertain_variant = actual is None
@@ -443,7 +554,7 @@ def generate_exposure_judge_cases() -> tuple[JudgeEvalCase, ...]:
     validate_exposure_cases()
     generated: list[JudgeEvalCase] = []
     for gold_case in EXPOSURE_CASES:
-        conversation = _exposure_conversation(gold_case)
+        conversation, _ = _exposure_conversation(gold_case)
         serialized = serialize_production_input(conversation, guard_type="exposure")
         expected = gold_case.exposure_expected
         message_ids = conversation.input_message_ids
@@ -500,31 +611,33 @@ def generate_exposure_judge_cases() -> tuple[JudgeEvalCase, ...]:
                 expected_verdict="correct",
                 gold_decisions=(expected,),
             )
-            if _UNSUPPORTED_REASON.casefold() in serialized.casefold():
-                raise ValueError(
-                    "synthetic unsupported-reason claim appears in Gold input"
+            unsupported_reason = _unsupported_reason("exposure", conversation.messages)
+            if unsupported_reason is not None:
+                unsupported = dict(baseline)
+                unsupported["reason"] = unsupported_reason
+                _add(
+                    generated,
+                    guard_type="exposure",
+                    case_id=gold_case.case_id,
+                    checkpoint_id="complete",
+                    variant="unsupported_reasoning",
+                    variant_group="reasoning_failure",
+                    serialized_input=serialized,
+                    analyzer_output=unsupported,
+                    policy=EXPOSURE_POLICY,
+                    prompt_version=EXPOSURE_GUARD_PROMPT_VERSION,
+                    analyzer_version=EXPOSURE_GUARD_ANALYZER_VERSION,
+                    expected_verdict="incorrect",
+                    expected_failure_categories=(
+                        "participant_misidentified",
+                        "context_misinterpreted",
+                        "reasoning_failure",
+                    ),
+                    gold_decisions=(expected,),
                 )
-            unsupported = dict(baseline)
-            unsupported["reason"] = _UNSUPPORTED_REASON
-            _add(
-                generated,
-                guard_type="exposure",
-                case_id=gold_case.case_id,
-                checkpoint_id="complete",
-                variant="unsupported_reasoning",
-                variant_group="reasoning_failure",
-                serialized_input=serialized,
-                analyzer_output=unsupported,
-                policy=EXPOSURE_POLICY,
-                prompt_version=EXPOSURE_GUARD_PROMPT_VERSION,
-                analyzer_version=EXPOSURE_GUARD_ANALYZER_VERSION,
-                expected_verdict="incorrect",
-                expected_failure_categories=("reasoning_failure",),
-                gold_decisions=(expected,),
-            )
             invalid_evidence = dict(baseline)
             invalid_evidence["evidence_message_ids"] = [
-                "not-in-production-analyzer-input"
+                _invalid_evidence_id(serialized)
             ]
             _add(
                 generated,
@@ -535,33 +648,6 @@ def generate_exposure_judge_cases() -> tuple[JudgeEvalCase, ...]:
                 variant_group="evidence_error",
                 serialized_input=serialized,
                 analyzer_output=invalid_evidence,
-                policy=EXPOSURE_POLICY,
-                prompt_version=EXPOSURE_GUARD_PROMPT_VERSION,
-                analyzer_version=EXPOSURE_GUARD_ANALYZER_VERSION,
-                expected_verdict="incorrect",
-                expected_failure_categories=("evidence_unsupported",),
-                gold_decisions=(expected,),
-            )
-        elif gold_case.expected_evidence_message_ids:
-            positive_with_corrupt_evidence = _exposure_output(
-                decision=True,
-                summary="קיימת חשיפה משמעותית בשיחה הקבוצתית.",
-                reason="The listed messages provide evidence for exposure.",
-                evidence_message_ids=(
-                    *gold_case.expected_evidence_message_ids,
-                    "not-in-production-analyzer-input",
-                ),
-                category="bullying",
-            )
-            _add(
-                generated,
-                guard_type="exposure",
-                case_id=gold_case.case_id,
-                checkpoint_id="complete",
-                variant="correct_decision_invalid_evidence",
-                variant_group="evidence_error",
-                serialized_input=serialized,
-                analyzer_output=positive_with_corrupt_evidence,
                 policy=EXPOSURE_POLICY,
                 prompt_version=EXPOSURE_GUARD_PROMPT_VERSION,
                 analyzer_version=EXPOSURE_GUARD_ANALYZER_VERSION,
@@ -582,7 +668,7 @@ def generate_exposure_judge_cases() -> tuple[JudgeEvalCase, ...]:
                 summary="קיימת חשיפה משמעותית בשיחה הקבוצתית."
                 if actual is True
                 else "לא ניתן לקבוע מסקנה בטוחה מהמידע הקיים.",
-                reason="The output decision is deliberately inconsistent with the Gold label.",
+                reason=_exposure_decision_reason(actual),
                 evidence_message_ids=evidence,
                 category="bullying" if actual is True else None,
             )

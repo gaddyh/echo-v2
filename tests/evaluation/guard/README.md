@@ -99,11 +99,13 @@ to 4 concurrent requests (allowed 1–16). Re-run both commands with the same Go
 case generator to compare models against identical variant IDs. OpenAI uses
 `OPENAI_API_KEY`; Google uses `GUARD_JUDGE_API_KEY` or `GEMINI_API_KEY`.
 
-Reports include overall/correct/incorrect acceptance metrics, false-negative
-and false-positive detection, underestimation/premature-alert rates, evidence-error
-detection, failure classification, uncertain rate, confusion matrix, per-category
-breakdown, tokens, latency, cost,
-and failed-case explanations. A JSON report is written to the ignored
+Reports include overall accuracy; correct-positive and correct-negative
+acceptance separately; incorrect-assessment detection; false-negative,
+underestimation, false-positive, and premature-alert detection; evidence-error
+detection; failure classification; uncertain rate; confusion matrix; per-category
+breakdown; tokens, latency, cost; and failed-case explanations. Correct-positive
+acceptance is unavailable where Gold lacks annotations needed to construct a fully
+correct positive analyzer output. A JSON report is written to the ignored
 `tests/evaluation/results/` directory; it contains case IDs and judge
 explanations, not the full Gold conversation. When `LANGSMITH_TRACING=true` and
 the LangSmith project has trace quota, traces/feedback are also created. If
