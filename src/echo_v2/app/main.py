@@ -578,7 +578,7 @@ def create_app() -> FastAPI:
     )
     from echo_v2.services.analysis_judge import AnalysisJudge
 
-    wfm_judge_enabled = os.environ.get("WFM_JUDGE_ENABLED", "true").lower() in (
+    wfm_judge_enabled = os.environ.get("WFM_JUDGE_ENABLED", "false").lower() in (
         "1",
         "true",
         "yes",

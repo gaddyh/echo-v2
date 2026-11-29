@@ -96,7 +96,7 @@ async def main() -> None:
         transcriber=transcriber,
         media_summarizer=media_summarizer,
     )
-    wfm_judge_enabled = os.environ.get("WFM_JUDGE_ENABLED", "true").lower() in (
+    wfm_judge_enabled = os.environ.get("WFM_JUDGE_ENABLED", "false").lower() in (
         "1",
         "true",
         "yes",
