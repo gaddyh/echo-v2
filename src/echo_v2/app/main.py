@@ -578,11 +578,22 @@ def create_app() -> FastAPI:
     )
     from echo_v2.services.analysis_judge import AnalysisJudge
 
-    judge = AnalysisJudge(
-        client=openai_client,
-        model=os.environ.get("JUDGE_MODEL_NAME", "gpt-5.4"),
-        recorder=ai_usage_recorder,
+    wfm_judge_enabled = os.environ.get("WFM_JUDGE_ENABLED", "true").lower() in (
+        "1",
+        "true",
+        "yes",
     )
+    judge = (
+        AnalysisJudge(
+            client=openai_client,
+            model=os.environ.get("JUDGE_MODEL_NAME", "gpt-5.4"),
+            recorder=ai_usage_recorder,
+        )
+        if wfm_judge_enabled
+        else None
+    )
+    if judge is None:
+        _logger.info("wfm judge disabled (WFM_JUDGE_ENABLED not truthy)")
     analysis_worker = ChatAnalysisWorker(
         chat_state_repo=repos.chat_state,
         processor=analysis_processor,

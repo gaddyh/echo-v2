@@ -52,6 +52,33 @@ def test_chat_analysis_disabled_when_yes_is_true(monkeypatch):
     assert _is_chat_analysis_enabled() is True
 
 
+def _is_wfm_judge_enabled() -> bool:
+    """Replicate the flag parsing from main.py."""
+    return os.environ.get("WFM_JUDGE_ENABLED", "true").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def test_wfm_judge_enabled_by_default(monkeypatch):
+    """WFM_JUDGE_ENABLED defaults to true (judge runs when analysis is on)."""
+    monkeypatch.delenv("WFM_JUDGE_ENABLED", raising=False)
+    assert _is_wfm_judge_enabled() is True
+
+
+def test_wfm_judge_disabled_when_false(monkeypatch):
+    """WFM_JUDGE_ENABLED=false disables the judge."""
+    monkeypatch.setenv("WFM_JUDGE_ENABLED", "false")
+    assert _is_wfm_judge_enabled() is False
+
+
+def test_wfm_judge_enabled_when_yes(monkeypatch):
+    """WFM_JUDGE_ENABLED=yes enables the judge."""
+    monkeypatch.setenv("WFM_JUDGE_ENABLED", "yes")
+    assert _is_wfm_judge_enabled() is True
+
+
 def test_chat_private_only_defaults_to_true(monkeypatch):
     """CHAT_PRIVATE_ONLY defaults to true."""
     monkeypatch.delenv("CHAT_PRIVATE_ONLY", raising=False)

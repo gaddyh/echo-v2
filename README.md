@@ -456,6 +456,7 @@ pytest -m eval -k judge -v -s      # Judge eval harness (real API calls)
 | `LANGSMITH_WORKSPACE_ID` | No | — | LangSmith workspace ID |
 | `OBSERVABILITY_HASH_KEY` | If tracing | — | HMAC key for hashing IDs in trace metadata (required when `LANGSMITH_TRACING=true`) |
 | `JUDGE_MODEL_NAME` | No | `gpt-5.4` | LLM model for the judge (different from analyzer to reduce bias) |
+| `WFM_JUDGE_ENABLED` | No | `true` | Enable the WaitingForMe LLM judge (`wfm.judge` runs after each committed analysis). Set `false` to stop judge LLM calls, LangSmith judge feedback, and annotation-queue items |
 | `JUDGE_ANNOTATION_QUEUE_ID` | No | — | LangSmith annotation queue ID for judge disagreements (score 0.0/0.5). Create with `scripts/setup_annotation_queue.py` |
 | `USER_ANNOTATION_QUEUE_ID` | No | — | LangSmith annotation queue ID for user-reported false positives ("לא מחכים לי" / detected_incorrectly). Create with `scripts/setup_user_annotation_queue.py` |
 | `ECHO_OWNER_PHONE` | No | — | Phone number for WhatsApp alert summaries |

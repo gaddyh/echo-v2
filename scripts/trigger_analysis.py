@@ -96,9 +96,18 @@ async def main() -> None:
         transcriber=transcriber,
         media_summarizer=media_summarizer,
     )
-    judge = None if args.no_judge else AnalysisJudge(
-        client=openai_client,
-        model=os.environ.get("JUDGE_MODEL_NAME", "gpt-5.4"),
+    wfm_judge_enabled = os.environ.get("WFM_JUDGE_ENABLED", "true").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    judge = (
+        None
+        if (args.no_judge or not wfm_judge_enabled)
+        else AnalysisJudge(
+            client=openai_client,
+            model=os.environ.get("JUDGE_MODEL_NAME", "gpt-5.4"),
+        )
     )
     worker = ChatAnalysisWorker(
         chat_state_repo=repos.chat_state,
