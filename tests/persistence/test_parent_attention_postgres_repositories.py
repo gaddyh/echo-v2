@@ -141,19 +141,35 @@ def assessment() -> SafetyAssessment:
 
 def legacy_record(record_id: str | None = None) -> GuardAnalysisRecord:
     return GuardAnalysisRecord(
-        child_user_id="child", connection_id="connection", chat_id="chat@c.us",
-        target_version=1, signals=(), categories=(), confidence=1.0,
-        reason="reason", evidence_message_ids=(), decision=GuardDecision.NONE,
-        model="model", prompt_version="prompt", analyzer_version="analyzer",
-        taxonomy_version="taxonomy", id=record_id, created_at=NOW,
+        child_user_id="child",
+        connection_id="connection",
+        chat_id="chat@c.us",
+        target_version=1,
+        signals=(),
+        categories=(),
+        confidence=1.0,
+        reason="reason",
+        evidence_message_ids=(),
+        decision=GuardDecision.NONE,
+        model="model",
+        prompt_version="prompt",
+        analyzer_version="analyzer",
+        taxonomy_version="taxonomy",
+        id=record_id,
+        created_at=NOW,
     )
 
 
 async def test_postgres_guard_link_reads_active_rows() -> None:
     row = SimpleNamespace(
-        id="link-id", guardian_user_id="guardian", child_user_id="child",
-        status="active", child_consented_at=NOW, safety_enabled_at=NOW,
-        created_at=NOW, updated_at=NOW,
+        id="link-id",
+        guardian_user_id="guardian",
+        child_user_id="child",
+        status="active",
+        child_consented_at=NOW,
+        safety_enabled_at=NOW,
+        created_at=NOW,
+        updated_at=NOW,
     )
     session = FakeSession([FakeResult(row=row), FakeResult(rows=[row])])
     repository = PostgresGuardianChildLinkRepository(FakeSessionFactory(session))
@@ -173,20 +189,34 @@ async def test_postgres_guard_link_reads_active_rows() -> None:
 
 async def test_postgres_guard_link_pending_authorize_and_activate() -> None:
     pending_row = SimpleNamespace(
-        id="link-id", guardian_user_id="guardian", child_user_id="child",
-        status="pending", guardian_authorized_at=NOW,
-        safety_enabled_at=None, created_at=NOW, updated_at=NOW,
+        id="link-id",
+        guardian_user_id="guardian",
+        child_user_id="child",
+        status="pending",
+        guardian_authorized_at=NOW,
+        safety_enabled_at=None,
+        created_at=NOW,
+        updated_at=NOW,
     )
     active_row = SimpleNamespace(
-        id="link-id", guardian_user_id="guardian", child_user_id="child",
-        status="active", guardian_authorized_at=NOW,
-        safety_enabled_at=NOW, created_at=NOW, updated_at=NOW,
+        id="link-id",
+        guardian_user_id="guardian",
+        child_user_id="child",
+        status="active",
+        guardian_authorized_at=NOW,
+        safety_enabled_at=NOW,
+        created_at=NOW,
+        updated_at=NOW,
     )
-    session = FakeSession([
-        FakeResult(row=None), FakeResult(row=pending_row),
-        FakeResult(row=pending_row), FakeResult(row=pending_row),
-        FakeResult(row=active_row),
-    ])
+    session = FakeSession(
+        [
+            FakeResult(row=None),
+            FakeResult(row=pending_row),
+            FakeResult(row=pending_row),
+            FakeResult(row=pending_row),
+            FakeResult(row=active_row),
+        ]
+    )
     repository = PostgresGuardianChildLinkRepository(FakeSessionFactory(session))
     created = await repository.upsert_pending(
         guardian_user_id="guardian", child_user_id="child", now=NOW
@@ -207,23 +237,31 @@ async def test_legacy_guard_commit_handles_missing_and_stale_state() -> None:
         FakeSessionFactory(FakeSession([FakeResult(row=None)]))
     )
     assert await missing.commit_if_current(
-        child_user_id="child", chat_id="chat@c.us", target_version=1,
+        child_user_id="child",
+        chat_id="chat@c.us",
+        target_version=1,
         record=legacy_record(),
     ) == ("missing", None)
     stale = PostgresGuardAnalysisCommitRepository(
-        FakeSessionFactory(FakeSession([FakeResult(row=SimpleNamespace(activity_version=2))]))
+        FakeSessionFactory(
+            FakeSession([FakeResult(row=SimpleNamespace(activity_version=2))])
+        )
     )
     assert await stale.commit_if_current(
-        child_user_id="child", chat_id="chat@c.us", target_version=1,
+        child_user_id="child",
+        chat_id="chat@c.us",
+        target_version=1,
         record=legacy_record(),
     ) == ("stale", None)
 
 
 async def test_legacy_guard_analysis_postgres_adapter_small_contract() -> None:
-    session = FakeSession([
-        FakeResult(scalar="legacy-id"),
-        FakeResult(rows=[]),
-    ])
+    session = FakeSession(
+        [
+            FakeResult(scalar="legacy-id"),
+            FakeResult(rows=[]),
+        ]
+    )
     repository = PostgresGuardAnalysisRepository(FakeSessionFactory(session))
     saved = await repository.save(legacy_record(record_id="provided-id"))
     listed = await repository.list_needing_alert_evaluation(since=NOW)
@@ -232,7 +270,9 @@ async def test_legacy_guard_analysis_postgres_adapter_small_contract() -> None:
     assert listed == []
 
 
-async def test_guard_state_postgres_adapter_tracks_connection_and_parent_result() -> None:
+async def test_guard_state_postgres_adapter_tracks_connection_and_parent_result() -> (
+    None
+):
     row = SimpleNamespace(
         child_user_id="child",
         chat_id="chat@c.us",
@@ -255,29 +295,48 @@ async def test_guard_state_postgres_adapter_tracks_connection_and_parent_result(
     repository = PostgresGuardChatStateRepository(FakeSessionFactory(session))
 
     state = await repository.upsert_on_message(
-        child_user_id="child", chat_id="chat@c.us", observed_at=NOW,
-        next_analysis_at=NOW, pending_since=NOW, connection_id="connection",
-        next_analysis_reason="fixed", chat_name="Chat",
+        child_user_id="child",
+        chat_id="chat@c.us",
+        observed_at=NOW,
+        next_analysis_at=NOW,
+        pending_since=NOW,
+        connection_id="connection",
+        next_analysis_reason="fixed",
+        chat_name="Chat",
     )
     assert state.connection_id == "connection"
     assert await repository.mark_processed(
-        "child", "chat@c.us", 1, decision=GuardDecision.NONE,
-        analyzed_at=NOW, parent_should_know=True,
+        "child",
+        "chat@c.us",
+        1,
+        decision=GuardDecision.NONE,
+        analyzed_at=NOW,
+        parent_should_know=True,
     )
 
 
 async def test_guard_state_postgres_read_methods() -> None:
     row = SimpleNamespace(
-        child_user_id="child", chat_id="chat@c.us", activity_version=1,
-        last_message_at=NOW, last_analyzed_version=0, last_decision="none",
-        last_parent_should_know=None, connection_id="connection",
-        last_analysis_at=None, pending_since=NOW, next_analysis_at=NOW,
-        next_analysis_reason="fixed", chat_name="Chat", is_group=False,
-        created_at=NOW, updated_at=NOW,
+        child_user_id="child",
+        chat_id="chat@c.us",
+        activity_version=1,
+        last_message_at=NOW,
+        last_analyzed_version=0,
+        last_decision="none",
+        last_parent_should_know=None,
+        connection_id="connection",
+        last_analysis_at=None,
+        pending_since=NOW,
+        next_analysis_at=NOW,
+        next_analysis_reason="fixed",
+        chat_name="Chat",
+        is_group=False,
+        created_at=NOW,
+        updated_at=NOW,
     )
-    session = FakeSession([
-        FakeResult(row=row), FakeResult(rows=[row]), FakeResult(rows=[row])
-    ])
+    session = FakeSession(
+        [FakeResult(row=row), FakeResult(rows=[row]), FakeResult(rows=[row])]
+    )
     repository = PostgresGuardChatStateRepository(FakeSessionFactory(session))
 
     assert await repository.get("child", "chat@c.us") is not None
@@ -291,10 +350,16 @@ async def test_guard_state_postgres_read_methods() -> None:
     assert await empty_repository.list_for_children([]) == []
 
     stale_session = FakeSession([FakeResult(rowcount=0)])
-    stale_repository = PostgresGuardChatStateRepository(FakeSessionFactory(stale_session))
+    stale_repository = PostgresGuardChatStateRepository(
+        FakeSessionFactory(stale_session)
+    )
     assert not await stale_repository.mark_processed(
-        "child", "chat@c.us", 1, decision=GuardDecision.NONE,
-        analyzed_at=NOW, parent_should_know=False,
+        "child",
+        "chat@c.us",
+        1,
+        decision=GuardDecision.NONE,
+        analyzed_at=NOW,
+        parent_should_know=False,
     )
 
 
@@ -302,28 +367,42 @@ async def test_parent_attention_postgres_adapter_contract() -> None:
     session = FakeSession(
         [
             FakeResult(),
-            FakeResult(row=SimpleNamespace(
-                guardian_user_id="guardian",
-                child_user_id="child", chat_id="chat@c.us",
-                last_delivered_assessment_id="assessment-id",
-                last_delivered_evidence_ids=["m1"], last_scheduled_at=NOW,
-                last_action_id="action-id", resolved_at=None,
-            )),
+            FakeResult(
+                row=SimpleNamespace(
+                    guardian_user_id="guardian",
+                    child_user_id="child",
+                    chat_id="chat@c.us",
+                    last_delivered_assessment_id="assessment-id",
+                    last_delivered_evidence_ids=["m1"],
+                    last_scheduled_at=NOW,
+                    last_action_id="action-id",
+                    resolved_at=None,
+                )
+            ),
             FakeResult(rowcount=1),
         ]
     )
     repository = PostgresParentAttentionDeliveryRepository(FakeSessionFactory(session))
     state = ParentAttentionDeliveryState(
         guardian_user_id="guardian",
-        child_user_id="child", chat_id="chat@c.us",
+        child_user_id="child",
+        chat_id="chat@c.us",
         last_delivered_assessment_id="assessment-id",
-        last_delivered_evidence_ids=("m1",), last_scheduled_at=NOW,
+        last_delivered_evidence_ids=("m1",),
+        last_scheduled_at=NOW,
         last_action_id="action-id",
     )
 
     await repository.save(state)
-    loaded = await repository.get(guardian_user_id="guardian", child_user_id="child", chat_id="chat@c.us")
-    await repository.resolve(guardian_user_id="guardian", child_user_id="child", chat_id="chat@c.us", resolved_at=NOW)
+    loaded = await repository.get(
+        guardian_user_id="guardian", child_user_id="child", chat_id="chat@c.us"
+    )
+    await repository.resolve(
+        guardian_user_id="guardian",
+        child_user_id="child",
+        chat_id="chat@c.us",
+        resolved_at=NOW,
+    )
 
     assert loaded is not None
     assert loaded.last_delivered_evidence_ids == ("m1",)
@@ -384,12 +463,18 @@ async def test_parent_attention_outcome_postgres_adapter_contract() -> None:
         created_before=NOW,
         chat_id="chat@c.us",
     )
-    assert await PostgresParentAttentionDeliveryOutcomeRepository(
-        FakeSessionFactory(FakeSession([]))
-    ).list_for_assessments([]) == []
-    assert await PostgresParentAttentionDeliveryOutcomeRepository(
-        FakeSessionFactory(FakeSession([]))
-    ).count_sent(child_user_ids=[]) == 0
+    assert (
+        await PostgresParentAttentionDeliveryOutcomeRepository(
+            FakeSessionFactory(FakeSession([]))
+        ).list_for_assessments([])
+        == []
+    )
+    assert (
+        await PostgresParentAttentionDeliveryOutcomeRepository(
+            FakeSessionFactory(FakeSession([]))
+        ).count_sent(child_user_ids=[])
+        == 0
+    )
 
     assert loaded is not None and loaded.status is ParentAttentionOutcomeStatus.SENT
     assert listed[0].provider_message_id == "provider-id"
@@ -419,10 +504,16 @@ async def test_simple_postgres_adapter_contract() -> None:
     saved_id = await repository.save(assessment())
     saved_existing_id = await repository.save(replace(assessment(), id="existing-id"))
     listed = await repository.list_for_chat(child_user_id="child", chat_id="chat@c.us")
-    latest = await repository.latest_unresolved(child_user_id="child", chat_id="chat@c.us")
-    resolved = await repository.resolve(assessment_id="assessment-id", resolved_by="guardian")
+    latest = await repository.latest_unresolved(
+        child_user_id="child", chat_id="chat@c.us"
+    )
+    resolved = await repository.resolve(
+        assessment_id="assessment-id", resolved_by="guardian"
+    )
     committed = await repository.commit_if_current(
-        child_user_id="child", chat_id="chat@c.us", target_version=3,
+        child_user_id="child",
+        chat_id="chat@c.us",
+        target_version=3,
         assessment=replace(assessment(), id="assessment-id"),
     )
 
@@ -465,12 +556,20 @@ async def test_simple_postgres_activity_query_contract() -> None:
         chat_id="chat@c.us",
         decision="yes",
     )
+    assert (
+        await PostgresGuardSimpleAssessmentRepository(
+            FakeSessionFactory(FakeSession([]))
+        ).list_for_children(child_user_ids=[], limit=0)
+        == []
+    )
     assert await PostgresGuardSimpleAssessmentRepository(
         FakeSessionFactory(FakeSession([]))
-    ).list_for_children(child_user_ids=[], limit=0) == []
-    assert await PostgresGuardSimpleAssessmentRepository(
-        FakeSessionFactory(FakeSession([]))
-    ).count_for_children(child_user_ids=[]) == {"analyzed": 0, "yes": 0, "no": 0, "unknown": 0}
+    ).count_for_children(child_user_ids=[]) == {
+        "analyzed": 0,
+        "yes": 0,
+        "no": 0,
+        "unknown": 0,
+    }
 
     assert loaded is not None and loaded.input_message_ids == ("m1",)
     assert listed[0].input_content_hash == "hash"
@@ -493,7 +592,10 @@ async def test_simple_postgres_commit_rejects_missing_state() -> None:
     repository = PostgresGuardSimpleAssessmentRepository(FakeSessionFactory(session))
 
     result = await repository.commit_if_current(
-        child_user_id="child", chat_id="chat@c.us", target_version=3, assessment=assessment()
+        child_user_id="child",
+        chat_id="chat@c.us",
+        target_version=3,
+        assessment=assessment(),
     )
 
     assert result == ("stale", None)
@@ -504,22 +606,30 @@ async def test_simple_postgres_commit_rejects_stale_version() -> None:
     repository = PostgresGuardSimpleAssessmentRepository(FakeSessionFactory(session))
 
     result = await repository.commit_if_current(
-        child_user_id="child", chat_id="chat@c.us", target_version=3, assessment=assessment()
+        child_user_id="child",
+        chat_id="chat@c.us",
+        target_version=3,
+        assessment=assessment(),
     )
 
     assert result == ("stale", None)
 
 
 async def test_simple_postgres_commit_rejects_lost_activity_update() -> None:
-    session = FakeSession([
-        FakeResult(row=SimpleNamespace(activity_version=3)),
-        FakeResult(scalar="assessment-id"),
-        FakeResult(rowcount=0),
-    ])
+    session = FakeSession(
+        [
+            FakeResult(row=SimpleNamespace(activity_version=3)),
+            FakeResult(scalar="assessment-id"),
+            FakeResult(rowcount=0),
+        ]
+    )
     repository = PostgresGuardSimpleAssessmentRepository(FakeSessionFactory(session))
 
     result = await repository.commit_if_current(
-        child_user_id="child", chat_id="chat@c.us", target_version=3, assessment=assessment()
+        child_user_id="child",
+        chat_id="chat@c.us",
+        target_version=3,
+        assessment=assessment(),
     )
 
     assert result == ("stale", None)

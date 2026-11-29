@@ -93,7 +93,7 @@ def _require_token(token: str, authorization: str | None) -> None:
     if authorization is None or not authorization.startswith("Bearer "):
         _logger.warning("waha auth rejected reason=missing_bearer_token")
         raise HTTPException(status_code=401, detail="missing bearer token")
-    candidate = authorization[len("Bearer "):]
+    candidate = authorization[len("Bearer ") :]
     if not hmac.compare_digest(candidate, token):
         _logger.warning("waha auth rejected reason=invalid_bearer_token")
         raise HTTPException(status_code=401, detail="invalid bearer token")
@@ -112,7 +112,9 @@ async def _read_body_limited(request: Request, *, limit: int) -> bytes:
         try:
             declared_length = int(declared)
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail="invalid content-length") from exc
+            raise HTTPException(
+                status_code=400, detail="invalid content-length"
+            ) from exc
         if declared_length > limit:
             raise HTTPException(status_code=413, detail="payload too large")
     chunks: list[bytes] = []
@@ -137,7 +139,9 @@ def _require_str(payload: dict[str, Any], field: str) -> str:
     return value
 
 
-def _require_int(payload: dict[str, Any], field: str, *, minimum: int | None = None) -> int:
+def _require_int(
+    payload: dict[str, Any], field: str, *, minimum: int | None = None
+) -> int:
     value = payload.get(field)
     if isinstance(value, bool) or not isinstance(value, int):
         raise HTTPException(status_code=400, detail=f"invalid {field}")
@@ -225,8 +229,7 @@ def _parse_batch(payload: Any) -> tuple[str, list[WahaInboxMessage]]:
     _require_number(payload, "sent_at")
     informational_bytes = payload.get("bytes")
     if isinstance(informational_bytes, bool) or (
-        informational_bytes is not None
-        and not isinstance(informational_bytes, int)
+        informational_bytes is not None and not isinstance(informational_bytes, int)
     ):
         # Informational only — never trusted for size enforcement.
         raise HTTPException(status_code=400, detail="invalid bytes")
@@ -295,7 +298,9 @@ def _parse_registration(payload: Any) -> WahaWorkerRegistration:
         active_sessions=_require_int(payload, "active_sessions", minimum=0),
         version=_require_str(payload, "version"),
         health=health,
-        reported_heartbeat=_parse_epoch(payload.get("last_heartbeat"), "last_heartbeat"),
+        reported_heartbeat=_parse_epoch(
+            payload.get("last_heartbeat"), "last_heartbeat"
+        ),
         pending=_require_int(payload, "pending", minimum=0),
         management_protocol=management_protocol,
         resources=resources or None,

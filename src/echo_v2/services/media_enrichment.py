@@ -97,9 +97,13 @@ class MediaEnrichmentService:
         try:
             await self._pipeline_events.record(event)
         except Exception:
-            _logger.exception("pipeline event persistence failed event_name=%s", event.event_name)
+            _logger.exception(
+                "pipeline event persistence failed event_name=%s", event.event_name
+            )
 
-    def _version_for(self, message: Message, target: EnrichmentKind | None = None) -> str:
+    def _version_for(
+        self, message: Message, target: EnrichmentKind | None = None
+    ) -> str:
         """Return the enrichment version for this message.
 
         Video messages use a separate ``video_enrichment_version`` (when
@@ -111,7 +115,10 @@ class MediaEnrichmentService:
         ``LINK_SUMMARY`` enrichments are not consulted when the feature
         is enabled — the URL is reanalyzed as ``VIDEO_LINK_SUMMARY``.
         """
-        if target is EnrichmentKind.VIDEO_LINK_SUMMARY and self._video_link_version is not None:
+        if (
+            target is EnrichmentKind.VIDEO_LINK_SUMMARY
+            and self._video_link_version is not None
+        ):
             return self._video_link_version
         if message.message_type == "video" and self._video_version is not None:
             return self._video_version
@@ -120,13 +127,18 @@ class MediaEnrichmentService:
     async def enrich(self, messages: list[Message]) -> list[EnrichedMessage]:
         _logger.info(
             "media enrichment batch start count=%d version=%s message_ids=%s",
-            len(messages), self._version, [message.id for message in messages],
+            len(messages),
+            self._version,
+            [message.id for message in messages],
         )
         results = [await self._enrich_message(message) for message in messages]
         _logger.info(
             "media enrichment batch complete count=%d statuses=%s",
-            len(results), [
-                result.enrichment.status.value if result.enrichment is not None else "not_required"
+            len(results),
+            [
+                result.enrichment.status.value
+                if result.enrichment is not None
+                else "not_required"
                 for result in results
             ],
         )
@@ -149,11 +161,17 @@ class MediaEnrichmentService:
                     link_meta = {"url_kind": url_kind}
         _logger.info(
             "media enrichment start message_id=%s type=%s target=%s has_text=%s has_url=%s has_reference=%s",
-            message.id, message.message_type, target.value if target else "none",
-            bool(message.text), bool(message.media_download_url), bool(message.media_reference),
+            message.id,
+            message.message_type,
+            target.value if target else "none",
+            bool(message.text),
+            bool(message.media_download_url),
+            bool(message.media_reference),
         )
         if target is None:
-            _logger.info("media enrichment skip message_id=%s reason=not_required", message.id)
+            _logger.info(
+                "media enrichment skip message_id=%s reason=not_required", message.id
+            )
             return EnrichedMessage(message=message, effective_text=message.text or "")
 
         # Media-kind targets (transcription, media_summary) require a
@@ -163,14 +181,17 @@ class MediaEnrichmentService:
         # mediaKey or download URL. Mark terminal immediately instead of
         # burning 3 retry attempts in ~75ms.
         media_unavailable = (
-            target not in (EnrichmentKind.LINK_SUMMARY, EnrichmentKind.VIDEO_LINK_SUMMARY)
+            target
+            not in (EnrichmentKind.LINK_SUMMARY, EnrichmentKind.VIDEO_LINK_SUMMARY)
             and not message.media_reference
             and not message.media_download_url
         )
         if media_unavailable:
             _logger.warning(
                 "media enrichment terminal message_id=%s reason=no_media_reference_or_url type=%s target=%s",
-                message.id, message.message_type, target.value,
+                message.id,
+                message.message_type,
+                target.value,
             )
 
         current = await self._enrichments.get(
@@ -179,21 +200,38 @@ class MediaEnrichmentService:
         if current is not None:
             _logger.info(
                 "media enrichment existing message_id=%s status=%s attempts=%d next_retry_at=%s",
-                message.id, current.status.value, current.attempts, current.next_retry_at,
+                message.id,
+                current.status.value,
+                current.attempts,
+                current.next_retry_at,
             )
         if current is not None and current.status is EnrichmentStatus.COMPLETED:
             _logger.info("media enrichment cache hit message_id=%s", message.id)
             return EnrichedMessage(message, current, current.text or message.text or "")
         if current is not None and current.status is EnrichmentStatus.TERMINAL:
-            _logger.warning("media enrichment terminal message_id=%s error=%s", message.id, current.error)
+            _logger.warning(
+                "media enrichment terminal message_id=%s error=%s",
+                message.id,
+                current.error,
+            )
             return EnrichedMessage(message, current, message.text or "")
         now = datetime.now(timezone.utc)
-        if current is not None and current.next_retry_at is not None and current.next_retry_at > now:
-            _logger.info("media enrichment defer message_id=%s until=%s", message.id, current.next_retry_at)
+        if (
+            current is not None
+            and current.next_retry_at is not None
+            and current.next_retry_at > now
+        ):
+            _logger.info(
+                "media enrichment defer message_id=%s until=%s",
+                message.id,
+                current.next_retry_at,
+            )
             return EnrichedMessage(message, current, message.text or "")
 
         owner = str(uuid.uuid4())
-        _logger.info("media enrichment claiming message_id=%s owner=%s", message.id, owner)
+        _logger.info(
+            "media enrichment claiming message_id=%s owner=%s", message.id, owner
+        )
         claimed = await self._enrichments.claim(
             message_id=message.id,
             enrichment_version=version,
@@ -204,7 +242,9 @@ class MediaEnrichmentService:
         if claimed is None or claimed.lease_owner != owner:
             _logger.info(
                 "media enrichment claim lost message_id=%s owner=%s claimed_owner=%s",
-                message.id, owner, claimed.lease_owner if claimed else None,
+                message.id,
+                owner,
+                claimed.lease_owner if claimed else None,
             )
             current = await self._enrichments.get(
                 message_id=message.id, enrichment_version=version
@@ -214,37 +254,63 @@ class MediaEnrichmentService:
         try:
             _logger.info(
                 "media enrichment claimed message_id=%s attempt=%d lease_expires_at=%s",
-                message.id, claimed.attempts, claimed.lease_expires_at,
+                message.id,
+                claimed.attempts,
+                claimed.lease_expires_at,
             )
             working = message
-            if working.media_reference and target not in (EnrichmentKind.LINK_SUMMARY, EnrichmentKind.VIDEO_LINK_SUMMARY):
+            if working.media_reference and target not in (
+                EnrichmentKind.LINK_SUMMARY,
+                EnrichmentKind.VIDEO_LINK_SUMMARY,
+            ):
                 _logger.info("media enrichment resolving url message_id=%s", message.id)
                 if self._resolver is None:
                     raise RuntimeError("media URL resolver is not configured")
                 url = await self._resolver.resolve(working)  # type: ignore[attr-defined]
                 if url:
                     working = dataclasses.replace(working, media_download_url=url)
-                    _logger.info("media enrichment url resolved message_id=%s", message.id)
+                    _logger.info(
+                        "media enrichment url resolved message_id=%s", message.id
+                    )
             if (
-                target not in (EnrichmentKind.LINK_SUMMARY, EnrichmentKind.VIDEO_LINK_SUMMARY)
+                target
+                not in (EnrichmentKind.LINK_SUMMARY, EnrichmentKind.VIDEO_LINK_SUMMARY)
                 and not working.media_download_url
             ):
                 raise RuntimeError("media download URL is unavailable")
-            _logger.info("media enrichment provider start message_id=%s kind=%s", message.id, target.value)
+            _logger.info(
+                "media enrichment provider start message_id=%s kind=%s",
+                message.id,
+                target.value,
+            )
             kind, text, model = await self._produce(working, target)
             _logger.info(
                 "media enrichment provider complete message_id=%s kind=%s model=%s output_chars=%d",
-                message.id, kind.value, model, len(text),
+                message.id,
+                kind.value,
+                model,
+                len(text),
             )
             if not text.strip():
                 raise RuntimeError("enrichment provider returned empty text")
             completed = await self._enrichments.complete(
-                message_id=message.id, enrichment_version=version,
-                owner=owner, kind=kind, text=text, model=model, now=datetime.now(timezone.utc),
+                message_id=message.id,
+                enrichment_version=version,
+                owner=owner,
+                kind=kind,
+                text=text,
+                model=model,
+                now=datetime.now(timezone.utc),
             )
-            _logger.info("media enrichment persisted message_id=%s kind=%s", message.id, kind.value)
+            _logger.info(
+                "media enrichment persisted message_id=%s kind=%s",
+                message.id,
+                kind.value,
+            )
             if not completed:
-                _logger.warning("media enrichment completion lost message_id=%s", message.id)
+                _logger.warning(
+                    "media enrichment completion lost message_id=%s", message.id
+                )
                 current = await self._enrichments.get(
                     message_id=message.id, enrichment_version=version
                 )
@@ -255,13 +321,21 @@ class MediaEnrichmentService:
             duration_ms = (time.monotonic() - started) * 1000
             _logger.info(
                 "media enrichment success message_id=%s status=%s duration_ms=%.1f",
-                message.id, result.status.value if result else None, duration_ms,
+                message.id,
+                result.status.value if result else None,
+                duration_ms,
             )
-            await self._record_event(PipelineEvent(
-                event_name="media.enrichment.completed", pipeline="media_enrichment", status="completed",
-                message_id=message.id, attempt=claimed.attempts, duration_ms=duration_ms,
-                metadata={"kind": kind.value, "model": model, **link_meta},
-            ))
+            await self._record_event(
+                PipelineEvent(
+                    event_name="media.enrichment.completed",
+                    pipeline="media_enrichment",
+                    status="completed",
+                    message_id=message.id,
+                    attempt=claimed.attempts,
+                    duration_ms=duration_ms,
+                    metadata={"kind": kind.value, "model": model, **link_meta},
+                )
+            )
             return EnrichedMessage(message, result, text)
         except Exception as exc:  # noqa: BLE001 - one bad media item must not abort a window
             attempts = claimed.attempts
@@ -283,13 +357,20 @@ class MediaEnrichmentService:
                 or media_unavailable
                 or attempts >= self._max_attempts
             )
-            retry_at = None if terminal else datetime.now(timezone.utc) + timedelta(
-                seconds=self._retry_base * (2 ** max(0, attempts - 1))
+            retry_at = (
+                None
+                if terminal
+                else datetime.now(timezone.utc)
+                + timedelta(seconds=self._retry_base * (2 ** max(0, attempts - 1)))
             )
             await self._enrichments.fail(
-                message_id=message.id, enrichment_version=version,
-                owner=owner, error=str(exc), next_retry_at=retry_at,
-                terminal=terminal, now=datetime.now(timezone.utc),
+                message_id=message.id,
+                enrichment_version=version,
+                owner=owner,
+                error=str(exc),
+                next_retry_at=retry_at,
+                terminal=terminal,
+                now=datetime.now(timezone.utc),
             )
             _logger.warning(
                 "media enrichment %s message_id=%s attempts=%d retry_at=%s duration_ms=%.1f error=%s",
@@ -303,13 +384,22 @@ class MediaEnrichmentService:
             result = await self._enrichments.get(
                 message_id=message.id, enrichment_version=version
             )
-            await self._record_event(PipelineEvent(
-                event_name="media.enrichment.failed", pipeline="media_enrichment",
-                status="terminal" if terminal else "retryable", message_id=message.id,
-                attempt=attempts, duration_ms=(time.monotonic() - started) * 1000,
-                error_type=type(exc).__name__, error_message=str(exc),
-                metadata={"retry_at": retry_at.isoformat() if retry_at else None, **link_meta},
-            ))
+            await self._record_event(
+                PipelineEvent(
+                    event_name="media.enrichment.failed",
+                    pipeline="media_enrichment",
+                    status="terminal" if terminal else "retryable",
+                    message_id=message.id,
+                    attempt=attempts,
+                    duration_ms=(time.monotonic() - started) * 1000,
+                    error_type=type(exc).__name__,
+                    error_message=str(exc),
+                    metadata={
+                        "retry_at": retry_at.isoformat() if retry_at else None,
+                        **link_meta,
+                    },
+                )
+            )
             return EnrichedMessage(message, result, message.text or "")
 
     def _target(self, message: Message) -> EnrichmentKind | None:
@@ -329,7 +419,9 @@ class MediaEnrichmentService:
             return EnrichmentKind.LINK_SUMMARY
         return None
 
-    async def _produce(self, message: Message, kind: EnrichmentKind) -> tuple[EnrichmentKind, str, str | None]:
+    async def _produce(
+        self, message: Message, kind: EnrichmentKind
+    ) -> tuple[EnrichmentKind, str, str | None]:
         if kind is EnrichmentKind.TRANSCRIPTION:
             if self._transcriber is None:
                 raise RuntimeError("transcriber is not configured")
@@ -384,7 +476,9 @@ class MediaEnrichmentService:
         urls = extract_urls(message.text or "")
         if not urls:
             raise RuntimeError("link message contains no URL")
-        summary = await self._summarizer.summarize_link(urls[0], child_user_id=message.user_id)
+        summary = await self._summarizer.summarize_link(
+            urls[0], child_user_id=message.user_id
+        )
         text = f"{urls[0]} — {summary.text}" if summary.text else urls[0]
         return kind, text, summary.model
 

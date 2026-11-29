@@ -52,9 +52,20 @@ def build_guard_debug_router(*, service: GuardReviewService) -> APIRouter:
         if wls is None:
             raise HTTPException(status_code=401, detail="no session")
         result = await service.list_reviews(
-            session_id=wls, decision=decision, category=category, chat_id=chat_id,
-            date_from=(datetime.combine(date_from, time.min, tzinfo=timezone.utc) if date_from else None),
-            date_to=(datetime.combine(date_to, time.max, tzinfo=timezone.utc) if date_to else None),
+            session_id=wls,
+            decision=decision,
+            category=category,
+            chat_id=chat_id,
+            date_from=(
+                datetime.combine(date_from, time.min, tzinfo=timezone.utc)
+                if date_from
+                else None
+            ),
+            date_to=(
+                datetime.combine(date_to, time.max, tzinfo=timezone.utc)
+                if date_to
+                else None
+            ),
         )
         if result is None:
             raise HTTPException(status_code=401, detail="session expired")
@@ -78,7 +89,9 @@ def build_guard_debug_router(*, service: GuardReviewService) -> APIRouter:
                 "reviewer_user_id": feedback.reviewer_user_id,
                 "label": feedback.label.value,
                 "note": feedback.note,
-                "updated_at": feedback.updated_at.isoformat() if feedback.updated_at else None,
+                "updated_at": feedback.updated_at.isoformat()
+                if feedback.updated_at
+                else None,
             },
             headers=_headers(),
         )
@@ -93,23 +106,33 @@ def _response(response: GuardReviewResponse) -> dict[str, object]:
         "total_results": response.total_results,
         "results": [
             {
-                "id": item.id, "child_user_id": item.child_user_id, "chat_id": item.chat_id,
-                "chat_name": item.chat_name, "created_at": item.created_at, "target_version": item.target_version,
+                "id": item.id,
+                "child_user_id": item.child_user_id,
+                "chat_id": item.chat_id,
+                "chat_name": item.chat_name,
+                "created_at": item.created_at,
+                "target_version": item.target_version,
                 "previous_target_version": item.previous_target_version,
-                "previous_decision": item.previous_decision, "decision": item.decision,
-                "categories": list(item.categories), "signals": list(item.signals),
-                "confidence": item.confidence, "reason": item.reason,
+                "previous_decision": item.previous_decision,
+                "decision": item.decision,
+                "categories": list(item.categories),
+                "signals": list(item.signals),
+                "confidence": item.confidence,
+                "reason": item.reason,
                 "evidence_message_ids": list(item.evidence_message_ids),
                 "evidence_messages": [
                     {
-                        "id": message.id, "direction": message.direction,
-                        "sender": message.sender, "text": message.text,
+                        "id": message.id,
+                        "direction": message.direction,
+                        "sender": message.sender,
+                        "text": message.text,
                         "timestamp": message.timestamp,
                     }
                     for message in item.evidence_messages
                 ],
                 "is_group": item.is_group,
-                "schedule_reason": item.schedule_reason, "pending_since": item.pending_since,
+                "schedule_reason": item.schedule_reason,
+                "pending_since": item.pending_since,
                 "scheduled_for": item.scheduled_for,
                 "scheduled_delay_seconds": item.scheduled_delay_seconds,
                 "actual_delay_seconds": item.actual_delay_seconds,
@@ -117,7 +140,8 @@ def _response(response: GuardReviewResponse) -> dict[str, object]:
                 "activity_delta": item.activity_delta,
                 "feedback": (
                     {"label": item.feedback.label.value, "note": item.feedback.note}
-                    if item.feedback else None
+                    if item.feedback
+                    else None
                 ),
             }
             for item in response.results

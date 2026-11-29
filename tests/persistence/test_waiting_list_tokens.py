@@ -44,7 +44,9 @@ async def test_validate_rejects_expired_token():
     repo = InMemoryWaitingListSessionRepository()
     session_id, raw_token = await repo.create(user_id=USER_ID, ttl_hours=48)
     # Manually expire.
-    repo._sessions[session_id]["expires_at"] = datetime.now(timezone.utc) - timedelta(hours=1)
+    repo._sessions[session_id]["expires_at"] = datetime.now(timezone.utc) - timedelta(
+        hours=1
+    )
     result = await repo.validate(raw_token)
     assert result is None
 
@@ -69,7 +71,9 @@ async def test_get_by_id_returns_session_for_active():
 async def test_get_by_id_rejects_expired():
     repo = InMemoryWaitingListSessionRepository()
     session_id, _ = await repo.create(user_id=USER_ID, ttl_hours=48)
-    repo._sessions[session_id]["expires_at"] = datetime.now(timezone.utc) - timedelta(hours=1)
+    repo._sessions[session_id]["expires_at"] = datetime.now(timezone.utc) - timedelta(
+        hours=1
+    )
     result = await repo.get_by_id(session_id)
     assert result is None
 

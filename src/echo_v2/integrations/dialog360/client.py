@@ -136,8 +136,7 @@ class Dialog360Client:
             {
                 "type": "body",
                 "parameters": [
-                    {"type": "text", "text": param}
-                    for param in body_params
+                    {"type": "text", "text": param} for param in body_params
                 ],
             }
         ]
@@ -323,10 +322,14 @@ class Dialog360Client:
         try:
             response = await self._client.post(url, files=files, headers=headers)
         except httpx.ConnectError as exc:
-            _logger.info("provider=dialog360 operation=upload_media status=connect_error")
+            _logger.info(
+                "provider=dialog360 operation=upload_media status=connect_error"
+            )
             raise RetryableError("connect error during upload_media") from exc
         except httpx.ReadTimeout as exc:
-            _logger.info("provider=dialog360 operation=upload_media status=read_timeout")
+            _logger.info(
+                "provider=dialog360 operation=upload_media status=read_timeout"
+            )
             raise IndeterminateError("read timeout during upload_media") from exc
         except httpx.HTTPError as exc:
             _logger.info(
@@ -339,7 +342,8 @@ class Dialog360Client:
 
         status = response.status_code
         _logger.info(
-            "provider=dialog360 operation=upload_media status_code=%s", status,
+            "provider=dialog360 operation=upload_media status_code=%s",
+            status,
         )
 
         if status == 429:
@@ -354,7 +358,6 @@ class Dialog360Client:
         if not media_id:
             raise PermanentError("360dialog upload_media response missing id")
         return str(media_id)
-
 
     async def _post_json(
         self,
@@ -383,10 +386,14 @@ class Dialog360Client:
         try:
             response = await self._client.post(url, json=payload, headers=headers)
         except httpx.ConnectError as exc:
-            _logger.info("provider=dialog360 operation=%s status=connect_error", operation)
+            _logger.info(
+                "provider=dialog360 operation=%s status=connect_error", operation
+            )
             raise RetryableError(f"connect error during {operation}") from exc
         except httpx.ReadTimeout as exc:
-            _logger.info("provider=dialog360 operation=%s status=read_timeout", operation)
+            _logger.info(
+                "provider=dialog360 operation=%s status=read_timeout", operation
+            )
             raise IndeterminateError(f"read timeout during {operation}") from exc
         except httpx.HTTPError as exc:
             _logger.info(
@@ -399,24 +406,31 @@ class Dialog360Client:
             ) from exc
 
         status = response.status_code
-        _logger.info("provider=dialog360 operation=%s status_code=%s", operation, status)
+        _logger.info(
+            "provider=dialog360 operation=%s status_code=%s", operation, status
+        )
 
         if status == 429:
             _logger.warning(
                 "provider=dialog360 operation=%s status_code=429 body=%s",
-                operation, _safe_json(response),
+                operation,
+                _safe_json(response),
             )
             raise RetryableError(f"rate limited during {operation}")
         if 500 <= status < 600:
             _logger.warning(
                 "provider=dialog360 operation=%s status_code=%s body=%s",
-                operation, status, _safe_json(response),
+                operation,
+                status,
+                _safe_json(response),
             )
             raise IndeterminateError(f"dialog360 {operation} returned HTTP {status}")
         if 400 <= status < 500:
             _logger.warning(
                 "provider=dialog360 operation=%s status_code=%s body=%s",
-                operation, status, _safe_json(response),
+                operation,
+                status,
+                _safe_json(response),
             )
             raise PermanentError(f"dialog360 {operation} returned HTTP {status}")
 
@@ -446,8 +460,7 @@ def _extract_msg_id(data: dict[str, Any], operation: str) -> str:
 def _normalize_phone(recipient: str) -> str:
     """Strip formatting to get a bare phone number for the API."""
     return (
-        recipient
-        .replace("@c.us", "")
+        recipient.replace("@c.us", "")
         .replace("+", "")
         .replace(" ", "")
         .replace("-", "")

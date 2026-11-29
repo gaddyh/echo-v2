@@ -46,7 +46,9 @@ async def build(
     repository = InMemoryMessageRepository()
     for item in messages:
         await repository.save(item)
-    return await SimpleGuardConversationBuilder(repository, max_messages=max_messages).build(
+    return await SimpleGuardConversationBuilder(
+        repository, max_messages=max_messages
+    ).build(
         child_user_id="child",
         child_name="Shay",
         connection_id=connection_id,
@@ -59,8 +61,12 @@ async def build(
 async def test_private_inbound_and_outbound_roles_are_direction_based() -> None:
     conversation = await build(
         [
-            make_message("inbound", direction=MessageDirection.INBOUND, sender_id="parent"),
-            make_message("outbound", direction=MessageDirection.OUTBOUND, sender_id=None),
+            make_message(
+                "inbound", direction=MessageDirection.INBOUND, sender_id="parent"
+            ),
+            make_message(
+                "outbound", direction=MessageDirection.OUTBOUND, sender_id=None
+            ),
         ]
     )
 
@@ -72,8 +78,18 @@ async def test_private_inbound_and_outbound_roles_are_direction_based() -> None:
 async def test_group_participants_have_stable_anonymous_roles() -> None:
     conversation = await build(
         [
-            make_message("z", direction=MessageDirection.INBOUND, sender_id="z", chat_id="group@g.us"),
-            make_message("a", direction=MessageDirection.INBOUND, sender_id="a", chat_id="group@g.us"),
+            make_message(
+                "z",
+                direction=MessageDirection.INBOUND,
+                sender_id="z",
+                chat_id="group@g.us",
+            ),
+            make_message(
+                "a",
+                direction=MessageDirection.INBOUND,
+                sender_id="a",
+                chat_id="group@g.us",
+            ),
         ],
         chat_id="group@g.us",
     )
@@ -86,8 +102,12 @@ async def test_group_participants_have_stable_anonymous_roles() -> None:
 async def test_echo_like_inbound_message_is_not_relabelled_as_child() -> None:
     conversation = await build(
         [
-            make_message("outbound", direction=MessageDirection.OUTBOUND, sender_id=None),
-            make_message("echo", direction=MessageDirection.INBOUND, sender_id="same-text"),
+            make_message(
+                "outbound", direction=MessageDirection.OUTBOUND, sender_id=None
+            ),
+            make_message(
+                "echo", direction=MessageDirection.INBOUND, sender_id="same-text"
+            ),
         ]
     )
 

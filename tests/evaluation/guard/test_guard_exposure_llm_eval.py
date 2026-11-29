@@ -101,7 +101,9 @@ async def test_exposure_gold_cases(
                 f"{case.case_id}: exposure got "
                 f"{exposure.significant_exposure}, expected {case.exposure_expected}"
             )
-        if not set(case.expected_evidence_message_ids) <= set(exposure.evidence_message_ids):
+        if not set(case.expected_evidence_message_ids) <= set(
+            exposure.evidence_message_ids
+        ):
             failures.append(
                 f"{case.case_id}: exposure evidence "
                 f"{list(exposure.evidence_message_ids)} missing required "

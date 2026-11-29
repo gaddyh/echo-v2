@@ -5,7 +5,7 @@ from __future__ import annotations
 __all__ = ["GUARD_DEMO_PAGE"]
 
 
-GUARD_DEMO_PAGE = r'''<!doctype html>
+GUARD_DEMO_PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -104,4 +104,4 @@ $('start').onclick=start;$('restart').onclick=()=>{stopPlay();state.scenarioInde
 window.addEventListener('keydown',event=>{if($('demo').hidden)return;if(event.key==='ArrowRight'){event.preventDefault();next()}if(event.key==='ArrowLeft'){event.preventDefault();previous()}if(event.key===' '&&event.target===document.body){event.preventDefault();togglePlay()}});
 </script>
 </body>
-</html>'''
+</html>"""

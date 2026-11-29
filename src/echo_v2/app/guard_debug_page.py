@@ -1,6 +1,6 @@
 """Small internal Guard review page."""
 
-GUARD_DEBUG_PAGE = r'''<!doctype html>
+GUARD_DEBUG_PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Guard shadow review</title>
 <style>
@@ -18,4 +18,4 @@ function toggleEvidence(key,button){const el=document.getElementById('evidence-'
 const labels=[['correct','✅ correct'],['false_positive','❌ false positive'],['should_be_stronger','⚠️ should be stronger'],['irrelevant','💤 irrelevant']];function fmt(v){return v==null?'—':Math.round(v)+'s'}
 async function save(id,label){const note=document.getElementById('note-'+id)?.value||null;const r=await fetch('/api/debug/guard/feedback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({result_id:id,label,note})});if(r.ok)load();else alert('Could not save feedback')}
 load();
-</script></body></html>'''
+</script></body></html>"""

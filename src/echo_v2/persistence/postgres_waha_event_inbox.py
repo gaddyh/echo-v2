@@ -165,9 +165,10 @@ class PostgresWahaEventInboxRepository:
         now = datetime.now(timezone.utc)
         async with self._session_factory() as session, session.begin():
             rows = (
-                await session.execute(
-                    text(
-                        """
+                (
+                    await session.execute(
+                        text(
+                            """
                         UPDATE waha_event_inbox
                            SET status = 'processing',
                                lease_owner = :worker_id,
@@ -190,16 +191,19 @@ class PostgresWahaEventInboxRepository:
                                   sha256, seq, agent_first_seen_at, batch_id,
                                   revision, attempt_count, first_received_at
                         """
-                    ),
-                    {
-                        "worker_id": worker_id,
-                        "lease_expires_at": now + timedelta(seconds=lease_seconds),
-                        "now": now,
-                        "max_attempts": max_attempts,
-                        "batch_size": batch_size,
-                    },
+                        ),
+                        {
+                            "worker_id": worker_id,
+                            "lease_expires_at": now + timedelta(seconds=lease_seconds),
+                            "now": now,
+                            "max_attempts": max_attempts,
+                            "batch_size": batch_size,
+                        },
+                    )
                 )
-            ).mappings().all()
+                .mappings()
+                .all()
+            )
             # UPDATE ... RETURNING does not preserve the subselect's ORDER BY
             # (it only governs which rows the LIMIT picks); re-establish the
             # oldest-first order for the caller.
@@ -259,9 +263,7 @@ class PostgresWahaEventInboxRepository:
             await session.commit()
             return result.rowcount == 1
 
-    async def complete_claimed_many(
-        self, claimed: Sequence[ClaimedWahaMessage]
-    ) -> int:
+    async def complete_claimed_many(self, claimed: Sequence[ClaimedWahaMessage]) -> int:
         """Mark several claimed rows processed with per-row fencing."""
         if not claimed:
             return 0
@@ -344,8 +346,10 @@ class PostgresWahaEventInboxRepository:
                     )
                 )
             ).one()
-            return int(row[0]), int(row[1]), (
-                float(row[2]) if row[2] is not None else None
+            return (
+                int(row[0]),
+                int(row[1]),
+                (float(row[2]) if row[2] is not None else None),
             )
 
     async def mark_processed(
@@ -365,7 +369,11 @@ class PostgresWahaEventInboxRepository:
                            AND status IN ('pending', 'processing')
                         """
                     ),
-                    {"session": session, "message_id": message_id, "revision": revision},
+                    {
+                        "session": session,
+                        "message_id": message_id,
+                        "revision": revision,
+                    },
                 ),
             )
             await db_session.commit()

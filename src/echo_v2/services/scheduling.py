@@ -286,9 +286,7 @@ class SchedulingService:
                     "(active item no longer matches)",
                     action.id,
                 )
-                await self._action_repo.mark_succeeded(
-                    action.id, {"skipped": True}
-                )
+                await self._action_repo.mark_succeeded(action.id, {"skipped": True})
                 return "bot_skipped"
 
         if self._bot_channel is None:
@@ -303,7 +301,8 @@ class SchedulingService:
             raise PermanentError(error)
 
         if (
-            action.payload.get("kind") in {
+            action.payload.get("kind")
+            in {
                 "guard_alert",
                 "guard_parent_attention",
                 "guard_exposure_alert",
@@ -360,21 +359,25 @@ class SchedulingService:
                 idempotency_store=self._idempotency_store,
             )
         except IndeterminateError as exc:
-            await self._record_reconnect_delivery(action, "reconnect.template_indeterminate", "indeterminate")
+            await self._record_reconnect_delivery(
+                action, "reconnect.template_indeterminate", "indeterminate"
+            )
             await self._action_repo.mark_indeterminate(action.id, str(exc))
             raise
         except PermanentError as exc:
-            await self._record_reconnect_delivery(action, "reconnect.template_failed", "failed")
+            await self._record_reconnect_delivery(
+                action, "reconnect.template_failed", "failed"
+            )
             await self._action_repo.mark_failed(action.id, str(exc))
             raise
 
         provider_message_id = result.value
         baileys_event_id = action.payload.get("baileys_event_id")
         if self._baileys_event_repo is not None and baileys_event_id:
-            await self._baileys_event_repo.mark_notification_sent(
-                str(baileys_event_id)
+            await self._baileys_event_repo.mark_notification_sent(str(baileys_event_id))
+            await self._record_reconnect_delivery(
+                action, "reconnect.template_sent", "sent"
             )
-            await self._record_reconnect_delivery(action, "reconnect.template_sent", "sent")
         await self._action_repo.mark_succeeded(
             action.id,
             {"sent": True, "provider_message_id": provider_message_id},
@@ -389,11 +392,15 @@ class SchedulingService:
             return
         try:
             await self._baileys_event_repo.record_reconnect_event(
-                name, child_id=str(action.payload["reconnect_child_id"]),
-                request_id=str(request_id), status=status,
+                name,
+                child_id=str(action.payload["reconnect_child_id"]),
+                request_id=str(request_id),
+                status=status,
             )
         except Exception:
-            _logger.exception("reconnect delivery event persistence failed action_id=%s", action.id)
+            _logger.exception(
+                "reconnect delivery event persistence failed action_id=%s", action.id
+            )
 
     async def _send_operation(self, inp: _SendInput) -> str:
         """The actual send, called by ``runtime.execute``."""
@@ -421,7 +428,9 @@ class SchedulingService:
             if inp.template.get("url_suffix") is not None:
                 template_kwargs["url_suffix"] = inp.template["url_suffix"]
             if inp.template.get("quick_reply_payload") is not None:
-                template_kwargs["quick_reply_payload"] = inp.template["quick_reply_payload"]
+                template_kwargs["quick_reply_payload"] = inp.template[
+                    "quick_reply_payload"
+                ]
             msg_id = await bot.send_template(
                 inp.chat_id,
                 inp.template["name"],

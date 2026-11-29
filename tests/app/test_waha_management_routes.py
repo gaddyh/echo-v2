@@ -111,9 +111,7 @@ def test_commands_poll_returns_claims_for_authenticated_worker() -> None:
 
 def test_commands_poll_empty_list() -> None:
     client = _client(FakeService())
-    response = client.post(
-        "/internal/waha/commands", json={}, headers=_auth()
-    )
+    response = client.post("/internal/waha/commands", json={}, headers=_auth())
     assert response.status_code == 200
     assert response.json()["commands"] == []
 
@@ -152,9 +150,7 @@ def test_commands_poll_rejects_malformed_body() -> None:
 
 def test_commands_poll_security_headers() -> None:
     client = _client(FakeService())
-    response = client.post(
-        "/internal/waha/commands", json={}, headers=_auth()
-    )
+    response = client.post("/internal/waha/commands", json={}, headers=_auth())
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["x-content-type-options"] == "nosniff"
 
@@ -176,9 +172,7 @@ def test_event_accepted_returns_200() -> None:
     service = FakeService(outcome="ok")
     client = _client(service)
     event = _event()
-    response = client.post(
-        "/internal/waha/events", json=event, headers=_auth()
-    )
+    response = client.post("/internal/waha/events", json=event, headers=_auth())
     assert response.status_code == 200
     assert response.json()["ok"] is True
     assert service.events == [event]
@@ -186,17 +180,13 @@ def test_event_accepted_returns_200() -> None:
 
 def test_event_unknown_session_returns_202() -> None:
     client = _client(FakeService(outcome="unknown_session"))
-    response = client.post(
-        "/internal/waha/events", json=_event(), headers=_auth()
-    )
+    response = client.post("/internal/waha/events", json=_event(), headers=_auth())
     assert response.status_code == 202
 
 
 def test_event_ignored_event_returns_202() -> None:
     client = _client(FakeService(outcome="ignored_event"))
-    response = client.post(
-        "/internal/waha/events", json=_event(), headers=_auth()
-    )
+    response = client.post("/internal/waha/events", json=_event(), headers=_auth())
     assert response.status_code == 202
 
 
@@ -212,22 +202,14 @@ def test_event_rejects_bad_token() -> None:
 
 
 def test_event_forbidden_returns_403() -> None:
-    client = _client(
-        FakeService(error=WahaCallbackForbiddenError("foreign session"))
-    )
-    response = client.post(
-        "/internal/waha/events", json=_event(), headers=_auth()
-    )
+    client = _client(FakeService(error=WahaCallbackForbiddenError("foreign session")))
+    response = client.post("/internal/waha/events", json=_event(), headers=_auth())
     assert response.status_code == 403
 
 
 def test_event_malformed_returns_400() -> None:
-    client = _client(
-        FakeService(error=WahaCallbackBadRequestError("invalid status"))
-    )
-    response = client.post(
-        "/internal/waha/events", json=_event(), headers=_auth()
-    )
+    client = _client(FakeService(error=WahaCallbackBadRequestError("invalid status")))
+    response = client.post("/internal/waha/events", json=_event(), headers=_auth())
     assert response.status_code == 400
     # Malformed JSON at the route level too.
     response = client.post(
@@ -239,12 +221,8 @@ def test_event_malformed_returns_400() -> None:
 
 
 def test_event_retryable_returns_503() -> None:
-    client = _client(
-        FakeService(error=WahaCallbackRetryError("QR delivery failed"))
-    )
-    response = client.post(
-        "/internal/waha/events", json=_event(), headers=_auth()
-    )
+    client = _client(FakeService(error=WahaCallbackRetryError("QR delivery failed")))
+    response = client.post("/internal/waha/events", json=_event(), headers=_auth())
     assert response.status_code == 503
 
 
@@ -252,17 +230,13 @@ def test_event_oversized_body_rejected() -> None:
     client = _client(FakeService())
     big = _event()
     big["padding"] = "x" * (600 * 1024)
-    response = client.post(
-        "/internal/waha/events", json=big, headers=_auth()
-    )
+    response = client.post("/internal/waha/events", json=big, headers=_auth())
     assert response.status_code == 400
 
 
 def test_event_non_object_payload_rejected() -> None:
     client = _client(FakeService())
-    response = client.post(
-        "/internal/waha/events", json=[1, 2, 3], headers=_auth()
-    )
+    response = client.post("/internal/waha/events", json=[1, 2, 3], headers=_auth())
     assert response.status_code == 400
 
 
@@ -282,9 +256,7 @@ def test_wire_shape_matches_contract() -> None:
         commands=[{"command_id": "c1", "action": "get_qr", "session": "echo-9"}]
     )
     client = _client(service)
-    body = client.post(
-        "/internal/waha/commands", json={}, headers=_auth()
-    ).json()
+    body = client.post("/internal/waha/commands", json={}, headers=_auth()).json()
     assert set(body) == {"commands"}
     assert set(body["commands"][0]) == {"command_id", "action", "session"}
 
@@ -297,9 +269,7 @@ def test_commands_poll_db_error_returns_503() -> None:
             raise SQLAlchemyError("db down")
 
     client = _client(_DbErrorService())
-    response = client.post(
-        "/internal/waha/commands", json={}, headers=_auth()
-    )
+    response = client.post("/internal/waha/commands", json={}, headers=_auth())
     assert response.status_code == 503
 
 
@@ -311,9 +281,7 @@ def test_event_db_error_returns_503() -> None:
             raise SQLAlchemyError("db down")
 
     client = _client(_DbErrorService())
-    response = client.post(
-        "/internal/waha/events", json=_event(), headers=_auth()
-    )
+    response = client.post("/internal/waha/events", json=_event(), headers=_auth())
     assert response.status_code == 503
 
 

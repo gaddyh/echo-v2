@@ -104,21 +104,24 @@ class OpsErrorView:
                         await session.rollback()
                     except Exception:  # noqa: BLE001, S110 — best-effort
                         pass
-                    sources.append({
-                        "timestamp": datetime.now(timezone.utc),
-                        "subsystem": "ops_error_view",
-                        "provider": None,
-                        "user_id": None,
-                        "worker_id": None,
-                        "category": "source_unavailable",
-                        "description": f"Error source unavailable: {type(exc).__name__}",
-                        "state": "terminal",
-                        "attempt_count": None,
-                        "recovered": None,
-                    })
+                    sources.append(
+                        {
+                            "timestamp": datetime.now(timezone.utc),
+                            "subsystem": "ops_error_view",
+                            "provider": None,
+                            "user_id": None,
+                            "worker_id": None,
+                            "category": "source_unavailable",
+                            "description": f"Error source unavailable: {type(exc).__name__}",
+                            "state": "terminal",
+                            "attempt_count": None,
+                            "recovered": None,
+                        }
+                    )
             sources.sort(key=lambda item: item["timestamp"], reverse=True)
         filtered = [
-            item for item in sources
+            item
+            for item in sources
             if (subsystem is None or item["subsystem"] == subsystem)
             and (severity is None or item["state"] == severity)
         ]
@@ -137,9 +140,7 @@ class OpsErrorView:
             "limit": limit,
             "aggregates": [
                 {"subsystem": key[0], "category": key[1], "count": count}
-                for key, count in sorted(
-                    aggregates.items(), key=lambda kv: -kv[1]
-                )
+                for key, count in sorted(aggregates.items(), key=lambda kv: -kv[1])
             ],
             "notes": (
                 "Each source is capped at "
@@ -336,12 +337,8 @@ class OpsErrorView:
                 "user_id": None,
                 "worker_id": None,
                 "category": row["error_type"] or row["event_name"],
-                "description": _sanitize(
-                    row["error_message"] or row["event_name"]
-                ),
-                "state": (
-                    "retryable" if row["status"] == "failed" else "terminal"
-                ),
+                "description": _sanitize(row["error_message"] or row["event_name"]),
+                "state": ("retryable" if row["status"] == "failed" else "terminal"),
                 "attempt_count": None,
                 "recovered": None,
             }

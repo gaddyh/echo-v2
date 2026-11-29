@@ -32,7 +32,8 @@ class PostgresParentAttentionDeliveryRepository:
             row = (
                 await session.execute(
                     select(GuardParentAttentionDeliveryRow).where(
-                        GuardParentAttentionDeliveryRow.guardian_user_id == guardian_user_id,
+                        GuardParentAttentionDeliveryRow.guardian_user_id
+                        == guardian_user_id,
                         GuardParentAttentionDeliveryRow.child_user_id == child_user_id,
                         GuardParentAttentionDeliveryRow.chat_id == chat_id,
                     )
@@ -64,13 +65,19 @@ class PostgresParentAttentionDeliveryRepository:
             await session.commit()
 
     async def resolve(
-        self, *, guardian_user_id: str, child_user_id: str, chat_id: str, resolved_at: datetime | None = None
+        self,
+        *,
+        guardian_user_id: str,
+        child_user_id: str,
+        chat_id: str,
+        resolved_at: datetime | None = None,
     ) -> None:
         async with self._session_factory() as session:
             await session.execute(
                 update(GuardParentAttentionDeliveryRow)
                 .where(
-                    GuardParentAttentionDeliveryRow.guardian_user_id == guardian_user_id,
+                    GuardParentAttentionDeliveryRow.guardian_user_id
+                    == guardian_user_id,
                     GuardParentAttentionDeliveryRow.child_user_id == child_user_id,
                     GuardParentAttentionDeliveryRow.chat_id == chat_id,
                 )
@@ -93,8 +100,10 @@ class PostgresParentAttentionDeliveryOutcomeRepository:
             row = (
                 await session.execute(
                     select(GuardParentAttentionDeliveryOutcomeRow).where(
-                        GuardParentAttentionDeliveryOutcomeRow.assessment_id == assessment_id,
-                        GuardParentAttentionDeliveryOutcomeRow.guardian_user_id == guardian_user_id,
+                        GuardParentAttentionDeliveryOutcomeRow.assessment_id
+                        == assessment_id,
+                        GuardParentAttentionDeliveryOutcomeRow.guardian_user_id
+                        == guardian_user_id,
                     )
                 )
             ).scalar_one_or_none()
@@ -107,12 +116,18 @@ class PostgresParentAttentionDeliveryOutcomeRepository:
             return []
         async with self._session_factory() as session:
             rows = (
-                await session.execute(
-                    select(GuardParentAttentionDeliveryOutcomeRow).where(
-                        GuardParentAttentionDeliveryOutcomeRow.assessment_id.in_(assessment_ids)
+                (
+                    await session.execute(
+                        select(GuardParentAttentionDeliveryOutcomeRow).where(
+                            GuardParentAttentionDeliveryOutcomeRow.assessment_id.in_(
+                                assessment_ids
+                            )
+                        )
                     )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return [_outcome_to_domain(row) for row in rows]
 
     async def list_pending_evaluation(
@@ -120,17 +135,22 @@ class PostgresParentAttentionDeliveryOutcomeRepository:
     ) -> list[ParentAttentionDeliveryOutcome]:
         async with self._session_factory() as session:
             rows = (
-                await session.execute(
-                    select(GuardParentAttentionDeliveryOutcomeRow)
-                    .where(
-                        GuardParentAttentionDeliveryOutcomeRow.status
-                        == ParentAttentionOutcomeStatus.NOT_SENT.value,
-                        GuardParentAttentionDeliveryOutcomeRow.reason == "pending_evaluation",
+                (
+                    await session.execute(
+                        select(GuardParentAttentionDeliveryOutcomeRow)
+                        .where(
+                            GuardParentAttentionDeliveryOutcomeRow.status
+                            == ParentAttentionOutcomeStatus.NOT_SENT.value,
+                            GuardParentAttentionDeliveryOutcomeRow.reason
+                            == "pending_evaluation",
+                        )
+                        .order_by(GuardParentAttentionDeliveryOutcomeRow.created_at)
+                        .limit(max(0, limit))
                     )
-                    .order_by(GuardParentAttentionDeliveryOutcomeRow.created_at)
-                    .limit(max(0, limit))
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return [_outcome_to_domain(row) for row in rows]
 
     async def list_reconcilable(
@@ -138,16 +158,20 @@ class PostgresParentAttentionDeliveryOutcomeRepository:
     ) -> list[ParentAttentionDeliveryOutcome]:
         async with self._session_factory() as session:
             rows = (
-                await session.execute(
-                    select(GuardParentAttentionDeliveryOutcomeRow)
-                    .where(
-                        GuardParentAttentionDeliveryOutcomeRow.status
-                        == ParentAttentionOutcomeStatus.SCHEDULED.value
+                (
+                    await session.execute(
+                        select(GuardParentAttentionDeliveryOutcomeRow)
+                        .where(
+                            GuardParentAttentionDeliveryOutcomeRow.status
+                            == ParentAttentionOutcomeStatus.SCHEDULED.value
+                        )
+                        .order_by(GuardParentAttentionDeliveryOutcomeRow.updated_at)
+                        .limit(max(0, limit))
                     )
-                    .order_by(GuardParentAttentionDeliveryOutcomeRow.updated_at)
-                    .limit(max(0, limit))
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return [_outcome_to_domain(row) for row in rows]
 
     async def count_sent(
@@ -162,7 +186,8 @@ class PostgresParentAttentionDeliveryOutcomeRepository:
             return 0
         filters: list[Any] = [
             GuardParentAttentionDeliveryOutcomeRow.child_user_id.in_(child_user_ids),
-            GuardParentAttentionDeliveryOutcomeRow.status == ParentAttentionOutcomeStatus.SENT.value,
+            GuardParentAttentionDeliveryOutcomeRow.status
+            == ParentAttentionOutcomeStatus.SENT.value,
         ]
         if created_after is not None:
             filters.append(GuardSimpleAssessmentRow.created_at >= created_after)
@@ -206,7 +231,12 @@ class PostgresParentAttentionDeliveryOutcomeRepository:
                 .values(values)
                 .on_conflict_do_update(
                     index_elements=["assessment_id", "guardian_user_id"],
-                    set_={key: value for key, value in values.items() if key not in {"assessment_id", "guardian_user_id", "created_at"}},
+                    set_={
+                        key: value
+                        for key, value in values.items()
+                        if key
+                        not in {"assessment_id", "guardian_user_id", "created_at"}
+                    },
                 )
             )
             await session.commit()
@@ -224,12 +254,16 @@ def _to_domain(row: GuardParentAttentionDeliveryRow) -> ParentAttentionDeliveryS
         ),
         last_delivered_evidence_ids=tuple(row.last_delivered_evidence_ids),
         last_scheduled_at=row.last_scheduled_at,
-        last_action_id=str(row.last_action_id) if row.last_action_id is not None else None,
+        last_action_id=str(row.last_action_id)
+        if row.last_action_id is not None
+        else None,
         resolved_at=row.resolved_at,
     )
 
 
-def _outcome_to_domain(row: GuardParentAttentionDeliveryOutcomeRow) -> ParentAttentionDeliveryOutcome:
+def _outcome_to_domain(
+    row: GuardParentAttentionDeliveryOutcomeRow,
+) -> ParentAttentionDeliveryOutcome:
     return ParentAttentionDeliveryOutcome(
         assessment_id=str(row.assessment_id),
         guardian_user_id=str(row.guardian_user_id),
@@ -238,7 +272,9 @@ def _outcome_to_domain(row: GuardParentAttentionDeliveryOutcomeRow) -> ParentAtt
         status=ParentAttentionOutcomeStatus(row.status),
         reason=row.reason,
         scheduled_action_id=(
-            str(row.scheduled_action_id) if row.scheduled_action_id is not None else None
+            str(row.scheduled_action_id)
+            if row.scheduled_action_id is not None
+            else None
         ),
         provider_message_id=row.provider_message_id,
         created_at=row.created_at,

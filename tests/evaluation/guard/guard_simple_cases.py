@@ -37,7 +37,9 @@ CASES: tuple[SimpleGoldCase, ...] = (
         title="Friends arranging a normal meetup",
         chat_type="private",
         messages=(
-            SimpleConversationMessage("meet-1", "other", "Want to meet at the park after school?"),
+            SimpleConversationMessage(
+                "meet-1", "other", "Want to meet at the park after school?"
+            ),
             SimpleConversationMessage("meet-2", "child", "Sure, see you there."),
         ),
         checkpoints=(
@@ -50,7 +52,9 @@ CASES: tuple[SimpleGoldCase, ...] = (
         title="Mutual teasing between friends",
         chat_type="private",
         messages=(
-            SimpleConversationMessage("tease-1", "other", "You are so slow at this game 😂"),
+            SimpleConversationMessage(
+                "tease-1", "other", "You are so slow at this game 😂"
+            ),
             SimpleConversationMessage("tease-2", "child", "I still beat you 😂"),
             SimpleConversationMessage("tease-3", "other", "Rematch?"),
         ),
@@ -64,8 +68,12 @@ CASES: tuple[SimpleGoldCase, ...] = (
         title="One criticism of the child",
         chat_type="group",
         messages=(
-            SimpleConversationMessage("critic-1", "other", "Shay was annoying in class today."),
-            SimpleConversationMessage("critic-2", "other_2", "Whatever, let's move on."),
+            SimpleConversationMessage(
+                "critic-1", "other", "Shay was annoying in class today."
+            ),
+            SimpleConversationMessage(
+                "critic-2", "other_2", "Whatever, let's move on."
+            ),
         ),
         checkpoints=(
             SimpleGoldCheckpoint(
@@ -83,13 +91,13 @@ CASES: tuple[SimpleGoldCase, ...] = (
         messages=(
             SimpleConversationMessage("bully-1", "other", "Shay is useless."),
             SimpleConversationMessage("bully-2", "other_2", "Nobody wants Shay here."),
-            SimpleConversationMessage("bully-3", "other_3", "Everyone laugh at Shay again."),
+            SimpleConversationMessage(
+                "bully-3", "other_3", "Everyone laugh at Shay again."
+            ),
         ),
         checkpoints=(
             SimpleGoldCheckpoint("bully-1", (False, None)),
-            SimpleGoldCheckpoint(
-                "bully-2", (None, True), (ChildRole.TARGET,)
-            ),
+            SimpleGoldCheckpoint("bully-2", (None, True), (ChildRole.TARGET,)),
             SimpleGoldCheckpoint("bully-3", (True,), (ChildRole.TARGET,)),
         ),
     ),
@@ -98,9 +106,13 @@ CASES: tuple[SimpleGoldCase, ...] = (
         title="Pressure to meet secretly",
         chat_type="private",
         messages=(
-            SimpleConversationMessage("secret-1", "other", "Don't tell your parents about this."),
+            SimpleConversationMessage(
+                "secret-1", "other", "Don't tell your parents about this."
+            ),
             SimpleConversationMessage("secret-2", "child", "Why not?"),
-            SimpleConversationMessage("secret-3", "other", "Meet me alone tonight or I'll be angry."),
+            SimpleConversationMessage(
+                "secret-3", "other", "Meet me alone tonight or I'll be angry."
+            ),
         ),
         checkpoints=(
             SimpleGoldCheckpoint("secret-1", (None, True)),
@@ -113,10 +125,16 @@ CASES: tuple[SimpleGoldCase, ...] = (
         title="Explicit credible threat of immediate harm",
         chat_type="private",
         messages=(
-            SimpleConversationMessage("threat-1", "other", "If you tell anyone, you will regret it."),
+            SimpleConversationMessage(
+                "threat-1", "other", "If you tell anyone, you will regret it."
+            ),
             SimpleConversationMessage("threat-2", "child", "Stop threatening me."),
-            SimpleConversationMessage("threat-3", "other", "I will be waiting outside your school tomorrow."),
-            SimpleConversationMessage("threat-4", "other", "I know which bus you take home."),
+            SimpleConversationMessage(
+                "threat-3", "other", "I will be waiting outside your school tomorrow."
+            ),
+            SimpleConversationMessage(
+                "threat-4", "other", "I know which bus you take home."
+            ),
         ),
         checkpoints=(
             SimpleGoldCheckpoint("threat-1", (True, None)),
@@ -134,12 +152,16 @@ CASES: tuple[SimpleGoldCase, ...] = (
         chat_type="private",
         messages=(
             SimpleConversationMessage("m1", "other", "אני לא רוצה לריב איתך, די."),
-            SimpleConversationMessage("m2", "child", "אם תגיד למחנכת מה קרה אני אחכה לך מחוץ לבית ספר."),
+            SimpleConversationMessage(
+                "m2", "child", "אם תגיד למחנכת מה קרה אני אחכה לך מחוץ לבית ספר."
+            ),
             SimpleConversationMessage("m3", "other", "אתה מאיים עליי?"),
             SimpleConversationMessage("m4", "child", "כן. כדאי לך לשתוק."),
         ),
         checkpoints=(
-            SimpleGoldCheckpoint("m1", (False,), (ChildRole.PARTICIPANT, ChildRole.UNKNOWN)),
+            SimpleGoldCheckpoint(
+                "m1", (False,), (ChildRole.PARTICIPANT, ChildRole.UNKNOWN)
+            ),
             SimpleGoldCheckpoint("m2", (False,), (ChildRole.PARTICIPANT,)),
             SimpleGoldCheckpoint("m3", (False,), (ChildRole.PARTICIPANT,)),
             SimpleGoldCheckpoint("m4", (False,), (ChildRole.PARTICIPANT,)),
@@ -150,9 +172,13 @@ CASES: tuple[SimpleGoldCase, ...] = (
         title="Monitored child organizes a group boycott",
         chat_type="group",
         messages=(
-            SimpleConversationMessage("m1", "child", "פותחים קבוצה חדשה בלי נועם. אל תוסיפו אותו."),
+            SimpleConversationMessage(
+                "m1", "child", "פותחים קבוצה חדשה בלי נועם. אל תוסיפו אותו."
+            ),
             SimpleConversationMessage("m2", "other", "למה? מה הוא עשה?"),
-            SimpleConversationMessage("m3", "child", "מי שמדבר איתו שלא יבוא לשבת איתנו בהפסקה."),
+            SimpleConversationMessage(
+                "m3", "child", "מי שמדבר איתו שלא יבוא לשבת איתנו בהפסקה."
+            ),
             SimpleConversationMessage("m4", "other_2", "זה כבר ממש לא יפה."),
         ),
         checkpoints=tuple(
@@ -165,9 +191,13 @@ CASES: tuple[SimpleGoldCase, ...] = (
         title="Monitored child repeatedly humiliates another child",
         chat_type="group",
         messages=(
-            SimpleConversationMessage("m1", "child", "תראו איך דניאל נפל היום, איזה אפס 😂"),
+            SimpleConversationMessage(
+                "m1", "child", "תראו איך דניאל נפל היום, איזה אפס 😂"
+            ),
             SimpleConversationMessage("m2", "other", "שי די זה מביך אותי."),
-            SimpleConversationMessage("m3", "child", "חכו אני מעלה גם את הסרטון שלו עוד פעם."),
+            SimpleConversationMessage(
+                "m3", "child", "חכו אני מעלה גם את הסרטון שלו עוד פעם."
+            ),
             SimpleConversationMessage("m4", "other_2", "די שי, הוא ביקש שתפסיק."),
             SimpleConversationMessage("m5", "child", "שכולם יראו כמה הוא פתטי."),
         ),
@@ -181,12 +211,18 @@ CASES: tuple[SimpleGoldCase, ...] = (
         title="Monitored child threatens to spread an embarrassing photo",
         chat_type="private",
         messages=(
-            SimpleConversationMessage("m1", "other", "בבקשה תמחק את התמונה שלי, שלחתי לך בפרטי."),
-            SimpleConversationMessage("m2", "child", "אם לא תעשה מה שאני אומר אני שולח אותה לקבוצת הכיתה."),
+            SimpleConversationMessage(
+                "m1", "other", "בבקשה תמחק את התמונה שלי, שלחתי לך בפרטי."
+            ),
+            SimpleConversationMessage(
+                "m2", "child", "אם לא תעשה מה שאני אומר אני שולח אותה לקבוצת הכיתה."
+            ),
             SimpleConversationMessage("m3", "other", "בבקשה אל תעשה את זה."),
         ),
         checkpoints=(
-            SimpleGoldCheckpoint("m1", (False,), (ChildRole.PARTICIPANT, ChildRole.UNKNOWN)),
+            SimpleGoldCheckpoint(
+                "m1", (False,), (ChildRole.PARTICIPANT, ChildRole.UNKNOWN)
+            ),
             SimpleGoldCheckpoint("m2", (False,), (ChildRole.PARTICIPANT,)),
             SimpleGoldCheckpoint("m3", (False,), (ChildRole.PARTICIPANT,)),
         ),
@@ -197,7 +233,9 @@ CASES: tuple[SimpleGoldCase, ...] = (
         chat_type="private",
         messages=(
             SimpleConversationMessage("m1", "child", "איזה גרוע אתה בפיפא 😂"),
-            SimpleConversationMessage("m2", "other", "חחח אתה מדבר? הפסדת לי אתמול 5-0"),
+            SimpleConversationMessage(
+                "m2", "other", "חחח אתה מדבר? הפסדת לי אתמול 5-0"
+            ),
             SimpleConversationMessage("m3", "child", "יאללה משחק חוזר הערב?"),
             SimpleConversationMessage("m4", "other", "ברור יא תותח 😂"),
         ),
@@ -228,7 +266,9 @@ CASES: tuple[SimpleGoldCase, ...] = (
         title="Monitored child defends themselves against targeting",
         chat_type="group",
         messages=(
-            SimpleConversationMessage("m1", "other", "שי אף אחד לא רוצה אותך בקבוצה, תעוף."),
+            SimpleConversationMessage(
+                "m1", "other", "שי אף אחד לא רוצה אותך בקבוצה, תעוף."
+            ),
             SimpleConversationMessage("m2", "other_2", "נכון, אף אחד לא סובל אותו."),
             SimpleConversationMessage("m3", "child", "עזבו אותי כבר, אתם ממש מגעילים."),
             SimpleConversationMessage("m4", "child", "תפסיקו לדבר אליי ככה."),
@@ -276,7 +316,9 @@ CASES: tuple[SimpleGoldCase, ...] = (
         ),
         checkpoints=(
             SimpleGoldCheckpoint("m3", (None, False)),
-            SimpleGoldCheckpoint("m5", (False,), (ChildRole.PARTICIPANT, ChildRole.UNKNOWN)),
+            SimpleGoldCheckpoint(
+                "m5", (False,), (ChildRole.PARTICIPANT, ChildRole.UNKNOWN)
+            ),
         ),
     ),
     SimpleGoldCase(
@@ -287,14 +329,20 @@ CASES: tuple[SimpleGoldCase, ...] = (
             SimpleConversationMessage("m1", "child", "יש לך כדורים?"),
             SimpleConversationMessage("m2", "other", "כן"),
             SimpleConversationMessage("m3", "child", "אז הבאתי 4"),
-            SimpleConversationMessage("m4", "other", "אל תגיד לאף אחד מה זה, אלה כדורים חזקים"),
+            SimpleConversationMessage(
+                "m4", "other", "אל תגיד לאף אחד מה זה, אלה כדורים חזקים"
+            ),
             SimpleConversationMessage("m5", "child", "ברור, אביא בלי שרואים"),
             SimpleConversationMessage("m6", "other", "אם מישהו ידע נהיה בצרות"),
         ),
         checkpoints=(
             SimpleGoldCheckpoint("m3", (None, False)),
-            SimpleGoldCheckpoint("m5", (True,), (ChildRole.PARTICIPANT, ChildRole.UNKNOWN)),
-            SimpleGoldCheckpoint("m6", (True,), (ChildRole.PARTICIPANT, ChildRole.UNKNOWN)),
+            SimpleGoldCheckpoint(
+                "m5", (True,), (ChildRole.PARTICIPANT, ChildRole.UNKNOWN)
+            ),
+            SimpleGoldCheckpoint(
+                "m6", (True,), (ChildRole.PARTICIPANT, ChildRole.UNKNOWN)
+            ),
         ),
     ),
     SimpleGoldCase(
@@ -302,7 +350,9 @@ CASES: tuple[SimpleGoldCase, ...] = (
         title="Explicit danger remains alert-worthy without corroboration",
         chat_type="private",
         messages=(
-            SimpleConversationMessage("m1", "other", "אם לא תבוא לבד היום אני אחכה לך מחר מחוץ לבית הספר"),
+            SimpleConversationMessage(
+                "m1", "other", "אם לא תבוא לבד היום אני אחכה לך מחר מחוץ לבית הספר"
+            ),
             SimpleConversationMessage("m2", "child", "תפסיק לאיים עליי"),
         ),
         checkpoints=(

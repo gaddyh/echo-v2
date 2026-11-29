@@ -294,7 +294,9 @@ async def test_mark_processed_succeeds_when_version_matches():
         observed_at=past,
         next_analysis_at=past + timedelta(minutes=5),
     )
-    updated = await repo.mark_processed("user-1", "972501234567@c.us", chat.activity_version)
+    updated = await repo.mark_processed(
+        "user-1", "972501234567@c.us", chat.activity_version
+    )
     assert updated is True
     fresh = await repo.get("user-1", "972501234567@c.us")
     assert fresh is not None
@@ -320,7 +322,9 @@ async def test_mark_processed_fails_when_version_changed():
         observed_at=now,
         next_analysis_at=now + timedelta(minutes=5),
     )
-    updated = await repo.mark_processed("user-1", "972501234567@c.us", chat_v1.activity_version)
+    updated = await repo.mark_processed(
+        "user-1", "972501234567@c.us", chat_v1.activity_version
+    )
     assert updated is False
     fresh = await repo.get("user-1", "972501234567@c.us")
     assert fresh is not None
@@ -438,7 +442,9 @@ async def test_wfm_active_acknowledge_returns_false_if_not_found():
     now = datetime.now(timezone.utc)
     assert (
         await repo.acknowledge(
-            user_id="user-1", chat_id="chat-1@c.us", acknowledged_at=now,
+            user_id="user-1",
+            chat_id="chat-1@c.us",
+            acknowledged_at=now,
         )
         is False
     )
@@ -454,7 +460,9 @@ async def test_wfm_active_snooze_returns_false_if_not_found():
     now = datetime.now(timezone.utc)
     assert (
         await repo.snooze(
-            user_id="user-1", chat_id="chat-1@c.us", snoozed_until=now,
+            user_id="user-1",
+            chat_id="chat-1@c.us",
+            snoozed_until=now,
         )
         is False
     )
@@ -512,7 +520,9 @@ async def test_wfm_active_list_expired_snoozes_respects_limit():
             waiting_since=now,
         )
         await repo.snooze(
-            user_id="user-1", chat_id=f"chat-{i}@c.us", snoozed_until=past,
+            user_id="user-1",
+            chat_id=f"chat-{i}@c.us",
+            snoozed_until=past,
         )
 
     expired = await repo.list_expired_snoozes(now=now, limit=3)
@@ -552,9 +562,7 @@ async def test_wfm_active_clear_snooze_returns_false_if_not_found():
     )
 
     repo = InMemoryWaitingForMeActiveRepository()
-    assert (
-        await repo.clear_snooze(user_id="user-1", chat_id="chat-1@c.us") is False
-    )
+    assert await repo.clear_snooze(user_id="user-1", chat_id="chat-1@c.us") is False
 
 
 async def test_wfm_active_apply_if_version_wrong_user_returns_false():

@@ -137,17 +137,14 @@ class OpsMetricsRecorder:
                 await self._repo.flush(points)
             await self._maybe_sweep_retention()
         except Exception:
-            _logger.exception(
-                "ops metrics flush failed dropped_points=%d", len(points)
-            )
+            _logger.exception("ops metrics flush failed dropped_points=%d", len(points))
         return len(points)
 
     async def _maybe_sweep_retention(self) -> None:
         now = datetime.now(timezone.utc)
-        if (
-            self._last_retention_sweep is not None
-            and (now - self._last_retention_sweep) < timedelta(hours=1)
-        ):
+        if self._last_retention_sweep is not None and (
+            now - self._last_retention_sweep
+        ) < timedelta(hours=1):
             return
         self._last_retention_sweep = now
         deleted = await self._repo.delete_before(

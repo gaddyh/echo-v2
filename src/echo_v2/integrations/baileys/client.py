@@ -52,18 +52,25 @@ class BaileysClient:
         if self._owns_client:
             await self._client.aclose()
 
-    async def create_connection(self, phone_number: str | None = None) -> dict[str, Any]:
+    async def create_connection(
+        self, phone_number: str | None = None
+    ) -> dict[str, Any]:
         body: dict[str, str] = {}
         if phone_number is not None:
             body["phone_number"] = phone_number
         return await self._request_json(
-            "POST", "/connections", operation="create_connection", json_body=body,
+            "POST",
+            "/connections",
+            operation="create_connection",
+            json_body=body,
             write=True,
         )
 
     async def get_status(self, connection_id: str) -> dict[str, Any]:
         return await self._request_json(
-            "GET", f"/connections/{connection_id}/status", operation="get_status",
+            "GET",
+            f"/connections/{connection_id}/status",
+            operation="get_status",
         )
 
     async def prepare_pairing(self, connection_id: str) -> dict[str, Any]:
@@ -77,7 +84,9 @@ class BaileysClient:
 
     async def get_qr(self, connection_id: str) -> dict[str, Any]:
         return await self._request_json(
-            "GET", f"/connections/{connection_id}/qr", operation="get_qr",
+            "GET",
+            f"/connections/{connection_id}/qr",
+            operation="get_qr",
         )
 
     async def send_message(
@@ -115,14 +124,20 @@ class BaileysClient:
 
     async def unpair(self, connection_id: str) -> None:
         await self._request_json(
-            "POST", f"/connections/{connection_id}/unpair", operation="unpair",
-            write=True, allow_empty=True,
+            "POST",
+            f"/connections/{connection_id}/unpair",
+            operation="unpair",
+            write=True,
+            allow_empty=True,
         )
 
     async def delete_connection(self, connection_id: str) -> None:
         await self._request_json(
-            "DELETE", f"/connections/{connection_id}", operation="delete_connection",
-            write=True, allow_empty=True,
+            "DELETE",
+            f"/connections/{connection_id}",
+            operation="delete_connection",
+            write=True,
+            allow_empty=True,
         )
 
     async def _request_json(
@@ -141,7 +156,9 @@ class BaileysClient:
             response = await self._client.request(
                 method,
                 url,
-                headers={"Authorization": f"Bearer {self._settings.internal_api_token}"},
+                headers={
+                    "Authorization": f"Bearer {self._settings.internal_api_token}"
+                },
                 params=query_params,
                 json=json_body,
             )
@@ -154,18 +171,14 @@ class BaileysClient:
                 f"Baileys connector {operation} transport failure"
             ) from exc
         except httpx.HTTPError as exc:
-            raise RetryableError(
-                f"Baileys connector {operation} HTTP failure"
-            ) from exc
+            raise RetryableError(f"Baileys connector {operation} HTTP failure") from exc
 
         if response.status_code >= 500:
             if write:
                 raise IndeterminateError(
                     f"Baileys connector {operation} outcome is unknown"
                 )
-            raise RetryableError(
-                f"Baileys connector {operation} returned server error"
-            )
+            raise RetryableError(f"Baileys connector {operation} returned server error")
         if response.status_code >= 400:
             raise BaileysConnectorError(
                 f"Baileys connector {operation} returned HTTP {response.status_code}"

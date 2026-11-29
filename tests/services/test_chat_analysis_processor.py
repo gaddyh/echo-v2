@@ -75,9 +75,15 @@ async def test_processor_loads_messages_and_calls_analyzer():
     """process() loads messages and passes them to the analyzer."""
     repo = InMemoryMessageRepository()
     msgs = [
-        _make_message(direction=MessageDirection.INBOUND, text="hello", offset_minutes=0),
-        _make_message(direction=MessageDirection.OUTBOUND, text="hi there", offset_minutes=1),
-        _make_message(direction=MessageDirection.INBOUND, text="how are you?", offset_minutes=2),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="hello", offset_minutes=0
+        ),
+        _make_message(
+            direction=MessageDirection.OUTBOUND, text="hi there", offset_minutes=1
+        ),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="how are you?", offset_minutes=2
+        ),
     ]
     for m in msgs:
         await repo.save(m)
@@ -118,17 +124,25 @@ async def test_processor_respects_context_messages_param():
     """context_messages controls how many messages before the last outbound are loaded."""
     repo = InMemoryMessageRepository()
     msgs = [
-        _make_message(direction=MessageDirection.INBOUND, text=f"pre-{i}", offset_minutes=i)
+        _make_message(
+            direction=MessageDirection.INBOUND, text=f"pre-{i}", offset_minutes=i
+        )
         for i in range(10)
     ] + [
-        _make_message(direction=MessageDirection.OUTBOUND, text="reply", offset_minutes=10),
-        _make_message(direction=MessageDirection.INBOUND, text="after", offset_minutes=11),
+        _make_message(
+            direction=MessageDirection.OUTBOUND, text="reply", offset_minutes=10
+        ),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="after", offset_minutes=11
+        ),
     ]
     for m in msgs:
         await repo.save(m)
 
     analyzer = FakeAnalyzer()
-    processor = ChatAnalysisProcessor(message_repo=repo, analyzer=analyzer, context_messages=2)
+    processor = ChatAnalysisProcessor(
+        message_repo=repo, analyzer=analyzer, context_messages=2
+    )
     await processor.process("user-1", "972501234567@c.us", target_version=1)
 
     # 2 context + 1 outbound + 1 after = 4
@@ -139,7 +153,9 @@ async def test_processor_respects_max_no_outbound_param():
     """max_no_outbound limits messages when there's no outbound in the chat."""
     repo = InMemoryMessageRepository()
     msgs = [
-        _make_message(direction=MessageDirection.INBOUND, text=f"msg-{i}", offset_minutes=i)
+        _make_message(
+            direction=MessageDirection.INBOUND, text=f"msg-{i}", offset_minutes=i
+        )
         for i in range(30)
     ]
     for m in msgs:
@@ -147,7 +163,9 @@ async def test_processor_respects_max_no_outbound_param():
 
     analyzer = FakeAnalyzer()
     processor = ChatAnalysisProcessor(
-        message_repo=repo, analyzer=analyzer, max_no_outbound=10,
+        message_repo=repo,
+        analyzer=analyzer,
+        max_no_outbound=10,
     )
     await processor.process("user-1", "972501234567@c.us", target_version=1)
 
@@ -178,9 +196,13 @@ async def test_processor_returns_prepared_analysis_with_snapshot():
     """process() returns a PreparedAnalysis with conversation snapshot."""
     repo = InMemoryMessageRepository()
     msgs = [
-        _make_message(direction=MessageDirection.INBOUND, text="hello", offset_minutes=0),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="hello", offset_minutes=0
+        ),
         _make_message(direction=MessageDirection.OUTBOUND, text="hi", offset_minutes=1),
-        _make_message(direction=MessageDirection.INBOUND, text="what's up?", offset_minutes=2),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="what's up?", offset_minutes=2
+        ),
     ]
     for m in msgs:
         await repo.save(m)
@@ -206,7 +228,9 @@ async def test_processor_does_not_persist():
 
     repo = InMemoryMessageRepository()
     msgs = [
-        _make_message(direction=MessageDirection.INBOUND, text="hello", offset_minutes=0),
+        _make_message(
+            direction=MessageDirection.INBOUND, text="hello", offset_minutes=0
+        ),
     ]
     for m in msgs:
         await repo.save(m)
@@ -223,7 +247,9 @@ async def test_processor_does_not_persist():
     assert not hasattr(processor, "_result_repo") or processor._result_repo is None
     assert not hasattr(processor, "_active_repo") or processor._active_repo is None
 
-    results = await result_repo.list_recent(user_id="user-1", chat_id="972501234567@c.us")
+    results = await result_repo.list_recent(
+        user_id="user-1", chat_id="972501234567@c.us"
+    )
     assert len(results) == 0
 
     active = await active_repo.get(user_id="user-1", chat_id="972501234567@c.us")
@@ -306,7 +332,11 @@ class FakeTranscriber:
         from echo_v2.services.transcription import TranscriptionResult
 
         self.calls.append(
-            {"filename": filename, "content_type": content_type, "bytes_len": len(audio_bytes)}
+            {
+                "filename": filename,
+                "content_type": content_type,
+                "bytes_len": len(audio_bytes),
+            }
         )
         return TranscriptionResult(text=self.transcript, model="fake")
 
@@ -320,13 +350,17 @@ async def test_processor_transcribes_audio_messages_before_analysis():
 
     repo = InMemoryMessageRepository()
     audio_msg = _make_audio_message(offset_minutes=0)
-    text_msg = _make_message(direction=MessageDirection.OUTBOUND, text="reply", offset_minutes=1)
+    text_msg = _make_message(
+        direction=MessageDirection.OUTBOUND, text="reply", offset_minutes=1
+    )
     await repo.save(audio_msg)
     await repo.save(text_msg)
 
     analyzer = FakeAnalyzer()
     processor = ChatAnalysisProcessor(
-        message_repo=repo, analyzer=analyzer, transcriber=object()  # non-None to enable
+        message_repo=repo,
+        analyzer=analyzer,
+        transcriber=object(),  # non-None to enable
     )
     with patch(
         "echo_v2.services.chat_analysis_worker.handle_direct_audio_download_url",
@@ -348,7 +382,9 @@ async def test_processor_transcribes_audio_messages_before_analysis():
     assert conv.messages[1][1] == "reply"
 
     # The transcript was persisted via update_text
-    updated_msg = repo._messages[(audio_msg.connection_id, audio_msg.provider_message_id)]
+    updated_msg = repo._messages[
+        (audio_msg.connection_id, audio_msg.provider_message_id)
+    ]
     assert updated_msg.text == "שלום עולם"
 
 
@@ -381,7 +417,9 @@ async def test_processor_transcription_failure_uses_empty_text():
 
     analyzer = FakeAnalyzer()
     processor = ChatAnalysisProcessor(
-        message_repo=repo, analyzer=analyzer, transcriber=object()  # non-None to enable
+        message_repo=repo,
+        analyzer=analyzer,
+        transcriber=object(),  # non-None to enable
     )
     with patch(
         "echo_v2.services.chat_analysis_worker.handle_direct_audio_download_url",
@@ -404,7 +442,9 @@ async def test_processor_skips_transcription_for_text_messages():
     from unittest.mock import AsyncMock, patch
 
     repo = InMemoryMessageRepository()
-    text_msg = _make_message(direction=MessageDirection.INBOUND, text="hello", offset_minutes=0)
+    text_msg = _make_message(
+        direction=MessageDirection.INBOUND, text="hello", offset_minutes=0
+    )
     await repo.save(text_msg)
 
     analyzer = FakeAnalyzer()
@@ -427,7 +467,10 @@ async def test_processor_skips_audio_with_no_download_url():
 
     repo = InMemoryMessageRepository()
     audio_msg = _make_audio_message(
-        offset_minutes=0, media_download_url=None, media_mime_type=None, media_file_name=None
+        offset_minutes=0,
+        media_download_url=None,
+        media_mime_type=None,
+        media_file_name=None,
     )
     await repo.save(audio_msg)
 
@@ -490,7 +533,9 @@ async def test_processor_summarizes_image_messages_before_analysis():
     """Image messages with download_url are summarized before analysis."""
     repo = InMemoryMessageRepository()
     image_msg = _make_media_message(offset_minutes=0, message_type="image")
-    text_msg = _make_message(direction=MessageDirection.OUTBOUND, text="reply", offset_minutes=1)
+    text_msg = _make_message(
+        direction=MessageDirection.OUTBOUND, text="reply", offset_minutes=1
+    )
     await repo.save(image_msg)
     await repo.save(text_msg)
 
@@ -515,7 +560,9 @@ async def test_processor_summarizes_image_messages_before_analysis():
     assert conv.messages[1][1] == "reply"
 
     # The summary was persisted via update_text
-    updated_msg = repo._messages[(image_msg.connection_id, image_msg.provider_message_id)]
+    updated_msg = repo._messages[
+        (image_msg.connection_id, image_msg.provider_message_id)
+    ]
     assert updated_msg.text == "a photo of a cat"
 
 
@@ -594,7 +641,9 @@ async def test_processor_summarization_failure_uses_empty_text():
 async def test_processor_skips_summarization_for_text_messages():
     """Text messages are not sent to the summarizer."""
     repo = InMemoryMessageRepository()
-    text_msg = _make_message(direction=MessageDirection.INBOUND, text="hello", offset_minutes=0)
+    text_msg = _make_message(
+        direction=MessageDirection.INBOUND, text="hello", offset_minutes=0
+    )
     await repo.save(text_msg)
 
     analyzer = FakeAnalyzer()

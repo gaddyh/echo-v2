@@ -148,9 +148,7 @@ async def insert_worker(
             "seen": last_seen_at,
             "pending": pending,
             "proto": management_protocol,
-            "resources": (
-                __import__("json").dumps(resources) if resources else None
-            ),
+            "resources": (__import__("json").dumps(resources) if resources else None),
             "observed": NOW if resources else None,
         },
     )
@@ -213,9 +211,7 @@ def _service(session_factory, **overrides) -> OpsCenterService:
     )
 
 
-async def test_snapshot_with_mixed_provider_fleet(
-    session_factory, clean_db
-) -> None:
+async def test_snapshot_with_mixed_provider_fleet(session_factory, clean_db) -> None:
     waha_child = await insert_user(session_factory, "+972500000001")
     baileys_child = await insert_user(session_factory, "+972500000002")
     baileys_pairing = await insert_user(session_factory, "+972500000003")
@@ -289,9 +285,7 @@ async def test_snapshot_with_mixed_provider_fleet(
     assert overview["healthy_workers"] == 1
 
 
-async def test_snapshot_inbox_semantics_and_latency(
-    session_factory, clean_db
-) -> None:
+async def test_snapshot_inbox_semantics_and_latency(session_factory, clean_db) -> None:
     child = await insert_user(session_factory, "+972500000010")
     conn = await insert_connection(
         session_factory, child, "waha", "connected", "echo-waha-1"
@@ -360,9 +354,7 @@ async def test_snapshot_inbox_semantics_and_latency(
         chat_id="chat@c.us",
         provider_message_id="m-done",
     )
-    claimed = await repo.claim_pending(
-        "consumer-1", batch_size=1, lease_seconds=60
-    )
+    claimed = await repo.claim_pending("consumer-1", batch_size=1, lease_seconds=60)
     done = [c for c in claimed if c.message.message_id == "m-done"]
     assert done
     assert await repo.complete_claimed(done[0])
@@ -417,9 +409,7 @@ async def test_snapshot_inbox_semantics_and_latency(
     assert latency["receipt_to_claim"]["samples"] >= 1
     assert latency["claim_to_completion"]["samples"] >= 1
     assert latency["whatsapp_to_receipt"]["samples"] >= 1
-    assert (
-        latency["receipt_to_canonical_ingestion"]["samples"] == 1
-    )
+    assert latency["receipt_to_canonical_ingestion"]["samples"] == 1
     assert latency["whatsapp_to_receipt"]["p50_seconds"] is not None
 
 
@@ -459,16 +449,25 @@ async def test_snapshot_media_guard_notifications_management_costs(
 
     # Media: image completed, video failed terminal, audio pending.
     image = await insert_message(
-        session_factory, user_id=child, connection_id=conn,
-        chat_id="c@c.us", message_type="image",
+        session_factory,
+        user_id=child,
+        connection_id=conn,
+        chat_id="c@c.us",
+        message_type="image",
     )
     video = await insert_message(
-        session_factory, user_id=child, connection_id=conn,
-        chat_id="c@c.us", message_type="video",
+        session_factory,
+        user_id=child,
+        connection_id=conn,
+        chat_id="c@c.us",
+        message_type="video",
     )
     await insert_message(
-        session_factory, user_id=child, connection_id=conn,
-        chat_id="g@g.us", message_type="audio",
+        session_factory,
+        user_id=child,
+        connection_id=conn,
+        chat_id="g@g.us",
+        message_type="audio",
     )
     await _exec(
         session_factory,
@@ -588,8 +587,13 @@ async def test_snapshot_media_guard_notifications_management_costs(
                (:aid, :guardian2, :child, 'c@c.us', 'failed', 'boom', :s,
                 NULL, :s, :s, :s)
         """,
-        {"aid": assessment_id, "child": child, "guardian": guardian,
-         "guardian2": guardian2, "s": NOW - timedelta(hours=1)},
+        {
+            "aid": assessment_id,
+            "child": child,
+            "guardian": guardian,
+            "guardian2": guardian2,
+            "s": NOW - timedelta(hours=1),
+        },
     )
     await _exec(
         session_factory,
@@ -655,13 +659,10 @@ async def test_snapshot_media_guard_notifications_management_costs(
     assert management["session_statuses"][0]["status"] == "connected"
     assert management["onboarding"]["paired"] == 1
     commands = {
-        (row["action"], row["status"]): row
-        for row in management["commands_by_action"]
+        (row["action"], row["status"]): row for row in management["commands_by_action"]
     }
     assert commands[("create_and_start", "completed")]["count"] == 1
-    assert (
-        commands[("create_and_start", "completed")]["pickup_p50_s"] is not None
-    )
+    assert commands[("create_and_start", "completed")]["pickup_p50_s"] is not None
 
     costs = sections["ai_costs"]
     assert float(costs["overview"]["total_cost_usd"]) == pytest.approx(0.0015)
@@ -679,9 +680,7 @@ async def test_health_rules_flag_exhausted_retries_and_stale_workers(
     session_factory, clean_db
 ) -> None:
     child = await insert_user(session_factory, "+972500000030")
-    await insert_connection(
-        session_factory, child, "waha", "connected", "echo-waha-1"
-    )
+    await insert_connection(session_factory, child, "waha", "connected", "echo-waha-1")
     await insert_worker(
         session_factory,
         "worker-stale",
@@ -759,9 +758,7 @@ async def test_snapshot_empty_database_is_all_na_not_zero(
 
 async def test_snapshot_section_failure_is_isolated(session_factory, clean_db) -> None:
     child = await insert_user(session_factory, "+972500000040")
-    await insert_connection(
-        session_factory, child, "waha", "connected", "echo-waha-1"
-    )
+    await insert_connection(session_factory, child, "waha", "connected", "echo-waha-1")
 
     class _BrokenMediaSection:
         async def __call__(self, session, since, now):
@@ -786,9 +783,7 @@ async def test_user_detail_drill_down(session_factory, clean_db) -> None:
     await insert_message(
         session_factory, user_id=child, connection_id=conn, chat_id="c@c.us"
     )
-    await insert_inbox_row(
-        session_factory, session="echo-waha-1", message_id="m-1"
-    )
+    await insert_inbox_row(session_factory, session="echo-waha-1", message_id="m-1")
 
     detail = await _service(session_factory).user_detail(child)
     assert detail["available"] is True
@@ -806,36 +801,54 @@ async def test_ops_metrics_flush_and_series(session_factory, clean_db) -> None:
     from echo_v2.persistence.ops_metrics import OpsMetricPoint
 
     bucket = NOW.replace(second=0, microsecond=0)
-    await repo.flush([
-        OpsMetricPoint(
-            bucket_start=bucket, metric="waha.batch.latency_ms",
-            provider="waha", count=1, sum_ms=100.0, max_ms=100.0,
-        ),
-        OpsMetricPoint(
-            bucket_start=bucket, metric="waha.inbox.pending",
-            provider="waha", value=5,
-        ),
-    ])
+    await repo.flush(
+        [
+            OpsMetricPoint(
+                bucket_start=bucket,
+                metric="waha.batch.latency_ms",
+                provider="waha",
+                count=1,
+                sum_ms=100.0,
+                max_ms=100.0,
+            ),
+            OpsMetricPoint(
+                bucket_start=bucket,
+                metric="waha.inbox.pending",
+                provider="waha",
+                value=5,
+            ),
+        ]
+    )
     # Concurrent flush to the same bucket merges (upsert-increment).
-    await repo.flush([
-        OpsMetricPoint(
-            bucket_start=bucket, metric="waha.batch.latency_ms",
-            provider="waha", count=2, sum_ms=50.0, max_ms=300.0,
-        ),
-        OpsMetricPoint(
-            bucket_start=bucket, metric="waha.inbox.pending",
-            provider="waha", value=7,
-        ),
-    ])
+    await repo.flush(
+        [
+            OpsMetricPoint(
+                bucket_start=bucket,
+                metric="waha.batch.latency_ms",
+                provider="waha",
+                count=2,
+                sum_ms=50.0,
+                max_ms=300.0,
+            ),
+            OpsMetricPoint(
+                bucket_start=bucket,
+                metric="waha.inbox.pending",
+                provider="waha",
+                value=7,
+            ),
+        ]
+    )
     latency = await repo.series(
-        metric="waha.batch.latency_ms", since=bucket - timedelta(minutes=1),
+        metric="waha.batch.latency_ms",
+        since=bucket - timedelta(minutes=1),
         provider="waha",
     )
     assert latency[0].count == 3
     assert latency[0].sum_ms == pytest.approx(150.0)
     assert latency[0].max_ms == pytest.approx(300.0)
     gauge = await repo.series(
-        metric="waha.inbox.pending", since=bucket - timedelta(minutes=1),
+        metric="waha.inbox.pending",
+        since=bucket - timedelta(minutes=1),
         provider="waha",
     )
     assert gauge[0].value == 7  # last write wins
@@ -856,9 +869,7 @@ async def test_error_view_merges_sanitizes_and_paginates(
     from echo_v2.services.ops_error_view import OpsErrorView, OpsErrorViewSettings
 
     child = await insert_user(session_factory, "+972500000060")
-    await insert_connection(
-        session_factory, child, "waha", "connected", "echo-waha-1"
-    )
+    await insert_connection(session_factory, child, "waha", "connected", "echo-waha-1")
     await insert_worker(session_factory, "worker-1")
     # The error view windows against the real clock (it takes no injected
     # clock), so these rows must be fresh relative to it — the module-level
@@ -936,8 +947,7 @@ async def test_error_view_merges_sanitizes_and_paginates(
 
     # Aggregates by category.
     categories = {
-        (a["subsystem"], a["category"]): a["count"]
-        for a in result["aggregates"]
+        (a["subsystem"], a["category"]): a["count"] for a in result["aggregates"]
     }
     assert categories[("waha_message_consumer", "inbox_retry_exhausted")] == 1
 

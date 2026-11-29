@@ -77,8 +77,8 @@ async def test_connected_event_verifies_reconnect_before_durable_completion() ->
     order: list[str] = []
     repository.processed = order
     onboarding = AsyncMock()
-    onboarding.handle_connection_established_by_id.side_effect = lambda child_id: order.append(
-        f"verified:{child_id}"
+    onboarding.handle_connection_established_by_id.side_effect = lambda child_id: (
+        order.append(f"verified:{child_id}")
     )
     consumer = BaileysConnectionStateConsumer(
         repository, worker_id="worker-1", onboarding_service=onboarding
@@ -91,10 +91,15 @@ async def test_connected_event_verifies_reconnect_before_durable_completion() ->
             event = claimed[0].event
             claimed[0] = ClaimedBaileysEvent(
                 event=BaileysConnectionStateEvent(
-                    event_id=event.event_id, inbox_id=event.inbox_id,
-                    connection_id=event.connection_id, status=ConnectionStatus.CONNECTED,
-                    provider_raw_status="open", timestamp=event.timestamp, state_version=1,
-                ), worker_id=worker_id,
+                    event_id=event.event_id,
+                    inbox_id=event.inbox_id,
+                    connection_id=event.connection_id,
+                    status=ConnectionStatus.CONNECTED,
+                    provider_raw_status="open",
+                    timestamp=event.timestamp,
+                    state_version=1,
+                ),
+                worker_id=worker_id,
             )
         return claimed
 
@@ -106,7 +111,9 @@ async def test_connected_event_verifies_reconnect_before_durable_completion() ->
 async def test_connected_verification_error_keeps_event_retryable() -> None:
     repository = FakeEventRepository()
     onboarding = AsyncMock()
-    onboarding.handle_connection_established_by_id.side_effect = RuntimeError("verification unavailable")
+    onboarding.handle_connection_established_by_id.side_effect = RuntimeError(
+        "verification unavailable"
+    )
     consumer = BaileysConnectionStateConsumer(
         repository, worker_id="worker-1", onboarding_service=onboarding
     )
@@ -118,10 +125,15 @@ async def test_connected_verification_error_keeps_event_retryable() -> None:
             event = claimed[0].event
             claimed[0] = ClaimedBaileysEvent(
                 event=BaileysConnectionStateEvent(
-                    event_id=event.event_id, inbox_id=event.inbox_id,
-                    connection_id=event.connection_id, status=ConnectionStatus.CONNECTED,
-                    provider_raw_status="open", timestamp=event.timestamp, state_version=1,
-                ), worker_id=worker_id,
+                    event_id=event.event_id,
+                    inbox_id=event.inbox_id,
+                    connection_id=event.connection_id,
+                    status=ConnectionStatus.CONNECTED,
+                    provider_raw_status="open",
+                    timestamp=event.timestamp,
+                    state_version=1,
+                ),
+                worker_id=worker_id,
             )
         return claimed
 
@@ -136,9 +148,7 @@ async def test_run_once_records_event_failure_and_continues() -> None:
     consumer = BaileysConnectionStateConsumer(repository, worker_id="worker-1")
 
     assert await consumer.run_once() == 0
-    assert repository.failed == [
-        ("state:c:1", "worker-1", "database unavailable")
-    ]
+    assert repository.failed == [("state:c:1", "worker-1", "database unavailable")]
 
 
 @pytest.mark.asyncio

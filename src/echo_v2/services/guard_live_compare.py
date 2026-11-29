@@ -75,7 +75,9 @@ class GuardLiveCompareRunner:
         prior_alert_kind = AlertKind.NONE
         previous_schedule = None
         executions: list[LiveSnapshotExecution] = []
-        positions = {message.id: index for index, message in enumerate(scenario.messages)}
+        positions = {
+            message.id: index for index, message in enumerate(scenario.messages)
+        }
         for checkpoint in scenario.checkpoints:
             prefix = scenario.messages[: checkpoint.prefix_length]
             conversation = GuardAnalysisInput(
@@ -95,9 +97,13 @@ class GuardLiveCompareRunner:
             alert = DefaultAlertPolicy().evaluate(
                 analysis=analysis,
                 child_context=ChildContext(
-                    known_contact=known_contact if isinstance(known_contact, bool) else None
+                    known_contact=known_contact
+                    if isinstance(known_contact, bool)
+                    else None
                 ),
-                conversation_context=ConversationContext(prior_alert_kind=prior_alert_kind),
+                conversation_context=ConversationContext(
+                    prior_alert_kind=prior_alert_kind
+                ),
                 signal_state=state,
             )
             schedule = self._simulate_schedule(
@@ -201,7 +207,9 @@ def _expected_dict(checkpoint: GoldCheckpoint) -> dict[str, Any]:
             "expect_clean": checkpoint.analyzer.expect_clean,
         },
         "ledger": {
-            "required_active_categories": list(checkpoint.ledger.required_active_categories),
+            "required_active_categories": list(
+                checkpoint.ledger.required_active_categories
+            ),
             "required_active_signals": list(checkpoint.ledger.required_active_signals),
             "required_evidence_message_ids": list(
                 checkpoint.ledger.required_evidence_message_ids
@@ -278,22 +286,35 @@ def _compare_checkpoint(
     ledger = actual["ledger"]
     alert = actual["alert"]
     analyzer_diff = {
-        "missing_categories": _missing(checkpoint.analyzer.required_categories, analyzer["categories"]),
-        "missing_signals": _missing(checkpoint.analyzer.required_signals, analyzer["signals"]),
+        "missing_categories": _missing(
+            checkpoint.analyzer.required_categories, analyzer["categories"]
+        ),
+        "missing_signals": _missing(
+            checkpoint.analyzer.required_signals, analyzer["signals"]
+        ),
         "missing_any_of": (
             list(checkpoint.analyzer.required_signal_any_of)
             if checkpoint.analyzer.required_signal_any_of
-            and not set(checkpoint.analyzer.required_signal_any_of) & set(analyzer["signals"])
+            and not set(checkpoint.analyzer.required_signal_any_of)
+            & set(analyzer["signals"])
             else []
         ),
-        "forbidden_categories": _present(checkpoint.analyzer.forbidden_categories, analyzer["categories"]),
-        "forbidden_signals": _present(checkpoint.analyzer.forbidden_signals, analyzer["signals"]),
+        "forbidden_categories": _present(
+            checkpoint.analyzer.forbidden_categories, analyzer["categories"]
+        ),
+        "forbidden_signals": _present(
+            checkpoint.analyzer.forbidden_signals, analyzer["signals"]
+        ),
         "missing_evidence": _missing(
             checkpoint.analyzer.required_evidence_message_ids,
             analyzer["evidence_message_ids"],
         ),
         "expected_clean_but_not_clean": checkpoint.analyzer.expect_clean
-        and bool(analyzer["signals"] or analyzer["categories"] or analyzer["evidence_message_ids"]),
+        and bool(
+            analyzer["signals"]
+            or analyzer["categories"]
+            or analyzer["evidence_message_ids"]
+        ),
     }
     ledger_evidence = {
         message_id
@@ -328,7 +349,8 @@ def _compare_checkpoint(
     )
     timing = _timing_result(checkpoint, positions, actual)
     analyzer_has_difference = any(
-        value if isinstance(value, bool) else bool(value) for value in analyzer_diff.values()
+        value if isinstance(value, bool) else bool(value)
+        for value in analyzer_diff.values()
     )
     ledger_has_difference = any(bool(value) for value in ledger_diff.values())
     difference = {
@@ -339,7 +361,11 @@ def _compare_checkpoint(
         "timing": timing,
     }
     return {
-        "difference": analyzer_has_difference or ledger_has_difference or decision_mismatch or alert_mismatch or not timing["pass"],
+        "difference": analyzer_has_difference
+        or ledger_has_difference
+        or decision_mismatch
+        or alert_mismatch
+        or not timing["pass"],
         "failure": decision_mismatch or alert_mismatch or not timing["pass"],
         "layers": difference,
         "failure_reasons": _failure_reasons(
@@ -371,7 +397,9 @@ def _timing_result(
     }
 
 
-def _failure_reasons(*, decision_mismatch: bool, alert_mismatch: bool, timing_pass: bool) -> list[str]:
+def _failure_reasons(
+    *, decision_mismatch: bool, alert_mismatch: bool, timing_pass: bool
+) -> list[str]:
     reasons: list[str] = []
     if decision_mismatch:
         reasons.append("decision_mismatch")

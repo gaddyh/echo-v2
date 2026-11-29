@@ -63,7 +63,9 @@ async def test_record_and_list_event(session_factory, clean_db) -> None:
     assert events[0].prompt_tokens == 1000
 
 
-async def test_idempotent_persistence_same_invocation_id(session_factory, clean_db) -> None:
+async def test_idempotent_persistence_same_invocation_id(
+    session_factory, clean_db
+) -> None:
     """Recording the same invocation_id twice produces one row (idempotent)."""
     child_id = await insert_user(session_factory, "+972546610653")
     repo = PostgresAiUsageEventRepository(session_factory)

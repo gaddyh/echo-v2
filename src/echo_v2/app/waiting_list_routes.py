@@ -80,9 +80,16 @@ class ActionRequest(BaseModel):
     action_id: str = Field(..., description="Client-generated UUID for idempotency")
     expected_version: int = Field(..., description="The target_version the client saw")
     action: str = Field(..., description="Action: done, snooze, or dismiss")
-    snooze_preset: str | None = Field(None, description="Snooze preset: morning/afternoon/evening/tomorrow")
-    snooze_until: str | None = Field(None, description="ISO 8601 datetime for custom snooze")
-    dismiss_reason: str | None = Field(None, description="Dismiss reason: already_handled/no_response_required/detected_incorrectly")
+    snooze_preset: str | None = Field(
+        None, description="Snooze preset: morning/afternoon/evening/tomorrow"
+    )
+    snooze_until: str | None = Field(
+        None, description="ISO 8601 datetime for custom snooze"
+    )
+    dismiss_reason: str | None = Field(
+        None,
+        description="Dismiss reason: already_handled/no_response_required/detected_incorrectly",
+    )
     button: MiniAppActionButton | None = Field(
         None, description="Which UI button was clicked (analytics only)"
     )
@@ -120,9 +127,10 @@ class SendRequest(BaseModel):
 
     request_id: UUID = Field(..., description="Client-generated UUID for idempotency")
     message: str = Field(..., min_length=1, max_length=1000, description="Message body")
-    send_preset: Literal[
-        "now", "10m", "1h", "3h", "morning", "afternoon", "evening", "tomorrow"
-    ] | None = Field(None, description="Time preset for scheduling")
+    send_preset: (
+        Literal["now", "10m", "1h", "3h", "morning", "afternoon", "evening", "tomorrow"]
+        | None
+    ) = Field(None, description="Time preset for scheduling")
     send_at: datetime | None = Field(
         None, description="ISO 8601 offset-aware datetime for custom scheduling"
     )
@@ -362,7 +370,9 @@ def build_waiting_list_router(
                 if snooze_until_dt.tzinfo is None:
                     snooze_until_dt = snooze_until_dt.replace(tzinfo=timezone.utc)
             except ValueError:
-                raise HTTPException(status_code=422, detail="invalid snooze_until format")
+                raise HTTPException(
+                    status_code=422, detail="invalid snooze_until format"
+                )
 
         result = await waiting_list_service.execute_action(
             session_id=resolved.session_id,
@@ -503,9 +513,12 @@ def build_waiting_list_router(
     # --- GET /debug — debug analysis HTML page ---
 
     if debug_service is not None:
+
         @router.get("/debug", response_class=HTMLResponse)
         async def debug_analysis_page() -> HTMLResponse:
-            return HTMLResponse(content=DEBUG_ANALYSIS_PAGE, headers=_security_headers())
+            return HTMLResponse(
+                content=DEBUG_ANALYSIS_PAGE, headers=_security_headers()
+            )
 
         # --- GET /api/debug/analysis — all chats + LLM results ---
 

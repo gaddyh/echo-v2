@@ -103,10 +103,7 @@ def _build_whatsapp_join_url(bot_phone: str) -> str:
         normalized = normalize_phone_e164(bot_phone)
     except PhoneParseError as exc:
         raise ValueError(f"invalid ECHO_BOT_PHONE: {exc}") from exc
-    url = (
-        f"https://wa.me/{normalized.lstrip('+')}"
-        f"?text={quote(_GUARD_JOIN_MESSAGE)}"
-    )
+    url = f"https://wa.me/{normalized.lstrip('+')}?text={quote(_GUARD_JOIN_MESSAGE)}"
     return escape(url, quote=True)
 
 
@@ -197,9 +194,8 @@ def build_landing_router(
         # once the live list reaches the threshold, show its actual count.
         display_count = max(count, 50) if count < _COUNTER_DISPLAY_THRESHOLD else count
         counter_html = f'<div class="counter">🔥 כבר {display_count} אנשים ברשימה</div>'
-        html = (
-            LANDING_PAGE.replace("{{COUNTER}}", counter_html)
-            .replace("{{BASE_URL}}", base_url.rstrip("/"))
+        html = LANDING_PAGE.replace("{{COUNTER}}", counter_html).replace(
+            "{{BASE_URL}}", base_url.rstrip("/")
         )
         return HTMLResponse(content=html, headers=_security_headers())
 
@@ -209,20 +205,16 @@ def build_landing_router(
         counter_html = ""
         if count >= _COUNTER_DISPLAY_THRESHOLD:
             counter_html = f'<div class="counter">🔥 {count} כבר ברשימה</div>'
-        html = (
-            GUARD_LANDING_PAGE
-            .replace("{{COUNTER}}", counter_html)
-            .replace("{{BASE_URL}}", base_url.rstrip("/"))
+        html = GUARD_LANDING_PAGE.replace("{{COUNTER}}", counter_html).replace(
+            "{{BASE_URL}}", base_url.rstrip("/")
         )
         return HTMLResponse(content=html, headers=_security_headers())
 
     @router.get("/guard-v2", response_class=HTMLResponse)
     async def guard_v2_landing() -> HTMLResponse:
-        html = (
-            GUARD_V2_LANDING_PAGE
-            .replace("{{BASE_URL}}", base_url.rstrip("/"))
-            .replace("{{JOIN_URL}}", guard_v2_join_url)
-        )
+        html = GUARD_V2_LANDING_PAGE.replace(
+            "{{BASE_URL}}", base_url.rstrip("/")
+        ).replace("{{JOIN_URL}}", guard_v2_join_url)
         return HTMLResponse(content=html, headers=_security_headers())
 
     @router.get("/guard/privacy")
@@ -276,14 +268,23 @@ def build_landing_router(
         _logger.info(
             "waitlist: signup request ip=%s cf_ray=%s name=%r phone=%r wtp=%r "
             "preference=%r children_count=%r children_ages=%r",
-            client_ip, cf_ray, body.name, phone_e164, body.wtp, body.preference,
-            body.children_count, body.children_ages,
+            client_ip,
+            cf_ray,
+            body.name,
+            phone_e164,
+            body.wtp,
+            body.preference,
+            body.children_count,
+            body.children_ages,
         )
         rate_limit_reason = _check_rate_limits(client_ip, phone_e164)
         if rate_limit_reason is not None:
             _logger.warning(
                 "waitlist: rate limited reason=%s ip=%s phone=%s cf_ray=%s",
-                rate_limit_reason, client_ip, phone_e164, cf_ray,
+                rate_limit_reason,
+                client_ip,
+                phone_e164,
+                cf_ray,
             )
             raise HTTPException(status_code=429, detail="rate limited")
 
@@ -298,11 +299,17 @@ def build_landing_router(
         # Duplicates get the same response as new signups — the endpoint
         # must not leak whether a number is already on the list.
         if inserted:
-            _logger.info("waitlist: new signup stored for %r (%s)", body.name, phone_e164)
+            _logger.info(
+                "waitlist: new signup stored for %r (%s)", body.name, phone_e164
+            )
             if notifier is None:
-                _logger.warning("waitlist: notifier is None (ECHO_OWNER_PHONE not set?)")
+                _logger.warning(
+                    "waitlist: notifier is None (ECHO_OWNER_PHONE not set?)"
+                )
             else:
-                _logger.info("waitlist: calling notifier for %r (%s)", body.name, phone_e164)
+                _logger.info(
+                    "waitlist: calling notifier for %r (%s)", body.name, phone_e164
+                )
                 try:
                     await notifier.notify(
                         name=body.name,
@@ -312,11 +319,17 @@ def build_landing_router(
                         children_count=body.children_count,
                         children_ages=body.children_ages,
                     )
-                    _logger.info("waitlist: notifier returned without error for %r", body.name)
+                    _logger.info(
+                        "waitlist: notifier returned without error for %r", body.name
+                    )
                 except Exception:
-                    _logger.exception("waitlist: notifier failed for %r (%s)", body.name, phone_e164)
+                    _logger.exception(
+                        "waitlist: notifier failed for %r (%s)", body.name, phone_e164
+                    )
         else:
-            _logger.info("waitlist: duplicate signup for %s (notifier skipped)", phone_e164)
+            _logger.info(
+                "waitlist: duplicate signup for %s (notifier skipped)", phone_e164
+            )
         return JSONResponse(
             content={"status": "ok"},
             headers={**_security_headers(), "Cache-Control": "no-store"},

@@ -585,7 +585,11 @@ async def test_snooze_until_naive_datetime_treated_as_utc():
     app, token_service, service, active_repo = _make_app()
     _, raw_token = await token_service.issue(USER_ID)
     active_id = await _setup_active(active_repo, service._chat_state_repo)
-    future = (datetime.now(timezone.utc) + timedelta(hours=6)).replace(tzinfo=None).isoformat()
+    future = (
+        (datetime.now(timezone.utc) + timedelta(hours=6))
+        .replace(tzinfo=None)
+        .isoformat()
+    )
     async with _client(app) as client:
         await client.get(f"/q/{raw_token}")
         resp = await client.post(
@@ -676,7 +680,9 @@ async def test_snooze_until_with_z_suffix():
     app, token_service, service, active_repo = _make_app()
     _, raw_token = await token_service.issue(USER_ID)
     active_id = await _setup_active(active_repo, service._chat_state_repo)
-    future = (datetime.now(timezone.utc) + timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    future = (datetime.now(timezone.utc) + timedelta(hours=6)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
     async with _client(app) as client:
         await client.get(f"/q/{raw_token}")
         resp = await client.post(
@@ -1122,9 +1128,7 @@ async def test_api_context_limit_clamped():
     await _seed_messages(service, count=25)
     async with _client(app) as client:
         await client.get(f"/q/{raw_token}")
-        resp = await client.get(
-            f"/api/waiting/items/{active_id}/context?limit=100"
-        )
+        resp = await client.get(f"/api/waiting/items/{active_id}/context?limit=100")
     assert resp.status_code == 200
     assert len(resp.json()["messages"]) == 20
 
@@ -1233,7 +1237,9 @@ async def test_list_items_service_returns_none_returns_401():
     _, raw_token = await token_service.issue(USER_ID)
     async with _client(app) as client:
         await client.get(f"/q/{raw_token}")
-        with patch.object(service, "list_items", new_callable=AsyncMock, return_value=None):
+        with patch.object(
+            service, "list_items", new_callable=AsyncMock, return_value=None
+        ):
             resp = await client.get("/api/waiting")
     assert resp.status_code == 401
     assert resp.json()["detail"] == "session invalid"
@@ -1246,7 +1252,9 @@ async def test_execute_action_service_returns_none_returns_401():
     active_id = await _setup_active(active_repo, service._chat_state_repo)
     async with _client(app) as client:
         await client.get(f"/q/{raw_token}")
-        with patch.object(service, "execute_action", new_callable=AsyncMock, return_value=None):
+        with patch.object(
+            service, "execute_action", new_callable=AsyncMock, return_value=None
+        ):
             resp = await client.post(
                 f"/api/waiting/items/{active_id}/actions",
                 json={"action_id": "a1", "expected_version": 1, "action": "done"},
@@ -1262,7 +1270,9 @@ async def test_schedule_send_service_returns_none_returns_401():
     active_id = await _setup_active(active_repo, service._chat_state_repo)
     async with _client(app) as client:
         await client.get(f"/q/{raw_token}")
-        with patch.object(service, "schedule_send", new_callable=AsyncMock, return_value=None):
+        with patch.object(
+            service, "schedule_send", new_callable=AsyncMock, return_value=None
+        ):
             resp = await client.post(
                 f"/api/waiting/items/{active_id}/send",
                 json={
@@ -1282,7 +1292,9 @@ async def test_set_starred_service_returns_none_returns_401():
     active_id = await _setup_active(active_repo, service._chat_state_repo)
     async with _client(app) as client:
         await client.get(f"/q/{raw_token}")
-        with patch.object(service, "set_starred", new_callable=AsyncMock, return_value=None):
+        with patch.object(
+            service, "set_starred", new_callable=AsyncMock, return_value=None
+        ):
             resp = await client.post(
                 f"/api/waiting/items/{active_id}/star",
                 json={"is_starred": True},

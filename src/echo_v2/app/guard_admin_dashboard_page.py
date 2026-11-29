@@ -18,7 +18,7 @@ row); filters above the user table operate client-side on already-loaded
 data — no additional polling or API calls are introduced.
 """
 
-ADMIN_DASHBOARD_PAGE = r'''<!doctype html>
+ADMIN_DASHBOARD_PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Echo Operations Center</title>
 <style>
@@ -559,6 +559,6 @@ $('err-more').onclick=()=>loadErrors(true);
 loadSnapshot();loadErrors(false);
 setInterval(()=>{if(!state.paused){loadSnapshot()}},30000);
 setInterval(()=>{if(!state.paused){loadErrors(false)}},120000);
-</script></body></html>'''
+</script></body></html>"""
 
 __all__ = ["ADMIN_DASHBOARD_PAGE"]

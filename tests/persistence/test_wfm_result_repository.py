@@ -88,7 +88,9 @@ async def test_list_recent_respects_limit():
         )
 
     results = await repo.list_recent(
-        user_id="user-1", chat_id="chat-1@c.us", limit=3,
+        user_id="user-1",
+        chat_id="chat-1@c.us",
+        limit=3,
     )
     assert len(results) == 3
     assert results[0].target_version == 5

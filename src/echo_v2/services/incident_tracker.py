@@ -92,7 +92,9 @@ class IncidentEvaluator(Protocol):
 
     async def reconcile_pending(self, *, limit: int) -> int: ...
 
-    async def mark_evaluation_failed(self, *, assessment_id: str, error: str) -> None: ...
+    async def mark_evaluation_failed(
+        self, *, assessment_id: str, error: str
+    ) -> None: ...
 
     async def validate_before_send(self, payload: dict[str, object]) -> bool: ...
 
@@ -175,11 +177,11 @@ class IncidentTracker:
                 security_assessment.evidence_message_ids,
             )
         ):
-                _logger.info(
-                    "Exposure assessment %s suppressed by security precedence",
-                    assessment_id,
-                )
-                return "security_precedence"
+            _logger.info(
+                "Exposure assessment %s suppressed by security precedence",
+                assessment_id,
+            )
+            return "security_precedence"
         return await self._evaluate(
             alert_type="exposure",
             assessment_id=assessment_id,
@@ -345,9 +347,7 @@ class IncidentTracker:
                 # waited for the lock — compare against current state, not
                 # just candidate count.
                 if _candidates_differ(all_candidates, all_after):
-                    candidates_after = tuple(
-                        _to_candidate(inc) for inc in all_after
-                    )
+                    candidates_after = tuple(_to_candidate(inc) for inc in all_after)
                     result = await self._matcher.match(
                         alert_type=alert_type,
                         assessment=matcher_assessment,
@@ -589,7 +589,9 @@ class IncidentTracker:
         await incidents_repo.create(incident)
         for action in actions:
             await scheduling_repo.create_once(action)
-        return "recurrence_scheduled" if related_incident_id is not None else "scheduled"
+        return (
+            "recurrence_scheduled" if related_incident_id is not None else "scheduled"
+        )
 
     # ------------------------------------------------------------------
     # SAME incident
@@ -647,9 +649,7 @@ class IncidentTracker:
             evidence_message_ids=tuple(
                 set(incident.evidence_message_ids) | set(evidence_message_ids)
             ),
-            assessment_ids=tuple(
-                set(incident.assessment_ids) | {assessment_id}
-            ),
+            assessment_ids=tuple(set(incident.assessment_ids) | {assessment_id}),
             updated_at=now,
         )
         await incidents_repo.update(updated)
@@ -691,7 +691,9 @@ class IncidentTracker:
                 "No eligible guardian for escalation on incident %s — not updated",
                 incident_id,
             )
-            return "escalation_no_guardian_phone" if links else "escalation_no_active_link"
+            return (
+                "escalation_no_guardian_phone" if links else "escalation_no_active_link"
+            )
 
         # The matcher already determined this is materially more severe.
         new_version = incident.notification_version + 1
@@ -704,9 +706,7 @@ class IncidentTracker:
             evidence_message_ids=tuple(
                 set(incident.evidence_message_ids) | set(evidence_message_ids)
             ),
-            assessment_ids=tuple(
-                set(incident.assessment_ids) | {assessment_id}
-            ),
+            assessment_ids=tuple(set(incident.assessment_ids) | {assessment_id}),
             notification_version=new_version,
             updated_at=now,
         )
@@ -863,9 +863,7 @@ class IncidentTracker:
         return link is not None
 
     @staticmethod
-    def _evidence_overlaps(
-        a: tuple[str, ...], b: tuple[str, ...]
-    ) -> bool:
+    def _evidence_overlaps(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
         return bool(set(a) & set(b))
 
 

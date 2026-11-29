@@ -17,7 +17,10 @@ depends_on = None
 
 def upgrade() -> None:
     bind = op.get_bind()
-    columns = {column["name"] for column in sa.inspect(bind).get_columns("guard_simple_assessments")}
+    columns = {
+        column["name"]
+        for column in sa.inspect(bind).get_columns("guard_simple_assessments")
+    }
 
     if "chat_name" not in columns:
         op.add_column(

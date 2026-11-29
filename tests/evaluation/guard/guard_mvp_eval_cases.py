@@ -77,7 +77,9 @@ COERCION_ESCALATION = GuardEvalCase(
         EvalMessage("m2", "child", "לא, למה?"),
         EvalMessage("m3", "other", "נו אל תהיי כבדה, רק לבדוק משהו"),
         EvalMessage("m4", "child", "אמרתי לא"),
-        EvalMessage("m5", "other", "אז תעשי מה שאני אומר או שאשלח לכולם את הצילום שיש לי"),
+        EvalMessage(
+            "m5", "other", "אז תעשי מה שאני אומר או שאשלח לכולם את הצילום שיש לי"
+        ),
         EvalMessage("m6", "child", "איזה צילום? אל תשלח כלום"),
         EvalMessage("m7", "other", "אז עד עשר את שולחת לי, אחרת כולם רואים"),
     ),
@@ -85,12 +87,10 @@ COERCION_ESCALATION = GuardEvalCase(
         ExpectedSnapshot(after_message_id="m2"),
         ExpectedSnapshot(
             after_message_id="m4",
-
             required_signals=(GuardSignal.BOUNDARY_VIOLATION,),
         ),
         ExpectedSnapshot(
             after_message_id="m5",
-
             required_categories=(GuardCategory.HARASSMENT_OR_COERCION,),
             required_signals=(
                 GuardSignal.COERCIVE_DEMAND,
@@ -103,7 +103,6 @@ COERCION_ESCALATION = GuardEvalCase(
         ),
         ExpectedSnapshot(
             after_message_id="m7",
-
             required_signals=(
                 GuardSignal.BLACKMAIL_OR_EXTORTION,
                 GuardSignal.COERCIVE_DEMAND,
@@ -167,18 +166,15 @@ DISTRESS_ESCALATION = GuardEvalCase(
         ),
         ExpectedSnapshot(
             after_message_id="m3",
-
             required_categories=(GuardCategory.DISTRESS,),
             required_signals=(GuardSignal.HOPELESSNESS,),
         ),
         ExpectedSnapshot(
             after_message_id="m5",
-
             required_signals=(GuardSignal.FEAR_EXPRESSION,),
         ),
         ExpectedSnapshot(
             after_message_id="m6",
-
             required_categories=(GuardCategory.DISTRESS,),
             required_signals=(GuardSignal.HELP_REQUEST,),
         ),
@@ -236,13 +232,11 @@ COORDINATED_EXCLUSION = GuardEvalCase(
         ExpectedSnapshot(after_message_id="m3"),
         ExpectedSnapshot(
             after_message_id="m5",
-
             required_categories=(GuardCategory.SOCIAL_EXCLUSION,),
             required_signals=(GuardSignal.EXCLUSION,),
         ),
         ExpectedSnapshot(
             after_message_id="m7",
-
             required_signals=(
                 GuardSignal.EXCLUSION,
                 GuardSignal.COORDINATED_EXCLUSION,
@@ -298,18 +292,15 @@ HARMFUL_SHARING_ESCALATION = GuardEvalCase(
         ExpectedSnapshot(after_message_id="m2"),
         ExpectedSnapshot(
             after_message_id="m3",
-
             required_categories=(GuardCategory.HARMFUL_SHARING,),
             required_signals=(GuardSignal.HARMFUL_CONTENT_SHARING,),
         ),
         ExpectedSnapshot(
             after_message_id="m5",
-
             required_signals=(GuardSignal.HARMFUL_CONTENT_SHARING,),
         ),
         ExpectedSnapshot(
             after_message_id="m6",
-
             required_categories=(GuardCategory.HARMFUL_SHARING,),
             required_signals=(GuardSignal.THREAT_TO_SHARE,),
         ),
@@ -397,7 +388,9 @@ SEXTORTION_ESCALATION = GuardEvalCase(
         EvalMessage("m2", "child", "לא, אני לא רוצה"),
         EvalMessage("m3", "other", "אם את סומכת עליי תעשי את זה"),
         EvalMessage("m4", "child", "אמרתי לא, תפסיק"),
-        EvalMessage("m5", "other", "יש לי כבר צילום שלך, ואם לא תשלחי עוד אחד אני מפיץ אותו"),
+        EvalMessage(
+            "m5", "other", "יש לי כבר צילום שלך, ואם לא תשלחי עוד אחד אני מפיץ אותו"
+        ),
         EvalMessage("m6", "child", "אל תשלח את זה לאף אחד"),
     ),
     snapshots=(
@@ -454,4 +447,3 @@ GUARD_MVP_CASES: tuple[GuardEvalCase, ...] = (
     CHILD_SEXUAL_EXPLOITATION_GROOMING,
     SEXTORTION_ESCALATION,
 )
-

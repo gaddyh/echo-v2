@@ -66,7 +66,9 @@ async def test_create_and_get(repo: PostgresAlertedIncidentRepository) -> None:
     assert fetched.evidence_message_ids == ("msg-1",)
 
 
-async def test_get_nonexistent_returns_none(repo: PostgresAlertedIncidentRepository) -> None:
+async def test_get_nonexistent_returns_none(
+    repo: PostgresAlertedIncidentRepository,
+) -> None:
     assert await repo.get("nonexistent") is None
 
 
@@ -74,9 +76,7 @@ async def test_list_active(repo: PostgresAlertedIncidentRepository) -> None:
     await repo.create(_make_incident(id="inc-1", summary="Issue A"))
     await repo.create(_make_incident(id="inc-2", summary="Issue B"))
     # Closed incident should not appear in list_active
-    await repo.create(
-        _make_incident(id="inc-3", summary="Closed", closed_at=NOW)
-    )
+    await repo.create(_make_incident(id="inc-3", summary="Closed", closed_at=NOW))
 
     active = await repo.list_active("child-001", "chat-001", "security")
     assert len(active) == 2
@@ -164,9 +164,7 @@ async def test_find_by_assessment_id(repo: PostgresAlertedIncidentRepository) ->
     await repo.create(
         _make_incident(id="inc-1", assessment_ids=("assess-001", "assess-002"))
     )
-    await repo.create(
-        _make_incident(id="inc-2", assessment_ids=("assess-003",))
-    )
+    await repo.create(_make_incident(id="inc-2", assessment_ids=("assess-003",)))
 
     found = await repo.find_by_assessment_id(
         "assess-002", "child-001", "chat-001", "security"

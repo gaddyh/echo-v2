@@ -168,7 +168,8 @@ async def test_worker_discards_result_when_version_changed():
 
     # No result should have been persisted
     results = await result_repo.list_recent(
-        user_id="user-1", chat_id="972501234567@c.us",
+        user_id="user-1",
+        chat_id="972501234567@c.us",
     )
     assert len(results) == 0
 
@@ -210,7 +211,9 @@ async def test_worker_skips_already_processed():
     worker = _make_worker(repo, processor)
 
     now = datetime.now(timezone.utc)
-    _seed_chat(repo, next_analysis_at=now - timedelta(minutes=5), last_processed_version=1)
+    _seed_chat(
+        repo, next_analysis_at=now - timedelta(minutes=5), last_processed_version=1
+    )
 
     processed = await worker.run_once()
     assert processed is False
@@ -328,7 +331,8 @@ async def test_concurrent_message_during_processing_discards_result():
 
     # No result persisted
     results = await result_repo.list_recent(
-        user_id="user-1", chat_id="972501234567@c.us",
+        user_id="user-1",
+        chat_id="972501234567@c.us",
     )
     assert len(results) == 0
 
@@ -528,7 +532,8 @@ async def test_commit_persists_result_and_active_on_waiting_for_me():
     assert outcome.result_id is not None
 
     results = await result_repo.list_recent(
-        user_id="user-1", chat_id="972501234567@c.us",
+        user_id="user-1",
+        chat_id="972501234567@c.us",
     )
     assert len(results) == 1
     assert results[0].decision == WaitingForMeDecision.WAITING_FOR_ME
@@ -584,7 +589,8 @@ async def test_commit_deletes_active_on_not_waiting_for_me():
     assert active is None
 
     results = await result_repo.list_recent(
-        user_id="user-1", chat_id="972501234567@c.us",
+        user_id="user-1",
+        chat_id="972501234567@c.us",
     )
     assert len(results) == 1
     assert results[0].decision == WaitingForMeDecision.NOT_WAITING_FOR_ME
@@ -621,7 +627,8 @@ async def test_commit_returns_stale_on_version_mismatch():
     assert outcome.result_id is None
 
     results = await result_repo.list_recent(
-        user_id="user-1", chat_id="972501234567@c.us",
+        user_id="user-1",
+        chat_id="972501234567@c.us",
     )
     assert len(results) == 0
 
@@ -887,7 +894,9 @@ async def test_refresh_media_urls_updates_reference_and_handles_failure():
         analyzer=analyzer,
         media_url_resolver=resolver,
     )
-    message = _make_audio_msg(media_reference="baileys:c1:audio-1", media_download_url=None)
+    message = _make_audio_msg(
+        media_reference="baileys:c1:audio-1", media_download_url=None
+    )
     await processor._refresh_media_urls([message])
     assert message.media_download_url == "https://connector.test/refreshed"
     assert resolver.calls == [message.id]
@@ -898,7 +907,9 @@ async def test_refresh_media_urls_updates_reference_and_handles_failure():
         analyzer=analyzer,
         media_url_resolver=failed,
     )
-    message = _make_audio_msg(media_reference="baileys:c1:audio-2", media_download_url=None)
+    message = _make_audio_msg(
+        media_reference="baileys:c1:audio-2", media_download_url=None
+    )
     await processor._refresh_media_urls([message])
     assert message.media_download_url is None
 

@@ -21,7 +21,9 @@ from echo_v2.services.waha_messages import extract_media, parse_envelope
 NOW = datetime(2026, 11, 26, 22, 5, 12, tzinfo=timezone.utc)
 
 
-def _row(data: dict[str, Any], *, session: str = "gaddy-test", message_id: str = "M-1") -> WahaInboxMessage:
+def _row(
+    data: dict[str, Any], *, session: str = "gaddy-test", message_id: str = "M-1"
+) -> WahaInboxMessage:
     return WahaInboxMessage(
         session=session,
         message_id=message_id,
@@ -192,9 +194,7 @@ def test_media_without_url_or_key_is_not_media() -> None:
     row = _row(
         {
             "Info": _info(Type="media"),
-            "Message": {
-                "audioMessage": {"mimetype": "audio/ogg", "seconds": 2}
-            },
+            "Message": {"audioMessage": {"mimetype": "audio/ogg", "seconds": 2}},
         }
     )
     event = parse_envelope(row)

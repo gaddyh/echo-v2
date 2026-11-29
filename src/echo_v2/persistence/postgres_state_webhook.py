@@ -74,17 +74,14 @@ class PostgresStateWebhookRepository:
                     return StateWebhookResult(claimed=False)
 
                 # 2. Fetch prior connection status.
-                sel_stmt = select(
-                    WhatsAppConnectionRow.connection_status
-                ).where(
+                sel_stmt = select(WhatsAppConnectionRow.connection_status).where(
                     WhatsAppConnectionRow.provider == connection_ref.provider,
                     WhatsAppConnectionRow.provider_connection_id
                     == connection_ref.provider_connection_id,
                 )
                 prior = (await session.execute(sel_stmt)).scalar_one_or_none()
                 was_connected = (
-                    prior is not None
-                    and prior == ConnectionStatus.CONNECTED.value
+                    prior is not None and prior == ConnectionStatus.CONNECTED.value
                 )
 
                 # 3. Update connection status.
@@ -92,8 +89,7 @@ class PostgresStateWebhookRepository:
                 upd_stmt = (
                     update(WhatsAppConnectionRow)
                     .where(
-                        WhatsAppConnectionRow.provider
-                        == connection_ref.provider,
+                        WhatsAppConnectionRow.provider == connection_ref.provider,
                         WhatsAppConnectionRow.provider_connection_id
                         == connection_ref.provider_connection_id,
                     )
@@ -106,15 +102,11 @@ class PostgresStateWebhookRepository:
                 await session.execute(upd_stmt)
 
                 await session.commit()
-                return StateWebhookResult(
-                    claimed=True, was_connected=was_connected
-                )
+                return StateWebhookResult(claimed=True, was_connected=was_connected)
             except Exception:
                 await session.rollback()
                 raise
 
 
 # Structural check: PostgresStateWebhookRepository satisfies the protocol.
-_StateWebhookRepository_check: StateWebhookRepository = (
-    PostgresStateWebhookRepository  # type: ignore[assignment]
-)
+_StateWebhookRepository_check: StateWebhookRepository = PostgresStateWebhookRepository  # type: ignore[assignment]

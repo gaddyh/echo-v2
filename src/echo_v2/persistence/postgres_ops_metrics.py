@@ -36,7 +36,9 @@ class PostgresOpsMetricsRepository:
                     "updated_at": now,
                 }
                 if point.sum_ms is not None:
-                    set_["sum_ms"] = func.coalesce(OpsMetricRow.sum_ms, 0) + point.sum_ms
+                    set_["sum_ms"] = (
+                        func.coalesce(OpsMetricRow.sum_ms, 0) + point.sum_ms
+                    )
                 if point.max_ms is not None:
                     set_["max_ms"] = func.greatest(
                         func.coalesce(OpsMetricRow.max_ms, 0), point.max_ms

@@ -54,11 +54,7 @@ class Dialog360EventAdapter:
         # Sender phone: prefer contacts[].wa_id, fall back to message.from.
         contacts = value.get("contacts") or []
         contact = contacts[0] if contacts and isinstance(contacts[0], dict) else {}
-        user_phone = (
-            contact.get("wa_id")
-            or message.get("from")
-            or ""
-        )
+        user_phone = contact.get("wa_id") or message.get("from") or ""
         if not user_phone:
             return None
 
@@ -103,7 +99,9 @@ class Dialog360EventAdapter:
             # the application can match on the button text.
             button = message.get("button", {})
             text = button.get("text", "") if isinstance(button, dict) else ""
-            button_payload = button.get("payload", "") if isinstance(button, dict) else ""
+            button_payload = (
+                button.get("payload", "") if isinstance(button, dict) else ""
+            )
             if not text and not button_payload:
                 return None
             return BotEvent(
@@ -125,8 +123,14 @@ class Dialog360EventAdapter:
             # Button reply: interactive.type == "button_reply"
             if interactive.get("type") == "button_reply":
                 button_reply = interactive.get("button_reply", {})
-                button_id = button_reply.get("id", "") if isinstance(button_reply, dict) else ""
-                title = button_reply.get("title", "") if isinstance(button_reply, dict) else ""
+                button_id = (
+                    button_reply.get("id", "") if isinstance(button_reply, dict) else ""
+                )
+                title = (
+                    button_reply.get("title", "")
+                    if isinstance(button_reply, dict)
+                    else ""
+                )
                 if not button_id:
                     return None
                 return BotEvent(
@@ -141,8 +145,12 @@ class Dialog360EventAdapter:
             # List reply: interactive.type == "list_reply"
             if interactive.get("type") == "list_reply":
                 list_reply = interactive.get("list_reply", {})
-                list_id = list_reply.get("id", "") if isinstance(list_reply, dict) else ""
-                title = list_reply.get("title", "") if isinstance(list_reply, dict) else ""
+                list_id = (
+                    list_reply.get("id", "") if isinstance(list_reply, dict) else ""
+                )
+                title = (
+                    list_reply.get("title", "") if isinstance(list_reply, dict) else ""
+                )
                 if not list_id:
                     return None
                 return BotEvent(
@@ -154,7 +162,10 @@ class Dialog360EventAdapter:
                     timestamp=timestamp,
                 )
 
-            _logger.info("provider=dialog360 event=unknown interactive_type=%s", interactive.get("type"))
+            _logger.info(
+                "provider=dialog360 event=unknown interactive_type=%s",
+                interactive.get("type"),
+            )
             return None
 
         _logger.info("provider=dialog360 event=unknown message_type=%s", msg_type)

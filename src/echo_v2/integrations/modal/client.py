@@ -154,6 +154,6 @@ class ModalTranscriptionClient:
             await self._client.aclose()
 
     async def _backoff(self, attempt: int) -> None:
-        base = 0.5 * (2 ** attempt)
+        base = 0.5 * (2**attempt)
         jitter = random.uniform(0, base * 0.5)
         await asyncio.sleep(base + jitter)

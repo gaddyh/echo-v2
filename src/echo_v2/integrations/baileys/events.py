@@ -28,7 +28,9 @@ class BaileysConnectionStateEvent:
     state_version: int | None = None
 
     @classmethod
-    def from_payload(cls, payload: dict[str, Any], inbox_id: int) -> BaileysConnectionStateEvent:
+    def from_payload(
+        cls, payload: dict[str, Any], inbox_id: int
+    ) -> BaileysConnectionStateEvent:
         if payload.get("schema_version") != 1:
             raise ValueError("unsupported Baileys event schema version")
         if payload.get("event_type") != "connection_state":
@@ -96,7 +98,9 @@ class BaileysMessageEvent:
             raise ValueError("event has invalid direction") from exc
 
         source_raw = payload.get("source")
-        if source_raw is not None and source_raw not in {item.value for item in MessageSource if item}:
+        if source_raw is not None and source_raw not in {
+            item.value for item in MessageSource if item
+        }:
             raise ValueError("event has invalid source")
         source = MessageSource(source_raw) if source_raw is not None else None
 

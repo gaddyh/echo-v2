@@ -135,8 +135,12 @@ def _print_judge_report(
     total = len(results)
     judge_agree = sum(1 for r in results if _judge_agrees(r.judge_score))
     judge_errors = sum(1 for r in results if r.judge_error)
-    disagreements = [r for r in results if r.judge_score is not None and r.judge_score <= 0.25]
-    neutral = [r for r in results if r.judge_score is not None and 0.25 < r.judge_score < 0.75]
+    disagreements = [
+        r for r in results if r.judge_score is not None and r.judge_score <= 0.25
+    ]
+    neutral = [
+        r for r in results if r.judge_score is not None and 0.25 < r.judge_score < 0.75
+    ]
 
     print("\n" + "=" * 140)
     print(f"  Judge Evaluation Report — {label}")
@@ -170,8 +174,8 @@ def _print_judge_report(
         for r in rows:
             golden = _SHORT.get(r.case.expected, "?")
             score = f"{r.judge_score:.1f}" if r.judge_score is not None else "ERR"
-            desc = r.case.description[:col_widths[2]]
-            j_reason = (r.judge_explanation or r.judge_error or "")[:col_widths[4]]
+            desc = r.case.description[: col_widths[2]]
+            j_reason = (r.judge_explanation or r.judge_error or "")[: col_widths[4]]
             cells = [
                 f" {r.case.id:<{col_widths[0]}} ",
                 f" {golden:<{col_widths[1]}} ",
@@ -201,8 +205,12 @@ def _save_judge_run(
 
     total = len(results)
     judge_agree = sum(1 for r in results if _judge_agrees(r.judge_score))
-    disagreements = [r for r in results if r.judge_score is not None and r.judge_score <= 0.25]
-    neutral = [r for r in results if r.judge_score is not None and 0.25 < r.judge_score < 0.75]
+    disagreements = [
+        r for r in results if r.judge_score is not None and r.judge_score <= 0.25
+    ]
+    neutral = [
+        r for r in results if r.judge_score is not None and 0.25 < r.judge_score < 0.75
+    ]
 
     json_output = {
         "run_id": run_id,
@@ -227,9 +235,7 @@ def _save_judge_run(
                 "judge_error": r.judge_error,
                 "judge_agrees": _judge_agrees(r.judge_score),
                 "latency_ms": r.latency_ms,
-                "messages": [
-                    {"direction": d, "text": t} for d, t in r.case.messages
-                ],
+                "messages": [{"direction": d, "text": t} for d, t in r.case.messages],
             }
             for r in results
         ],
@@ -252,7 +258,9 @@ def _save_judge_run(
         f"- **Judge model:** `{judge_model}`",
         f"- **Timestamp:** {datetime.now(timezone.utc).isoformat()}",
         f"- **Total cases:** {total}",
-        f"- **Judge agreement:** {judge_agree}/{total} ({judge_agree/total:.1%})" if total else "- **Judge agreement:** N/A",
+        f"- **Judge agreement:** {judge_agree}/{total} ({judge_agree / total:.1%})"
+        if total
+        else "- **Judge agreement:** N/A",
         f"- **Disagreements:** {len(disagreements)}",
         f"- **Neutral:** {len(neutral)}",
         "",
@@ -331,13 +339,15 @@ async def _run_judge_suite(
             judge_explanation = ""
             judge_error = str(exc)
         latency_ms = (time.perf_counter() - t0) * 1000
-        results.append(JudgeCaseResult(
-            case=case,
-            judge_score=judge_score,
-            judge_explanation=judge_explanation,
-            judge_error=judge_error,
-            latency_ms=latency_ms,
-        ))
+        results.append(
+            JudgeCaseResult(
+                case=case,
+                judge_score=judge_score,
+                judge_explanation=judge_explanation,
+                judge_error=judge_error,
+                latency_ms=latency_ms,
+            )
+        )
 
     total = len(results)
     judge_agree = sum(1 for r in results if _judge_agrees(r.judge_score))
@@ -348,7 +358,9 @@ async def _run_judge_suite(
     judge_model = os.environ.get("JUDGE_MODEL_NAME", "gpt-5.4")
     run_id = _save_judge_run(label, judge_model, results)
     print(f"\n  Results saved: run_id={run_id}")
-    print(f"  → tests/evaluation/results/{run_id}_judge_{label.lower().replace(' ', '_')}/")
+    print(
+        f"  → tests/evaluation/results/{run_id}_judge_{label.lower().replace(' ', '_')}/"
+    )
 
     assert judge_agreement >= min_agreement, (
         f"{label} judge agreement {judge_agreement:.1%} below threshold {min_agreement:.1%}"

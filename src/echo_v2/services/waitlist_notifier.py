@@ -98,8 +98,13 @@ class Dialog360WaitlistNotifier:
         _logger.info(
             "waitlist: notifying owner %s about new signup %s (%s) "
             "[preference=%r children_count=%r children_ages=%r wtp=%r]",
-            self._owner_phone, name, phone,
-            preference, children_count, children_ages, willingness_to_pay,
+            self._owner_phone,
+            name,
+            phone,
+            preference,
+            children_count,
+            children_ages,
+            willingness_to_pay,
         )
         try:
             msg_id = await self._bot.send_text(self._owner_phone, text)
@@ -107,5 +112,6 @@ class Dialog360WaitlistNotifier:
         except Exception as exc:
             _logger.exception(
                 "waitlist: failed to notify owner %s (type=%s)",
-                self._owner_phone, type(exc).__name__,
+                self._owner_phone,
+                type(exc).__name__,
             )

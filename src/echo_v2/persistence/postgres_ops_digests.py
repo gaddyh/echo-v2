@@ -71,9 +71,7 @@ class PostgresOpsDigestRepository:
     async def latest(self) -> OpsDigest | None:
         async with self._session_factory() as session:
             rows = await session.execute(
-                select(OpsDigestRow)
-                .order_by(OpsDigestRow.received_at.desc())
-                .limit(1)
+                select(OpsDigestRow).order_by(OpsDigestRow.received_at.desc()).limit(1)
             )
             row = rows.scalars().first()
             return _to_domain(row) if row is not None else None

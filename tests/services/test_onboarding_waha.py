@@ -187,9 +187,7 @@ class MirroringSessionRepo:
         }
         return True
 
-    async def enqueue(
-        self, session_name: str, *, worker_id: str, action: str
-    ) -> bool:
+    async def enqueue(self, session_name: str, *, worker_id: str, action: str) -> bool:
         async with self._lock:
             return await self._enqueue_locked(session_name, action)
 

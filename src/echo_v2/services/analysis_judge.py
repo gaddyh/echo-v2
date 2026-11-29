@@ -174,7 +174,9 @@ class AnalysisJudge:
 
         run_tree = get_current_run_tree()
         run_id = str(run_tree.id) if run_tree is not None else None
-        run_start_time = run_tree.start_time.isoformat() if run_tree is not None else None
+        run_start_time = (
+            run_tree.start_time.isoformat() if run_tree is not None else None
+        )
 
         transcript = _build_transcript(conversation)
         user_msg = (
@@ -204,8 +206,10 @@ class AnalysisJudge:
                 error_type=type(exc).__name__,
             )
             return JudgeResult(
-                score=0.5, explanation=f"judge error: {exc}",
-                run_id=run_id, run_start_time=run_start_time,
+                score=0.5,
+                explanation=f"judge error: {exc}",
+                run_id=run_id,
+                run_start_time=run_start_time,
             )
 
         usage = getattr(response, "usage", None)

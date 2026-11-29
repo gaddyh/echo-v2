@@ -248,10 +248,7 @@ class ChatEventDispatcher:
                 await self._onboarding.handle_connection_established_by_id(
                     user_id,
                 )
-        elif (
-            event.status == ConnectionStatus.PAIRING_REQUIRED
-            and was_connected
-        ):
+        elif event.status == ConnectionStatus.PAIRING_REQUIRED and was_connected:
             await self._onboarding.handle_disconnect_notification(user_id)
 
 
@@ -357,7 +354,10 @@ def build_router(
         #   update atomically via state_webhook_repo (if wired), then
         #   onboarding-only dispatch.
         # - Status events: dedup via provider_webhook_events (store.claim).
-        if isinstance(event, ProviderConnectionStateChanged) and state_webhook_repo is not None:
+        if (
+            isinstance(event, ProviderConnectionStateChanged)
+            and state_webhook_repo is not None
+        ):
             result = await state_webhook_repo.claim_and_update_status(
                 event_id=event.event_id,
                 provider="green",

@@ -71,7 +71,9 @@ def test_suffix_from_mime_whitespace() -> None:
 
 
 @patch("echo_v2.services.transcription.httpx.AsyncClient")
-async def test_download_file_success(mock_client_cls: MagicMock, tmp_path: Path) -> None:
+async def test_download_file_success(
+    mock_client_cls: MagicMock, tmp_path: Path
+) -> None:
     """Successful download writes bytes to the target path."""
     mock_response = MagicMock()
     mock_response.status_code = 200

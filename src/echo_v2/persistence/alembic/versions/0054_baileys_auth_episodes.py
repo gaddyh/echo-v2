@@ -16,8 +16,14 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("whatsapp_connections", sa.Column("last_authenticated_at", sa.TIMESTAMP(timezone=True), nullable=True))
-    op.add_column("whatsapp_connections", sa.Column("auth_loss_episode_key", sa.Text(), nullable=True))
+    op.add_column(
+        "whatsapp_connections",
+        sa.Column("last_authenticated_at", sa.TIMESTAMP(timezone=True), nullable=True),
+    )
+    op.add_column(
+        "whatsapp_connections",
+        sa.Column("auth_loss_episode_key", sa.Text(), nullable=True),
+    )
     op.execute(
         """
         UPDATE whatsapp_connections c

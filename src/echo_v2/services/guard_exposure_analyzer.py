@@ -117,7 +117,9 @@ class ExposureAnalyzer:
         process_inputs=safe_guard_analysis_inputs,
         process_outputs=safe_guard_analysis_output,
     )
-    async def analyze_with_raw(self, conversation: SimpleConversation) -> ExposureAnalysisRun:
+    async def analyze_with_raw(
+        self, conversation: SimpleConversation
+    ) -> ExposureAnalysisRun:
         if not conversation.messages:
             return ExposureAnalysisRun(self._empty_assessment(conversation), "")
 
@@ -143,7 +145,9 @@ class ExposureAnalyzer:
                 message = response.choices[0].message
                 parsed = message.parsed
                 if not isinstance(parsed, ExposureLLMOutput):
-                    raise ExposureAnalysisError("Exposure LLM returned no parsed assessment")
+                    raise ExposureAnalysisError(
+                        "Exposure LLM returned no parsed assessment"
+                    )
                 assessment = _assessment_from_output(
                     parsed,
                     conversation=conversation,
@@ -184,7 +188,9 @@ class ExposureAnalyzer:
                     error_type=type(exc).__name__,
                 )
             except Exception as exc:  # noqa: BLE001 - provider failures are retried
-                last_error = ExposureAnalysisError(f"Exposure LLM request failed: {exc}")
+                last_error = ExposureAnalysisError(
+                    f"Exposure LLM request failed: {exc}"
+                )
                 await self._record_usage(
                     conversation=conversation,
                     usage=None,
@@ -290,15 +296,20 @@ def _assessment_from_output(
     unknown_ids = set(evidence_ids) - set(conversation.input_message_ids)
     if unknown_ids:
         raise ExposureAnalysisError(
-            "Exposure output cites unknown evidence message IDs: " + ", ".join(sorted(unknown_ids))
+            "Exposure output cites unknown evidence message IDs: "
+            + ", ".join(sorted(unknown_ids))
         )
     if output.significant_exposure is True:
         if output.category is None:
-            raise ExposureAnalysisError("A true Exposure output must include a category")
+            raise ExposureAnalysisError(
+                "A true Exposure output must include a category"
+            )
         if not evidence_ids:
             raise ExposureAnalysisError("A true Exposure output must cite evidence")
     elif output.category is not None or evidence_ids:
-        raise ExposureAnalysisError("False or unknown Exposure output cannot include category or evidence")
+        raise ExposureAnalysisError(
+            "False or unknown Exposure output cannot include category or evidence"
+        )
 
     significant_exposure = output.significant_exposure
     reason = output.reason
@@ -306,7 +317,9 @@ def _assessment_from_output(
     if conversation.incomplete_media_evidence and significant_exposure is False:
         significant_exposure = None
         reason = "incomplete_media_evidence_could_change_negative"
-        summary = "Available evidence is insufficient for a reliable exposure determination."
+        summary = (
+            "Available evidence is insufficient for a reliable exposure determination."
+        )
 
     return ExposureAssessment(
         significant_exposure=significant_exposure,

@@ -88,7 +88,9 @@ def load_guard_gold(path: Path = _DEFAULT_GOLD_PATH) -> GuardGoldSet:
         raise TypeError("Guard Gold fixture must contain source metadata")
     version = str(payload.get("version", ""))
     label = str(source.get("label", ""))
-    scenarios = tuple(_scenario(raw, index) for index, raw in enumerate(payload["scenarios"]))
+    scenarios = tuple(
+        _scenario(raw, index) for index, raw in enumerate(payload["scenarios"])
+    )
     if len({scenario.scenario_id for scenario in scenarios}) != len(scenarios):
         raise ValueError("Guard Gold scenario IDs must be unique")
     return GuardGoldSet(version=version, label=label, scenarios=scenarios)
@@ -99,7 +101,11 @@ def _scenario(raw: Any, scenario_index: int) -> GoldScenario:
         raise TypeError(f"Guard Gold scenario {scenario_index} must be an object")
     scenario_id = str(raw["id"])
     messages = tuple(
-        GuardMessage(id=str(message["id"]), sender=str(message["sender"]), text=str(message["text"]))
+        GuardMessage(
+            id=str(message["id"]),
+            sender=str(message["sender"]),
+            text=str(message["text"]),
+        )
         for message in raw.get("messages", [])
     )
     positions = {message.id: index for index, message in enumerate(messages)}
@@ -126,7 +132,9 @@ def _scenario(raw: Any, scenario_index: int) -> GoldScenario:
         analyzer = GoldAnalyzerExpectation(
             required_categories=_strings(analyzer_raw.get("required_categories", [])),
             required_signals=_strings(analyzer_raw.get("required_signals", [])),
-            required_signal_any_of=_strings(analyzer_raw.get("required_signal_any_of", [])),
+            required_signal_any_of=_strings(
+                analyzer_raw.get("required_signal_any_of", [])
+            ),
             forbidden_categories=_strings(analyzer_raw.get("forbidden_categories", [])),
             forbidden_signals=_strings(analyzer_raw.get("forbidden_signals", [])),
             required_evidence_message_ids=_strings(
@@ -136,24 +144,35 @@ def _scenario(raw: Any, scenario_index: int) -> GoldScenario:
         )
         ledger = GoldLedgerExpectation(
             required_active_categories=_strings(
-                ledger_raw.get("required_active_categories", cumulative.get("categories", []))
+                ledger_raw.get(
+                    "required_active_categories", cumulative.get("categories", [])
+                )
             ),
             required_active_signals=_strings(
                 ledger_raw.get("required_active_signals", cumulative.get("signals", []))
             ),
             required_evidence_message_ids=_strings(
-                ledger_raw.get("required_evidence_message_ids", cumulative.get("evidence_message_ids", []))
+                ledger_raw.get(
+                    "required_evidence_message_ids",
+                    cumulative.get("evidence_message_ids", []),
+                )
             ),
         )
         decision = str(
             raw_checkpoint.get(
                 "decision_expected",
-                expected.get("expected_decision", raw_checkpoint.get("target_decision", "none")),
+                expected.get(
+                    "expected_decision", raw_checkpoint.get("target_decision", "none")
+                ),
             )
         )
         alert = GoldAlertExpectation(
-            should_alert=bool(alert_raw.get("should_alert", raw_checkpoint.get("should_alert", False))),
-            event=bool(alert_raw.get("event", raw_checkpoint.get("alert_event", False))),
+            should_alert=bool(
+                alert_raw.get("should_alert", raw_checkpoint.get("should_alert", False))
+            ),
+            event=bool(
+                alert_raw.get("event", raw_checkpoint.get("alert_event", False))
+            ),
             kind=str(alert_raw.get("kind", raw_checkpoint.get("alert_kind", "none"))),
             reason=str(alert_raw.get("reason", raw_checkpoint.get("alert_reason", ""))),
         )

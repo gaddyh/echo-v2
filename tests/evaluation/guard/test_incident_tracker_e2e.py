@@ -85,7 +85,9 @@ class CapturingScheduling(ScheduledActionRepository):
         self.created: list[ScheduledAction] = []
         self._actions: dict[str, ScheduledAction] = {}
 
-    async def create_once(self, action: ScheduledAction) -> tuple[ScheduledAction, bool]:
+    async def create_once(
+        self, action: ScheduledAction
+    ) -> tuple[ScheduledAction, bool]:
         existing = self._actions.get(action.id)
         if existing is not None:
             return existing, False
@@ -98,7 +100,8 @@ class CapturingScheduling(ScheduledActionRepository):
 
     async def list_pending(self, user_id: str) -> list[ScheduledAction]:
         return [
-            a for a in self._actions.values()
+            a
+            for a in self._actions.values()
             if a.user_id == user_id and a.status is ScheduledActionStatus.PENDING
         ]
 
@@ -390,7 +393,9 @@ async def test_e2e_no_assessment_no_incident(
     print(f"Analyzer result: parent_should_know={assessment.parent_should_know}")
 
     if assessment.parent_should_know is True:
-        pytest.skip("Analyzer returned YES for a benign conversation — skipping NO test")
+        pytest.skip(
+            "Analyzer returned YES for a benign conversation — skipping NO test"
+        )
 
     status, _assessment_id, tracker_result = await _commit_and_track(
         assessment=assessment,
@@ -749,7 +754,9 @@ async def test_e2e_closed_incident_recurrence(
 
     # The matcher should recognize this as related to the closed incident.
     # The tracker creates a new linked incident (recurrence) and schedules an alert.
-    assert result in ("recurrence_scheduled", "scheduled", "suppressed"), f"Unexpected result: {result}"
+    assert result in ("recurrence_scheduled", "scheduled", "suppressed"), (
+        f"Unexpected result: {result}"
+    )
 
     # If scheduled, we have a new alert
     if result in ("recurrence_scheduled", "scheduled"):

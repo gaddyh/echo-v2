@@ -258,10 +258,12 @@ async def test_overview_returns_aggregated_data() -> None:
     sessions = InMemoryWaitingListSessionRepository()
     tokens = WaitingListTokenService(sessions)
     session_id, _ = await tokens.issue(user_id="admin")
-    reporting = FakeReportingService(rows=[
-        _stats(child="child-1", d=_TWO_DAYS_AGO, msgs=10),
-        _stats(child="child-1", d=_YESTERDAY, msgs=20, status="attention"),
-    ])
+    reporting = FakeReportingService(
+        rows=[
+            _stats(child="child-1", d=_TWO_DAYS_AGO, msgs=10),
+            _stats(child="child-1", d=_YESTERDAY, msgs=20, status="attention"),
+        ]
+    )
     cost = CostAnalyticsService(usage_repo=FakeUsageRepo())
     async with _client(reporting, cost, tokens, {"admin"}) as client:
         r = await client.get(
@@ -280,9 +282,11 @@ async def test_children_table_returns_rows() -> None:
     sessions = InMemoryWaitingListSessionRepository()
     tokens = WaitingListTokenService(sessions)
     session_id, _ = await tokens.issue(user_id="admin")
-    reporting = FakeReportingService(rows=[
-        _stats(child="child-1", d=_YESTERDAY, msgs=15),
-    ])
+    reporting = FakeReportingService(
+        rows=[
+            _stats(child="child-1", d=_YESTERDAY, msgs=15),
+        ]
+    )
     cost = CostAnalyticsService(usage_repo=FakeUsageRepo())
     async with _client(reporting, cost, tokens, {"admin"}) as client:
         r = await client.get(
@@ -300,11 +304,13 @@ async def test_daily_series_aggregates_by_date() -> None:
     sessions = InMemoryWaitingListSessionRepository()
     tokens = WaitingListTokenService(sessions)
     session_id, _ = await tokens.issue(user_id="admin")
-    reporting = FakeReportingService(rows=[
-        _stats(child="child-1", d=_TWO_DAYS_AGO, msgs=10),
-        _stats(child="child-2", d=_TWO_DAYS_AGO, msgs=5),
-        _stats(child="child-1", d=_YESTERDAY, msgs=20),
-    ])
+    reporting = FakeReportingService(
+        rows=[
+            _stats(child="child-1", d=_TWO_DAYS_AGO, msgs=10),
+            _stats(child="child-2", d=_TWO_DAYS_AGO, msgs=5),
+            _stats(child="child-1", d=_YESTERDAY, msgs=20),
+        ]
+    )
     cost = CostAnalyticsService(usage_repo=FakeUsageRepo())
     async with _client(reporting, cost, tokens, {"admin"}) as client:
         r = await client.get(
@@ -323,8 +329,12 @@ async def test_costs_breakdown_by_model() -> None:
     tokens = WaitingListTokenService(sessions)
     session_id, _ = await tokens.issue(user_id="admin")
     events = [
-        _usage_event(operation="guard_security", model="gpt-5.6-luna", cost="0.02", idx=1),
-        _usage_event(operation="guard_exposure", model="gpt-5.6-luna", cost="0.01", idx=2),
+        _usage_event(
+            operation="guard_security", model="gpt-5.6-luna", cost="0.02", idx=1
+        ),
+        _usage_event(
+            operation="guard_exposure", model="gpt-5.6-luna", cost="0.01", idx=2
+        ),
         _usage_event(operation="media_image", model="gpt-4o", cost="0.005", idx=3),
     ]
     cost = CostAnalyticsService(usage_repo=FakeUsageRepo(events=events))
@@ -370,7 +380,9 @@ async def test_tier_usage_returns_pools() -> None:
     tokens = WaitingListTokenService(sessions)
     session_id, _ = await tokens.issue(user_id="admin")
     events = [
-        _usage_event(operation="guard_security", model="gpt-5.6-luna", cost="0.02", idx=1),
+        _usage_event(
+            operation="guard_security", model="gpt-5.6-luna", cost="0.02", idx=1
+        ),
         _usage_event(operation="analysis_judge", model="gpt-5.4", cost="0.01", idx=2),
     ]
     cost = CostAnalyticsService(usage_repo=FakeUsageRepo(events=events))
@@ -423,8 +435,12 @@ async def test_non_admin_user_rejected() -> None:
 async def test_cost_service_aggregates_events() -> None:
     """Direct unit test for CostAnalyticsService."""
     events = [
-        _usage_event(operation="guard_security", model="gpt-5.6-luna", cost="0.02", idx=1),
-        _usage_event(operation="media_audio", model="whisper", cost="0.01", child=None, idx=2),
+        _usage_event(
+            operation="guard_security", model="gpt-5.6-luna", cost="0.02", idx=1
+        ),
+        _usage_event(
+            operation="media_audio", model="whisper", cost="0.01", child=None, idx=2
+        ),
     ]
     service = CostAnalyticsService(usage_repo=FakeUsageRepo(events=events))
     result = await service.costs(
@@ -495,16 +511,19 @@ async def test_cost_service_empty_events() -> None:
 
 async def test_reporting_service_children_table_from_repo() -> None:
     """Direct unit test for GuardReportingService.children_table."""
-    repo = FakeDailyStatsRepo(rows=[
-        _stats(child="child-1", d=_TWO_DAYS_AGO, msgs=10),
-        _stats(child="child-2", d=_YESTERDAY, msgs=20, status="attention"),
-    ])
+    repo = FakeDailyStatsRepo(
+        rows=[
+            _stats(child="child-1", d=_TWO_DAYS_AGO, msgs=10),
+            _stats(child="child-2", d=_YESTERDAY, msgs=20, status="attention"),
+        ]
+    )
 
     class NullSessionFactory:
         async def __call__(self) -> None:
             pass
 
     from echo_v2.services.reporting.guard_reporting_service import GuardReportingService
+
     service = GuardReportingService(
         session_factory=NullSessionFactory(),  # type: ignore[arg-type]
         daily_stats_repo=repo,  # type: ignore[arg-type]
@@ -523,17 +542,20 @@ async def test_reporting_service_children_table_from_repo() -> None:
 
 async def test_reporting_service_daily_series_from_repo() -> None:
     """Direct unit test for GuardReportingService.daily_series."""
-    repo = FakeDailyStatsRepo(rows=[
-        _stats(child="child-1", d=_TWO_DAYS_AGO, msgs=10),
-        _stats(child="child-2", d=_TWO_DAYS_AGO, msgs=5),
-        _stats(child="child-1", d=_YESTERDAY, msgs=20),
-    ])
+    repo = FakeDailyStatsRepo(
+        rows=[
+            _stats(child="child-1", d=_TWO_DAYS_AGO, msgs=10),
+            _stats(child="child-2", d=_TWO_DAYS_AGO, msgs=5),
+            _stats(child="child-1", d=_YESTERDAY, msgs=20),
+        ]
+    )
 
     class NullSessionFactory:
         async def __call__(self) -> None:
             pass
 
     from echo_v2.services.reporting.guard_reporting_service import GuardReportingService
+
     service = GuardReportingService(
         session_factory=NullSessionFactory(),  # type: ignore[arg-type]
         daily_stats_repo=repo,  # type: ignore[arg-type]
@@ -558,6 +580,7 @@ async def test_reporting_service_overview_empty() -> None:
             pass
 
     from echo_v2.services.reporting.guard_reporting_service import GuardReportingService
+
     service = GuardReportingService(
         session_factory=NullSessionFactory(),  # type: ignore[arg-type]
         daily_stats_repo=repo,  # type: ignore[arg-type]
@@ -573,10 +596,12 @@ async def test_reporting_service_overview_empty() -> None:
 
 async def test_reporting_service_overview_from_repo() -> None:
     """Direct unit test for GuardReportingService.overview using fake repo."""
-    repo = FakeDailyStatsRepo(rows=[
-        _stats(child="child-1", d=_TWO_DAYS_AGO, msgs=10),
-        _stats(child="child-1", d=_YESTERDAY, msgs=20, status="attention"),
-    ])
+    repo = FakeDailyStatsRepo(
+        rows=[
+            _stats(child="child-1", d=_TWO_DAYS_AGO, msgs=10),
+            _stats(child="child-1", d=_YESTERDAY, msgs=20, status="attention"),
+        ]
+    )
 
     class NullSessionFactory:
         async def __call__(self) -> None:

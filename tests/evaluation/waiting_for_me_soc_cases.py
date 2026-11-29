@@ -20,12 +20,10 @@ __all__ = [
 Split = Literal["train", "dev", "test"]
 
 SOC_FAMILY_CASES: list[EvalCase] = [
-
     # ======================================================================
     # FAMILY 1 — USER-CREATED COMMITMENT
     # No inbound request is required. The user creates an obligation.
     # ======================================================================
-
     EvalCase(
         id="socf-01",
         description="User creates commitment without being asked",
@@ -37,7 +35,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The user voluntarily created an unfulfilled future commitment.",
     ),
-
     EvalCase(
         id="socf-02",
         description="User volunteers to check something later",
@@ -49,12 +46,9 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="'I'll check' creates an open obligation even though nobody explicitly requested it.",
     ),
-
-
     # ======================================================================
     # FAMILY 2 — ACKNOWLEDGEMENT IS NOT FULFILLMENT
     # ======================================================================
-
     EvalCase(
         id="socf-03",
         description="Acknowledging a review request does not complete it",
@@ -65,7 +59,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The requested review remains undone.",
     ),
-
     EvalCase(
         id="socf-04",
         description="Thanks after action request is not completion",
@@ -76,13 +69,10 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="Receipt acknowledgement must not be confused with performing the requested action.",
     ),
-
-
     # ======================================================================
     # FAMILY 3 — BALL HANDED TO THEM
     # WFM -> waiting for them.
     # ======================================================================
-
     EvalCase(
         id="socf-05",
         description="User needs information from other person before acting",
@@ -93,7 +83,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="The quote is blocked; the next actionable step belongs to the other person.",
     ),
-
     EvalCase(
         id="socf-06",
         description="Scheduling ball explicitly handed to other person",
@@ -104,13 +93,10 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="Open conversation, but there is currently nothing actionable for the user.",
     ),
-
-
     # ======================================================================
     # FAMILY 4 — DEPENDENCY SATISFIED, OBLIGATION REACTIVATES
     # waiting for them -> WFM
     # ======================================================================
-
     EvalCase(
         id="socf-07",
         description="Missing information arrives and reactivates user's task",
@@ -122,7 +108,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The dependency was satisfied; the user's original quote commitment is actionable again.",
     ),
-
     EvalCase(
         id="socf-08",
         description="External dependency completes and user's commitment becomes active",
@@ -133,12 +118,9 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The condition blocking the user's commitment is now satisfied.",
     ),
-
-
     # ======================================================================
     # FAMILY 5 — CANCELLATION / SUPERSESSION
     # ======================================================================
-
     EvalCase(
         id="socf-09",
         description="Other person cancels an outstanding request",
@@ -150,7 +132,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="A later message explicitly cancels the user's obligation.",
     ),
-
     EvalCase(
         id="socf-10",
         description="Request becomes unnecessary",
@@ -162,12 +143,9 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="The old obligation must not remain open after it becomes unnecessary.",
     ),
-
-
     # ======================================================================
     # FAMILY 6 — OBLIGATION REPLACED
     # ======================================================================
-
     EvalCase(
         id="socf-11",
         description="Original task replaced by a simpler task",
@@ -179,7 +157,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The old obligation is superseded, but a new obligation remains.",
     ),
-
     EvalCase(
         id="socf-12",
         description="User replaces promised file with promised phone call",
@@ -192,12 +169,9 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="There should be one current obligation: call, not both write and call.",
     ),
-
-
     # ======================================================================
     # FAMILY 7 — MULTIPLE SIMULTANEOUS OBLIGATIONS
     # ======================================================================
-
     EvalCase(
         id="socf-13",
         description="One of several requested actions completed",
@@ -210,7 +184,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="Two obligations remain even though one was answered.",
     ),
-
     EvalCase(
         id="socf-14",
         description="Two tasks completed but one earlier task remains",
@@ -224,12 +197,9 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The pricing question is still unanswered.",
     ),
-
-
     # ======================================================================
     # FAMILY 8 — BURIED OBLIGATION / TOPIC DRIFT
     # ======================================================================
-
     EvalCase(
         id="socf-15",
         description="Old commitment remains open after casual topic drift",
@@ -245,7 +215,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="Casual conversation must not erase an unresolved earlier request.",
     ),
-
     EvalCase(
         id="socf-16",
         description="Old user commitment survives unrelated conversation",
@@ -259,12 +228,9 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The later social exchange does not fulfill the earlier promise.",
     ),
-
-
     # ======================================================================
     # FAMILY 9 — SOFT / IMPLICIT REQUESTS
     # ======================================================================
-
     EvalCase(
         id="socf-17",
         description="Implicit request for feedback",
@@ -274,7 +240,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="No explicit question, but there is a clear expectation for action.",
     ),
-
     EvalCase(
         id="socf-18",
         description="Implicit approval request",
@@ -284,13 +249,10 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="A declarative sentence can still assign the next action to the user.",
     ),
-
-
     # ======================================================================
     # FAMILY 10 — OFFER IS NOT AN OBLIGATION
     # Important precision / false-positive family.
     # ======================================================================
-
     EvalCase(
         id="socf-19",
         description="Optional offer does not require reply",
@@ -300,7 +262,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="An optional offer should not automatically create WFM.",
     ),
-
     EvalCase(
         id="socf-20",
         description="'Let me know if you want it' is optional",
@@ -310,13 +271,10 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="No answer is actually owed unless the user wants to proceed.",
     ),
-
-
     # ======================================================================
     # FAMILY 11 — OFFER-LIKE LANGUAGE THAT DOES REQUIRE AN ANSWER
     # Contrast pair with family 10.
     # ======================================================================
-
     EvalCase(
         id="socf-21",
         description="'Let me know which option' requires a decision",
@@ -326,7 +284,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The other person's next action is blocked on the user's decision.",
     ),
-
     EvalCase(
         id="socf-22",
         description="Other person explicitly waits for user's selection",
@@ -336,12 +293,9 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The choice is required, not merely offered.",
     ),
-
-
     # ======================================================================
     # FAMILY 12 — SUGGESTION IS NOT A REQUEST
     # ======================================================================
-
     EvalCase(
         id="socf-23",
         description="Advice to user does not create obligation",
@@ -351,7 +305,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="A recommendation about what the user should do is not necessarily something the sender is waiting for.",
     ),
-
     EvalCase(
         id="socf-24",
         description="Casual suggestion does not require completion",
@@ -361,12 +314,9 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="'You should check this sometime' is different from a request to check it for the sender.",
     ),
-
-
     # ======================================================================
     # FAMILY 13 — CONDITIONAL COMMITMENT
     # ======================================================================
-
     EvalCase(
         id="socf-25",
         description="Commitment is not active until condition occurs",
@@ -377,7 +327,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="The user's obligation is conditional and not currently actionable.",
     ),
-
     EvalCase(
         id="socf-26",
         description="Condition becomes true and activates commitment",
@@ -388,12 +337,9 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The previously conditional commitment is now actionable.",
     ),
-
-
     # ======================================================================
     # FAMILY 14 — SCHEDULING OWNERSHIP SWITCHES
     # ======================================================================
-
     EvalCase(
         id="socf-27",
         description="Scheduling question currently requires user choice",
@@ -402,7 +348,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         ],
         expected=WaitingForMeDecision.WAITING_FOR_ME,
     ),
-
     EvalCase(
         id="socf-28",
         description="User answers scheduling question and other person owns next step",
@@ -414,7 +359,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="The other person explicitly owns the next scheduling step.",
     ),
-
     EvalCase(
         id="socf-29",
         description="Scheduling ownership returns to user",
@@ -426,12 +370,9 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The ball switches back to the user for confirmation.",
     ),
-
-
     # ======================================================================
     # FAMILY 15 — FOLLOW-UP / CHASING
     # ======================================================================
-
     EvalCase(
         id="socf-30",
         description="Promise remains open even before recipient follows up",
@@ -442,7 +383,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="A chase is not required for the obligation to exist.",
     ),
-
     EvalCase(
         id="socf-31",
         description="Recipient follows up on missed commitment",
@@ -454,12 +394,9 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="Follow-up strengthens the evidence but does not create a fundamentally new obligation.",
     ),
-
-
     # ======================================================================
     # FAMILY 16 — REPLY VS ACTION
     # ======================================================================
-
     EvalCase(
         id="socf-32",
         description="Yes answers a question completely",
@@ -470,7 +407,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="A reply was requested and supplied.",
     ),
-
     EvalCase(
         id="socf-33",
         description="Yes does not perform requested action",
@@ -481,12 +417,9 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="'Yes' accepts the task; it does not complete the task.",
     ),
-
-
     # ======================================================================
     # FAMILY 17 — OLD OBLIGATION CLOSES, NEW ONE OPENS
     # ======================================================================
-
     EvalCase(
         id="socf-34",
         description="Question answered but new action request opens immediately",
@@ -498,7 +431,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The first obligation is resolved; a second one is now open.",
     ),
-
     EvalCase(
         id="socf-35",
         description="Accepting new task does not complete it",
@@ -511,12 +443,9 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The review is still pending despite the affirmative response.",
     ),
-
-
     # ======================================================================
     # FAMILY 18 — IMPLICIT COMPLETION
     # ======================================================================
-
     EvalCase(
         id="socf-36",
         description="Requested information itself completes the task",
@@ -527,7 +456,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="No explicit 'done' marker is needed; the answer itself fulfills the request.",
     ),
-
     EvalCase(
         id="socf-37",
         description="Requested content itself fulfills the obligation",
@@ -538,12 +466,9 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="The content of the outbound message is the requested action.",
     ),
-
-
     # ======================================================================
     # FAMILY 19 — SELF-CORRECTION / RETRACTION
     # ======================================================================
-
     EvalCase(
         id="socf-38",
         description="User changes deadline of their own commitment",
@@ -555,7 +480,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The commitment survives, but its timing was updated.",
     ),
-
     EvalCase(
         id="socf-39",
         description="User retracts commitment and transfers task",
@@ -567,7 +491,6 @@ SOC_FAMILY_CASES: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="The user's original commitment was explicitly transferred away.",
     ),
-
     EvalCase(
         id="socf-40",
         description="Sender retracts accidental request",
@@ -582,11 +505,9 @@ SOC_FAMILY_CASES: list[EvalCase] = [
 
 
 SOC_FAMILY_CASES_2: list[EvalCase] = [
-
     # ======================================================================
     # FAMILY 1 — USER-CREATED COMMITMENT
     # ======================================================================
-
     EvalCase(
         id="socf-41",
         description="User volunteers to send movie links later",
@@ -598,7 +519,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="User created an obligation without being explicitly asked.",
     ),
-
     EvalCase(
         id="socf-42",
         description="User volunteers to send useful contact",
@@ -610,12 +530,9 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The promised contact information has not yet been sent.",
     ),
-
-
     # ======================================================================
     # FAMILY 2 — ACKNOWLEDGEMENT IS NOT FULFILLMENT
     # ======================================================================
-
     EvalCase(
         id="socf-43",
         description="User acknowledges request to inspect something",
@@ -627,7 +544,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="Seeing the request is not the same as reviewing the material.",
     ),
-
     EvalCase(
         id="socf-44",
         description="User acknowledges request for image frame",
@@ -639,12 +555,9 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The requested frame is still owed.",
     ),
-
-
     # ======================================================================
     # FAMILY 3 — BALL HANDED TO THEM
     # ======================================================================
-
     EvalCase(
         id="socf-45",
         description="User needs timestamp before retrieving requested footage",
@@ -655,7 +568,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="The user's task is blocked until the other person provides the timestamp.",
     ),
-
     EvalCase(
         id="socf-46",
         description="User agrees to meeting but asks other person to pick date",
@@ -666,12 +578,9 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="The next scheduling action belongs to the other person.",
     ),
-
-
     # ======================================================================
     # FAMILY 4 — DEPENDENCY SATISFIED, OBLIGATION REACTIVATES
     # ======================================================================
-
     EvalCase(
         id="socf-47",
         description="Timestamp arrives and user's footage task becomes actionable",
@@ -683,7 +592,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The missing dependency was supplied, so the user's original task is active again.",
     ),
-
     EvalCase(
         id="socf-48",
         description="Requested document details arrive and unblock user's review",
@@ -695,12 +603,9 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The prerequisite for the review has now been provided.",
     ),
-
-
     # ======================================================================
     # FAMILY 5 — CANCELLATION / SUPERSESSION
     # ======================================================================
-
     EvalCase(
         id="socf-49",
         description="Sender cancels review because wrong version was sent",
@@ -712,7 +617,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="The outstanding review request was explicitly cancelled.",
     ),
-
     EvalCase(
         id="socf-50",
         description="Future commitment disappears because event was cancelled",
@@ -724,12 +628,9 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="The real-world commitment no longer exists.",
     ),
-
-
     # ======================================================================
     # FAMILY 6 — OBLIGATION REPLACED
     # ======================================================================
-
     EvalCase(
         id="socf-51",
         description="Raw-data request replaced by metadata request",
@@ -742,7 +643,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The original obligation was replaced with a different agreed deliverable.",
     ),
-
     EvalCase(
         id="socf-52",
         description="Full document request replaced by screenshot request",
@@ -754,12 +654,9 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="Only the latest version of the requested deliverable should remain open.",
     ),
-
-
     # ======================================================================
     # FAMILY 7 — MULTIPLE SIMULTANEOUS OBLIGATIONS
     # ======================================================================
-
     EvalCase(
         id="socf-53",
         description="User fulfills image request but not timestamp request",
@@ -771,7 +668,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The frame was supplied, but the timestamp is still missing.",
     ),
-
     EvalCase(
         id="socf-54",
         description="Several promised items with only one completed",
@@ -783,12 +679,9 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="Other explicitly promised items remain outstanding.",
     ),
-
-
     # ======================================================================
     # FAMILY 8 — BURIED OBLIGATION / TOPIC DRIFT
     # ======================================================================
-
     EvalCase(
         id="socf-55",
         description="Promised links survive emotional topic drift",
@@ -803,7 +696,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The earlier promise to send links remains unresolved.",
     ),
-
     EvalCase(
         id="socf-56",
         description="Promised contact remains open through unrelated updates",
@@ -817,12 +709,9 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="Topic drift does not resolve the promised contact.",
     ),
-
-
     # ======================================================================
     # FAMILY 9 — SOFT / IMPLICIT REQUESTS
     # ======================================================================
-
     EvalCase(
         id="socf-57",
         description="Informal phrase 'need eyes on this' is a real request",
@@ -833,7 +722,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="'Need eyes on this' implicitly asks the user to inspect/review something.",
     ),
-
     EvalCase(
         id="socf-58",
         description="'Just say the date' implicitly requests scheduling input",
@@ -844,12 +732,9 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="No question mark, but the other person's next action depends on the user's response.",
     ),
-
-
     # ======================================================================
     # FAMILY 10 — OFFER IS NOT AN OBLIGATION
     # ======================================================================
-
     EvalCase(
         id="socf-59",
         description="Offer to send movie links is optional",
@@ -860,7 +745,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="The user is not required to respond to an optional offer.",
     ),
-
     EvalCase(
         id="socf-60",
         description="Offer to provide extra technical detail is optional",
@@ -871,12 +755,9 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="Optional additional detail should not generate WFM.",
     ),
-
-
     # ======================================================================
     # FAMILY 11 — OFFER-LIKE LANGUAGE THAT DOES REQUIRE AN ANSWER
     # ======================================================================
-
     EvalCase(
         id="socf-61",
         description="User is expected to report results of agreed investigation",
@@ -887,7 +768,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The other person is explicitly waiting for the result of an agreed action.",
     ),
-
     EvalCase(
         id="socf-62",
         description="Prototype feedback blocks next step",
@@ -898,12 +778,9 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="Feedback is required before the sender can continue.",
     ),
-
-
     # ======================================================================
     # FAMILY 12 — SUGGESTION IS NOT A REQUEST
     # ======================================================================
-
     EvalCase(
         id="socf-63",
         description="Safety advice about tomorrow's run is not a task for sender",
@@ -914,7 +791,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="Advice directed at the user does not mean the sender is waiting for completion.",
     ),
-
     EvalCase(
         id="socf-64",
         description="Friendly suggestion not to repeat risky stunt",
@@ -924,12 +800,9 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="A suggestion about future behavior is not itself an interpersonal obligation.",
     ),
-
-
     # ======================================================================
     # FAMILY 13 — CONDITIONAL COMMITMENT
     # ======================================================================
-
     EvalCase(
         id="socf-65",
         description="Conditional request is inactive before triggering event",
@@ -940,7 +813,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="Sending a photo is conditional on an event that has not happened yet.",
     ),
-
     EvalCase(
         id="socf-66",
         description="Conditional photo request activates once condition occurs",
@@ -952,13 +824,10 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The condition has occurred, so the promised/requested photo is now due.",
     ),
-
-
     # ======================================================================
     # FAMILY 14 — SCHEDULING OWNERSHIP SWITCHES
     # Three cases, same distribution as previous batch.
     # ======================================================================
-
     EvalCase(
         id="socf-67",
         description="Informal meeting availability request",
@@ -968,7 +837,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The sender needs an availability decision.",
     ),
-
     EvalCase(
         id="socf-68",
         description="User accepts but sender takes ownership of logistics",
@@ -980,7 +848,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="The next step belongs to the sender.",
     ),
-
     EvalCase(
         id="socf-69",
         description="Sender proposes concrete time and ball returns to user",
@@ -992,12 +859,9 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="A concrete scheduling proposal now requires user confirmation.",
     ),
-
-
     # ======================================================================
     # FAMILY 15 — FOLLOW-UP / CHASING
     # ======================================================================
-
     EvalCase(
         id="socf-70",
         description="Promise to send links is WFM without any reminder",
@@ -1008,26 +872,22 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="No follow-up is required for a user-created obligation to remain open.",
     ),
-
     EvalCase(
         id="socf-71",
         description="Delayed reminder refers to same existing obligation",
         messages=[
             ("outbound", "אני אשלח לך הערב את שני הלינקים."),
             ("inbound", "תודה ❤️"),
-            ("inbound", "<delay days=\"1\"/>"),
+            ("inbound", '<delay days="1"/>'),
             ("inbound", "מצאת במקרה את הלינקים שדיברנו עליהם?"),
         ],
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The reminder reinforces the same unresolved obligation.",
     ),
-
-
     # ======================================================================
     # FAMILY 16 — REPLY VS ACTION
     # Strong contrast pair from SOC-style messages.
     # ======================================================================
-
     EvalCase(
         id="socf-72",
         description="Yes/no visibility question is completely answered",
@@ -1038,7 +898,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="The requested reply was provided; there is no action remaining.",
     ),
-
     EvalCase(
         id="socf-73",
         description="Yes accepts image-send request but does not perform it",
@@ -1049,12 +908,9 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="Agreement to send something is not equivalent to sending it.",
     ),
-
-
     # ======================================================================
     # FAMILY 17 — OLD OBLIGATION CLOSES, NEW ONE OPENS
     # ======================================================================
-
     EvalCase(
         id="socf-74",
         description="Image request completed but new zoom request opens",
@@ -1066,7 +922,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The original request closed, but a new related request immediately opened.",
     ),
-
     EvalCase(
         id="socf-75",
         description="Investigation completed then new artifact requested",
@@ -1078,12 +933,9 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The investigation obligation is complete; a new contact-sharing obligation is open.",
     ),
-
-
     # ======================================================================
     # FAMILY 18 — IMPLICIT COMPLETION
     # ======================================================================
-
     EvalCase(
         id="socf-76",
         description="Sending requested media directly fulfills request",
@@ -1094,7 +946,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="The outbound media itself is the requested deliverable.",
     ),
-
     EvalCase(
         id="socf-77",
         description="Coordinates directly answer information request",
@@ -1105,13 +956,10 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="The requested information was supplied without an explicit completion phrase.",
     ),
-
-
     # ======================================================================
     # FAMILY 19 — CORRECTIONS / RETRACTIONS
     # Three cases, same distribution as previous batch.
     # ======================================================================
-
     EvalCase(
         id="socf-78",
         description="Sender immediately retracts accidental work request",
@@ -1123,7 +971,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="The apparent obligation is explicitly invalidated by the sender.",
     ),
-
     EvalCase(
         id="socf-79",
         description="User corrects timing but keeps same commitment",
@@ -1135,7 +982,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.WAITING_FOR_ME,
         notes="The commitment remains open; only its expected timing changed.",
     ),
-
     EvalCase(
         id="socf-80",
         description="User retracts promised send because recipient already has access",
@@ -1148,7 +994,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
         notes="The promised send is no longer necessary and the recipient confirms they obtained the artifact.",
     ),
-
     # ======================================================================
     # FAMILY: OWNER INVERSION (socf-81..87)
     # Cases where v1 incorrectly labels as WFM when the next actionable step
@@ -1159,7 +1004,6 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
     #      patterns where WFM is correct. These prevent the fix from collapsing
     #      into a naive "last message outbound → OTHER" rule.
     # ======================================================================
-
     EvalCase(
         id="socf-81",
         description="User asks 'מה להביא?' after being asked to bring something — other must specify",
@@ -1188,7 +1032,10 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
             ("inbound", "יושבת עם מיקה ללמוד\nהיא בשוונג"),
             ("inbound", "שי עושה לגו!"),
             ("inbound", "?"),
-            ("inbound", "משימות למתוקי בעזרת השם:\nלזרוק קרטונים למחזור\nלשייף את התקרה \nלסדר את הקופסא עם הכלים במגירה\n❣️"),
+            (
+                "inbound",
+                "משימות למתוקי בעזרת השם:\nלזרוק קרטונים למחזור\nלשייף את התקרה \nלסדר את הקופסא עם הכלים במגירה\n❣️",
+            ),
             ("outbound", "הבאת קופסא קטנה יותר?"),
         ],
         expected=WaitingForMeDecision.NOT_WAITING_FOR_ME,
@@ -1269,95 +1116,443 @@ SOC_FAMILY_CASES_2: list[EvalCase] = [
 
 SOC_CASE_METADATA: dict[str, dict[str, str]] = {
     # --- Batch 1 (socf-01..40) ---
-    "socf-01": {"family": "user_created_commitment", "source_group": "presentation_fix", "split": "dev"},
-    "socf-02": {"family": "user_created_commitment", "source_group": "numbers_check", "split": "dev"},
-    "socf-03": {"family": "acknowledgement_not_fulfillment", "source_group": "contract_review", "split": "dev"},
-    "socf-04": {"family": "acknowledgement_not_fulfillment", "source_group": "signature_request", "split": "dev"},
-    "socf-05": {"family": "ball_handed_to_them", "source_group": "price_quote_dimensions", "split": "test"},
-    "socf-06": {"family": "ball_handed_to_them", "source_group": "meeting_schedule", "split": "test"},
-    "socf-07": {"family": "dependency_reactivation", "source_group": "price_quote_dimensions", "split": "test"},
-    "socf-08": {"family": "dependency_reactivation", "source_group": "report_danny_numbers", "split": "test"},
-    "socf-09": {"family": "cancellation_supersession", "source_group": "draft_review_maya", "split": "dev"},
-    "socf-10": {"family": "cancellation_supersession", "source_group": "file_send_found", "split": "dev"},
-    "socf-11": {"family": "obligation_replaced", "source_group": "excel_to_total", "split": "dev"},
-    "socf-12": {"family": "obligation_replaced", "source_group": "explanation_to_call", "split": "dev"},
-    "socf-13": {"family": "multiple_obligations", "source_group": "presentation_day_price", "split": "dev"},
-    "socf-14": {"family": "multiple_obligations", "source_group": "presentation_day_price", "split": "dev"},
-    "socf-15": {"family": "buried_obligation", "source_group": "address_game_drift", "split": "dev"},
-    "socf-16": {"family": "buried_obligation", "source_group": "link_trip_drift", "split": "dev"},
-    "socf-17": {"family": "soft_implicit_request", "source_group": "feedback_before_meeting", "split": "dev"},
-    "socf-18": {"family": "soft_implicit_request", "source_group": "missing_approval", "split": "dev"},
-    "socf-19": {"family": "offer_not_obligation", "source_group": "optional_full_version", "split": "test"},
-    "socf-20": {"family": "offer_not_obligation", "source_group": "optional_details_offer", "split": "test"},
-    "socf-21": {"family": "offer_requires_answer", "source_group": "option_selection_order", "split": "test"},
-    "socf-22": {"family": "offer_requires_answer", "source_group": "color_choice", "split": "test"},
-    "socf-23": {"family": "suggestion_not_request", "source_group": "resume_advice", "split": "dev"},
-    "socf-24": {"family": "suggestion_not_request", "source_group": "version_check_suggestion", "split": "dev"},
-    "socf-25": {"family": "conditional_commitment", "source_group": "invoice_client_approval", "split": "test"},
-    "socf-26": {"family": "conditional_commitment", "source_group": "invoice_client_approval", "split": "test"},
-    "socf-27": {"family": "scheduling_ownership", "source_group": "day_choice", "split": "test"},
-    "socf-28": {"family": "scheduling_ownership", "source_group": "day_choice", "split": "test"},
-    "socf-29": {"family": "scheduling_ownership", "source_group": "day_choice", "split": "test"},
-    "socf-30": {"family": "follow_up_chasing", "source_group": "form_promise", "split": "dev"},
-    "socf-31": {"family": "follow_up_chasing", "source_group": "form_promise", "split": "dev"},
-    "socf-32": {"family": "reply_vs_action", "source_group": "fairness_question", "split": "test"},
-    "socf-33": {"family": "reply_vs_action", "source_group": "excel_price_update", "split": "test"},
-    "socf-34": {"family": "old_closes_new_opens", "source_group": "file_received_review", "split": "dev"},
-    "socf-35": {"family": "old_closes_new_opens", "source_group": "file_received_review", "split": "dev"},
-    "socf-36": {"family": "implicit_completion", "source_group": "address_request", "split": "test"},
-    "socf-37": {"family": "implicit_completion", "source_group": "order_number", "split": "test"},
-    "socf-38": {"family": "corrections_retractions", "source_group": "send_reschedule", "split": "dev"},
-    "socf-39": {"family": "corrections_retractions", "source_group": "danny_call_transfer", "split": "dev"},
-    "socf-40": {"family": "corrections_retractions", "source_group": "accidental_invoice", "split": "dev"},
+    "socf-01": {
+        "family": "user_created_commitment",
+        "source_group": "presentation_fix",
+        "split": "dev",
+    },
+    "socf-02": {
+        "family": "user_created_commitment",
+        "source_group": "numbers_check",
+        "split": "dev",
+    },
+    "socf-03": {
+        "family": "acknowledgement_not_fulfillment",
+        "source_group": "contract_review",
+        "split": "dev",
+    },
+    "socf-04": {
+        "family": "acknowledgement_not_fulfillment",
+        "source_group": "signature_request",
+        "split": "dev",
+    },
+    "socf-05": {
+        "family": "ball_handed_to_them",
+        "source_group": "price_quote_dimensions",
+        "split": "test",
+    },
+    "socf-06": {
+        "family": "ball_handed_to_them",
+        "source_group": "meeting_schedule",
+        "split": "test",
+    },
+    "socf-07": {
+        "family": "dependency_reactivation",
+        "source_group": "price_quote_dimensions",
+        "split": "test",
+    },
+    "socf-08": {
+        "family": "dependency_reactivation",
+        "source_group": "report_danny_numbers",
+        "split": "test",
+    },
+    "socf-09": {
+        "family": "cancellation_supersession",
+        "source_group": "draft_review_maya",
+        "split": "dev",
+    },
+    "socf-10": {
+        "family": "cancellation_supersession",
+        "source_group": "file_send_found",
+        "split": "dev",
+    },
+    "socf-11": {
+        "family": "obligation_replaced",
+        "source_group": "excel_to_total",
+        "split": "dev",
+    },
+    "socf-12": {
+        "family": "obligation_replaced",
+        "source_group": "explanation_to_call",
+        "split": "dev",
+    },
+    "socf-13": {
+        "family": "multiple_obligations",
+        "source_group": "presentation_day_price",
+        "split": "dev",
+    },
+    "socf-14": {
+        "family": "multiple_obligations",
+        "source_group": "presentation_day_price",
+        "split": "dev",
+    },
+    "socf-15": {
+        "family": "buried_obligation",
+        "source_group": "address_game_drift",
+        "split": "dev",
+    },
+    "socf-16": {
+        "family": "buried_obligation",
+        "source_group": "link_trip_drift",
+        "split": "dev",
+    },
+    "socf-17": {
+        "family": "soft_implicit_request",
+        "source_group": "feedback_before_meeting",
+        "split": "dev",
+    },
+    "socf-18": {
+        "family": "soft_implicit_request",
+        "source_group": "missing_approval",
+        "split": "dev",
+    },
+    "socf-19": {
+        "family": "offer_not_obligation",
+        "source_group": "optional_full_version",
+        "split": "test",
+    },
+    "socf-20": {
+        "family": "offer_not_obligation",
+        "source_group": "optional_details_offer",
+        "split": "test",
+    },
+    "socf-21": {
+        "family": "offer_requires_answer",
+        "source_group": "option_selection_order",
+        "split": "test",
+    },
+    "socf-22": {
+        "family": "offer_requires_answer",
+        "source_group": "color_choice",
+        "split": "test",
+    },
+    "socf-23": {
+        "family": "suggestion_not_request",
+        "source_group": "resume_advice",
+        "split": "dev",
+    },
+    "socf-24": {
+        "family": "suggestion_not_request",
+        "source_group": "version_check_suggestion",
+        "split": "dev",
+    },
+    "socf-25": {
+        "family": "conditional_commitment",
+        "source_group": "invoice_client_approval",
+        "split": "test",
+    },
+    "socf-26": {
+        "family": "conditional_commitment",
+        "source_group": "invoice_client_approval",
+        "split": "test",
+    },
+    "socf-27": {
+        "family": "scheduling_ownership",
+        "source_group": "day_choice",
+        "split": "test",
+    },
+    "socf-28": {
+        "family": "scheduling_ownership",
+        "source_group": "day_choice",
+        "split": "test",
+    },
+    "socf-29": {
+        "family": "scheduling_ownership",
+        "source_group": "day_choice",
+        "split": "test",
+    },
+    "socf-30": {
+        "family": "follow_up_chasing",
+        "source_group": "form_promise",
+        "split": "dev",
+    },
+    "socf-31": {
+        "family": "follow_up_chasing",
+        "source_group": "form_promise",
+        "split": "dev",
+    },
+    "socf-32": {
+        "family": "reply_vs_action",
+        "source_group": "fairness_question",
+        "split": "test",
+    },
+    "socf-33": {
+        "family": "reply_vs_action",
+        "source_group": "excel_price_update",
+        "split": "test",
+    },
+    "socf-34": {
+        "family": "old_closes_new_opens",
+        "source_group": "file_received_review",
+        "split": "dev",
+    },
+    "socf-35": {
+        "family": "old_closes_new_opens",
+        "source_group": "file_received_review",
+        "split": "dev",
+    },
+    "socf-36": {
+        "family": "implicit_completion",
+        "source_group": "address_request",
+        "split": "test",
+    },
+    "socf-37": {
+        "family": "implicit_completion",
+        "source_group": "order_number",
+        "split": "test",
+    },
+    "socf-38": {
+        "family": "corrections_retractions",
+        "source_group": "send_reschedule",
+        "split": "dev",
+    },
+    "socf-39": {
+        "family": "corrections_retractions",
+        "source_group": "danny_call_transfer",
+        "split": "dev",
+    },
+    "socf-40": {
+        "family": "corrections_retractions",
+        "source_group": "accidental_invoice",
+        "split": "dev",
+    },
     # --- Batch 2 (socf-41..80) ---
-    "socf-41": {"family": "user_created_commitment", "source_group": "movie_links_promise", "split": "test"},
-    "socf-42": {"family": "user_created_commitment", "source_group": "legal_contact_promise", "split": "dev"},
-    "socf-43": {"family": "acknowledgement_not_fulfillment", "source_group": "permit_inspection", "split": "test"},
-    "socf-44": {"family": "acknowledgement_not_fulfillment", "source_group": "camera_frame", "split": "test"},
-    "socf-45": {"family": "ball_handed_to_them", "source_group": "camera_footage_timestamp", "split": "test"},
-    "socf-46": {"family": "ball_handed_to_them", "source_group": "face_to_face_meeting", "split": "dev"},
-    "socf-47": {"family": "dependency_reactivation", "source_group": "camera_footage_timestamp", "split": "test"},
-    "socf-48": {"family": "dependency_reactivation", "source_group": "permit_review_section", "split": "dev"},
-    "socf-49": {"family": "cancellation_supersession", "source_group": "wrong_version_cancel", "split": "dev"},
-    "socf-50": {"family": "cancellation_supersession", "source_group": "event_cancelled_weather", "split": "dev"},
-    "socf-51": {"family": "obligation_replaced", "source_group": "raw_data_hash", "split": "dev"},
-    "socf-52": {"family": "obligation_replaced", "source_group": "report_screenshot", "split": "dev"},
-    "socf-53": {"family": "multiple_obligations", "source_group": "camera_frame_timestamp", "split": "test"},
-    "socf-54": {"family": "multiple_obligations", "source_group": "saturday_supplies", "split": "dev"},
-    "socf-55": {"family": "buried_obligation", "source_group": "movie_links_drift", "split": "test"},
-    "socf-56": {"family": "buried_obligation", "source_group": "legal_contact_drift", "split": "dev"},
-    "socf-57": {"family": "soft_implicit_request", "source_group": "permit_eyes", "split": "test"},
-    "socf-58": {"family": "soft_implicit_request", "source_group": "diner_date", "split": "dev"},
-    "socf-59": {"family": "offer_not_obligation", "source_group": "movie_links_offer", "split": "test"},
-    "socf-60": {"family": "offer_not_obligation", "source_group": "light_angle_offer", "split": "dev"},
-    "socf-61": {"family": "offer_requires_answer", "source_group": "committee_investigation", "split": "dev"},
-    "socf-62": {"family": "offer_requires_answer", "source_group": "chair_prototype", "split": "dev"},
-    "socf-63": {"family": "suggestion_not_request", "source_group": "run_safety_advice", "split": "dev"},
-    "socf-64": {"family": "suggestion_not_request", "source_group": "salto_suggestion", "split": "dev"},
-    "socf-65": {"family": "conditional_commitment", "source_group": "bulb_photo", "split": "test"},
-    "socf-66": {"family": "conditional_commitment", "source_group": "bulb_photo", "split": "test"},
-    "socf-67": {"family": "scheduling_ownership", "source_group": "floor_availability", "split": "test"},
-    "socf-68": {"family": "scheduling_ownership", "source_group": "floor_availability", "split": "test"},
-    "socf-69": {"family": "scheduling_ownership", "source_group": "floor_availability", "split": "test"},
-    "socf-70": {"family": "follow_up_chasing", "source_group": "links_promise_reminder", "split": "test"},
-    "socf-71": {"family": "follow_up_chasing", "source_group": "links_promise_reminder", "split": "test"},
-    "socf-72": {"family": "reply_vs_action", "source_group": "loading_screen", "split": "test"},
-    "socf-73": {"family": "reply_vs_action", "source_group": "camera_frame_send", "split": "test"},
-    "socf-74": {"family": "old_closes_new_opens", "source_group": "camera_crop", "split": "test"},
-    "socf-75": {"family": "old_closes_new_opens", "source_group": "committee_contact", "split": "dev"},
-    "socf-76": {"family": "implicit_completion", "source_group": "camera_frame_sent", "split": "test"},
-    "socf-77": {"family": "implicit_completion", "source_group": "coordinates", "split": "test"},
-    "socf-78": {"family": "corrections_retractions", "source_group": "accidental_form", "split": "test"},
-    "socf-79": {"family": "corrections_retractions", "source_group": "logs_reschedule", "split": "test"},
-    "socf-80": {"family": "corrections_retractions", "source_group": "report_shared_folder", "split": "dev"},
+    "socf-41": {
+        "family": "user_created_commitment",
+        "source_group": "movie_links_promise",
+        "split": "test",
+    },
+    "socf-42": {
+        "family": "user_created_commitment",
+        "source_group": "legal_contact_promise",
+        "split": "dev",
+    },
+    "socf-43": {
+        "family": "acknowledgement_not_fulfillment",
+        "source_group": "permit_inspection",
+        "split": "test",
+    },
+    "socf-44": {
+        "family": "acknowledgement_not_fulfillment",
+        "source_group": "camera_frame",
+        "split": "test",
+    },
+    "socf-45": {
+        "family": "ball_handed_to_them",
+        "source_group": "camera_footage_timestamp",
+        "split": "test",
+    },
+    "socf-46": {
+        "family": "ball_handed_to_them",
+        "source_group": "face_to_face_meeting",
+        "split": "dev",
+    },
+    "socf-47": {
+        "family": "dependency_reactivation",
+        "source_group": "camera_footage_timestamp",
+        "split": "test",
+    },
+    "socf-48": {
+        "family": "dependency_reactivation",
+        "source_group": "permit_review_section",
+        "split": "dev",
+    },
+    "socf-49": {
+        "family": "cancellation_supersession",
+        "source_group": "wrong_version_cancel",
+        "split": "dev",
+    },
+    "socf-50": {
+        "family": "cancellation_supersession",
+        "source_group": "event_cancelled_weather",
+        "split": "dev",
+    },
+    "socf-51": {
+        "family": "obligation_replaced",
+        "source_group": "raw_data_hash",
+        "split": "dev",
+    },
+    "socf-52": {
+        "family": "obligation_replaced",
+        "source_group": "report_screenshot",
+        "split": "dev",
+    },
+    "socf-53": {
+        "family": "multiple_obligations",
+        "source_group": "camera_frame_timestamp",
+        "split": "test",
+    },
+    "socf-54": {
+        "family": "multiple_obligations",
+        "source_group": "saturday_supplies",
+        "split": "dev",
+    },
+    "socf-55": {
+        "family": "buried_obligation",
+        "source_group": "movie_links_drift",
+        "split": "test",
+    },
+    "socf-56": {
+        "family": "buried_obligation",
+        "source_group": "legal_contact_drift",
+        "split": "dev",
+    },
+    "socf-57": {
+        "family": "soft_implicit_request",
+        "source_group": "permit_eyes",
+        "split": "test",
+    },
+    "socf-58": {
+        "family": "soft_implicit_request",
+        "source_group": "diner_date",
+        "split": "dev",
+    },
+    "socf-59": {
+        "family": "offer_not_obligation",
+        "source_group": "movie_links_offer",
+        "split": "test",
+    },
+    "socf-60": {
+        "family": "offer_not_obligation",
+        "source_group": "light_angle_offer",
+        "split": "dev",
+    },
+    "socf-61": {
+        "family": "offer_requires_answer",
+        "source_group": "committee_investigation",
+        "split": "dev",
+    },
+    "socf-62": {
+        "family": "offer_requires_answer",
+        "source_group": "chair_prototype",
+        "split": "dev",
+    },
+    "socf-63": {
+        "family": "suggestion_not_request",
+        "source_group": "run_safety_advice",
+        "split": "dev",
+    },
+    "socf-64": {
+        "family": "suggestion_not_request",
+        "source_group": "salto_suggestion",
+        "split": "dev",
+    },
+    "socf-65": {
+        "family": "conditional_commitment",
+        "source_group": "bulb_photo",
+        "split": "test",
+    },
+    "socf-66": {
+        "family": "conditional_commitment",
+        "source_group": "bulb_photo",
+        "split": "test",
+    },
+    "socf-67": {
+        "family": "scheduling_ownership",
+        "source_group": "floor_availability",
+        "split": "test",
+    },
+    "socf-68": {
+        "family": "scheduling_ownership",
+        "source_group": "floor_availability",
+        "split": "test",
+    },
+    "socf-69": {
+        "family": "scheduling_ownership",
+        "source_group": "floor_availability",
+        "split": "test",
+    },
+    "socf-70": {
+        "family": "follow_up_chasing",
+        "source_group": "links_promise_reminder",
+        "split": "test",
+    },
+    "socf-71": {
+        "family": "follow_up_chasing",
+        "source_group": "links_promise_reminder",
+        "split": "test",
+    },
+    "socf-72": {
+        "family": "reply_vs_action",
+        "source_group": "loading_screen",
+        "split": "test",
+    },
+    "socf-73": {
+        "family": "reply_vs_action",
+        "source_group": "camera_frame_send",
+        "split": "test",
+    },
+    "socf-74": {
+        "family": "old_closes_new_opens",
+        "source_group": "camera_crop",
+        "split": "test",
+    },
+    "socf-75": {
+        "family": "old_closes_new_opens",
+        "source_group": "committee_contact",
+        "split": "dev",
+    },
+    "socf-76": {
+        "family": "implicit_completion",
+        "source_group": "camera_frame_sent",
+        "split": "test",
+    },
+    "socf-77": {
+        "family": "implicit_completion",
+        "source_group": "coordinates",
+        "split": "test",
+    },
+    "socf-78": {
+        "family": "corrections_retractions",
+        "source_group": "accidental_form",
+        "split": "test",
+    },
+    "socf-79": {
+        "family": "corrections_retractions",
+        "source_group": "logs_reschedule",
+        "split": "test",
+    },
+    "socf-80": {
+        "family": "corrections_retractions",
+        "source_group": "report_shared_folder",
+        "split": "dev",
+    },
     # --- Batch 3 (socf-81..87) — owner_inversion family, all DEV ---
-    "socf-81": {"family": "owner_inversion", "source_group": "what_to_bring_question", "split": "dev"},
-    "socf-82": {"family": "owner_inversion", "source_group": "send_something_offer", "split": "dev"},
-    "socf-83": {"family": "owner_inversion", "source_group": "smaller_box_question", "split": "dev"},
-    "socf-84": {"family": "owner_inversion", "source_group": "make_food_offer", "split": "dev"},
-    "socf-85": {"family": "owner_inversion", "source_group": "bring_something_blocked", "split": "dev"},
-    "socf-86": {"family": "owner_inversion", "source_group": "shai_blessing_meeting", "split": "dev"},
-    "socf-87": {"family": "owner_inversion", "source_group": "girls_ride_request", "split": "dev"},
+    "socf-81": {
+        "family": "owner_inversion",
+        "source_group": "what_to_bring_question",
+        "split": "dev",
+    },
+    "socf-82": {
+        "family": "owner_inversion",
+        "source_group": "send_something_offer",
+        "split": "dev",
+    },
+    "socf-83": {
+        "family": "owner_inversion",
+        "source_group": "smaller_box_question",
+        "split": "dev",
+    },
+    "socf-84": {
+        "family": "owner_inversion",
+        "source_group": "make_food_offer",
+        "split": "dev",
+    },
+    "socf-85": {
+        "family": "owner_inversion",
+        "source_group": "bring_something_blocked",
+        "split": "dev",
+    },
+    "socf-86": {
+        "family": "owner_inversion",
+        "source_group": "shai_blessing_meeting",
+        "split": "dev",
+    },
+    "socf-87": {
+        "family": "owner_inversion",
+        "source_group": "girls_ride_request",
+        "split": "dev",
+    },
 }
 
 
@@ -1389,11 +1584,10 @@ def validate_no_leakage(cases: list[EvalCase] | None = None) -> None:
 
     splits = list(groups_by_split.keys())
     for i, s1 in enumerate(splits):
-        for s2 in splits[i + 1:]:
+        for s2 in splits[i + 1 :]:
             overlap = groups_by_split[s1] & groups_by_split[s2]
             assert not overlap, (
-                f"Leakage: source_groups {overlap} appear in both "
-                f"'{s1}' and '{s2}'"
+                f"Leakage: source_groups {overlap} appear in both '{s1}' and '{s2}'"
             )
 
 

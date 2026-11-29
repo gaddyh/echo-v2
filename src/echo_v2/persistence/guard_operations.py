@@ -97,16 +97,20 @@ class PostgresGuardAnalysisTelemetryRepository:
     ) -> list[GuardAnalysisAttempt]:
         async with self._session_factory() as session:
             rows = (
-                await session.execute(
-                    select(GuardAnalysisAttemptRow)
-                    .where(
-                        GuardAnalysisAttemptRow.child_user_id == child_user_id,
-                        GuardAnalysisAttemptRow.chat_id == chat_id,
+                (
+                    await session.execute(
+                        select(GuardAnalysisAttemptRow)
+                        .where(
+                            GuardAnalysisAttemptRow.child_user_id == child_user_id,
+                            GuardAnalysisAttemptRow.chat_id == chat_id,
+                        )
+                        .order_by(GuardAnalysisAttemptRow.started_at)
+                        .limit(limit)
                     )
-                    .order_by(GuardAnalysisAttemptRow.started_at)
-                    .limit(limit)
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return [_to_domain(row) for row in rows]
 
 
@@ -145,7 +149,8 @@ class InMemoryGuardAnalysisTelemetryRepository:
         self, *, child_user_id: str, chat_id: str, limit: int = 500
     ) -> list[GuardAnalysisAttempt]:
         rows = [
-            attempt for attempt in self.attempts.values()
+            attempt
+            for attempt in self.attempts.values()
             if attempt.child_user_id == child_user_id and attempt.chat_id == chat_id
         ]
         rows.sort(key=lambda item: item.started_at)

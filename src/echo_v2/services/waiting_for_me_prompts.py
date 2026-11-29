@@ -948,7 +948,9 @@ waited for, from the user's perspective.
 # Append-only patch on top of v4; no changes to the v4 actionability rules.
 # ---------------------------------------------------------------------------
 
-_V4_1 = _V4 + r"""
+_V4_1 = (
+    _V4
+    + r"""
 
 ## v4.1 — Precision rules for informal requests and ambiguity
 
@@ -1029,6 +1031,7 @@ Me: "I haven't replaced it yet."
 
 Only after the triggering event occurs does the requested action become active.
 """
+)
 
 # ---------------------------------------------------------------------------
 # v4.2 — Warmer, more conversational "summary" tone.
@@ -1051,9 +1054,9 @@ _V4_2 = _V4_1.replace(
     "next_owner decision): write it like a friendly, casual nudge, the way "
     "a helpful friend would phrase it when reminding the user about the "
     "open item. Prefer warm, second-person phrasing such as "
-    "\"מחכים שתאשר את תאריך הפגישה\" or \"צריך לחזור אליהם עם המחיר\". Avoid "
-    "stiff, bureaucratic phrasing such as \"ממתין לאישור תאריך הפגישה\" or "
-    "\"נדרשת תגובה מהמשתמש\". No exclamation marks, no emojis.\n"
+    '"מחכים שתאשר את תאריך הפגישה" or "צריך לחזור אליהם עם המחיר". Avoid '
+    'stiff, bureaucratic phrasing such as "ממתין לאישור תאריך הפגישה" or '
+    '"נדרשת תגובה מהמשתמש". No exclamation marks, no emojis.\n'
     "- Do NOT include the contact's name (it is shown separately).\n"
     "- Do NOT invent details not present in the conversation.\n"
     "- Max 160 characters.\n"
@@ -1089,6 +1092,5 @@ def get_prompt(version: str = DEFAULT_PROMPT_VERSION) -> str:
         return PROMPTS[version]
     except KeyError:
         raise ValueError(
-            f"Unknown prompt version {version!r}. "
-            f"Available: {list(PROMPTS)}"
+            f"Unknown prompt version {version!r}. Available: {list(PROMPTS)}"
         ) from None

@@ -84,9 +84,7 @@ class WahaProvisioner:
         """
         user_id = config.user_id
         if not user_id:
-            raise PermanentError(
-                "WAHA provisioning requires ConnectionConfig.user_id"
-            )
+            raise PermanentError("WAHA provisioning requires ConnectionConfig.user_id")
         assignment = await self._sessions.allocate_and_enqueue_create(
             user_id,
             heartbeat_timeout_seconds=self._settings.heartbeat_timeout_seconds,
@@ -128,8 +126,7 @@ class WahaProvisioner:
         assignment = await self._sessions.get(connection.provider_connection_id)
         if assignment is None:
             raise PermanentError(
-                "no WAHA assignment for session "
-                f"{connection.provider_connection_id}"
+                f"no WAHA assignment for session {connection.provider_connection_id}"
             )
         # The stored status is exactly the mapped value of the latest
         # applied lifecycle event (kept fresh by agent events). The account
@@ -157,8 +154,7 @@ class WahaProvisioner:
         assignment = await self._sessions.get(connection.provider_connection_id)
         if assignment is None:
             raise PermanentError(
-                "no WAHA assignment for session "
-                f"{connection.provider_connection_id}"
+                f"no WAHA assignment for session {connection.provider_connection_id}"
             )
         raw_status = assignment.raw_status
         mapped = map_waha_session_status(raw_status)
@@ -211,9 +207,7 @@ class WahaProvisioner:
             or assignment.status != "pairing_required"
         ):
             return None
-        age = (
-            datetime.now(timezone.utc) - assignment.qr_updated_at
-        ).total_seconds()
+        age = (datetime.now(timezone.utc) - assignment.qr_updated_at).total_seconds()
         if age > self._settings.qr_ttl_seconds:
             return None
         return assignment.last_qr_image

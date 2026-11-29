@@ -114,7 +114,9 @@ async def test_analysis_judge_records_usage_on_success() -> None:
     recorder = AsyncMock()
     client = MagicMock()
     client.chat.completions.create = AsyncMock(
-        return_value=_openai_response(content='{"score": 1.0, "explanation": "correct"}')
+        return_value=_openai_response(
+            content='{"score": 1.0, "explanation": "correct"}'
+        )
     )
     judge = AnalysisJudge(client=client, model="gpt-test", recorder=recorder)
     result = WaitingForMeResult(
@@ -165,7 +167,9 @@ async def test_waiting_for_me_analyzer_records_usage_on_success() -> None:
             content='{"next_owner": "user", "open_obligation": "test", "confidence": 0.9}'
         )
     )
-    analyzer = LLMWaitingForMeAnalyzer(client=client, model="gpt-test", recorder=recorder)
+    analyzer = LLMWaitingForMeAnalyzer(
+        client=client, model="gpt-test", recorder=recorder
+    )
     await analyzer.analyze(_conversation_input())
     recorder.record.assert_awaited_once()
     ctx, payload = recorder.record.call_args[0]
@@ -184,7 +188,9 @@ async def test_waiting_for_me_analyzer_records_usage_on_error() -> None:
     recorder = AsyncMock()
     client = MagicMock()
     client.chat.completions.create = AsyncMock(side_effect=RuntimeError("api down"))
-    analyzer = LLMWaitingForMeAnalyzer(client=client, model="gpt-test", recorder=recorder)
+    analyzer = LLMWaitingForMeAnalyzer(
+        client=client, model="gpt-test", recorder=recorder
+    )
     with pytest.raises(AnalysisError):
         await analyzer.analyze(_conversation_input())
     recorder.record.assert_awaited_once()
@@ -476,7 +482,8 @@ async def test_gemini_video_summarizer_records_usage_on_success() -> None:
 
     with (
         patch.object(
-            httpx.AsyncClient, "stream",
+            httpx.AsyncClient,
+            "stream",
             return_value=_FakeStreamContext(),
         ),
         patch.object(GeminiVideoSummarizer, "_assert_safe_url"),
@@ -537,7 +544,8 @@ async def test_gemini_video_summarizer_records_usage_on_error() -> None:
 
     with (
         patch.object(
-            httpx.AsyncClient, "stream",
+            httpx.AsyncClient,
+            "stream",
             return_value=_FakeStreamContext(),
         ),
         patch.object(GeminiVideoSummarizer, "_assert_safe_url"),

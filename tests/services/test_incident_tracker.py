@@ -73,7 +73,9 @@ class FakeScheduling(ScheduledActionRepository):
         self.created: list[ScheduledAction] = []
         self._actions: dict[str, ScheduledAction] = {}
 
-    async def create_once(self, action: ScheduledAction) -> tuple[ScheduledAction, bool]:
+    async def create_once(
+        self, action: ScheduledAction
+    ) -> tuple[ScheduledAction, bool]:
         existing = self._actions.get(action.id)
         if existing is not None:
             return existing, False
@@ -86,7 +88,8 @@ class FakeScheduling(ScheduledActionRepository):
 
     async def list_pending(self, user_id: str) -> list[ScheduledAction]:
         return [
-            a for a in self._actions.values()
+            a
+            for a in self._actions.values()
             if a.user_id == user_id and a.status is ScheduledActionStatus.PENDING
         ]
 
@@ -120,7 +123,13 @@ def _make_tracker(
     links: InMemoryGuardianChildLinkRepository | None = None,
     scheduling: FakeScheduling | None = None,
     enabled: bool = True,
-) -> tuple[IncidentTracker, FakeMatcher, InMemoryAlertedIncidentRepository, InMemoryGuardianChildLinkRepository, FakeScheduling]:
+) -> tuple[
+    IncidentTracker,
+    FakeMatcher,
+    InMemoryAlertedIncidentRepository,
+    InMemoryGuardianChildLinkRepository,
+    FakeScheduling,
+]:
     matcher = matcher or FakeMatcher()
     incidents = incidents or InMemoryAlertedIncidentRepository()
     links = links or InMemoryGuardianChildLinkRepository()
@@ -186,7 +195,9 @@ async def test_no_active_link_saves_incident_without_notification() -> None:
 
 async def test_same_incident_suppresses_and_updates_context() -> None:
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     tracker, matcher, incidents, _, scheduling = _make_tracker(links=links)
 
     # First assessment → NEW
@@ -200,7 +211,9 @@ async def test_same_incident_suppresses_and_updates_context() -> None:
     matcher.set_next(
         IncidentMatchResult(
             decision=IncidentMatchDecision.SAME_INCIDENT,
-            incident_id=(await incidents.list_active("child-001", "chat-001", "security"))[0].id,
+            incident_id=(
+                await incidents.list_active("child-001", "chat-001", "security")
+            )[0].id,
             reason="same issue",
         )
     )
@@ -223,7 +236,9 @@ async def test_same_incident_suppresses_and_updates_context() -> None:
 
 async def test_no_candidates_new_without_llm() -> None:
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     tracker, matcher, _, _, _ = _make_tracker(links=links)
     result = await tracker.evaluate_security(
         assessment=_make_safety(),
@@ -266,7 +281,9 @@ async def test_recently_closed_triggers_llm() -> None:
         )
     )
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     tracker, _, _, _, scheduling = _make_tracker(
         matcher=matcher, incidents=incidents, links=links
     )
@@ -286,7 +303,9 @@ async def test_recently_closed_triggers_llm() -> None:
 
 async def test_escalation_schedules_new_version() -> None:
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     tracker, matcher, incidents, _, scheduling = _make_tracker(links=links)
 
     # First: NEW
@@ -324,7 +343,9 @@ async def test_escalation_schedules_new_version() -> None:
 async def test_escalation_reprocess_same_assessment_is_idempotent() -> None:
     """Reprocessing the same assessment after escalation → already_processed."""
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     tracker, matcher, incidents, _, scheduling = _make_tracker(links=links)
 
     # NEW
@@ -360,7 +381,9 @@ async def test_escalation_reprocess_same_assessment_is_idempotent() -> None:
 async def test_same_severity_after_escalation_returns_same() -> None:
     """New assessment at same severity → SAME from matcher (no new version)."""
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     tracker, matcher, incidents, _, scheduling = _make_tracker(links=links)
 
     # NEW
@@ -442,7 +465,9 @@ async def test_auto_close_stale_incident() -> None:
 
 async def test_exposure_evaluation() -> None:
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     tracker, _, _, _, scheduling = _make_tracker(links=links)
 
     exposure = ExposureAssessment(
@@ -468,7 +493,9 @@ async def test_exposure_evaluation() -> None:
 
 async def test_exposure_suppressed_by_security_precedence() -> None:
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     tracker, _, _, _, scheduling = _make_tracker(links=links)
 
     security = _make_safety(
@@ -524,7 +551,9 @@ async def test_not_parent_attention(decision: bool | None) -> None:
 
 async def test_reprocessing_same_assessment_is_idempotent() -> None:
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     tracker, _, _, _, scheduling = _make_tracker(links=links)
 
     await tracker.evaluate_security(
@@ -547,7 +576,9 @@ async def test_reprocessing_same_assessment_is_idempotent() -> None:
 async def test_concurrent_new_incident_rerun_matching() -> None:
     """If a new incident appears while waiting for the lock, rerun matching."""
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     incidents = InMemoryAlertedIncidentRepository()
     matcher = FakeMatcher()
     tracker, _, _, _, scheduling = _make_tracker(
@@ -590,7 +621,9 @@ async def test_lock_time_rerun_when_new_incident_appears() -> None:
     but after acquiring the lock, candidates now exist, so the matcher is called again.
     """
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     incidents = InMemoryAlertedIncidentRepository()
 
     # Pre-create an active incident so the matcher IS called on the first pass
@@ -646,7 +679,9 @@ async def test_lock_time_rerun_triggers_when_candidates_grow() -> None:
     from contextlib import asynccontextmanager
 
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
 
     class GrowingIncidentsRepo(InMemoryAlertedIncidentRepository):
         """Returns 0 candidates on first call, 1 after lock acquired."""
@@ -655,7 +690,9 @@ async def test_lock_time_rerun_triggers_when_candidates_grow() -> None:
             super().__init__()
             self._lock_calls = 0
 
-        async def list_active(self, child_user_id: str, chat_id: str, alert_type: str) -> list:
+        async def list_active(
+            self, child_user_id: str, chat_id: str, alert_type: str
+        ) -> list:
             if self._lock_calls == 0:
                 self._lock_calls += 1
                 return []
@@ -723,10 +760,14 @@ async def test_scheduling_failure_raises_no_orphan_incident() -> None:
     incident and the schedule on scheduling failure.
     """
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
 
     class FailingScheduling(FakeScheduling):
-        async def create_once(self, action: ScheduledAction) -> tuple[ScheduledAction, bool]:
+        async def create_once(
+            self, action: ScheduledAction
+        ) -> tuple[ScheduledAction, bool]:
             raise RuntimeError("scheduler down")
 
     scheduling = FailingScheduling()
@@ -750,8 +791,12 @@ async def test_scheduling_failure_raises_no_orphan_incident() -> None:
 async def test_new_incident_guardian_without_phone_skipped() -> None:
     """If a guardian has no phone, they're skipped but others still get alerts."""
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
-    await links.upsert_active(guardian_user_id="guardian-no-phone", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
+    await links.upsert_active(
+        guardian_user_id="guardian-no-phone", child_user_id="child-001", now=BASE
+    )
 
     class SelectiveUsers:
         async def get_phone_by_id(self, user_id: str) -> str | None:
@@ -783,7 +828,9 @@ async def test_new_incident_guardian_without_phone_skipped() -> None:
 async def test_new_incident_all_guardians_no_phone() -> None:
     """If no guardian has a phone, return no_guardian_phone."""
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
 
     class NoPhoneUsers:
         async def get_phone_by_id(self, user_id: str) -> str | None:
@@ -818,7 +865,9 @@ async def test_new_incident_all_guardians_no_phone() -> None:
 async def test_same_for_unknown_incident_returns_suppressed() -> None:
     """If matcher returns SAME for an incident that doesn't exist, suppress gracefully."""
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     matcher = FakeMatcher()
     matcher.set_next(
         IncidentMatchResult(
@@ -848,7 +897,9 @@ async def test_same_for_unknown_incident_returns_suppressed() -> None:
     )
     await incidents.create(existing)
 
-    tracker, _, _, _, scheduling = _make_tracker(matcher=matcher, incidents=incidents, links=links)
+    tracker, _, _, _, scheduling = _make_tracker(
+        matcher=matcher, incidents=incidents, links=links
+    )
     result = await tracker.evaluate_security(
         assessment=_make_safety(),
         assessment_id="assess-001",
@@ -863,7 +914,9 @@ async def test_same_for_unknown_incident_returns_suppressed() -> None:
 async def test_escalation_for_unknown_incident_returns_suppressed() -> None:
     """If matcher returns ESCALATION for an incident that doesn't exist, suppress."""
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     matcher = FakeMatcher()
     matcher.set_next(
         IncidentMatchResult(
@@ -892,7 +945,9 @@ async def test_escalation_for_unknown_incident_returns_suppressed() -> None:
     )
     await incidents.create(existing)
 
-    tracker, _, _, _, scheduling = _make_tracker(matcher=matcher, incidents=incidents, links=links)
+    tracker, _, _, _, scheduling = _make_tracker(
+        matcher=matcher, incidents=incidents, links=links
+    )
     result = await tracker.evaluate_security(
         assessment=_make_safety(),
         assessment_id="assess-001",
@@ -907,7 +962,9 @@ async def test_escalation_for_unknown_incident_returns_suppressed() -> None:
 async def test_escalation_guardian_without_phone() -> None:
     """Escalation with a guardian who has no phone → escalation_no_guardian_phone."""
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     matcher = FakeMatcher()
     incidents = InMemoryAlertedIncidentRepository()
     scheduling = FakeScheduling()
@@ -968,12 +1025,16 @@ async def test_escalation_scheduling_failure_raises() -> None:
     version bump on scheduling failure.
     """
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     matcher = FakeMatcher()
     incidents = InMemoryAlertedIncidentRepository()
 
     class FailingScheduling(FakeScheduling):
-        async def create_once(self, action: ScheduledAction) -> tuple[ScheduledAction, bool]:
+        async def create_once(
+            self, action: ScheduledAction
+        ) -> tuple[ScheduledAction, bool]:
             if "v2" in (action.payload.get("idempotency_key") or ""):
                 raise RuntimeError("scheduler down")
             return await super().create_once(action)
@@ -1010,7 +1071,9 @@ async def test_escalation_scheduling_failure_raises() -> None:
 
 async def test_validate_before_send_valid() -> None:
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     tracker, _, _, _, _ = _make_tracker(links=links)
     payload: dict[str, object] = {
         "guardian_user_id": "guardian-001",
@@ -1021,7 +1084,9 @@ async def test_validate_before_send_valid() -> None:
 
 async def test_validate_before_send_invalid_link() -> None:
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     tracker, _, _, _, _ = _make_tracker(links=links)
     payload: dict[str, object] = {
         "guardian_user_id": "guardian-999",
@@ -1093,7 +1158,9 @@ async def test_exposure_disabled() -> None:
         chat_id="chat-001",
         created_at=BASE,
     )
-    result = await tracker.evaluate_exposure(assessment=exposure, assessment_id="exp-001")
+    result = await tracker.evaluate_exposure(
+        assessment=exposure, assessment_id="exp-001"
+    )
     assert result == "disabled"
 
 
@@ -1103,7 +1170,9 @@ async def test_exposure_disabled() -> None:
 async def test_closed_incident_same_creates_linked_recurrence() -> None:
     """Matcher returns SAME for a closed incident → new linked incident + alert."""
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     incidents = InMemoryAlertedIncidentRepository()
 
     # Pre-create a closed incident
@@ -1161,7 +1230,9 @@ async def test_closed_incident_same_creates_linked_recurrence() -> None:
 async def test_last_seen_at_uses_evidence_timestamp() -> None:
     """last_seen_at should use the evidence timestamp, not processing time."""
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     tracker, _, incidents, _, _ = _make_tracker(links=links)
 
     evidence_time = BASE - timedelta(hours=6)
@@ -1192,7 +1263,9 @@ async def test_last_seen_at_uses_evidence_timestamp() -> None:
 async def test_last_seen_at_falls_back_to_now_when_no_evidence_timestamp() -> None:
     """When last_evidence_at is None, fall back to now()."""
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian-001", child_user_id="child-001", now=BASE)
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
     tracker, _, incidents, _, _ = _make_tracker(links=links)
 
     assessment = SafetyAssessment(

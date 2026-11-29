@@ -49,14 +49,24 @@ def _alert(session_id: str, *, guardian_user_id: str = "guardian") -> GuardAlert
     )
 
 
-async def _client() -> tuple[AsyncClient, WaitingListTokenService, InMemoryGuardAlertRepository]:
+async def _client() -> tuple[
+    AsyncClient, WaitingListTokenService, InMemoryGuardAlertRepository
+]:
     sessions = InMemoryWaitingListSessionRepository()
     tokens = WaitingListTokenService(sessions)
     alerts = InMemoryGuardAlertRepository()
-    service = GuardParentAlertService(token_service=tokens, alerts=alerts, users=FakeUsers())
+    service = GuardParentAlertService(
+        token_service=tokens, alerts=alerts, users=FakeUsers()
+    )
     app = FastAPI()
-    app.include_router(build_guard_parent_alert_router(token_service=tokens, service=service))
-    return AsyncClient(transport=ASGITransport(app=app), base_url="https://test"), tokens, alerts
+    app.include_router(
+        build_guard_parent_alert_router(token_service=tokens, service=service)
+    )
+    return (
+        AsyncClient(transport=ASGITransport(app=app), base_url="https://test"),
+        tokens,
+        alerts,
+    )
 
 
 async def test_alert_token_redirects_to_parent_page_and_cookie_loads_alert() -> None:

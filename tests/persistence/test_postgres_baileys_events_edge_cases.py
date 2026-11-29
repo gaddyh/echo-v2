@@ -17,7 +17,9 @@ from echo_v2.ports.whatsapp import ConnectionRef, MessageDirection, ProviderMess
 from tests.persistence.test_postgres_baileys_events import _create_connector_tables
 
 
-async def test_message_resolution_and_state_processor_reject_message(session_factory, clean_db):
+async def test_message_resolution_and_state_processor_reject_message(
+    session_factory, clean_db
+):
     await _create_connector_tables(session_factory)
     repository = BaileysEventRepository(session_factory)
     event = ProviderMessageEvent(
@@ -76,22 +78,32 @@ async def test_unknown_connection_and_lease_owner_are_safe(session_factory, clea
 
     repository = BaileysEventRepository(session_factory)
     claimed = next(
-        item for item in await repository.claim_batch("owner", batch_size=1000, lease_seconds=60)
+        item
+        for item in await repository.claim_batch(
+            "owner", batch_size=1000, lease_seconds=60
+        )
         if item.event.event_id == event_id
     )
-    assert await repository.process_claimed_event(
-        replace(claimed, worker_id="other"), notification_message="reauth"
-    ) is False
-    assert await repository.process_claimed_event(
-        claimed, notification_message="reauth"
-    ) is False
+    assert (
+        await repository.process_claimed_event(
+            replace(claimed, worker_id="other"), notification_message="reauth"
+        )
+        is False
+    )
+    assert (
+        await repository.process_claimed_event(claimed, notification_message="reauth")
+        is False
+    )
     missing_ledger = replace(
         claimed,
         event=replace(claimed.event, event_id=f"{event_id}:missing"),
     )
-    assert await repository.process_claimed_event(
-        missing_ledger, notification_message="reauth"
-    ) is False
+    assert (
+        await repository.process_claimed_event(
+            missing_ledger, notification_message="reauth"
+        )
+        is False
+    )
     await repository.mark_failed(event_id, "owner", "unknown connection")
 
     async with session_factory() as session:
@@ -116,7 +128,9 @@ async def test_unknown_connection_and_lease_owner_are_safe(session_factory, clea
     # while attempt_count is below the max.
     reclaimed = [
         item
-        for item in await repository.claim_batch("owner-2", batch_size=1000, lease_seconds=60)
+        for item in await repository.claim_batch(
+            "owner-2", batch_size=1000, lease_seconds=60
+        )
         if item.event.event_id == event_id
     ]
     assert len(reclaimed) == 1

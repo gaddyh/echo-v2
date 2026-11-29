@@ -30,7 +30,9 @@ def upgrade() -> None:
         "waha_event_inbox",
         sa.Column("attempt_count", sa.Integer(), nullable=False, server_default="0"),
     )
-    op.add_column("waha_event_inbox", sa.Column("lease_owner", sa.Text(), nullable=True))
+    op.add_column(
+        "waha_event_inbox", sa.Column("lease_owner", sa.Text(), nullable=True)
+    )
     op.add_column(
         "waha_event_inbox",
         sa.Column("lease_expires_at", sa.DateTime(timezone=True), nullable=True),

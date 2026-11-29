@@ -9,7 +9,9 @@ from tests.persistence.conftest import insert_user
 pytestmark = pytest.mark.asyncio
 
 
-async def _seed_connection(session_factory, user_id: str, provider_id: str = "111") -> str:
+async def _seed_connection(
+    session_factory, user_id: str, provider_id: str = "111"
+) -> str:
     """Insert a whatsapp_connections row and return its id."""
     from sqlalchemy import text
 
@@ -75,7 +77,9 @@ async def test_claim_requires_provider(webhooks_repo, session_factory):
         await webhooks_repo.claim("evt-y", connection_id=conn_id)
 
 
-async def test_claim_without_connection_id_raises_integrity(webhooks_repo, session_factory):
+async def test_claim_without_connection_id_raises_integrity(
+    webhooks_repo, session_factory
+):
     """If we bypass the ValueError guard, the NOT NULL constraint fires."""
     await insert_user(session_factory)
     # Manually call the insert without connection_id to confirm the schema rejects it.

@@ -21,7 +21,8 @@ class _FakeBot:
 async def test_notify_sends_formatted_message():
     bot = _FakeBot()
     notifier = Dialog360WaitlistNotifier(
-        bot=bot, owner_phone="0546610653",
+        bot=bot,
+        owner_phone="0546610653",
     )
     await notifier.notify(
         name="דנה לוי",
@@ -39,7 +40,8 @@ async def test_notify_sends_formatted_message():
 async def test_notify_without_wtp_shows_dash():
     bot = _FakeBot()
     notifier = Dialog360WaitlistNotifier(
-        bot=bot, owner_phone="+972546610653",
+        bot=bot,
+        owner_phone="+972546610653",
     )
     await notifier.notify(name="דנה", phone="+972546610653")
     _, text = bot.sent[0]
@@ -52,7 +54,8 @@ async def test_notify_swallows_bot_failure():
             raise RuntimeError("boom")
 
     notifier = Dialog360WaitlistNotifier(
-        bot=BoomBot(), owner_phone="+972546610653",
+        bot=BoomBot(),
+        owner_phone="+972546610653",
     )
     # Must not raise.
     await notifier.notify(name="דנה", phone="+972546610653")
@@ -62,7 +65,8 @@ async def test_notify_echo_guard_format():
     """Echo Guard signups (children_count present) get the pilot message."""
     bot = _FakeBot()
     notifier = Dialog360WaitlistNotifier(
-        bot=bot, owner_phone="0546610653",
+        bot=bot,
+        owner_phone="0546610653",
     )
     await notifier.notify(
         name="דני כהן",
@@ -86,7 +90,8 @@ async def test_notify_echo_guard_format():
 async def test_notify_echo_guard_without_ages_shows_dash():
     bot = _FakeBot()
     notifier = Dialog360WaitlistNotifier(
-        bot=bot, owner_phone="0546610653",
+        bot=bot,
+        owner_phone="0546610653",
     )
     await notifier.notify(
         name="דני",

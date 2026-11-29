@@ -132,8 +132,12 @@ def extract_media(message: WahaInboxMessage) -> WahaMediaPayload | None:
             media_key=media_key,
             file_length=file_length_raw,
             file_sha256=file_sha256,
-            mimetype=media.get("mimetype") if isinstance(media.get("mimetype"), str) else None,
-            file_name=media.get("fileName") if isinstance(media.get("fileName"), str) else None,
+            mimetype=media.get("mimetype")
+            if isinstance(media.get("mimetype"), str)
+            else None,
+            file_name=media.get("fileName")
+            if isinstance(media.get("fileName"), str)
+            else None,
         )
     return None
 

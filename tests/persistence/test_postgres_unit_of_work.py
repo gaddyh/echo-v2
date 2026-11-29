@@ -17,7 +17,9 @@ from tests.persistence.conftest import insert_user
 pytestmark = pytest.mark.asyncio
 
 
-async def _seed_connection(session_factory, user_id: str, provider_id: str = "111") -> str:
+async def _seed_connection(
+    session_factory, user_id: str, provider_id: str = "111"
+) -> str:
     async with session_factory() as session:
         result = await session.execute(
             text(
@@ -54,14 +56,22 @@ async def test_uow_claims_webhook_and_updates_status_atomically(
 
     # Both committed.
     async with session_factory() as session:
-        evt = (await session.execute(
-            text("SELECT event_id FROM provider_webhook_events WHERE event_id='evt-uow-1'")
-        )).scalar_one_or_none()
+        evt = (
+            await session.execute(
+                text(
+                    "SELECT event_id FROM provider_webhook_events WHERE event_id='evt-uow-1'"
+                )
+            )
+        ).scalar_one_or_none()
         assert evt == "evt-uow-1"
-        status = (await session.execute(
-            text("SELECT connection_status FROM whatsapp_connections WHERE id=:cid"),
-            {"cid": conn_id},
-        )).scalar_one()
+        status = (
+            await session.execute(
+                text(
+                    "SELECT connection_status FROM whatsapp_connections WHERE id=:cid"
+                ),
+                {"cid": conn_id},
+            )
+        ).scalar_one()
         assert status == "connected"
 
 
@@ -80,9 +90,13 @@ async def test_uow_rollback_on_exception(unit_of_work_factory, session_factory):
 
     # The claim was rolled back — the event row must not exist.
     async with session_factory() as session:
-        evt = (await session.execute(
-            text("SELECT event_id FROM provider_webhook_events WHERE event_id='evt-uow-2'")
-        )).scalar_one_or_none()
+        evt = (
+            await session.execute(
+                text(
+                    "SELECT event_id FROM provider_webhook_events WHERE event_id='evt-uow-2'"
+                )
+            )
+        ).scalar_one_or_none()
         assert evt is None
 
 
@@ -94,7 +108,9 @@ async def test_uow_repos_share_one_session(unit_of_work_factory):
         assert uow.webhooks._shared_session is uow.idempotency._shared_session
 
 
-async def test_uow_claim_duplicate_inside_transaction(unit_of_work_factory, session_factory):
+async def test_uow_claim_duplicate_inside_transaction(
+    unit_of_work_factory, session_factory
+):
     """A second claim for the same event inside a UoW returns False (duplicate)."""
     user_id = await insert_user(session_factory)
     conn_id = await _seed_connection(session_factory, user_id)

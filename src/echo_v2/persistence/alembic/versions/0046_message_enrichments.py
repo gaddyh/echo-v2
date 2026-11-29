@@ -32,18 +32,40 @@ def upgrade() -> None:
         sa.Column("lease_expires_at", sa.TIMESTAMP(timezone=True), nullable=True),
         sa.Column("next_retry_at", sa.TIMESTAMP(timezone=True), nullable=True),
         sa.Column("enriched_at", sa.TIMESTAMP(timezone=True), nullable=True),
-        sa.Column("created_at", sa.TIMESTAMP(timezone=True), server_default=sa.func.now(), nullable=False),
-        sa.Column("updated_at", sa.TIMESTAMP(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column(
+            "created_at",
+            sa.TIMESTAMP(timezone=True),
+            server_default=sa.func.now(),
+            nullable=False,
+        ),
+        sa.Column(
+            "updated_at",
+            sa.TIMESTAMP(timezone=True),
+            server_default=sa.func.now(),
+            nullable=False,
+        ),
         sa.ForeignKeyConstraint(["message_id"], ["messages.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("message_id", "enrichment_version", name="message_enrichments_message_version_key"),
+        sa.UniqueConstraint(
+            "message_id",
+            "enrichment_version",
+            name="message_enrichments_message_version_key",
+        ),
         sa.CheckConstraint(
             "status IN ('pending','processing','completed','failed','terminal')",
             name="message_enrichments_status_check",
         ),
     )
-    op.create_index("ix_message_enrichments_retry", "message_enrichments", ["status", "next_retry_at"])
-    op.create_index("ix_message_enrichments_lease", "message_enrichments", ["status", "lease_expires_at"])
+    op.create_index(
+        "ix_message_enrichments_retry",
+        "message_enrichments",
+        ["status", "next_retry_at"],
+    )
+    op.create_index(
+        "ix_message_enrichments_lease",
+        "message_enrichments",
+        ["status", "lease_expires_at"],
+    )
 
 
 def downgrade() -> None:

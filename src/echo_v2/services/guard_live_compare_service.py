@@ -129,6 +129,7 @@ class GuardLiveCompareService:
 
     async def _execute(self, run_id: str, scenario: GoldScenario) -> None:
         try:
+
             async def save_snapshot(result: LiveSnapshotExecution) -> None:
                 await self._repository.save_snapshot(
                     run_id=run_id,

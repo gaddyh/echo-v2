@@ -272,12 +272,9 @@ class PostgresWaitingListSessionRepository:
 
     async def mark_opened(self, session_id: str) -> None:
         async with self._session() as session:
-            stmt = (
-                select(WaitingListSessionRow)
-                .where(
-                    WaitingListSessionRow.id == session_id,
-                    WaitingListSessionRow.opened_at.is_(None),
-                )
+            stmt = select(WaitingListSessionRow).where(
+                WaitingListSessionRow.id == session_id,
+                WaitingListSessionRow.opened_at.is_(None),
             )
             row = (await session.execute(stmt)).scalar_one_or_none()
             if row is not None:

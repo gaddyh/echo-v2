@@ -62,11 +62,13 @@ def _mock_client(response: MagicMock | None = None, side_effect=None) -> MagicMo
 async def test_analyze_waiting_for_me():
     conv = _make_conversation()
     response = _mock_openai_response(
-        json.dumps({
-            "decision": "waiting_for_me",
-            "confidence": 0.95,
-            "reason": "Direct question awaiting answer.",
-        })
+        json.dumps(
+            {
+                "decision": "waiting_for_me",
+                "confidence": 0.95,
+                "reason": "Direct question awaiting answer.",
+            }
+        )
     )
     client = _mock_client(response)
 
@@ -82,11 +84,13 @@ async def test_analyze_waiting_for_me():
 async def test_analyze_not_waiting_for_me():
     conv = _make_conversation([("inbound", "Thanks!")])
     response = _mock_openai_response(
-        json.dumps({
-            "decision": "not_waiting_for_me",
-            "confidence": 0.9,
-            "reason": "Closing acknowledgment.",
-        })
+        json.dumps(
+            {
+                "decision": "not_waiting_for_me",
+                "confidence": 0.9,
+                "reason": "Closing acknowledgment.",
+            }
+        )
     )
     client = _mock_client(response)
 
@@ -99,11 +103,13 @@ async def test_analyze_not_waiting_for_me():
 async def test_analyze_uncertain():
     conv = _make_conversation([("inbound", "")])
     response = _mock_openai_response(
-        json.dumps({
-            "decision": "uncertain",
-            "confidence": 0.4,
-            "reason": "Empty message, no content to analyze.",
-        })
+        json.dumps(
+            {
+                "decision": "uncertain",
+                "confidence": 0.4,
+                "reason": "Empty message, no content to analyze.",
+            }
+        )
     )
     client = _mock_client(response)
 
@@ -167,7 +173,9 @@ async def test_analyze_fills_analysis_version_metadata():
     )
     client = _mock_client(response)
 
-    analyzer = LLMWaitingForMeAnalyzer(client=client, model="gpt-4o", prompt_version="v2")
+    analyzer = LLMWaitingForMeAnalyzer(
+        client=client, model="gpt-4o", prompt_version="v2"
+    )
     result = await analyzer.analyze(conv)
 
     assert result.model == "gpt-4o"
@@ -185,7 +193,9 @@ async def test_analyze_empty_conversation_fills_analysis_version_metadata():
         messages=[],
     )
     client = _mock_client()
-    analyzer = LLMWaitingForMeAnalyzer(client=client, model="gpt-4o", prompt_version="v2")
+    analyzer = LLMWaitingForMeAnalyzer(
+        client=client, model="gpt-4o", prompt_version="v2"
+    )
     result = await analyzer.analyze(conv)
     assert result.model == "gpt-4o"
     assert result.prompt_version == "v2"
@@ -196,11 +206,13 @@ async def test_analyze_empty_conversation_fills_analysis_version_metadata():
 
 
 def test_parse_valid_output():
-    raw = json.dumps({
-        "decision": "waiting_for_me",
-        "confidence": 0.8,
-        "reason": "Open question.",
-    })
+    raw = json.dumps(
+        {
+            "decision": "waiting_for_me",
+            "confidence": 0.8,
+            "reason": "Open question.",
+        }
+    )
     result = _parse_llm_output(raw, target_version=3)
     assert result.decision == WaitingForMeDecision.WAITING_FOR_ME
     assert result.confidence == 0.8
@@ -269,11 +281,13 @@ def test_parse_decision_case_insensitive():
 
 
 def test_build_user_message_renders_conversation():
-    conv = _make_conversation([
-        ("inbound", "Are you free?"),
-        ("outbound", "Yes, what time?"),
-        ("inbound", "3pm"),
-    ])
+    conv = _make_conversation(
+        [
+            ("inbound", "Are you free?"),
+            ("outbound", "Yes, what time?"),
+            ("inbound", "3pm"),
+        ]
+    )
     msg = _build_user_message(conv)
     assert "Conversation:" in msg
     assert "them: Are you free?" in msg
@@ -291,12 +305,14 @@ def test_build_user_message_includes_timestamps():
 
 
 def test_parse_summary_present():
-    raw = json.dumps({
-        "decision": "waiting_for_me",
-        "confidence": 0.9,
-        "reason": "Direct question.",
-        "summary": "רוצה לתאם פגישה למחר ומחכה שתאשר אם אתה פנוי.",
-    })
+    raw = json.dumps(
+        {
+            "decision": "waiting_for_me",
+            "confidence": 0.9,
+            "reason": "Direct question.",
+            "summary": "רוצה לתאם פגישה למחר ומחכה שתאשר אם אתה פנוי.",
+        }
+    )
     result = _parse_llm_output(raw, target_version=1)
     assert result.summary == "רוצה לתאם פגישה למחר ומחכה שתאשר אם אתה פנוי."
 
@@ -321,10 +337,12 @@ def test_parse_summary_whitespace_only_becomes_none():
 
 def test_parse_summary_truncated_at_160():
     long_summary = "א" * 200
-    raw = json.dumps({
-        "decision": "waiting_for_me",
-        "summary": long_summary,
-    })
+    raw = json.dumps(
+        {
+            "decision": "waiting_for_me",
+            "summary": long_summary,
+        }
+    )
     result = _parse_llm_output(raw, target_version=1)
     assert result.summary is not None
     # Truncated to 157 chars + "…" = 158 total.
@@ -334,10 +352,12 @@ def test_parse_summary_truncated_at_160():
 
 def test_parse_summary_exactly_160_not_truncated():
     summary = "א" * 160
-    raw = json.dumps({
-        "decision": "waiting_for_me",
-        "summary": summary,
-    })
+    raw = json.dumps(
+        {
+            "decision": "waiting_for_me",
+            "summary": summary,
+        }
+    )
     result = _parse_llm_output(raw, target_version=1)
     assert result.summary == summary
 
@@ -345,12 +365,14 @@ def test_parse_summary_exactly_160_not_truncated():
 async def test_analyze_summary_in_result():
     conv = _make_conversation()
     response = _mock_openai_response(
-        json.dumps({
-            "decision": "waiting_for_me",
-            "confidence": 0.95,
-            "reason": "Direct question.",
-            "summary": "מחכה לאישור פגישה.",
-        })
+        json.dumps(
+            {
+                "decision": "waiting_for_me",
+                "confidence": 0.95,
+                "reason": "Direct question.",
+                "summary": "מחכה לאישור פגישה.",
+            }
+        )
     )
     client = _mock_client(response)
     analyzer = LLMWaitingForMeAnalyzer(client=client)
@@ -365,13 +387,15 @@ async def test_analyze_summary_in_result():
 
 
 def test_parse_next_owner_user_derives_wfm():
-    raw = json.dumps({
-        "next_owner": "user",
-        "open_obligation": "user owes a reply",
-        "confidence": 0.9,
-        "reason": "User must reply.",
-        "summary": "מחכה לתשובה שלך.",
-    })
+    raw = json.dumps(
+        {
+            "next_owner": "user",
+            "open_obligation": "user owes a reply",
+            "confidence": 0.9,
+            "reason": "User must reply.",
+            "summary": "מחכה לתשובה שלך.",
+        }
+    )
     result = _parse_llm_output(raw, target_version=1)
     assert result.decision == WaitingForMeDecision.WAITING_FOR_ME
     assert result.next_owner is not None
@@ -381,12 +405,14 @@ def test_parse_next_owner_user_derives_wfm():
 
 
 def test_parse_next_owner_other_derives_nwm():
-    raw = json.dumps({
-        "next_owner": "other",
-        "open_obligation": "other person must answer the user's question",
-        "confidence": 0.9,
-        "reason": "User asked a question; other person must answer.",
-    })
+    raw = json.dumps(
+        {
+            "next_owner": "other",
+            "open_obligation": "other person must answer the user's question",
+            "confidence": 0.9,
+            "reason": "User asked a question; other person must answer.",
+        }
+    )
     result = _parse_llm_output(raw, target_version=1)
     assert result.decision == WaitingForMeDecision.NOT_WAITING_FOR_ME
     assert result.next_owner is not None
@@ -395,10 +421,12 @@ def test_parse_next_owner_other_derives_nwm():
 
 
 def test_parse_next_owner_none_derives_nwm():
-    raw = json.dumps({
-        "next_owner": "none",
-        "reason": "No open obligation.",
-    })
+    raw = json.dumps(
+        {
+            "next_owner": "none",
+            "reason": "No open obligation.",
+        }
+    )
     result = _parse_llm_output(raw, target_version=1)
     assert result.decision == WaitingForMeDecision.NOT_WAITING_FOR_ME
     assert result.next_owner is not None
@@ -408,10 +436,12 @@ def test_parse_next_owner_none_derives_nwm():
 
 
 def test_parse_next_owner_uncertain_derives_unc():
-    raw = json.dumps({
-        "next_owner": "uncertain",
-        "reason": "Ambiguous.",
-    })
+    raw = json.dumps(
+        {
+            "next_owner": "uncertain",
+            "reason": "Ambiguous.",
+        }
+    )
     result = _parse_llm_output(raw, target_version=1)
     assert result.decision == WaitingForMeDecision.UNCERTAIN
     assert result.next_owner is not None
@@ -448,32 +478,38 @@ def test_parse_next_owner_with_code_fences():
 
 
 def test_parse_next_owner_strips_open_obligation_whitespace():
-    raw = json.dumps({
-        "next_owner": "user",
-        "open_obligation": "  user owes X  ",
-        "reason": "r",
-    })
+    raw = json.dumps(
+        {
+            "next_owner": "user",
+            "open_obligation": "  user owes X  ",
+            "reason": "r",
+        }
+    )
     result = _parse_llm_output(raw, target_version=1)
     assert result.open_obligation == "user owes X"
 
 
 def test_parse_next_owner_empty_open_obligation_becomes_none():
-    raw = json.dumps({
-        "next_owner": "user",
-        "open_obligation": "   ",
-        "reason": "r",
-    })
+    raw = json.dumps(
+        {
+            "next_owner": "user",
+            "open_obligation": "   ",
+            "reason": "r",
+        }
+    )
     result = _parse_llm_output(raw, target_version=1)
     assert result.open_obligation is None
 
 
 def test_parse_next_owner_wins_over_decision_when_both_present():
     """If both keys are present, next_owner wins (v3 contract)."""
-    raw = json.dumps({
-        "next_owner": "other",
-        "decision": "waiting_for_me",
-        "reason": "r",
-    })
+    raw = json.dumps(
+        {
+            "next_owner": "other",
+            "decision": "waiting_for_me",
+            "reason": "r",
+        }
+    )
     result = _parse_llm_output(raw, target_version=1)
     assert result.decision == WaitingForMeDecision.NOT_WAITING_FOR_ME
     assert result.next_owner is not None
@@ -489,12 +525,14 @@ async def test_owner_inversion_user_question_is_not_waiting_for_me():
     """User asks a direct question; next_owner should be OTHER → NWM."""
     conv = _make_conversation([("outbound", "הבאת קופסה קטנה יותר?")])
     response = _mock_openai_response(
-        json.dumps({
-            "next_owner": "other",
-            "open_obligation": "other person must answer whether they brought a smaller box",
-            "confidence": 0.95,
-            "reason": "User asked a direct question; other person must answer next.",
-        })
+        json.dumps(
+            {
+                "next_owner": "other",
+                "open_obligation": "other person must answer whether they brought a smaller box",
+                "confidence": 0.95,
+                "reason": "User asked a direct question; other person must answer next.",
+            }
+        )
     )
     client = _mock_client(response)
     analyzer = LLMWaitingForMeAnalyzer(client=client, prompt_version="v3")
@@ -529,12 +567,14 @@ async def test_waiting_for_me_analyzer_protocol_raises_not_implemented():
 
 async def test_analyze_with_raw_returns_result_and_raw():
     """analyze_with_raw returns both the result and the raw LLM response."""
-    raw = json.dumps({
-        "next_owner": "user",
-        "open_obligation": "user owes a reply",
-        "confidence": 0.9,
-        "reason": "User must reply.",
-    })
+    raw = json.dumps(
+        {
+            "next_owner": "user",
+            "open_obligation": "user owes a reply",
+            "confidence": 0.9,
+            "reason": "User must reply.",
+        }
+    )
     response = _mock_openai_response(raw)
     client = _mock_client(response)
 
@@ -548,16 +588,20 @@ async def test_analyze_with_raw_returns_result_and_raw():
 
 async def test_analyze_reasoning_model_uses_larger_token_budget():
     """Reasoning models (gpt-5+) get max_completion_tokens=4000, no temperature."""
-    raw = json.dumps({
-        "next_owner": "user",
-        "open_obligation": "user owes a reply",
-        "confidence": 0.9,
-        "reason": "User must reply.",
-    })
+    raw = json.dumps(
+        {
+            "next_owner": "user",
+            "open_obligation": "user owes a reply",
+            "confidence": 0.9,
+            "reason": "User must reply.",
+        }
+    )
     response = _mock_openai_response(raw)
     client = _mock_client(response)
 
-    analyzer = LLMWaitingForMeAnalyzer(client=client, model="gpt-5", prompt_version="v3")
+    analyzer = LLMWaitingForMeAnalyzer(
+        client=client, model="gpt-5", prompt_version="v3"
+    )
     conv = _make_conversation()
     await analyzer.analyze(conv)
 

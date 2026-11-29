@@ -105,7 +105,9 @@ class PostgresIdempotencyStore(IdempotencyStore[TOutput], Generic[TOutput]):
 
     async def reserve(self, key: str) -> ReserveResult:
         token = uuid.uuid4()
-        lease_expires = datetime.now(timezone.utc) + timedelta(seconds=self._lease_seconds)
+        lease_expires = datetime.now(timezone.utc) + timedelta(
+            seconds=self._lease_seconds
+        )
 
         async with self._session() as session:
             # 1. Try to INSERT a fresh claim.
@@ -133,8 +135,9 @@ class PostgresIdempotencyStore(IdempotencyStore[TOutput], Generic[TOutput]):
                 return ReserveResult(ReserveStatus.COMPLETED)
 
             # 3. In-progress: check lease.
-            if existing.lease_expires_at is not None and existing.lease_expires_at > datetime.now(
-                timezone.utc
+            if (
+                existing.lease_expires_at is not None
+                and existing.lease_expires_at > datetime.now(timezone.utc)
             ):
                 return ReserveResult(ReserveStatus.IN_PROGRESS)
 
@@ -180,7 +183,10 @@ class PostgresIdempotencyStore(IdempotencyStore[TOutput], Generic[TOutput]):
             owner_token,
             state=_STATE_FAILURE,
             outcome=payload,
-            extra={"error_type": outcome.error_type, "error_message": outcome.error_message},
+            extra={
+                "error_type": outcome.error_type,
+                "error_message": outcome.error_message,
+            },
         )
 
     async def put_indeterminate(
@@ -195,7 +201,10 @@ class PostgresIdempotencyStore(IdempotencyStore[TOutput], Generic[TOutput]):
             owner_token,
             state=_STATE_INDETERMINATE,
             outcome=payload,
-            extra={"error_type": outcome.error_type, "error_message": outcome.error_message},
+            extra={
+                "error_type": outcome.error_type,
+                "error_message": outcome.error_message,
+            },
         )
 
     async def release(self, key: str, owner_token: uuid.UUID) -> None:
@@ -209,9 +218,10 @@ class PostgresIdempotencyStore(IdempotencyStore[TOutput], Generic[TOutput]):
                 "DELETE FROM idempotency_operations "
                 "WHERE key = :key AND owner_token = :token AND state = 'IN_PROGRESS'"
             )
-            result = cast(CursorResult[Any], await session.execute(
-                stmt, {"key": key, "token": str(owner_token)}
-            ))
+            result = cast(
+                CursorResult[Any],
+                await session.execute(stmt, {"key": key, "token": str(owner_token)}),
+            )
             if result.rowcount == 0:
                 raise LostOwnershipError(
                     f"release() for key {key!r} affected 0 rows; ownership lost."
@@ -227,7 +237,9 @@ class PostgresIdempotencyStore(IdempotencyStore[TOutput], Generic[TOutput]):
                     IdempotencyOperationRow.owner_token == owner_token,
                     IdempotencyOperationRow.state == _STATE_IN_PROGRESS,
                 )
-                .values(lease_expires_at=new_expiry, updated_at=datetime.now(timezone.utc))
+                .values(
+                    lease_expires_at=new_expiry, updated_at=datetime.now(timezone.utc)
+                )
             )
             result = cast(CursorResult[Any], await session.execute(stmt))
             return result.rowcount > 0

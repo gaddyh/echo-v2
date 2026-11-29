@@ -236,17 +236,25 @@ class _FakeHandlers:
         self.calls: list[str] = []
 
     async def handle_responsibility_done(
-        self, event: BotEvent, active_id: str,
+        self,
+        event: BotEvent,
+        active_id: str,
     ) -> None:
         self.calls.append(f"done:{active_id}")
 
     async def handle_responsibility_snooze(
-        self, event: BotEvent, active_id: str, preset: str | None,
+        self,
+        event: BotEvent,
+        active_id: str,
+        preset: str | None,
     ) -> None:
         self.calls.append(f"snooze:{active_id}:{preset}")
 
     async def handle_responsibility_dismiss(
-        self, event: BotEvent, active_id: str, reason: str | None,
+        self,
+        event: BotEvent,
+        active_id: str,
+        reason: str | None,
     ) -> None:
         self.calls.append(f"dismiss:{active_id}:{reason}")
 
@@ -289,7 +297,9 @@ class _FakeFlowRegistry:
         self.flow_events: list[BotEvent] = []
 
     async def active_flow_for(
-        self, event: BotEvent, user_id: str,
+        self,
+        event: BotEvent,
+        user_id: str,
     ) -> bool:
         if self.has_flow:
             self.flow_events.append(event)

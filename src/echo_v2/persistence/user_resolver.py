@@ -36,7 +36,9 @@ class InMemoryUserResolver:
     def __init__(self) -> None:
         self._users: dict[str, tuple[str, str]] = {}
 
-    def add_user(self, phone: str, user_id: str, timezone: str = "Asia/Jerusalem") -> None:
+    def add_user(
+        self, phone: str, user_id: str, timezone: str = "Asia/Jerusalem"
+    ) -> None:
         """Register a user for testing."""
         self._users[normalize_phone_e164(phone)] = (user_id, timezone)
 

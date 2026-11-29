@@ -246,7 +246,11 @@ def test_safe_dialog360_http_inputs_strips_url_and_payload():
     assert "secret message" not in str(sanitized)
     assert "api.360dialog.io" not in str(sanitized)
 
-    assert sanitized == {"provider": "dialog360", "operation": "send_text", "is_write": True}
+    assert sanitized == {
+        "provider": "dialog360",
+        "operation": "send_text",
+        "is_write": True,
+    }
 
 
 def test_safe_dialog360_http_output():
@@ -287,7 +291,11 @@ def test_safe_green_http_inputs_strips_url_and_body():
 def test_safe_green_http_inputs_no_connection_id():
     inputs = {"operation": "get_settings", "is_write": False}
     sanitized = safe_green_http_inputs(inputs)
-    assert sanitized == {"provider": "green", "operation": "get_settings", "is_write": False}
+    assert sanitized == {
+        "provider": "green",
+        "operation": "get_settings",
+        "is_write": False,
+    }
     assert "connection_id_hash" not in sanitized
 
 
@@ -371,5 +379,9 @@ def test_no_message_text_in_any_sanitizer():
     assert secret not in str(safe_scheduling_execute_inputs({"action": action}))
     assert secret not in str(safe_bot_send_inputs({"action": action}))
 
-    http_inputs = {"url": "https://example.com", "payload": {"text": secret}, "operation": "send"}
+    http_inputs = {
+        "url": "https://example.com",
+        "payload": {"text": secret},
+        "operation": "send",
+    }
     assert secret not in str(safe_dialog360_http_inputs(http_inputs))

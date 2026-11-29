@@ -228,7 +228,8 @@ class BotCommandParser:
             if action_type.startswith("snooze:"):
                 preset = action_type.split(":", 1)[1]
                 return ResponsibilitySnooze(
-                    responsibility_id=active_id, preset=preset,
+                    responsibility_id=active_id,
+                    preset=preset,
                 )
             if action_type == "dismiss":
                 return ResponsibilityDismiss(responsibility_id=active_id)
@@ -242,7 +243,8 @@ class BotCommandParser:
             active_id = parts[1]
             reason = parts[2]
             return ResponsibilityDismiss(
-                responsibility_id=active_id, reason=reason,
+                responsibility_id=active_id,
+                reason=reason,
             )
 
         # onboarding:start, onboarding:info, onboarding:connect, onboarding:show_qr

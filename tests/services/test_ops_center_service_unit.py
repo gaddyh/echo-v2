@@ -53,37 +53,82 @@ def test_user_health_disconnected_statuses() -> None:
 
 def test_user_health_pairing_and_provisioning() -> None:
     service = _service()
-    assert service._user_health(
-        provider="baileys", connection_status="pairing_required", status_age=1.0,
-        worker_available=True, pending=0, exhausted=0, expired_leases=0,
-    )[0] == "awaiting_pairing"
-    assert service._user_health(
-        provider="baileys", connection_status="connecting", status_age=1.0,
-        worker_available=True, pending=0, exhausted=0, expired_leases=0,
-    )[0] == "provisioning"
+    assert (
+        service._user_health(
+            provider="baileys",
+            connection_status="pairing_required",
+            status_age=1.0,
+            worker_available=True,
+            pending=0,
+            exhausted=0,
+            expired_leases=0,
+        )[0]
+        == "awaiting_pairing"
+    )
+    assert (
+        service._user_health(
+            provider="baileys",
+            connection_status="connecting",
+            status_age=1.0,
+            worker_available=True,
+            pending=0,
+            exhausted=0,
+            expired_leases=0,
+        )[0]
+        == "provisioning"
+    )
 
 
 def test_user_health_backlog_and_failures_before_staleness() -> None:
     service = _service()
-    assert service._user_health(
-        provider="baileys", connection_status="connected", status_age=10.0,
-        worker_available=True, pending=0, exhausted=2, expired_leases=0,
-    )[0] == "processing_failures"
-    assert service._user_health(
-        provider="baileys", connection_status="connected", status_age=10.0,
-        worker_available=True, pending=3, exhausted=0, expired_leases=1,
-    )[0] == "ingestion_backlog"
+    assert (
+        service._user_health(
+            provider="baileys",
+            connection_status="connected",
+            status_age=10.0,
+            worker_available=True,
+            pending=0,
+            exhausted=2,
+            expired_leases=0,
+        )[0]
+        == "processing_failures"
+    )
+    assert (
+        service._user_health(
+            provider="baileys",
+            connection_status="connected",
+            status_age=10.0,
+            worker_available=True,
+            pending=3,
+            exhausted=0,
+            expired_leases=1,
+        )[0]
+        == "ingestion_backlog"
+    )
 
 
 def test_user_health_stale_then_unknown() -> None:
     service = _service()
+    assert (
+        service._user_health(
+            provider="baileys",
+            connection_status="connected",
+            status_age=90000.0,
+            worker_available=True,
+            pending=0,
+            exhausted=0,
+            expired_leases=0,
+        )[0]
+        == "status_stale"
+    )
     assert service._user_health(
-        provider="baileys", connection_status="connected", status_age=90000.0,
-        worker_available=True, pending=0, exhausted=0, expired_leases=0,
-    )[0] == "status_stale"
-    assert service._user_health(
-        provider="baileys", connection_status="unknown", status_age=None,
-        worker_available=True, pending=0, exhausted=0, expired_leases=0,
+        provider="baileys",
+        connection_status="unknown",
+        status_age=None,
+        worker_available=True,
+        pending=0,
+        exhausted=0,
+        expired_leases=0,
     ) == ("unknown", "Connection status: unknown")
 
 

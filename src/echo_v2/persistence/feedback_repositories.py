@@ -107,10 +107,7 @@ class InMemoryWaitingForMeFeedbackRepository:
         # Semantic dedup: first feedback for a result_id wins.
         if result_id is not None:
             for row in self._rows:
-                if (
-                    row.user_id == user_id
-                    and row.result_id == result_id
-                ):
+                if row.user_id == user_id and row.result_id == result_id:
                     return None
 
         feedback = WaitingForMeFeedback(
@@ -130,8 +127,7 @@ class InMemoryWaitingForMeFeedbackRepository:
     async def delete_expired(self, *, now: datetime) -> int:
         before = len(self._rows)
         self._rows = [
-            r for r in self._rows
-            if r.expires_at is None or r.expires_at > now
+            r for r in self._rows if r.expires_at is None or r.expires_at > now
         ]
         return before - len(self._rows)
 
@@ -480,7 +476,9 @@ class InMemoryWaitingForMeActionRepository:
         else:
             assert muted_until is not None
             await self._mute_repo.mute_temporary(
-                user_id=user_id, chat_id=chat_id, muted_until=muted_until,
+                user_id=user_id,
+                chat_id=chat_id,
+                muted_until=muted_until,
             )
         return ActionCommandResult(outcome=HandlingOutcome.APPLIED)
 

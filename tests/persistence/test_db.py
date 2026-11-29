@@ -72,7 +72,9 @@ def test_async_session_factory_returns_sessionmaker():
 
 def test_create_sync_engine_for_migrations():
     """The sync engine uses the same psycopg URL (not stripped)."""
-    engine = create_sync_engine_for_migrations("postgresql+psycopg://u:p@localhost:5432/db")
+    engine = create_sync_engine_for_migrations(
+        "postgresql+psycopg://u:p@localhost:5432/db"
+    )
     assert engine is not None
     # The URL should still contain +psycopg
     assert "+psycopg" in str(engine.url)

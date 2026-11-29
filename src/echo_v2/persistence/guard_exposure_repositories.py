@@ -66,7 +66,9 @@ class InMemoryGuardExposureAssessmentRepository:
         return assessment_id
 
     async def get(self, assessment_id: str) -> ExposureAssessment | None:
-        return next((item for item in self.assessments if item.id == assessment_id), None)
+        return next(
+            (item for item in self.assessments if item.id == assessment_id), None
+        )
 
     async def list_for_children(
         self,
@@ -82,10 +84,19 @@ class InMemoryGuardExposureAssessmentRepository:
     ) -> list[ExposureAssessment]:
         allowed = set(child_user_ids)
         rows = [
-            item for item in self.assessments
+            item
+            for item in self.assessments
             if item.child_user_id in allowed
-            and (created_after is None or (item.created_at or datetime.min.replace(tzinfo=timezone.utc)) >= created_after)
-            and (created_before is None or (item.created_at or datetime.max.replace(tzinfo=timezone.utc)) < created_before)
+            and (
+                created_after is None
+                or (item.created_at or datetime.min.replace(tzinfo=timezone.utc))
+                >= created_after
+            )
+            and (
+                created_before is None
+                or (item.created_at or datetime.max.replace(tzinfo=timezone.utc))
+                < created_before
+            )
             and (chat_id is None or item.chat_id == chat_id)
             and _matches_chat_name(item.chat_name, chat_name)
             and _matches_decision(item, decision)
@@ -99,8 +110,13 @@ class InMemoryGuardExposureAssessmentRepository:
         )
         if before is not None:
             rows = [
-                item for item in rows
-                if (item.created_at or datetime.min.replace(tzinfo=timezone.utc), item.id or "") < before
+                item
+                for item in rows
+                if (
+                    item.created_at or datetime.min.replace(tzinfo=timezone.utc),
+                    item.id or "",
+                )
+                < before
             ]
         return rows[: max(0, limit)]
 
@@ -142,12 +158,16 @@ class InMemoryGuardExposureAssessmentRepository:
             state: GuardChatState | None = await self._state.get(child_user_id, chat_id)
             if state is None or state.activity_version != target_version:
                 return "stale", None
-        assessment_id = await self.save(replace(assessment, target_version=target_version))
+        assessment_id = await self.save(
+            replace(assessment, target_version=target_version)
+        )
         return "committed", assessment_id
 
 
 def _matches_chat_name(chat_value: str | None, chat_name: str | None) -> bool:
-    return not chat_name or chat_name.strip().casefold() in (chat_value or "").casefold()
+    return (
+        not chat_name or chat_name.strip().casefold() in (chat_value or "").casefold()
+    )
 
 
 def _matches_decision(item: ExposureAssessment, decision: str | None) -> bool:

@@ -202,7 +202,10 @@ def test_parse_image_message_populates_media_fields():
     assert isinstance(event, ProviderMessageEvent)
     assert event.kind is MessageKind.IMAGE
     assert event.text == "look at this"
-    assert event.media_download_url == "https://api.green-api.com/waInstance123/file/img.jpeg"
+    assert (
+        event.media_download_url
+        == "https://api.green-api.com/waInstance123/file/img.jpeg"
+    )
     assert event.media_mime_type == "image/jpeg"
     assert event.media_file_name == "photo.jpeg"
 
@@ -226,7 +229,10 @@ def test_parse_document_message_populates_media_fields():
     assert isinstance(event, ProviderMessageEvent)
     assert event.kind is MessageKind.DOCUMENT
     assert event.text == "the report"
-    assert event.media_download_url == "https://api.green-api.com/waInstance123/file/report.pdf"
+    assert (
+        event.media_download_url
+        == "https://api.green-api.com/waInstance123/file/report.pdf"
+    )
     assert event.media_mime_type == "application/pdf"
     assert event.media_file_name == "report.pdf"
 
@@ -249,7 +255,10 @@ def test_parse_video_message_populates_media_fields():
     event = GreenEventAdapter().parse(payload)
     assert isinstance(event, ProviderMessageEvent)
     assert event.kind is MessageKind.VIDEO
-    assert event.media_download_url == "https://api.green-api.com/waInstance123/file/clip.mp4"
+    assert (
+        event.media_download_url
+        == "https://api.green-api.com/waInstance123/file/clip.mp4"
+    )
     assert event.media_mime_type == "video/mp4"
     assert event.media_file_name == "clip.mp4"
 
@@ -307,7 +316,10 @@ def test_parse_audio_message_populates_audio_fields():
     assert isinstance(event, ProviderMessageEvent)
     assert event.kind is MessageKind.AUDIO
     assert event.text is None
-    assert event.media_download_url == "https://api.green-api.com/waInstance123/file/abc.ogg"
+    assert (
+        event.media_download_url
+        == "https://api.green-api.com/waInstance123/file/abc.ogg"
+    )
     assert event.media_mime_type == "audio/ogg"
     assert event.media_file_name == "voice-message.ogg"
 

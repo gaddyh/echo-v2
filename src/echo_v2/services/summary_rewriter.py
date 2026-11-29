@@ -142,9 +142,7 @@ class SummaryRewriter:
 
         invocation_id = uuid4()
         try:
-            response = await self._client.chat.completions.create(
-                **request_kwargs
-            )
+            response = await self._client.chat.completions.create(**request_kwargs)
         except Exception as exc:  # noqa: BLE001 - best-effort, fall back to original
             _logger.warning("Summary rewrite API error, using original: %s", exc)
             await self._record_usage(

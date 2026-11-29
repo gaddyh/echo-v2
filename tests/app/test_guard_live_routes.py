@@ -23,16 +23,31 @@ class FakeLiveService:
     def __init__(self) -> None:
         now = datetime.now(timezone.utc)
         self.run = GuardEvalRun(
-            id="run-1", scenario_id="gold_parent_01_he_knows_where_she_waits",
-            requester_key="key", request_id="request", gold_version="5", gold_label="gold",
-            status=GuardEvalRunStatus.COMPLETED, model="model", prompt_version="prompt",
-            analyzer_version="analyzer", taxonomy_version="v1", created_at=now,
+            id="run-1",
+            scenario_id="gold_parent_01_he_knows_where_she_waits",
+            requester_key="key",
+            request_id="request",
+            gold_version="5",
+            gold_label="gold",
+            status=GuardEvalRunStatus.COMPLETED,
+            model="model",
+            prompt_version="prompt",
+            analyzer_version="analyzer",
+            taxonomy_version="v1",
+            created_at=now,
         )
         self.snapshot = GuardEvalSnapshot(
-            id="snapshot-1", run_id="run-1", scenario_id=self.run.scenario_id,
-            ordinal=0, after_message_id="m2", expected={"decision": "none"},
-            actual={"decision": "watch"}, diff={"difference": True, "failure": True},
-            has_difference=True, failure=True, created_at=now,
+            id="snapshot-1",
+            run_id="run-1",
+            scenario_id=self.run.scenario_id,
+            ordinal=0,
+            after_message_id="m2",
+            expected={"decision": "none"},
+            actual={"decision": "watch"},
+            diff={"difference": True, "failure": True},
+            has_difference=True,
+            failure=True,
+            created_at=now,
         )
         self.judgment: GuardEvalJudgment | None = None
 
@@ -51,9 +66,13 @@ class FakeLiveService:
 
     async def set_judgment(self, **kwargs):
         self.judgment = GuardEvalJudgment(
-            snapshot_id=kwargs["snapshot_id"], reviewer_key=kwargs["reviewer_key"],
-            label=kwargs["label"], note=kwargs["note"], reason=kwargs["reason"],
-            created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc),
+            snapshot_id=kwargs["snapshot_id"],
+            reviewer_key=kwargs["reviewer_key"],
+            label=kwargs["label"],
+            note=kwargs["note"],
+            reason=kwargs["reason"],
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc),
         )
         return self.judgment
 
@@ -80,7 +99,9 @@ async def test_live_run_start_returns_async_location() -> None:
 async def test_saved_run_bundle_and_snapshot_feedback_are_replayable() -> None:
     service = FakeLiveService()
     async with _client(service) as client:
-        runs = await client.get("/api/demo/guard/live/runs?scenario_id=gold_parent_01_he_knows_where_she_waits")
+        runs = await client.get(
+            "/api/demo/guard/live/runs?scenario_id=gold_parent_01_he_knows_where_she_waits"
+        )
         bundle = await client.get("/api/demo/guard/live/runs/run-1")
         feedback = await client.post(
             "/api/demo/guard/live/judgments",

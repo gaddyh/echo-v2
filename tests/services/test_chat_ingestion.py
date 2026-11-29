@@ -87,12 +87,28 @@ async def test_eager_media_enrichment_runs_for_all_media_types():
         InMemoryIngestionRepository(message_repo, chat_state_repo),
         media_enrichment_service=enrichment,  # type: ignore[arg-type]
     )
-    for kind in (MessageKind.AUDIO, MessageKind.IMAGE, MessageKind.VIDEO, MessageKind.DOCUMENT):
+    for kind in (
+        MessageKind.AUDIO,
+        MessageKind.IMAGE,
+        MessageKind.VIDEO,
+        MessageKind.DOCUMENT,
+    ):
         event = _make_event(provider_message_id=f"{kind.value}-1")
-        event = event.__class__(**{**event.__dict__, "kind": kind, "media_download_url": "https://media.test/item"})
-        assert await service.ingest_message(event, user_id="user-1", connection_id="connection")
+        event = event.__class__(
+            **{
+                **event.__dict__,
+                "kind": kind,
+                "media_download_url": "https://media.test/item",
+            }
+        )
+        assert await service.ingest_message(
+            event, user_id="user-1", connection_id="connection"
+        )
     assert [message.message_type for message in enrichment.messages] == [
-        "audio", "image", "video", "document"
+        "audio",
+        "image",
+        "video",
+        "document",
     ]
 
 
@@ -114,9 +130,7 @@ async def test_private_inbound_sender_name_becomes_chat_name():
 
 async def test_group_sender_name_does_not_become_chat_name():
     service = _make_service(private_only=False)
-    event = _make_event(
-        chat_id="group@g.us", sender_name="Sara Henquin", is_group=True
-    )
+    event = _make_event(chat_id="group@g.us", sender_name="Sara Henquin", is_group=True)
 
     await service.ingest_message(event, user_id="user-1", connection_id="conn-uuid-1")
 
@@ -148,9 +162,7 @@ async def test_inbound_next_analysis_at_uses_message_timestamp():
     message_time = datetime(2026, 9, 10, 12, 0, 0, tzinfo=timezone.utc)
     event = _make_event(timestamp=message_time)
 
-    await service.ingest_message(
-        event, user_id="user-1", connection_id="conn-uuid-1"
-    )
+    await service.ingest_message(event, user_id="user-1", connection_id="conn-uuid-1")
 
     chat = await service._chat_state_repo.get("user-1", "972501234567@c.us")
     assert chat is not None
@@ -193,9 +205,7 @@ async def test_outbound_message_schedules_analysis():
         provider_message_id="msg-2",
     )
 
-    await service.ingest_message(
-        inbound, user_id="user-1", connection_id="conn-uuid-1"
-    )
+    await service.ingest_message(inbound, user_id="user-1", connection_id="conn-uuid-1")
     await service.ingest_message(
         outbound, user_id="user-1", connection_id="conn-uuid-1"
     )
@@ -220,11 +230,14 @@ async def test_older_new_message_is_persisted_without_moving_chat_head():
     first = await service._chat_state_repo.get("user-1", "972501234567@c.us")
     assert first is not None
 
-    assert await service.ingest_message(
-        _make_event(provider_message_id="late", timestamp=older_time),
-        user_id="user-1",
-        connection_id="conn-uuid-1",
-    ) is True
+    assert (
+        await service.ingest_message(
+            _make_event(provider_message_id="late", timestamp=older_time),
+            user_id="user-1",
+            connection_id="conn-uuid-1",
+        )
+        is True
+    )
 
     chat = await service._chat_state_repo.get("user-1", "972501234567@c.us")
     assert chat is not None
@@ -316,9 +329,7 @@ async def test_second_inbound_moves_next_analysis_at_forward():
         timestamp=datetime(2026, 9, 10, 12, 1, tzinfo=timezone.utc),
     )
 
-    await service.ingest_message(
-        event1, user_id="user-1", connection_id="conn-uuid-1"
-    )
+    await service.ingest_message(event1, user_id="user-1", connection_id="conn-uuid-1")
     chat1 = await service._chat_state_repo.get("user-1", "972501234567@c.us")
     assert chat1 is not None
     first_next = chat1.next_analysis_at
@@ -327,9 +338,7 @@ async def test_second_inbound_moves_next_analysis_at_forward():
 
     await asyncio.sleep(0.01)
 
-    await service.ingest_message(
-        event2, user_id="user-1", connection_id="conn-uuid-1"
-    )
+    await service.ingest_message(event2, user_id="user-1", connection_id="conn-uuid-1")
     chat2 = await service._chat_state_repo.get("user-1", "972501234567@c.us")
     assert chat2 is not None
     assert chat2.activity_version == 2
@@ -344,9 +353,7 @@ async def test_duplicate_does_not_change_next_analysis_at():
     service = _make_service(quiet_period_seconds=300)
     event = _make_event(provider_message_id="msg-1")
 
-    await service.ingest_message(
-        event, user_id="user-1", connection_id="conn-uuid-1"
-    )
+    await service.ingest_message(event, user_id="user-1", connection_id="conn-uuid-1")
     chat1 = await service._chat_state_repo.get("user-1", "972501234567@c.us")
     assert chat1 is not None
     first_next = chat1.next_analysis_at
@@ -369,6 +376,7 @@ async def test_duplicate_does_not_change_next_analysis_at():
 async def test_transaction_rollback_on_failure():
     """If the chat state update fails after the message is saved,
     the entire transaction should be a no-op (message not persisted either)."""
+
     class _FailingIngestionRepo:
         async def ingest_if_new(self, **kwargs):
             raise RuntimeError("ingestion failure")

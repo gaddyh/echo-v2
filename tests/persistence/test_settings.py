@@ -49,7 +49,9 @@ def test_load_db_settings_from_env(monkeypatch):
 
 def test_load_db_settings_explicit_url_overrides_env(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://env@localhost/envdb")
-    settings = load_db_settings(database_url="postgresql+psycopg://explicit@localhost/mydb")
+    settings = load_db_settings(
+        database_url="postgresql+psycopg://explicit@localhost/mydb"
+    )
     assert settings.database_url == "postgresql+psycopg://explicit@localhost/mydb"
 
 

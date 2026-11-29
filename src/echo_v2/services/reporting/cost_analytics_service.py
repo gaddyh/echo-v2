@@ -198,12 +198,12 @@ class CostAnalyticsService:
             by_child=self._group(by_child),
         )
 
-    def _group(
-        self, groups: dict[str, list[AiUsageEvent]]
-    ) -> list[CostGroup]:
+    def _group(self, groups: dict[str, list[AiUsageEvent]]) -> list[CostGroup]:
         result: list[CostGroup] = []
         for key, events in groups.items():
-            cost = sum((e.estimated_cost_usd or Decimal(0)) for e in events) or Decimal(0)
+            cost = sum((e.estimated_cost_usd or Decimal(0)) for e in events) or Decimal(
+                0
+            )
             prompt = sum(e.prompt_tokens or 0 for e in events)
             completion = sum(e.completion_tokens or 0 for e in events)
             result.append(

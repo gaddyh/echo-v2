@@ -91,9 +91,7 @@ async def _register_worker(
     )
 
 
-async def _user(
-    session_factory: async_sessionmaker[AsyncSession], phone: str
-) -> str:
+async def _user(session_factory: async_sessionmaker[AsyncSession], phone: str) -> str:
     return await insert_user(session_factory, phone=phone)
 
 
@@ -211,9 +209,7 @@ async def test_concurrent_allocation_does_not_overbook(
 ) -> None:
     await _register_worker(workers, worker_id="waha-1", max_sessions=2)
     await _register_worker(workers, worker_id="waha-2", max_sessions=2)
-    user_ids = [
-        await _user(session_factory, f"+9725000000{i:02d}") for i in range(8)
-    ]
+    user_ids = [await _user(session_factory, f"+9725000000{i:02d}") for i in range(8)]
     results = await asyncio.gather(
         *[sessions.allocate_and_enqueue_create(u) for u in user_ids],
         return_exceptions=True,
@@ -298,17 +294,10 @@ async def test_claim_survives_concurrent_polling(
 ) -> None:
     """Concurrent polls never independently claim the same command."""
     await _register_worker(workers, worker_id="waha-1", max_sessions=20)
-    users = [
-        await _user(session_factory, f"+9725022{i:04d}") for i in range(10)
-    ]
-    await asyncio.gather(
-        *[sessions.allocate_and_enqueue_create(u) for u in users]
-    )
+    users = [await _user(session_factory, f"+9725022{i:04d}") for i in range(10)]
+    await asyncio.gather(*[sessions.allocate_and_enqueue_create(u) for u in users])
     batches = await asyncio.gather(
-        *[
-            sessions.claim_for_worker("waha-1", limit=10)
-            for _ in range(4)
-        ]
+        *[sessions.claim_for_worker("waha-1", limit=10) for _ in range(4)]
     )
     all_claimed = [c.command_id for batch in batches for c in batch]
     # Each command claimed exactly once per poll round: SKIP LOCKED
@@ -358,8 +347,7 @@ async def test_attempt_cap_marks_command_failed(
     async with session_factory() as session:
         await session.execute(
             text(
-                "UPDATE waha_commands SET attempts = :attempts"
-                " WHERE session_name = :s"
+                "UPDATE waha_commands SET attempts = :attempts WHERE session_name = :s"
             ),
             {"attempts": 5, "s": assignment.session_name},
         )
@@ -450,7 +438,9 @@ async def test_apply_lifecycle_first_event_applies_and_queues_effect(
     _user_id, session_name = await _allocate_simple(sessions, workers, session_factory)
     event_at = datetime(2026, 11, 26, 18, 0, 5, tzinfo=timezone.utc)
     outcome = await sessions.apply_lifecycle(
-        session_name, raw_status="STARTING", mapped_status="connecting",
+        session_name,
+        raw_status="STARTING",
+        mapped_status="connecting",
         event_at=event_at,
     )
     assert outcome is not None
@@ -469,14 +459,18 @@ async def test_apply_lifecycle_duplicate_event_keeps_pending_effect(
     _user_id, session_name = await _allocate_simple(sessions, workers, session_factory)
     event_at = datetime(2026, 11, 26, 18, 0, 5, tzinfo=timezone.utc)
     first = await sessions.apply_lifecycle(
-        session_name, raw_status="SCAN_QR_CODE", mapped_status="pairing_required",
+        session_name,
+        raw_status="SCAN_QR_CODE",
+        mapped_status="pairing_required",
         event_at=event_at,
     )
     assert first is not None and first.pending_effect == (
         WahaLifecycleEffect.DELIVER_QR
     )
     duplicate = await sessions.apply_lifecycle(
-        session_name, raw_status="SCAN_QR_CODE", mapped_status="pairing_required",
+        session_name,
+        raw_status="SCAN_QR_CODE",
+        mapped_status="pairing_required",
         event_at=event_at,
     )
     assert duplicate is not None
@@ -513,7 +507,9 @@ async def test_apply_lifecycle_newer_event_replaces_pending_effect(
     t1 = datetime(2026, 11, 26, 18, 0, 5, tzinfo=timezone.utc)
     t2 = datetime(2026, 11, 26, 18, 0, 9, tzinfo=timezone.utc)
     await sessions.apply_lifecycle(
-        session_name, raw_status="SCAN_QR_CODE", mapped_status="pairing_required",
+        session_name,
+        raw_status="SCAN_QR_CODE",
+        mapped_status="pairing_required",
         event_at=t1,
     )
     outcome = await sessions.apply_lifecycle(
@@ -529,7 +525,9 @@ async def test_apply_lifecycle_unknown_session_returns_none(
 ) -> None:
     assert (
         await sessions.apply_lifecycle(
-            "echo-nope", raw_status="WORKING", mapped_status="connected",
+            "echo-nope",
+            raw_status="WORKING",
+            mapped_status="connected",
             event_at=NOW,
         )
         is None
@@ -596,7 +594,8 @@ async def test_clear_pending_effect_is_fenced(
     )
     assert (
         await sessions.clear_pending_effect(
-            session_name, effect=WahaLifecycleEffect.CONFIRM_WORKING,
+            session_name,
+            effect=WahaLifecycleEffect.CONFIRM_WORKING,
             effect_at=t1 + timedelta(seconds=99),
         )
         is False
@@ -619,7 +618,9 @@ async def test_record_qr_stores_hash_and_image_and_clears_effect(
     _user_id, session_name = await _allocate_simple(sessions, workers, session_factory)
     t1 = datetime(2026, 11, 26, 18, 0, 5, tzinfo=timezone.utc)
     await sessions.apply_lifecycle(
-        session_name, raw_status="SCAN_QR_CODE", mapped_status="pairing_required",
+        session_name,
+        raw_status="SCAN_QR_CODE",
+        mapped_status="pairing_required",
         event_at=t1,
     )
     assert (
@@ -651,9 +652,7 @@ async def test_get_by_user_round_trip(
     fetched = await sessions.get_by_user(user_id)
     assert fetched is not None
     assert fetched.session_name == session_name
-    assert (
-        await sessions.get_by_user("99999999-9999-9999-9999-999999999999") is None
-    )
+    assert await sessions.get_by_user("99999999-9999-9999-9999-999999999999") is None
 
 
 def test_effect_mapping() -> None:
@@ -687,7 +686,9 @@ async def test_identity_set_on_working_and_exposed_on_assignment(
     workers: PostgresWahaWorkerRegistry,
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    _, session_name = await _allocated_working_session(sessions, workers, session_factory)
+    _, session_name = await _allocated_working_session(
+        sessions, workers, session_factory
+    )
     at = datetime(2026, 11, 27, 21, 0, tzinfo=timezone.utc)
     outcome = await sessions.apply_lifecycle(
         session_name,
@@ -710,19 +711,28 @@ async def test_identity_preserved_when_working_event_carries_none(
 ) -> None:
     """Old agents never report identity; a WORKING event without it must
     not erase an identity already persisted."""
-    _, session_name = await _allocated_working_session(sessions, workers, session_factory)
+    _, session_name = await _allocated_working_session(
+        sessions, workers, session_factory
+    )
     t1 = datetime(2026, 11, 27, 21, 0, tzinfo=timezone.utc)
     await sessions.apply_lifecycle(
-        session_name, raw_status="SCAN_QR_CODE", mapped_status="pairing_required",
+        session_name,
+        raw_status="SCAN_QR_CODE",
+        mapped_status="pairing_required",
         event_at=t1 - timedelta(minutes=2),
     )
     await sessions.apply_lifecycle(
-        session_name, raw_status="WORKING", mapped_status="connected",
-        event_at=t1, account_phone="972512217037",
+        session_name,
+        raw_status="WORKING",
+        mapped_status="connected",
+        event_at=t1,
+        account_phone="972512217037",
     )
     # A later WORKING event from an old agent (no identity) — preserved.
     await sessions.apply_lifecycle(
-        session_name, raw_status="WORKING", mapped_status="connected",
+        session_name,
+        raw_status="WORKING",
+        mapped_status="connected",
         event_at=t1 + timedelta(minutes=1),
     )
     assignment = await sessions.get(session_name)
@@ -737,11 +747,16 @@ async def test_identity_cleared_on_non_working_transitions(
 ) -> None:
     """Re-pairing (SCAN_QR_CODE), STOPPED and FAILED all clear the identity
     so a stale account can never be verified after a new pairing."""
-    _, session_name = await _allocated_working_session(sessions, workers, session_factory)
+    _, session_name = await _allocated_working_session(
+        sessions, workers, session_factory
+    )
     t1 = datetime(2026, 11, 27, 21, 0, tzinfo=timezone.utc)
     await sessions.apply_lifecycle(
-        session_name, raw_status="WORKING", mapped_status="connected",
-        event_at=t1, account_phone="972512217037",
+        session_name,
+        raw_status="WORKING",
+        mapped_status="connected",
+        event_at=t1,
+        account_phone="972512217037",
     )
     for raw, mapped in (
         ("SCAN_QR_CODE", "pairing_required"),
@@ -751,7 +766,9 @@ async def test_identity_cleared_on_non_working_transitions(
         ("FAILED", "unknown"),
     ):
         await sessions.apply_lifecycle(
-            session_name, raw_status=raw, mapped_status=mapped,
+            session_name,
+            raw_status=raw,
+            mapped_status=mapped,
             event_at=t1 + timedelta(minutes=1),
             account_phone="972512217037" if raw == "WORKING" else None,
         )
@@ -770,15 +787,22 @@ async def test_stale_event_does_not_clear_or_set_identity(
     workers: PostgresWahaWorkerRegistry,
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    _, session_name = await _allocated_working_session(sessions, workers, session_factory)
+    _, session_name = await _allocated_working_session(
+        sessions, workers, session_factory
+    )
     t1 = datetime(2026, 11, 27, 21, 0, tzinfo=timezone.utc)
     await sessions.apply_lifecycle(
-        session_name, raw_status="WORKING", mapped_status="connected",
-        event_at=t1, account_phone="972512217037",
+        session_name,
+        raw_status="WORKING",
+        mapped_status="connected",
+        event_at=t1,
+        account_phone="972512217037",
     )
     # A stale STOPPED (older than the stored WORKING) must not clear.
     outcome = await sessions.apply_lifecycle(
-        session_name, raw_status="STOPPED", mapped_status="unknown",
+        session_name,
+        raw_status="STOPPED",
+        mapped_status="unknown",
         event_at=t1 - timedelta(minutes=5),
     )
     assert outcome is not None and outcome.applied is False
@@ -796,18 +820,25 @@ async def test_identical_replayed_event_persists_identity(
     the first time identity becomes available — the replay must still
     persist it (self-healing), because otherwise identity would depend on
     a state change that already happened."""
-    _, session_name = await _allocated_working_session(sessions, workers, session_factory)
+    _, session_name = await _allocated_working_session(
+        sessions, workers, session_factory
+    )
     t1 = datetime(2026, 11, 27, 21, 0, tzinfo=timezone.utc)
     # First application WITHOUT identity (old agent / not yet reported).
     first = await sessions.apply_lifecycle(
-        session_name, raw_status="WORKING", mapped_status="connected",
+        session_name,
+        raw_status="WORKING",
+        mapped_status="connected",
         event_at=t1,
     )
     assert first is not None and first.applied is True
     # Identical replay, now carrying the identity.
     replay = await sessions.apply_lifecycle(
-        session_name, raw_status="WORKING", mapped_status="connected",
-        event_at=t1, account_phone="972512217037",
+        session_name,
+        raw_status="WORKING",
+        mapped_status="connected",
+        event_at=t1,
+        account_phone="972512217037",
     )
     assert replay is not None and replay.applied is False  # identical fence
     assignment = await sessions.get(session_name)

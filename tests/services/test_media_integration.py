@@ -84,7 +84,9 @@ class FakeMediaSummarizer:
 
     async def summarize_link(self, url: str) -> MediaSummary:
         self.link_calls.append(url)
-        return MediaSummary(text="an article about AI breakthroughs", kind="link", model="fake")
+        return MediaSummary(
+            text="an article about AI breakthroughs", kind="link", model="fake"
+        )
 
     async def close(self) -> None:
         pass
@@ -181,9 +183,13 @@ async def test_all_media_types_in_one_conversation():
     assert texts[5] == "thanks!"  # plain text reply
 
     # --- Persistence assertions ---
-    stored_audio = repo._messages[(audio_msg.connection_id, audio_msg.provider_message_id)]
+    stored_audio = repo._messages[
+        (audio_msg.connection_id, audio_msg.provider_message_id)
+    ]
     assert stored_audio.text == "the audio transcript"
-    stored_image = repo._messages[(image_msg.connection_id, image_msg.provider_message_id)]
+    stored_image = repo._messages[
+        (image_msg.connection_id, image_msg.provider_message_id)
+    ]
     assert stored_image.text == "a photo of a sunset"
     stored_link = repo._messages[(link_msg.connection_id, link_msg.provider_message_id)]
     assert "an article about AI breakthroughs" in stored_link.text
@@ -193,7 +199,9 @@ async def test_audio_only_with_transcriber_no_summarizer():
     """Audio works with just a transcriber, no media summarizer."""
     repo = InMemoryMessageRepository()
     audio_msg = _make_audio_message(offset_minutes=0)
-    reply = _make_message(direction=MessageDirection.OUTBOUND, text="ok", offset_minutes=1)
+    reply = _make_message(
+        direction=MessageDirection.OUTBOUND, text="ok", offset_minutes=1
+    )
     await repo.save(audio_msg)
     await repo.save(reply)
 
@@ -215,7 +223,9 @@ async def test_image_only_with_summarizer_no_transcriber():
     """Image works with just a summarizer, no transcriber."""
     repo = InMemoryMessageRepository()
     image_msg = _make_media_message(offset_minutes=0, message_type="image")
-    reply = _make_message(direction=MessageDirection.OUTBOUND, text="nice", offset_minutes=1)
+    reply = _make_message(
+        direction=MessageDirection.OUTBOUND, text="nice", offset_minutes=1
+    )
     await repo.save(image_msg)
     await repo.save(reply)
 

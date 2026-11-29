@@ -144,12 +144,16 @@ def test_parse_judge_output_non_numeric_score_returns_half():
 
 
 def test_parse_judge_output_clamp_high_to_one():
-    result = _parse_judge_output(json.dumps({"score": 0.75, "explanation": "clamped up"}))
+    result = _parse_judge_output(
+        json.dumps({"score": 0.75, "explanation": "clamped up"})
+    )
     assert result.score == 1.0
 
 
 def test_parse_judge_output_clamp_low_to_zero():
-    result = _parse_judge_output(json.dumps({"score": 0.25, "explanation": "clamped down"}))
+    result = _parse_judge_output(
+        json.dumps({"score": 0.25, "explanation": "clamped down"})
+    )
     assert result.score == 0.0
 
 
@@ -231,9 +235,7 @@ async def test_judge_user_message_with_none_reason_shows_none_placeholder():
 
 async def test_judge_with_run_tree_context():
     """When called inside a traceable context, run_id and run_start_time are set."""
-    response = _mock_openai_response(
-        json.dumps({"score": 1.0, "explanation": "ok"})
-    )
+    response = _mock_openai_response(json.dumps({"score": 1.0, "explanation": "ok"}))
     client = _mock_client(response)
     judge = AnalysisJudge(client=client, model="gpt-test")
 

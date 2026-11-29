@@ -52,11 +52,16 @@ class BaileysMessageConsumer:
         for item in claimed:
             try:
                 if not isinstance(item.event, BaileysMessageEnvelope):
-                    raise TypeError("message consumer received a connection-state event")
+                    raise TypeError(
+                        "message consumer received a connection-state event"
+                    )
                 event = BaileysMessageEvent.from_payload(item.event.payload)
                 _logger.info(
                     "baileys message processing start event_id=%s provider_message_id=%s chat_id=%s kind=%s",
-                    item.event.event_id, event.provider_message_id, event.chat_id, event.kind.value,
+                    item.event.event_id,
+                    event.provider_message_id,
+                    event.chat_id,
+                    event.kind.value,
                 )
                 resolved = await self._repository.resolve_message_user(event)
                 if resolved is None:
@@ -68,9 +73,14 @@ class BaileysMessageConsumer:
                     connection_id=connection_id,
                 )
                 if not await self._repository.complete_claimed_event(item):
-                    raise RuntimeError("Baileys message claim was lost before completion")
+                    raise RuntimeError(
+                        "Baileys message claim was lost before completion"
+                    )
                 processed += 1
-                _logger.info("baileys message processing complete event_id=%s", item.event.event_id)
+                _logger.info(
+                    "baileys message processing complete event_id=%s",
+                    item.event.event_id,
+                )
             except Exception as exc:
                 _logger.exception(
                     "Baileys message event processing failed event_id=%s",

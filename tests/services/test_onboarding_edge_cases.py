@@ -279,11 +279,23 @@ class FakeReconnectRepository:
         self.closed = False
         self.activated = False
 
-    async def list_open_reconnect_requests(self, guardian_user_id: str) -> list[dict[str, object]]:
-        return [self.request] if self.request["guardian_user_id"] == guardian_user_id and not self.closed else []
+    async def list_open_reconnect_requests(
+        self, guardian_user_id: str
+    ) -> list[dict[str, object]]:
+        return (
+            [self.request]
+            if self.request["guardian_user_id"] == guardian_user_id and not self.closed
+            else []
+        )
 
-    async def list_open_reconnect_requests_for_child(self, child_user_id: str) -> list[dict[str, object]]:
-        return [self.request] if self.request["child_user_id"] == child_user_id and not self.closed else []
+    async def list_open_reconnect_requests_for_child(
+        self, child_user_id: str
+    ) -> list[dict[str, object]]:
+        return (
+            [self.request]
+            if self.request["child_user_id"] == child_user_id and not self.closed
+            else []
+        )
 
     async def get_reconnect_request(self, request_id: str) -> dict[str, object] | None:
         return self.request if self.request["id"] == request_id else None
@@ -304,7 +316,9 @@ class FakeBaileysProvisioner:
         return self.result
 
     async def get_status(self, connection: ConnectionRef) -> ConnectionStatusSnapshot:
-        return ConnectionStatusSnapshot(ConnectionStatus.CONNECTED, "open", "+972546610654")
+        return ConnectionStatusSnapshot(
+            ConnectionStatus.CONNECTED, "open", "+972546610654"
+        )
 
 
 # --- Fixtures --------------------------------------------------------------
@@ -320,7 +334,13 @@ def _make_service(
     webhook_base_url="https://echo.example.com",
     poll_interval=0.01,
     poll_max_attempts=3,
-) -> tuple[OnboardingService, FakeBot, FakeUserRepo, InMemoryWhatsAppConnectionRepository, FakeGreenClient]:
+) -> tuple[
+    OnboardingService,
+    FakeBot,
+    FakeUserRepo,
+    InMemoryWhatsAppConnectionRepository,
+    FakeGreenClient,
+]:
     bot = bot or FakeBot()
     user_repo = user_repo or FakeUserRepo()
     connection_repo = connection_repo or InMemoryWhatsAppConnectionRepository()
@@ -362,9 +382,7 @@ async def _start_and_name(
 async def test_failed_user_retries_onboarding():
     """User with 'failed' status falls through to create a new instance."""
     user_repo = FakeUserRepo(allow_recreate=True)
-    service, bot, user_repo, _conn, green_client = _make_service(
-        user_repo=user_repo
-    )
+    service, bot, user_repo, _conn, green_client = _make_service(user_repo=user_repo)
 
     # Pre-create a user in 'failed' state.
     await user_repo.create_user(PHONE, onboarding_status="failed")
@@ -397,9 +415,7 @@ async def test_create_user_exception_returns():
     """create_user raising → logged and returns silently."""
     user_repo = FakeUserRepo()
     user_repo.create_should_fail = True
-    service, bot, _user_repo, _conn, green_client = _make_service(
-        user_repo=user_repo
-    )
+    service, bot, _user_repo, _conn, green_client = _make_service(user_repo=user_repo)
 
     await service.start_onboarding(PHONE)
 
@@ -1003,9 +1019,7 @@ async def test_connection_established_already_active_skips_welcome():
 async def test_connection_established_by_id_no_phone_lookup():
     """User repo without get_phone_by_id → _lookup_phone None → return."""
     user_repo = FakeUserRepoNoPhoneLookup()
-    service, bot, _user_repo, _conn, _green_client = _make_service(
-        user_repo=user_repo
-    )
+    service, bot, _user_repo, _conn, _green_client = _make_service(user_repo=user_repo)
 
     await user_repo.create_user(PHONE, onboarding_status="pending")
 
@@ -1062,9 +1076,7 @@ async def test_disconnect_notification_failed_user_suppressed():
 async def test_disconnect_notification_no_phone_lookup():
     """User repo without get_phone_by_id → no crash, no send."""
     user_repo = FakeUserRepoNoPhoneLookup()
-    service, bot, _user_repo, _conn, _green_client = _make_service(
-        user_repo=user_repo
-    )
+    service, bot, _user_repo, _conn, _green_client = _make_service(user_repo=user_repo)
 
     await user_repo.create_user(PHONE, onboarding_status="active")
 
@@ -1224,7 +1236,9 @@ async def test_start_onboarding_pending_with_provisioning_connection():
     service, bot, user_repo, conn_repo, _green_client = _make_service()
     user_id = await user_repo.create_user(PHONE, first_name="Dana")
     await user_repo.update_first_name(user_id, "Dana")
-    await conn_repo.save(_make_connection(user_id, ConnectionStatus.PROVISIONING, conn_repo))
+    await conn_repo.save(
+        _make_connection(user_id, ConnectionStatus.PROVISIONING, conn_repo)
+    )
 
     await service.start_onboarding(PHONE)
 
@@ -1239,12 +1253,15 @@ async def test_start_onboarding_pending_with_pairing_required_connection():
     service, bot, user_repo, conn_repo, _green_client = _make_service()
     user_id = await user_repo.create_user(PHONE, first_name="Dana")
     await user_repo.update_first_name(user_id, "Dana")
-    await conn_repo.save(_make_connection(user_id, ConnectionStatus.PAIRING_REQUIRED, conn_repo))
+    await conn_repo.save(
+        _make_connection(user_id, ConnectionStatus.PAIRING_REQUIRED, conn_repo)
+    )
 
     await service.start_onboarding(PHONE)
 
     ready_buttons = [
-        (p, b, btns) for p, b, btns in bot.sent_buttons
+        (p, b, btns)
+        for p, b, btns in bot.sent_buttons
         if any(x["id"] == "onboarding:show_qr" for x in btns)
     ]
     assert len(ready_buttons) == 1
@@ -1257,7 +1274,9 @@ async def test_start_onboarding_pending_with_connected_connection():
     service, bot, user_repo, conn_repo, green_client = _make_service()
     user_id = await user_repo.create_user(PHONE, first_name="Dana")
     await user_repo.update_first_name(user_id, "Dana")
-    await conn_repo.save(_make_connection(user_id, ConnectionStatus.CONNECTED, conn_repo))
+    await conn_repo.save(
+        _make_connection(user_id, ConnectionStatus.CONNECTED, conn_repo)
+    )
 
     green_client.set_state_sequence(["notAuthorized"])
     await service.start_onboarding(PHONE)
@@ -1276,7 +1295,9 @@ async def test_start_pairing_existing_provisioning():
     service, bot, user_repo, conn_repo, _green_client = _make_service()
     user_id = await user_repo.create_user(PHONE, first_name="Dana")
     await user_repo.update_first_name(user_id, "Dana")
-    await conn_repo.save(_make_connection(user_id, ConnectionStatus.PROVISIONING, conn_repo))
+    await conn_repo.save(
+        _make_connection(user_id, ConnectionStatus.PROVISIONING, conn_repo)
+    )
 
     await service.start_pairing(user_id, PHONE)
 
@@ -1291,7 +1312,9 @@ async def test_start_pairing_existing_pairing_required_sends_qr():
     service, bot, user_repo, conn_repo, green_client = _make_service()
     user_id = await user_repo.create_user(PHONE, first_name="Dana")
     await user_repo.update_first_name(user_id, "Dana")
-    await conn_repo.save(_make_connection(user_id, ConnectionStatus.PAIRING_REQUIRED, conn_repo))
+    await conn_repo.save(
+        _make_connection(user_id, ConnectionStatus.PAIRING_REQUIRED, conn_repo)
+    )
 
     green_client.set_state_sequence(["authorized"])
     await service.start_pairing(user_id, PHONE)
@@ -1326,6 +1349,7 @@ async def test_start_pairing_pool_hit_sends_qr():
     row_id = await pool_repo.reserve_creation_slot(1)
     assert row_id is not None
     from echo_v2.ports.whatsapp import ConnectionRef, ProviderCredentials
+
     await pool_repo.mark_created(
         row_id,
         ConnectionRef(provider="green", provider_connection_id="pool-inst-1"),
@@ -1406,7 +1430,8 @@ async def test_prepare_instance_pool_refill_requested():
     assert user is not None
     # [הצג QR] button was sent (instance ready).
     ready_buttons = [
-        (p, b, btns) for p, b, btns in bot.sent_buttons
+        (p, b, btns)
+        for p, b, btns in bot.sent_buttons
         if any(x["id"] == "onboarding:show_qr" for x in btns)
     ]
     assert len(ready_buttons) == 1
@@ -1424,6 +1449,7 @@ async def test_prepare_instance_failure_message_send_fails():
         if "מצטער" in text:
             raise RuntimeError("send boom")
         bot.sent.append((phone, text))
+
     bot.send_text = _selective_fail  # type: ignore[assignment]
 
     await service.start_onboarding(PHONE)
@@ -1461,7 +1487,9 @@ async def test_show_pairing_qr_provisioning_sends_still_preparing():
     service, bot, user_repo, conn_repo, _green_client = _make_service()
     user_id = await user_repo.create_user(PHONE, first_name="Dana")
     await user_repo.update_first_name(user_id, "Dana")
-    await conn_repo.save(_make_connection(user_id, ConnectionStatus.PROVISIONING, conn_repo))
+    await conn_repo.save(
+        _make_connection(user_id, ConnectionStatus.PROVISIONING, conn_repo)
+    )
 
     await service.show_pairing_qr(user_id, PHONE)
 
@@ -1551,6 +1579,7 @@ async def test_claim_pool_and_send_qr_conn_none_after_save():
     # Mock get_by_user to return None (conn not found after save).
     async def _return_none(_user_id):
         return None
+
     conn_repo.get_by_user = _return_none  # type: ignore[assignment]
 
     pooled = PooledInstance(
@@ -1576,6 +1605,7 @@ async def test_ensure_poll_task_duplicate_not_started():
     # Create a fake running task.
     async def _long_running():
         await asyncio.sleep(100)
+
     service._poll_tasks["user-1"] = asyncio.create_task(_long_running())
 
     service._ensure_poll_task("user-1", PHONE, "inst-1", "token-1")
@@ -1771,7 +1801,9 @@ async def test_resend_otp_state_check_exception():
 
     service, _bot, user_repo, conn_repo, green_client = _make_service()
     user_id = await user_repo.create_user(PHONE, onboarding_status="pending")
-    await conn_repo.save(_make_connection(user_id, ConnectionStatus.PROVISIONING, conn_repo))
+    await conn_repo.save(
+        _make_connection(user_id, ConnectionStatus.PROVISIONING, conn_repo)
+    )
 
     green_client.get_state_should_fail = True
     handled = await service.handle_resend_request(PHONE)
@@ -1786,7 +1818,9 @@ async def test_resend_otp_authorized_already_active():
     service, bot, user_repo, conn_repo, green_client = _make_service()
     user_id = await user_repo.create_user(PHONE, onboarding_status="active")
     await user_repo.update_onboarding_status(user_id, "active")
-    await conn_repo.save(_make_connection(user_id, ConnectionStatus.CONNECTED, conn_repo))
+    await conn_repo.save(
+        _make_connection(user_id, ConnectionStatus.CONNECTED, conn_repo)
+    )
 
     green_client.set_state_sequence(["authorized"])
     handled = await service.handle_resend_request(PHONE)
@@ -1802,7 +1836,9 @@ async def test_resend_otp_authorized_no_existing_user():
 
     service, bot, user_repo, conn_repo, green_client = _make_service()
     user_id = await user_repo.create_user(PHONE, onboarding_status="pending")
-    await conn_repo.save(_make_connection(user_id, ConnectionStatus.PROVISIONING, conn_repo))
+    await conn_repo.save(
+        _make_connection(user_id, ConnectionStatus.PROVISIONING, conn_repo)
+    )
 
     # Remove from _users so get_by_phone returns None inside _resend_otp.
     del user_repo._users[PHONE]
@@ -1875,6 +1911,7 @@ async def test_fallback_to_otp_qr_failed_notice_send_failure():
         sent_texts.append((phone, text))
         if "לא הצלחתי לשלוח את ה-QR" in text:
             raise RuntimeError("send boom")
+
     bot.send_text = _tracking_send  # type: ignore[assignment]
 
     conn_ref = ConnectionRef(provider="green", provider_connection_id="inst-1")
@@ -1902,7 +1939,9 @@ async def test_resend_qr_state_check_exception():
 
     service, bot, user_repo, conn_repo, green_client = _make_service()
     user_id = await user_repo.create_user(PHONE, onboarding_status="pending")
-    await conn_repo.save(_make_connection(user_id, ConnectionStatus.PROVISIONING, conn_repo))
+    await conn_repo.save(
+        _make_connection(user_id, ConnectionStatus.PROVISIONING, conn_repo)
+    )
 
     green_client.get_state_should_fail = True
     result = await service._resend_qr(user_id, PHONE)
@@ -1916,7 +1955,9 @@ async def test_resend_qr_authorized_completes_active():
 
     service, bot, user_repo, conn_repo, green_client = _make_service()
     user_id = await user_repo.create_user(PHONE, onboarding_status="pending")
-    await conn_repo.save(_make_connection(user_id, ConnectionStatus.PROVISIONING, conn_repo))
+    await conn_repo.save(
+        _make_connection(user_id, ConnectionStatus.PROVISIONING, conn_repo)
+    )
 
     green_client.set_state_sequence(["authorized"])
     result = await service._resend_qr(user_id, PHONE)
@@ -1933,7 +1974,9 @@ async def test_resend_qr_authorized_already_active():
     service, bot, user_repo, conn_repo, green_client = _make_service()
     user_id = await user_repo.create_user(PHONE, onboarding_status="active")
     await user_repo.update_onboarding_status(user_id, "active")
-    await conn_repo.save(_make_connection(user_id, ConnectionStatus.CONNECTED, conn_repo))
+    await conn_repo.save(
+        _make_connection(user_id, ConnectionStatus.CONNECTED, conn_repo)
+    )
 
     green_client.set_state_sequence(["authorized"])
     result = await service._resend_qr(user_id, PHONE)
@@ -1947,7 +1990,9 @@ async def test_resend_qr_authorized_no_existing_user():
 
     service, bot, user_repo, conn_repo, green_client = _make_service()
     user_id = await user_repo.create_user(PHONE, onboarding_status="pending")
-    await conn_repo.save(_make_connection(user_id, ConnectionStatus.PROVISIONING, conn_repo))
+    await conn_repo.save(
+        _make_connection(user_id, ConnectionStatus.PROVISIONING, conn_repo)
+    )
 
     del user_repo._users[PHONE]
     green_client.set_state_sequence(["authorized"])
@@ -1963,12 +2008,14 @@ def test_qr_outcome_passkey_required():
     """passkeyRequired type → PASSKEY_REQUIRED."""
     from echo_v2.ports.whatsapp import PairingOutcome
     from echo_v2.services.onboarding import _qr_outcome
+
     assert _qr_outcome({"type": "passkeyRequired"}) is PairingOutcome.PASSKEY_REQUIRED
 
 
 def test_qr_outcome_timeout():
     """Unknown type → TIMEOUT."""
     from echo_v2.services.onboarding import _qr_outcome
+
     assert _qr_outcome({"type": "unknown"}) is PairingOutcome.TIMEOUT
 
 
@@ -2024,13 +2071,17 @@ async def test_provider_qr_preparing_does_not_fail_onboarding() -> None:
     service, bot, user_repo, conn_repo, _green_client = _make_service()
     user_id = await user_repo.create_user(PHONE, first_name="Dana")
     conn = StoredConnection(
-        user_id=user_id, ref=ConnectionRef("baileys", "child-connection"),
-        credentials=ProviderCredentials(data=b"token"), webhook_token_hash=b"hash",
+        user_id=user_id,
+        ref=ConnectionRef("baileys", "child-connection"),
+        credentials=ProviderCredentials(data=b"token"),
+        webhook_token_hash=b"hash",
         status=ConnectionStatus.PAIRING_REQUIRED,
     )
     await conn_repo.save(conn)
     provisioner = AsyncMock()
-    provisioner.get_pairing_qr.return_value = PairingResult(outcome=PairingOutcome.PREPARING)
+    provisioner.get_pairing_qr.return_value = PairingResult(
+        outcome=PairingOutcome.PREPARING
+    )
     service._provisioner = provisioner
     await service._send_provider_qr_and_poll(user_id, PHONE, conn)
     assert (await user_repo.get_by_phone(PHONE))[1] == "pending"
@@ -2092,7 +2143,10 @@ async def test_provider_status_poll_transient_error_then_timeout() -> None:
     )
     await conn_repo.save(conn)
     provisioner = AsyncMock()
-    provisioner.get_status.side_effect = [RuntimeError("temporary"), ConnectionStatusSnapshot(status=ConnectionStatus.UNKNOWN)]
+    provisioner.get_status.side_effect = [
+        RuntimeError("temporary"),
+        ConnectionStatusSnapshot(status=ConnectionStatus.UNKNOWN),
+    ]
     service._provisioner = provisioner
     await service._poll_provider_status(user_id, PHONE, conn.ref)
     assert any("לא התחברת בזמן" in text for _phone, text in bot.sent)
@@ -2158,31 +2212,51 @@ async def _reconnect_fixture():
         guardian_user_id=guardian, child_user_id=child, now=datetime.now(timezone.utc)
     )
     ref = ConnectionRef("baileys", "reconnect-connection")
-    await connections.save(StoredConnection(
-        user_id=child, ref=ref, credentials=ProviderCredentials(data=b""),
-        webhook_token_hash=b"", status=ConnectionStatus.PAIRING_REQUIRED,
-    ))
+    await connections.save(
+        StoredConnection(
+            user_id=child,
+            ref=ref,
+            credentials=ProviderCredentials(data=b""),
+            webhook_token_hash=b"",
+            status=ConnectionStatus.PAIRING_REQUIRED,
+        )
+    )
     conn = await connections.get_by_user(child)
     assert conn is not None
     request = {
-        "id": "reconnect-request", "child_user_id": child,
-        "guardian_user_id": guardian, "connection_id": conn.id,
-        "status": "open", "first_name": "אוריה",
+        "id": "reconnect-request",
+        "child_user_id": child,
+        "guardian_user_id": guardian,
+        "connection_id": conn.id,
+        "status": "open",
+        "first_name": "אוריה",
     }
     reconnect = FakeReconnectRepository(request)
     provisioner = AsyncMock()
     service = OnboardingService(
-        bot=bot, user_repo=users, connection_repo=connections,
-        provisioner=provisioner, webhook_base_url="https://echo.example.com",
-        guardian_child_links=links, reconnect_requests=reconnect,
+        bot=bot,
+        user_repo=users,
+        connection_repo=connections,
+        provisioner=provisioner,
+        webhook_base_url="https://echo.example.com",
+        guardian_child_links=links,
+        reconnect_requests=reconnect,
     )
     return service, bot, users, connections, links, provisioner, reconnect, request, ref
 
 
 async def test_reconnect_connected_event_is_not_verified_success():
-    service, bot, _users, connections, _links, provisioner, reconnect, _request, ref = (
-        await _reconnect_fixture()
-    )
+    (
+        service,
+        bot,
+        _users,
+        connections,
+        _links,
+        provisioner,
+        reconnect,
+        _request,
+        ref,
+    ) = await _reconnect_fixture()
     await connections.update_status(ref, ConnectionStatus.CONNECTED, "open")
     await service.handle_guard_reconnect(PHONE, "reconnect-request")
     await service.handle_guard_reconnect_qr(PHONE, "reconnect-request")
@@ -2196,9 +2270,17 @@ async def test_reconnect_connected_event_is_not_verified_success():
 async def test_reconnect_rechecks_authorization_and_connection_identity():
     from dataclasses import replace
 
-    service, bot, _users, connections, links, provisioner, reconnect, request, _ref = (
-        await _reconnect_fixture()
-    )
+    (
+        service,
+        bot,
+        _users,
+        connections,
+        links,
+        provisioner,
+        reconnect,
+        request,
+        _ref,
+    ) = await _reconnect_fixture()
     link = links._links[(request["guardian_user_id"], request["child_user_id"])]
     links._links[(request["guardian_user_id"], request["child_user_id"])] = replace(
         link, guardian_authorized_at=None
@@ -2220,16 +2302,28 @@ async def test_reconnect_rechecks_authorization_and_connection_identity():
 
 
 async def test_reconnect_qr_outcomes_keep_wrong_number_unresolved():
-    service, bot, users, _connections, _links, provisioner, reconnect, request, _ref = (
-        await _reconnect_fixture()
+    (
+        service,
+        bot,
+        users,
+        _connections,
+        _links,
+        provisioner,
+        reconnect,
+        request,
+        _ref,
+    ) = await _reconnect_fixture()
+    provisioner.get_pairing_qr.return_value = PairingResult(
+        outcome=PairingOutcome.TIMEOUT
     )
-    provisioner.get_pairing_qr.return_value = PairingResult(outcome=PairingOutcome.TIMEOUT)
     await service.handle_guard_reconnect_qr(PHONE, "reconnect-request")
     assert "לא הצלחתי" in bot.sent[-1][1]
     assert (await users.get_by_phone("+972546610654"))[1] == "active"
     assert reconnect.closed is False
 
-    provisioner.get_pairing_qr.return_value = PairingResult(outcome=PairingOutcome.ALREADY_AUTHORIZED)
+    provisioner.get_pairing_qr.return_value = PairingResult(
+        outcome=PairingOutcome.ALREADY_AUTHORIZED
+    )
     provisioner.get_status.return_value = ConnectionStatusSnapshot(
         status=ConnectionStatus.CONNECTED, phone_number="+972546610655"
     )
@@ -2245,9 +2339,17 @@ async def test_reconnect_qr_outcomes_keep_wrong_number_unresolved():
 
 
 async def test_reconnect_verification_transport_failure_remains_retryable():
-    service, _bot, _users, _connections, _links, provisioner, requests, _request, _ref = (
-        await _reconnect_fixture()
-    )
+    (
+        service,
+        _bot,
+        _users,
+        _connections,
+        _links,
+        provisioner,
+        requests,
+        _request,
+        _ref,
+    ) = await _reconnect_fixture()
     provisioner.get_status.side_effect = RuntimeError("connector unavailable")
     with pytest.raises(RuntimeError, match="connector unavailable"):
         await service.handle_connection_established_by_id(
@@ -2257,18 +2359,30 @@ async def test_reconnect_verification_transport_failure_remains_retryable():
 
 
 async def test_reconnect_clicks_record_safe_structured_events():
-    service, bot, _users, _connections, _links, provisioner, _requests, _request, _ref = (
-        await _reconnect_fixture()
-    )
+    (
+        service,
+        bot,
+        _users,
+        _connections,
+        _links,
+        provisioner,
+        _requests,
+        _request,
+        _ref,
+    ) = await _reconnect_fixture()
     recorded = []
     events = AsyncMock()
     events.record.side_effect = recorded.append
     service._pipeline_events = events
-    provisioner.get_pairing_qr.return_value = PairingResult(outcome=PairingOutcome.PREPARING)
+    provisioner.get_pairing_qr.return_value = PairingResult(
+        outcome=PairingOutcome.PREPARING
+    )
     await service.handle_guard_reconnect(PHONE, "reconnect-request")
     await service.handle_guard_reconnect_qr(PHONE, "reconnect-request")
     assert [item.event_name for item in recorded] == [
-        "reconnect.parent_requested", "reconnect.qr_requested", "reconnect.qr_preparing"
+        "reconnect.parent_requested",
+        "reconnect.qr_requested",
+        "reconnect.qr_preparing",
     ]
     assert all(item.pipeline == "guard_reconnect" for item in recorded)
     assert all(PHONE not in str(item.metadata) for item in recorded)
@@ -2280,29 +2394,51 @@ async def test_guard_reconnect_callback_and_qr_preparing_without_onboarding():
     users = FakeUserRepo()
     connections = InMemoryWhatsAppConnectionRepository()
     links = InMemoryGuardianChildLinkRepository()
-    guardian = await users.create_user(PHONE, first_name="Dana", onboarding_status="active")
-    child = await users.create_user("+972546610654", first_name="אוריה", onboarding_status="active")
+    guardian = await users.create_user(
+        PHONE, first_name="Dana", onboarding_status="active"
+    )
+    child = await users.create_user(
+        "+972546610654", first_name="אוריה", onboarding_status="active"
+    )
     from datetime import datetime, timezone
-    await links.upsert_active(guardian_user_id=guardian, child_user_id=child, now=datetime.now(timezone.utc))
-    await connections.save(StoredConnection(
-        user_id=child, ref=ConnectionRef("baileys", "child-connection"),
-        credentials=ProviderCredentials(data=b""), webhook_token_hash=b"",
-        status=ConnectionStatus.PAIRING_REQUIRED,
-    ))
+
+    await links.upsert_active(
+        guardian_user_id=guardian, child_user_id=child, now=datetime.now(timezone.utc)
+    )
+    await connections.save(
+        StoredConnection(
+            user_id=child,
+            ref=ConnectionRef("baileys", "child-connection"),
+            credentials=ProviderCredentials(data=b""),
+            webhook_token_hash=b"",
+            status=ConnectionStatus.PAIRING_REQUIRED,
+        )
+    )
     request = {
-        "id": "request-1", "child_user_id": child, "guardian_user_id": guardian,
-        "episode_key": "episode-1", "connection_id": None,
-        "status": "open", "connection_status": ConnectionStatus.PAIRING_REQUIRED.value,
+        "id": "request-1",
+        "child_user_id": child,
+        "guardian_user_id": guardian,
+        "episode_key": "episode-1",
+        "connection_id": None,
+        "status": "open",
+        "connection_status": ConnectionStatus.PAIRING_REQUIRED.value,
         "first_name": "אוריה",
     }
     reconnect = FakeReconnectRepository(request)
-    provisioner = FakeBaileysProvisioner(PairingResult(outcome=PairingOutcome.PREPARING))
+    provisioner = FakeBaileysProvisioner(
+        PairingResult(outcome=PairingOutcome.PREPARING)
+    )
     service = OnboardingService(
-        bot=bot, user_repo=users, connection_repo=connections,
-        provisioner=provisioner, green_client=None,
+        bot=bot,
+        user_repo=users,
+        connection_repo=connections,
+        provisioner=provisioner,
+        green_client=None,
         webhook_base_url="https://echo.example.com",
-        guardian_child_links=links, reconnect_requests=reconnect,
-        qr_retry_interval_seconds=0.01, qr_retry_max_attempts=20,
+        guardian_child_links=links,
+        reconnect_requests=reconnect,
+        qr_retry_interval_seconds=0.01,
+        qr_retry_max_attempts=20,
     )
     await service.handle_guard_reconnect(PHONE)
     assert bot.sent_buttons[0][2][0]["id"] == "guard:reconnect_qr:request-1"
@@ -2325,7 +2461,6 @@ async def test_guard_reconnect_callback_and_qr_preparing_without_onboarding():
     assert reconnect.activated is True
 
 
-
 async def _contact_reconnect_fixture(
     *,
     request_guardian: str | None = None,
@@ -2342,7 +2477,9 @@ async def _contact_reconnect_fixture(
     users = FakeUserRepo()
     connections = InMemoryWhatsAppConnectionRepository()
     links = InMemoryGuardianChildLinkRepository()
-    guardian = await users.create_user(PHONE, first_name="Dana", onboarding_status="active")
+    guardian = await users.create_user(
+        PHONE, first_name="Dana", onboarding_status="active"
+    )
     child = await users.create_user(
         "+972546610654", first_name="אוריה", onboarding_status="active"
     )
@@ -2351,36 +2488,57 @@ async def _contact_reconnect_fixture(
     )
     ref = ConnectionRef("baileys", "contact-connection")
     if save_connection:
-        await connections.save(StoredConnection(
-            user_id=child, ref=ref, credentials=ProviderCredentials(data=b""),
-            webhook_token_hash=b"", status=ConnectionStatus.PAIRING_REQUIRED,
-        ))
+        await connections.save(
+            StoredConnection(
+                user_id=child,
+                ref=ref,
+                credentials=ProviderCredentials(data=b""),
+                webhook_token_hash=b"",
+                status=ConnectionStatus.PAIRING_REQUIRED,
+            )
+        )
     conn = await connections.get_by_user(child)
     assert (conn is not None) == save_connection
     request = {
-        "id": "contact-reconnect-request", "child_user_id": child,
+        "id": "contact-reconnect-request",
+        "child_user_id": child,
         "guardian_user_id": request_guardian or guardian,
         "connection_id": conn.id if conn is not None else None,
-        "status": "open", "first_name": "אוריה",
+        "status": "open",
+        "first_name": "אוריה",
     }
     reconnect = FakeReconnectRepository(request) if with_reconnect_repo else None
     provisioner = AsyncMock()
     service = OnboardingService(
-        bot=bot, user_repo=users, connection_repo=connections,
-        provisioner=provisioner, green_client=None,
+        bot=bot,
+        user_repo=users,
+        connection_repo=connections,
+        provisioner=provisioner,
+        green_client=None,
         webhook_base_url="https://echo.example.com",
-        guardian_child_links=links, reconnect_requests=reconnect,
-        poll_interval=0.01, poll_max_attempts=1,
+        guardian_child_links=links,
+        reconnect_requests=reconnect,
+        poll_interval=0.01,
+        poll_max_attempts=1,
     )
     return (
-        service, bot, users, connections, links, provisioner, reconnect,
-        request, ref, BotContact,
+        service,
+        bot,
+        users,
+        connections,
+        links,
+        provisioner,
+        reconnect,
+        request,
+        ref,
+        BotContact,
     )
 
 
 def _child_contact_event(contact_cls) -> BotEvent:
     return BotEvent(
-        event_id="contact-resent", user_phone=PHONE,
+        event_id="contact-resent",
+        user_phone=PHONE,
         type=BotEventType.CONTACT,
         contact=contact_cls(phone="+972546610654", name="אוריה"),
     )
@@ -2390,8 +2548,16 @@ async def test_contact_for_disconnected_child_routes_to_reconnect():
     """Re-sending the contact of an onboarded-but-disconnected child offers
     the reconnect flow instead of the "already connected" dead end."""
     (
-        service, bot, _users, _connections, _links, provisioner, _reconnect,
-        request, _ref, contact_cls,
+        service,
+        bot,
+        _users,
+        _connections,
+        _links,
+        provisioner,
+        _reconnect,
+        request,
+        _ref,
+        contact_cls,
     ) = await _contact_reconnect_fixture()
     await service.handle_parent_event(_child_contact_event(contact_cls))
     # Reconnect instructions + [הצג QR] button for the open request.
@@ -2407,8 +2573,16 @@ async def test_contact_for_disconnected_child_without_request_sends_qr():
     """No open reconnect request for this guardian → fall back to the
     pending-link guardian flow: scan instructions + direct QR delivery."""
     (
-        service, bot, _users, _connections, _links, provisioner, _reconnect,
-        _request, _ref, contact_cls,
+        service,
+        bot,
+        _users,
+        _connections,
+        _links,
+        provisioner,
+        _reconnect,
+        _request,
+        _ref,
+        contact_cls,
     ) = await _contact_reconnect_fixture(request_guardian="other-guardian")
     provisioner.get_pairing_qr.return_value = PairingResult(
         outcome=PairingOutcome.QR_READY,
@@ -2430,8 +2604,16 @@ async def test_contact_for_disconnected_child_without_request_sends_qr():
 async def test_contact_for_provisioning_child_says_still_preparing():
     """Onboarded child whose connection is provisioning → "still preparing"."""
     (
-        service, bot, _users, connections, _links, provisioner, _reconnect,
-        _request, ref, contact_cls,
+        service,
+        bot,
+        _users,
+        connections,
+        _links,
+        provisioner,
+        _reconnect,
+        _request,
+        ref,
+        contact_cls,
     ) = await _contact_reconnect_fixture()
     await connections.update_status(ref, ConnectionStatus.PROVISIONING, None)
     await service.handle_parent_event(_child_contact_event(contact_cls))
@@ -2444,8 +2626,16 @@ async def test_contact_for_child_without_connection_starts_pairing():
     """Active link but no connection row and no reconnect tracking → start
     a fresh pairing flow for the child (scan instructions + provisioning)."""
     (
-        service, bot, _users, _connections, _links, _provisioner, _reconnect,
-        _request, _ref, contact_cls,
+        service,
+        bot,
+        _users,
+        _connections,
+        _links,
+        _provisioner,
+        _reconnect,
+        _request,
+        _ref,
+        contact_cls,
     ) = await _contact_reconnect_fixture(
         save_connection=False, with_reconnect_repo=False
     )
@@ -2458,7 +2648,6 @@ async def test_contact_for_child_without_connection_starts_pairing():
     await asyncio.sleep(0.05)
 
 
-
 async def test_guard_reconnect_handles_invalid_and_unavailable_requests():
     service, bot, _users, _connections, _green_client = _make_service()
     await service.handle_guard_reconnect(PHONE)
@@ -2469,15 +2658,23 @@ async def test_guard_reconnect_handles_invalid_and_unavailable_requests():
     connections = InMemoryWhatsAppConnectionRepository()
     guardian = await users.create_user(PHONE, onboarding_status="active")
     request = {
-        "id": "request-3", "child_user_id": "child-3", "guardian_user_id": guardian,
-        "status": "open", "connection_status": ConnectionStatus.PAIRING_REQUIRED.value,
+        "id": "request-3",
+        "child_user_id": "child-3",
+        "guardian_user_id": guardian,
+        "status": "open",
+        "connection_status": ConnectionStatus.PAIRING_REQUIRED.value,
         "first_name": "אוריה",
     }
     reconnect = FakeReconnectRepository(request)
     service = OnboardingService(
-        bot=bot, user_repo=users, connection_repo=connections,
-        provisioner=FakeBaileysProvisioner(PairingResult(outcome=PairingOutcome.TIMEOUT)),
-        green_client=None, webhook_base_url="https://echo.example.com",
+        bot=bot,
+        user_repo=users,
+        connection_repo=connections,
+        provisioner=FakeBaileysProvisioner(
+            PairingResult(outcome=PairingOutcome.TIMEOUT)
+        ),
+        green_client=None,
+        webhook_base_url="https://echo.example.com",
         reconnect_requests=reconnect,
     )
     await service.handle_guard_reconnect(PHONE, "wrong-request")
@@ -2494,16 +2691,24 @@ async def test_guard_reconnect_handles_missing_and_terminal_states():
     connections = InMemoryWhatsAppConnectionRepository()
     guardian = await users.create_user(PHONE, onboarding_status="active")
     request = {
-        "id": "request-4", "child_user_id": "child-4", "guardian_user_id": guardian,
-        "status": "open", "connection_status": ConnectionStatus.PAIRING_REQUIRED.value,
+        "id": "request-4",
+        "child_user_id": "child-4",
+        "guardian_user_id": guardian,
+        "status": "open",
+        "connection_status": ConnectionStatus.PAIRING_REQUIRED.value,
         "first_name": "אוריה",
     }
     reconnect = FakeReconnectRepository(request)
     reconnect.closed = True
     service = OnboardingService(
-        bot=bot, user_repo=users, connection_repo=connections,
-        provisioner=FakeBaileysProvisioner(PairingResult(outcome=PairingOutcome.TIMEOUT)),
-        green_client=None, webhook_base_url="https://echo.example.com",
+        bot=bot,
+        user_repo=users,
+        connection_repo=connections,
+        provisioner=FakeBaileysProvisioner(
+            PairingResult(outcome=PairingOutcome.TIMEOUT)
+        ),
+        green_client=None,
+        webhook_base_url="https://echo.example.com",
         reconnect_requests=reconnect,
     )
     await service.handle_guard_reconnect(PHONE)
@@ -2518,15 +2723,23 @@ async def test_guard_reconnect_rejects_closed_request():
     connections = InMemoryWhatsAppConnectionRepository()
     guardian = await users.create_user(PHONE, onboarding_status="active")
     request = {
-        "id": "request-2", "child_user_id": "child-2", "guardian_user_id": guardian,
-        "status": "closed", "connection_status": ConnectionStatus.CONNECTED.value,
+        "id": "request-2",
+        "child_user_id": "child-2",
+        "guardian_user_id": guardian,
+        "status": "closed",
+        "connection_status": ConnectionStatus.CONNECTED.value,
         "first_name": "אוריה",
     }
     reconnect = FakeReconnectRepository(request)
     service = OnboardingService(
-        bot=bot, user_repo=users, connection_repo=connections,
-        provisioner=FakeBaileysProvisioner(PairingResult(outcome=PairingOutcome.TIMEOUT)),
-        green_client=None, webhook_base_url="https://echo.example.com",
+        bot=bot,
+        user_repo=users,
+        connection_repo=connections,
+        provisioner=FakeBaileysProvisioner(
+            PairingResult(outcome=PairingOutcome.TIMEOUT)
+        ),
+        green_client=None,
+        webhook_base_url="https://echo.example.com",
         reconnect_requests=reconnect,
     )
     await service.handle_guard_reconnect(PHONE, "request-2")
@@ -2537,12 +2750,22 @@ async def test_guard_reconnect_rejects_closed_request():
 async def test_reconnect_qr_preparing_starts_background_delivery():
     """PREPARING on first click starts a background task that retries and
     delivers the QR automatically when ready — no second click required."""
-    service, bot, _users, _connections, _links, provisioner, _reconnect, _request, _ref = (
-        await _reconnect_fixture()
-    )
+    (
+        service,
+        bot,
+        _users,
+        _connections,
+        _links,
+        provisioner,
+        _reconnect,
+        _request,
+        _ref,
+    ) = await _reconnect_fixture()
     service._qr_retry_interval = 0.01
     service._qr_retry_max_attempts = 20
-    provisioner.get_pairing_qr.return_value = PairingResult(outcome=PairingOutcome.PREPARING)
+    provisioner.get_pairing_qr.return_value = PairingResult(
+        outcome=PairingOutcome.PREPARING
+    )
     await service.handle_guard_reconnect_qr(PHONE, "reconnect-request")
     # Parent is told the QR is being prepared.
     assert any("מכינים" in text for _phone, text in bot.sent)
@@ -2560,12 +2783,22 @@ async def test_reconnect_qr_preparing_starts_background_delivery():
 async def test_reconnect_qr_preparing_timeout_sends_actionable_message():
     """When the retry window expires, send a fresh actionable message
     rather than silently stopping."""
-    service, bot, _users, _connections, _links, provisioner, _reconnect, _request, _ref = (
-        await _reconnect_fixture()
-    )
+    (
+        service,
+        bot,
+        _users,
+        _connections,
+        _links,
+        provisioner,
+        _reconnect,
+        _request,
+        _ref,
+    ) = await _reconnect_fixture()
     service._qr_retry_interval = 0.01
     service._qr_retry_max_attempts = 2
-    provisioner.get_pairing_qr.return_value = PairingResult(outcome=PairingOutcome.PREPARING)
+    provisioner.get_pairing_qr.return_value = PairingResult(
+        outcome=PairingOutcome.PREPARING
+    )
     await service.handle_guard_reconnect_qr(PHONE, "reconnect-request")
     assert any("מכינים" in text for _phone, text in bot.sent)
     await asyncio.sleep(0.2)
@@ -2578,12 +2811,22 @@ async def test_reconnect_qr_preparing_timeout_sends_actionable_message():
 async def test_reconnect_qr_preparing_double_click_does_not_start_duplicate_workers():
     """A second click while the background task is running is a no-op —
     no duplicate workers and no duplicate QR deliveries."""
-    service, bot, _users, _connections, _links, provisioner, _reconnect, _request, _ref = (
-        await _reconnect_fixture()
-    )
+    (
+        service,
+        bot,
+        _users,
+        _connections,
+        _links,
+        provisioner,
+        _reconnect,
+        _request,
+        _ref,
+    ) = await _reconnect_fixture()
     service._qr_retry_interval = 0.05
     service._qr_retry_max_attempts = 20
-    provisioner.get_pairing_qr.return_value = PairingResult(outcome=PairingOutcome.PREPARING)
+    provisioner.get_pairing_qr.return_value = PairingResult(
+        outcome=PairingOutcome.PREPARING
+    )
     await service.handle_guard_reconnect_qr(PHONE, "reconnect-request")
     task = service._reconnect_qr_tasks.get("reconnect-request")
     assert task is not None and not task.done()
@@ -2602,12 +2845,22 @@ async def test_reconnect_qr_preparing_double_click_does_not_start_duplicate_work
 async def test_reconnect_qr_preparing_skips_stale_request():
     """If the reconnect request is closed (e.g. reconnection succeeded)
     while the background task is retrying, the QR is not delivered."""
-    service, bot, _users, _connections, _links, provisioner, reconnect, _request, _ref = (
-        await _reconnect_fixture()
-    )
+    (
+        service,
+        bot,
+        _users,
+        _connections,
+        _links,
+        provisioner,
+        reconnect,
+        _request,
+        _ref,
+    ) = await _reconnect_fixture()
     service._qr_retry_interval = 0.05
     service._qr_retry_max_attempts = 20
-    provisioner.get_pairing_qr.return_value = PairingResult(outcome=PairingOutcome.PREPARING)
+    provisioner.get_pairing_qr.return_value = PairingResult(
+        outcome=PairingOutcome.PREPARING
+    )
     await service.handle_guard_reconnect_qr(PHONE, "reconnect-request")
     # The request is closed (e.g. reconnection succeeded elsewhere) while
     # the background task is still retrying.
@@ -2625,19 +2878,30 @@ async def test_reconnect_qr_preparing_skips_stale_request():
 async def test_reconnect_qr_preparing_already_authorized_completes():
     """If the provider reports ALREADY_AUTHORIZED during the retry loop,
     the background task completes the connection instead of sending a QR."""
-    service, bot, _users, _connections, _links, provisioner, reconnect, _request, _ref = (
-        await _reconnect_fixture()
-    )
+    (
+        service,
+        bot,
+        _users,
+        _connections,
+        _links,
+        provisioner,
+        reconnect,
+        _request,
+        _ref,
+    ) = await _reconnect_fixture()
     service._qr_retry_interval = 0.01
     service._qr_retry_max_attempts = 20
-    provisioner.get_pairing_qr.return_value = PairingResult(outcome=PairingOutcome.PREPARING)
+    provisioner.get_pairing_qr.return_value = PairingResult(
+        outcome=PairingOutcome.PREPARING
+    )
     await service.handle_guard_reconnect_qr(PHONE, "reconnect-request")
     assert any("מכינים" in text for _phone, text in bot.sent)
     provisioner.get_pairing_qr.return_value = PairingResult(
         outcome=PairingOutcome.ALREADY_AUTHORIZED,
     )
     provisioner.get_status.return_value = ConnectionStatusSnapshot(
-        status=ConnectionStatus.CONNECTED, phone_number="+972546610654",
+        status=ConnectionStatus.CONNECTED,
+        phone_number="+972546610654",
     )
     await asyncio.sleep(0.3)
     # No QR was sent — the connection was completed directly.
@@ -2651,13 +2915,17 @@ async def test_onboarding_qr_preparing_starts_background_delivery():
     service, bot, user_repo, conn_repo, _green_client = _make_service()
     user_id = await user_repo.create_user(PHONE, first_name="Dana")
     conn = StoredConnection(
-        user_id=user_id, ref=ConnectionRef("baileys", "child-connection"),
-        credentials=ProviderCredentials(data=b"token"), webhook_token_hash=b"hash",
+        user_id=user_id,
+        ref=ConnectionRef("baileys", "child-connection"),
+        credentials=ProviderCredentials(data=b"token"),
+        webhook_token_hash=b"hash",
         status=ConnectionStatus.PAIRING_REQUIRED,
     )
     await conn_repo.save(conn)
     provisioner = AsyncMock()
-    provisioner.get_pairing_qr.return_value = PairingResult(outcome=PairingOutcome.PREPARING)
+    provisioner.get_pairing_qr.return_value = PairingResult(
+        outcome=PairingOutcome.PREPARING
+    )
     provisioner.get_status.return_value = ConnectionStatusSnapshot(
         status=ConnectionStatus.CONNECTED,
     )
@@ -2685,13 +2953,17 @@ async def test_onboarding_qr_preparing_timeout_sends_actionable_message():
     service, bot, user_repo, conn_repo, _green_client = _make_service()
     user_id = await user_repo.create_user(PHONE, first_name="Dana")
     conn = StoredConnection(
-        user_id=user_id, ref=ConnectionRef("baileys", "child-connection"),
-        credentials=ProviderCredentials(data=b"token"), webhook_token_hash=b"hash",
+        user_id=user_id,
+        ref=ConnectionRef("baileys", "child-connection"),
+        credentials=ProviderCredentials(data=b"token"),
+        webhook_token_hash=b"hash",
         status=ConnectionStatus.PAIRING_REQUIRED,
     )
     await conn_repo.save(conn)
     provisioner = AsyncMock()
-    provisioner.get_pairing_qr.return_value = PairingResult(outcome=PairingOutcome.PREPARING)
+    provisioner.get_pairing_qr.return_value = PairingResult(
+        outcome=PairingOutcome.PREPARING
+    )
     service._provisioner = provisioner
     service._qr_retry_interval = 0.01
     service._qr_retry_max_attempts = 2
@@ -2708,13 +2980,17 @@ async def test_onboarding_qr_preparing_double_click_does_not_start_duplicate_wor
     service, bot, user_repo, conn_repo, _green_client = _make_service()
     user_id = await user_repo.create_user(PHONE, first_name="Dana")
     conn = StoredConnection(
-        user_id=user_id, ref=ConnectionRef("baileys", "child-connection"),
-        credentials=ProviderCredentials(data=b"token"), webhook_token_hash=b"hash",
+        user_id=user_id,
+        ref=ConnectionRef("baileys", "child-connection"),
+        credentials=ProviderCredentials(data=b"token"),
+        webhook_token_hash=b"hash",
         status=ConnectionStatus.PAIRING_REQUIRED,
     )
     await conn_repo.save(conn)
     provisioner = AsyncMock()
-    provisioner.get_pairing_qr.return_value = PairingResult(outcome=PairingOutcome.PREPARING)
+    provisioner.get_pairing_qr.return_value = PairingResult(
+        outcome=PairingOutcome.PREPARING
+    )
     service._provisioner = provisioner
     service._qr_retry_interval = 0.05
     service._qr_retry_max_attempts = 20
@@ -2735,9 +3011,17 @@ async def test_onboarding_qr_preparing_double_click_does_not_start_duplicate_wor
 async def test_reconnect_qr_delivery_failure_records_event_and_reraises():
     """A bot send_image failure during reconnect QR delivery records the
     event and re-raises."""
-    service, bot, _users, _connections, _links, provisioner, _reconnect, _request, _ref = (
-        await _reconnect_fixture()
-    )
+    (
+        service,
+        bot,
+        _users,
+        _connections,
+        _links,
+        provisioner,
+        _reconnect,
+        _request,
+        _ref,
+    ) = await _reconnect_fixture()
     bot.send_image_should_fail = True
     provisioner.get_pairing_qr.return_value = PairingResult(
         outcome=PairingOutcome.QR_READY,
@@ -2751,15 +3035,27 @@ async def test_reconnect_qr_delivery_failure_records_event_and_reraises():
 async def test_reconnect_qr_preparing_unavailable_after_retry():
     """When the retry loop returns a non-QR outcome (e.g. TIMEOUT), the
     background task sends an unavailable message."""
-    service, bot, _users, _connections, _links, provisioner, _reconnect, _request, _ref = (
-        await _reconnect_fixture()
-    )
+    (
+        service,
+        bot,
+        _users,
+        _connections,
+        _links,
+        provisioner,
+        _reconnect,
+        _request,
+        _ref,
+    ) = await _reconnect_fixture()
     service._qr_retry_interval = 0.01
     service._qr_retry_max_attempts = 5
-    provisioner.get_pairing_qr.return_value = PairingResult(outcome=PairingOutcome.PREPARING)
+    provisioner.get_pairing_qr.return_value = PairingResult(
+        outcome=PairingOutcome.PREPARING
+    )
     await service.handle_guard_reconnect_qr(PHONE, "reconnect-request")
     # After retrying, the provider returns TIMEOUT (not QR_READY).
-    provisioner.get_pairing_qr.return_value = PairingResult(outcome=PairingOutcome.TIMEOUT)
+    provisioner.get_pairing_qr.return_value = PairingResult(
+        outcome=PairingOutcome.TIMEOUT
+    )
     await asyncio.sleep(0.2)
     assert len(bot.sent_images) == 0
     assert any("לא הצלחתי להכין" in text for _phone, text in bot.sent)
@@ -2768,9 +3064,17 @@ async def test_reconnect_qr_preparing_unavailable_after_retry():
 async def test_fetch_pairing_qr_until_ready_handles_transient_errors():
     """Transient errors during retry are logged and counted as a retry,
     not a hard failure."""
-    service, _bot, _users, _connections, _links, provisioner, _reconnect, _request, _ref = (
-        await _reconnect_fixture()
-    )
+    (
+        service,
+        _bot,
+        _users,
+        _connections,
+        _links,
+        provisioner,
+        _reconnect,
+        _request,
+        _ref,
+    ) = await _reconnect_fixture()
     service._qr_retry_interval = 0.01
     service._qr_retry_max_attempts = 10
     # First retry raises, second returns QR_READY.
@@ -2791,16 +3095,26 @@ async def test_fetch_pairing_qr_until_ready_handles_transient_errors():
 async def test_reconnect_request_still_valid_child_mismatch():
     """_reconnect_request_still_valid returns False when the request's
     child_user_id no longer matches."""
-    service, _bot, _users, _connections, _links, _provisioner, _reconnect, request, _ref = (
-        await _reconnect_fixture()
-    )
+    (
+        service,
+        _bot,
+        _users,
+        _connections,
+        _links,
+        _provisioner,
+        _reconnect,
+        request,
+        _ref,
+    ) = await _reconnect_fixture()
     conn = await service._connection_repo.get_by_user(str(request["child_user_id"]))
     assert conn is not None
     # Mutate the request to point at a different child.
     original_child = request["child_user_id"]
     request["child_user_id"] = "different-child"
     valid = await service._reconnect_request_still_valid(
-        "reconnect-request", str(original_child), conn,
+        "reconnect-request",
+        str(original_child),
+        conn,
     )
     assert valid is False
     request["child_user_id"] = original_child
@@ -2809,16 +3123,26 @@ async def test_reconnect_request_still_valid_child_mismatch():
 async def test_reconnect_request_still_valid_connection_deleted():
     """_reconnect_request_still_valid returns False when the connection was
     deleted (current_conn is None)."""
-    service, _bot, _users, connections, _links, _provisioner, _reconnect, request, _ref = (
-        await _reconnect_fixture()
-    )
+    (
+        service,
+        _bot,
+        _users,
+        connections,
+        _links,
+        _provisioner,
+        _reconnect,
+        request,
+        _ref,
+    ) = await _reconnect_fixture()
     child_id = str(request["child_user_id"])
     conn = await connections.get_by_user(child_id)
     assert conn is not None
     # Remove the user→connection mapping so get_by_user returns None.
     connections._by_user.pop(child_id, None)
     valid = await service._reconnect_request_still_valid(
-        "reconnect-request", child_id, conn,
+        "reconnect-request",
+        child_id,
+        conn,
     )
     assert valid is False
 
@@ -2826,14 +3150,24 @@ async def test_reconnect_request_still_valid_connection_deleted():
 async def test_reconnect_request_still_valid_no_repo_returns_true():
     """When _reconnect_requests is None, _reconnect_request_still_valid
     returns True (no validation possible)."""
-    service, _bot, _users, _connections, _links, _provisioner, _reconnect, _request, _ref = (
-        await _reconnect_fixture()
-    )
+    (
+        service,
+        _bot,
+        _users,
+        _connections,
+        _links,
+        _provisioner,
+        _reconnect,
+        _request,
+        _ref,
+    ) = await _reconnect_fixture()
     service._reconnect_requests = None
     conn = await service._connection_repo.get_by_user(str(_request["child_user_id"]))
     assert conn is not None
     valid = await service._reconnect_request_still_valid(
-        "reconnect-request", str(_request["child_user_id"]), conn,
+        "reconnect-request",
+        str(_request["child_user_id"]),
+        conn,
     )
     assert valid is True
 
@@ -2844,13 +3178,17 @@ async def test_onboarding_qr_preparing_already_authorized_completes():
     service, bot, user_repo, conn_repo, _green_client = _make_service()
     user_id = await user_repo.create_user(PHONE, first_name="Dana")
     conn = StoredConnection(
-        user_id=user_id, ref=ConnectionRef("baileys", "child-connection"),
-        credentials=ProviderCredentials(data=b"token"), webhook_token_hash=b"hash",
+        user_id=user_id,
+        ref=ConnectionRef("baileys", "child-connection"),
+        credentials=ProviderCredentials(data=b"token"),
+        webhook_token_hash=b"hash",
         status=ConnectionStatus.PAIRING_REQUIRED,
     )
     await conn_repo.save(conn)
     provisioner = AsyncMock()
-    provisioner.get_pairing_qr.return_value = PairingResult(outcome=PairingOutcome.PREPARING)
+    provisioner.get_pairing_qr.return_value = PairingResult(
+        outcome=PairingOutcome.PREPARING
+    )
     provisioner.get_status.return_value = ConnectionStatusSnapshot(
         status=ConnectionStatus.CONNECTED,
     )
@@ -2873,13 +3211,17 @@ async def test_onboarding_qr_preparing_unavailable_after_retry():
     service, bot, user_repo, conn_repo, _green_client = _make_service()
     user_id = await user_repo.create_user(PHONE, first_name="Dana")
     conn = StoredConnection(
-        user_id=user_id, ref=ConnectionRef("baileys", "child-connection"),
-        credentials=ProviderCredentials(data=b"token"), webhook_token_hash=b"hash",
+        user_id=user_id,
+        ref=ConnectionRef("baileys", "child-connection"),
+        credentials=ProviderCredentials(data=b"token"),
+        webhook_token_hash=b"hash",
         status=ConnectionStatus.PAIRING_REQUIRED,
     )
     await conn_repo.save(conn)
     provisioner = AsyncMock()
-    provisioner.get_pairing_qr.return_value = PairingResult(outcome=PairingOutcome.PREPARING)
+    provisioner.get_pairing_qr.return_value = PairingResult(
+        outcome=PairingOutcome.PREPARING
+    )
     service._provisioner = provisioner
     service._qr_retry_interval = 0.01
     service._qr_retry_max_attempts = 3

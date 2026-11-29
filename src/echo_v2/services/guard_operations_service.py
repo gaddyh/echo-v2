@@ -98,7 +98,9 @@ class GuardOperationsService:
                 state,
                 now,
                 history_limit=(
-                    _MAX_HISTORY_RECORDS if chat_id is not None else _DEFAULT_HISTORY_RECORDS
+                    _MAX_HISTORY_RECORDS
+                    if chat_id is not None
+                    else _DEFAULT_HISTORY_RECORDS
                 ),
             )
             if not self._matches(
@@ -113,10 +115,12 @@ class GuardOperationsService:
                 continue
             chats.append(chat)
         chats.sort(
-            key=lambda chat: chat["last_message_at"] or datetime.min.replace(tzinfo=timezone.utc),
+            key=lambda chat: (
+                chat["last_message_at"] or datetime.min.replace(tzinfo=timezone.utc)
+            ),
             reverse=True,
         )
-        page = chats[max(offset, 0): max(offset, 0) + max(min(limit, 200), 1)]
+        page = chats[max(offset, 0) : max(offset, 0) + max(min(limit, 200), 1)]
         return GuardOperationsResponse(
             guardian_user_id=resolved.user_id,
             generated_at=now,
@@ -247,7 +251,9 @@ class GuardOperationsService:
             else None
         )
         latest_action = (
-            actions_by_id.get(latest_alert.scheduled_action_id) if latest_alert else None
+            actions_by_id.get(latest_alert.scheduled_action_id)
+            if latest_alert
+            else None
         )
         backlog = max(state.activity_version - state.last_analyzed_version, 0)
         is_overdue = bool(
@@ -289,7 +295,6 @@ class GuardOperationsService:
             "analyses": analysis_views,
         }
 
-
     @staticmethod
     def _decision_groups(analyses: list[dict[str, Any]]) -> list[dict[str, Any]]:
         groups: list[dict[str, Any]] = []
@@ -323,7 +328,9 @@ class GuardOperationsService:
             group["analysis_count"] += 1
             group["analysis_ids"].append(analysis["id"])
             group["latest_reason"] = analysis["reason"]
-            known_message_ids = {message["id"] for message in group["evidence_messages"]}
+            known_message_ids = {
+                message["id"] for message in group["evidence_messages"]
+            }
             group["evidence_messages"].extend(
                 message
                 for message in analysis["evidence_messages"]
@@ -339,8 +346,14 @@ class GuardOperationsService:
 
     @staticmethod
     def _matches(
-        chat: dict[str, Any], *, decision: str | None, category: str | None,
-        mode: str | None, overdue: bool | None, date_from: date | None, date_to: date | None,
+        chat: dict[str, Any],
+        *,
+        decision: str | None,
+        category: str | None,
+        mode: str | None,
+        overdue: bool | None,
+        date_from: date | None,
+        date_to: date | None,
     ) -> bool:
         latest = chat.get("latest_analysis") or {}
         if decision and latest.get("decision") != decision:
@@ -378,8 +391,12 @@ def _analysis_view(
         "decision": record.decision.value,
         "categories": list(record.categories),
         "signals": list(record.signals),
-        "cumulative_signals": diagnostics.get("cumulative_signals", list(record.signals)),
-        "cumulative_categories": diagnostics.get("cumulative_categories", list(record.categories)),
+        "cumulative_signals": diagnostics.get(
+            "cumulative_signals", list(record.signals)
+        ),
+        "cumulative_categories": diagnostics.get(
+            "cumulative_categories", list(record.categories)
+        ),
         "confidence": record.confidence,
         "reason": record.reason,
         "evidence_message_ids": list(record.evidence_message_ids),
@@ -442,7 +459,9 @@ def _delivery_view(alert: GuardAlert | None, action: Any) -> dict[str, Any] | No
     if alert is None:
         return None
     action_status = action.status.value if action is not None else None
-    suppressed = alert.status.value in {"suppressed", "expired"} or action_status == "cancelled"
+    suppressed = (
+        alert.status.value in {"suppressed", "expired"} or action_status == "cancelled"
+    )
     return {
         "alert_id": alert.id,
         "kind": alert.kind.value,
@@ -497,7 +516,11 @@ def _timeline_sort_key(event: dict[str, Any]) -> tuple[datetime, int, int]:
         "alert": 4,
         "delivery": 5,
     }
-    return at, int(event.get("target_version") or 0), priority.get(str(event.get("kind")), 9)
+    return (
+        at,
+        int(event.get("target_version") or 0),
+        priority.get(str(event.get("kind")), 9),
+    )
 
 
 def _summary(chats: list[dict[str, Any]]) -> dict[str, int]:
@@ -509,13 +532,24 @@ def _summary(chats: list[dict[str, Any]]) -> dict[str, int]:
         "pending_chats": sum(chat["backlog"] > 0 for chat in chats),
         "overdue_chats": sum(chat["overdue"] for chat in chats),
         "analyzer_failures": sum(
-            sum(event.get("status") == "failed" for event in chat["timeline"] if event["kind"] == "analyzer_attempt")
+            sum(
+                event.get("status") == "failed"
+                for event in chat["timeline"]
+                if event["kind"] == "analyzer_attempt"
+            )
             for chat in chats
         ),
-        "alerts": sum(1 for chat in chats for event in chat["timeline"] if event["kind"] == "alert"),
+        "alerts": sum(
+            1
+            for chat in chats
+            for event in chat["timeline"]
+            if event["kind"] == "alert"
+        ),
         "delivery_failures": sum(
-            chat.get("latest_delivery", {}).get("action_status") in {"failed", "indeterminate"}
-            if chat.get("latest_delivery") else False
+            chat.get("latest_delivery", {}).get("action_status")
+            in {"failed", "indeterminate"}
+            if chat.get("latest_delivery")
+            else False
             for chat in chats
         ),
     }

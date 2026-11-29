@@ -220,9 +220,7 @@ class WahaSessionService:
         if event_type == "command_result":
             return await self._handle_command_result(payload, worker_id=worker_id)
         if event_type == "session_status":
-            return await self._handle_session_status(
-                payload, worker_id=worker_id
-            )
+            return await self._handle_session_status(payload, worker_id=worker_id)
         if event_type == "qr_ready":
             return await self._handle_qr_ready(payload, worker_id=worker_id)
         _logger.info("waha event ignored type=%s", event_type)
@@ -273,9 +271,7 @@ class WahaSessionService:
             return await self._handle_qr_ready(payload, worker_id=worker_id)
         status = payload.get("status")
         if isinstance(status, str) and status:
-            return await self._handle_session_status(
-                payload, worker_id=worker_id
-            )
+            return await self._handle_session_status(payload, worker_id=worker_id)
         return "ok"
 
     async def _handle_session_status(
@@ -299,9 +295,7 @@ class WahaSessionService:
             account_phone=extract_account_phone(payload),
         )
 
-    async def _handle_qr_ready(
-        self, payload: dict[str, Any], *, worker_id: str
-    ) -> str:
+    async def _handle_qr_ready(self, payload: dict[str, Any], *, worker_id: str) -> str:
         session_name = payload.get("session")
         if not isinstance(session_name, str) or not session_name:
             raise WahaCallbackBadRequestError("invalid session")
@@ -467,19 +461,21 @@ class WahaSessionService:
         hooks = self._hooks
         if effect == WahaLifecycleEffect.CONFIRM_WORKING:
             await self._run_effect(
-                lambda: hooks.handle_connection_established_by_id(
-                    assignment.user_id
-                ),
-                assignment, outcome, effect, effect_at,
+                lambda: hooks.handle_connection_established_by_id(assignment.user_id),
+                assignment,
+                outcome,
+                effect,
+                effect_at,
             )
             return "ok"
 
         if effect == WahaLifecycleEffect.NOTIFY_DISCONNECTED:
             await self._run_effect(
-                lambda: hooks.handle_disconnect_notification(
-                    assignment.user_id
-                ),
-                assignment, outcome, effect, effect_at,
+                lambda: hooks.handle_disconnect_notification(assignment.user_id),
+                assignment,
+                outcome,
+                effect,
+                effect_at,
             )
             return "ok"
 

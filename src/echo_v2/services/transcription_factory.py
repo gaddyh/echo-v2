@@ -24,9 +24,7 @@ __all__ = ["build_transcriber"]
 _logger = logging.getLogger("echo_v2.services.transcription_factory")
 
 
-def build_transcriber(
-    *, recorder: AiUsageRecorder | None = None
-) -> Transcriber | None:
+def build_transcriber(*, recorder: AiUsageRecorder | None = None) -> Transcriber | None:
     """Build a Transcriber from environment settings.
 
     Currently supports only the Modal Hebrew Whisper endpoint. If Modal is

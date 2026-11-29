@@ -79,6 +79,7 @@ def _skip_or_fail(reason: str) -> None:
 
 # --- session-scoped container + engine --------------------------------------
 
+
 @pytest.fixture(scope="session")
 def postgres_url() -> str:
     """Start a Postgres Testcontainer and return its async URL.
@@ -201,17 +202,20 @@ async def clean_db(engine) -> AsyncIterator[None]:
         )
         # The connector-owned schema is created per-test where needed; drop
         # any leftovers so tests start from a known state.
-        await conn.exec_driver_sql(
-            "DROP SCHEMA IF EXISTS whatsapp_connector CASCADE"
-        )
+        await conn.exec_driver_sql("DROP SCHEMA IF EXISTS whatsapp_connector CASCADE")
     yield
 
 
 # --- repository fixtures ----------------------------------------------------
 
+
 @pytest_asyncio.fixture
-async def connections_repo(session_factory, clean_db) -> PostgresWhatsAppConnectionRepository:
-    return PostgresWhatsAppConnectionRepository(session_factory, IdentityCredentialCipher())
+async def connections_repo(
+    session_factory, clean_db
+) -> PostgresWhatsAppConnectionRepository:
+    return PostgresWhatsAppConnectionRepository(
+        session_factory, IdentityCredentialCipher()
+    )
 
 
 @pytest_asyncio.fixture
@@ -234,24 +238,31 @@ async def idempotency_repo(session_factory, clean_db) -> PostgresIdempotencyStor
 @pytest_asyncio.fixture
 async def unit_of_work_factory(session_factory, clean_db):
     def _make() -> PostgresUnitOfWork:
-        return PostgresUnitOfWork(session_factory, IdentityCredentialCipher(), lease_seconds=2)
+        return PostgresUnitOfWork(
+            session_factory, IdentityCredentialCipher(), lease_seconds=2
+        )
+
     return _make
 
 
 @pytest_asyncio.fixture
-async def scheduled_actions_repo(session_factory, clean_db) -> PostgresScheduledActionRepository:
+async def scheduled_actions_repo(
+    session_factory, clean_db
+) -> PostgresScheduledActionRepository:
     return PostgresScheduledActionRepository(session_factory)
 
 
 @pytest_asyncio.fixture
 async def messages_repo(session_factory, clean_db):
     from echo_v2.persistence.postgres_chat import PostgresMessageRepository
+
     return PostgresMessageRepository(session_factory)
 
 
 @pytest_asyncio.fixture
 async def chat_state_repo(session_factory, clean_db):
     from echo_v2.persistence.postgres_chat import PostgresChatStateRepository
+
     return PostgresChatStateRepository(session_factory)
 
 
@@ -260,6 +271,7 @@ async def feedback_repo(session_factory, clean_db):
     from echo_v2.persistence.postgres_feedback import (
         PostgresWaitingForMeFeedbackRepository,
     )
+
     return PostgresWaitingForMeFeedbackRepository(session_factory)
 
 
@@ -268,12 +280,14 @@ async def action_repo(session_factory, clean_db):
     from echo_v2.persistence.postgres_feedback import (
         PostgresWaitingForMeActionRepository,
     )
+
     return PostgresWaitingForMeActionRepository(session_factory)
 
 
 @pytest_asyncio.fixture
 async def mute_repo(session_factory, clean_db):
     from echo_v2.persistence.postgres_feedback import PostgresChatMuteRepository
+
     return PostgresChatMuteRepository(session_factory)
 
 
@@ -282,6 +296,7 @@ async def waiting_list_sessions_repo(session_factory, clean_db):
     from echo_v2.persistence.waiting_list_tokens import (
         PostgresWaitingListSessionRepository,
     )
+
     return PostgresWaitingListSessionRepository(session_factory)
 
 
@@ -290,10 +305,12 @@ async def active_repo(session_factory, clean_db):
     from echo_v2.persistence.postgres_chat import (
         PostgresWaitingForMeActiveRepository,
     )
+
     return PostgresWaitingForMeActiveRepository(session_factory)
 
 
 # --- user helper ------------------------------------------------------------
+
 
 async def insert_user(session_factory, phone: str = "+972546610653") -> str:
     """Insert a user row and return its id (UUID string)."""

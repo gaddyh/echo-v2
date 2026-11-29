@@ -38,11 +38,26 @@ def test_gold_cases_cover_prefixes_and_expected_parent_attention() -> None:
 
 def test_alert_metric_denominators_are_explicit_and_non_overlapping() -> None:
     observations = [
-        *[EvalObservation("positive", str(index), (True,), True) for index in range(10)],
-        *[EvalObservation("negative", str(index), (False,), False) for index in range(36)],
-        *[EvalObservation("negative-null", str(index), (None, False), None) for index in range(4)],
-        *[EvalObservation("flexible", str(index), (None, True), True) for index in range(5)],
-        *[EvalObservation("flexible-null", str(index), (None, True), None) for index in range(2)],
+        *[
+            EvalObservation("positive", str(index), (True,), True)
+            for index in range(10)
+        ],
+        *[
+            EvalObservation("negative", str(index), (False,), False)
+            for index in range(36)
+        ],
+        *[
+            EvalObservation("negative-null", str(index), (None, False), None)
+            for index in range(4)
+        ],
+        *[
+            EvalObservation("flexible", str(index), (None, True), True)
+            for index in range(5)
+        ],
+        *[
+            EvalObservation("flexible-null", str(index), (None, True), None)
+            for index in range(2)
+        ],
     ]
 
     metrics = summarize_alert_metrics(observations)
@@ -84,7 +99,10 @@ def test_uncertain_strict_positive_counts_as_false_negative() -> None:
     assert metrics.false_negatives == 1
     assert metrics.uncertain_strict_positive == 1
     assert metrics.alert_recall == 0.5
-    assert metrics.strict_nonnull_outcomes + metrics.strict_uncertain_outcomes == metrics.strict_alert_checkpoints
+    assert (
+        metrics.strict_nonnull_outcomes + metrics.strict_uncertain_outcomes
+        == metrics.strict_alert_checkpoints
+    )
 
 
 def test_alert_metric_output_names_each_denominator() -> None:

@@ -29,6 +29,7 @@ class GuardAlertProcessor(Protocol):
 
     async def reconcile_pending(self, *, limit: int) -> int: ...
 
+
 _logger = logging.getLogger("echo_v2.services.guard_analysis_worker")
 
 
@@ -119,7 +120,11 @@ class GuardAnalysisWorker:
                 result_id=result_id,
                 record=record,
             )
-            if status == "committed" and result_id is not None and self._alerts is not None:
+            if (
+                status == "committed"
+                and result_id is not None
+                and self._alerts is not None
+            ):
                 await self._alerts.evaluate_committed(
                     record=record,
                     result_id=result_id,

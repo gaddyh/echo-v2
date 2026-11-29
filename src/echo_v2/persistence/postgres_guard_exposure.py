@@ -48,7 +48,9 @@ class PostgresGuardExposureAssessmentRepository:
             values["id"] = assessment.id
         async with self._session_factory() as session:
             result = await session.execute(
-                pg_insert(GuardExposureAssessmentRow).values(values).returning(GuardExposureAssessmentRow.id)
+                pg_insert(GuardExposureAssessmentRow)
+                .values(values)
+                .returning(GuardExposureAssessmentRow.id)
             )
             assessment_id = str(result.scalar_one())
             await session.commit()
@@ -58,20 +60,30 @@ class PostgresGuardExposureAssessmentRepository:
         async with self._session_factory() as session:
             row = (
                 await session.execute(
-                    select(GuardExposureAssessmentRow).where(GuardExposureAssessmentRow.id == assessment_id)
+                    select(GuardExposureAssessmentRow).where(
+                        GuardExposureAssessmentRow.id == assessment_id
+                    )
                 )
             ).scalar_one_or_none()
             return _to_domain(row) if row is not None else None
 
     async def list_for_children(
-        self, *, child_user_ids: list[str], created_after: datetime | None = None,
-        created_before: datetime | None = None, chat_id: str | None = None,
-        chat_name: str | None = None, decision: str | None = None, limit: int = 50,
+        self,
+        *,
+        child_user_ids: list[str],
+        created_after: datetime | None = None,
+        created_before: datetime | None = None,
+        chat_id: str | None = None,
+        chat_name: str | None = None,
+        decision: str | None = None,
+        limit: int = 50,
         before: tuple[datetime, str] | None = None,
     ) -> list[ExposureAssessment]:
         if not child_user_ids or limit <= 0:
             return []
-        filters: list[Any] = [GuardExposureAssessmentRow.child_user_id.in_(child_user_ids)]
+        filters: list[Any] = [
+            GuardExposureAssessmentRow.child_user_id.in_(child_user_ids)
+        ]
         if created_after is not None:
             filters.append(GuardExposureAssessmentRow.created_at >= created_after)
         if created_before is not None:
@@ -92,30 +104,51 @@ class PostgresGuardExposureAssessmentRepository:
             filters.append(GuardExposureAssessmentRow.significant_exposure.is_(None))
         if before is not None:
             before_at, before_id = before
-            filters.append(or_(
-                GuardExposureAssessmentRow.created_at < before_at,
-                and_(GuardExposureAssessmentRow.created_at == before_at, GuardExposureAssessmentRow.id < before_id),
-            ))
+            filters.append(
+                or_(
+                    GuardExposureAssessmentRow.created_at < before_at,
+                    and_(
+                        GuardExposureAssessmentRow.created_at == before_at,
+                        GuardExposureAssessmentRow.id < before_id,
+                    ),
+                )
+            )
         async with self._session_factory() as session:
             rows = (
-                await session.execute(
-                    select(GuardExposureAssessmentRow)
-                    .where(*filters)
-                    .order_by(GuardExposureAssessmentRow.created_at.desc(), GuardExposureAssessmentRow.id.desc())
-                    .limit(limit)
+                (
+                    await session.execute(
+                        select(GuardExposureAssessmentRow)
+                        .where(*filters)
+                        .order_by(
+                            GuardExposureAssessmentRow.created_at.desc(),
+                            GuardExposureAssessmentRow.id.desc(),
+                        )
+                        .limit(limit)
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return [_to_domain(row) for row in rows]
 
     async def count_for_children(
-        self, *, child_user_ids: list[str], created_after: datetime | None = None,
-        created_before: datetime | None = None, chat_id: str | None = None,
-        chat_name: str | None = None, decision: str | None = None,
+        self,
+        *,
+        child_user_ids: list[str],
+        created_after: datetime | None = None,
+        created_before: datetime | None = None,
+        chat_id: str | None = None,
+        chat_name: str | None = None,
+        decision: str | None = None,
     ) -> dict[str, int]:
         rows = await self.list_for_children(
-            child_user_ids=child_user_ids, created_after=created_after,
-            created_before=created_before, chat_id=chat_id, chat_name=chat_name,
-            decision=decision, limit=1_000_000,
+            child_user_ids=child_user_ids,
+            created_after=created_after,
+            created_before=created_before,
+            chat_id=chat_id,
+            chat_name=chat_name,
+            decision=decision,
+            limit=1_000_000,
         )
         return {
             "analyzed": len(rows),
@@ -125,7 +158,11 @@ class PostgresGuardExposureAssessmentRepository:
         }
 
     async def commit_if_current(
-        self, *, child_user_id: str, chat_id: str, target_version: int,
+        self,
+        *,
+        child_user_id: str,
+        chat_id: str,
+        target_version: int,
         assessment: ExposureAssessment,
     ) -> tuple[str, str | None]:
         async with self._session_factory() as session:
@@ -145,7 +182,9 @@ class PostgresGuardExposureAssessmentRepository:
             return "committed", assessment_id
 
 
-async def _save_in_session(session: AsyncSession, assessment: ExposureAssessment) -> str:
+async def _save_in_session(
+    session: AsyncSession, assessment: ExposureAssessment
+) -> str:
     values: dict[str, Any] = {
         "child_user_id": assessment.child_user_id,
         "connection_id": assessment.connection_id,
@@ -174,25 +213,39 @@ async def _save_in_session(session: AsyncSession, assessment: ExposureAssessment
     if assessment.id is not None:
         values["id"] = assessment.id
     result = await session.execute(
-        pg_insert(GuardExposureAssessmentRow).values(values).returning(GuardExposureAssessmentRow.id)
+        pg_insert(GuardExposureAssessmentRow)
+        .values(values)
+        .returning(GuardExposureAssessmentRow.id)
     )
     return str(result.scalar_one())
 
 
 def _to_domain(row: GuardExposureAssessmentRow) -> ExposureAssessment:
     return ExposureAssessment(
-        id=str(row.id), child_user_id=str(row.child_user_id), connection_id=str(row.connection_id),
-        chat_id=row.chat_id, chat_type=row.chat_type, chat_name=row.chat_name, timezone=row.timezone,
-        window_start=row.window_start, window_end=row.window_end, target_version=row.target_version,
+        id=str(row.id),
+        child_user_id=str(row.child_user_id),
+        connection_id=str(row.connection_id),
+        chat_id=row.chat_id,
+        chat_type=row.chat_type,
+        chat_name=row.chat_name,
+        timezone=row.timezone,
+        window_start=row.window_start,
+        window_end=row.window_end,
+        target_version=row.target_version,
         significant_exposure=row.significant_exposure,
         category=ExposureCategory(row.category) if row.category else None,
-        summary=row.summary, reason=row.reason,
+        summary=row.summary,
+        reason=row.reason,
         evidence_message_ids=tuple(row.evidence_message_ids),
         input_message_ids=tuple(row.input_message_ids or ()),
-        input_content_hash=row.input_content_hash, model=row.model,
-        prompt_version=row.prompt_version, analyzer_version=row.analyzer_version,
-        truncated=row.truncated, omitted_message_count=row.omitted_message_count,
-        diagnostics=row.diagnostics or {}, created_at=row.created_at,
+        input_content_hash=row.input_content_hash,
+        model=row.model,
+        prompt_version=row.prompt_version,
+        analyzer_version=row.analyzer_version,
+        truncated=row.truncated,
+        omitted_message_count=row.omitted_message_count,
+        diagnostics=row.diagnostics or {},
+        created_at=row.created_at,
     )
 
 

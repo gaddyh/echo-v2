@@ -43,8 +43,14 @@ class BaileysEventRepository:
 
     @staticmethod
     async def _record_reconnect_event(
-        session: AsyncSession, name: str, *, event_id: str, child_id: str,
-        status: str, request_id: str | None = None, state_version: int | None = None,
+        session: AsyncSession,
+        name: str,
+        *,
+        event_id: str,
+        child_id: str,
+        status: str,
+        request_id: str | None = None,
+        state_version: int | None = None,
     ) -> None:
         try:
             child_hash = correlation_id(child_id)
@@ -55,14 +61,24 @@ class BaileysEventRepository:
             metadata["request_id"] = request_id
         if state_version is not None:
             metadata["state_version"] = state_version
-        await session.execute(pg_insert(PipelineEventRow).values(
-            id=str(uuid4()), event_name=name, pipeline="guard_reconnect",
-            status="recorded", event_id=event_id, user_id_hash=child_hash,
-            event_metadata=metadata,
-        ))
+        await session.execute(
+            pg_insert(PipelineEventRow).values(
+                id=str(uuid4()),
+                event_name=name,
+                pipeline="guard_reconnect",
+                status="recorded",
+                event_id=event_id,
+                user_id_hash=child_hash,
+                event_metadata=metadata,
+            )
+        )
         _logger.info(
             "reconnect event=%s event_id=%s request_id=%s child_hash=%s connection_status=%s",
-            name, event_id, request_id, child_hash, status,
+            name,
+            event_id,
+            request_id,
+            child_hash,
+            status,
         )
 
     async def claim_batch(
@@ -77,7 +93,8 @@ class BaileysEventRepository:
         now = datetime.now(timezone.utc)
         lease_cutoff = now - timedelta(seconds=lease_seconds)
         async with self._session_factory() as session, session.begin():
-                rows = (
+            rows = (
+                (
                     await session.execute(
                         text(
                             """
@@ -98,13 +115,16 @@ class BaileysEventRepository:
                         ),
                         {"batch_size": batch_size, "event_type": event_type},
                     )
-                ).mappings().all()
-                claimed: list[ClaimedBaileysEvent] = []
-                for row in rows:
-                    event_id = str(row["event_id"])
-                    claim = await session.execute(
-                        text(
-                            """
+                )
+                .mappings()
+                .all()
+            )
+            claimed: list[ClaimedBaileysEvent] = []
+            for row in rows:
+                event_id = str(row["event_id"])
+                claim = await session.execute(
+                    text(
+                        """
                             INSERT INTO baileys_connector_event_processing(
                                 event_id, inbox_id, status, claimed_by, claimed_at,
                                 attempt_count, updated_at
@@ -121,38 +141,40 @@ class BaileysEventRepository:
                               AND baileys_connector_event_processing.attempt_count < :max_attempts
                             RETURNING event_id
                             """
-                        ),
-                        {
-                            "event_id": event_id,
-                            "inbox_id": int(row["id"]),
-                            "worker_id": worker_id,
-                            "claimed_at": now,
-                            "lease_cutoff": lease_cutoff,
-                            "max_attempts": max_attempts,
-                        },
+                    ),
+                    {
+                        "event_id": event_id,
+                        "inbox_id": int(row["id"]),
+                        "worker_id": worker_id,
+                        "claimed_at": now,
+                        "lease_cutoff": lease_cutoff,
+                        "max_attempts": max_attempts,
+                    },
+                )
+                if claim.scalar_one_or_none() is None:
+                    continue
+                payload = row["payload"]
+                if isinstance(payload, str):  # pragma: no cover - JSONB decodes to dict
+                    payload = json.loads(payload)
+                if not isinstance(
+                    payload, dict
+                ):  # pragma: no cover - JSONB object contract
+                    raise TypeError(f"invalid connector payload for {event_id}")
+                if event_type == "message":
+                    event: BaileysConnectionStateEvent | BaileysMessageEnvelope = (
+                        BaileysMessageEnvelope(
+                            event_id=event_id,
+                            inbox_id=int(row["id"]),
+                            connection_id=str(payload.get("connection_id", "")),
+                            payload=payload,
+                        )
                     )
-                    if claim.scalar_one_or_none() is None:
-                        continue
-                    payload = row["payload"]
-                    if isinstance(payload, str):  # pragma: no cover - JSONB decodes to dict
-                        payload = json.loads(payload)
-                    if not isinstance(payload, dict):  # pragma: no cover - JSONB object contract
-                        raise TypeError(f"invalid connector payload for {event_id}")
-                    if event_type == "message":
-                        event: BaileysConnectionStateEvent | BaileysMessageEnvelope = (
-                            BaileysMessageEnvelope(
-                                event_id=event_id,
-                                inbox_id=int(row["id"]),
-                                connection_id=str(payload.get("connection_id", "")),
-                                payload=payload,
-                            )
-                        )
-                    else:
-                        event = BaileysConnectionStateEvent.from_payload(
-                            payload, int(row["id"])
-                        )
-                    claimed.append(ClaimedBaileysEvent(event=event, worker_id=worker_id))
-                return claimed
+                else:
+                    event = BaileysConnectionStateEvent.from_payload(
+                        payload, int(row["id"])
+                    )
+                claimed.append(ClaimedBaileysEvent(event=event, worker_id=worker_id))
+            return claimed
 
     async def reconnect_child_for_event(
         self, connection_id: str, state_version: int | None
@@ -180,7 +202,9 @@ class BaileysEventRepository:
             child_id = result.scalar_one_or_none()
             return str(child_id) if child_id is not None else None
 
-    async def recent_connection_events(self, *, limit: int = 100) -> list[dict[str, Any]]:
+    async def recent_connection_events(
+        self, *, limit: int = 100
+    ) -> list[dict[str, Any]]:
         async with self._session_factory() as session:
             result = await session.execute(
                 text("""
@@ -194,7 +218,9 @@ class BaileysEventRepository:
             )
             return [dict(row) for row in result.mappings().all()]
 
-    async def recent_processing_failures(self, *, limit: int = 50) -> list[dict[str, Any]]:
+    async def recent_processing_failures(
+        self, *, limit: int = 50
+    ) -> list[dict[str, Any]]:
         async with self._session_factory() as session:
             result = await session.execute(
                 text("""
@@ -208,7 +234,9 @@ class BaileysEventRepository:
             )
             return [dict(row) for row in result.mappings().all()]
 
-    async def resolve_message_user(self, event: ProviderMessageEvent) -> tuple[str, str] | None:
+    async def resolve_message_user(
+        self, event: ProviderMessageEvent
+    ) -> tuple[str, str] | None:
         async with self._session_factory() as session:
             result = await session.execute(
                 text(
@@ -256,9 +284,11 @@ class BaileysEventRepository:
         """Mark a non-state event processed while retaining claim fencing."""
         now = datetime.now(timezone.utc)
         async with self._session_factory() as session, session.begin():
-            result = cast(CursorResult[Any], await session.execute(
-                text(
-                    """
+            result = cast(
+                CursorResult[Any],
+                await session.execute(
+                    text(
+                        """
                     UPDATE baileys_connector_event_processing
                        SET status = 'processed', processed_at = :processed_at,
                            notification_state = 'none', updated_at = :updated_at
@@ -266,14 +296,15 @@ class BaileysEventRepository:
                        AND claimed_by = :worker_id
                        AND status = 'claimed'
                     """
+                    ),
+                    {
+                        "processed_at": now,
+                        "updated_at": now,
+                        "event_id": claimed.event.event_id,
+                        "worker_id": claimed.worker_id,
+                    },
                 ),
-                {
-                    "processed_at": now,
-                    "updated_at": now,
-                    "event_id": claimed.event.event_id,
-                    "worker_id": claimed.worker_id,
-                },
-            ))
+            )
             if result.rowcount != 1:
                 return False
             # Same transaction as the fenced ledger update: both marks or
@@ -296,7 +327,8 @@ class BaileysEventRepository:
             raise TypeError("connection-state processor received a message event")
         now = datetime.now(timezone.utc)
         async with self._session_factory() as session, session.begin():
-                ledger = (
+            ledger = (
+                (
                     await session.execute(
                         text(
                             """
@@ -308,13 +340,17 @@ class BaileysEventRepository:
                         ),
                         {"event_id": event.event_id},
                     )
-                ).mappings().one_or_none()
-                if ledger is None or ledger["status"] == "processed":
-                    return False
-                if ledger["claimed_by"] != claimed.worker_id:
-                    return False
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if ledger is None or ledger["status"] == "processed":
+                return False
+            if ledger["claimed_by"] != claimed.worker_id:
+                return False
 
-                connection = (
+            connection = (
+                (
                     await session.execute(
                         text(
                             """
@@ -331,54 +367,66 @@ class BaileysEventRepository:
                         ),
                         {"connection_id": event.connection_id},
                     )
-                ).mappings().one_or_none()
-                if connection is None:
-                    await self._fail(session, event.event_id, "unknown Echo Baileys connection")
-                    return False
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if connection is None:
+                await self._fail(
+                    session, event.event_id, "unknown Echo Baileys connection"
+                )
+                return False
 
-                last_version = connection["baileys_state_version"]
-                if last_version is not None and (
-                    event.state_version is None or event.state_version <= last_version
-                ):
-                    await self._record_reconnect_event(
-                        session, "reconnect.state_ignored", event_id=event.event_id,
-                        child_id=str(connection["user_id"]), status=event.status.value,
-                        state_version=event.state_version,
-                    )
-                    await session.execute(
-                        text(
-                            """
+            last_version = connection["baileys_state_version"]
+            if last_version is not None and (
+                event.state_version is None or event.state_version <= last_version
+            ):
+                await self._record_reconnect_event(
+                    session,
+                    "reconnect.state_ignored",
+                    event_id=event.event_id,
+                    child_id=str(connection["user_id"]),
+                    status=event.status.value,
+                    state_version=event.state_version,
+                )
+                await session.execute(
+                    text(
+                        """
                             UPDATE baileys_connector_event_processing
                                SET status = 'processed', processed_at = :processed_at,
                                    notification_state = 'none', updated_at = :processed_at
                              WHERE event_id = :event_id
                                AND claimed_by = :worker_id AND status = 'claimed'
                             """
-                        ),
-                        {"processed_at": now, "event_id": event.event_id,
-                         "worker_id": claimed.worker_id},
-                    )
-                    await self._mark_transport_consumed(
-                        session, event_id=event.event_id, processed_at=now
-                    )
-                    return False
+                    ),
+                    {
+                        "processed_at": now,
+                        "event_id": event.event_id,
+                        "worker_id": claimed.worker_id,
+                    },
+                )
+                await self._mark_transport_consumed(
+                    session, event_id=event.event_id, processed_at=now
+                )
+                return False
 
-                auth_loss = (
-                    event.status is ConnectionStatus.PAIRING_REQUIRED
-                    and _is_real_auth_loss(event.provider_raw_status)
+            auth_loss = (
+                event.status is ConnectionStatus.PAIRING_REQUIRED
+                and _is_real_auth_loss(event.provider_raw_status)
+            )
+            should_notify = (
+                auth_loss
+                and (
+                    connection["last_authenticated_at"] is not None
+                    or connection["connection_status"]
+                    == ConnectionStatus.CONNECTED.value
                 )
-                should_notify = (
-                    auth_loss
-                    and (
-                        connection["last_authenticated_at"] is not None
-                        or connection["connection_status"] == ConnectionStatus.CONNECTED.value
-                    )
-                    and connection["onboarding_status"] == "active"
-                    and connection["auth_loss_episode_key"] is None
-                )
-                await session.execute(
-                    text(
-                        """
+                and connection["onboarding_status"] == "active"
+                and connection["auth_loss_episode_key"] is None
+            )
+            await session.execute(
+                text(
+                    """
                         UPDATE whatsapp_connections
                            SET connection_status = :status,
                                provider_raw_status = :raw_status,
@@ -386,33 +434,41 @@ class BaileysEventRepository:
                                updated_at = :updated_at
                          WHERE id = :id
                         """
-                    ),
-                    {
-                        "status": event.status.value,
-                        "raw_status": event.provider_raw_status,
-                        "state_version": event.state_version,
-                        "updated_at": now,
-                        "id": connection["id"],
-                    },
+                ),
+                {
+                    "status": event.status.value,
+                    "raw_status": event.provider_raw_status,
+                    "state_version": event.state_version,
+                    "updated_at": now,
+                    "id": connection["id"],
+                },
+            )
+            created_actions = 0
+            if auth_loss:
+                await self._record_reconnect_event(
+                    session,
+                    "reconnect.auth_lost"
+                    if should_notify
+                    else "reconnect.auth_loss_duplicate",
+                    event_id=event.event_id,
+                    child_id=str(connection["user_id"]),
+                    status=event.status.value,
+                    state_version=event.state_version,
                 )
-                created_actions = 0
-                if auth_loss:
-                    await self._record_reconnect_event(
-                        session, "reconnect.auth_lost" if should_notify else "reconnect.auth_loss_duplicate",
-                        event_id=event.event_id, child_id=str(connection["user_id"]),
-                        status=event.status.value, state_version=event.state_version,
-                    )
-                elif connection["auth_loss_episode_key"] is not None:
-                    await self._record_reconnect_event(
-                        session, "reconnect.provider_state", event_id=event.event_id,
-                        child_id=str(connection["user_id"]), status=event.status.value,
-                        state_version=event.state_version,
-                    )
-                if should_notify:
-                    episode = (
-                        await session.execute(
-                            text(
-                                """
+            elif connection["auth_loss_episode_key"] is not None:
+                await self._record_reconnect_event(
+                    session,
+                    "reconnect.provider_state",
+                    event_id=event.event_id,
+                    child_id=str(connection["user_id"]),
+                    status=event.status.value,
+                    state_version=event.state_version,
+                )
+            if should_notify:
+                episode = (
+                    await session.execute(
+                        text(
+                            """
                                 SELECT episode_key
                                   FROM guard_reconnect_requests
                                  WHERE child_user_id = :child_user_id
@@ -421,16 +477,22 @@ class BaileysEventRepository:
                                  LIMIT 1
                                  FOR UPDATE
                                 """
-                            ),
-                            {"child_user_id": connection["user_id"]},
-                        )
-                    ).scalar_one_or_none()
-                    episode_key = str(episode or f"baileys-auth-loss:{event.connection_id}:{event.event_id}")
-                    await session.execute(
-                        text("UPDATE whatsapp_connections SET auth_loss_episode_key = :episode_key WHERE id = :id"),
-                        {"episode_key": episode_key, "id": connection["id"]},
+                        ),
+                        {"child_user_id": connection["user_id"]},
                     )
-                    guardians = (
+                ).scalar_one_or_none()
+                episode_key = str(
+                    episode
+                    or f"baileys-auth-loss:{event.connection_id}:{event.event_id}"
+                )
+                await session.execute(
+                    text(
+                        "UPDATE whatsapp_connections SET auth_loss_episode_key = :episode_key WHERE id = :id"
+                    ),
+                    {"episode_key": episode_key, "id": connection["id"]},
+                )
+                guardians = (
+                    (
                         await session.execute(
                             text(
                                 """
@@ -446,13 +508,16 @@ class BaileysEventRepository:
                             ),
                             {"child_user_id": connection["user_id"]},
                         )
-                    ).mappings().all()
-                    for guardian in guardians:
-                        request_id = uuid4()
-                        request = (
-                            await session.execute(
-                                text(
-                                    """
+                    )
+                    .mappings()
+                    .all()
+                )
+                for guardian in guardians:
+                    request_id = uuid4()
+                    request = (
+                        await session.execute(
+                            text(
+                                """
                                     INSERT INTO guard_reconnect_requests(
                                         id, child_user_id, guardian_user_id, episode_key,
                                         connection_id, status, created_at, updated_at
@@ -464,20 +529,22 @@ class BaileysEventRepository:
                                     DO UPDATE SET updated_at = EXCLUDED.updated_at
                                     RETURNING id
                                     """
-                                ),
-                                {
-                                    "id": request_id,
-                                    "child_user_id": connection["user_id"],
-                                    "guardian_user_id": guardian["guardian_user_id"],
-                                    "episode_key": episode_key,
-                                    "connection_id": connection["id"],
-                                    "now": now,
-                                },
-                            )
-                        ).scalar_one()
-                        action_id = reauth_action_id(str(request))
-                        notification_key = reauth_notification_key(str(request))
-                        action = cast(CursorResult[Any], await session.execute(
+                            ),
+                            {
+                                "id": request_id,
+                                "child_user_id": connection["user_id"],
+                                "guardian_user_id": guardian["guardian_user_id"],
+                                "episode_key": episode_key,
+                                "connection_id": connection["id"],
+                                "now": now,
+                            },
+                        )
+                    ).scalar_one()
+                    action_id = reauth_action_id(str(request))
+                    notification_key = reauth_notification_key(str(request))
+                    action = cast(
+                        CursorResult[Any],
+                        await session.execute(
                             text(
                                 """
                                 INSERT INTO scheduled_actions(
@@ -501,30 +568,41 @@ class BaileysEventRepository:
                                         "template": {
                                             "name": "guard_reconnect_v1",
                                             "language": "he",
-                                            "body_params": [str(connection["first_name"] or "הילד/ה")],
+                                            "body_params": [
+                                                str(
+                                                    connection["first_name"] or "הילד/ה"
+                                                )
+                                            ],
                                             "quick_reply_payload": f"guard:reconnect:{request}",
                                         },
                                         "idempotency_key": notification_key,
                                         "baileys_event_id": event.event_id,
                                         "reconnect_request_id": str(request),
-                                        "reconnect_child_id": str(connection["user_id"]),
+                                        "reconnect_child_id": str(
+                                            connection["user_id"]
+                                        ),
                                     }
                                 ),
                                 "created_at": now,
                                 "updated_at": now,
                             },
-                        ))
-                        created_actions += int(action.rowcount or 0)
-                        if action.rowcount:
-                            await self._record_reconnect_event(
-                                session, "reconnect.notification_queued", event_id=event.event_id,
-                                child_id=str(connection["user_id"]), status=event.status.value,
-                                request_id=str(request), state_version=event.state_version,
-                            )
-                notification_state = "pending" if created_actions else "none"
-                await session.execute(
-                    text(
-                        """
+                        ),
+                    )
+                    created_actions += int(action.rowcount or 0)
+                    if action.rowcount:
+                        await self._record_reconnect_event(
+                            session,
+                            "reconnect.notification_queued",
+                            event_id=event.event_id,
+                            child_id=str(connection["user_id"]),
+                            status=event.status.value,
+                            request_id=str(request),
+                            state_version=event.state_version,
+                        )
+            notification_state = "pending" if created_actions else "none"
+            await session.execute(
+                text(
+                    """
                         UPDATE baileys_connector_event_processing
                            SET status = 'processed', processed_at = :processed_at,
                                notification_state = :notification_state,
@@ -532,21 +610,23 @@ class BaileysEventRepository:
                          WHERE event_id = :event_id
                            AND claimed_by = :worker_id
                         """
-                    ),
-                    {
-                        "processed_at": now,
-                        "notification_state": notification_state,
-                        "updated_at": now,
-                        "event_id": event.event_id,
-                        "worker_id": claimed.worker_id,
-                    },
-                )
-                await self._mark_transport_consumed(
-                    session, event_id=event.event_id, processed_at=now
-                )
-                return should_notify
+                ),
+                {
+                    "processed_at": now,
+                    "notification_state": notification_state,
+                    "updated_at": now,
+                    "event_id": event.event_id,
+                    "worker_id": claimed.worker_id,
+                },
+            )
+            await self._mark_transport_consumed(
+                session, event_id=event.event_id, processed_at=now
+            )
+            return should_notify
 
-    async def list_open_reconnect_requests(self, guardian_user_id: str) -> list[dict[str, Any]]:
+    async def list_open_reconnect_requests(
+        self, guardian_user_id: str
+    ) -> list[dict[str, Any]]:
         async with self._session_factory() as session:
             result = await session.execute(
                 text(
@@ -565,7 +645,9 @@ class BaileysEventRepository:
             )
             return [dict(row) for row in result.mappings().all()]
 
-    async def list_open_reconnect_requests_for_child(self, child_user_id: str) -> list[dict[str, Any]]:
+    async def list_open_reconnect_requests_for_child(
+        self, child_user_id: str
+    ) -> list[dict[str, Any]]:
         async with self._session_factory() as session:
             result = await session.execute(
                 text(
@@ -599,7 +681,9 @@ class BaileysEventRepository:
             row = result.mappings().one_or_none()
             return dict(row) if row else None
 
-    async def close_reconnect_episode(self, child_user_id: str, episode_key: str) -> None:
+    async def close_reconnect_episode(
+        self, child_user_id: str, episode_key: str
+    ) -> None:
         async with self._session_factory() as session, session.begin():
             await session.execute(
                 text(
@@ -628,13 +712,21 @@ class BaileysEventRepository:
             )
 
     async def record_reconnect_event(
-        self, name: str, *, child_id: str, request_id: str | None = None,
+        self,
+        name: str,
+        *,
+        child_id: str,
+        request_id: str | None = None,
         status: str = "recorded",
     ) -> None:
         async with self._session_factory() as session, session.begin():
             await self._record_reconnect_event(
-                session, name, event_id=request_id or "reconnect", child_id=child_id,
-                status=status, request_id=request_id,
+                session,
+                name,
+                event_id=request_id or "reconnect",
+                child_id=child_id,
+                status=status,
+                request_id=request_id,
             )
 
     async def mark_verified_child_connection(self, child_user_id: str) -> None:
@@ -726,4 +818,6 @@ def reauth_action_id(event_id: str) -> str:
 
 
 def _is_real_auth_loss(raw_status: str | None) -> bool:
-    return raw_status is not None and raw_status.startswith(("logged_out:", "device_removed:"))
+    return raw_status is not None and raw_status.startswith(
+        ("logged_out:", "device_removed:")
+    )

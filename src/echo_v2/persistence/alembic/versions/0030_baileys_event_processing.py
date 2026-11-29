@@ -22,13 +22,31 @@ def upgrade() -> None:
         sa.Column("attempt_count", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("last_error", sa.Text(), nullable=True),
         sa.Column("processed_at", sa.TIMESTAMP(timezone=True), nullable=True),
-        sa.Column("notification_state", sa.Text(), nullable=False, server_default="none"),
-        sa.Column("created_at", sa.TIMESTAMP(timezone=True), nullable=False, server_default=sa.func.now()),
-        sa.Column("updated_at", sa.TIMESTAMP(timezone=True), nullable=False, server_default=sa.func.now()),
+        sa.Column(
+            "notification_state", sa.Text(), nullable=False, server_default="none"
+        ),
+        sa.Column(
+            "created_at",
+            sa.TIMESTAMP(timezone=True),
+            nullable=False,
+            server_default=sa.func.now(),
+        ),
+        sa.Column(
+            "updated_at",
+            sa.TIMESTAMP(timezone=True),
+            nullable=False,
+            server_default=sa.func.now(),
+        ),
         sa.PrimaryKeyConstraint("event_id"),
         sa.UniqueConstraint("inbox_id"),
-        sa.CheckConstraint("status IN ('claimed','processed','failed')", name="baileys_event_processing_status_check"),
-        sa.CheckConstraint("notification_state IN ('none','pending','sent')", name="baileys_event_processing_notification_check"),
+        sa.CheckConstraint(
+            "status IN ('claimed','processed','failed')",
+            name="baileys_event_processing_status_check",
+        ),
+        sa.CheckConstraint(
+            "notification_state IN ('none','pending','sent')",
+            name="baileys_event_processing_notification_check",
+        ),
     )
     op.create_index(
         "ix_baileys_event_processing_claim",
@@ -38,5 +56,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_index("ix_baileys_event_processing_claim", table_name="baileys_connector_event_processing")
+    op.drop_index(
+        "ix_baileys_event_processing_claim",
+        table_name="baileys_connector_event_processing",
+    )
     op.drop_table("baileys_connector_event_processing")

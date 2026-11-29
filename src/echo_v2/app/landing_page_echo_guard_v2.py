@@ -1,9 +1,10 @@
 """Echo Guard public marketing landing page."""
+
 from __future__ import annotations
 
 __all__ = ["LANDING_PAGE"]
 
-LANDING_PAGE = r'''<!doctype html>
+LANDING_PAGE = r"""<!doctype html>
 <html dir="rtl" lang="he">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -34,4 +35,4 @@ LANDING_PAGE = r'''<!doctype html>
 <section class="section soft" id="how"><div class="container"><div class="intro"><h2>איך מתחילים?</h2></div><div class="steps"><article class="step"><div class="num">01</div><h3>שולחים הודעה לאקו</h3><p>ישירות מהוואטסאפ שלכם ומתחילים את תהליך ההצטרפות.</p></article><article class="step"><div class="num">02</div><h3>מקשרים את הוואטסאפ של הילד</h3><p>באמצעות סריקת QR, בידיעתו ובהסכמה מתאימה.</p></article><article class="step"><div class="num">03</div><h3>מקבלים התראות</h3><p>כאשר המערכת מזהה מצב שמצריך תשומת לב.</p></article></div><div class="benefits"><span>✓ ללא התקנת אפליקציה נוספת</span><span>✓ ללא רכישת ציוד</span><span>✓ התראות ישירות לוואטסאפ שלכם</span></div></div></section>
 <section class="section" id="join"><div class="container"><div class="join"><h2>כי לפעמים כל מה שהילד צריך זה שנדע.</h2><div class="price"><strong>חודש ראשון במתנה</strong><span>לאחר מכן 29 ₪ לחודש</span></div><div class="actions"><a class="btn" href="{{JOIN_URL}}">אני רוצה להצטרף לאקו גארד</a></div><p class="foot">בלי טופס. מתחילים בשיחה בוואטסאפ.</p></div></div></section>
 <section class="section" id="trust"><div class="container trust"><div class="intro"><h2>חשוב לנו שתדעו</h2><p>Echo Guard הוא כלי עזר להורים, ולא תחליף לשיחה, קשר אישי ושיקול דעת הורי.</p></div><div class="trust-grid"><article class="trust-item"><h3>חיבור WhatsApp לא רשמי</h3><p>החיבור עלול להתנתק, להיות מוגבל או לאבד סנכרון. יש לוודא שהוא פעיל.</p></article><article class="trust-item"><h3>פרטיות ועיבוד בענן</h3><p>תוכן רלוונטי מעובד בשירותי AI בענן. מידע נמסר להורה המקושר ולספקים הנדרשים להפעלת השירות.</p></article><article class="trust-item"><h3>שליטה ומגבלות</h3><p>ניתן לנתק את החיבור. השירות אינו מבטיח קליטה או זיהוי של כל הודעה, מדיה או אירוע, או התרעה בזמן אמת.</p></article></div><details class="fineprint"><summary>עוד על הסכמה והיקף הכיסוי</summary><p>יש לקבל הסכמה מתאימה לפני חיבור WhatsApp של קטין. זמינות המכשיר, הרשאות וסנכרון משפיעים על הכיסוי. השירות אינו תחליף לעזרה מקצועית או למענה במצבי חירום.</p></details></div></section></main>
-<footer class="footer"><div class="container footer-row"><span class="logo">echo<b>.guard</b></span><a href="/guard/privacy">מדיניות פרטיות ושקיפות</a><span>© 2026 Echo Guard</span></div></footer></body></html>'''
+<footer class="footer"><div class="container footer-row"><span class="logo">echo<b>.guard</b></span><a href="/guard/privacy">מדיניות פרטיות ושקיפות</a><span>© 2026 Echo Guard</span></div></footer></body></html>"""

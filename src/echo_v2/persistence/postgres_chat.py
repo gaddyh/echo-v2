@@ -172,9 +172,7 @@ class PostgresMessageRepository:
 
         async with self._session() as session:
             stmt = (
-                update(MessageRow)
-                .where(MessageRow.id == message_id)
-                .values(text=text)
+                update(MessageRow).where(MessageRow.id == message_id).values(text=text)
             )
             result = cast(CursorResult[Any], await session.execute(stmt))
             await session.commit()
@@ -229,15 +227,11 @@ class PostgresMessageRepository:
                 .order_by(desc(ordered.c.rn))
                 .limit(1)
             )
-            outbound_rn = (
-                await session.execute(last_outbound_rn)
-            ).scalar_one_or_none()
+            outbound_rn = (await session.execute(last_outbound_rn)).scalar_one_or_none()
 
             if outbound_rn is None:
                 # No outbound — return last max_no_outbound messages.
-                max_rn = (
-                    select(func.max(ordered.c.rn)).select_from(ordered)
-                )
+                max_rn = select(func.max(ordered.c.rn)).select_from(ordered)
                 total = (await session.execute(max_rn)).scalar_one()
                 if total is None:
                     return []
@@ -338,9 +332,11 @@ class PostgresMessageRepository:
                 MessageRow.timestamp < until,
             )
             total = int(
-                (await session.execute(
-                    select(func.count()).select_from(MessageRow).where(*filters)
-                )).scalar_one()
+                (
+                    await session.execute(
+                        select(func.count()).select_from(MessageRow).where(*filters)
+                    )
+                ).scalar_one()
             )
             connection_ids = tuple(
                 sorted(
@@ -349,17 +345,23 @@ class PostgresMessageRepository:
                         await session.execute(
                             select(MessageRow.connection_id).where(*filters).distinct()
                         )
-                    ).scalars().all()
+                    )
+                    .scalars()
+                    .all()
                 )
             )
             unknown_sender_count = int(
-                (await session.execute(
-                    select(func.count()).select_from(MessageRow).where(
-                        *filters,
-                        MessageRow.direction == MessageDirection.INBOUND.value,
-                        MessageRow.sender_id.is_(None),
+                (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(MessageRow)
+                        .where(
+                            *filters,
+                            MessageRow.direction == MessageDirection.INBOUND.value,
+                            MessageRow.sender_id.is_(None),
+                        )
                     )
-                )).scalar_one()
+                ).scalar_one()
             )
             if bounded_limit == 0:
                 return MessageWindow(
@@ -739,7 +741,9 @@ class PostgresIngestionRepository:
                         chat_id=message.chat_id,
                         provider_message_id=message.provider_message_id,
                         direction=message.direction.value,
-                        source=message.source.value if message.source is not None else None,
+                        source=message.source.value
+                        if message.source is not None
+                        else None,
                         sender_id=message.sender_id,
                         sender_name=message.sender_name,
                         chat_name=message.chat_name,
@@ -812,7 +816,8 @@ class PostgresIngestionRepository:
                         .on_conflict_do_update(
                             index_elements=["child_user_id", "chat_id"],
                             set_={
-                                "activity_version": GuardChatStateRow.activity_version + 1,
+                                "activity_version": GuardChatStateRow.activity_version
+                                + 1,
                                 "last_message_at": observed_at,
                                 "pending_since": func.coalesce(
                                     GuardChatStateRow.pending_since, observed_at
@@ -821,7 +826,8 @@ class PostgresIngestionRepository:
                                     GuardChatStateRow.next_analysis_at, next_analysis_at
                                 ),
                                 "next_analysis_reason": func.coalesce(
-                                    GuardChatStateRow.next_analysis_reason, guard_schedule_reason
+                                    GuardChatStateRow.next_analysis_reason,
+                                    guard_schedule_reason,
                                 ),
                                 "updated_at": datetime.now(timezone.utc),
                                 **({"chat_name": chat_name} if chat_name else {}),
@@ -1189,7 +1195,9 @@ class PostgresAnalysisCommitRepository:
                         chat_id=chat_id,
                         target_version=target_version,
                         decision=result_to_save.decision.value,
-                        next_owner=result_to_save.next_owner.value if result_to_save.next_owner else None,
+                        next_owner=result_to_save.next_owner.value
+                        if result_to_save.next_owner
+                        else None,
                         open_obligation=result_to_save.open_obligation,
                         confidence=result_to_save.confidence,
                         reason=result_to_save.reason,
@@ -1201,9 +1209,7 @@ class PostgresAnalysisCommitRepository:
                     )
                     .returning(WaitingForMeResultRow.id)
                 )
-                result_id = str(
-                    (await session.execute(result_stmt)).scalar_one()
-                )
+                result_id = str((await session.execute(result_stmt)).scalar_one())
 
                 # 4. Manage active state.
                 now = datetime.now(timezone.utc)
@@ -1213,9 +1219,7 @@ class PostgresAnalysisCommitRepository:
                         WaitingForMeActiveRow.user_id == user_id,
                         WaitingForMeActiveRow.chat_id == chat_id,
                     )
-                    existing = (
-                        await session.execute(active_stmt)
-                    ).scalar_one_or_none()
+                    existing = (await session.execute(active_stmt)).scalar_one_or_none()
 
                     upsert_stmt = (
                         pg_insert(WaitingForMeActiveRow)
@@ -1224,12 +1228,8 @@ class PostgresAnalysisCommitRepository:
                             chat_id=chat_id,
                             target_version=target_version,
                             result_id=result_id,
-                            waiting_since=(
-                                existing.waiting_since if existing else now
-                            ),
-                            notified_at=(
-                                existing.notified_at if existing else None
-                            ),
+                            waiting_since=(existing.waiting_since if existing else now),
+                            notified_at=(existing.notified_at if existing else None),
                         )
                         .on_conflict_do_update(
                             index_elements=["user_id", "chat_id"],
@@ -1267,7 +1267,8 @@ class PostgresAnalysisCommitRepository:
 
                 await session.commit()
                 return AnalysisCommitOutcome(
-                    status="committed", result_id=result_id,
+                    status="committed",
+                    result_id=result_id,
                 )
             except Exception:
                 await session.rollback()

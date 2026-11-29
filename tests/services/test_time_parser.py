@@ -231,7 +231,7 @@ def test_parse_llm_output_with_code_fences():
     from echo_v2.services.time_parser import _parse_llm_output
 
     future = (NOW + timedelta(hours=1)).isoformat()
-    raw = f"```json\n{{\"utc_datetime\": \"{future}\"}}\n```"
+    raw = f'```json\n{{"utc_datetime": "{future}"}}\n```'
     result = _parse_llm_output(raw, NOW)
     assert result > NOW
 
@@ -373,9 +373,7 @@ def test_day_name_hebrew_same_day_time_ahead():
 
 def test_explicit_datetime_with_seconds():
     """Explicit datetime with seconds format."""
-    result = parse_time_expression(
-        "2026-09-10 08:30:00", user_timezone=TZ, now_utc=NOW
-    )
+    result = parse_time_expression("2026-09-10 08:30:00", user_timezone=TZ, now_utc=NOW)
     assert result == datetime(2026, 9, 10, 5, 30, tzinfo=timezone.utc)
 
 

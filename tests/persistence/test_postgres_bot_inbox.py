@@ -52,7 +52,9 @@ async def test_fail_records_error(bot_inbox: PostgresWebhookInbox, session_facto
     async with session_factory() as session:
         row = (
             await session.execute(
-                text("SELECT status, error FROM bot_webhook_events WHERE event_id = 'wamid.F1'")
+                text(
+                    "SELECT status, error FROM bot_webhook_events WHERE event_id = 'wamid.F1'"
+                )
             )
         ).one()
     assert row[0] == "failed"
@@ -60,7 +62,9 @@ async def test_fail_records_error(bot_inbox: PostgresWebhookInbox, session_facto
 
 
 @pytest.mark.asyncio
-async def test_reclaim_stale_resets_processing(bot_inbox: PostgresWebhookInbox, session_factory):
+async def test_reclaim_stale_resets_processing(
+    bot_inbox: PostgresWebhookInbox, session_factory
+):
     from sqlalchemy import text
 
     await bot_inbox.claim("wamid.STALE1")
@@ -99,7 +103,9 @@ async def test_full_lifecycle_claim_process_succeed(bot_inbox: PostgresWebhookIn
 
 
 @pytest.mark.asyncio
-async def test_full_lifecycle_claim_fail_reclaim_succeed(bot_inbox: PostgresWebhookInbox):
+async def test_full_lifecycle_claim_fail_reclaim_succeed(
+    bot_inbox: PostgresWebhookInbox,
+):
     """End-to-end: claim → fail → re-claim → succeed."""
     assert await bot_inbox.claim("wamid.LIFE2") is True
     await bot_inbox.fail("wamid.LIFE2", "first attempt failed")

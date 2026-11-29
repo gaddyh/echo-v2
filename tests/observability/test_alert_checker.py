@@ -326,7 +326,9 @@ async def test_check_once_check_raises_is_caught_and_logged():
     try:
         triggered = await checker.check_once()
         assert triggered == []
-        assert any("error checking alert rule" in r.getMessage() for r in handler.records)
+        assert any(
+            "error checking alert rule" in r.getMessage() for r in handler.records
+        )
     finally:
         logger.removeHandler(handler)
 
@@ -372,7 +374,9 @@ async def test_send_summary_send_failure_is_logged():
         # should not raise
         await checker._send_summary(["🔴 alert"], _NOW)
         assert checker._last_sent == _NOW  # last_sent set even on failure
-        assert any("failed to send alert summary" in r.getMessage() for r in handler.records)
+        assert any(
+            "failed to send alert summary" in r.getMessage() for r in handler.records
+        )
     finally:
         logger.removeHandler(handler)
 
@@ -461,7 +465,9 @@ async def test_run_loop_check_once_raises_continues():
 
     try:
         # first iteration logged the error, second sent the summary
-        assert any("alert checker error, continuing" in r.getMessage() for r in handler.records)
+        assert any(
+            "alert checker error, continuing" in r.getMessage() for r in handler.records
+        )
         bot.send_text.assert_awaited()
     finally:
         logger.removeHandler(handler)

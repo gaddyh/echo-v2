@@ -108,7 +108,9 @@ class UserRow(Base):
 
     __tablename__ = "users"
 
-    id: Mapped[str] = mapped_column(Uuid, primary_key=True, server_default=text("gen_random_uuid()"))
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
     phone_number: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
     first_name: Mapped[str | None] = mapped_column(Text, nullable=True)
     timezone: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -151,7 +153,9 @@ class WhatsAppConnectionRow(Base):
 
     __tablename__ = "whatsapp_connections"
 
-    id: Mapped[str] = mapped_column(Uuid, primary_key=True, server_default=text("gen_random_uuid()"))
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
     user_id: Mapped[str] = mapped_column(
         Uuid,
         ForeignKey("users.id", ondelete="CASCADE"),
@@ -163,7 +167,9 @@ class WhatsAppConnectionRow(Base):
     webhook_token_hash: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     connection_status: Mapped[str] = mapped_column(Text, nullable=False)
     provider_raw_status: Mapped[str | None] = mapped_column(Text, nullable=True)
-    last_authenticated_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    last_authenticated_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
     auth_loss_episode_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     baileys_state_version: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -178,7 +184,9 @@ class WhatsAppConnectionRow(Base):
     )
 
     __table_args__ = (
-        UniqueConstraint("user_id", "provider", name="whatsapp_connections_user_provider_key"),
+        UniqueConstraint(
+            "user_id", "provider", name="whatsapp_connections_user_provider_key"
+        ),
         UniqueConstraint(
             "provider",
             "provider_connection_id",
@@ -235,13 +243,23 @@ class BaileysConnectorEventProcessingRow(Base):
     inbox_id: Mapped[int] = mapped_column(nullable=False, unique=True)
     status: Mapped[str] = mapped_column(Text, nullable=False, server_default="claimed")
     claimed_by: Mapped[str | None] = mapped_column(Text, nullable=True)
-    claimed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
     attempt_count: Mapped[int] = mapped_column(nullable=False, server_default="0")
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
-    processed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
-    notification_state: Mapped[str] = mapped_column(Text, nullable=False, server_default="none")
-    created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+    processed_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    notification_state: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="none"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
 
     __table_args__ = (
         CheckConstraint(
@@ -424,7 +442,9 @@ class ContactRow(Base):
 
     __tablename__ = "contacts"
 
-    id: Mapped[str] = mapped_column(Uuid, primary_key=True, server_default=text("gen_random_uuid()"))
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
     user_id: Mapped[str] = mapped_column(
         Uuid,
         ForeignKey("users.id", ondelete="CASCADE"),
@@ -493,7 +513,9 @@ class MessageRow(Base):
 
     __tablename__ = "messages"
 
-    id: Mapped[str] = mapped_column(Uuid, primary_key=True, server_default=text("gen_random_uuid()"))
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
     user_id: Mapped[str] = mapped_column(
         Uuid,
         ForeignKey("users.id", ondelete="CASCADE"),
@@ -578,12 +600,17 @@ class MessageEnrichmentRow(Base):
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
     updated_at: Mapped[datetime] = mapped_column(
-        TIMESTAMP(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+        TIMESTAMP(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
     )
 
     __table_args__ = (
         UniqueConstraint(
-            "message_id", "enrichment_version", name="message_enrichments_message_version_key"
+            "message_id",
+            "enrichment_version",
+            name="message_enrichments_message_version_key",
         ),
         CheckConstraint(
             "status IN ('pending','processing','completed','failed','terminal')",
@@ -657,7 +684,9 @@ class ChatRow(Base):
     )
     chat_id: Mapped[str] = mapped_column(Text, primary_key=True, nullable=False)
     chat_name: Mapped[str | None] = mapped_column(Text, nullable=True)
-    activity_version: Mapped[int] = mapped_column(nullable=False, server_default=text("0"))
+    activity_version: Mapped[int] = mapped_column(
+        nullable=False, server_default=text("0")
+    )
     last_message_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True),
         nullable=False,
@@ -667,7 +696,9 @@ class ChatRow(Base):
         TIMESTAMP(timezone=True),
         nullable=True,
     )
-    last_processed_version: Mapped[int] = mapped_column(nullable=False, server_default=text("0"))
+    last_processed_version: Mapped[int] = mapped_column(
+        nullable=False, server_default=text("0")
+    )
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True),
         nullable=False,
@@ -737,23 +768,47 @@ class GuardianChildLinkRow(Base):
 class GuardReconnectRequestRow(Base):
     __tablename__ = "guard_reconnect_requests"
 
-    id: Mapped[str] = mapped_column(Uuid, primary_key=True, server_default=text("gen_random_uuid()"))
-    child_user_id: Mapped[str] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    guardian_user_id: Mapped[str] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    child_user_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    guardian_user_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
     episode_key: Mapped[str] = mapped_column(Text, nullable=False)
-    connection_id: Mapped[str] = mapped_column(Uuid, ForeignKey("whatsapp_connections.id", ondelete="CASCADE"), nullable=False)
-    status: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'open'"))
-    created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
-    closed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    connection_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("whatsapp_connections.id", ondelete="CASCADE"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'open'")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
 
     __table_args__ = (
         UniqueConstraint(
-            "guardian_user_id", "child_user_id", "episode_key",
+            "guardian_user_id",
+            "child_user_id",
+            "episode_key",
             name="guard_reconnect_requests_guardian_child_episode_key",
         ),
-        CheckConstraint("status IN ('open', 'closed')", name="guard_reconnect_requests_status_check"),
-        Index("ix_guard_reconnect_requests_open_child_episode", "child_user_id", "episode_key"),
+        CheckConstraint(
+            "status IN ('open', 'closed')", name="guard_reconnect_requests_status_check"
+        ),
+        Index(
+            "ix_guard_reconnect_requests_open_child_episode",
+            "child_user_id",
+            "episode_key",
+        ),
     )
 
 
@@ -769,9 +824,15 @@ class GuardChatStateRow(Base):
         Uuid, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
     )
     chat_id: Mapped[str] = mapped_column(Text, primary_key=True)
-    activity_version: Mapped[int] = mapped_column(nullable=False, server_default=text("0"))
-    last_message_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
-    last_analyzed_version: Mapped[int] = mapped_column(nullable=False, server_default=text("0"))
+    activity_version: Mapped[int] = mapped_column(
+        nullable=False, server_default=text("0")
+    )
+    last_message_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    last_analyzed_version: Mapped[int] = mapped_column(
+        nullable=False, server_default=text("0")
+    )
     last_decision: Mapped[str] = mapped_column(
         Text, nullable=False, server_default="none"
     )
@@ -790,7 +851,9 @@ class GuardChatStateRow(Base):
     )
     next_analysis_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     chat_name: Mapped[str | None] = mapped_column(Text, nullable=True)
-    is_group: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    is_group: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
@@ -837,7 +900,9 @@ class GuardAnalysisAttemptRow(Base):
         TIMESTAMP(timezone=True), nullable=True
     )
     result_id: Mapped[str | None] = mapped_column(
-        Uuid, ForeignKey("guard_analysis_results.id", ondelete="SET NULL"), nullable=True
+        Uuid,
+        ForeignKey("guard_analysis_results.id", ondelete="SET NULL"),
+        nullable=True,
     )
     model: Mapped[str | None] = mapped_column(Text, nullable=True)
     prompt_version: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -851,7 +916,9 @@ class GuardAnalysisAttemptRow(Base):
         ),
         Index(
             "ix_guard_analysis_attempts_child_chat_started",
-            "child_user_id", "chat_id", "started_at",
+            "child_user_id",
+            "chat_id",
+            "started_at",
         ),
     )
 
@@ -887,8 +954,12 @@ class GuardAnalysisResultRow(Base):
     taxonomy_version: Mapped[str] = mapped_column(Text, nullable=False)
     diagnostics: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     schedule_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
-    pending_since: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
-    scheduled_for: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    pending_since: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    scheduled_for: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
     chat_name: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
@@ -933,8 +1004,12 @@ class GuardSimpleAssessmentRow(Base):
     chat_type: Mapped[str] = mapped_column(Text, nullable=False)
     chat_name: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
     timezone: Mapped[str] = mapped_column(Text, nullable=False)
-    window_start: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
-    window_end: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    window_start: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    window_end: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
     parent_should_know: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     child_role: Mapped[str] = mapped_column(Text, nullable=False)
     summary: Mapped[str] = mapped_column(Text, nullable=False)
@@ -945,9 +1020,15 @@ class GuardSimpleAssessmentRow(Base):
     model: Mapped[str] = mapped_column(Text, nullable=False)
     prompt_version: Mapped[str] = mapped_column(Text, nullable=False)
     analyzer_version: Mapped[str] = mapped_column(Text, nullable=False)
-    truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
-    omitted_message_count: Mapped[int] = mapped_column(nullable=False, server_default=text("0"))
-    identity_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    truncated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    omitted_message_count: Mapped[int] = mapped_column(
+        nullable=False, server_default=text("0")
+    )
+    identity_verified: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
     identity_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     diagnostics: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -959,7 +1040,9 @@ class GuardSimpleAssessmentRow(Base):
     last_evidence_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
     )
-    resolved_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
     resolved_by: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     __table_args__ = (
@@ -969,7 +1052,9 @@ class GuardSimpleAssessmentRow(Base):
         ),
         Index(
             "ix_guard_simple_assessments_child_chat_created",
-            "child_user_id", "chat_id", "created_at",
+            "child_user_id",
+            "chat_id",
+            "created_at",
         ),
     )
 
@@ -979,15 +1064,25 @@ class GuardExposureAssessmentRow(Base):
 
     __tablename__ = "guard_exposure_assessments"
 
-    id: Mapped[str] = mapped_column(Uuid, primary_key=True, server_default=text("gen_random_uuid()"))
-    child_user_id: Mapped[str] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    connection_id: Mapped[str] = mapped_column(Uuid, ForeignKey("whatsapp_connections.id", ondelete="CASCADE"), nullable=False)
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    child_user_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    connection_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("whatsapp_connections.id", ondelete="CASCADE"), nullable=False
+    )
     chat_id: Mapped[str] = mapped_column(Text, nullable=False)
     chat_type: Mapped[str] = mapped_column(Text, nullable=False)
     chat_name: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
     timezone: Mapped[str] = mapped_column(Text, nullable=False)
-    window_start: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
-    window_end: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    window_start: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    window_end: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
     target_version: Mapped[int] = mapped_column(nullable=False)
     significant_exposure: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     category: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -999,10 +1094,16 @@ class GuardExposureAssessmentRow(Base):
     model: Mapped[str] = mapped_column(Text, nullable=False)
     prompt_version: Mapped[str] = mapped_column(Text, nullable=False)
     analyzer_version: Mapped[str] = mapped_column(Text, nullable=False)
-    truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
-    omitted_message_count: Mapped[int] = mapped_column(nullable=False, server_default=text("0"))
+    truncated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    omitted_message_count: Mapped[int] = mapped_column(
+        nullable=False, server_default=text("0")
+    )
     diagnostics: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
 
     __table_args__ = (
         CheckConstraint(
@@ -1011,7 +1112,9 @@ class GuardExposureAssessmentRow(Base):
         ),
         Index(
             "ix_guard_exposure_assessments_child_chat_created",
-            "child_user_id", "chat_id", "created_at",
+            "child_user_id",
+            "chat_id",
+            "created_at",
         ),
     )
 
@@ -1029,9 +1132,13 @@ class GuardExposureDeliveryRow(Base):
     )
     chat_id: Mapped[str] = mapped_column(Text, primary_key=True)
     last_scheduled_assessment_id: Mapped[str | None] = mapped_column(
-        Uuid, ForeignKey("guard_exposure_assessments.id", ondelete="SET NULL"), nullable=True
+        Uuid,
+        ForeignKey("guard_exposure_assessments.id", ondelete="SET NULL"),
+        nullable=True,
     )
-    last_scheduled_evidence_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    last_scheduled_evidence_ids: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False
+    )
     last_action_id: Mapped[str | None] = mapped_column(
         Uuid, ForeignKey("scheduled_actions.id", ondelete="SET NULL"), nullable=True
     )
@@ -1046,7 +1153,9 @@ class GuardExposureDeliveryOutcomeRow(Base):
     __tablename__ = "guard_exposure_delivery_outcomes"
 
     assessment_id: Mapped[str] = mapped_column(
-        Uuid, ForeignKey("guard_exposure_assessments.id", ondelete="CASCADE"), primary_key=True
+        Uuid,
+        ForeignKey("guard_exposure_assessments.id", ondelete="CASCADE"),
+        primary_key=True,
     )
     guardian_user_id: Mapped[str] = mapped_column(
         Uuid, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
@@ -1068,9 +1177,15 @@ class GuardExposureDeliveryOutcomeRow(Base):
     updated_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
-    scheduled_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
-    sent_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
-    failed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    scheduled_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    sent_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    failed_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
 
     __table_args__ = (
         CheckConstraint(
@@ -1079,7 +1194,8 @@ class GuardExposureDeliveryOutcomeRow(Base):
         ),
         Index(
             "ix_guard_exposure_delivery_outcomes_child_chat",
-            "child_user_id", "chat_id",
+            "child_user_id",
+            "chat_id",
         ),
     )
 
@@ -1097,16 +1213,22 @@ class GuardParentAttentionDeliveryRow(Base):
     )
     chat_id: Mapped[str] = mapped_column(Text, primary_key=True)
     last_delivered_assessment_id: Mapped[str | None] = mapped_column(
-        Uuid, ForeignKey("guard_simple_assessments.id", ondelete="SET NULL"), nullable=True
+        Uuid,
+        ForeignKey("guard_simple_assessments.id", ondelete="SET NULL"),
+        nullable=True,
     )
-    last_delivered_evidence_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    last_delivered_evidence_ids: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False
+    )
     last_scheduled_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
     )
     last_action_id: Mapped[str | None] = mapped_column(
         Uuid, ForeignKey("scheduled_actions.id", ondelete="SET NULL"), nullable=True
     )
-    resolved_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
     updated_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
@@ -1118,7 +1240,9 @@ class GuardParentAttentionDeliveryOutcomeRow(Base):
     __tablename__ = "guard_parent_attention_delivery_outcomes"
 
     assessment_id: Mapped[str] = mapped_column(
-        Uuid, ForeignKey("guard_simple_assessments.id", ondelete="CASCADE"), primary_key=True
+        Uuid,
+        ForeignKey("guard_simple_assessments.id", ondelete="CASCADE"),
+        primary_key=True,
     )
     guardian_user_id: Mapped[str] = mapped_column(
         Uuid, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
@@ -1142,8 +1266,12 @@ class GuardParentAttentionDeliveryOutcomeRow(Base):
     scheduled_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
     )
-    sent_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
-    failed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    failed_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
 
     __table_args__ = (
         CheckConstraint(
@@ -1152,11 +1280,13 @@ class GuardParentAttentionDeliveryOutcomeRow(Base):
         ),
         Index(
             "ix_guard_parent_attention_delivery_outcomes_status_updated",
-            "status", "updated_at",
+            "status",
+            "updated_at",
         ),
         Index(
             "ix_guard_parent_attention_delivery_outcomes_child_chat",
-            "child_user_id", "chat_id",
+            "child_user_id",
+            "chat_id",
         ),
     )
 
@@ -1174,12 +1304,16 @@ class GuardThresholdStateRow(Base):
     status: Mapped[str] = mapped_column(Text, nullable=False, server_default="inactive")
     episode_start_version: Mapped[int | None] = mapped_column(nullable=True)
     current_kind: Mapped[str | None] = mapped_column(Text, nullable=True)
-    last_processed_version: Mapped[int] = mapped_column(nullable=False, server_default=text("0"))
+    last_processed_version: Mapped[int] = mapped_column(
+        nullable=False, server_default=text("0")
+    )
     last_supporting_version: Mapped[int | None] = mapped_column(nullable=True)
     last_supporting_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
     )
-    non_actionable_count: Mapped[int] = mapped_column(nullable=False, server_default=text("0"))
+    non_actionable_count: Mapped[int] = mapped_column(
+        nullable=False, server_default=text("0")
+    )
     non_actionable_since: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
     )
@@ -1231,7 +1365,9 @@ class GuardAlertEvaluationRow(Base):
             "outcome IN ('scheduled', 'no_action', 'suppressed')",
             name="guard_alert_evaluations_outcome_check",
         ),
-        Index("ix_guard_alert_evaluations_child_created", "child_user_id", "evaluated_at"),
+        Index(
+            "ix_guard_alert_evaluations_child_created", "child_user_id", "evaluated_at"
+        ),
     )
 
 
@@ -1242,7 +1378,9 @@ class GuardAlertRow(Base):
 
     id: Mapped[str] = mapped_column(Uuid, primary_key=True)
     analysis_result_id: Mapped[str] = mapped_column(
-        Uuid, ForeignKey("guard_analysis_results.id", ondelete="CASCADE"), nullable=False
+        Uuid,
+        ForeignKey("guard_analysis_results.id", ondelete="CASCADE"),
+        nullable=False,
     )
     guardian_user_id: Mapped[str] = mapped_column(
         Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
@@ -1263,8 +1401,12 @@ class GuardAlertRow(Base):
     logical_event_key: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
     threshold_family: Mapped[str] = mapped_column(Text, nullable=False)
     episode_start_version: Mapped[int] = mapped_column(nullable=False)
-    detected_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
-    expires_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    detected_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
@@ -1279,7 +1421,12 @@ class GuardAlertRow(Base):
             "status IN ('scheduled', 'suppressed', 'expired')",
             name="guard_alerts_status_check",
         ),
-        Index("ix_guard_alerts_child_chat_created", "child_user_id", "chat_id", "created_at"),
+        Index(
+            "ix_guard_alerts_child_chat_created",
+            "child_user_id",
+            "chat_id",
+            "created_at",
+        ),
     )
 
 
@@ -1297,12 +1444,18 @@ class AlertedIncidentRow(Base):
     notified_severity_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     evidence_message_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
     assessment_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
-    last_seen_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
-    closed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    last_seen_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
     related_incident_id: Mapped[str | None] = mapped_column(
         Text, ForeignKey("alerted_incidents.id"), nullable=True
     )
-    notification_version: Mapped[int] = mapped_column(nullable=False, server_default=text("1"))
+    notification_version: Mapped[int] = mapped_column(
+        nullable=False, server_default=text("1")
+    )
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
@@ -1317,7 +1470,10 @@ class AlertedIncidentRow(Base):
         ),
         Index(
             "idx_alerted_incidents_lookup",
-            "child_user_id", "chat_id", "alert_type", "closed_at",
+            "child_user_id",
+            "chat_id",
+            "alert_type",
+            "closed_at",
         ),
     )
 
@@ -1326,7 +1482,9 @@ class GuardAnalysisFeedbackRow(Base):
     __tablename__ = "guard_analysis_feedback"
 
     result_id: Mapped[str] = mapped_column(
-        Uuid, ForeignKey("guard_analysis_results.id", ondelete="CASCADE"), primary_key=True
+        Uuid,
+        ForeignKey("guard_analysis_results.id", ondelete="CASCADE"),
+        primary_key=True,
     )
     reviewer_user_id: Mapped[str] = mapped_column(
         Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
@@ -1348,7 +1506,9 @@ class GuardAnalysisFeedbackEventRow(Base):
         Uuid, primary_key=True, server_default=text("gen_random_uuid()")
     )
     result_id: Mapped[str] = mapped_column(
-        Uuid, ForeignKey("guard_analysis_results.id", ondelete="CASCADE"), nullable=False
+        Uuid,
+        ForeignKey("guard_analysis_results.id", ondelete="CASCADE"),
+        nullable=False,
     )
     reviewer_user_id: Mapped[str] = mapped_column(
         Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
@@ -1361,7 +1521,9 @@ class GuardAnalysisFeedbackEventRow(Base):
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
 
-    __table_args__ = (Index("ix_guard_feedback_events_result_changed", "result_id", "changed_at"),)
+    __table_args__ = (
+        Index("ix_guard_feedback_events_result_changed", "result_id", "changed_at"),
+    )
 
 
 # --- guard_eval --------------------------------------------------------------
@@ -1435,7 +1597,9 @@ class GuardEvalSnapshotRow(Base):
     )
 
     __table_args__ = (
-        UniqueConstraint("run_id", "ordinal", name="guard_eval_snapshots_run_ordinal_key"),
+        UniqueConstraint(
+            "run_id", "ordinal", name="guard_eval_snapshots_run_ordinal_key"
+        ),
         Index("ix_guard_eval_snapshots_run_ordinal", "run_id", "ordinal"),
     )
 
@@ -1464,7 +1628,9 @@ class GuardEvalJudgmentRow(Base):
 
     __table_args__ = (
         UniqueConstraint(
-            "snapshot_id", "reviewer_key", name="guard_eval_judgments_snapshot_reviewer_key"
+            "snapshot_id",
+            "reviewer_key",
+            name="guard_eval_judgments_snapshot_reviewer_key",
         ),
         CheckConstraint(
             "label IN ('accepted_difference', 'real_failure', 'gold_needs_correction', 'undecided')",
@@ -1493,7 +1659,9 @@ class WaitingForMeResultRow(Base):
 
     __tablename__ = "waiting_for_me_results"
 
-    id: Mapped[str] = mapped_column(Uuid, primary_key=True, server_default=text("gen_random_uuid()"))
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
     user_id: Mapped[str] = mapped_column(
         Uuid,
         ForeignKey("users.id", ondelete="CASCADE"),
@@ -1507,7 +1675,9 @@ class WaitingForMeResultRow(Base):
     confidence: Mapped[float | None] = mapped_column(nullable=True)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)
-    conversation_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    conversation_snapshot: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB, nullable=True
+    )
     model: Mapped[str | None] = mapped_column(Text, nullable=True)
     prompt_version: Mapped[str | None] = mapped_column(Text, nullable=True)
     analyzer_version: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -1624,7 +1794,9 @@ class WaitingForMeFeedbackRow(Base):
 
     __tablename__ = "waiting_for_me_feedback"
 
-    id: Mapped[str] = mapped_column(Uuid, primary_key=True, server_default=text("gen_random_uuid()"))
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
     user_id: Mapped[str] = mapped_column(
         Uuid,
         ForeignKey("users.id", ondelete="CASCADE"),
@@ -1638,7 +1810,9 @@ class WaitingForMeFeedbackRow(Base):
     )
     target_version: Mapped[int | None] = mapped_column(nullable=True)
     verdict: Mapped[str] = mapped_column(Text, nullable=False)
-    conversation_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    conversation_snapshot: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB, nullable=True
+    )
     provider_message_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True),
@@ -1693,7 +1867,9 @@ class WaitingForMeActionRow(Base):
 
     __tablename__ = "waiting_for_me_actions"
 
-    id: Mapped[str] = mapped_column(Uuid, primary_key=True, server_default=text("gen_random_uuid()"))
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
     user_id: Mapped[str] = mapped_column(
         Uuid,
         ForeignKey("users.id", ondelete="CASCADE"),
@@ -1754,7 +1930,9 @@ class ChatMuteRow(Base):
         TIMESTAMP(timezone=True),
         nullable=True,
     )
-    permanent: Mapped[bool] = mapped_column(nullable=False, server_default=text("false"))
+    permanent: Mapped[bool] = mapped_column(
+        nullable=False, server_default=text("false")
+    )
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True),
         nullable=False,
@@ -1814,14 +1992,18 @@ class DailyDigestRow(Base):
 
     __tablename__ = "daily_digests"
 
-    id: Mapped[str] = mapped_column(Uuid, primary_key=True, server_default=text("gen_random_uuid()"))
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
     user_id: Mapped[str] = mapped_column(
         Uuid,
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
     )
     local_date: Mapped[date] = mapped_column(nullable=False)
-    status: Mapped[str] = mapped_column(Text, nullable=False, server_default="processing")
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="processing"
+    )
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True),
         nullable=False,
@@ -1988,7 +2170,8 @@ class GreenInstancePoolRow(Base):
     state: Mapped[str] = mapped_column(Text, nullable=False, server_default="creating")
     claimed_by_user_id: Mapped[str | None] = mapped_column(Uuid, nullable=True)
     claimed_at: Mapped[datetime | None] = mapped_column(
-        TIMESTAMP(timezone=True), nullable=True,
+        TIMESTAMP(timezone=True),
+        nullable=True,
     )
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True),
@@ -2004,7 +2187,8 @@ class GreenInstancePoolRow(Base):
     __table_args__ = (
         # A provider_connection_id, when present, is unique across the pool.
         UniqueConstraint(
-            "provider_connection_id", name="uq_green_pool_provider_id",
+            "provider_connection_id",
+            name="uq_green_pool_provider_id",
         ),
         Index("ix_green_pool_state", "state"),
         CheckConstraint(
@@ -2137,7 +2321,9 @@ class GuardDailyStatsRow(Base):
     messages_received: Mapped[int] = mapped_column(nullable=False, server_default="0")
     private_messages: Mapped[int] = mapped_column(nullable=False, server_default="0")
     group_messages: Mapped[int] = mapped_column(nullable=False, server_default="0")
-    active_private_chats: Mapped[int] = mapped_column(nullable=False, server_default="0")
+    active_private_chats: Mapped[int] = mapped_column(
+        nullable=False, server_default="0"
+    )
     active_group_chats: Mapped[int] = mapped_column(nullable=False, server_default="0")
     # Media received
     images_received: Mapped[int] = mapped_column(nullable=False, server_default="0")
@@ -2156,8 +2342,12 @@ class GuardDailyStatsRow(Base):
     security_detections: Mapped[int] = mapped_column(nullable=False, server_default="0")
     exposure_detections: Mapped[int] = mapped_column(nullable=False, server_default="0")
     # Alert delivery
-    security_alerts_sent: Mapped[int] = mapped_column(nullable=False, server_default="0")
-    exposure_alerts_sent: Mapped[int] = mapped_column(nullable=False, server_default="0")
+    security_alerts_sent: Mapped[int] = mapped_column(
+        nullable=False, server_default="0"
+    )
+    exposure_alerts_sent: Mapped[int] = mapped_column(
+        nullable=False, server_default="0"
+    )
     alerts_failed: Mapped[int] = mapped_column(nullable=False, server_default="0")
     # Failures
     analysis_failures: Mapped[int] = mapped_column(nullable=False, server_default="0")
@@ -2271,12 +2461,12 @@ class WahaEventInboxRow(Base):
     last_updated_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
-    status: Mapped[str] = mapped_column(
-        Text, nullable=False, server_default="pending"
-    )
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default="pending")
     revision: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
     batch_id: Mapped[str] = mapped_column(Text, nullable=False)
-    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
     lease_owner: Mapped[str | None] = mapped_column(Text, nullable=True)
     lease_expires_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
@@ -2347,9 +2537,7 @@ class WahaWorkerRow(Base):
     management_token_hash: Mapped[bytes | None] = mapped_column(
         LargeBinary, nullable=True
     )
-    resources: Mapped[dict[str, Any] | None] = mapped_column(
-        JSONB, nullable=True
-    )
+    resources: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     resources_observed_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
     )
@@ -2493,6 +2681,4 @@ class OpsMetricRow(Base):
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
 
-    __table_args__ = (
-        Index("ix_ops_metrics_metric_bucket", "metric", "bucket_start"),
-    )
+    __table_args__ = (Index("ix_ops_metrics_metric_bucket", "metric", "bucket_start"),)

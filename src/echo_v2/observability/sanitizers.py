@@ -95,7 +95,9 @@ def safe_scheduling_execute_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
     if action is None:
         return {}
     return {
-        "action_type": action.type.value if hasattr(action.type, "value") else str(action.type),
+        "action_type": action.type.value
+        if hasattr(action.type, "value")
+        else str(action.type),
         "action_id_hash": _hash_if_present(str(action.id)),
         "user_id_hash": _hash_if_present(action.user_id),
     }
@@ -223,7 +225,9 @@ def safe_guard_analysis_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
     if conversation is None:
         return {}
     return {
-        "child_user_id_hash": _hash_if_present(getattr(conversation, "child_user_id", None)),
+        "child_user_id_hash": _hash_if_present(
+            getattr(conversation, "child_user_id", None)
+        ),
         "chat_type": getattr(conversation, "chat_type", None),
         "message_count": len(getattr(conversation, "messages", ()) or ()),
     }
@@ -249,7 +253,6 @@ def safe_guard_analysis_output(output: Any) -> dict[str, Any]:
 
 
 def safe_ingest_green_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
-
     """Sanitize ChatEventDispatcher.dispatch inputs.
 
     Shows meaningful message metadata (direction, kind, text, phone) for
@@ -267,8 +270,14 @@ def safe_ingest_green_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
     # ProviderMessageEvent
     if hasattr(event, "direction"):
         sanitized["event_type"] = "message"
-        sanitized["direction"] = event.direction.value if hasattr(event.direction, "value") else str(event.direction)
-        sanitized["kind"] = event.kind.value if hasattr(event.kind, "value") else str(event.kind)
+        sanitized["direction"] = (
+            event.direction.value
+            if hasattr(event.direction, "value")
+            else str(event.direction)
+        )
+        sanitized["kind"] = (
+            event.kind.value if hasattr(event.kind, "value") else str(event.kind)
+        )
         sanitized["text"] = event.text
         sanitized["chat_id"] = event.chat_id
         if event.sender_id is not None:

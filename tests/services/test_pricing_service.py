@@ -101,9 +101,7 @@ def test_token_cost_cache_write_pricing() -> None:
     assert source == AiCostSource.MEASURED_USAGE_PRICED
     # 200 * 0.75/1M (non-cached) + 300 * 0.075/1M (cached reads)
     # + 500 * 0.9375/1M (cache writes)
-    expected = (
-        Decimal("0.00015") + Decimal("0.0000225") + Decimal("0.00046875")
-    )
+    expected = Decimal("0.00015") + Decimal("0.0000225") + Decimal("0.00046875")
     assert cost == expected
 
 

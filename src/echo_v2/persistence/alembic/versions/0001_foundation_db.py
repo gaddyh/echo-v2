@@ -23,13 +23,28 @@ def upgrade() -> None:
     # --- users -------------------------------------------------------------
     op.create_table(
         "users",
-        sa.Column("id", postgresql.UUID(as_uuid=False), server_default=sa.text("gen_random_uuid()"), nullable=False),
+        sa.Column(
+            "id",
+            postgresql.UUID(as_uuid=False),
+            server_default=sa.text("gen_random_uuid()"),
+            nullable=False,
+        ),
         sa.Column("phone_number", sa.Text(), nullable=False),
         sa.Column("timezone", sa.Text(), nullable=True),
         sa.Column("locale", sa.Text(), nullable=True),
         sa.Column("account_status", sa.Text(), server_default="active", nullable=False),
-        sa.Column("created_at", postgresql.TIMESTAMP(timezone=True), server_default=sa.func.now(), nullable=False),
-        sa.Column("updated_at", postgresql.TIMESTAMP(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column(
+            "created_at",
+            postgresql.TIMESTAMP(timezone=True),
+            server_default=sa.func.now(),
+            nullable=False,
+        ),
+        sa.Column(
+            "updated_at",
+            postgresql.TIMESTAMP(timezone=True),
+            server_default=sa.func.now(),
+            nullable=False,
+        ),
         sa.PrimaryKeyConstraint("id", name=op.f("users_pkey")),
         sa.UniqueConstraint("phone_number", name=op.f("users_phone_number_key")),
         sa.CheckConstraint(
@@ -41,7 +56,12 @@ def upgrade() -> None:
     # --- whatsapp_connections ---------------------------------------------
     op.create_table(
         "whatsapp_connections",
-        sa.Column("id", postgresql.UUID(as_uuid=False), server_default=sa.text("gen_random_uuid()"), nullable=False),
+        sa.Column(
+            "id",
+            postgresql.UUID(as_uuid=False),
+            server_default=sa.text("gen_random_uuid()"),
+            nullable=False,
+        ),
         sa.Column("user_id", postgresql.UUID(as_uuid=False), nullable=False),
         sa.Column("provider", sa.Text(), nullable=False),
         sa.Column("provider_connection_id", sa.Text(), nullable=False),
@@ -49,12 +69,33 @@ def upgrade() -> None:
         sa.Column("webhook_token_hash", sa.LargeBinary(), nullable=False),
         sa.Column("connection_status", sa.Text(), nullable=False),
         sa.Column("provider_raw_status", sa.Text(), nullable=True),
-        sa.Column("created_at", postgresql.TIMESTAMP(timezone=True), server_default=sa.func.now(), nullable=False),
-        sa.Column("updated_at", postgresql.TIMESTAMP(timezone=True), server_default=sa.func.now(), nullable=False),
-        sa.ForeignKeyConstraint(["user_id"], ["users.id"], ondelete="CASCADE", name=op.f("whatsapp_connections_user_id_fkey")),
+        sa.Column(
+            "created_at",
+            postgresql.TIMESTAMP(timezone=True),
+            server_default=sa.func.now(),
+            nullable=False,
+        ),
+        sa.Column(
+            "updated_at",
+            postgresql.TIMESTAMP(timezone=True),
+            server_default=sa.func.now(),
+            nullable=False,
+        ),
+        sa.ForeignKeyConstraint(
+            ["user_id"],
+            ["users.id"],
+            ondelete="CASCADE",
+            name=op.f("whatsapp_connections_user_id_fkey"),
+        ),
         sa.PrimaryKeyConstraint("id", name=op.f("whatsapp_connections_pkey")),
-        sa.UniqueConstraint("user_id", "provider", name="whatsapp_connections_user_provider_key"),
-        sa.UniqueConstraint("provider", "provider_connection_id", name="whatsapp_connections_provider_id_key"),
+        sa.UniqueConstraint(
+            "user_id", "provider", name="whatsapp_connections_user_provider_key"
+        ),
+        sa.UniqueConstraint(
+            "provider",
+            "provider_connection_id",
+            name="whatsapp_connections_provider_id_key",
+        ),
         sa.CheckConstraint(
             "connection_status IN ("
             "'provisioning','connecting','pairing_required','connected',"
@@ -71,8 +112,18 @@ def upgrade() -> None:
         sa.Column("provider", sa.Text(), nullable=False),
         sa.Column("connection_id", postgresql.UUID(as_uuid=False), nullable=False),
         sa.Column("event_type", sa.Text(), nullable=True),
-        sa.Column("received_at", postgresql.TIMESTAMP(timezone=True), server_default=sa.func.now(), nullable=False),
-        sa.ForeignKeyConstraint(["connection_id"], ["whatsapp_connections.id"], ondelete="CASCADE", name=op.f("provider_webhook_events_connection_id_fkey")),
+        sa.Column(
+            "received_at",
+            postgresql.TIMESTAMP(timezone=True),
+            server_default=sa.func.now(),
+            nullable=False,
+        ),
+        sa.ForeignKeyConstraint(
+            ["connection_id"],
+            ["whatsapp_connections.id"],
+            ondelete="CASCADE",
+            name=op.f("provider_webhook_events_connection_id_fkey"),
+        ),
         sa.PrimaryKeyConstraint("event_id", name=op.f("provider_webhook_events_pkey")),
     )
 
@@ -82,14 +133,26 @@ def upgrade() -> None:
         sa.Column("key", sa.Text(), nullable=False),
         sa.Column("state", sa.Text(), nullable=False),
         sa.Column("owner_token", postgresql.UUID(as_uuid=False), nullable=True),
-        sa.Column("lease_expires_at", postgresql.TIMESTAMP(timezone=True), nullable=True),
+        sa.Column(
+            "lease_expires_at", postgresql.TIMESTAMP(timezone=True), nullable=True
+        ),
         sa.Column("outcome", postgresql.JSONB(), nullable=True),
         sa.Column("attempts", sa.Integer(), nullable=True),
         sa.Column("duration_ms", sa.Float(), nullable=True),
         sa.Column("error_type", sa.Text(), nullable=True),
         sa.Column("error_message", sa.Text(), nullable=True),
-        sa.Column("created_at", postgresql.TIMESTAMP(timezone=True), server_default=sa.func.now(), nullable=False),
-        sa.Column("updated_at", postgresql.TIMESTAMP(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column(
+            "created_at",
+            postgresql.TIMESTAMP(timezone=True),
+            server_default=sa.func.now(),
+            nullable=False,
+        ),
+        sa.Column(
+            "updated_at",
+            postgresql.TIMESTAMP(timezone=True),
+            server_default=sa.func.now(),
+            nullable=False,
+        ),
         sa.PrimaryKeyConstraint("key", name=op.f("idempotency_operations_pkey")),
         sa.CheckConstraint(
             "state IN ('IN_PROGRESS', 'SUCCESS', 'FAILURE', 'INDETERMINATE')",
@@ -105,7 +168,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_index("ix_idempotency_operations_state_lease", table_name="idempotency_operations")
+    op.drop_index(
+        "ix_idempotency_operations_state_lease", table_name="idempotency_operations"
+    )
     op.drop_table("idempotency_operations")
     op.drop_table("provider_webhook_events")
     op.drop_table("whatsapp_connections")

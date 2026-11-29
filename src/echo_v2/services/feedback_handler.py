@@ -198,7 +198,9 @@ class FeedbackHandler:
     # --- Public command methods (called by BotCommandRouter) ----------------
 
     async def handle_responsibility_done(
-        self, event: BotEvent, active_id: str,
+        self,
+        event: BotEvent,
+        active_id: str,
     ) -> None:
         """Execute 'טופל' — resolve the active item + CORRECT feedback."""
         user_info = await self._user_resolver.resolve(event.user_phone)
@@ -215,7 +217,10 @@ class FeedbackHandler:
         await self._send_action_response(event.user_phone, outcome, "handled")
 
     async def handle_responsibility_snooze(
-        self, event: BotEvent, active_id: str, preset: str | None,
+        self,
+        event: BotEvent,
+        active_id: str,
+        preset: str | None,
     ) -> None:
         """Execute 'להזכיר לי' — snooze the active item."""
         user_info = await self._user_resolver.resolve(event.user_phone)
@@ -233,7 +238,10 @@ class FeedbackHandler:
         await self._send_action_response(event.user_phone, outcome, "snooze")
 
     async def handle_responsibility_dismiss(
-        self, event: BotEvent, active_id: str, reason: str | None,
+        self,
+        event: BotEvent,
+        active_id: str,
+        reason: str | None,
     ) -> None:
         """Execute 'לא צריד' — open submenu or resolve with a reason."""
         user_info = await self._user_resolver.resolve(event.user_phone)
@@ -255,7 +263,9 @@ class FeedbackHandler:
                 provider_message_id=event.event_id,
             )
             await self._send_action_response(
-                event.user_phone, outcome, "dismiss_not_waiting",
+                event.user_phone,
+                outcome,
+                "dismiss_not_waiting",
             )
         elif reason == "not_interested":
             outcome = await self._action_service.dismiss_not_interested(
@@ -265,7 +275,9 @@ class FeedbackHandler:
                 provider_message_id=event.event_id,
             )
             await self._send_action_response(
-                event.user_phone, outcome, "dismiss_not_interested",
+                event.user_phone,
+                outcome,
+                "dismiss_not_interested",
             )
         else:
             _logger.warning("feedback: unknown dismiss reason %s", reason)
@@ -281,7 +293,11 @@ class FeedbackHandler:
     async def handle_guard_open(self, event: BotEvent) -> None:
         """Issue a Guard review link only to guardians with active children."""
         user_info = await self._user_resolver.resolve(event.user_phone)
-        if user_info is None or self._token_service is None or self._guardian_child_links is None:
+        if (
+            user_info is None
+            or self._token_service is None
+            or self._guardian_child_links is None
+        ):
             return
         user_id = user_info[0]
         links = await self._guardian_child_links.list_active_for_guardian(user_id)
@@ -332,11 +348,9 @@ class FeedbackHandler:
             if display_name is None:
                 # Fall back to the phone number extracted from the chat_id.
                 active = await self._active_repo.get_by_id(view.id)
-                display_name = (
-                    phone_from_chat_id(active.chat_id) if active else "—"
-                )
+                display_name = phone_from_chat_id(active.chat_id) if active else "—"
             last_text = view.last_message
-            body = f"{i} מתוך {total}\n\n{display_name}\n\"{last_text or 'שלח/ה הודעה'}\""
+            body = f'{i} מתוך {total}\n\n{display_name}\n"{last_text or "שלח/ה הודעה"}"'
 
             buttons = [
                 {"id": f"action:{view.id}:handled", "title": _BUTTON_HANDLED},
@@ -476,7 +490,9 @@ class FeedbackHandler:
                 target_version=target_version,
                 provider_message_id=event.event_id,
             )
-            await self._send_action_response(event.user_phone, outcome, "dismiss_not_waiting")
+            await self._send_action_response(
+                event.user_phone, outcome, "dismiss_not_waiting"
+            )
 
         elif reason == "not_interested":
             outcome = await self._action_service.dismiss_not_interested(
@@ -485,7 +501,9 @@ class FeedbackHandler:
                 target_version=target_version,
                 provider_message_id=event.event_id,
             )
-            await self._send_action_response(event.user_phone, outcome, "dismiss_not_interested")
+            await self._send_action_response(
+                event.user_phone, outcome, "dismiss_not_interested"
+            )
 
         else:
             _logger.warning("feedback: unknown dismiss reason %s", reason)
@@ -504,7 +522,10 @@ class FeedbackHandler:
 
         buttons = [
             {"id": f"dismiss:{active_id}:not_waiting", "title": _BUTTON_NOT_WAITING},
-            {"id": f"dismiss:{active_id}:not_interested", "title": _BUTTON_NOT_INTERESTED},
+            {
+                "id": f"dismiss:{active_id}:not_interested",
+                "title": _BUTTON_NOT_INTERESTED,
+            },
         ]
 
         await self._bot.send_buttons(

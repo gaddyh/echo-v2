@@ -69,7 +69,11 @@ class GuardSimpleAssessmentRepository(Protocol):
     ) -> SafetyAssessment | None: ...
 
     async def resolve(
-        self, *, assessment_id: str, resolved_by: str, resolved_at: datetime | None = None
+        self,
+        *,
+        assessment_id: str,
+        resolved_by: str,
+        resolved_at: datetime | None = None,
     ) -> bool: ...
 
 
@@ -79,7 +83,11 @@ class InMemoryGuardSimpleAssessmentRepository:
 
     async def get(self, assessment_id: str) -> SafetyAssessment | None:
         return next(
-            (assessment for assessment in self.assessments if assessment.id == assessment_id),
+            (
+                assessment
+                for assessment in self.assessments
+                if assessment.id == assessment_id
+            ),
             None,
         )
 
@@ -102,8 +110,12 @@ class InMemoryGuardSimpleAssessmentRepository:
             if assessment.child_user_id == child_user_id
             and assessment.chat_id == chat_id
         ]
-        rows.sort(key=lambda item: item.created_at or datetime.min.replace(tzinfo=timezone.utc))
-        return rows[-max(0, limit):]
+        rows.sort(
+            key=lambda item: (
+                item.created_at or datetime.min.replace(tzinfo=timezone.utc)
+            )
+        )
+        return rows[-max(0, limit) :]
 
     async def list_for_children(
         self,
@@ -122,8 +134,16 @@ class InMemoryGuardSimpleAssessmentRepository:
             assessment
             for assessment in self.assessments
             if assessment.child_user_id in allowed
-            and (created_after is None or (assessment.created_at or datetime.min.replace(tzinfo=timezone.utc)) >= created_after)
-            and (created_before is None or (assessment.created_at or datetime.max.replace(tzinfo=timezone.utc)) < created_before)
+            and (
+                created_after is None
+                or (assessment.created_at or datetime.min.replace(tzinfo=timezone.utc))
+                >= created_after
+            )
+            and (
+                created_before is None
+                or (assessment.created_at or datetime.max.replace(tzinfo=timezone.utc))
+                < created_before
+            )
             and (chat_id is None or assessment.chat_id == chat_id)
             and _matches_chat_name(assessment.chat_name, chat_name)
             and _matches_decision(assessment, decision)
@@ -142,7 +162,8 @@ class InMemoryGuardSimpleAssessmentRepository:
                 if (
                     item.created_at or datetime.min.replace(tzinfo=timezone.utc),
                     item.id or "",
-                ) < before
+                )
+                < before
             ]
         return rows[: max(0, limit)]
 
@@ -161,8 +182,16 @@ class InMemoryGuardSimpleAssessmentRepository:
             assessment
             for assessment in self.assessments
             if assessment.child_user_id in allowed
-            and (created_after is None or (assessment.created_at or datetime.min.replace(tzinfo=timezone.utc)) >= created_after)
-            and (created_before is None or (assessment.created_at or datetime.max.replace(tzinfo=timezone.utc)) < created_before)
+            and (
+                created_after is None
+                or (assessment.created_at or datetime.min.replace(tzinfo=timezone.utc))
+                >= created_after
+            )
+            and (
+                created_before is None
+                or (assessment.created_at or datetime.max.replace(tzinfo=timezone.utc))
+                < created_before
+            )
             and (chat_id is None or assessment.chat_id == chat_id)
             and _matches_chat_name(assessment.chat_name, chat_name)
             and _matches_decision(assessment, decision)
@@ -171,7 +200,9 @@ class InMemoryGuardSimpleAssessmentRepository:
             "analyzed": len(rows),
             "yes": sum(assessment.parent_should_know is True for assessment in rows),
             "no": sum(assessment.parent_should_know is False for assessment in rows),
-            "unknown": sum(assessment.parent_should_know is None for assessment in rows),
+            "unknown": sum(
+                assessment.parent_should_know is None for assessment in rows
+            ),
         }
 
     async def latest_unresolved(
@@ -192,12 +223,18 @@ class InMemoryGuardSimpleAssessmentRepository:
         ]
         return max(
             rows,
-            key=lambda item: item.created_at or datetime.min.replace(tzinfo=timezone.utc),
+            key=lambda item: (
+                item.created_at or datetime.min.replace(tzinfo=timezone.utc)
+            ),
             default=None,
         )
 
     async def resolve(
-        self, *, assessment_id: str, resolved_by: str, resolved_at: datetime | None = None
+        self,
+        *,
+        assessment_id: str,
+        resolved_by: str,
+        resolved_at: datetime | None = None,
     ) -> bool:
         for index, assessment in enumerate(self.assessments):
             if assessment.id == assessment_id:
@@ -236,24 +273,36 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
         analyzed_at = datetime.now(timezone.utc)
         retry_at_value = assessment.diagnostics.get("next_media_retry_at")
         retry_at = retry_at_value if isinstance(retry_at_value, datetime) else None
-        retryable = assessment.diagnostics.get("retryable_media_evidence") is True and retry_at is not None
+        retryable = (
+            assessment.diagnostics.get("retryable_media_evidence") is True
+            and retry_at is not None
+        )
         if retryable:
             assert retry_at is not None
             deferred = await self._state.defer_analysis(
-                child_user_id, chat_id, target_version,
-                retry_at=retry_at, reason="incomplete_media_evidence", analyzed_at=analyzed_at,
+                child_user_id,
+                chat_id,
+                target_version,
+                retry_at=retry_at,
+                reason="incomplete_media_evidence",
+                analyzed_at=analyzed_at,
             )
             return ("deferred", assessment_id) if deferred else ("stale", None)
         committed = await self._state.mark_processed(
-            child_user_id, chat_id, target_version,
-            decision=GuardDecision.NONE, analyzed_at=analyzed_at,
+            child_user_id,
+            chat_id,
+            target_version,
+            decision=GuardDecision.NONE,
+            analyzed_at=analyzed_at,
             parent_should_know=assessment.parent_should_know,
         )
         return ("committed", assessment_id) if committed else ("stale", None)
 
 
 def _matches_chat_name(chat_value: str | None, chat_name: str | None) -> bool:
-    return not chat_name or chat_name.strip().casefold() in (chat_value or "").casefold()
+    return (
+        not chat_name or chat_name.strip().casefold() in (chat_value or "").casefold()
+    )
 
 
 def _matches_decision(assessment: SafetyAssessment, decision: str | None) -> bool:

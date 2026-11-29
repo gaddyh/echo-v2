@@ -247,7 +247,9 @@ async def test_resolve_name_uses_pre_fetched_contact():
 
 async def test_current_views_returns_empty_when_no_active():
     repos = _make_repos()
-    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = repos
+    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = (
+        repos
+    )
     query = _make_query_service(
         active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo
     )
@@ -257,7 +259,9 @@ async def test_current_views_returns_empty_when_no_active():
 
 async def test_current_views_returns_one_view():
     repos = _make_repos()
-    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = repos
+    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = (
+        repos
+    )
     query = _make_query_service(
         active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo
     )
@@ -275,7 +279,9 @@ async def test_current_views_returns_one_view():
 
 async def test_current_views_includes_contact_name():
     repos = _make_repos()
-    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = repos
+    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = (
+        repos
+    )
     query = _make_query_service(
         active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo
     )
@@ -294,7 +300,9 @@ async def test_current_views_includes_contact_name():
 
 async def test_current_views_includes_summary():
     repos = _make_repos()
-    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = repos
+    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = (
+        repos
+    )
     query = _make_query_service(
         active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo
     )
@@ -324,7 +332,9 @@ async def test_current_views_includes_summary():
 
 async def test_current_views_includes_last_message_preview():
     repos = _make_repos()
-    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = repos
+    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = (
+        repos
+    )
     query = _make_query_service(
         active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo
     )
@@ -349,7 +359,9 @@ async def test_current_views_includes_last_message_preview():
 
 async def test_current_views_truncates_long_preview():
     repos = _make_repos()
-    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = repos
+    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = (
+        repos
+    )
     query = _make_query_service(
         active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo
     )
@@ -378,15 +390,15 @@ async def test_current_views_truncates_long_preview():
 
 async def test_current_views_excludes_snoozed():
     repos = _make_repos()
-    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = repos
+    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = (
+        repos
+    )
     query = _make_query_service(
         active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo
     )
     await _setup_chat_and_active(active_repo, chat_state_repo)
     future = NOW + timedelta(hours=10)
-    await active_repo.snooze(
-        user_id=USER_ID, chat_id=CHAT_ID, snoozed_until=future
-    )
+    await active_repo.snooze(user_id=USER_ID, chat_id=CHAT_ID, snoozed_until=future)
 
     views = await query.current_views(USER_ID, now=NOW)
     assert views == []
@@ -394,7 +406,9 @@ async def test_current_views_excludes_snoozed():
 
 async def test_current_views_excludes_muted():
     repos = _make_repos()
-    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = repos
+    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = (
+        repos
+    )
     query = _make_query_service(
         active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo
     )
@@ -407,7 +421,9 @@ async def test_current_views_excludes_muted():
 
 async def test_current_views_excludes_stale():
     repos = _make_repos()
-    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = repos
+    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = (
+        repos
+    )
     query = _make_query_service(
         active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo
     )
@@ -428,7 +444,9 @@ async def test_current_views_excludes_stale():
 
 async def test_current_views_starred_first():
     repos = _make_repos()
-    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = repos
+    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = (
+        repos
+    )
     query = _make_query_service(
         active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo
     )
@@ -451,7 +469,9 @@ async def test_current_views_starred_first():
 
 async def test_current_views_oldest_first_within_starred():
     repos = _make_repos()
-    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = repos
+    active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo = (
+        repos
+    )
     query = _make_query_service(
         active_repo, chat_state_repo, message_repo, contact_repo, mute_repo, result_repo
     )
@@ -510,7 +530,14 @@ async def test_current_views_oldest_first_within_starred():
 
 async def test_current_views_raises_without_message_repo():
     repos = _make_repos()
-    active_repo, chat_state_repo, _message_repo, _contact_repo, mute_repo, _result_repo = repos
+    (
+        active_repo,
+        chat_state_repo,
+        _message_repo,
+        _contact_repo,
+        mute_repo,
+        _result_repo,
+    ) = repos
     query = WaitingListQueryService(
         active_repo=active_repo,
         chat_state_repo=chat_state_repo,

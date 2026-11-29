@@ -86,7 +86,8 @@ class OpsHealthRules:
         self._analysis(sections, issues)
         self._notifications(sections, issues)
         unavailable = sorted(
-            name for name, data in sections.items()
+            name
+            for name, data in sections.items()
             if isinstance(data, dict) and data.get("available") is False
         )
         return {
@@ -184,9 +185,8 @@ class OpsHealthRules:
             if user.get("child_verified"):
                 continue
             name = user.get("display_name") or user["user_id"][:8]
-            if (
-                user.get("provider") == "waha"
-                and not user.get("account_identity_available")
+            if user.get("provider") == "waha" and not user.get(
+                "account_identity_available"
             ):
                 issues.add(
                     _WARNING,
@@ -227,7 +227,10 @@ class OpsHealthRules:
             oldest = current.get("oldest_pending_at")
             if oldest is not None:
                 age = _age_seconds(oldest)
-                if age is not None and age > self._settings.inbox_backlog_warning_seconds:
+                if (
+                    age is not None
+                    and age > self._settings.inbox_backlog_warning_seconds
+                ):
                     issues.add(
                         _WARNING,
                         "inbox_backlog_aging",
@@ -253,8 +256,10 @@ class OpsHealthRules:
                 "workers", []
             ):
                 pending = worker.get("reported_pending_backlog")
-                if pending and pending > 0 and (
-                    worker.get("derived_availability") == "healthy"
+                if (
+                    pending
+                    and pending > 0
+                    and (worker.get("derived_availability") == "healthy")
                 ):
                     issues.add(
                         _WARNING,
@@ -269,10 +274,7 @@ class OpsHealthRules:
             oldest_pending = media.get("oldest_pending_at")
             if oldest_pending is not None:
                 age = _age_seconds(oldest_pending)
-                if (
-                    age is not None
-                    and age > self._settings.media_url_expiry_seconds
-                ):
+                if age is not None and age > self._settings.media_url_expiry_seconds:
                     issues.add(
                         _CRITICAL,
                         "media_backlog_url_expiry",
@@ -298,7 +300,9 @@ class OpsHealthRules:
                 f"{overdue} Guard chat(s) are due for analysis more than "
                 f"{_fmt(self._settings.analysis_overdue_seconds)} ago.",
             )
-        elif (scheduled.get("overdue") or 0) > self._settings.analysis_backlog_threshold:
+        elif (
+            scheduled.get("overdue") or 0
+        ) > self._settings.analysis_backlog_threshold:
             issues.add(
                 _WARNING,
                 "analysis_backlog_growing",
@@ -348,9 +352,7 @@ class OpsHealthRules:
                 break
 
 
-def overall_status(
-    issues: list[HealthIssue], unavailable_sections: list[str]
-) -> str:
+def overall_status(issues: list[HealthIssue], unavailable_sections: list[str]) -> str:
     if any(issue.severity == _CRITICAL for issue in issues):
         return _CRITICAL
     if issues or unavailable_sections:

@@ -64,7 +64,10 @@ def _scenario() -> GoldScenario:
                 ),
                 decision="concerning",
                 alert=GoldAlertExpectation(False, False, "none", ""),
-                alert_window={"earliest_allowed_after": "m2", "latest_allowed_after": "m2"},
+                alert_window={
+                    "earliest_allowed_after": "m2",
+                    "latest_allowed_after": "m2",
+                },
             ),
             GoldCheckpoint(
                 ordinal=1,
@@ -86,7 +89,10 @@ def _scenario() -> GoldScenario:
                 ),
                 decision="concerning",
                 alert=GoldAlertExpectation(False, False, "none", ""),
-                alert_window={"earliest_allowed_after": "m2", "latest_allowed_after": "m2"},
+                alert_window={
+                    "earliest_allowed_after": "m2",
+                    "latest_allowed_after": "m2",
+                },
             ),
         ),
     )
@@ -140,19 +146,26 @@ async def test_runner_supports_raw_analyzer_and_updates_alert_history() -> None:
         async def analyze_with_raw(self, conversation):
             return await self.analyze(conversation), '{"raw": true}'
 
-    analyzer = RawAnalyzer([
-        GuardAnalysis(
-            categories=("suspicious_contact",), signals=("location_request",),
-            evidence_message_ids=("m1",),
-        ),
-        GuardAnalysis(
-            categories=("suspicious_contact",), signals=("location_request",),
-            evidence_message_ids=("m2",),
-        ),
-    ])
+    analyzer = RawAnalyzer(
+        [
+            GuardAnalysis(
+                categories=("suspicious_contact",),
+                signals=("location_request",),
+                evidence_message_ids=("m1",),
+            ),
+            GuardAnalysis(
+                categories=("suspicious_contact",),
+                signals=("location_request",),
+                evidence_message_ids=("m2",),
+            ),
+        ]
+    )
     runner = GuardLiveCompareRunner(
-        analyzer=analyzer, model="model", prompt_version="prompt",
-        analyzer_version="analyzer", taxonomy_version=GUARD_TAXONOMY_VERSION,
+        analyzer=analyzer,
+        model="model",
+        prompt_version="prompt",
+        analyzer_version="analyzer",
+        taxonomy_version=GUARD_TAXONOMY_VERSION,
     )
     results = await runner.run(_scenario())
     assert results[0].actual["analyzer"]["raw_response"] == '{"raw": true}'
@@ -161,9 +174,9 @@ async def test_runner_supports_raw_analyzer_and_updates_alert_history() -> None:
 
 
 async def test_failure_reasons_cover_behavioral_mismatch_layers() -> None:
-    assert _failure_reasons(decision_mismatch=True, alert_mismatch=True, timing_pass=False) == [
-        "decision_mismatch", "alert_mismatch", "alert_outside_gold_window"
-    ]
+    assert _failure_reasons(
+        decision_mismatch=True, alert_mismatch=True, timing_pass=False
+    ) == ["decision_mismatch", "alert_mismatch", "alert_outside_gold_window"]
 
 
 async def test_analyzer_difference_can_be_non_failure() -> None:
@@ -215,4 +228,6 @@ async def test_analyzer_difference_can_be_non_failure() -> None:
     assert results[0].has_difference is False
     assert results[1].has_difference is True
     assert results[1].failure is False
-    assert results[1].diff["layers"]["analyzer"]["missing_signals"] == ["meeting_request"]
+    assert results[1].diff["layers"]["analyzer"]["missing_signals"] == [
+        "meeting_request"
+    ]

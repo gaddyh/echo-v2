@@ -19,7 +19,12 @@ depends_on = None
 def upgrade() -> None:
     op.create_table(
         "guard_eval_runs",
-        sa.Column("id", postgresql.UUID(as_uuid=False), server_default=sa.text("gen_random_uuid()"), nullable=False),
+        sa.Column(
+            "id",
+            postgresql.UUID(as_uuid=False),
+            server_default=sa.text("gen_random_uuid()"),
+            nullable=False,
+        ),
         sa.Column("scenario_id", sa.Text(), nullable=False),
         sa.Column("requester_key", sa.Text(), nullable=False),
         sa.Column("request_id", sa.Text(), nullable=False),
@@ -32,11 +37,18 @@ def upgrade() -> None:
         sa.Column("taxonomy_version", sa.Text(), nullable=False),
         sa.Column("metadata_json", postgresql.JSONB(), nullable=True),
         sa.Column("error", sa.Text(), nullable=True),
-        sa.Column("created_at", sa.TIMESTAMP(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column(
+            "created_at",
+            sa.TIMESTAMP(timezone=True),
+            server_default=sa.func.now(),
+            nullable=False,
+        ),
         sa.Column("started_at", sa.TIMESTAMP(timezone=True), nullable=True),
         sa.Column("completed_at", sa.TIMESTAMP(timezone=True), nullable=True),
         sa.PrimaryKeyConstraint("id", name="guard_eval_runs_pkey"),
-        sa.UniqueConstraint("requester_key", "request_id", name="guard_eval_runs_request_key"),
+        sa.UniqueConstraint(
+            "requester_key", "request_id", name="guard_eval_runs_request_key"
+        ),
         sa.CheckConstraint(
             "status IN ('running', 'completed', 'failed')",
             name="guard_eval_runs_status_check",
@@ -56,7 +68,12 @@ def upgrade() -> None:
 
     op.create_table(
         "guard_eval_snapshots",
-        sa.Column("id", postgresql.UUID(as_uuid=False), server_default=sa.text("gen_random_uuid()"), nullable=False),
+        sa.Column(
+            "id",
+            postgresql.UUID(as_uuid=False),
+            server_default=sa.text("gen_random_uuid()"),
+            nullable=False,
+        ),
         sa.Column("run_id", postgresql.UUID(as_uuid=False), nullable=False),
         sa.Column("scenario_id", sa.Text(), nullable=False),
         sa.Column("ordinal", sa.Integer(), nullable=False),
@@ -66,10 +83,17 @@ def upgrade() -> None:
         sa.Column("diff", postgresql.JSONB(), nullable=False),
         sa.Column("has_difference", sa.Boolean(), nullable=False),
         sa.Column("failure", sa.Boolean(), nullable=False),
-        sa.Column("created_at", sa.TIMESTAMP(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column(
+            "created_at",
+            sa.TIMESTAMP(timezone=True),
+            server_default=sa.func.now(),
+            nullable=False,
+        ),
         sa.PrimaryKeyConstraint("id", name="guard_eval_snapshots_pkey"),
         sa.ForeignKeyConstraint(["run_id"], ["guard_eval_runs.id"], ondelete="CASCADE"),
-        sa.UniqueConstraint("run_id", "ordinal", name="guard_eval_snapshots_run_ordinal_key"),
+        sa.UniqueConstraint(
+            "run_id", "ordinal", name="guard_eval_snapshots_run_ordinal_key"
+        ),
     )
     op.create_index(
         "ix_guard_eval_snapshots_run_ordinal",
@@ -79,18 +103,37 @@ def upgrade() -> None:
 
     op.create_table(
         "guard_eval_judgments",
-        sa.Column("id", postgresql.UUID(as_uuid=False), server_default=sa.text("gen_random_uuid()"), nullable=False),
+        sa.Column(
+            "id",
+            postgresql.UUID(as_uuid=False),
+            server_default=sa.text("gen_random_uuid()"),
+            nullable=False,
+        ),
         sa.Column("snapshot_id", postgresql.UUID(as_uuid=False), nullable=False),
         sa.Column("reviewer_key", sa.Text(), nullable=False),
         sa.Column("label", sa.Text(), nullable=False),
         sa.Column("note", sa.Text(), nullable=True),
         sa.Column("reason", sa.Text(), nullable=True),
-        sa.Column("created_at", sa.TIMESTAMP(timezone=True), server_default=sa.func.now(), nullable=False),
-        sa.Column("updated_at", sa.TIMESTAMP(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column(
+            "created_at",
+            sa.TIMESTAMP(timezone=True),
+            server_default=sa.func.now(),
+            nullable=False,
+        ),
+        sa.Column(
+            "updated_at",
+            sa.TIMESTAMP(timezone=True),
+            server_default=sa.func.now(),
+            nullable=False,
+        ),
         sa.PrimaryKeyConstraint("id", name="guard_eval_judgments_pkey"),
-        sa.ForeignKeyConstraint(["snapshot_id"], ["guard_eval_snapshots.id"], ondelete="CASCADE"),
+        sa.ForeignKeyConstraint(
+            ["snapshot_id"], ["guard_eval_snapshots.id"], ondelete="CASCADE"
+        ),
         sa.UniqueConstraint(
-            "snapshot_id", "reviewer_key", name="guard_eval_judgments_snapshot_reviewer_key"
+            "snapshot_id",
+            "reviewer_key",
+            name="guard_eval_judgments_snapshot_reviewer_key",
         ),
         sa.CheckConstraint(
             "label IN ('accepted_difference', 'real_failure', 'gold_needs_correction', 'undecided')",
@@ -107,7 +150,9 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_index("ix_guard_eval_judgments_snapshot", table_name="guard_eval_judgments")
     op.drop_table("guard_eval_judgments")
-    op.drop_index("ix_guard_eval_snapshots_run_ordinal", table_name="guard_eval_snapshots")
+    op.drop_index(
+        "ix_guard_eval_snapshots_run_ordinal", table_name="guard_eval_snapshots"
+    )
     op.drop_table("guard_eval_snapshots")
     op.drop_index("ix_guard_eval_runs_status_created", table_name="guard_eval_runs")
     op.drop_index("ix_guard_eval_runs_requester_created", table_name="guard_eval_runs")

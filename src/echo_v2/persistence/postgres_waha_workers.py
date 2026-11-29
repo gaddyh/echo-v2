@@ -76,28 +76,32 @@ class PostgresWahaWorkerRegistry:
     ) -> WahaRegistrationResult:
         async with self._session_factory() as session:
             row = (
-                await session.execute(
-                    text(_REGISTER_SQL),
-                    {
-                        "worker_id": registration.worker_id,
-                        "region": registration.region,
-                        "endpoint": registration.endpoint,
-                        "max_sessions": registration.max_sessions,
-                        "active_sessions": registration.active_sessions,
-                        "agent_version": registration.version,
-                        "health": registration.health,
-                        "reported_heartbeat": registration.reported_heartbeat,
-                        "pending": registration.pending,
-                        "management_protocol": registration.management_protocol,
-                        "resources": (
-                            json.dumps(registration.resources)
-                            if registration.resources is not None
-                            else None
-                        ),
-                        "resources_observed_at": registration.resources_observed_at,
-                    },
+                (
+                    await session.execute(
+                        text(_REGISTER_SQL),
+                        {
+                            "worker_id": registration.worker_id,
+                            "region": registration.region,
+                            "endpoint": registration.endpoint,
+                            "max_sessions": registration.max_sessions,
+                            "active_sessions": registration.active_sessions,
+                            "agent_version": registration.version,
+                            "health": registration.health,
+                            "reported_heartbeat": registration.reported_heartbeat,
+                            "pending": registration.pending,
+                            "management_protocol": registration.management_protocol,
+                            "resources": (
+                                json.dumps(registration.resources)
+                                if registration.resources is not None
+                                else None
+                            ),
+                            "resources_observed_at": registration.resources_observed_at,
+                        },
+                    )
                 )
-            ).mappings().one()
+                .mappings()
+                .one()
+            )
             first = bool(row["first_registration"])
             issued_token: str | None = None
 
@@ -125,13 +129,9 @@ class PostgresWahaWorkerRegistry:
                     },
                 )
             await session.commit()
-            return WahaRegistrationResult(
-                first=first, issued_worker_token=issued_token
-            )
+            return WahaRegistrationResult(first=first, issued_worker_token=issued_token)
 
-    async def verify_worker_token(
-        self, authorization: str | None
-    ) -> str | None:
+    async def verify_worker_token(self, authorization: str | None) -> str | None:
         """Resolve a management bearer token to its worker id.
 
         The token embeds the worker id (direct row lookup) and a secret that
@@ -140,7 +140,7 @@ class PostgresWahaWorkerRegistry:
         """
         if not authorization or not authorization.startswith("Bearer "):
             return None
-        parsed = parse_worker_token(authorization[len("Bearer "):])
+        parsed = parse_worker_token(authorization[len("Bearer ") :])
         if parsed is None:
             return None
         worker_id, secret = parsed

@@ -14,7 +14,9 @@ from .conftest import insert_user
 pytestmark = pytest.mark.asyncio
 
 
-async def test_pg_session_create_and_validate(waiting_list_sessions_repo, session_factory):
+async def test_pg_session_create_and_validate(
+    waiting_list_sessions_repo, session_factory
+):
     """Create a session, validate the raw token."""
     user_id = await insert_user(session_factory)
     session_id, raw_token = await waiting_list_sessions_repo.create(
@@ -30,14 +32,18 @@ async def test_pg_session_create_and_validate(waiting_list_sessions_repo, sessio
     assert result[1] == user_id
 
 
-async def test_pg_session_validate_rejects_wrong_token(waiting_list_sessions_repo, session_factory):
+async def test_pg_session_validate_rejects_wrong_token(
+    waiting_list_sessions_repo, session_factory
+):
     user_id = await insert_user(session_factory)
     await waiting_list_sessions_repo.create(user_id=user_id, ttl_hours=48)
     result = await waiting_list_sessions_repo.validate("wrong-token")
     assert result is None
 
 
-async def test_pg_session_validate_rejects_expired(waiting_list_sessions_repo, session_factory):
+async def test_pg_session_validate_rejects_expired(
+    waiting_list_sessions_repo, session_factory
+):
     user_id = await insert_user(session_factory)
     session_id, raw_token = await waiting_list_sessions_repo.create(
         user_id=user_id, ttl_hours=48
@@ -58,7 +64,9 @@ async def test_pg_session_validate_rejects_expired(waiting_list_sessions_repo, s
     assert result is None
 
 
-async def test_pg_session_validate_rejects_revoked(waiting_list_sessions_repo, session_factory):
+async def test_pg_session_validate_rejects_revoked(
+    waiting_list_sessions_repo, session_factory
+):
     user_id = await insert_user(session_factory)
     session_id, raw_token = await waiting_list_sessions_repo.create(
         user_id=user_id, ttl_hours=48
@@ -79,7 +87,9 @@ async def test_pg_session_get_by_id(waiting_list_sessions_repo, session_factory)
     assert result[1] == user_id
 
 
-async def test_pg_session_get_by_id_rejects_expired(waiting_list_sessions_repo, session_factory):
+async def test_pg_session_get_by_id_rejects_expired(
+    waiting_list_sessions_repo, session_factory
+):
     user_id = await insert_user(session_factory)
     session_id, _ = await waiting_list_sessions_repo.create(
         user_id=user_id, ttl_hours=48
@@ -148,7 +158,9 @@ async def test_pg_session_cleanup_expired(waiting_list_sessions_repo, session_fa
     assert deleted == 1
 
 
-async def test_pg_session_raw_token_not_stored(waiting_list_sessions_repo, session_factory):
+async def test_pg_session_raw_token_not_stored(
+    waiting_list_sessions_repo, session_factory
+):
     """Only the SHA-256 hash is stored, never the raw token."""
     user_id = await insert_user(session_factory)
     _session_id, raw_token = await waiting_list_sessions_repo.create(
@@ -188,7 +200,6 @@ async def test_pg_session_create_retries_on_token_hash_collision(
 ):
     """When a token hash collision occurs, create retries and succeeds."""
     from unittest.mock import AsyncMock, MagicMock, patch
-
 
     user_id = await insert_user(session_factory)
 

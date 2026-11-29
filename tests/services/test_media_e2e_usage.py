@@ -55,12 +55,8 @@ HAS_MODAL = bool(
     and os.getenv("MODAL_TRANSCRIPTION_SECRET")
 )
 
-skip_no_openai = pytest.mark.skipif(
-    not HAS_OPENAI, reason="OPENAI_API_KEY not set"
-)
-skip_no_gemini = pytest.mark.skipif(
-    not HAS_GEMINI, reason="GEMINI_API_KEY not set"
-)
+skip_no_openai = pytest.mark.skipif(not HAS_OPENAI, reason="OPENAI_API_KEY not set")
+skip_no_gemini = pytest.mark.skipif(not HAS_GEMINI, reason="GEMINI_API_KEY not set")
 skip_no_modal = pytest.mark.skipif(
     not HAS_MODAL, reason="Modal transcription env vars not set"
 )
@@ -89,9 +85,7 @@ def _docker_running() -> bool:
     if docker is None:
         return False
     try:
-        subprocess.run(
-            ["docker", "info"], capture_output=True, timeout=10, check=True
-        )
+        subprocess.run(["docker", "info"], capture_output=True, timeout=10, check=True)
         return True
     except Exception:  # noqa: BLE001 — container availability check
         return False
@@ -450,9 +444,7 @@ async def test_e2e_usage_gemini_youtube(recorder, session_factory):
         recorder=recorder,
     )
     try:
-        result = await summarizer.summarize_youtube(
-            _YOUTUBE_URL, child_user_id=None
-        )
+        result = await summarizer.summarize_youtube(_YOUTUBE_URL, child_user_id=None)
     finally:
         await summarizer.close()
 
@@ -507,7 +499,9 @@ async def test_e2e_usage_guard_safety_analyzer(recorder, session_factory):
     finally:
         await client.close()
 
-    print(f"[guard] parent_should_know={result.parent_should_know} summary={result.summary}")
+    print(
+        f"[guard] parent_should_know={result.parent_should_know} summary={result.summary}"
+    )
     events = await _dump_usage(session_factory, "Guard safety analyzer")
     assert len(events) == 1, f"Expected 1 usage event, got {len(events)}"
     ev = events[0]
@@ -556,7 +550,9 @@ async def test_e2e_usage_guard_exposure_analyzer(recorder, session_factory):
     finally:
         await client.close()
 
-    print(f"[exposure] significant={result.significant_exposure} summary={result.summary}")
+    print(
+        f"[exposure] significant={result.significant_exposure} summary={result.summary}"
+    )
     events = await _dump_usage(session_factory, "Guard exposure analyzer")
     assert len(events) == 1, f"Expected 1 usage event, got {len(events)}"
     ev = events[0]

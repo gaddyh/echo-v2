@@ -138,10 +138,16 @@ def _message_event(
     # Green API nests chatId and sender info under senderData.
     sender_data = payload.get("senderData")
     if isinstance(sender_data, dict):
-        chat_id = sender_data.get("chatId") or payload.get("chatId") or _extract_chat_id(message_data)
+        chat_id = (
+            sender_data.get("chatId")
+            or payload.get("chatId")
+            or _extract_chat_id(message_data)
+        )
         sender_id = sender_data.get("sender")
         chat_name = sender_data.get("chatName")
-        sender_name = sender_data.get("senderName") or sender_data.get("senderContactName")
+        sender_name = sender_data.get("senderName") or sender_data.get(
+            "senderContactName"
+        )
     else:
         # Fallback for older/test format with top-level chatId.
         chat_id = payload.get("chatId") or _extract_chat_id(message_data)
@@ -173,7 +179,7 @@ def _message_event(
         sender_id=str(sender_id) if sender_id else None,
         sender_name=str(sender_name) if sender_name else None,
         chat_name=str(chat_name) if chat_name else None,
-        is_group=str(chat_id).endswith('@g.us'),
+        is_group=str(chat_id).endswith("@g.us"),
         media_download_url=media_download_url,
         media_mime_type=media_mime_type,
         media_file_name=media_file_name,

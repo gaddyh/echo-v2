@@ -265,15 +265,13 @@ class SchedulingFlowService:
         if ctx.is_reminder:
             await self._bot.send_text(
                 user_phone,
-                f"✅ תזכורת ב-{time_str}:\n"
-                f'"{ctx.message}"',
+                f'✅ תזכורת ב-{time_str}:\n"{ctx.message}"',
             )
         else:
             name = ctx.recipient_name or "the contact"
             await self._bot.send_text(
                 user_phone,
-                f"✅ מתוזמן ל{name} ב-{time_str}:\n"
-                f'"{ctx.message}"',
+                f'✅ מתוזמן ל{name} ב-{time_str}:\n"{ctx.message}"',
             )
 
     async def _cancel_flow(
@@ -294,12 +292,7 @@ def _is_cancel(text: str | None) -> bool:
 
 def _phone_to_chat_id(phone: str) -> str:
     """Convert a phone number to Green API chat_id format."""
-    cleaned = (
-        phone.replace("+", "")
-        .replace(" ", "")
-        .replace("-", "")
-        .strip()
-    )
+    cleaned = phone.replace("+", "").replace(" ", "").replace("-", "").strip()
     if "@" not in cleaned:
         cleaned = f"{cleaned}@c.us"
     return cleaned
@@ -307,4 +300,5 @@ def _phone_to_chat_id(phone: str) -> str:
 
 def _tz(name: str) -> ZoneInfo:
     from zoneinfo import ZoneInfo
+
     return ZoneInfo(name)

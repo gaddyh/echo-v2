@@ -1,6 +1,6 @@
 """Guard admin analytics dashboard shell."""
 
-ANALYTICS_PAGE = r'''<!doctype html>
+ANALYTICS_PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Guard Analytics</title>
 <style>
@@ -26,4 +26,4 @@ function renderTier(d){if(!d.pools||!d.pools.length){document.getElementById('ti
 function renderCosts(d){const o=d.overview;const groups=d.groups||[];let html='<div class="grid" style="grid-template-columns:repeat(3,1fr);margin-bottom:14px"><div class="card"><strong class="cost">$'+(o.total_cost_usd||0).toFixed(4)+'</strong><span>Total cost</span></div><div class="card"><strong>'+o.total_events+'</strong><span>Events ('+o.error_events+' errors)</span></div><div class="card"><strong>'+o.instrumentation_coverage_pct.toFixed(1)+'%</strong><span>Instrumentation coverage</span></div></div>';html+='<table class="table"><thead><tr><th>'+(currentGroup==='model'?'Model':currentGroup==='operation'?'Operation':'Child')+'</th><th>Events</th><th>Prompt tokens</th><th>Completion tokens</th><th>Cost</th></tr></thead><tbody>';for(const g of groups){html+='<tr><td class="mono">'+esc(g.key)+'</td><td>'+g.events+'</td><td>'+(g.prompt_tokens||0).toLocaleString()+'</td><td>'+(g.completion_tokens||0).toLocaleString()+'</td><td class="cost">$'+(g.cost_usd||0).toFixed(6)+'</td></tr>'}if(!groups.length)html+='<tr><td colspan="5" class="muted">No data.</td></tr>';html+='</tbody></table>';document.getElementById('costs').innerHTML=html}
 function switchTab(g){currentGroup=g;document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('active',t.dataset.group===g));loadCosts()}
 load();setInterval(load,60000);
-</script></body></html>'''
+</script></body></html>"""

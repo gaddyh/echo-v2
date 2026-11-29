@@ -58,7 +58,9 @@ class FakeMessaging:
         return self.msg_id
 
 
-def _make_connection_repo(user_id: str = "user-1") -> InMemoryWhatsAppConnectionRepository:
+def _make_connection_repo(
+    user_id: str = "user-1",
+) -> InMemoryWhatsAppConnectionRepository:
     repo = InMemoryWhatsAppConnectionRepository()
     repo._by_ref[("green", "123")] = StoredConnection(
         user_id=user_id,
@@ -276,7 +278,9 @@ async def test_execute_permanent_failure_marks_failed_and_reraises():
 
 
 async def test_execute_no_connection_marks_failed():
-    service, _, _ = _make_service(connection_repo=InMemoryWhatsAppConnectionRepository())
+    service, _, _ = _make_service(
+        connection_repo=InMemoryWhatsAppConnectionRepository()
+    )
     action = _make_pending_action()
     await service._action_repo.save(action)
 

@@ -25,9 +25,7 @@ PHONE_E164 = "+972546610653"
 # ---------------------------------------------------------------------------
 
 
-async def test_session_user_resolver_resolves_existing_user(
-    session_factory, clean_db
-):
+async def test_session_user_resolver_resolves_existing_user(session_factory, clean_db):
     """_SessionUserResolver resolves an existing user to (user_id, timezone)."""
     from echo_v2.app.main import _SessionUserResolver
 
@@ -39,7 +37,9 @@ async def test_session_user_resolver_resolves_existing_user(
     assert result[1] == "UTC"
 
 
-async def test_session_user_resolver_returns_none_for_unknown(session_factory, clean_db):
+async def test_session_user_resolver_returns_none_for_unknown(
+    session_factory, clean_db
+):
     """_SessionUserResolver returns None for a phone with no user."""
     from echo_v2.app.main import _SessionUserResolver
 
@@ -127,7 +127,9 @@ def test_create_app_has_expected_routes(monkeypatch, postgres_url):
     assert "/webhooks/whatsapp/green" in paths
 
 
-async def test_create_app_lifespan_starts_and_stops(monkeypatch, postgres_url, clean_db):
+async def test_create_app_lifespan_starts_and_stops(
+    monkeypatch, postgres_url, clean_db
+):
     """The lifespan context manager starts the scheduler and stops it cleanly."""
     _set_required_env(monkeypatch, postgres_url)
     from echo_v2.app.main import create_app
@@ -143,7 +145,9 @@ async def test_create_app_lifespan_starts_and_stops(monkeypatch, postgres_url, c
     # If we reach here the lifespan started and shut down without error.
 
 
-async def test_create_app_lifespan_with_workers_enabled(monkeypatch, postgres_url, clean_db):
+async def test_create_app_lifespan_with_workers_enabled(
+    monkeypatch, postgres_url, clean_db
+):
     """Lifespan starts/stops cleanly when background workers are enabled."""
     _set_required_env(monkeypatch, postgres_url)
     monkeypatch.setenv("CHAT_ANALYSIS_ENABLED", "true")
@@ -223,17 +227,16 @@ async def test_user_provider_returns_active_users(monkeypatch, postgres_url, cle
             UserRow.onboarding_status == "active",
         )
         rows = (await session.execute(stmt)).scalars().all()
-        users = [
-            (str(r.id), r.phone_number, r.timezone, r.first_name)
-            for r in rows
-        ]
+        users = [(str(r.id), r.phone_number, r.timezone, r.first_name) for r in rows]
 
     assert len(users) == 1
     assert users[0][1] == PHONE_E164
     assert users[0][3] == "גדי"
 
 
-async def test_user_provider_excludes_inactive_users(monkeypatch, postgres_url, clean_db):
+async def test_user_provider_excludes_inactive_users(
+    monkeypatch, postgres_url, clean_db
+):
     """user_provider only returns users with account_status='active'."""
     _set_required_env(monkeypatch, postgres_url)
 
@@ -247,20 +250,24 @@ async def test_user_provider_excludes_inactive_users(monkeypatch, postgres_url, 
     repos = build_postgres_repos(db_settings)
 
     async with repos.session_factory() as session:
-        session.add(UserRow(
-            phone_number="+972540000001",
-            timezone="Asia/Jerusalem",
-            first_name="Active",
-            account_status="active",
-            onboarding_status="active",
-        ))
-        session.add(UserRow(
-            phone_number="+972540000002",
-            timezone="Asia/Jerusalem",
-            first_name="Suspended",
-            account_status="suspended",
-            onboarding_status="active",
-        ))
+        session.add(
+            UserRow(
+                phone_number="+972540000001",
+                timezone="Asia/Jerusalem",
+                first_name="Active",
+                account_status="active",
+                onboarding_status="active",
+            )
+        )
+        session.add(
+            UserRow(
+                phone_number="+972540000002",
+                timezone="Asia/Jerusalem",
+                first_name="Suspended",
+                account_status="suspended",
+                onboarding_status="active",
+            )
+        )
         await session.commit()
 
     async with repos.session_factory() as session:
@@ -269,16 +276,15 @@ async def test_user_provider_excludes_inactive_users(monkeypatch, postgres_url, 
             UserRow.onboarding_status == "active",
         )
         rows = (await session.execute(stmt)).scalars().all()
-        users = [
-            (str(r.id), r.phone_number, r.timezone, r.first_name)
-            for r in rows
-        ]
+        users = [(str(r.id), r.phone_number, r.timezone, r.first_name) for r in rows]
 
     assert len(users) == 1
     assert users[0][3] == "Active"
 
 
-async def test_user_provider_excludes_pending_onboarding_users(monkeypatch, postgres_url, clean_db):
+async def test_user_provider_excludes_pending_onboarding_users(
+    monkeypatch, postgres_url, clean_db
+):
     """user_provider only returns users with onboarding_status='active'."""
     _set_required_env(monkeypatch, postgres_url)
 
@@ -292,20 +298,24 @@ async def test_user_provider_excludes_pending_onboarding_users(monkeypatch, post
     repos = build_postgres_repos(db_settings)
 
     async with repos.session_factory() as session:
-        session.add(UserRow(
-            phone_number="+972540000003",
-            timezone="Asia/Jerusalem",
-            first_name="Onboarded",
-            account_status="active",
-            onboarding_status="active",
-        ))
-        session.add(UserRow(
-            phone_number="+972540000004",
-            timezone="Asia/Jerusalem",
-            first_name="Pending",
-            account_status="active",
-            onboarding_status="pending",
-        ))
+        session.add(
+            UserRow(
+                phone_number="+972540000003",
+                timezone="Asia/Jerusalem",
+                first_name="Onboarded",
+                account_status="active",
+                onboarding_status="active",
+            )
+        )
+        session.add(
+            UserRow(
+                phone_number="+972540000004",
+                timezone="Asia/Jerusalem",
+                first_name="Pending",
+                account_status="active",
+                onboarding_status="pending",
+            )
+        )
         await session.commit()
 
     async with repos.session_factory() as session:
@@ -314,10 +324,7 @@ async def test_user_provider_excludes_pending_onboarding_users(monkeypatch, post
             UserRow.onboarding_status == "active",
         )
         rows = (await session.execute(stmt)).scalars().all()
-        users = [
-            (str(r.id), r.phone_number, r.timezone, r.first_name)
-            for r in rows
-        ]
+        users = [(str(r.id), r.phone_number, r.timezone, r.first_name) for r in rows]
 
     assert len(users) == 1
     assert users[0][3] == "Onboarded"

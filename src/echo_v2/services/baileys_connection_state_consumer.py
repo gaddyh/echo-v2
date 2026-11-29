@@ -21,10 +21,7 @@ __all__ = ["BaileysConnectionStateConsumer"]
 
 _logger = logging.getLogger("echo_v2.services.baileys_connection_state_consumer")
 
-_DISCONNECTED_MESSAGE = (
-    "החיבור של Echo ל־WhatsApp התנתק.\n"
-    "שלח קוד כדי להתחבר מחדש."
-)
+_DISCONNECTED_MESSAGE = "החיבור של Echo ל־WhatsApp התנתק.\nשלח קוד כדי להתחבר מחדש."
 
 
 async def _trace_connection_state(event: Any, *, processed: bool) -> dict[str, Any]:
@@ -78,12 +75,17 @@ class BaileysConnectionStateConsumer:
         processed = 0
         for item in claimed:
             try:
-                if item.event.status is ConnectionStatus.CONNECTED and self._onboarding is not None:
+                if (
+                    item.event.status is ConnectionStatus.CONNECTED
+                    and self._onboarding is not None
+                ):
                     child_id = await self._repository.reconnect_child_for_event(
                         item.event.connection_id, item.event.state_version
                     )
                     if child_id is not None:
-                        await self._onboarding.handle_connection_established_by_id(child_id)
+                        await self._onboarding.handle_connection_established_by_id(
+                            child_id
+                        )
                 await self._repository.process_claimed_event(
                     item,
                     notification_message=_DISCONNECTED_MESSAGE,
@@ -106,7 +108,9 @@ class BaileysConnectionStateConsumer:
         while True:
             try:
                 processed = await self.run_once()
-            except asyncio.CancelledError:  # pragma: no cover - cancellation propagates at await
+            except (
+                asyncio.CancelledError
+            ):  # pragma: no cover - cancellation propagates at await
                 raise
             except Exception:
                 _logger.exception("Baileys state consumer loop error")

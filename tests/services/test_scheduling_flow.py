@@ -239,7 +239,9 @@ async def test_name_lookup_starts_flow():
     """After sending a vCard once, typing the name starts the flow."""
     flow, bot, _ = _make_flow_service(with_contacts=True)
     # First: send vCard to save the contact.
-    await flow.handle(_contact_event(name="Dana", phone="972526610653", event_id="wamid.V1"))
+    await flow.handle(
+        _contact_event(name="Dana", phone="972526610653", event_id="wamid.V1")
+    )
 
     # Reset state to IDLE (simulating a completed or cancelled flow).
     await flow._state_repo.delete("user-1")
@@ -257,7 +259,9 @@ async def test_name_lookup_starts_flow():
 async def test_name_lookup_case_insensitive_and_partial():
     """Name lookup is case-insensitive and supports partial prefix match."""
     flow, _bot, _ = _make_flow_service(with_contacts=True)
-    await flow.handle(_contact_event(name="Dana Smith", phone="972526610653", event_id="wamid.V1"))
+    await flow.handle(
+        _contact_event(name="Dana Smith", phone="972526610653", event_id="wamid.V1")
+    )
     await flow._state_repo.delete("user-1")
 
     # Partial + lowercase: "dana" matches "Dana Smith"

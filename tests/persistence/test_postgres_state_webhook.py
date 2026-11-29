@@ -49,9 +49,7 @@ async def _save_connection(
     connections_repo, user_id: str, ref: ConnectionRef, status: ConnectionStatus
 ) -> str:
     """Save a connection and return its DB UUID (the connection_id)."""
-    await connections_repo.save(
-        _stored(user_id=user_id, ref=ref, status=status)
-    )
+    await connections_repo.save(_stored(user_id=user_id, ref=ref, status=status))
     conn = await connections_repo.get(ref)
     assert conn is not None
     return conn.id  # type: ignore[return-value]

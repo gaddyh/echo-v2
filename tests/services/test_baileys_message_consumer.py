@@ -106,14 +106,23 @@ async def test_message_consumer_ignores_state_envelope_as_failure() -> None:
         provider_raw_status="open",
         timestamp=datetime.now(timezone.utc),
     )
-    repository = FakeRepository(BaileysMessageEnvelope("message", 4, "connection", _payload()))
+    repository = FakeRepository(
+        BaileysMessageEnvelope("message", 4, "connection", _payload())
+    )
     repository.envelope = event  # type: ignore[assignment]
     ingestion = ChatIngestionService(
-        InMemoryIngestionRepository(InMemoryMessageRepository(), InMemoryChatStateRepository()),
+        InMemoryIngestionRepository(
+            InMemoryMessageRepository(), InMemoryChatStateRepository()
+        ),
         private_only=True,
     )
 
-    assert await BaileysMessageConsumer(repository, ingestion, worker_id="worker-1").run_once() == 0  # type: ignore[arg-type]
+    assert (
+        await BaileysMessageConsumer(
+            repository, ingestion, worker_id="worker-1"
+        ).run_once()
+        == 0
+    )  # type: ignore[arg-type]
     assert repository.failed and "connection-state" in repository.failed[0][2]
 
 
@@ -121,7 +130,9 @@ async def test_message_consumer_loop_sleeps_and_propagates_cancel() -> None:
     envelope = BaileysMessageEnvelope("message", 5, "connection", _payload())
     repository = FakeRepository(envelope)
     ingestion = ChatIngestionService(
-        InMemoryIngestionRepository(InMemoryMessageRepository(), InMemoryChatStateRepository()),
+        InMemoryIngestionRepository(
+            InMemoryMessageRepository(), InMemoryChatStateRepository()
+        ),
         private_only=True,
     )
     consumer = BaileysMessageConsumer(repository, ingestion, poll_interval_seconds=0)
@@ -153,11 +164,18 @@ async def test_message_consumer_marks_unknown_connection_failed() -> None:
     )
     repository = FakeRepository(envelope, resolve_result=None)
     ingestion = ChatIngestionService(
-        InMemoryIngestionRepository(InMemoryMessageRepository(), InMemoryChatStateRepository()),
+        InMemoryIngestionRepository(
+            InMemoryMessageRepository(), InMemoryChatStateRepository()
+        ),
         private_only=True,
     )
 
-    assert await BaileysMessageConsumer(repository, ingestion, worker_id="worker-1").run_once() == 0  # type: ignore[arg-type]
+    assert (
+        await BaileysMessageConsumer(
+            repository, ingestion, worker_id="worker-1"
+        ).run_once()
+        == 0
+    )  # type: ignore[arg-type]
     assert repository.completed == []
     assert repository.failed and "unknown Echo" in repository.failed[0][2]
 
@@ -171,9 +189,16 @@ async def test_message_consumer_marks_lost_completion_failed() -> None:
     )
     repository = FakeRepository(envelope, complete_result=False)
     ingestion = ChatIngestionService(
-        InMemoryIngestionRepository(InMemoryMessageRepository(), InMemoryChatStateRepository()),
+        InMemoryIngestionRepository(
+            InMemoryMessageRepository(), InMemoryChatStateRepository()
+        ),
         private_only=True,
     )
 
-    assert await BaileysMessageConsumer(repository, ingestion, worker_id="worker-1").run_once() == 0  # type: ignore[arg-type]
+    assert (
+        await BaileysMessageConsumer(
+            repository, ingestion, worker_id="worker-1"
+        ).run_once()
+        == 0
+    )  # type: ignore[arg-type]
     assert repository.failed and "claim was lost" in repository.failed[0][2]

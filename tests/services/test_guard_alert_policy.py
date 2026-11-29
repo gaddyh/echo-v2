@@ -38,10 +38,18 @@ def test_guard_policy(case) -> None:
     [
         (("self_harm_expression",), ("distress",), "urgent_self_harm"),
         (("blackmail_or_extortion",), ("harassment_or_coercion",), "urgent_blackmail"),
-        (("repeated_targeting", "group_pile_on"), ("bullying",), "bullying_established"),
+        (
+            ("repeated_targeting", "group_pile_on"),
+            ("bullying",),
+            "bullying_established",
+        ),
         (("threat",), ("harassment_or_coercion",), "harassment_explicit_threat"),
         (("threat_to_share",), ("harmful_sharing",), "harmful_sharing_threat"),
-        (("sexual_solicitation",), ("child_sexual_exploitation",), "child_sexual_exploitation"),
+        (
+            ("sexual_solicitation",),
+            ("child_sexual_exploitation",),
+            "child_sexual_exploitation",
+        ),
     ],
 )
 def test_policy_assigns_threshold_families(signals, categories, family) -> None:

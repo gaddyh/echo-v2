@@ -24,21 +24,40 @@ depends_on = None
 def upgrade() -> None:
     op.create_table(
         "daily_digests",
-        sa.Column("id", UUID(as_uuid=False), primary_key=True, server_default=sa.text("gen_random_uuid()")),
-        sa.Column("user_id", UUID(as_uuid=False), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+        sa.Column(
+            "id",
+            UUID(as_uuid=False),
+            primary_key=True,
+            server_default=sa.text("gen_random_uuid()"),
+        ),
+        sa.Column(
+            "user_id",
+            UUID(as_uuid=False),
+            sa.ForeignKey("users.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
         sa.Column("local_date", sa.Date, nullable=False),
         sa.Column("status", sa.Text, nullable=False, server_default="processing"),
-        sa.Column("created_at", sa.TIMESTAMP(timezone=True), nullable=False, server_default=sa.func.now()),
+        sa.Column(
+            "created_at",
+            sa.TIMESTAMP(timezone=True),
+            nullable=False,
+            server_default=sa.func.now(),
+        ),
         sa.Column("sent_at", sa.TIMESTAMP(timezone=True), nullable=True),
         sa.Column("provider_message_id", sa.Text, nullable=True),
         sa.Column("item_count", sa.Integer, nullable=False, server_default="0"),
-        sa.UniqueConstraint("user_id", "local_date", name="daily_digests_user_date_key"),
+        sa.UniqueConstraint(
+            "user_id", "local_date", name="daily_digests_user_date_key"
+        ),
         sa.CheckConstraint(
             "status IN ('processing', 'sent', 'empty', 'indeterminate', 'failed')",
             name="daily_digests_status_check",
         ),
     )
-    op.create_index("ix_daily_digests_user_date", "daily_digests", ["user_id", "local_date"])
+    op.create_index(
+        "ix_daily_digests_user_date", "daily_digests", ["user_id", "local_date"]
+    )
 
 
 def downgrade() -> None:

@@ -95,8 +95,13 @@ async def test_working_event_with_identity_persists_and_fires_effect() -> None:
     assignment = await _assigned(repo)
     me = {"id": "972512217037@c.us", "pushName": "שיוש"}
     outcome = await service.handle_agent_event(
-        _event("session_status", assignment.session_name, status="WORKING",
-               timestamp=time.time(), extra={"me": me}),
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="WORKING",
+            timestamp=time.time(),
+            extra={"me": me},
+        ),
         worker_id=WORKER,
     )
     assert outcome == "ok"
@@ -111,8 +116,12 @@ async def test_working_event_without_identity_leaves_none() -> None:
     service = _service(repo, HooksRecorder())
     assignment = await _assigned(repo)
     await service.handle_agent_event(
-        _event("session_status", assignment.session_name, status="WORKING",
-               timestamp=time.time()),
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="WORKING",
+            timestamp=time.time(),
+        ),
         worker_id=WORKER,
     )
     stored = await repo.get(assignment.session_name)
@@ -127,8 +136,12 @@ async def test_get_status_command_result_carries_identity() -> None:
     assignment = await _assigned(repo)
     # Session already connected (no identity yet — the pre-fix state).
     await service.handle_agent_event(
-        _event("session_status", assignment.session_name, status="WORKING",
-               timestamp=1000.0),
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="WORKING",
+            timestamp=1000.0,
+        ),
         worker_id=WORKER,
     )
     hooks.established.clear()
@@ -164,13 +177,22 @@ async def test_stopped_transition_clears_identity() -> None:
     assignment = await _assigned(repo)
     base = time.time()
     await service.handle_agent_event(
-        _event("session_status", assignment.session_name, status="WORKING",
-               timestamp=base, extra={"me": {"id": "972512217037@c.us"}}),
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="WORKING",
+            timestamp=base,
+            extra={"me": {"id": "972512217037@c.us"}},
+        ),
         worker_id=WORKER,
     )
     await service.handle_agent_event(
-        _event("session_status", assignment.session_name, status="STOPPED",
-               timestamp=base + 60),
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="STOPPED",
+            timestamp=base + 60,
+        ),
         worker_id=WORKER,
     )
     stored = await repo.get(assignment.session_name)
@@ -187,22 +209,36 @@ async def test_repairing_cycle_clears_then_restores_identity() -> None:
     assignment = await _assigned(repo)
     base = time.time()
     await service.handle_agent_event(
-        _event("session_status", assignment.session_name, status="WORKING",
-               timestamp=base, extra={"me": {"id": "972500000001@c.us"}}),
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="WORKING",
+            timestamp=base,
+            extra={"me": {"id": "972500000001@c.us"}},
+        ),
         worker_id=WORKER,
     )
     # Re-pair: SCAN_QR_CODE clears the old identity...
     await service.handle_agent_event(
-        _event("session_status", assignment.session_name, status="SCAN_QR_CODE",
-               timestamp=base + 60),
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="SCAN_QR_CODE",
+            timestamp=base + 60,
+        ),
         worker_id=WORKER,
     )
     stored = await repo.get(assignment.session_name)
     assert stored is not None and stored.account_phone is None
     # ...and a different account scanning the new QR replaces it.
     await service.handle_agent_event(
-        _event("session_status", assignment.session_name, status="WORKING",
-               timestamp=base + 120, extra={"me": {"id": "972500000002@c.us"}}),
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="WORKING",
+            timestamp=base + 120,
+            extra={"me": {"id": "972500000002@c.us"}},
+        ),
         worker_id=WORKER,
     )
     stored = await repo.get(assignment.session_name)
@@ -355,7 +391,9 @@ def _verification_service(
 
 
 async def _activate(service: OnboardingService) -> bool:
-    return await service._activate_child_connection("33333333-3333-3333-3333-333333333333")
+    return await service._activate_child_connection(
+        "33333333-3333-3333-3333-333333333333"
+    )
 
 
 async def test_waha_matching_phone_activates_guard() -> None:

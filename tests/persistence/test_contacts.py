@@ -48,7 +48,9 @@ async def test_inmem_find_by_name_case_insensitive():
 async def test_inmem_find_by_name_partial_match():
     repo = InMemoryContactRepository()
     await repo.save(
-        ContactRecord(user_id="user-1", display_name="זיפוש המהממת", phone_number="+222")
+        ContactRecord(
+            user_id="user-1", display_name="זיפוש המהממת", phone_number="+222"
+        )
     )
     found = await repo.find_by_name("user-1", "זיפוש")
     assert found is not None
@@ -85,7 +87,9 @@ async def test_inmem_find_by_name_strips_whitespace():
 async def test_inmem_find_by_phone():
     repo = InMemoryContactRepository()
     await repo.save(
-        ContactRecord(user_id="user-1", display_name="Alice", phone_number="+972501234567")
+        ContactRecord(
+            user_id="user-1", display_name="Alice", phone_number="+972501234567"
+        )
     )
     found = await repo.find_by_phone("user-1", "+972501234567")
     assert found is not None
@@ -328,9 +332,7 @@ async def test_inmem_set_tags_on_existing_contact_preserves_name_and_star():
 
 async def test_inmem_set_tags_creates_contact_if_missing():
     repo = InMemoryContactRepository()
-    record = await repo.set_tags(
-        "user-1", "+999", tags=["work"], display_name="Bob"
-    )
+    record = await repo.set_tags("user-1", "+999", tags=["work"], display_name="Bob")
     assert record.tags == ["work"]
     assert record.display_name == "Bob"
     found = await repo.find_by_phone("user-1", "+999")

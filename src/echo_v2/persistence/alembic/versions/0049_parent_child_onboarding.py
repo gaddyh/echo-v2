@@ -19,7 +19,9 @@ def upgrade() -> None:
         "ALTER TABLE guardian_child_links "
         "RENAME COLUMN child_consented_at TO guardian_authorized_at"
     )
-    op.execute("ALTER TABLE guardian_child_links DROP CONSTRAINT IF EXISTS guardian_child_links_status_check")
+    op.execute(
+        "ALTER TABLE guardian_child_links DROP CONSTRAINT IF EXISTS guardian_child_links_status_check"
+    )
     op.create_check_constraint(
         "guardian_child_links_status_check",
         "guardian_child_links",
@@ -28,7 +30,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.execute("ALTER TABLE guardian_child_links DROP CONSTRAINT IF EXISTS guardian_child_links_status_check")
+    op.execute(
+        "ALTER TABLE guardian_child_links DROP CONSTRAINT IF EXISTS guardian_child_links_status_check"
+    )
     op.create_check_constraint(
         "guardian_child_links_status_check",
         "guardian_child_links",

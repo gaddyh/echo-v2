@@ -150,53 +150,41 @@ class PostgresWebhookInbox:
                 return True
 
             # Row exists. Reclaim if it's failed.
-            update_stmt = (
-                text(
-                    "UPDATE bot_webhook_events SET status = 'processing', "
-                    "error = NULL, updated_at = now() "
-                    "WHERE event_id = :key AND status = 'failed'"
-                )
-                .bindparams(key=key)
-            )
+            update_stmt = text(
+                "UPDATE bot_webhook_events SET status = 'processing', "
+                "error = NULL, updated_at = now() "
+                "WHERE event_id = :key AND status = 'failed'"
+            ).bindparams(key=key)
             result = cast(CursorResult[Any], await session.execute(update_stmt))
             return result.rowcount > 0
 
     async def succeed(self, key: str) -> None:
         async with self._session_ctx() as session:
-            stmt = (
-                text(
-                    "UPDATE bot_webhook_events SET status = 'processed', "
-                    "error = NULL, updated_at = now() "
-                    "WHERE event_id = :key AND status = 'processing'"
-                )
-                .bindparams(key=key)
-            )
+            stmt = text(
+                "UPDATE bot_webhook_events SET status = 'processed', "
+                "error = NULL, updated_at = now() "
+                "WHERE event_id = :key AND status = 'processing'"
+            ).bindparams(key=key)
             await session.execute(stmt)
 
     async def fail(self, key: str, error: str | None = None) -> None:
         async with self._session_ctx() as session:
-            stmt = (
-                text(
-                    "UPDATE bot_webhook_events SET status = 'failed', "
-                    "error = :error, updated_at = now() "
-                    "WHERE event_id = :key AND status = 'processing'"
-                )
-                .bindparams(key=key, error=error)
-            )
+            stmt = text(
+                "UPDATE bot_webhook_events SET status = 'failed', "
+                "error = :error, updated_at = now() "
+                "WHERE event_id = :key AND status = 'processing'"
+            ).bindparams(key=key, error=error)
             await session.execute(stmt)
 
     async def reclaim_stale(self, lease_timeout: timedelta) -> int:
         cutoff = datetime.now(timezone.utc) - lease_timeout
         async with self._session_ctx() as session:
-            stmt = (
-                text(
-                    "UPDATE bot_webhook_events SET status = 'failed', "
-                    "error = 'reclaimed stale processing lease', "
-                    "updated_at = now() "
-                    "WHERE status = 'processing' AND updated_at < :cutoff"
-                )
-                .bindparams(cutoff=cutoff)
-            )
+            stmt = text(
+                "UPDATE bot_webhook_events SET status = 'failed', "
+                "error = 'reclaimed stale processing lease', "
+                "updated_at = now() "
+                "WHERE status = 'processing' AND updated_at < :cutoff"
+            ).bindparams(cutoff=cutoff)
             result = cast(CursorResult[Any], await session.execute(stmt))
             return result.rowcount
 

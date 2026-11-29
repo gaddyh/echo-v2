@@ -22,9 +22,7 @@ class GuardDailyStatsRepository(Protocol):
         """Insert or update a daily stats row (idempotent by child+date)."""
         ...
 
-    async def get(
-        self, child_user_id: str, local_date: date
-    ) -> GuardDailyStats | None:
+    async def get(self, child_user_id: str, local_date: date) -> GuardDailyStats | None:
         """Fetch a single day's stats for a child."""
         ...
 

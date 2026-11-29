@@ -132,9 +132,7 @@ class WahaMediaDecryptor:
             raise WahaMediaDecryptError(
                 f"ciphertext shorter than declared file length {file_length}"
             )
-        decryptor = Cipher(
-            algorithms.AES(cipher_key), modes.CBC(iv)
-        ).decryptor()
+        decryptor = Cipher(algorithms.AES(cipher_key), modes.CBC(iv)).decryptor()
         padded = decryptor.update(aes_input) + decryptor.finalize()
         plaintext = padded[:file_length]
         if hashlib.sha256(plaintext).digest() != expected_sha:
@@ -193,15 +191,12 @@ async def download_ciphertext(
                 f"media no longer available on WhatsApp CDN (HTTP {response.status_code})"
             )
         if response.status_code >= 400:
-            raise WahaMediaDownloadError(
-                f"CDN returned HTTP {response.status_code}"
-            )
+            raise WahaMediaDownloadError(f"CDN returned HTTP {response.status_code}")
         async for chunk in response.aiter_bytes():
             buf.extend(chunk)
             if len(buf) > max_bytes:
                 raise WahaMediaDownloadError(
-                    f"media exceeded size cap {max_bytes} bytes "
-                    f"(at least {len(buf)})"
+                    f"media exceeded size cap {max_bytes} bytes (at least {len(buf)})"
                 )
     return bytes(buf)
 
@@ -244,7 +239,9 @@ class WahaMediaUrlResolver:
             return None
         parts = reference.split(":", 2)
         if len(parts) != 3:
-            raise WahaMediaUnavailableError(f"invalid WAHA media reference: {reference}")
+            raise WahaMediaUnavailableError(
+                f"invalid WAHA media reference: {reference}"
+            )
         _, session, message_id = parts
         row = await self._inbox.get(session, message_id)
         if row is None:

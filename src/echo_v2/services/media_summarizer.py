@@ -71,8 +71,23 @@ _TEXT_MIME_TYPES = {
     "application/javascript",
 }
 _TEXT_FILE_EXTS = {
-    ".txt", ".md", ".markdown", ".csv", ".json", ".xml", ".yaml", ".yml",
-    ".log", ".tsv", ".rtf", ".html", ".htm", ".js", ".ts", ".py", ".sql",
+    ".txt",
+    ".md",
+    ".markdown",
+    ".csv",
+    ".json",
+    ".xml",
+    ".yaml",
+    ".yml",
+    ".log",
+    ".tsv",
+    ".rtf",
+    ".html",
+    ".htm",
+    ".js",
+    ".ts",
+    ".py",
+    ".sql",
 }
 
 # Vision-capable model used for image and PDF summarization.
@@ -359,8 +374,12 @@ class OpenAIMediaSummarizer:
         try:
             media_bytes = await download_media(download_url, self._http_client)
         except Exception as exc:  # noqa: BLE001 - best-effort
-            _logger.warning("image download failed for %s: %s", _url_host(download_url), exc)
-            return MediaSummary(text=_image_placeholder(caption), kind="image_download_error")
+            _logger.warning(
+                "image download failed for %s: %s", _url_host(download_url), exc
+            )
+            return MediaSummary(
+                text=_image_placeholder(caption), kind="image_download_error"
+            )
         return await summarize_image_bytes(
             client=self._client,
             model=self._vision_model,
@@ -383,7 +402,9 @@ class OpenAIMediaSummarizer:
         try:
             media_bytes = await download_media(download_url, self._http_client)
         except Exception as exc:  # noqa: BLE001 - best-effort
-            _logger.warning("document download failed for %s: %s", _url_host(download_url), exc)
+            _logger.warning(
+                "document download failed for %s: %s", _url_host(download_url), exc
+            )
             return MediaSummary(
                 text=_document_placeholder(caption, file_name),
                 kind="document_download_error",
@@ -557,7 +578,9 @@ async def summarize_document_bytes(
     if _is_text_document(normalized_mime, ext):
         try:
             text = document_bytes.decode("utf-8", errors="replace")
-        except UnicodeDecodeError:  # pragma: no cover - defensive, utf-8 replace never raises
+        except (
+            UnicodeDecodeError
+        ):  # pragma: no cover - defensive, utf-8 replace never raises
             text = document_bytes.decode("latin-1", errors="replace")
         text = text[:_MAX_DOC_TEXT_CHARS]
         return await _summarize_text(
@@ -595,6 +618,7 @@ def _is_text_document(mime_type: str, ext: str) -> bool:
     if mime_type in _TEXT_MIME_TYPES:
         return True
     return ext in _TEXT_FILE_EXTS
+
 
 async def _summarize_text(
     *,
@@ -650,7 +674,9 @@ async def _summarize_text(
     )
     summary = (response.choices[0].message.content or "").strip()
     if not summary:
-        return MediaSummary(text=_document_placeholder(caption, file_name), kind=f"{label}_empty")
+        return MediaSummary(
+            text=_document_placeholder(caption, file_name), kind=f"{label}_empty"
+        )
     return MediaSummary(text=summary, kind=label, model=model)
 
 
@@ -703,7 +729,9 @@ async def _summarize_pdf(
             invocation_id=invocation_id,
             error_type=type(exc).__name__,
         )
-        return MediaSummary(text=_document_placeholder(caption, file_name), kind="pdf_error")
+        return MediaSummary(
+            text=_document_placeholder(caption, file_name), kind="pdf_error"
+        )
     usage = getattr(response, "usage", None)
     await _record_media_usage(
         recorder,
@@ -716,7 +744,9 @@ async def _summarize_pdf(
     )
     text = (response.choices[0].message.content or "").strip()
     if not text:
-        return MediaSummary(text=_document_placeholder(caption, file_name), kind="pdf_empty")
+        return MediaSummary(
+            text=_document_placeholder(caption, file_name), kind="pdf_empty"
+        )
     return MediaSummary(text=text, kind="document", model=model)
 
 
@@ -753,7 +783,9 @@ async def summarize_link(
     finally:
         if owns_client:
             await hc.aclose()
-    content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
+    content_type = (
+        response.headers.get("content-type", "").split(";")[0].strip().lower()
+    )
     body = response.text[:_MAX_LINK_BYTES]
 
     if "html" in content_type:
@@ -878,11 +910,15 @@ def _strip_html(html: str) -> str:
     import re
 
     # Extract title for context.
-    title_match = re.search(r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
+    title_match = re.search(
+        r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL
+    )
     title = title_match.group(1).strip() if title_match else ""
 
     # Remove script/style blocks.
-    html = re.sub(r"<(script|style)[^>]*>.*?</\1>", "", html, flags=re.IGNORECASE | re.DOTALL)
+    html = re.sub(
+        r"<(script|style)[^>]*>.*?</\1>", "", html, flags=re.IGNORECASE | re.DOTALL
+    )
     # Remove all tags.
     text = re.sub(r"<[^>]+>", " ", html)
     # Collapse whitespace.

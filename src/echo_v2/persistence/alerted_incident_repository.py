@@ -183,9 +183,7 @@ class PostgresAlertedIncidentRepository:
         session = self._get_session()
         own_session = self._session is None
         try:
-            await session.execute(
-                pg_insert(AlertedIncidentRow).values(values)
-            )
+            await session.execute(pg_insert(AlertedIncidentRow).values(values))
             if own_session:
                 await session.commit()
         except Exception:  # pragma: no cover - defensive rollback
@@ -220,15 +218,19 @@ class PostgresAlertedIncidentRepository:
         own_session = self._session is None
         try:
             rows = (
-                await session.execute(
-                    select(AlertedIncidentRow).where(
-                        AlertedIncidentRow.child_user_id == child_user_id,
-                        AlertedIncidentRow.chat_id == chat_id,
-                        AlertedIncidentRow.alert_type == alert_type,
-                        AlertedIncidentRow.closed_at.is_(None),
+                (
+                    await session.execute(
+                        select(AlertedIncidentRow).where(
+                            AlertedIncidentRow.child_user_id == child_user_id,
+                            AlertedIncidentRow.chat_id == chat_id,
+                            AlertedIncidentRow.alert_type == alert_type,
+                            AlertedIncidentRow.closed_at.is_(None),
+                        )
                     )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return [_to_domain(row) for row in rows]
         finally:
             if own_session:
@@ -245,16 +247,20 @@ class PostgresAlertedIncidentRepository:
         own_session = self._session is None
         try:
             rows = (
-                await session.execute(
-                    select(AlertedIncidentRow).where(
-                        AlertedIncidentRow.child_user_id == child_user_id,
-                        AlertedIncidentRow.chat_id == chat_id,
-                        AlertedIncidentRow.alert_type == alert_type,
-                        AlertedIncidentRow.closed_at.is_not(None),
-                        AlertedIncidentRow.closed_at >= since,
+                (
+                    await session.execute(
+                        select(AlertedIncidentRow).where(
+                            AlertedIncidentRow.child_user_id == child_user_id,
+                            AlertedIncidentRow.chat_id == chat_id,
+                            AlertedIncidentRow.alert_type == alert_type,
+                            AlertedIncidentRow.closed_at.is_not(None),
+                            AlertedIncidentRow.closed_at >= since,
+                        )
                     )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return [_to_domain(row) for row in rows]
         finally:
             if own_session:
@@ -340,14 +346,18 @@ class PostgresAlertedIncidentRepository:
         own_session = self._session is None
         try:
             rows = (
-                await session.execute(
-                    select(AlertedIncidentRow).where(
-                        AlertedIncidentRow.child_user_id == child_user_id,
-                        AlertedIncidentRow.chat_id == chat_id,
-                        AlertedIncidentRow.alert_type == alert_type,
+                (
+                    await session.execute(
+                        select(AlertedIncidentRow).where(
+                            AlertedIncidentRow.child_user_id == child_user_id,
+                            AlertedIncidentRow.chat_id == chat_id,
+                            AlertedIncidentRow.alert_type == alert_type,
+                        )
                     )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             for row in rows:
                 if assessment_id in (row.assessment_ids or []):
                     return _to_domain(row)
@@ -377,7 +387,9 @@ class PostgresAlertedIncidentRepository:
                 ).hexdigest()[:15],
                 16,
             )
-            await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(:key)"), {"key": key}
+            )
             yield
             if own_session:
                 await session.commit()

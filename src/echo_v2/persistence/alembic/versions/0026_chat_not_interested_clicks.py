@@ -31,7 +31,9 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.Column("chat_id", sa.Text, primary_key=True, nullable=False),
-        sa.Column("click_count", sa.Integer, nullable=False, server_default=sa.text("0")),
+        sa.Column(
+            "click_count", sa.Integer, nullable=False, server_default=sa.text("0")
+        ),
         sa.Column(
             "last_click_at",
             sa.TIMESTAMP(timezone=True),

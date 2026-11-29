@@ -103,8 +103,11 @@ class DailyStatsWorker:
 
     async def run_loop(self) -> None:
         """Run the worker in a loop until cancelled."""
-        _logger.info("DailyStatsWorker started (poll=%ds, lookback=%dd)",
-                     self._poll_interval, self._lookback_days)
+        _logger.info(
+            "DailyStatsWorker started (poll=%ds, lookback=%dd)",
+            self._poll_interval,
+            self._lookback_days,
+        )
         while True:
             try:
                 await self.run_once()
@@ -182,9 +185,7 @@ class DailyStatsWorker:
 
         async with self._session_factory() as session:
             result = await session.execute(
-                text(
-                    "SELECT DISTINCT child_user_id FROM guardian_child_links"
-                )
+                text("SELECT DISTINCT child_user_id FROM guardian_child_links")
             )
             rows = result.fetchall()
             return [str(row[0]) for row in rows]

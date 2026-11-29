@@ -57,8 +57,6 @@ def build_guard_health_router(
     ) -> JSONResponse:
         await _require_admin(wls)
         snapshot = await health_service.snapshot()
-        return JSONResponse(
-            content=jsonable_encoder(snapshot), headers=_headers()
-        )
+        return JSONResponse(content=jsonable_encoder(snapshot), headers=_headers())
 
     return router

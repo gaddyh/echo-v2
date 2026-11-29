@@ -129,12 +129,16 @@ class GeminiVideoSummarizer:
             )
         _logger.info(
             "gemini video summarizer start url_host=%s mime=%s file=%s caption=%s",
-            urlparse(download_url).hostname, mime_type, file_name, bool(caption),
+            urlparse(download_url).hostname,
+            mime_type,
+            file_name,
+            bool(caption),
         )
         video_bytes = await self._download_bounded(download_url)
         _logger.info(
             "gemini video summarizer downloaded bytes=%d (cap=%d)",
-            len(video_bytes), self._max_bytes,
+            len(video_bytes),
+            self._max_bytes,
         )
         text = await self._analyze(
             video_bytes, mime_type or "video/mp4", caption, child_user_id=child_user_id
@@ -143,7 +147,8 @@ class GeminiVideoSummarizer:
             raise MediaSummaryError("gemini returned empty video summary")
         _logger.info(
             "gemini video summarizer complete chars=%d model=%s",
-            len(text), self._model,
+            len(text),
+            self._model,
         )
         return MediaSummary(text=text, kind="video", model=self._model)
 
@@ -161,17 +166,27 @@ class GeminiVideoSummarizer:
         ``processing`` option, raises :class:`MediaSummaryError` rather
         than silently processing the entire video.
         """
-        _logger.info("gemini youtube summarizer start url=%s max_seconds=%d", url, self._youtube_max_seconds)
+        _logger.info(
+            "gemini youtube summarizer start url=%s max_seconds=%d",
+            url,
+            self._youtube_max_seconds,
+        )
         text = await self._analyze_youtube(url, child_user_id=child_user_id)
         if not text or not text.strip():
             raise MediaSummaryError("gemini returned empty youtube summary")
-        _logger.info("gemini youtube summarizer complete chars=%d model=%s", len(text), self._model)
+        _logger.info(
+            "gemini youtube summarizer complete chars=%d model=%s",
+            len(text),
+            self._model,
+        )
         return MediaSummary(text=text, kind="video", model=self._model)
 
     async def summarize_link(
         self, url: str, *, child_user_id: str | None = None
     ) -> MediaSummary:
-        raise NotImplementedError("GeminiVideoSummarizer does not support link summarization")
+        raise NotImplementedError(
+            "GeminiVideoSummarizer does not support link summarization"
+        )
 
     async def close(self) -> None:
         if self._http_client is not None:
@@ -195,14 +210,18 @@ class GeminiVideoSummarizer:
         except (ValueError, TypeError) as exc:
             raise MediaSummaryError(f"invalid URL: {exc}") from exc
         if parsed.scheme != "https":
-            raise MediaSummaryError(f"non-https URL rejected (SSRF guard): {parsed.scheme}")
+            raise MediaSummaryError(
+                f"non-https URL rejected (SSRF guard): {parsed.scheme}"
+            )
         hostname = parsed.hostname
         if not hostname:
             raise MediaSummaryError("URL has no hostname")
         try:
             infos = socket.getaddrinfo(hostname, None)
         except socket.gaierror as exc:
-            raise MediaSummaryError(f"DNS resolution failed for {hostname}: {exc}") from exc
+            raise MediaSummaryError(
+                f"DNS resolution failed for {hostname}: {exc}"
+            ) from exc
         for info in infos:
             ip = ipaddress.ip_address(info[4][0])
             if (
@@ -252,7 +271,9 @@ class GeminiVideoSummarizer:
         if url.startswith("file://"):
             return self._read_local(url)
         owns_client = self._http_client is None
-        client = self._http_client or httpx.AsyncClient(timeout=120, follow_redirects=False)
+        client = self._http_client or httpx.AsyncClient(
+            timeout=120, follow_redirects=False
+        )
         try:
             current_url = url
             for _hop in range(_MAX_REDIRECTS + 1):
@@ -261,7 +282,9 @@ class GeminiVideoSummarizer:
                     if response.status_code in (301, 302, 303, 307, 308):
                         location = response.headers.get("location")
                         if not location:
-                            raise MediaSummaryError(f"redirect with no Location from {current_url}")
+                            raise MediaSummaryError(
+                                f"redirect with no Location from {current_url}"
+                            )
                         # Read and discard any body before following the redirect.
                         await response.aread()
                         current_url = urljoin(current_url, location)
@@ -344,16 +367,18 @@ class GeminiVideoSummarizer:
         try:
             response = await client.aio.models.generate_content(
                 model=self._model,
-                contents=types.Content(parts=[
-                    types.Part(
-                        file_data=types.FileData(file_uri=url),
-                        video_metadata=types.VideoMetadata(
-                            start_offset="0s",
-                            end_offset=f"{self._youtube_max_seconds}s",
+                contents=types.Content(
+                    parts=[
+                        types.Part(
+                            file_data=types.FileData(file_uri=url),
+                            video_metadata=types.VideoMetadata(
+                                start_offset="0s",
+                                end_offset=f"{self._youtube_max_seconds}s",
+                            ),
                         ),
-                    ),
-                    types.Part(text=self._prompt),
-                ]),
+                        types.Part(text=self._prompt),
+                    ]
+                ),
             )
         except TypeError as exc:
             # SDK rejects video_metadata — fail rather than retry without the cap.

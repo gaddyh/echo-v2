@@ -214,7 +214,10 @@ class IncidentMatcher:
             "model": self._model,
             "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user", "content": _build_user_message(alert_type, assessment, incidents)},
+                {
+                    "role": "user",
+                    "content": _build_user_message(alert_type, assessment, incidents),
+                },
             ],
             "response_format": IncidentMatcherLLMOutput,
         }
@@ -232,7 +235,9 @@ class IncidentMatcher:
                 message = response.choices[0].message
                 parsed = message.parsed
                 if not isinstance(parsed, IncidentMatcherLLMOutput):
-                    raise IncidentMatchError("Incident matcher LLM returned no parsed output")
+                    raise IncidentMatchError(
+                        "Incident matcher LLM returned no parsed output"
+                    )
                 usage = getattr(response, "usage", None)
                 await self._record_usage(
                     assessment=assessment,
@@ -251,7 +256,9 @@ class IncidentMatcher:
                     error_type=type(exc).__name__,
                 )
             except (ValidationError, ValueError) as exc:
-                last_error = IncidentMatchError(f"Invalid incident matcher output: {exc}")
+                last_error = IncidentMatchError(
+                    f"Invalid incident matcher output: {exc}"
+                )
                 await self._record_usage(
                     assessment=assessment,
                     usage=None,
@@ -260,7 +267,9 @@ class IncidentMatcher:
                     error_type=type(exc).__name__,
                 )
             except Exception as exc:  # noqa: BLE001 - provider failures are retried
-                last_error = IncidentMatchError(f"Incident matcher LLM request failed: {exc}")
+                last_error = IncidentMatchError(
+                    f"Incident matcher LLM request failed: {exc}"
+                )
                 await self._record_usage(
                     assessment=assessment,
                     usage=None,
@@ -348,10 +357,17 @@ def _build_user_message(
 
 def _result_from_output(output: IncidentMatcherLLMOutput) -> IncidentMatchResult:
     decision = IncidentMatchDecision(output.decision)
-    if decision is IncidentMatchDecision.NEW_INCIDENT and output.incident_id is not None:
-        raise IncidentMatchError("new_incident decision must not reference an incident_id")
+    if (
+        decision is IncidentMatchDecision.NEW_INCIDENT
+        and output.incident_id is not None
+    ):
+        raise IncidentMatchError(
+            "new_incident decision must not reference an incident_id"
+        )
     if decision is not IncidentMatchDecision.NEW_INCIDENT and not output.incident_id:
-        raise IncidentMatchError(f"{output.decision} decision must reference a valid incident_id")
+        raise IncidentMatchError(
+            f"{output.decision} decision must reference a valid incident_id"
+        )
     return IncidentMatchResult(
         decision=decision,
         incident_id=output.incident_id,

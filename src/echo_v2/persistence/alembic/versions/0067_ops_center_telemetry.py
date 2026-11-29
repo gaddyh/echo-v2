@@ -48,8 +48,12 @@ def upgrade() -> None:
         sa.Column("count", sa.BigInteger(), nullable=False, server_default="0"),
         sa.Column("sum_ms", sa.Float(), nullable=True),
         sa.Column("max_ms", sa.Float(), nullable=True),
-        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False,
-                  server_default=sa.text("now()")),
+        sa.Column(
+            "updated_at",
+            sa.DateTime(timezone=True),
+            nullable=False,
+            server_default=sa.text("now()"),
+        ),
     )
     op.create_index(
         "ix_ops_metrics_metric_bucket",

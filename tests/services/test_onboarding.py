@@ -271,18 +271,31 @@ async def test_guard_click_to_chat_persists_name_then_adds_child(fakes):
     parent_phone = "+972546610653"
     child_phone = "+972546610654"
 
-    await service.handle_unknown_event(BotEvent(
-        event_id="join", user_phone=parent_phone,
-        type=BotEventType.TEXT, text="היי, אני רוצה להצטרף לאקו גארד",
-    ))
+    await service.handle_unknown_event(
+        BotEvent(
+            event_id="join",
+            user_phone=parent_phone,
+            type=BotEventType.TEXT,
+            text="היי, אני רוצה להצטרף לאקו גארד",
+        )
+    )
     parent = await user_repo.get_by_phone(parent_phone)
     assert parent is not None
     assert parent[1] == "awaiting_guardian_name"
     assert any("איך קוראים לך" in text for _phone, text in bot.sent)
 
-    assert await service.handle_name_response(parent_phone, "היי, אני רוצה להצטרף לאקו גארד") is True
+    assert (
+        await service.handle_name_response(
+            parent_phone, "היי, אני רוצה להצטרף לאקו גארד"
+        )
+        is True
+    )
     repeated = await user_repo.get_by_phone(parent_phone)
-    assert repeated is not None and repeated[1] == "awaiting_guardian_name" and repeated[2] is None
+    assert (
+        repeated is not None
+        and repeated[1] == "awaiting_guardian_name"
+        and repeated[2] is None
+    )
 
     restarted = OnboardingService(
         bot=bot,
@@ -299,18 +312,26 @@ async def test_guard_click_to_chat_persists_name_then_adds_child(fakes):
     assert parent is not None and parent[1] == "active" and parent[2] == "דנה"
     assert any("איש קשר" in text for _phone, text in bot.sent)
 
-    await service.handle_parent_event(BotEvent(
-        event_id="child-contact", user_phone=parent_phone,
-        type=BotEventType.CONTACT,
-        contact=BotContact(phone=child_phone, name="אוריה"),
-    ))
+    await service.handle_parent_event(
+        BotEvent(
+            event_id="child-contact",
+            user_phone=parent_phone,
+            type=BotEventType.CONTACT,
+            contact=BotContact(phone=child_phone, name="אוריה"),
+        )
+    )
     await service.handle_onboarding_authorize(parent_phone)
     instruction_index = next(
-        index for index, (_phone, text) in enumerate(bot.sent)
+        index
+        for index, (_phone, text) in enumerate(bot.sent)
         if "מכשירים מקושרים" in text
     )
     assert instruction_index < len(bot.sent)
-    assert any("הצג QR" in title for _phone, _body, buttons in bot.sent_buttons for title in [buttons[0]["title"]])
+    assert any(
+        "הצג QR" in title
+        for _phone, _body, buttons in bot.sent_buttons
+        for title in [buttons[0]["title"]]
+    )
     assert not bot.sent_images
 
 
@@ -335,9 +356,12 @@ async def test_guardian_name_edge_cases_and_existing_guardian_join(fakes):
         "+972546610654", first_name="דנה", onboarding_status="active"
     )
     assert parent_id
-    assert await service.handle_name_response(
-        "+972546610654", "היי, אני רוצה להצטרף לאקו גארד"
-    ) is True
+    assert (
+        await service.handle_name_response(
+            "+972546610654", "היי, אני רוצה להצטרף לאקו גארד"
+        )
+        is True
+    )
     assert any("איש הקשר" in text for _phone, text in bot.sent)
 
 
@@ -368,7 +392,9 @@ async def test_guardian_join_resumes_pending_authorization_and_authorized_qr(fak
     )
 
     await service._start_guardian_onboarding(parent_phone)
-    assert bot.sent_buttons[-1][2] == [{"id": "onboarding:authorize", "title": "אני מאשר/ת"}]
+    assert bot.sent_buttons[-1][2] == [
+        {"id": "onboarding:authorize", "title": "אני מאשר/ת"}
+    ]
     assert "https://echo.example.com/guard/privacy" in bot.sent_buttons[-1][1]
 
     await links.authorize_guardian(
@@ -399,7 +425,9 @@ async def test_guardian_join_handles_legacy_persistent_statuses(fakes):
     assert any("איך אפנה אליך" in text for _phone, text in bot.sent)
 
     active_phone = "+972546610654"
-    await user_repo.create_user(active_phone, first_name="דנה", onboarding_status="failed")
+    await user_repo.create_user(
+        active_phone, first_name="דנה", onboarding_status="failed"
+    )
     await service._start_guardian_onboarding(active_phone)
     assert any("איש הקשר" in text for _phone, text in bot.sent)
 
@@ -437,13 +465,15 @@ async def test_parent_contact_validation_and_existing_link_reuse(fakes):
         child_user_id=child_id,
         now=datetime.now(timezone.utc),
     )
-    await _connection_repo.save(StoredConnection(
-        user_id=child_id,
-        ref=ConnectionRef(provider="green", provider_connection_id="child-inst"),
-        credentials=ProviderCredentials(data=b"child-token"),
-        webhook_token_hash=b"hash",
-        status=ConnectionStatus.CONNECTED,
-    ))
+    await _connection_repo.save(
+        StoredConnection(
+            user_id=child_id,
+            ref=ConnectionRef(provider="green", provider_connection_id="child-inst"),
+            credentials=ProviderCredentials(data=b"child-token"),
+            webhook_token_hash=b"hash",
+            status=ConnectionStatus.CONNECTED,
+        )
+    )
     await service._create_child_from_contact(
         ctx, BotContact(phone=child_phone, name="אוריה")
     )
@@ -467,10 +497,14 @@ async def test_existing_guardian_click_to_chat_does_not_restart_or_rename(fakes)
         parent_phone, first_name="דנה", onboarding_status="active"
     )
 
-    await service.handle_parent_event(BotEvent(
-        event_id="join-again", user_phone=parent_phone,
-        type=BotEventType.TEXT, text="היי, אני רוצה להצטרף לאקו גארד",
-    ))
+    await service.handle_parent_event(
+        BotEvent(
+            event_id="join-again",
+            user_phone=parent_phone,
+            type=BotEventType.TEXT,
+            text="היי, אני רוצה להצטרף לאקו גארד",
+        )
+    )
     parent = await user_repo.get_by_phone(parent_phone)
     assert parent is not None and parent[0] == parent_id and parent[2] == "דנה"
     assert any("איש הקשר" in text for _phone, text in bot.sent)
@@ -522,10 +556,14 @@ async def test_parent_registers_child_authorizes_and_activates(fakes):
     assert pending[0].guardian_authorized_at is not None
     await service.handle_onboarding_authorize(parent_phone)
 
-    await service.handle_parent_event(BotEvent(
-        event_id="join-after-auth", user_phone=parent_phone,
-        type=BotEventType.TEXT, text="היי, אני רוצה להצטרף לאקו גארד",
-    ))
+    await service.handle_parent_event(
+        BotEvent(
+            event_id="join-after-auth",
+            user_phone=parent_phone,
+            type=BotEventType.TEXT,
+            text="היי, אני רוצה להצטרף לאקו גארד",
+        )
+    )
     assert bot.sent_buttons[-1][2] == [{"id": "onboarding:show_qr", "title": "הצג QR"}]
 
     green_client.set_state_sequence(["notAuthorized", "authorized"])
@@ -543,10 +581,13 @@ async def test_parent_registers_child_authorizes_and_activates(fakes):
     assert active is not None
     assert bot.sent_images
     instruction_event = next(
-        index for index, (_kind, text) in enumerate(bot.events)
+        index
+        for index, (_kind, text) in enumerate(bot.events)
         if "מכשירים מקושרים" in text
     )
-    qr_event = next(index for index, (kind, _text) in enumerate(bot.events) if kind == "image")
+    qr_event = next(
+        index for index, (kind, _text) in enumerate(bot.events) if kind == "image"
+    )
     assert instruction_event < qr_event
     assert any("Guard פעיל" in text for _phone, text in bot.sent)
 
@@ -565,25 +606,40 @@ async def test_parent_contact_name_fallback_and_reauthorization(fakes):
     )
     parent_phone = "+972546610653"
     child_phone = "+972546610655"
-    await service.handle_unknown_event(BotEvent(
-        event_id="parent", user_phone=parent_phone,
-        type=BotEventType.TEXT, text="אני דנה אמא של אוריה",
-    ))
-    await service.handle_unknown_event(BotEvent(
-        event_id="parent-again", user_phone=parent_phone,
-        type=BotEventType.TEXT, text="אני דנה אמא של אוריה",
-    ))
+    await service.handle_unknown_event(
+        BotEvent(
+            event_id="parent",
+            user_phone=parent_phone,
+            type=BotEventType.TEXT,
+            text="אני דנה אמא של אוריה",
+        )
+    )
+    await service.handle_unknown_event(
+        BotEvent(
+            event_id="parent-again",
+            user_phone=parent_phone,
+            type=BotEventType.TEXT,
+            text="אני דנה אמא של אוריה",
+        )
+    )
     parent = await user_repo.get_by_phone(parent_phone)
     assert parent is not None
-    await service.handle_parent_event(BotEvent(
-        event_id="nameless-child", user_phone=parent_phone,
-        type=BotEventType.CONTACT,
-        contact=BotContact(phone=child_phone, name=""),
-    ))
-    await service.handle_parent_event(BotEvent(
-        event_id="child-name", user_phone=parent_phone,
-        type=BotEventType.TEXT, text="אוריה",
-    ))
+    await service.handle_parent_event(
+        BotEvent(
+            event_id="nameless-child",
+            user_phone=parent_phone,
+            type=BotEventType.CONTACT,
+            contact=BotContact(phone=child_phone, name=""),
+        )
+    )
+    await service.handle_parent_event(
+        BotEvent(
+            event_id="child-name",
+            user_phone=parent_phone,
+            type=BotEventType.TEXT,
+            text="אוריה",
+        )
+    )
     pending = await links.get_pending_for_guardian(parent[0])
     assert pending and pending[0].guardian_authorized_at is None
     await service.handle_onboarding_connect(parent_phone)
@@ -595,21 +651,32 @@ async def test_parent_rejects_invalid_or_self_contact(fakes):
     service, bot, _user_repo, _connection_repo, _green_client = fakes
     links = InMemoryGuardianChildLinkRepository()
     service = OnboardingService(
-        bot=bot, user_repo=_user_repo, connection_repo=_connection_repo,
-        provisioner=service._provisioner, green_client=_green_client,
-        webhook_base_url="https://echo.example.com", guardian_child_links=links,
+        bot=bot,
+        user_repo=_user_repo,
+        connection_repo=_connection_repo,
+        provisioner=service._provisioner,
+        green_client=_green_client,
+        webhook_base_url="https://echo.example.com",
+        guardian_child_links=links,
     )
     parent_phone = "+972546610653"
-    await service.handle_unknown_event(BotEvent(
-        event_id="parent", user_phone=parent_phone,
-        type=BotEventType.TEXT, text="אני דנה אמא של אוריה",
-    ))
+    await service.handle_unknown_event(
+        BotEvent(
+            event_id="parent",
+            user_phone=parent_phone,
+            type=BotEventType.TEXT,
+            text="אני דנה אמא של אוריה",
+        )
+    )
     for event_id, child_phone in (("bad", "not-a-phone"), ("self", parent_phone)):
-        await service.handle_parent_event(BotEvent(
-            event_id=event_id, user_phone=parent_phone,
-            type=BotEventType.CONTACT,
-            contact=BotContact(phone=child_phone, name="אוריה"),
-        ))
+        await service.handle_parent_event(
+            BotEvent(
+                event_id=event_id,
+                user_phone=parent_phone,
+                type=BotEventType.CONTACT,
+                contact=BotContact(phone=child_phone, name="אוריה"),
+            )
+        )
     assert sum("לא הצלחתי לזהות" in text for _phone, text in bot.sent) == 2
 
 
@@ -617,24 +684,39 @@ async def test_parent_asks_for_name_then_rejects_blank_name(fakes):
     service, bot, _user_repo, _connection_repo, _green_client = fakes
     links = InMemoryGuardianChildLinkRepository()
     service = OnboardingService(
-        bot=bot, user_repo=_user_repo, connection_repo=_connection_repo,
-        provisioner=service._provisioner, green_client=_green_client,
-        webhook_base_url="https://echo.example.com", guardian_child_links=links,
+        bot=bot,
+        user_repo=_user_repo,
+        connection_repo=_connection_repo,
+        provisioner=service._provisioner,
+        green_client=_green_client,
+        webhook_base_url="https://echo.example.com",
+        guardian_child_links=links,
     )
     parent_phone = "+972546610653"
-    await service.handle_unknown_event(BotEvent(
-        event_id="parent", user_phone=parent_phone,
-        type=BotEventType.TEXT, text="אני דנה אמא של אוריה",
-    ))
-    await service.handle_parent_event(BotEvent(
-        event_id="contact", user_phone=parent_phone,
-        type=BotEventType.CONTACT,
-        contact=BotContact(phone="+972546610654", name=""),
-    ))
-    await service.handle_parent_event(BotEvent(
-        event_id="blank-name", user_phone=parent_phone,
-        type=BotEventType.TEXT, text="   ",
-    ))
+    await service.handle_unknown_event(
+        BotEvent(
+            event_id="parent",
+            user_phone=parent_phone,
+            type=BotEventType.TEXT,
+            text="אני דנה אמא של אוריה",
+        )
+    )
+    await service.handle_parent_event(
+        BotEvent(
+            event_id="contact",
+            user_phone=parent_phone,
+            type=BotEventType.CONTACT,
+            contact=BotContact(phone="+972546610654", name=""),
+        )
+    )
+    await service.handle_parent_event(
+        BotEvent(
+            event_id="blank-name",
+            user_phone=parent_phone,
+            type=BotEventType.TEXT,
+            text="   ",
+        )
+    )
     assert any("איך קוראים" in text for _phone, text in bot.sent)
     assert any("צריך שם" in text for _phone, text in bot.sent)
 
@@ -643,22 +725,35 @@ async def test_existing_child_without_name_is_updated(fakes):
     service, bot, user_repo, connection_repo, green_client = fakes
     links = InMemoryGuardianChildLinkRepository()
     service = OnboardingService(
-        bot=bot, user_repo=user_repo, connection_repo=connection_repo,
-        provisioner=service._provisioner, green_client=green_client,
-        webhook_base_url="https://echo.example.com", guardian_child_links=links,
+        bot=bot,
+        user_repo=user_repo,
+        connection_repo=connection_repo,
+        provisioner=service._provisioner,
+        green_client=green_client,
+        webhook_base_url="https://echo.example.com",
+        guardian_child_links=links,
     )
     parent_phone = "+972546610653"
     child_phone = "+972546610654"
-    await service.handle_unknown_event(BotEvent(
-        event_id="parent", user_phone=parent_phone,
-        type=BotEventType.TEXT, text="אני דנה אמא של אוריה",
-    ))
-    await user_repo.create_user(child_phone, first_name=None, onboarding_status="pending")
-    await service.handle_parent_event(BotEvent(
-        event_id="contact", user_phone=parent_phone,
-        type=BotEventType.CONTACT,
-        contact=BotContact(phone=child_phone, name="אוריה"),
-    ))
+    await service.handle_unknown_event(
+        BotEvent(
+            event_id="parent",
+            user_phone=parent_phone,
+            type=BotEventType.TEXT,
+            text="אני דנה אמא של אוריה",
+        )
+    )
+    await user_repo.create_user(
+        child_phone, first_name=None, onboarding_status="pending"
+    )
+    await service.handle_parent_event(
+        BotEvent(
+            event_id="contact",
+            user_phone=parent_phone,
+            type=BotEventType.CONTACT,
+            contact=BotContact(phone=child_phone, name="אוריה"),
+        )
+    )
     child = await user_repo.get_by_phone(child_phone)
     assert child is not None and child[2] == "אוריה"
     assert bot.sent_buttons
@@ -668,15 +763,23 @@ async def test_authorize_without_pending_link_requests_contact(fakes):
     service, bot, _user_repo, _connection_repo, _green_client = fakes
     links = InMemoryGuardianChildLinkRepository()
     service = OnboardingService(
-        bot=bot, user_repo=_user_repo, connection_repo=_connection_repo,
-        provisioner=service._provisioner, green_client=_green_client,
-        webhook_base_url="https://echo.example.com", guardian_child_links=links,
+        bot=bot,
+        user_repo=_user_repo,
+        connection_repo=_connection_repo,
+        provisioner=service._provisioner,
+        green_client=_green_client,
+        webhook_base_url="https://echo.example.com",
+        guardian_child_links=links,
     )
     phone = "+972546610653"
-    await service.handle_unknown_event(BotEvent(
-        event_id="parent", user_phone=phone,
-        type=BotEventType.TEXT, text="אני דנה אמא של אוריה",
-    ))
+    await service.handle_unknown_event(
+        BotEvent(
+            event_id="parent",
+            user_phone=phone,
+            type=BotEventType.TEXT,
+            text="אני דנה אמא של אוריה",
+        )
+    )
     await service.handle_onboarding_authorize(phone)
     await service.handle_onboarding_connect(phone)
     assert sum("איש הקשר" in text for _phone, text in bot.sent) >= 2
@@ -686,37 +789,53 @@ async def test_child_activation_rejects_phone_mismatch(fakes):
     service, bot, user_repo, connection_repo, green_client = fakes
     links = InMemoryGuardianChildLinkRepository()
     service = OnboardingService(
-        bot=bot, user_repo=user_repo, connection_repo=connection_repo,
-        provisioner=service._provisioner, green_client=green_client,
-        webhook_base_url="https://echo.example.com", guardian_child_links=links,
+        bot=bot,
+        user_repo=user_repo,
+        connection_repo=connection_repo,
+        provisioner=service._provisioner,
+        green_client=green_client,
+        webhook_base_url="https://echo.example.com",
+        guardian_child_links=links,
     )
     parent_phone = "+972546610653"
     child_phone = "+972546610654"
-    await service.handle_unknown_event(BotEvent(
-        event_id="parent", user_phone=parent_phone,
-        type=BotEventType.TEXT, text="אני דנה אמא של אוריה",
-    ))
-    await service.handle_parent_event(BotEvent(
-        event_id="contact", user_phone=parent_phone,
-        type=BotEventType.CONTACT,
-        contact=BotContact(phone=child_phone, name="אוריה"),
-    ))
+    await service.handle_unknown_event(
+        BotEvent(
+            event_id="parent",
+            user_phone=parent_phone,
+            type=BotEventType.TEXT,
+            text="אני דנה אמא של אוריה",
+        )
+    )
+    await service.handle_parent_event(
+        BotEvent(
+            event_id="contact",
+            user_phone=parent_phone,
+            type=BotEventType.CONTACT,
+            contact=BotContact(phone=child_phone, name="אוריה"),
+        )
+    )
     parent = await user_repo.get_by_phone(parent_phone)
     child = await user_repo.get_by_phone(child_phone)
     assert parent is not None and child is not None
     await service.handle_onboarding_authorize(parent_phone)
     await service._save_connection(
-        child[0], ConnectionRef(provider="green", provider_connection_id="child-inst"),
-        ProviderCredentials(data=b"child-token"), b"hash",
+        child[0],
+        ConnectionRef(provider="green", provider_connection_id="child-inst"),
+        ProviderCredentials(data=b"child-token"),
+        b"hash",
         ConnectionStatus.CONNECTED,
     )
     green_client.account_phone = "+972501111111"
     handled = await service._activate_child_connection(child[0])
     assert handled is True
     assert any("לא תואם" in text for _phone, text in bot.sent)
-    assert await links.get_active_for_pair(
-        guardian_user_id=parent[0], child_user_id=child[0]
-    ) is None
+    assert (
+        await links.get_active_for_pair(
+            guardian_user_id=parent[0], child_user_id=child[0]
+        )
+        is None
+    )
 
 
 async def test_baileys_activation_uses_provider_phone(fakes):
@@ -724,17 +843,32 @@ async def test_baileys_activation_uses_provider_phone(fakes):
     links = InMemoryGuardianChildLinkRepository()
     provisioner = AsyncMock()
     service = OnboardingService(
-        bot=bot, user_repo=user_repo, connection_repo=connection_repo,
-        provisioner=provisioner, green_client=None,
-        webhook_base_url="https://echo.example.com", guardian_child_links=links,
+        bot=bot,
+        user_repo=user_repo,
+        connection_repo=connection_repo,
+        provisioner=provisioner,
+        green_client=None,
+        webhook_base_url="https://echo.example.com",
+        guardian_child_links=links,
     )
-    guardian = await user_repo.create_user("+972546610653", first_name="Dana", onboarding_status="active")
-    child = await user_repo.create_user("+972546610654", first_name="ללוש", onboarding_status="pending")
-    await links.upsert_pending(guardian_user_id=guardian, child_user_id=child, now=datetime.now(timezone.utc))
-    await links.authorize_guardian(guardian_user_id=guardian, child_user_id=child, now=datetime.now(timezone.utc))
+    guardian = await user_repo.create_user(
+        "+972546610653", first_name="Dana", onboarding_status="active"
+    )
+    child = await user_repo.create_user(
+        "+972546610654", first_name="ללוש", onboarding_status="pending"
+    )
+    await links.upsert_pending(
+        guardian_user_id=guardian, child_user_id=child, now=datetime.now(timezone.utc)
+    )
+    await links.authorize_guardian(
+        guardian_user_id=guardian, child_user_id=child, now=datetime.now(timezone.utc)
+    )
     await service._save_connection(
-        child, ConnectionRef("baileys", "child-connection"),
-        ProviderCredentials(data=b""), b"hash", ConnectionStatus.CONNECTED,
+        child,
+        ConnectionRef("baileys", "child-connection"),
+        ProviderCredentials(data=b""),
+        b"hash",
+        ConnectionStatus.CONNECTED,
     )
     provisioner.get_status.return_value = ConnectionStatusSnapshot(
         status=ConnectionStatus.CONNECTED,
@@ -760,9 +894,13 @@ async def test_prepare_baileys_connection_sends_provider_qr(fakes):
         provider_raw_status="notAuthorized",
     )
     service = OnboardingService(
-        bot=bot, user_repo=user_repo, connection_repo=connection_repo,
-        provisioner=provisioner, green_client=None,
-        webhook_base_url="https://echo.example.com", poll_max_attempts=1,
+        bot=bot,
+        user_repo=user_repo,
+        connection_repo=connection_repo,
+        provisioner=provisioner,
+        green_client=None,
+        webhook_base_url="https://echo.example.com",
+        poll_max_attempts=1,
     )
     service._wait_until_ready = AsyncMock(return_value=True)
     user_id = await user_repo.create_user(
@@ -788,16 +926,23 @@ async def test_baileys_qr_is_sent_only_after_explicit_show_action(fakes):
         provider_raw_status="notAuthorized",
     )
     service = OnboardingService(
-        bot=bot, user_repo=user_repo, connection_repo=connection_repo,
-        provisioner=provisioner, green_client=None,
-        webhook_base_url="https://echo.example.com", poll_max_attempts=1,
+        bot=bot,
+        user_repo=user_repo,
+        connection_repo=connection_repo,
+        provisioner=provisioner,
+        green_client=None,
+        webhook_base_url="https://echo.example.com",
+        poll_max_attempts=1,
     )
     user_id = await user_repo.create_user(
         "+972546610653", first_name="Dana", onboarding_status="pending"
     )
     await service._save_connection(
-        user_id, ConnectionRef("baileys", "connection"),
-        ProviderCredentials(data=b""), b"hash", ConnectionStatus.PAIRING_REQUIRED,
+        user_id,
+        ConnectionRef("baileys", "connection"),
+        ProviderCredentials(data=b""),
+        b"hash",
+        ConnectionStatus.PAIRING_REQUIRED,
     )
     await service.show_pairing_qr(user_id, "+972546610653")
     await asyncio.sleep(0.01)
@@ -836,20 +981,35 @@ async def test_trace_funnel_adds_hashed_metadata(monkeypatch, fakes):
 
 async def test_guard_resume_and_parent_event_noop_edges(fakes):
     service, bot, user_repo, _connection_repo, _green_client = fakes
-    assert await service.handle_parent_event(BotEvent(
-        event_id="no-links", user_phone="+972546610653",
-        type=BotEventType.TEXT, text="hello",
-    )) is False
+    assert (
+        await service.handle_parent_event(
+            BotEvent(
+                event_id="no-links",
+                user_phone="+972546610653",
+                type=BotEventType.TEXT,
+                text="hello",
+            )
+        )
+        is False
+    )
     links = InMemoryGuardianChildLinkRepository()
     linked = OnboardingService(
-        bot=bot, user_repo=user_repo, connection_repo=_connection_repo,
-        provisioner=service._provisioner, green_client=_green_client,
-        webhook_base_url="https://echo.example.com", guardian_child_links=links,
+        bot=bot,
+        user_repo=user_repo,
+        connection_repo=_connection_repo,
+        provisioner=service._provisioner,
+        green_client=_green_client,
+        webhook_base_url="https://echo.example.com",
+        guardian_child_links=links,
     )
-    await linked.handle_unknown_event(BotEvent(
-        event_id="join", user_phone="+972546610653",
-        type=BotEventType.TEXT, text="היי, אני רוצה להצטרף לאקו גארד",
-    ))
+    await linked.handle_unknown_event(
+        BotEvent(
+            event_id="join",
+            user_phone="+972546610653",
+            type=BotEventType.TEXT,
+            text="היי, אני רוצה להצטרף לאקו גארד",
+        )
+    )
     await linked._start_guardian_onboarding("+972546610653")
     assert any("איך קוראים לך" in text for _phone, text in bot.sent)
 
@@ -897,23 +1057,40 @@ async def test_onboarding_defensive_edges(fakes):
 
 async def test_parent_flow_ignores_events_without_guardian_state(fakes):
     service, _bot, _user_repo, _connection_repo, _green_client = fakes
-    assert await service.handle_parent_event(BotEvent(
-        event_id="unknown", user_phone="+972546610653",
-        type=BotEventType.TEXT, text="hello",
-    )) is False
+    assert (
+        await service.handle_parent_event(
+            BotEvent(
+                event_id="unknown",
+                user_phone="+972546610653",
+                type=BotEventType.TEXT,
+                text="hello",
+            )
+        )
+        is False
+    )
     await service.handle_onboarding_authorize("not-a-phone")
     linked_service = OnboardingService(
-        bot=_bot, user_repo=_user_repo, connection_repo=_connection_repo,
-        provisioner=service._provisioner, green_client=_green_client,
+        bot=_bot,
+        user_repo=_user_repo,
+        connection_repo=_connection_repo,
+        provisioner=service._provisioner,
+        green_client=_green_client,
         webhook_base_url="https://echo.example.com",
         guardian_child_links=InMemoryGuardianChildLinkRepository(),
     )
     await linked_service.handle_onboarding_authorize("not-a-phone")
     await service._register_guardian("+972546610653", "Dana")
-    assert await service.handle_parent_event(BotEvent(
-        event_id="no-pending", user_phone="+972546610653",
-        type=BotEventType.TEXT, text="hello",
-    )) is False
+    assert (
+        await service.handle_parent_event(
+            BotEvent(
+                event_id="no-pending",
+                user_phone="+972546610653",
+                type=BotEventType.TEXT,
+                text="hello",
+            )
+        )
+        is False
+    )
     assert await service._pending_for_guardian("missing") is None
     await service._register_guardian("invalid", "Dana")
     ctx = OnboardingContext("guardian", "+972546610653", "active", "Dana", None)
@@ -929,22 +1106,37 @@ async def test_child_activation_without_connection_is_not_ready(fakes):
     service, _bot, user_repo, _connection_repo, _green_client = fakes
     links = InMemoryGuardianChildLinkRepository()
     service = OnboardingService(
-        bot=_bot, user_repo=user_repo, connection_repo=_connection_repo,
-        provisioner=service._provisioner, green_client=_green_client,
-        webhook_base_url="https://echo.example.com", guardian_child_links=links,
+        bot=_bot,
+        user_repo=user_repo,
+        connection_repo=_connection_repo,
+        provisioner=service._provisioner,
+        green_client=_green_client,
+        webhook_base_url="https://echo.example.com",
+        guardian_child_links=links,
     )
-    guardian = await user_repo.create_user("+972546610653", first_name="Dana", onboarding_status="active")
-    child = await user_repo.create_user("+972546610654", first_name="אוריה", onboarding_status="pending")
-    await links.upsert_pending(guardian_user_id=guardian, child_user_id=child, now=datetime.now(timezone.utc))
-    await links.authorize_guardian(guardian_user_id=guardian, child_user_id=child, now=datetime.now(timezone.utc))
+    guardian = await user_repo.create_user(
+        "+972546610653", first_name="Dana", onboarding_status="active"
+    )
+    child = await user_repo.create_user(
+        "+972546610654", first_name="אוריה", onboarding_status="pending"
+    )
+    await links.upsert_pending(
+        guardian_user_id=guardian, child_user_id=child, now=datetime.now(timezone.utc)
+    )
+    await links.authorize_guardian(
+        guardian_user_id=guardian, child_user_id=child, now=datetime.now(timezone.utc)
+    )
     assert await service._activate_child_connection(child) is False
 
 
 async def test_require_green_client_raises_when_missing(fakes):
     _service, bot, user_repo, connection_repo, _green_client = fakes
     service = OnboardingService(
-        bot=bot, user_repo=user_repo, connection_repo=connection_repo,
-        provisioner=_service._provisioner, green_client=None,
+        bot=bot,
+        user_repo=user_repo,
+        connection_repo=connection_repo,
+        provisioner=_service._provisioner,
+        green_client=None,
         webhook_base_url="https://echo.example.com",
     )
     with pytest.raises(RuntimeError, match="Green client is required"):
@@ -1025,7 +1217,8 @@ async def test_connect_click_pool_miss_creates_instance(fakes):
     preparing_msgs = [m for _p, m in bot.sent if "מכין" in m]
     assert len(preparing_msgs) == 1
     ready_buttons = [
-        (p, b, btns) for p, b, btns in bot.sent_buttons
+        (p, b, btns)
+        for p, b, btns in bot.sent_buttons
         if any(x["id"] == "onboarding:show_qr" for x in btns)
     ]
     assert len(ready_buttons) == 1
@@ -1098,7 +1291,8 @@ async def test_name_response_pool_hit_sends_qr_immediately(fakes):
     assert len(bot.sent_images) == 1
     # No connect button sent (pool hit skips it).
     connect_buttons = [
-        (p, b, btns) for p, b, btns in bot.sent_buttons
+        (p, b, btns)
+        for p, b, btns in bot.sent_buttons
         if any(x["id"] == "onboarding:connect" for x in btns)
     ]
     assert len(connect_buttons) == 0
@@ -1419,7 +1613,8 @@ async def test_instance_starting_then_not_authorized(fakes):
     assert len(green_client.otp_calls) == 0
     assert len(bot.sent_images) == 0
     ready_buttons = [
-        (p, b, btns) for p, b, btns in bot.sent_buttons
+        (p, b, btns)
+        for p, b, btns in bot.sent_buttons
         if any(x["id"] == "onboarding:show_qr" for x in btns)
     ]
     assert len(ready_buttons) == 1
@@ -1612,19 +1807,35 @@ async def _setup_two_guardians(fakes):
     child_id = await user_repo.create_user(
         child_phone, first_name="Uri", onboarding_status="active"
     )
-    return service, bot, user_repo, connection_repo, green_client, links, {
-        "guardian_a_phone": guardian_a_phone,
-        "guardian_b_phone": guardian_b_phone,
-        "child_phone": child_phone,
-        "guardian_a_id": guardian_a_id,
-        "guardian_b_id": guardian_b_id,
-        "child_id": child_id,
-    }
+    return (
+        service,
+        bot,
+        user_repo,
+        connection_repo,
+        green_client,
+        links,
+        {
+            "guardian_a_phone": guardian_a_phone,
+            "guardian_b_phone": guardian_b_phone,
+            "child_phone": child_phone,
+            "guardian_a_id": guardian_a_id,
+            "guardian_b_id": guardian_b_id,
+            "child_id": child_id,
+        },
+    )
 
 
 async def test_second_guardian_authorizes_skips_qr_when_child_connected(fakes):
     """Scenario: child already connected, second guardian authorizes → activated immediately, no QR."""
-    service, bot, _user_repo, connection_repo, green_client, links, ids = await _setup_two_guardians(fakes)
+    (
+        service,
+        bot,
+        _user_repo,
+        connection_repo,
+        green_client,
+        links,
+        ids,
+    ) = await _setup_two_guardians(fakes)
 
     # Guardian-a already has an active link (child was connected through them).
     await links.upsert_active(
@@ -1633,21 +1844,26 @@ async def test_second_guardian_authorizes_skips_qr_when_child_connected(fakes):
         now=datetime.now(timezone.utc),
     )
     # Child's WhatsApp is already connected.
-    await connection_repo.save(StoredConnection(
-        user_id=ids["child_id"],
-        ref=ConnectionRef(provider="green", provider_connection_id="child-inst"),
-        credentials=ProviderCredentials(data=b"child-token"),
-        webhook_token_hash=b"hash",
-        status=ConnectionStatus.CONNECTED,
-    ))
+    await connection_repo.save(
+        StoredConnection(
+            user_id=ids["child_id"],
+            ref=ConnectionRef(provider="green", provider_connection_id="child-inst"),
+            credentials=ProviderCredentials(data=b"child-token"),
+            webhook_token_hash=b"hash",
+            status=ConnectionStatus.CONNECTED,
+        )
+    )
     green_client.account_phone = ids["child_phone"]
 
     # Guardian-b sends child contact → pending link created.
-    await service.handle_parent_event(BotEvent(
-        event_id="contact", user_phone=ids["guardian_b_phone"],
-        type=BotEventType.CONTACT,
-        contact=BotContact(phone=ids["child_phone"], name="Uri"),
-    ))
+    await service.handle_parent_event(
+        BotEvent(
+            event_id="contact",
+            user_phone=ids["guardian_b_phone"],
+            type=BotEventType.CONTACT,
+            contact=BotContact(phone=ids["child_phone"], name="Uri"),
+        )
+    )
     pending_b = await links.get_pending_for_guardian(ids["guardian_b_id"])
     assert len(pending_b) == 1
 
@@ -1660,7 +1876,11 @@ async def test_second_guardian_authorizes_skips_qr_when_child_connected(fakes):
     )
     assert active_b is not None
     # Guardian-b received success message.
-    assert any("Guard פעיל" in text for phone, text in bot.sent if phone == ids["guardian_b_phone"])
+    assert any(
+        "Guard פעיל" in text
+        for phone, text in bot.sent
+        if phone == ids["guardian_b_phone"]
+    )
     # No QR scan instructions sent to guardian-b.
     assert not any(
         "מכשירים מקושרים" in text
@@ -1669,30 +1889,46 @@ async def test_second_guardian_authorizes_skips_qr_when_child_connected(fakes):
     )
     # No QR button sent to guardian-b.
     assert not any(
-        phone == ids["guardian_b_phone"] and any(b["id"] == "onboarding:show_qr" for b in buttons)
+        phone == ids["guardian_b_phone"]
+        and any(b["id"] == "onboarding:show_qr" for b in buttons)
         for phone, _body, buttons in bot.sent_buttons
     )
 
 
-async def test_second_guardian_authorizes_shows_preparing_when_child_provisioning(fakes):
+async def test_second_guardian_authorizes_shows_preparing_when_child_provisioning(
+    fakes,
+):
     """Scenario: child connection is PROVISIONING, second guardian gets 'still preparing'."""
-    service, bot, _user_repo, connection_repo, _green_client, links, ids = await _setup_two_guardians(fakes)
+    (
+        service,
+        bot,
+        _user_repo,
+        connection_repo,
+        _green_client,
+        links,
+        ids,
+    ) = await _setup_two_guardians(fakes)
 
     # Guardian-b sends child contact → pending link.
-    await service.handle_parent_event(BotEvent(
-        event_id="contact", user_phone=ids["guardian_b_phone"],
-        type=BotEventType.CONTACT,
-        contact=BotContact(phone=ids["child_phone"], name="Uri"),
-    ))
+    await service.handle_parent_event(
+        BotEvent(
+            event_id="contact",
+            user_phone=ids["guardian_b_phone"],
+            type=BotEventType.CONTACT,
+            contact=BotContact(phone=ids["child_phone"], name="Uri"),
+        )
+    )
 
     # Child's connection is PROVISIONING (guardian-a started but not finished).
-    await connection_repo.save(StoredConnection(
-        user_id=ids["child_id"],
-        ref=ConnectionRef(provider="green", provider_connection_id="child-inst"),
-        credentials=ProviderCredentials(data=b"child-token"),
-        webhook_token_hash=b"hash",
-        status=ConnectionStatus.PROVISIONING,
-    ))
+    await connection_repo.save(
+        StoredConnection(
+            user_id=ids["child_id"],
+            ref=ConnectionRef(provider="green", provider_connection_id="child-inst"),
+            credentials=ProviderCredentials(data=b"child-token"),
+            webhook_token_hash=b"hash",
+            status=ConnectionStatus.PROVISIONING,
+        )
+    )
 
     # Guardian-b authorizes → should get "still preparing", not QR.
     await service.handle_onboarding_authorize(ids["guardian_b_phone"])
@@ -1704,8 +1940,7 @@ async def test_second_guardian_authorizes_shows_preparing_when_child_provisionin
     assert active_b is None
     # Guardian-b received "still preparing" message.
     assert any(
-        "בהכנה" in text and phone == ids["guardian_b_phone"]
-        for phone, text in bot.sent
+        "בהכנה" in text and phone == ids["guardian_b_phone"] for phone, text in bot.sent
     )
     # No QR scan instructions.
     assert not any(
@@ -1717,14 +1952,25 @@ async def test_second_guardian_authorizes_shows_preparing_when_child_provisionin
 
 async def test_second_guardian_authorizes_shows_qr_when_no_child_connection(fakes):
     """Scenario: no child connection exists, second guardian gets QR flow (existing behavior)."""
-    service, bot, _user_repo, _connection_repo, _green_client, links, ids = await _setup_two_guardians(fakes)
+    (
+        service,
+        bot,
+        _user_repo,
+        _connection_repo,
+        _green_client,
+        links,
+        ids,
+    ) = await _setup_two_guardians(fakes)
 
     # Guardian-b sends child contact → pending link.
-    await service.handle_parent_event(BotEvent(
-        event_id="contact", user_phone=ids["guardian_b_phone"],
-        type=BotEventType.CONTACT,
-        contact=BotContact(phone=ids["child_phone"], name="Uri"),
-    ))
+    await service.handle_parent_event(
+        BotEvent(
+            event_id="contact",
+            user_phone=ids["guardian_b_phone"],
+            type=BotEventType.CONTACT,
+            contact=BotContact(phone=ids["child_phone"], name="Uri"),
+        )
+    )
 
     # No connection exists for the child.
     await service.handle_onboarding_authorize(ids["guardian_b_phone"])
@@ -1741,30 +1987,46 @@ async def test_second_guardian_authorizes_shows_qr_when_no_child_connection(fake
     )
     # Guardian-b received QR button.
     assert any(
-        phone == ids["guardian_b_phone"] and any(b["id"] == "onboarding:show_qr" for b in buttons)
+        phone == ids["guardian_b_phone"]
+        and any(b["id"] == "onboarding:show_qr" for b in buttons)
         for phone, _body, buttons in bot.sent_buttons
     )
 
 
-async def test_second_guardian_authorizes_gets_phone_mismatch_when_connected_wrong_phone(fakes):
+async def test_second_guardian_authorizes_gets_phone_mismatch_when_connected_wrong_phone(
+    fakes,
+):
     """Scenario: child connected but phone doesn't match → second guardian gets mismatch."""
-    service, bot, _user_repo, connection_repo, green_client, links, ids = await _setup_two_guardians(fakes)
+    (
+        service,
+        bot,
+        _user_repo,
+        connection_repo,
+        green_client,
+        links,
+        ids,
+    ) = await _setup_two_guardians(fakes)
 
     # Guardian-b sends child contact → pending link.
-    await service.handle_parent_event(BotEvent(
-        event_id="contact", user_phone=ids["guardian_b_phone"],
-        type=BotEventType.CONTACT,
-        contact=BotContact(phone=ids["child_phone"], name="Uri"),
-    ))
+    await service.handle_parent_event(
+        BotEvent(
+            event_id="contact",
+            user_phone=ids["guardian_b_phone"],
+            type=BotEventType.CONTACT,
+            contact=BotContact(phone=ids["child_phone"], name="Uri"),
+        )
+    )
 
     # Child's connection is CONNECTED but with a different phone.
-    await connection_repo.save(StoredConnection(
-        user_id=ids["child_id"],
-        ref=ConnectionRef(provider="green", provider_connection_id="child-inst"),
-        credentials=ProviderCredentials(data=b"child-token"),
-        webhook_token_hash=b"hash",
-        status=ConnectionStatus.CONNECTED,
-    ))
+    await connection_repo.save(
+        StoredConnection(
+            user_id=ids["child_id"],
+            ref=ConnectionRef(provider="green", provider_connection_id="child-inst"),
+            credentials=ProviderCredentials(data=b"child-token"),
+            webhook_token_hash=b"hash",
+            status=ConnectionStatus.CONNECTED,
+        )
+    )
     green_client.account_phone = "+972501111111"  # Different from child_phone
 
     # Guardian-b authorizes → _activate_child_connection detects mismatch.
@@ -1784,18 +2046,29 @@ async def test_second_guardian_authorizes_gets_phone_mismatch_when_connected_wro
 
 async def test_both_guardians_pending_activate_when_child_connects(fakes):
     """Scenario: both guardians authorized and pending, child connects → both activated."""
-    service, bot, _user_repo, connection_repo, green_client, links, ids = await _setup_two_guardians(fakes)
+    (
+        service,
+        bot,
+        _user_repo,
+        connection_repo,
+        green_client,
+        links,
+        ids,
+    ) = await _setup_two_guardians(fakes)
 
     # Both guardians send child contact and authorize.
     for g_phone, g_id in [
         (ids["guardian_a_phone"], ids["guardian_a_id"]),
         (ids["guardian_b_phone"], ids["guardian_b_id"]),
     ]:
-        await service.handle_parent_event(BotEvent(
-            event_id=f"contact-{g_id}", user_phone=g_phone,
-            type=BotEventType.CONTACT,
-            contact=BotContact(phone=ids["child_phone"], name="Uri"),
-        ))
+        await service.handle_parent_event(
+            BotEvent(
+                event_id=f"contact-{g_id}",
+                user_phone=g_phone,
+                type=BotEventType.CONTACT,
+                contact=BotContact(phone=ids["child_phone"], name="Uri"),
+            )
+        )
         await service.handle_onboarding_authorize(g_phone)
 
     # Both should have pending, authorized links.
@@ -1805,13 +2078,15 @@ async def test_both_guardians_pending_activate_when_child_connects(fakes):
 
     # Child's connection becomes CONNECTED (no existing connection → QR flow was shown).
     # Simulate the connection being established.
-    await connection_repo.save(StoredConnection(
-        user_id=ids["child_id"],
-        ref=ConnectionRef(provider="green", provider_connection_id="child-inst"),
-        credentials=ProviderCredentials(data=b"child-token"),
-        webhook_token_hash=b"hash",
-        status=ConnectionStatus.CONNECTED,
-    ))
+    await connection_repo.save(
+        StoredConnection(
+            user_id=ids["child_id"],
+            ref=ConnectionRef(provider="green", provider_connection_id="child-inst"),
+            credentials=ProviderCredentials(data=b"child-token"),
+            webhook_token_hash=b"hash",
+            status=ConnectionStatus.CONNECTED,
+        )
+    )
     green_client.account_phone = ids["child_phone"]
 
     # _activate_child_connection activates ALL pending links.
@@ -1828,14 +2103,21 @@ async def test_both_guardians_pending_activate_when_child_connects(fakes):
     # Both guardians received success messages.
     for g_phone in [ids["guardian_a_phone"], ids["guardian_b_phone"]]:
         assert any(
-            "Guard פעיל" in text and phone == g_phone
-            for phone, text in bot.sent
+            "Guard פעיל" in text and phone == g_phone for phone, text in bot.sent
         )
 
 
 async def test_second_guardian_sends_already_connected_child_contact(fakes):
     """Scenario: guardian-b sends contact of child they already have an active link for."""
-    service, bot, _user_repo, connection_repo, _green_client, links, ids = await _setup_two_guardians(fakes)
+    (
+        service,
+        bot,
+        _user_repo,
+        connection_repo,
+        _green_client,
+        links,
+        ids,
+    ) = await _setup_two_guardians(fakes)
 
     # Guardian-b already has an active link to the child.
     await links.upsert_active(
@@ -1845,20 +2127,25 @@ async def test_second_guardian_sends_already_connected_child_contact(fakes):
     )
 
     # The child's WhatsApp is actually connected.
-    await connection_repo.save(StoredConnection(
-        user_id=ids["child_id"],
-        ref=ConnectionRef(provider="green", provider_connection_id="child-inst"),
-        credentials=ProviderCredentials(data=b"child-token"),
-        webhook_token_hash=b"hash",
-        status=ConnectionStatus.CONNECTED,
-    ))
+    await connection_repo.save(
+        StoredConnection(
+            user_id=ids["child_id"],
+            ref=ConnectionRef(provider="green", provider_connection_id="child-inst"),
+            credentials=ProviderCredentials(data=b"child-token"),
+            webhook_token_hash=b"hash",
+            status=ConnectionStatus.CONNECTED,
+        )
+    )
 
     # Guardian-b sends the same child's contact again.
-    await service.handle_parent_event(BotEvent(
-        event_id="contact-again", user_phone=ids["guardian_b_phone"],
-        type=BotEventType.CONTACT,
-        contact=BotContact(phone=ids["child_phone"], name="Uri"),
-    ))
+    await service.handle_parent_event(
+        BotEvent(
+            event_id="contact-again",
+            user_phone=ids["guardian_b_phone"],
+            type=BotEventType.CONTACT,
+            contact=BotContact(phone=ids["child_phone"], name="Uri"),
+        )
+    )
 
     # Guardian-b sees "already connected" message.
     assert any(
@@ -1869,23 +2156,36 @@ async def test_second_guardian_sends_already_connected_child_contact(fakes):
 
 async def test_reauthorized_guardian_with_connected_child_skips_qr(fakes):
     """Scenario: guardian re-authorizes (e.g. after restart) when child is already connected."""
-    service, bot, _user_repo, connection_repo, green_client, links, ids = await _setup_two_guardians(fakes)
+    (
+        service,
+        bot,
+        _user_repo,
+        connection_repo,
+        green_client,
+        links,
+        ids,
+    ) = await _setup_two_guardians(fakes)
 
     # Guardian-a sends child contact.
-    await service.handle_parent_event(BotEvent(
-        event_id="contact", user_phone=ids["guardian_a_phone"],
-        type=BotEventType.CONTACT,
-        contact=BotContact(phone=ids["child_phone"], name="Uri"),
-    ))
+    await service.handle_parent_event(
+        BotEvent(
+            event_id="contact",
+            user_phone=ids["guardian_a_phone"],
+            type=BotEventType.CONTACT,
+            contact=BotContact(phone=ids["child_phone"], name="Uri"),
+        )
+    )
 
     # Child's connection is already CONNECTED (e.g. from a previous session).
-    await connection_repo.save(StoredConnection(
-        user_id=ids["child_id"],
-        ref=ConnectionRef(provider="green", provider_connection_id="child-inst"),
-        credentials=ProviderCredentials(data=b"child-token"),
-        webhook_token_hash=b"hash",
-        status=ConnectionStatus.CONNECTED,
-    ))
+    await connection_repo.save(
+        StoredConnection(
+            user_id=ids["child_id"],
+            ref=ConnectionRef(provider="green", provider_connection_id="child-inst"),
+            credentials=ProviderCredentials(data=b"child-token"),
+            webhook_token_hash=b"hash",
+            status=ConnectionStatus.CONNECTED,
+        )
+    )
     green_client.account_phone = ids["child_phone"]
 
     # Guardian-a authorizes → should skip QR and activate.

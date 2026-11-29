@@ -63,12 +63,16 @@ class FakeRepository:
         return snapshot
 
     async def complete_run(self, run_id: str, **kwargs) -> GuardEvalRun:
-        self.run = GuardEvalRun(**{**self.run.__dict__, "status": GuardEvalRunStatus.COMPLETED})
+        self.run = GuardEvalRun(
+            **{**self.run.__dict__, "status": GuardEvalRunStatus.COMPLETED}
+        )
         return self.run
 
     async def fail_run(self, run_id: str, *, error: str, **kwargs) -> GuardEvalRun:
         self.failed_error = error
-        self.run = GuardEvalRun(**{**self.run.__dict__, "status": GuardEvalRunStatus.FAILED})
+        self.run = GuardEvalRun(
+            **{**self.run.__dict__, "status": GuardEvalRunStatus.FAILED}
+        )
         return self.run
 
     async def get_run(self, run_id: str) -> GuardEvalRunBundle:
@@ -167,7 +171,10 @@ async def test_service_persists_failed_run_when_runner_raises() -> None:
 def test_service_rejects_non_positive_limits() -> None:
     try:
         GuardLiveCompareService(
-            repository=FakeRepository(), gold=load_guard_gold(), runner=FakeRunner(), max_active_runs=0
+            repository=FakeRepository(),
+            gold=load_guard_gold(),
+            runner=FakeRunner(),
+            max_active_runs=0,
         )
     except ValueError as exc:
         assert "limits" in str(exc)

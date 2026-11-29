@@ -311,7 +311,9 @@ async def test_handle_responsibility_dismiss_reason_not_interested_calls_dismiss
     event = _make_event()
 
     await handler.handle_responsibility_dismiss(
-        event, ACTIVE_ID, reason="not_interested",
+        event,
+        ACTIVE_ID,
+        reason="not_interested",
     )
 
     action_service.dismiss_not_interested.assert_awaited_once_with(
@@ -530,7 +532,8 @@ async def test_digest_request_success_sends_link_with_count():
     token_service = AsyncMock()
     token_service.issue = AsyncMock(return_value=("session-1", "tok-1"))
     handler, _, bot, _, active_repo = _make_handler(
-        token_service=token_service, base_url="https://echo.example.com",
+        token_service=token_service,
+        base_url="https://echo.example.com",
     )
     await handler._chat_state_repo.upsert_on_message(
         user_id=USER_ID,

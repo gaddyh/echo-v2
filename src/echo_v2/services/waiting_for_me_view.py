@@ -151,9 +151,7 @@ class ContactNameResolver:
 
         return chat_name
 
-    async def get_latest_inbound(
-        self, user_id: str, chat_id: str
-    ) -> Message | None:
+    async def get_latest_inbound(self, user_id: str, chat_id: str) -> Message | None:
         """Return the latest inbound message for a chat, or ``None``."""
         return await self._message_repo.get_latest_inbound(
             user_id=user_id, chat_id=chat_id

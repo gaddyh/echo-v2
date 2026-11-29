@@ -34,13 +34,26 @@ def record(
     chat_name: str | None = "Shay Chat",
 ) -> GuardAnalysisRecord:
     return GuardAnalysisRecord(
-        id=f"result-{version}", child_user_id="child", connection_id="connection",
-        chat_id="chat@c.us", target_version=version, signals=("signal",), chat_name=chat_name,
-        categories=("category",), confidence=0.8, reason="reason",
-        evidence_message_ids=(f"message-{version}",), decision=decision,
-        model="model", prompt_version="prompt", analyzer_version="analyzer",
-        taxonomy_version="taxonomy", created_at=created, schedule_reason="watch_with_new_activity",
-        pending_since=created - timedelta(seconds=60), scheduled_for=created - timedelta(seconds=5),
+        id=f"result-{version}",
+        child_user_id="child",
+        connection_id="connection",
+        chat_id="chat@c.us",
+        target_version=version,
+        signals=("signal",),
+        chat_name=chat_name,
+        categories=("category",),
+        confidence=0.8,
+        reason="reason",
+        evidence_message_ids=(f"message-{version}",),
+        decision=decision,
+        model="model",
+        prompt_version="prompt",
+        analyzer_version="analyzer",
+        taxonomy_version="taxonomy",
+        created_at=created,
+        schedule_reason="watch_with_new_activity",
+        pending_since=created - timedelta(seconds=60),
+        scheduled_for=created - timedelta(seconds=5),
     )
 
 
@@ -49,23 +62,41 @@ async def setup() -> tuple[GuardReviewService, str, InMemoryGuardFeedbackReposit
     tokens = WaitingListTokenService(sessions)
     session_id, _ = await tokens.issue(user_id="guardian")
     links = InMemoryGuardianChildLinkRepository()
-    await links.upsert_active(guardian_user_id="guardian", child_user_id="child", now=NOW)
+    await links.upsert_active(
+        guardian_user_id="guardian", child_user_id="child", now=NOW
+    )
     analyses = InMemoryGuardAnalysisRepository()
-    await analyses.save(record(1, GuardDecision.NONE, created=NOW - timedelta(minutes=2)))
+    await analyses.save(
+        record(1, GuardDecision.NONE, created=NOW - timedelta(minutes=2))
+    )
     await analyses.save(record(2, GuardDecision.WATCH, created=NOW))
     messages = InMemoryMessageRepository()
     for version in (1, 2):
-        await messages.save(Message(
-            id=f"message-{version}", user_id="child", connection_id="connection",
-            chat_id="chat@c.us", provider_message_id=f"provider-{version}",
-            direction=MessageDirection.INBOUND, sender_id="sender", timestamp=NOW,
-            text=f"Evidence {version}",
-        ))
+        await messages.save(
+            Message(
+                id=f"message-{version}",
+                user_id="child",
+                connection_id="connection",
+                chat_id="chat@c.us",
+                provider_message_id=f"provider-{version}",
+                direction=MessageDirection.INBOUND,
+                sender_id="sender",
+                timestamp=NOW,
+                text=f"Evidence {version}",
+            )
+        )
     feedback = InMemoryGuardFeedbackRepository()
-    return GuardReviewService(
-        token_service=tokens, links=links, analyses=analyses,
-        feedback=feedback, messages=messages,
-    ), session_id, feedback
+    return (
+        GuardReviewService(
+            token_service=tokens,
+            links=links,
+            analyses=analyses,
+            feedback=feedback,
+            messages=messages,
+        ),
+        session_id,
+        feedback,
+    )
 
 
 async def test_review_is_guardian_scoped_and_derives_progression() -> None:
@@ -84,12 +115,19 @@ async def test_review_is_guardian_scoped_and_derives_progression() -> None:
 async def test_review_resolves_evidence_older_than_recent_message_window() -> None:
     service, session_id, _ = await setup()
     for index in range(100):
-        await service._messages.save(Message(
-            id=f"noise-{index}", user_id="child", connection_id="connection",
-            chat_id="chat@c.us", provider_message_id=f"noise-provider-{index}",
-            direction=MessageDirection.INBOUND, sender_id="sender",
-            timestamp=NOW + timedelta(seconds=index + 1), text="Recent noise",
-        ))
+        await service._messages.save(
+            Message(
+                id=f"noise-{index}",
+                user_id="child",
+                connection_id="connection",
+                chat_id="chat@c.us",
+                provider_message_id=f"noise-provider-{index}",
+                direction=MessageDirection.INBOUND,
+                sender_id="sender",
+                timestamp=NOW + timedelta(seconds=index + 1),
+                text="Recent noise",
+            )
+        )
 
     result = await service.list_reviews(session_id=session_id)
 
@@ -100,55 +138,101 @@ async def test_review_resolves_evidence_older_than_recent_message_window() -> No
 
 async def test_private_result_without_snapshot_name_uses_latest_sender_name() -> None:
     message = Message(
-        id="message", user_id="child", connection_id="connection", chat_id="chat@c.us",
-        provider_message_id="provider", direction=MessageDirection.INBOUND, sender_id="sender",
-        sender_name="שרה חנקין", timestamp=NOW, text="שלום",
+        id="message",
+        user_id="child",
+        connection_id="connection",
+        chat_id="chat@c.us",
+        provider_message_id="provider",
+        direction=MessageDirection.INBOUND,
+        sender_id="sender",
+        sender_name="שרה חנקין",
+        timestamp=NOW,
+        text="שלום",
     )
     record_without_name = record(1, GuardDecision.WATCH, created=NOW, chat_name=None)
-    assert GuardReviewService._display_chat_name(record_without_name, {message.id: message}) == "שרה חנקין"
+    assert (
+        GuardReviewService._display_chat_name(
+            record_without_name, {message.id: message}
+        )
+        == "שרה חנקין"
+    )
 
 
 async def test_filters_and_feedback_edits() -> None:
     service, session_id, feedback = await setup()
-    result = await service.list_reviews(session_id=session_id, decision="watch", chat_id="chat@c.us")
+    result = await service.list_reviews(
+        session_id=session_id, decision="watch", chat_id="chat@c.us"
+    )
     assert result is not None and len(result.results) == 1
     saved = await service.set_feedback(
-        session_id=session_id, result_id="result-2", label=GuardFeedbackLabel.FALSE_POSITIVE, note="first"
+        session_id=session_id,
+        result_id="result-2",
+        label=GuardFeedbackLabel.FALSE_POSITIVE,
+        note="first",
     )
     assert saved is not None and saved.label == GuardFeedbackLabel.FALSE_POSITIVE
     await service.set_feedback(
-        session_id=session_id, result_id="result-2", label=GuardFeedbackLabel.CORRECT, note="changed"
+        session_id=session_id,
+        result_id="result-2",
+        label=GuardFeedbackLabel.CORRECT,
+        note="changed",
     )
-    assert (await feedback.list_events("result-2"))[1].old_label == GuardFeedbackLabel.FALSE_POSITIVE
+    assert (await feedback.list_events("result-2"))[
+        1
+    ].old_label == GuardFeedbackLabel.FALSE_POSITIVE
     assert (await feedback.get_for_results(["result-2"]))["result-2"].note == "changed"
 
 
 async def test_invalid_and_unauthorized_feedback() -> None:
     service, session_id, _ = await setup()
     assert await service.list_reviews(session_id="missing") is None
-    assert await service.set_feedback(
-        session_id="missing", result_id="result-2", label=GuardFeedbackLabel.CORRECT, note=None
-    ) is None
-    assert await service.set_feedback(
-        session_id=session_id, result_id="missing", label=GuardFeedbackLabel.CORRECT, note=None
-    ) is None
+    assert (
+        await service.set_feedback(
+            session_id="missing",
+            result_id="result-2",
+            label=GuardFeedbackLabel.CORRECT,
+            note=None,
+        )
+        is None
+    )
+    assert (
+        await service.set_feedback(
+            session_id=session_id,
+            result_id="missing",
+            label=GuardFeedbackLabel.CORRECT,
+            note=None,
+        )
+        is None
+    )
 
 
 async def test_route_auth_and_feedback() -> None:
     service, session_id, _ = await setup()
     app = FastAPI()
     app.include_router(build_guard_debug_router(service=service))
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="https://test") as client:
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="https://test"
+    ) as client:
         assert (await client.get("/api/debug/guard")).status_code == 401
-        assert (await client.post("/api/debug/guard/feedback", json={"result_id": "x", "label": "correct"})).status_code == 401
-        assert (await client.get("/api/debug/guard", cookies={"wls": "missing"})).status_code == 401
+        assert (
+            await client.post(
+                "/api/debug/guard/feedback", json={"result_id": "x", "label": "correct"}
+            )
+        ).status_code == 401
+        assert (
+            await client.get("/api/debug/guard", cookies={"wls": "missing"})
+        ).status_code == 401
         assert (await client.get("/debug/guard")).status_code == 200
         response = await client.get("/api/debug/guard", cookies={"wls": session_id})
         assert response.status_code == 200
         assert response.json()["results"][0]["previous_decision"] == "none"
-        assert response.json()["results"][0]["evidence_messages"][0]["text"] == "Evidence 2"
+        assert (
+            response.json()["results"][0]["evidence_messages"][0]["text"]
+            == "Evidence 2"
+        )
         response = await client.post(
-            "/api/debug/guard/feedback", cookies={"wls": session_id},
+            "/api/debug/guard/feedback",
+            cookies={"wls": session_id},
             json={"result_id": "result-2", "label": "correct", "note": "ok"},
         )
         assert response.status_code == 200

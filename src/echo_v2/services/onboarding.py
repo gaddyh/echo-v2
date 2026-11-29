@@ -92,7 +92,9 @@ def _phone_log_value(phone: str | None) -> str | None:
     if phone is None:
         return None
     if os.environ.get("ECHO_DEBUG_PHONE_LOGGING", "false").lower() in (
-        "1", "true", "yes"
+        "1",
+        "true",
+        "yes",
     ):
         return phone
     return f"hash:{_safe_correlation_id(phone)}"
@@ -133,7 +135,9 @@ _CONNECT_BUTTON = {"id": "onboarding:connect", "title": "חבר אותי"}
 
 # Button sent with _READY_FOR_QR (fetch QR after background creation).
 _SHOW_QR_BUTTON = {"id": "onboarding:show_qr", "title": "הצג QR"}
-_GUARD_QR_BUTTON_BODY = "ההוראות מוכנות. כשתהיו ליד שני הטלפונים, לחצו כדי להציג את ה־QR."
+_GUARD_QR_BUTTON_BODY = (
+    "ההוראות מוכנות. כשתהיו ליד שני הטלפונים, לחצו כדי להציג את ה־QR."
+)
 
 # Onboarding instructions sent to the user (OTP fallback path).
 _OTP_INSTRUCTIONS = (
@@ -168,9 +172,7 @@ _WELCOME_MESSAGE = (
     "כל בוקר תקבל סיכום של השיחות שמחכות לך."
 )
 
-_ALREADY_ONBOARDING = (
-    "אני כבר מכין את החיבור שלך. שלח 'קוד' כדי לקבל את הקוד מחדש."
-)
+_ALREADY_ONBOARDING = "אני כבר מכין את החיבור שלך. שלח 'קוד' כדי לקבל את הקוד מחדש."
 
 # Sent when the authorization poll times out (user didn't enter OTP).
 _OTP_TIMED_OUT = 'לא התחברת בזמן. שלח "קוד" כדי לקבל קוד חדש.'
@@ -182,10 +184,7 @@ _ONBOARDING_QR_TIMED_OUT = (
     'לא הצלחתי להכין את קוד החיבור בזמן. שלח/י "qr" כדי לנסות שוב.'
 )
 
-_DISCONNECTED = (
-    "החיבור של Echo ל־WhatsApp התנתק.\n"
-    "שלח קוד כדי להתחבר מחדש."
-)
+_DISCONNECTED = "החיבור של Echo ל־WhatsApp התנתק.\nשלח קוד כדי להתחבר מחדש."
 
 _RESEND_KEYWORD = "קוד"
 
@@ -241,13 +240,13 @@ def _guard_authorization_body(base_url: str) -> str:
         "האם לאשר אחריות הורית ולהפעיל את Guard?"
     )
 
+
 _GUARD_AUTH_BUTTON = {"id": "onboarding:authorize", "title": "אני מאשר/ת"}
 _CHILD_CONNECT_BODY = "האישור התקבל. לחץ/י על Connect כדי לחבר את WhatsApp של הילד/ה."
 _PARENT_SUCCESS = "החיבור הושלם בהצלחה. מספר WhatsApp של {name} אומת ו-Guard פעיל."
 _PHONE_MISMATCH = "מספר ה-WhatsApp שחובר לא תואם לאיש הקשר ששלחת. לא הפעלתי את Guard."
 _CHILD_STILL_PREPARING = (
-    "הוואטסאפ של {name} עדיין בהכנה. "
-    "אקשר אותך אוטומטית ברגע שהחיבור יושלם."
+    "הוואטסאפ של {name} עדיין בהכנה. אקשר אותך אוטומטית ברגע שהחיבור יושלם."
 )
 _RECONNECT_INSTRUCTIONS = (
     "כדי לחבר מחדש את WhatsApp של {name}:\n"
@@ -255,15 +254,17 @@ _RECONNECT_INSTRUCTIONS = (
 )
 _RECONNECT_PREPARING = "מכינים את קוד החיבור של {name}. נשלח אותו לכאן בעוד רגע."
 _RECONNECT_QR_TIMED_OUT = (
-    "לא הצלחתי להכין את קוד החיבור של {name} בזמן. "
-    "לחצו על \"חיבור מחדש\" כדי לנסות שוב."
+    'לא הצלחתי להכין את קוד החיבור של {name} בזמן. לחצו על "חיבור מחדש" כדי לנסות שוב.'
 )
 _RECONNECT_ALREADY_ACTIVE = "החיבור של {name} כבר חודש ו-Echo Guard פעיל."
 _RECONNECT_UNVERIFIED = "נראה שחובר חשבון WhatsApp, אבל מספר הילד/ה עדיין לא אומת ו-Guard עדיין לא פעיל. אם חובר מספר שגוי, יש לנתק אותו ממכשירים מקושרים ולנסות שוב."
 _RECONNECT_BUTTON = {"id": "guard:reconnect", "title": "חיבור מחדש"}
 
+
 def _reconnect_qr_button(request_id: str) -> dict[str, str]:
     return {"id": f"guard:reconnect_qr:{request_id}", "title": "הצג QR"}
+
+
 _PARENT_IDENTITY_RE = re.compile(
     r"^\s*אני\s+(?P<name>[\u0590-\u05FFA-Za-z][\u0590-\u05FFA-Za-z' -]{0,48}?)(?:\s+אמא\s+של|\s+אבא\s+של|\s+הורה\s+של)\s+.+$"
 )
@@ -318,7 +319,9 @@ class UserRepository(Protocol):
         """Create a new user. Returns the user_id. Raises if the phone already exists."""
         ...
 
-    async def get_by_phone(self, phone: str) -> tuple[str, str | None, str | None] | None:
+    async def get_by_phone(
+        self, phone: str
+    ) -> tuple[str, str | None, str | None] | None:
         """Return (user_id, onboarding_status, first_name) or None."""
         ...
 
@@ -344,11 +347,17 @@ class UserRepository(Protocol):
 
 
 class ReconnectRequestRepository(Protocol):
-    async def list_open_reconnect_requests(self, guardian_user_id: str) -> list[dict[str, object]]: ...
+    async def list_open_reconnect_requests(
+        self, guardian_user_id: str
+    ) -> list[dict[str, object]]: ...
 
-    async def list_open_reconnect_requests_for_child(self, child_user_id: str) -> list[dict[str, object]]: ...
+    async def list_open_reconnect_requests_for_child(
+        self, child_user_id: str
+    ) -> list[dict[str, object]]: ...
 
-    async def get_reconnect_request(self, request_id: str) -> dict[str, object] | None: ...
+    async def get_reconnect_request(
+        self, request_id: str
+    ) -> dict[str, object] | None: ...
 
     async def close_open_reconnect_requests(self, child_user_id: str) -> None: ...
 
@@ -429,6 +438,7 @@ class OnboardingService:
 
     def _trace_funnel_event(self, event: str, user_id: str | None = None) -> None:
         """Record an onboarding funnel event without blocking the webhook."""
+
         @traceable(name=f"wfm.onboarding.{event}")
         async def emit() -> None:
             run_tree = get_current_run_tree()
@@ -520,10 +530,14 @@ class OnboardingService:
         else:
             await self._bot.send_text(normalized, _PARENT_CONTACT_PROMPT)
 
-    async def _start_child_flow(self, ctx: OnboardingContext, contact: BotContact) -> None:
+    async def _start_child_flow(
+        self, ctx: OnboardingContext, contact: BotContact
+    ) -> None:
         child_phone = self._normalize_phone(contact.phone)
         if child_phone is None or child_phone == ctx.phone:
-            await self._bot.send_text(ctx.phone, "לא הצלחתי לזהות איש קשר תקין של ילד/ה. נסה/י שוב.")
+            await self._bot.send_text(
+                ctx.phone, "לא הצלחתי לזהות איש קשר תקין של ילד/ה. נסה/י שוב."
+            )
             return
         if not contact.name.strip():
             self._pending_contacts[ctx.user_id] = contact
@@ -541,7 +555,9 @@ class OnboardingService:
             return
         child_phone = self._normalize_phone(contact.phone)
         if child_phone is None:
-            await self._bot.send_text(ctx.phone, "לא הצלחתי לזהות איש קשר תקין של ילד/ה. נסה/י שוב.")
+            await self._bot.send_text(
+                ctx.phone, "לא הצלחתי לזהות איש קשר תקין של ילד/ה. נסה/י שוב."
+            )
             return
         name = (child_name or contact.name).strip()[:50]
         if not name:
@@ -572,11 +588,19 @@ class OnboardingService:
             # disconnected child (e.g. Baileys auth loss) needs the
             # re-pairing flow, not a dead end.
             child_conn = await self._connection_repo.get_by_user(link.child_user_id)
-            if child_conn is not None and child_conn.status is ConnectionStatus.CONNECTED:
+            if (
+                child_conn is not None
+                and child_conn.status is ConnectionStatus.CONNECTED
+            ):
                 await self._bot.send_text(ctx.phone, f"{name} כבר מחובר/ת ל-Guard.")
                 return
-            if child_conn is not None and child_conn.status is ConnectionStatus.PROVISIONING:
-                await self._bot.send_text(ctx.phone, _CHILD_STILL_PREPARING.format(name=name))
+            if (
+                child_conn is not None
+                and child_conn.status is ConnectionStatus.PROVISIONING
+            ):
+                await self._bot.send_text(
+                    ctx.phone, _CHILD_STILL_PREPARING.format(name=name)
+                )
                 return
             await self._offer_child_reconnect(ctx, link, child_conn)
             return
@@ -627,13 +651,13 @@ class OnboardingService:
         await self._send_guard_scan_instructions(link, ctx.phone)
         await self.show_pairing_qr(link.child_user_id, ctx.phone)
 
-    async def _pending_for_guardian(
-        self, guardian_id: str
-    ) -> GuardianChildLink | None:
+    async def _pending_for_guardian(self, guardian_id: str) -> GuardianChildLink | None:
         if self._guardian_child_links is None:
             return None
         pending = await self._guardian_child_links.get_pending_for_guardian(guardian_id)
-        authorized = [link for link in pending if link.guardian_authorized_at is not None]
+        authorized = [
+            link for link in pending if link.guardian_authorized_at is not None
+        ]
         return (authorized or pending)[-1] if (authorized or pending) else None
 
     async def _send_guard_scan_instructions(
@@ -677,7 +701,10 @@ class OnboardingService:
         if child_conn is not None and child_conn.status is ConnectionStatus.CONNECTED:
             await self._activate_child_connection(link.child_user_id)
             return
-        if child_conn is not None and child_conn.status is ConnectionStatus.PROVISIONING:
+        if (
+            child_conn is not None
+            and child_conn.status is ConnectionStatus.PROVISIONING
+        ):
             child_phone = await self._lookup_phone(link.child_user_id)
             child_name = await self._child_name(child_phone, link.child_user_id)
             await self._bot.send_text(
@@ -887,7 +914,10 @@ class OnboardingService:
             if ctx.onboarding_status == "awaiting_guardian_name":
                 await self._bot.send_text(ctx.phone, _GUARD_NAME_PROMPT)
                 return True
-            if ctx.onboarding_status == "active" and self._guardian_child_links is not None:
+            if (
+                ctx.onboarding_status == "active"
+                and self._guardian_child_links is not None
+            ):
                 await self._start_guardian_onboarding(ctx.phone)
                 return True
         if ctx.onboarding_status == "awaiting_guardian_name":
@@ -1005,7 +1035,10 @@ class OnboardingService:
         On failure: mark user ``failed`` + send failure message.
         """
         try:
-            _logger.info("onboarding provisioning started user_hash=%s", _safe_correlation_id(user_id))
+            _logger.info(
+                "onboarding provisioning started user_hash=%s",
+                _safe_correlation_id(user_id),
+            )
             webhook_token = secrets.token_urlsafe(32)
             webhook_url = f"{self._webhook_base_url}/webhooks/whatsapp/green"
             config = ConnectionConfig(
@@ -1046,8 +1079,7 @@ class OnboardingService:
                         await self._waha_reconciler.reconcile_connection(user_id)
                     except Exception:
                         _logger.warning(
-                            "onboarding: WAHA connection reconcile failed "
-                            "user_hash=%s",
+                            "onboarding: WAHA connection reconcile failed user_hash=%s",
                             _safe_correlation_id(user_id),
                             exc_info=True,
                         )
@@ -1060,11 +1092,12 @@ class OnboardingService:
                     # the reconcile path — no button needed.
                     return
                 await self._bot.send_buttons(
-                    phone, body_text=_READY_FOR_QR, buttons=[_SHOW_QR_BUTTON],
+                    phone,
+                    body_text=_READY_FOR_QR,
+                    buttons=[_SHOW_QR_BUTTON],
                 )
                 _logger.info(
-                    "onboarding: WAHA session provisioned, awaiting QR "
-                    "user_hash=%s",
+                    "onboarding: WAHA session provisioned, awaiting QR user_hash=%s",
                     _safe_correlation_id(user_id),
                 )
                 return
@@ -1097,7 +1130,9 @@ class OnboardingService:
                 )
             else:
                 await self._bot.send_buttons(
-                    phone, body_text=_READY_FOR_QR, buttons=[_SHOW_QR_BUTTON],
+                    phone,
+                    body_text=_READY_FOR_QR,
+                    buttons=[_SHOW_QR_BUTTON],
                 )
                 _logger.info(
                     "onboarding: instance ready for user %s, awaiting show_qr click",
@@ -1135,21 +1170,35 @@ class OnboardingService:
         await self._send_qr_and_poll(user_id, phone, conn)
 
     async def _record_reconnect_event(
-        self, name: str, *, child_id: str, request_id: str | None = None,
+        self,
+        name: str,
+        *,
+        child_id: str,
+        request_id: str | None = None,
         outcome: str = "recorded",
     ) -> None:
         child_hash = _safe_correlation_id(child_id)
         _logger.info(
             "reconnect event=%s request_id=%s child_hash=%s outcome=%s",
-            name, request_id, child_hash, outcome,
+            name,
+            request_id,
+            child_hash,
+            outcome,
         )
         if self._pipeline_events is not None:
             try:
-                await self._pipeline_events.record(PipelineEvent(
-                    event_name=name, pipeline="guard_reconnect", status=outcome,
-                    event_id=request_id, user_id_hash=child_hash,
-                    metadata={"request_id": request_id} if request_id is not None else {},
-                ))
+                await self._pipeline_events.record(
+                    PipelineEvent(
+                        event_name=name,
+                        pipeline="guard_reconnect",
+                        status=outcome,
+                        event_id=request_id,
+                        user_id_hash=child_hash,
+                        metadata={"request_id": request_id}
+                        if request_id is not None
+                        else {},
+                    )
+                )
             except Exception:
                 _logger.exception("reconnect event persistence failed event=%s", name)
 
@@ -1164,15 +1213,22 @@ class OnboardingService:
         request: dict[str, object] | None = None
         if request_id is not None:
             candidate = await self._reconnect_requests.get_reconnect_request(request_id)
-            if candidate is not None and str(candidate.get("guardian_user_id")) == ctx.user_id:
+            if (
+                candidate is not None
+                and str(candidate.get("guardian_user_id")) == ctx.user_id
+            ):
                 request = candidate
         else:
-            requests = await self._reconnect_requests.list_open_reconnect_requests(ctx.user_id)
+            requests = await self._reconnect_requests.list_open_reconnect_requests(
+                ctx.user_id
+            )
             if requests:
                 request = requests[0]
         if request is None:
             await self._record_reconnect_event(
-                "reconnect.request_rejected", child_id=ctx.user_id, outcome="unknown_request",
+                "reconnect.request_rejected",
+                child_id=ctx.user_id,
+                outcome="unknown_request",
             )
             await self._bot.send_text(phone, "החיבור כבר חודש או שהבקשה אינה זמינה.")
             return
@@ -1196,26 +1252,36 @@ class OnboardingService:
             )
         ):
             await self._record_reconnect_event(
-                "reconnect.request_rejected", child_id=child_id,
-                request_id=str(request["id"]), outcome="not_authorized_or_connection_changed",
+                "reconnect.request_rejected",
+                child_id=child_id,
+                request_id=str(request["id"]),
+                outcome="not_authorized_or_connection_changed",
             )
             await self._bot.send_text(phone, "הבקשה אינה זמינה.")
             return
         if request.get("status") != "open":
             await self._record_reconnect_event(
-                "reconnect.request_closed", child_id=child_id, request_id=str(request["id"]),
+                "reconnect.request_closed",
+                child_id=child_id,
+                request_id=str(request["id"]),
             )
-            await self._bot.send_text(phone, _RECONNECT_ALREADY_ACTIVE.format(name=child_name))
+            await self._bot.send_text(
+                phone, _RECONNECT_ALREADY_ACTIVE.format(name=child_name)
+            )
             return
         if conn.status is ConnectionStatus.CONNECTED:
             await self._record_reconnect_event(
-                "reconnect.account_unverified", child_id=child_id, request_id=str(request["id"]),
+                "reconnect.account_unverified",
+                child_id=child_id,
+                request_id=str(request["id"]),
             )
             await self._bot.send_text(phone, _RECONNECT_UNVERIFIED)
             return
         reconnect_id = str(request["id"])
         await self._record_reconnect_event(
-            "reconnect.parent_requested", child_id=child_id, request_id=reconnect_id,
+            "reconnect.parent_requested",
+            child_id=child_id,
+            request_id=reconnect_id,
         )
         await self._bot.send_buttons(
             phone,
@@ -1228,7 +1294,11 @@ class OnboardingService:
             return
         ctx = await self.resolve_context(phone)
         request = await self._reconnect_requests.get_reconnect_request(request_id)
-        if ctx is None or request is None or str(request.get("guardian_user_id")) != ctx.user_id:
+        if (
+            ctx is None
+            or request is None
+            or str(request.get("guardian_user_id")) != ctx.user_id
+        ):
             await self._bot.send_text(phone, "הבקשה אינה זמינה.")
             return
         child_id = str(request["child_user_id"])
@@ -1241,31 +1311,45 @@ class OnboardingService:
             else None
         )
         conn = await self._connection_repo.get_by_user(child_id)
-        if link is None or conn is None or (
-            conn.id is not None
-            and request.get("connection_id") is not None
-            and str(conn.id) != str(request.get("connection_id"))
+        if (
+            link is None
+            or conn is None
+            or (
+                conn.id is not None
+                and request.get("connection_id") is not None
+                and str(conn.id) != str(request.get("connection_id"))
+            )
         ):
             await self._record_reconnect_event(
-                "reconnect.request_rejected", child_id=child_id,
-                request_id=str(request["id"]), outcome="not_authorized_or_connection_changed",
+                "reconnect.request_rejected",
+                child_id=child_id,
+                request_id=str(request["id"]),
+                outcome="not_authorized_or_connection_changed",
             )
             await self._bot.send_text(phone, "הבקשה אינה זמינה.")
             return
         if request.get("status") != "open":
             await self._record_reconnect_event(
-                "reconnect.request_closed", child_id=child_id, request_id=str(request["id"]),
+                "reconnect.request_closed",
+                child_id=child_id,
+                request_id=str(request["id"]),
             )
-            await self._bot.send_text(phone, _RECONNECT_ALREADY_ACTIVE.format(name=child_name))
+            await self._bot.send_text(
+                phone, _RECONNECT_ALREADY_ACTIVE.format(name=child_name)
+            )
             return
         if conn.status is ConnectionStatus.CONNECTED:
             await self._record_reconnect_event(
-                "reconnect.account_unverified", child_id=child_id, request_id=str(request["id"]),
+                "reconnect.account_unverified",
+                child_id=child_id,
+                request_id=str(request["id"]),
             )
             await self._bot.send_text(phone, _RECONNECT_UNVERIFIED)
             return
         if conn is None:
-            await self._bot.send_text(phone, "החיבור אינו זמין כרגע. נסו שוב מאוחר יותר.")
+            await self._bot.send_text(
+                phone, "החיבור אינו זמין כרגע. נסו שוב מאוחר יותר."
+            )
             return
         # Don't start a duplicate background QR-delivery worker if one is
         # already running for this reconnect request (e.g. double-click).
@@ -1273,42 +1357,63 @@ class OnboardingService:
         if existing is not None and not existing.done():
             return
         await self._record_reconnect_event(
-            "reconnect.qr_requested", child_id=child_id, request_id=request_id,
+            "reconnect.qr_requested",
+            child_id=child_id,
+            request_id=request_id,
         )
         try:
             result = await self._provisioner.get_pairing_qr(conn.ref)
         except Exception as exc:
             await self._record_reconnect_event(
-                "reconnect.qr_failed", child_id=child_id,
-                request_id=request_id, outcome=type(exc).__name__,
+                "reconnect.qr_failed",
+                child_id=child_id,
+                request_id=request_id,
+                outcome=type(exc).__name__,
             )
             raise
         if result.outcome is PairingOutcome.ALREADY_AUTHORIZED:
             await self._record_reconnect_event(
-                "reconnect.qr_already_authorized", child_id=child_id, request_id=request_id,
+                "reconnect.qr_already_authorized",
+                child_id=child_id,
+                request_id=request_id,
             )
             await self.handle_connection_established_by_id(child_id)
             return
         if result.outcome is PairingOutcome.PREPARING:
             await self._record_reconnect_event(
-                "reconnect.qr_preparing", child_id=child_id, request_id=request_id,
+                "reconnect.qr_preparing",
+                child_id=child_id,
+                request_id=request_id,
             )
-            await self._bot.send_text(phone, _RECONNECT_PREPARING.format(name=child_name))
+            await self._bot.send_text(
+                phone, _RECONNECT_PREPARING.format(name=child_name)
+            )
             self._reconnect_qr_tasks[request_id] = asyncio.create_task(
                 self._deliver_reconnect_qr_when_ready(
-                    phone=phone, request_id=request_id,
-                    child_id=child_id, child_name=child_name, conn=conn,
+                    phone=phone,
+                    request_id=request_id,
+                    child_id=child_id,
+                    child_name=child_name,
+                    conn=conn,
                 )
             )
             return
         if result.outcome is not PairingOutcome.QR_READY or result.qr is None:
             await self._record_reconnect_event(
-                "reconnect.qr_unavailable", child_id=child_id, request_id=request_id,
+                "reconnect.qr_unavailable",
+                child_id=child_id,
+                request_id=request_id,
             )
-            await self._bot.send_text(phone, "לא הצלחתי להכין את קוד החיבור. נסו שוב מאוחר יותר.")
+            await self._bot.send_text(
+                phone, "לא הצלחתי להכין את קוד החיבור. נסו שוב מאוחר יותר."
+            )
             return
         await self._deliver_reconnect_qr(
-            phone=phone, request_id=request_id, child_id=child_id, conn=conn, result=result,
+            phone=phone,
+            request_id=request_id,
+            child_id=child_id,
+            conn=conn,
+            result=result,
         )
 
     async def _deliver_reconnect_qr(
@@ -1331,12 +1436,16 @@ class OnboardingService:
             )
         except Exception as exc:
             await self._record_reconnect_event(
-                "reconnect.qr_delivery_failed", child_id=child_id,
-                request_id=request_id, outcome=type(exc).__name__,
+                "reconnect.qr_delivery_failed",
+                child_id=child_id,
+                request_id=request_id,
+                outcome=type(exc).__name__,
             )
             raise
         await self._record_reconnect_event(
-            "reconnect.qr_sent", child_id=child_id, request_id=request_id,
+            "reconnect.qr_sent",
+            child_id=child_id,
+            request_id=request_id,
         )
         self._ensure_provider_poll_task(child_id, phone, conn.ref)
 
@@ -1390,34 +1499,51 @@ class OnboardingService:
         result = await self._fetch_pairing_qr_until_ready(conn.ref)
         if result is None:
             await self._record_reconnect_event(
-                "reconnect.qr_preparing_timeout", child_id=child_id, request_id=request_id,
+                "reconnect.qr_preparing_timeout",
+                child_id=child_id,
+                request_id=request_id,
             )
-            await self._bot.send_text(phone, _RECONNECT_QR_TIMED_OUT.format(name=child_name))
+            await self._bot.send_text(
+                phone, _RECONNECT_QR_TIMED_OUT.format(name=child_name)
+            )
             return
         if result.outcome is PairingOutcome.ALREADY_AUTHORIZED:
             await self._record_reconnect_event(
-                "reconnect.qr_already_authorized", child_id=child_id, request_id=request_id,
+                "reconnect.qr_already_authorized",
+                child_id=child_id,
+                request_id=request_id,
             )
             await self.handle_connection_established_by_id(child_id)
             return
         if result.outcome is not PairingOutcome.QR_READY or result.qr is None:
             await self._record_reconnect_event(
-                "reconnect.qr_unavailable", child_id=child_id, request_id=request_id,
+                "reconnect.qr_unavailable",
+                child_id=child_id,
+                request_id=request_id,
             )
-            await self._bot.send_text(phone, "לא הצלחתי להכין את קוד החיבור. נסו שוב מאוחר יותר.")
+            await self._bot.send_text(
+                phone, "לא הצלחתי להכין את קוד החיבור. נסו שוב מאוחר יותר."
+            )
             return
         if not await self._reconnect_request_still_valid(request_id, child_id, conn):
             await self._record_reconnect_event(
-                "reconnect.qr_stale", child_id=child_id, request_id=request_id,
+                "reconnect.qr_stale",
+                child_id=child_id,
+                request_id=request_id,
             )
             _logger.info(
                 "reconnect QR delivery skipped (request no longer valid) "
                 "request_id=%s child_hash=%s",
-                request_id, _safe_correlation_id(child_id),
+                request_id,
+                _safe_correlation_id(child_id),
             )
             return
         await self._deliver_reconnect_qr(
-            phone=phone, request_id=request_id, child_id=child_id, conn=conn, result=result,
+            phone=phone,
+            request_id=request_id,
+            child_id=child_id,
+            conn=conn,
+            result=result,
         )
 
     async def _fetch_pairing_qr_until_ready(
@@ -1498,14 +1624,20 @@ class OnboardingService:
             return
         api_token = conn.credentials.data.decode("utf-8")
         sent = await self._send_pairing_qr(
-            user_id, phone, conn.ref, api_token,
+            user_id,
+            phone,
+            conn.ref,
+            api_token,
         )
         if sent:
             self._trace_funnel_event("qr_shown", user_id)
         if not sent:
             return  # QR failed and OTP fallback also failed.
         self._ensure_poll_task(
-            user_id, phone, conn.ref.provider_connection_id, api_token,
+            user_id,
+            phone,
+            conn.ref.provider_connection_id,
+            api_token,
             pairing_already_sent=True,
         )
 
@@ -1547,7 +1679,9 @@ class OnboardingService:
                 return
             self._onboarding_qr_tasks[user_id] = asyncio.create_task(
                 self._deliver_onboarding_qr_when_ready(
-                    user_id=user_id, phone=phone, conn=conn,
+                    user_id=user_id,
+                    phone=phone,
+                    conn=conn,
                 )
             )
             return
@@ -1744,14 +1878,17 @@ class OnboardingService:
                         return snapshot.status is ConnectionStatus.PAIRING_REQUIRED
                 elif self._green_client is not None and api_token is not None:
                     state = await self._require_green_client().get_state_instance(
-                        connection, api_token,
+                        connection,
+                        api_token,
                     )
                     if state == "notAuthorized":
                         return True
                     if state == "authorized":
                         return False
             except Exception:
-                _logger.debug("onboarding: transient readiness status error", exc_info=True)
+                _logger.debug(
+                    "onboarding: transient readiness status error", exc_info=True
+                )
             await asyncio.sleep(self._poll_interval)
         return False
 
@@ -1847,7 +1984,10 @@ class OnboardingService:
                             provider_connection_id=id_instance,
                         )
                         sent = await self._send_pairing_qr(
-                            user_id, phone, conn_ref, api_token,
+                            user_id,
+                            phone,
+                            conn_ref,
+                            api_token,
                         )
                         if sent:
                             self._trace_funnel_event("qr_shown", user_id)
@@ -1856,7 +1996,8 @@ class OnboardingService:
                             # QR failed and OTP fallback also failed.
                             return
                         _logger.info(
-                            "onboarding: pairing sent (attempt=%d)", attempt + 1,
+                            "onboarding: pairing sent (attempt=%d)",
+                            attempt + 1,
                         )
 
             except Exception as exc:  # noqa: BLE001
@@ -1921,11 +2062,15 @@ class OnboardingService:
         """Verify the connected child phone and activate all guardian links."""
         if self._guardian_child_links is None:
             return False
-        pending_links = await self._guardian_child_links.list_pending_for_child(child_user_id)
+        pending_links = await self._guardian_child_links.list_pending_for_child(
+            child_user_id
+        )
         link: GuardianChildLink | None = pending_links[0] if pending_links else None
         if link is None and self._reconnect_requests is not None:
-            open_requests = await self._reconnect_requests.list_open_reconnect_requests_for_child(
-                child_user_id
+            open_requests = (
+                await self._reconnect_requests.list_open_reconnect_requests_for_child(
+                    child_user_id
+                )
             )
             for request in open_requests:
                 link = await self._guardian_child_links.get_active_for_pair(
@@ -1951,12 +2096,17 @@ class OnboardingService:
             try:
                 snapshot = await self._provisioner.get_status(conn.ref)
                 account_phone = (
-                    snapshot.phone_number if snapshot.status is ConnectionStatus.CONNECTED else None
+                    snapshot.phone_number
+                    if snapshot.status is ConnectionStatus.CONNECTED
+                    else None
                 )
             except Exception:
                 _logger.exception("onboarding: failed to verify connected child phone")
-                if self._reconnect_requests is not None and await self._reconnect_requests.list_open_reconnect_requests_for_child(
-                    child_user_id
+                if (
+                    self._reconnect_requests is not None
+                    and await self._reconnect_requests.list_open_reconnect_requests_for_child(
+                        child_user_id
+                    )
                 ):
                     raise
         else:
@@ -1968,7 +2118,9 @@ class OnboardingService:
                         conn.ref.provider_connection_id, api_token
                     )
                 except Exception:
-                    _logger.exception("onboarding: failed to verify connected child phone")
+                    _logger.exception(
+                        "onboarding: failed to verify connected child phone"
+                    )
 
         normalized_account_phone = (
             self._normalize_phone(account_phone) if account_phone is not None else None
@@ -1989,9 +2141,9 @@ class OnboardingService:
             _phone_log_value(normalized_child_phone),
             _phone_log_value(normalized_account_phone),
         )
-        if (
-            conn.ref.provider == "waha"
-            and verification_reason in ("provider_phone_missing", "provider_phone_invalid")
+        if conn.ref.provider == "waha" and verification_reason in (
+            "provider_phone_missing",
+            "provider_phone_invalid",
         ):
             # WAHA identity arrives asynchronously in agent WORKING events:
             # its absence is NOT evidence of a wrong account. Leave
@@ -2024,15 +2176,19 @@ class OnboardingService:
                 )
                 for request in open_requests:
                     await self._record_reconnect_event(
-                        "reconnect.account_rejected", child_id=child_user_id,
-                        request_id=str(request["id"]), outcome=verification_reason,
+                        "reconnect.account_rejected",
+                        child_id=child_user_id,
+                        request_id=str(request["id"]),
+                        outcome=verification_reason,
                     )
             guardian_phone = await self._lookup_phone(link.guardian_user_id)
             if guardian_phone is not None:
                 await self._bot.send_text(guardian_phone, _PHONE_MISMATCH)
             return True
         open_requests = (
-            await self._reconnect_requests.list_open_reconnect_requests_for_child(child_user_id)
+            await self._reconnect_requests.list_open_reconnect_requests_for_child(
+                child_user_id
+            )
             if self._reconnect_requests is not None
             else []
         )
@@ -2040,8 +2196,10 @@ class OnboardingService:
             await self._reconnect_requests.complete_verified_reconnect(child_user_id)
             for request in open_requests:
                 await self._record_reconnect_event(
-                    "reconnect.verified", child_id=child_user_id,
-                    request_id=str(request["id"]), outcome="completed",
+                    "reconnect.verified",
+                    child_id=child_user_id,
+                    request_id=str(request["id"]),
+                    outcome="completed",
                 )
         else:
             now_utc = datetime.now(timezone.utc)
@@ -2051,19 +2209,29 @@ class OnboardingService:
                     child_user_id=child_user_id,
                     now=now_utc,
                 )
-            if conn.ref.provider in ("baileys", "waha") and self._reconnect_requests is not None:
-                await self._reconnect_requests.mark_verified_child_connection(child_user_id)
+            if (
+                conn.ref.provider in ("baileys", "waha")
+                and self._reconnect_requests is not None
+            ):
+                await self._reconnect_requests.mark_verified_child_connection(
+                    child_user_id
+                )
         child = await self._user_repo.get_by_phone(normalized_child_phone)
         child_name = child[2] if child and child[2] else normalized_child_phone
         guardian_ids = (
             [str(request["guardian_user_id"]) for request in open_requests]
             if open_requests
-            else [pl.guardian_user_id for pl in pending_links] or ([link.guardian_user_id] if link else [])
+            else [pl.guardian_user_id for pl in pending_links]
+            or ([link.guardian_user_id] if link else [])
         )
         for guardian_id in dict.fromkeys(guardian_ids):
-            if open_requests and await self._guardian_child_links.get_active_for_pair(
-                guardian_user_id=guardian_id, child_user_id=child_user_id
-            ) is None:
+            if (
+                open_requests
+                and await self._guardian_child_links.get_active_for_pair(
+                    guardian_user_id=guardian_id, child_user_id=child_user_id
+                )
+                is None
+            ):
                 continue
             guardian_phone = await self._lookup_phone(guardian_id)
             if guardian_phone is not None:
@@ -2182,7 +2350,10 @@ class OnboardingService:
                 link = await self._pending_for_guardian(parent_ctx.user_id)
                 if link is not None:
                     if link.guardian_authorized_at is None:
-                        await self._bot.send_text(parent_ctx.phone, _guard_authorization_body(self._webhook_base_url))
+                        await self._bot.send_text(
+                            parent_ctx.phone,
+                            _guard_authorization_body(self._webhook_base_url),
+                        )
                         return
                     await self._send_guard_scan_instructions(link, parent_ctx.phone)
                     await self._bot.send_buttons(
@@ -2263,7 +2434,8 @@ class OnboardingService:
                     await self._user_repo.update_onboarding_status(user_id, "active")
                     _logger.info(
                         "onboarding: updated stale status %s → active for %s",
-                        onboarding_status, phone,
+                        onboarding_status,
+                        phone,
                     )
             await self._bot.send_text(
                 phone,
@@ -2344,7 +2516,8 @@ class OnboardingService:
         # PASSKEY_REQUIRED / TIMEOUT / error → fall back to OTP.
         _logger.info(
             "onboarding: QR outcome %s, falling back to OTP for %s",
-            outcome, phone,
+            outcome,
+            phone,
         )
         return await self._fallback_to_otp(user_id, phone, conn_ref, api_token)
 
@@ -2425,7 +2598,8 @@ class OnboardingService:
                     await self._user_repo.update_onboarding_status(user_id, "active")
                     _logger.info(
                         "onboarding: updated stale status %s → active for %s",
-                        onboarding_status, phone,
+                        onboarding_status,
+                        phone,
                     )
             await self._bot.send_text(
                 phone,

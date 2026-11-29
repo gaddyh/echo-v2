@@ -5,7 +5,7 @@ from __future__ import annotations
 __all__ = ["GUARD_DEMO_PAGE_HE"]
 
 
-GUARD_DEMO_PAGE_HE = r'''<!doctype html>
+GUARD_DEMO_PAGE_HE = r"""<!doctype html>
 <html lang="he" dir="rtl">
 <head>
 <meta charset="utf-8">
@@ -61,4 +61,4 @@ async function saveJudgment(){if(!state.liveSnapshotId)return;const response=awa
 async function start(){const startButton=$('start');startButton.disabled=true;startButton.textContent='טוען…';$('load-error').hidden=true;try{const response=await fetch('/api/demo/guard?lang=he');if(!response.ok)throw new Error('fixture request failed');const payload=await response.json();state.scenarios=payload.scenarios||[];state.landingPromises=payload.landing_promises||[];if(!state.scenarios.length)throw new Error('no scenarios');$('intro').hidden=true;$('demo').hidden=false;render();loadSavedRuns()}catch(error){$('load-error').hidden=false;startButton.disabled=false;startButton.textContent='התחלת הדגמה';console.error(error)}}$('start').onclick=start;$('restart').onclick=()=>{stopPlay();state.scenarioIndex=0;state.snapshotIndex=0;render();if(state.liveSnapshots.length)renderLiveSnapshot()};$('previous').onclick=previous;$('next').onclick=next;$('play').onclick=togglePlay;$('run-live').onclick=runLive;$('replay-run').onclick=replaySaved;$('saved-runs').onchange=replaySaved;$('save-judgment').onclick=saveJudgment;window.addEventListener('keydown',event=>{if($('demo').hidden)return;if(event.key==='ArrowLeft'){event.preventDefault();next()}if(event.key==='ArrowRight'){event.preventDefault();previous()}if(event.key===' '&&event.target===document.body){event.preventDefault();togglePlay()}});
 </script>
 </body>
-</html>'''
+</html>"""

@@ -45,7 +45,9 @@ async def connection(session_factory, user_id: str) -> str:
         return value
 
 
-def assessment(child: str, connection_id: str, *, decision: bool | None) -> ExposureAssessment:
+def assessment(
+    child: str, connection_id: str, *, decision: bool | None
+) -> ExposureAssessment:
     return ExposureAssessment(
         significant_exposure=decision,
         category=ExposureCategory.BULLYING if decision else None,
@@ -72,31 +74,46 @@ def assessment(child: str, connection_id: str, *, decision: bool | None) -> Expo
 
 async def test_exposure_json_safe_diagnostics() -> None:
     assert _json_safe({"time": NOW, "items": (NOW,)}) == {
-        "time": NOW.isoformat(), "items": [NOW.isoformat()]
+        "time": NOW.isoformat(),
+        "items": [NOW.isoformat()],
     }
     assert _json_safe("plain") == "plain"
 
 
-async def test_exposure_repository_round_trip_and_queries(session_factory, clean_db) -> None:
+async def test_exposure_repository_round_trip_and_queries(
+    session_factory, clean_db
+) -> None:
     child = await insert_user(session_factory, "+972546610690")
     connection_id = await connection(session_factory, child)
     repository = PostgresGuardExposureAssessmentRepository(session_factory)
 
     saved_id = await repository.save(assessment(child, connection_id, decision=True))
     await repository.save(assessment(child, connection_id, decision=False))
-    await repository.save(replace(assessment(child, connection_id, decision=None), id=str(uuid.uuid4())))
+    await repository.save(
+        replace(assessment(child, connection_id, decision=None), id=str(uuid.uuid4()))
+    )
     loaded = await repository.get(saved_id)
     listed = await repository.list_for_children(
-        child_user_ids=[child], chat_id="class@g.us", decision="yes", limit=10,
+        child_user_ids=[child],
+        chat_id="class@g.us",
+        decision="yes",
+        limit=10,
     )
     counts = await repository.count_for_children(child_user_ids=[child])
     assert await repository.get("00000000-0000-0000-0000-000000000000") is None
     assert await repository.list_for_children(child_user_ids=[], limit=10) == []
-    assert await repository.list_for_children(child_user_ids=[child], decision="no", limit=10)
-    assert await repository.list_for_children(child_user_ids=[child], decision="unknown", limit=10)
+    assert await repository.list_for_children(
+        child_user_ids=[child], decision="no", limit=10
+    )
+    assert await repository.list_for_children(
+        child_user_ids=[child], decision="unknown", limit=10
+    )
     await repository.list_for_children(
-        child_user_ids=[child], before=(NOW, saved_id), limit=10,
-        created_after=NOW.replace(hour=0), created_before=NOW.replace(hour=23),
+        child_user_ids=[child],
+        before=(NOW, saved_id),
+        limit=10,
+        created_after=NOW.replace(hour=0),
+        created_before=NOW.replace(hour=23),
     )
 
     assert loaded is not None and loaded.category is ExposureCategory.BULLYING
@@ -104,12 +121,16 @@ async def test_exposure_repository_round_trip_and_queries(session_factory, clean
     assert counts == {"analyzed": 3, "yes": 1, "no": 1, "unknown": 1}
 
 
-async def test_exposure_delivery_repository_round_trip_and_overlap(session_factory, clean_db) -> None:
+async def test_exposure_delivery_repository_round_trip_and_overlap(
+    session_factory, clean_db
+) -> None:
     child = await insert_user(session_factory, "+972546610692")
     guardian = await insert_user(session_factory, "+972546610693")
     connection_id = await connection(session_factory, child)
     exposure_repo = PostgresGuardExposureAssessmentRepository(session_factory)
-    assessment_id = await exposure_repo.save(assessment(child, connection_id, decision=True))
+    assessment_id = await exposure_repo.save(
+        assessment(child, connection_id, decision=True)
+    )
     repository = PostgresExposureDeliveryRepository(session_factory)
 
     state = ExposureDeliveryState(
@@ -124,7 +145,9 @@ async def test_exposure_delivery_repository_round_trip_and_overlap(session_facto
     assert not await repository.reserve_state(
         replace(state, last_scheduled_evidence_ids=("m1", "m2"))
     )
-    loaded_state = await repository.get_state(guardian_user_id=guardian, child_user_id=child, chat_id="class@g.us")
+    loaded_state = await repository.get_state(
+        guardian_user_id=guardian, child_user_id=child, chat_id="class@g.us"
+    )
     assert loaded_state is not None
     assert loaded_state.last_scheduled_evidence_ids == state.last_scheduled_evidence_ids
     assert loaded_state.last_scheduled_assessment_id == assessment_id
@@ -142,7 +165,9 @@ async def test_exposure_delivery_repository_round_trip_and_overlap(session_facto
         updated_at=NOW,
     )
     await repository.save_outcome(outcome)
-    loaded_outcome = await repository.get_outcome(assessment_id, guardian_user_id=guardian)
+    loaded_outcome = await repository.get_outcome(
+        assessment_id, guardian_user_id=guardian
+    )
     assert loaded_outcome is not None
     assert loaded_outcome.evidence_message_ids == outcome.evidence_message_ids
     assert loaded_outcome.status is outcome.status
@@ -166,7 +191,9 @@ async def test_exposure_delivery_repository_round_trip_and_overlap(session_facto
     assert await repository.list_reconcilable(limit=10) == []
 
 
-async def test_exposure_commit_requires_current_guard_state(session_factory, clean_db) -> None:
+async def test_exposure_commit_requires_current_guard_state(
+    session_factory, clean_db
+) -> None:
     child = await insert_user(session_factory, "+972546610691")
     connection_id = await connection(session_factory, child)
     from sqlalchemy import text
@@ -178,16 +205,25 @@ async def test_exposure_commit_requires_current_guard_state(session_factory, cle
                 "(child_user_id, chat_id, activity_version, last_message_at, connection_id, is_group) "
                 "VALUES (:child, :chat, 1, :at, :connection, true)"
             ),
-            {"child": child, "chat": "class@g.us", "at": NOW, "connection": connection_id},
+            {
+                "child": child,
+                "chat": "class@g.us",
+                "at": NOW,
+                "connection": connection_id,
+            },
         )
         await session.commit()
     repository = PostgresGuardExposureAssessmentRepository(session_factory)
     status, item_id = await repository.commit_if_current(
-        child_user_id=child, chat_id="class@g.us", target_version=1,
+        child_user_id=child,
+        chat_id="class@g.us",
+        target_version=1,
         assessment=assessment(child, connection_id, decision=True),
     )
     stale_status, stale_id = await repository.commit_if_current(
-        child_user_id=child, chat_id="class@g.us", target_version=99,
+        child_user_id=child,
+        chat_id="class@g.us",
+        target_version=99,
         assessment=assessment(child, connection_id, decision=True),
     )
     assert (status, item_id) == ("committed", item_id)

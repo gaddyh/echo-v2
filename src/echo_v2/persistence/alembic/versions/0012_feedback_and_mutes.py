@@ -52,15 +52,35 @@ def upgrade() -> None:
     # 2. waiting_for_me_feedback — correctness signal only.
     op.create_table(
         "waiting_for_me_feedback",
-        sa.Column("id", UUID(as_uuid=False), primary_key=True, server_default=sa.text("gen_random_uuid()")),
-        sa.Column("user_id", UUID(as_uuid=False), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+        sa.Column(
+            "id",
+            UUID(as_uuid=False),
+            primary_key=True,
+            server_default=sa.text("gen_random_uuid()"),
+        ),
+        sa.Column(
+            "user_id",
+            UUID(as_uuid=False),
+            sa.ForeignKey("users.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
         sa.Column("chat_id", sa.Text, nullable=False),
-        sa.Column("result_id", UUID(as_uuid=False), sa.ForeignKey("waiting_for_me_results.id", ondelete="SET NULL"), nullable=True),
+        sa.Column(
+            "result_id",
+            UUID(as_uuid=False),
+            sa.ForeignKey("waiting_for_me_results.id", ondelete="SET NULL"),
+            nullable=True,
+        ),
         sa.Column("target_version", sa.Integer, nullable=True),
         sa.Column("verdict", sa.Text, nullable=False),
         sa.Column("conversation_snapshot", sa.dialects.postgresql.JSONB, nullable=True),
         sa.Column("provider_event_id", sa.Text, nullable=True),
-        sa.Column("created_at", sa.TIMESTAMP(timezone=True), nullable=False, server_default=sa.func.now()),
+        sa.Column(
+            "created_at",
+            sa.TIMESTAMP(timezone=True),
+            nullable=False,
+            server_default=sa.func.now(),
+        ),
         sa.Column("expires_at", sa.TIMESTAMP(timezone=True), nullable=True),
     )
     op.create_index(
@@ -82,15 +102,30 @@ def upgrade() -> None:
     # 3. waiting_for_me_actions — user actions on active items.
     op.create_table(
         "waiting_for_me_actions",
-        sa.Column("id", UUID(as_uuid=False), primary_key=True, server_default=sa.text("gen_random_uuid()")),
-        sa.Column("user_id", UUID(as_uuid=False), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+        sa.Column(
+            "id",
+            UUID(as_uuid=False),
+            primary_key=True,
+            server_default=sa.text("gen_random_uuid()"),
+        ),
+        sa.Column(
+            "user_id",
+            UUID(as_uuid=False),
+            sa.ForeignKey("users.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
         sa.Column("chat_id", sa.Text, nullable=False),
         sa.Column("active_id", sa.Text, nullable=True),
         sa.Column("target_version", sa.Integer, nullable=True),
         sa.Column("action_type", sa.Text, nullable=False),
         sa.Column("action_payload", sa.dialects.postgresql.JSONB, nullable=True),
         sa.Column("provider_event_id", sa.Text, nullable=True),
-        sa.Column("created_at", sa.TIMESTAMP(timezone=True), nullable=False, server_default=sa.func.now()),
+        sa.Column(
+            "created_at",
+            sa.TIMESTAMP(timezone=True),
+            nullable=False,
+            server_default=sa.func.now(),
+        ),
     )
     op.create_index(
         "ix_wfm_actions_user_chat_created",
@@ -111,12 +146,29 @@ def upgrade() -> None:
     # 4. chat_mutes table.
     op.create_table(
         "chat_mutes",
-        sa.Column("user_id", UUID(as_uuid=False), sa.ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
+        sa.Column(
+            "user_id",
+            UUID(as_uuid=False),
+            sa.ForeignKey("users.id", ondelete="CASCADE"),
+            primary_key=True,
+        ),
         sa.Column("chat_id", sa.Text, primary_key=True),
         sa.Column("muted_until", sa.TIMESTAMP(timezone=True), nullable=True),
-        sa.Column("permanent", sa.Boolean, nullable=False, server_default=sa.text("false")),
-        sa.Column("created_at", sa.TIMESTAMP(timezone=True), nullable=False, server_default=sa.func.now()),
-        sa.Column("updated_at", sa.TIMESTAMP(timezone=True), nullable=False, server_default=sa.func.now()),
+        sa.Column(
+            "permanent", sa.Boolean, nullable=False, server_default=sa.text("false")
+        ),
+        sa.Column(
+            "created_at",
+            sa.TIMESTAMP(timezone=True),
+            nullable=False,
+            server_default=sa.func.now(),
+        ),
+        sa.Column(
+            "updated_at",
+            sa.TIMESTAMP(timezone=True),
+            nullable=False,
+            server_default=sa.func.now(),
+        ),
         sa.CheckConstraint(
             "(permanent = true AND muted_until IS NULL) "
             "OR (permanent = false AND muted_until IS NOT NULL)",
@@ -129,11 +181,19 @@ def downgrade() -> None:
     op.drop_table("chat_mutes")
     op.drop_constraint("wfm_action_type_check", "waiting_for_me_actions", type_="check")
     op.drop_constraint("uq_wfm_actions_event", "waiting_for_me_actions", type_="unique")
-    op.drop_index("ix_wfm_actions_user_chat_created", table_name="waiting_for_me_actions")
+    op.drop_index(
+        "ix_wfm_actions_user_chat_created", table_name="waiting_for_me_actions"
+    )
     op.drop_table("waiting_for_me_actions")
-    op.drop_constraint("wfm_feedback_verdict_check", "waiting_for_me_feedback", type_="check")
-    op.drop_constraint("uq_wfm_feedback_event", "waiting_for_me_feedback", type_="unique")
-    op.drop_index("ix_wfm_feedback_user_chat_created", table_name="waiting_for_me_feedback")
+    op.drop_constraint(
+        "wfm_feedback_verdict_check", "waiting_for_me_feedback", type_="check"
+    )
+    op.drop_constraint(
+        "uq_wfm_feedback_event", "waiting_for_me_feedback", type_="unique"
+    )
+    op.drop_index(
+        "ix_wfm_feedback_user_chat_created", table_name="waiting_for_me_feedback"
+    )
     op.drop_table("waiting_for_me_feedback")
     op.drop_column("waiting_for_me_active", "snoozed_until")
     op.drop_column("waiting_for_me_active", "acknowledged_at")
