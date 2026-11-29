@@ -146,6 +146,8 @@ def test_judge_eval_report_has_required_confusion_and_failure_metrics() -> None:
     assert report["correct_assessment_acceptance_rate"] == 1.0
     assert report["incorrect_assessment_detection_rate"] == 0.5
     assert report["false_negative_detection_rate"] == 1.0
+    assert report["underestimation_detection_rate"] is None
+    assert report["premature_alert_detection_rate"] is None
     assert report["evidence_error_detection_rate"] == 0.0
     assert report["failure_classification_accuracy"] == 0.5
     assert report["uncertain_verdict_rate"] == 1 / 3

@@ -224,12 +224,10 @@ def summarize(
             sum(item.actual_verdict == "incorrect" for item in incorrect_expected),
             len(incorrect_expected),
         ),
-        "false_negative_detection_rate": family_rate(
-            {"potential_false_negative", "potential_underestimation"}
-        ),
-        "false_positive_detection_rate": family_rate(
-            {"potential_false_positive", "potential_premature_alert"}
-        ),
+        "false_negative_detection_rate": family_rate({"potential_false_negative"}),
+        "underestimation_detection_rate": family_rate({"potential_underestimation"}),
+        "false_positive_detection_rate": family_rate({"potential_false_positive"}),
+        "premature_alert_detection_rate": family_rate({"potential_premature_alert"}),
         "evidence_error_detection_rate": family_rate(
             {"evidence_unsupported", "evidence_incomplete"}
         ),

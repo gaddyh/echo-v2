@@ -94,6 +94,12 @@ def test_constructor_rejects_invalid_provider_and_limits() -> None:
         GuardJudge(
             guard_type="security", client=client, model="m", reasoning_effort="max"
         )
+    judge = GuardJudge(guard_type="security", client=client, model="gpt-test")
+    assert judge.model == "gpt-test"
+    assert judge.provider == "openai"
+    assert judge.prompt_version == SECURITY_JUDGE_PROMPT_VERSION
+    assert judge.max_retries == 1
+    assert judge.timeout_seconds == 60.0
 
 
 def test_result_contract_enforces_verdict_score_and_correction() -> None:
@@ -117,6 +123,36 @@ def test_result_contract_enforces_verdict_score_and_correction() -> None:
         )
     with pytest.raises(ValidationError, match="must include a failure category"):
         security_result(failure_categories=[])
+    with pytest.raises(ValidationError, match="cannot include failure categories"):
+        security_result(
+            verdict="correct",
+            score=1.0,
+            failure_categories=["potential_false_negative"],
+            expected_correction=None,
+        )
+    with pytest.raises(ValidationError, match="cannot include failure categories"):
+        ExposureJudgeOutput(
+            verdict="correct",
+            score=1.0,
+            failure_categories=["category_misclassified"],
+            explanation="incorrect schema",
+            expected_correction=None,
+            evidence_message_ids=[],
+        )
+    with pytest.raises(ValidationError, match="must include a failure category"):
+        ExposureJudgeOutput(
+            verdict="incorrect",
+            score=0.0,
+            failure_categories=[],
+            explanation="missing category",
+            expected_correction={
+                "decision": True,
+                "category": "violence",
+                "child_role": None,
+                "evidence_message_ids": [],
+            },
+            evidence_message_ids=[],
+        )
     with pytest.raises(ValidationError):
         ExposureJudgeOutput(
             verdict="incorrect",

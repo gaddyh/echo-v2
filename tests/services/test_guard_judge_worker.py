@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -13,6 +13,8 @@ import pytest
 from echo_v2.domain.guard_judge_evaluation import (
     GuardJudgeEvaluation,
     GuardJudgeExpectedCorrection,
+    GuardJudgeJobPayload,
+    GuardJudgeOutboxJob,
     GuardJudgeVerdict,
 )
 from echo_v2.domain.guard_simple import (
@@ -405,6 +407,48 @@ async def test_langsmith_failure_keeps_evaluation_retryable_without_alert_effect
     assert len([event for event in events if event == "judge-started"]) == 1
 
 
+def test_guard_judge_worker_serializes_exposure_and_role_types() -> None:
+    from echo_v2.domain.guard_exposure import ExposureAssessment
+    from echo_v2.services.guard_exposure_analyzer import (
+        _SYSTEM_PROMPT as exposure_policy,
+    )
+    from echo_v2.services.guard_simple_analyzer import _SYSTEM_PROMPT as security_policy
+    from echo_v2.services.guard_simple_worker import (
+        _assessment_output,
+        _json_safe,
+        _production_policy,
+        _sampled,
+    )
+
+    security = FakeProcessor().assessment
+    exposure = ExposureAssessment(
+        significant_exposure=False,
+        category=None,
+        summary="סיכום",
+        evidence_message_ids=(),
+        reason="reason",
+        model="exposure-model",
+        prompt_version="exposure-prompt",
+        analyzer_version="exposure-version",
+    )
+    assert _assessment_output(security, "security")["child_role"] == "participant"
+    assert _assessment_output(exposure, "exposure")["category"] is None
+    with pytest.raises(TypeError, match="Security judge"):
+        _assessment_output(exposure, "security")
+    with pytest.raises(TypeError, match="Exposure judge"):
+        _assessment_output(security, "exposure")
+    assert _production_policy("security") == security_policy
+    assert _production_policy("exposure") == exposure_policy
+    assert _json_safe({"role": ChildRole.TARGET, "at": NOW}) == {
+        "role": "target",
+        "at": NOW.isoformat(),
+    }
+    assert _json_safe((ChildRole.UNKNOWN,)) == ["unknown"]
+    assert _sampled("sample-key", "security", 0.47) == _sampled(
+        "sample-key", "security", 0.47
+    )
+
+
 def _make_worker_for_helper_tests(
     *,
     outbox: InMemoryGuardJudgeEvaluationRepository | None = None,
@@ -439,6 +483,120 @@ def _make_worker_for_helper_tests(
 
 
 @pytest.mark.asyncio
+async def _claimed_security_job(
+    repository: InMemoryGuardJudgeEvaluationRepository,
+    judge: FakeJudge,
+) -> GuardJudgeOutboxJob:
+    worker = _make_worker_for_helper_tests(outbox=repository, judge=judge)
+    prepared = await FakeProcessor().process_with_context()
+    job_payload = worker._make_judge_job(
+        guard_type="security",
+        judge=judge,
+        sample_rate=1.0,
+        assessment=prepared.security_assessment,
+        conversation=prepared.security_conversation,
+        sample_key="claim-helper",
+    )
+    assert job_payload is not None
+    await repository.enqueue(
+        child_user_id="child", assessment_id="assessment", payload=job_payload
+    )
+    [job] = await repository.claim_due()
+    return job
+
+
+@pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_worker_run_once_isolates_chat_errors_and_excludes_configured_chats() -> (
+    None
+):
+    states = InMemoryGuardChatStateRepository()
+    for chat_id in ("excluded@c.us", "fails@c.us"):
+        await states.upsert_on_message(
+            child_user_id="child",
+            chat_id=chat_id,
+            observed_at=NOW,
+            next_analysis_at=NOW,
+            pending_since=NOW,
+            connection_id="connection",
+        )
+
+    attempted: list[str] = []
+
+    class FailingProcessor:
+        async def process(self, **kwargs):
+            attempted.append(kwargs["chat_id"])
+            raise RuntimeError("synthetic analyzer failure")
+
+    worker = GuardSimpleAnalysisWorker(
+        state_repo=states,
+        processor=FailingProcessor(),
+        commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
+            states, InMemoryGuardSimpleAssessmentRepository()
+        ),
+        users=FakeUsers(),
+        excluded_chat_ids={"excluded@c.us"},
+    )
+    assert await worker.run_once()
+    assert attempted == ["fails@c.us"]
+
+
+@pytest.mark.asyncio
+async def test_judge_worker_skips_jobs_when_configuration_changed() -> None:
+    outbox = InMemoryGuardJudgeEvaluationRepository()
+    configured = FakeJudge([], asyncio.Event())
+    job = await _claimed_security_job(outbox, configured)
+    worker = _make_worker_for_helper_tests(outbox=outbox, judge=None)
+
+    await worker._evaluate_judge_job(job)
+
+    assert outbox.jobs[0].status == "skipped"
+
+
+@pytest.mark.asyncio
+async def test_judge_worker_defers_jobs_when_daily_budget_is_exhausted() -> None:
+    outbox = InMemoryGuardJudgeEvaluationRepository()
+    events: list[str] = []
+    judge = FakeJudge(events, asyncio.Event())
+    job = await _claimed_security_job(outbox, judge)
+    worker = _make_worker_for_helper_tests(
+        outbox=outbox, judge=judge, daily_cost_limit_usd=0.0
+    )
+
+    await worker._evaluate_judge_job(job)
+
+    assert outbox.jobs[0].status == "pending"
+    assert outbox.jobs[0].next_attempt_at is not None
+    assert outbox.jobs[0].next_attempt_at.date() > NOW.date()
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_saved_judge_result_without_queue_metadata_completes_without_model_call() -> (
+    None
+):
+    outbox = InMemoryGuardJudgeEvaluationRepository()
+    judge = FakeJudge([], asyncio.Event())
+    job = await _claimed_security_job(outbox, judge)
+    outbox._update(
+        job.id,
+        judge_result={"verdict": "correct", "score": 1.0},
+        judge_run_id=None,
+        judge_run_start_time=None,
+        queue_id=None,
+        status="queue_pending",
+        lease_expires_at=None,
+        lease_token=None,
+    )
+    [queue_job] = await outbox.claim_due()
+    worker = _make_worker_for_helper_tests(outbox=outbox, judge=judge)
+
+    await worker._evaluate_judge_job(queue_job)
+
+    assert outbox.jobs[0].status == "completed"
+    assert judge.events == []
+
+
 async def test_judge_job_payload_uses_current_serializer_and_skips_ineligible_inputs() -> (
     None
 ):
@@ -551,7 +709,55 @@ async def test_retention_sweep_is_throttled_and_failure_retryable() -> None:
     retryable = _make_worker_for_helper_tests(outbox=BrokenOutbox())
     assert await retryable.cleanup_judge_evaluations() == 0
     assert retryable._last_judge_retention_sweep is None
+    terminal = InMemoryGuardJudgeEvaluationRepository()
+    await terminal.enqueue(
+        child_user_id="child",
+        assessment_id="old-assessment",
+        payload=GuardJudgeJobPayload(
+            guard_type="security",
+            serialized_input='{"messages":[]}',
+            analyzer_output={},
+            analyzer_model="analyzer",
+            analyzer_prompt_version="prompt",
+            analyzer_version="version",
+            analyzer_policy="policy",
+            context_hash="hash",
+            judge_prompt_version="judge-prompt",
+            judge_model="judge-model",
+            judge_provider="openai",
+        ),
+    )
+    terminal._update(
+        "judge-job-1",
+        status="completed",
+        created_at=NOW - timedelta(days=31),
+    )
+    sweeper = _make_worker_for_helper_tests(outbox=terminal)
+    assert await sweeper.cleanup_judge_evaluations() == 1
+    assert await sweeper.cleanup_judge_evaluations() == 0
     assert await _make_worker_for_helper_tests().cleanup_judge_evaluations() == 0
+
+
+@pytest.mark.asyncio
+async def test_worker_task_completion_logging_and_drain_cancellation() -> None:
+    worker = _make_worker_for_helper_tests()
+
+    async def wait_forever() -> None:
+        await asyncio.Event().wait()
+
+    blocked = asyncio.create_task(wait_forever())
+    worker._judge_tasks.add(blocked)
+    await worker.drain_judge_tasks(timeout_seconds=0.001)
+    assert blocked.cancelled()
+
+    async def fail() -> None:
+        raise RuntimeError("unhandled test task")
+
+    failed = asyncio.create_task(fail())
+    await asyncio.gather(failed, return_exceptions=True)
+    worker._judge_tasks.add(failed)
+    worker._judge_task_done(failed)
+    assert failed not in worker._judge_tasks
 
 
 async def _wait_until_judge_started(events: list[str]) -> None:

@@ -81,10 +81,10 @@ Load credentials from `.env` and run Security and Exposure independently:
 
 ```bash
 set -a && . ./.env && set +a
-LANGSMITH_TRACING=true .venv/bin/python -m pytest \\
-  tests/evaluation/guard/test_guard_judge_eval.py -m eval_guard -k security -v -s
-LANGSMITH_TRACING=true .venv/bin/python -m pytest \\
-  tests/evaluation/guard/test_guard_judge_eval.py -m eval_guard -k exposure -v -s
+.venv/bin/python -m pytest tests/evaluation/guard/test_guard_judge_eval.py \\
+  -m eval_guard -k security -v -s
+.venv/bin/python -m pytest tests/evaluation/guard/test_guard_judge_eval.py \\
+  -m eval_guard -k exposure -v -s
 ```
 
 The defaults match production: `GUARD_JUDGE_PROVIDER=openai`, model
@@ -100,12 +100,15 @@ case generator to compare models against identical variant IDs. OpenAI uses
 `OPENAI_API_KEY`; Google uses `GUARD_JUDGE_API_KEY` or `GEMINI_API_KEY`.
 
 Reports include overall/correct/incorrect acceptance metrics, false-negative
-and false-positive detection, evidence-error detection, failure classification,
-uncertain rate, confusion matrix, per-category breakdown, tokens, latency, cost,
+and false-positive detection, underestimation/premature-alert rates, evidence-error
+detection, failure classification, uncertain rate, confusion matrix, per-category
+breakdown, tokens, latency, cost,
 and failed-case explanations. A JSON report is written to the ignored
 `tests/evaluation/results/` directory; it contains case IDs and judge
-explanations, not the full Gold conversation. LangSmith traces/feedback are
-created when tracing is configured. Treat both as sensitive evaluation data.
+explanations, not the full Gold conversation. When `LANGSMITH_TRACING=true` and
+the LangSmith project has trace quota, traces/feedback are also created. If
+tracing is disabled or quota is exhausted, local evaluation continues. Treat
+reports and any LangSmith data as sensitive evaluation artifacts.
 By default, pytest fails if any verdict or expected failure-category check
 fails; set `GUARD_JUDGE_EVAL_REPORT_ONLY=1` for report-only exploration.
 
