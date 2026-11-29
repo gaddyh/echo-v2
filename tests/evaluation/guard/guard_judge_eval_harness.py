@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from langsmith.utils import LangSmithError
 
@@ -283,52 +285,63 @@ async def run_real_judge_evaluation(
     reasoning_effort: str | None,
     session_id: str | None = None,
 ) -> dict[str, Any]:
-    observations: list[JudgeEvalObservation] = []
-    for case in cases:
-        result: GuardJudgeEvaluation | None = None
-        error: str | None = None
-        try:
-            result = await judge.evaluate(
-                serialized_input=case.serialized_input,
-                analyzer_output=case.analyzer_output,
-                assessment_id=f"judge-eval-{len(observations) + 1}",
-                analyzer_model="gold-eval-variant",
-                analyzer_prompt_version=case.analyzer_prompt_version,
-                analyzer_version=case.analyzer_version,
-                analyzer_policy=case.analyzer_policy,
-                policy_version=case.analyzer_prompt_version,
-                context_hash=case.context_hash,
-                session_id=session_id,
-            )
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-            _logger.exception(
-                "real Guard judge eval call failed case=%s", case.case_key
-            )
+    concurrency = int(os.environ.get("GUARD_JUDGE_EVAL_CONCURRENCY", "4"))
+    if not 1 <= concurrency <= 16:
+        raise ValueError("GUARD_JUDGE_EVAL_CONCURRENCY must be between 1 and 16")
+    semaphore = asyncio.Semaphore(concurrency)
+    completed = 0
 
-        feedback_error: str | None = None
-        if result is not None and result.run_id:
+    async def evaluate_one(case: JudgeEvalCase) -> JudgeEvalObservation:
+        nonlocal completed
+        async with semaphore:
+            result: GuardJudgeEvaluation | None = None
+            error: str | None = None
             try:
-                verdict_score = float(result.verdict.value == case.expected_verdict)
-                await asyncio.to_thread(
-                    tracing_client.create_feedback,
-                    run_id=result.run_id,
-                    key=f"guard_{case.guard_type}_judge_eval_accuracy",
-                    score=verdict_score,
-                    comment=(
-                        f"case={case.case_id}; variant={case.variant}; "
-                        f"expected={case.expected_verdict}; actual={result.verdict.value}"
-                    ),
+                result = await judge.evaluate(
+                    serialized_input=case.serialized_input,
+                    analyzer_output=case.analyzer_output,
+                    assessment_id=f"judge-eval-{uuid4()}",
+                    analyzer_model="gold-eval-variant",
+                    analyzer_prompt_version=case.analyzer_prompt_version,
+                    analyzer_version=case.analyzer_version,
+                    analyzer_policy=case.analyzer_policy,
+                    policy_version=case.analyzer_prompt_version,
+                    context_hash=case.context_hash,
                     session_id=session_id,
                 )
-            except LangSmithError as exc:
-                feedback_error = f"{type(exc).__name__}: {exc}"
-                _logger.warning(
-                    "LangSmith evaluation feedback failed: %s", type(exc).__name__
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+                _logger.exception(
+                    "real Guard judge eval call failed case=%s", case.case_key
                 )
 
-        observations.append(
-            JudgeEvalObservation(
+            feedback_error: str | None = None
+            if result is not None and result.run_id:
+                try:
+                    verdict_score = float(result.verdict.value == case.expected_verdict)
+                    await asyncio.to_thread(
+                        tracing_client.create_feedback,
+                        run_id=result.run_id,
+                        key=f"guard_{case.guard_type}_judge_eval_accuracy",
+                        score=verdict_score,
+                        comment=(
+                            f"case={case.case_id}; variant={case.variant}; "
+                            f"expected={case.expected_verdict}; actual={result.verdict.value}"
+                        ),
+                        session_id=session_id,
+                    )
+                except LangSmithError as exc:
+                    feedback_error = f"{type(exc).__name__}: {exc}"
+                    _logger.warning(
+                        "LangSmith evaluation feedback failed: %s", type(exc).__name__
+                    )
+
+            completed += 1
+            if completed % 10 == 0 or completed == len(cases):
+                print(
+                    f"Guard judge eval progress: {completed}/{len(cases)}", flush=True
+                )
+            return JudgeEvalObservation(
                 case=case,
                 actual_verdict=result.verdict.value if result else "error",
                 actual_failure_categories=(result.failure_categories if result else ()),
@@ -343,7 +356,8 @@ async def run_real_judge_evaluation(
                 error=error,
                 feedback_error=feedback_error,
             )
-        )
+
+    observations = list(await asyncio.gather(*(evaluate_one(case) for case in cases)))
 
     report = summarize(
         cases,

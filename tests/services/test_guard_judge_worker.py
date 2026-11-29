@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -401,6 +403,155 @@ async def test_langsmith_failure_keeps_evaluation_retryable_without_alert_effect
     assert outbox.jobs[0].judge_result is not None
     assert outbox.jobs[0].status == "queue_pending"
     assert len([event for event in events if event == "judge-started"]) == 1
+
+
+def _make_worker_for_helper_tests(
+    *,
+    outbox: InMemoryGuardJudgeEvaluationRepository | None = None,
+    judge: FakeJudge | None = None,
+    pipeline_events=None,
+    daily_cost_limit_usd: float | None = 10.0,
+    security_sample_rate: float = 1.0,
+    judge_job_lease_seconds: int = 300,
+    judge_retention_days: int = 30,
+) -> GuardSimpleAnalysisWorker:
+    states = InMemoryGuardChatStateRepository()
+    repository = outbox or InMemoryGuardJudgeEvaluationRepository()
+    return GuardSimpleAnalysisWorker(
+        state_repo=states,
+        processor=FakeProcessor(),
+        commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
+            states,
+            InMemoryGuardSimpleAssessmentRepository(),
+            InMemoryParentAttentionDeliveryOutcomeRepository(),
+            judge_evaluations=repository,
+        ),
+        users=FakeUsers(),
+        delivery=FakeDelivery([]),
+        security_judge=judge,
+        judge_evaluations=repository,
+        pipeline_events=pipeline_events,
+        daily_cost_limit_usd=daily_cost_limit_usd,
+        security_judge_sample_rate=security_sample_rate,
+        judge_job_lease_seconds=judge_job_lease_seconds,
+        judge_retention_days=judge_retention_days,
+    )
+
+
+@pytest.mark.asyncio
+async def test_judge_job_payload_uses_current_serializer_and_skips_ineligible_inputs() -> (
+    None
+):
+    from echo_v2.services.guard_conversation_payload import serialize_production_input
+    from echo_v2.services.guard_simple_worker import _sampled
+
+    processor = FakeProcessor()
+    prepared = await processor.process_with_context()
+    outbox = InMemoryGuardJudgeEvaluationRepository()
+    worker = _make_worker_for_helper_tests(
+        outbox=outbox, judge=FakeJudge([], asyncio.Event())
+    )
+    valid = worker._make_judge_job(
+        guard_type="security",
+        judge=worker._security_judge,
+        sample_rate=1.0,
+        assessment=prepared.security_assessment,
+        conversation=prepared.security_conversation,
+        sample_key="sample",
+    )
+    assert valid is not None
+    assert valid.serialized_input == serialize_production_input(
+        prepared.security_conversation, guard_type="security"
+    )
+    assert valid.analyzer_output["model"] == "production-model"
+    assert (
+        worker._make_judge_job(
+            guard_type="security",
+            judge=None,
+            sample_rate=1.0,
+            assessment=prepared.security_assessment,
+            conversation=prepared.security_conversation,
+            sample_key="sample",
+        )
+        is None
+    )
+    assert (
+        worker._make_judge_job(
+            guard_type="security",
+            judge=worker._security_judge,
+            sample_rate=0.0,
+            assessment=prepared.security_assessment,
+            conversation=prepared.security_conversation,
+            sample_key="sample",
+        )
+        is None
+    )
+    assert (
+        worker._make_judge_job(
+            guard_type="security",
+            judge=worker._security_judge,
+            sample_rate=1.0,
+            assessment=replace(
+                prepared.security_assessment, diagnostics={"llm_skipped": True}
+            ),
+            conversation=prepared.security_conversation,
+            sample_key="sample",
+        )
+        is None
+    )
+    assert not _sampled("sample", "security", 0.0)
+    assert _sampled("sample", "security", 1.0)
+
+
+@pytest.mark.asyncio
+async def test_worker_configuration_and_telemetry_fail_closed() -> None:
+    from echo_v2.services.guard_simple_worker import _sampled
+
+    processor = FakeProcessor()
+    states = InMemoryGuardChatStateRepository()
+    commit = InMemoryGuardSimpleAssessmentCommitRepository(
+        states, InMemoryGuardSimpleAssessmentRepository()
+    )
+    for kwargs, message in (
+        ({"security_judge_sample_rate": 1.1}, "sample rates"),
+        ({"daily_cost_limit_usd": -1}, "daily_cost_limit_usd"),
+        ({"judge_job_lease_seconds": 0}, "lease"),
+        ({"judge_retention_days": 0}, "retention"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            GuardSimpleAnalysisWorker(
+                state_repo=states,
+                processor=processor,
+                commit_repo=commit,
+                users=FakeUsers(),
+                **kwargs,
+            )
+
+    class FailingEvents:
+        async def record(self, event):
+            raise RuntimeError("telemetry storage unavailable")
+
+    worker = _make_worker_for_helper_tests(pipeline_events=FailingEvents())
+    await worker._record_event(SimpleNamespace(event_name="guard.judge.test"))
+    assert not _sampled("x", "security", -1.0)
+
+
+@pytest.mark.asyncio
+async def test_retention_sweep_is_throttled_and_failure_retryable() -> None:
+    outbox = InMemoryGuardJudgeEvaluationRepository()
+    worker = _make_worker_for_helper_tests(outbox=outbox)
+    assert await worker.cleanup_judge_evaluations() == 0
+    assert worker._last_judge_retention_sweep is not None
+    assert await worker.cleanup_judge_evaluations() == 0
+
+    class BrokenOutbox(InMemoryGuardJudgeEvaluationRepository):
+        async def cleanup_terminal_before(self, **kwargs):
+            raise RuntimeError("cleanup unavailable")
+
+    retryable = _make_worker_for_helper_tests(outbox=BrokenOutbox())
+    assert await retryable.cleanup_judge_evaluations() == 0
+    assert retryable._last_judge_retention_sweep is None
+    assert await _make_worker_for_helper_tests().cleanup_judge_evaluations() == 0
 
 
 async def _wait_until_judge_started(events: list[str]) -> None:

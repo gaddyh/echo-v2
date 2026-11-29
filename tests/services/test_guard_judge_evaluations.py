@@ -71,6 +71,54 @@ async def test_inmemory_outbox_lease_fences_stale_worker_and_retries() -> None:
     assert repository.jobs[0].status == "failed"
 
 
+async def test_inmemory_outbox_can_skip_budget_and_save_result() -> None:
+    repository = InMemoryGuardJudgeEvaluationRepository()
+    await repository.enqueue(
+        child_user_id="child",
+        assessment_id="assessment",
+        payload=job_payload("assessment"),
+    )
+    [job] = await repository.claim_due()
+    assert await repository.reserve_daily_budget(
+        job, daily_limit_usd=None, reservation_usd=1.0
+    )
+    assert repository.jobs[0].reserved_cost_usd is None
+    assert await repository.save_judgment(
+        job.id,
+        lease_token=job.lease_token or "",
+        result={"verdict": "correct", "score": 1.0},
+        judge_model="judge-model",
+        judge_provider="openai",
+        judge_run_id="run-id",
+        judge_run_start_time=datetime.now(timezone.utc).isoformat(),
+        latency_ms=10,
+        prompt_tokens=10,
+        completion_tokens=5,
+        total_tokens=15,
+        estimated_cost_usd=0.001,
+        price_version="prices-v1",
+        queue_id=None,
+    )
+    assert repository.jobs[0].status == "completed"
+    assert not await repository.mark_completed(
+        job.id, lease_token=job.lease_token or ""
+    )
+    assert await repository.claim_due(limit=0) == []
+
+
+async def test_inmemory_outbox_can_skip_with_owned_lease() -> None:
+    repository = InMemoryGuardJudgeEvaluationRepository()
+    await repository.enqueue(
+        child_user_id="child",
+        assessment_id="assessment",
+        payload=job_payload("assessment"),
+    )
+    [job] = await repository.claim_due()
+    assert await repository.skip(job, reason="disabled")
+    assert repository.jobs[0].status == "skipped"
+    assert not await repository.skip(job, reason="stale")
+
+
 async def test_inmemory_outbox_daily_budget_reservations_are_atomic() -> None:
     repository = InMemoryGuardJudgeEvaluationRepository()
     await repository.enqueue(

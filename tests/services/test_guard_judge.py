@@ -189,6 +189,7 @@ async def test_security_judge_receives_exact_input_and_complete_analyzer_output(
     sent = json.loads(call["messages"][1]["content"])
     assert call["model"] == "gpt-test"
     assert call["reasoning_effort"] == "high"
+    assert call["max_completion_tokens"] == 4096
     assert sent["production_analyzer_input"] == actual_input
     assert sent["production_analyzer_output"] == analyzer_output
     assert sent["production_analyzer_policy"] == "production security policy"
@@ -248,6 +249,18 @@ async def test_exposure_judge_receives_exact_exposure_input_and_output() -> None
     assert result.verdict is GuardJudgeVerdict.CORRECT
 
 
+def test_guard_judge_estimates_reserved_call_cost() -> None:
+    judge = GuardJudge(
+        guard_type="security", client=MagicMock(), model="gpt-5.4", max_retries=1
+    )
+    estimated = judge.estimate_max_call_cost(
+        serialized_input='{"messages":[{"id":"m1","text":"concern"}]}',
+        analyzer_output={"parent_should_know": True, "evidence_message_ids": ["m1"]},
+        analyzer_policy="production policy",
+    )
+    assert estimated > 0
+
+
 @pytest.mark.asyncio
 async def test_google_provider_receives_model_and_reasoning_effort() -> None:
     from google.genai import types
@@ -294,6 +307,7 @@ async def test_google_provider_receives_model_and_reasoning_effort() -> None:
 
     kwargs = client.aio.models.generate_content.await_args.kwargs
     assert kwargs["model"] == "gemini-test"
+    assert kwargs["config"].max_output_tokens == 4096
     assert kwargs["config"].thinking_config.thinking_level == types.ThinkingLevel.HIGH
     assert result.provider == "google"
 

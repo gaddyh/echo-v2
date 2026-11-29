@@ -211,6 +211,31 @@ async def test_daily_budget_reservations_are_atomic_across_workers(
     assert row.next_attempt_at.date() > datetime.now(timezone.utc).date()
 
 
+async def test_daily_budget_unlimited_and_same_job_reservation_are_idempotent(
+    session_factory, clean_db
+) -> None:
+    child_id = await insert_user(session_factory)
+    async with session_factory() as session:
+        await enqueue_guard_judge_job(
+            session,
+            child_user_id=child_id,
+            assessment_id=str(uuid4()),
+            payload=payload(),
+        )
+        await session.commit()
+    repository = PostgresGuardJudgeEvaluationRepository(session_factory)
+    [job] = await repository.claim_due()
+    assert await repository.reserve_daily_budget(
+        job, daily_limit_usd=None, reservation_usd=0.25
+    )
+    assert await repository.reserve_daily_budget(
+        job, daily_limit_usd=1.0, reservation_usd=0.25
+    )
+    assert await repository.reserve_daily_budget(
+        job, daily_limit_usd=1.0, reservation_usd=0.25
+    )
+
+
 async def test_expired_lease_fences_stale_judge_result(
     session_factory, clean_db
 ) -> None:
@@ -279,6 +304,75 @@ async def test_expired_lease_fences_stale_judge_result(
         )
         model, run_id = result.one()
     assert (model, run_id) == ("current-model", "current-run")
+
+
+async def test_all_persistence_transitions_reject_expired_lease_owner(
+    session_factory, clean_db
+) -> None:
+    child_id = await insert_user(session_factory)
+    async with session_factory() as session:
+        await enqueue_guard_judge_job(
+            session,
+            child_user_id=child_id,
+            assessment_id=str(uuid4()),
+            payload=payload(),
+        )
+        await session.commit()
+    repository = PostgresGuardJudgeEvaluationRepository(session_factory)
+    [stale] = await repository.claim_due(lease_seconds=1)
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "UPDATE guard_judge_evaluations "
+                "SET lease_expires_at = now() - interval '1 second' WHERE id = :id"
+            ),
+            {"id": stale.id},
+        )
+        await session.commit()
+    assert not await repository.reserve_daily_budget(
+        stale, daily_limit_usd=1.0, reservation_usd=0.1
+    )
+    assert not await repository.defer_for_budget(stale)
+    assert not await repository.skip(stale, reason="stale")
+    assert not await repository.mark_completed(
+        stale.id, lease_token=stale.lease_token or ""
+    )
+    assert not await repository.retry_or_fail(
+        stale, error="stale", max_attempts=2, backoff_seconds=0
+    )
+    assert not await repository.save_judgment(
+        stale.id,
+        lease_token=stale.lease_token or "",
+        result={"verdict": "correct", "score": 1.0},
+        judge_model="judge-model",
+        judge_provider="openai",
+        judge_run_id="stale-run",
+        judge_run_start_time="2026-11-29T12:00:00+00:00",
+        latency_ms=1,
+        prompt_tokens=None,
+        completion_tokens=None,
+        total_tokens=None,
+        estimated_cost_usd=None,
+        price_version=None,
+        queue_id=None,
+    )
+    [current] = await repository.claim_due()
+    assert await repository.save_judgment(
+        current.id,
+        lease_token=current.lease_token or "",
+        result={"verdict": "correct", "score": 1.0},
+        judge_model="judge-model",
+        judge_provider="openai",
+        judge_run_id="current-run",
+        judge_run_start_time="2026-11-29T12:00:00+00:00",
+        latency_ms=1,
+        prompt_tokens=None,
+        completion_tokens=None,
+        total_tokens=None,
+        estimated_cost_usd=None,
+        price_version=None,
+        queue_id=None,
+    )
 
 
 async def test_retention_deletes_only_expired_terminal_rows(

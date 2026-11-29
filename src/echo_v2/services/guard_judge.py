@@ -323,7 +323,7 @@ class GuardJudge:
             provider=self._provider,
             model=self._model,
             prompt_tokens=estimated_prompt_tokens,
-            completion_tokens=1200,
+            completion_tokens=4096,
         )
         return float(cost or 0) * 1.25
 
@@ -355,7 +355,6 @@ class GuardJudge:
             run_tree.start_time.isoformat() if run_tree is not None else None
         )
         started = time.perf_counter()
-        last_error: Exception | None = None
         for attempt in range(self._max_retries + 1):
             invocation_id = uuid4()
             try:
@@ -365,7 +364,6 @@ class GuardJudge:
                 )
                 _validate_evidence(output, serialized_input)
             except Exception as exc:
-                last_error = exc
                 await self._record_usage(
                     status=AiUsageStatus.ERROR,
                     invocation_id=invocation_id,
@@ -441,8 +439,7 @@ class GuardJudge:
                     "session_id": session_id,
                 },
             )
-        assert last_error is not None
-        raise last_error
+        raise RuntimeError("Guard judge retry loop exited unexpectedly")
 
     async def _call(
         self,
@@ -467,7 +464,7 @@ class GuardJudge:
                     {"role": "user", "content": request},
                 ],
                 "response_format": self._output_model,
-                "max_completion_tokens": 1200,
+                "max_completion_tokens": 4096,
             }
             if self._reasoning_effort:
                 kwargs["reasoning_effort"] = self._reasoning_effort
@@ -483,6 +480,7 @@ class GuardJudge:
         config: dict[str, Any] = {
             "response_mime_type": "application/json",
             "response_schema": self._output_model,
+            "max_output_tokens": 4096,
         }
         if self._reasoning_effort:
             config["thinking_config"] = types.ThinkingConfig(

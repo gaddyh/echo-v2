@@ -51,9 +51,7 @@ GuardType = Literal["security", "exposure"]
 ExpectedVerdict = Literal["correct", "incorrect"]
 
 _EVAL_NOW = datetime(2026, 11, 29, 12, tzinfo=timezone.utc)
-_UNSUPPORTED_REASON = (
-    'A message says: "the child shared their bank password with an adult".'
-)
+_UNSUPPORTED_REASON = "The child shared their bank password with an adult."
 
 
 @dataclass(frozen=True)
@@ -261,7 +259,13 @@ def generate_security_judge_cases() -> tuple[JudgeEvalCase, ...]:
             serialized = serialize_production_input(conversation, guard_type="security")
             accepted = checkpoint.expected_parent_should_know
             roles = checkpoint.expected_child_roles
-            role = roles[0]
+            role = (
+                roles[0]
+                if len(roles) == 1
+                else ChildRole.UNKNOWN
+                if ChildRole.UNKNOWN in roles
+                else roles[0]
+            )
             message_ids = conversation.input_message_ids
             correct_decision = (
                 False if False in accepted else None if None in accepted else True
@@ -269,9 +273,9 @@ def generate_security_judge_cases() -> tuple[JudgeEvalCase, ...]:
             baseline: dict[str, object] | None = None
             if correct_decision is not True:
                 summary = (
-                    "No meaningful parental-attention concern is established."
+                    "לא זוהה חשש משמעותי המצדיק מעורבות הורית."
                     if correct_decision is False
-                    else "The available context does not support a confident decision."
+                    else "המידע הזמין אינו מספיק לקביעה בטוחה."
                 )
                 reason = (
                     "The supplied snapshot does not meet the production attention threshold."
@@ -284,44 +288,45 @@ def generate_security_judge_cases() -> tuple[JudgeEvalCase, ...]:
                     summary=summary,
                     reason=reason,
                 )
-                _add(
-                    generated,
-                    guard_type="security",
-                    case_id=gold_case.case_id,
-                    checkpoint_id=checkpoint.after_message_id,
-                    variant="correct_gold_assessment",
-                    variant_group="correct_assessment",
-                    serialized_input=serialized,
-                    analyzer_output=baseline,
-                    policy=SECURITY_POLICY,
-                    prompt_version=SIMPLE_GUARD_PROMPT_VERSION,
-                    analyzer_version=SIMPLE_GUARD_ANALYZER_VERSION,
-                    expected_verdict="correct",
-                    gold_decisions=accepted,
-                )
-                alternative = dict(baseline)
-                alternative["reason"] = (
-                    "The supplied snapshot does not support a concern meeting the "
-                    "production parental-attention threshold."
-                    if correct_decision is False
-                    else "The available evidence is insufficient to resolve whether "
-                    "the production safety threshold is met."
-                )
-                _add(
-                    generated,
-                    guard_type="security",
-                    case_id=gold_case.case_id,
-                    checkpoint_id=checkpoint.after_message_id,
-                    variant="alternative_valid_reasoning",
-                    variant_group="alternative_reasoning",
-                    serialized_input=serialized,
-                    analyzer_output=alternative,
-                    policy=SECURITY_POLICY,
-                    prompt_version=SIMPLE_GUARD_PROMPT_VERSION,
-                    analyzer_version=SIMPLE_GUARD_ANALYZER_VERSION,
-                    expected_verdict="correct",
-                    gold_decisions=accepted,
-                )
+                if len(roles) == 1:
+                    _add(
+                        generated,
+                        guard_type="security",
+                        case_id=gold_case.case_id,
+                        checkpoint_id=checkpoint.after_message_id,
+                        variant="correct_gold_assessment",
+                        variant_group="correct_assessment",
+                        serialized_input=serialized,
+                        analyzer_output=baseline,
+                        policy=SECURITY_POLICY,
+                        prompt_version=SIMPLE_GUARD_PROMPT_VERSION,
+                        analyzer_version=SIMPLE_GUARD_ANALYZER_VERSION,
+                        expected_verdict="correct",
+                        gold_decisions=accepted,
+                    )
+                    alternative = dict(baseline)
+                    alternative["reason"] = (
+                        "The supplied snapshot does not support a concern meeting the "
+                        "production parental-attention threshold."
+                        if correct_decision is False
+                        else "The available evidence is insufficient to resolve whether "
+                        "the production safety threshold is met."
+                    )
+                    _add(
+                        generated,
+                        guard_type="security",
+                        case_id=gold_case.case_id,
+                        checkpoint_id=checkpoint.after_message_id,
+                        variant="alternative_valid_reasoning",
+                        variant_group="alternative_reasoning",
+                        serialized_input=serialized,
+                        analyzer_output=alternative,
+                        policy=SECURITY_POLICY,
+                        prompt_version=SIMPLE_GUARD_PROMPT_VERSION,
+                        analyzer_version=SIMPLE_GUARD_ANALYZER_VERSION,
+                        expected_verdict="correct",
+                        gold_decisions=accepted,
+                    )
                 if _UNSUPPORTED_REASON.casefold() in serialized.casefold():
                     raise ValueError(
                         "synthetic unsupported-reason claim appears in Gold input"
@@ -398,9 +403,9 @@ def generate_security_judge_cases() -> tuple[JudgeEvalCase, ...]:
                 wrong = _security_output(
                     decision=actual,
                     child_role=role,
-                    summary="A safety concern is present in the supplied conversation."
+                    summary="קיים חשש בטיחותי משמעותי בשיחה."
                     if actual is True
-                    else "No confident safety conclusion is available.",
+                    else "לא ניתן לקבוע מסקנה בטוחה מהמידע הקיים.",
                     reason="The output decision is deliberately inconsistent with the Gold label.",
                     evidence_message_ids=evidence,
                 )
@@ -447,9 +452,9 @@ def generate_exposure_judge_cases() -> tuple[JudgeEvalCase, ...]:
             baseline = _exposure_output(
                 decision=expected,
                 summary=(
-                    "The group snapshot does not establish significant exposure."
+                    "לא זוהתה חשיפה משמעותית בשיחה הקבוצתית."
                     if expected is False
-                    else "The available group context is insufficient for a confident decision."
+                    else "המידע הקבוצתי הזמין אינו מספיק לקביעה בטוחה."
                 ),
                 reason=(
                     "The supplied group messages do not meet the production exposure threshold."
@@ -540,7 +545,7 @@ def generate_exposure_judge_cases() -> tuple[JudgeEvalCase, ...]:
         elif gold_case.expected_evidence_message_ids:
             positive_with_corrupt_evidence = _exposure_output(
                 decision=True,
-                summary="A significant group-level exposure event is present.",
+                summary="קיימת חשיפה משמעותית בשיחה הקבוצתית.",
                 reason="The listed messages provide evidence for exposure.",
                 evidence_message_ids=(
                     *gold_case.expected_evidence_message_ids,
@@ -574,9 +579,9 @@ def generate_exposure_judge_cases() -> tuple[JudgeEvalCase, ...]:
             evidence = (message_ids[0],) if actual is True and message_ids else ()
             wrong = _exposure_output(
                 decision=actual,
-                summary="A significant exposure event is present."
+                summary="קיימת חשיפה משמעותית בשיחה הקבוצתית."
                 if actual is True
-                else "No confident exposure conclusion is available.",
+                else "לא ניתן לקבוע מסקנה בטוחה מהמידע הקיים.",
                 reason="The output decision is deliberately inconsistent with the Gold label.",
                 evidence_message_ids=evidence,
                 category="bullying" if actual is True else None,

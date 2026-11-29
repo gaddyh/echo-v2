@@ -481,6 +481,8 @@ class InMemoryGuardJudgeEvaluationRepository:
     async def claim_due(
         self, *, limit: int = 20, lease_seconds: int = 300
     ) -> list[GuardJudgeOutboxJob]:
+        if limit <= 0:
+            return []
         claimed = []
         now = datetime.now(timezone.utc)
         for index, job in enumerate(self.jobs):
@@ -531,6 +533,8 @@ class InMemoryGuardJudgeEvaluationRepository:
                 or current.lease_expires_at <= datetime.now(timezone.utc)
             ):
                 return False
+            if daily_limit_usd is None:
+                return True
             if (
                 current.budget_date == current_day
                 and current.reserved_cost_usd is not None

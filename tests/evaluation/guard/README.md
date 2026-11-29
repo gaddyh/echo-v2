@@ -81,10 +81,10 @@ Load credentials from `.env` and run Security and Exposure independently:
 
 ```bash
 set -a && . ./.env && set +a
-.venv/bin/python -m pytest tests/evaluation/guard/test_guard_judge_eval.py \\
-  -m eval_guard -k security -v -s
-.venv/bin/python -m pytest tests/evaluation/guard/test_guard_judge_eval.py \\
-  -m eval_guard -k exposure -v -s
+LANGSMITH_TRACING=true .venv/bin/python -m pytest \\
+  tests/evaluation/guard/test_guard_judge_eval.py -m eval_guard -k security -v -s
+LANGSMITH_TRACING=true .venv/bin/python -m pytest \\
+  tests/evaluation/guard/test_guard_judge_eval.py -m eval_guard -k exposure -v -s
 ```
 
 The defaults match production: `GUARD_JUDGE_PROVIDER=openai`, model
@@ -94,7 +94,8 @@ independently with `GUARD_SECURITY_JUDGE_MODEL`,
 `GUARD_EXPOSURE_JUDGE_REASONING_EFFORT`. Set `GUARD_JUDGE_PROVIDER=google` and
 supported Gemini models to compare providers. For quick model comparisons,
 `GUARD_JUDGE_EVAL_MODEL` and `GUARD_JUDGE_EVAL_REASONING_EFFORT` override the
-per-guard values when those are unset. Re-run both commands with the same Gold
+per-guard values when those are unset. `GUARD_JUDGE_EVAL_CONCURRENCY` defaults
+to 4 concurrent requests (allowed 1–16). Re-run both commands with the same Gold
 case generator to compare models against identical variant IDs. OpenAI uses
 `OPENAI_API_KEY`; Google uses `GUARD_JUDGE_API_KEY` or `GEMINI_API_KEY`.
 
