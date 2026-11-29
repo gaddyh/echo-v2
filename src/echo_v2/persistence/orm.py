@@ -1262,7 +1262,9 @@ class GuardJudgeEvaluationRow(Base):
         TIMESTAMP(timezone=True), nullable=True
     )
     lease_token: Mapped[str | None] = mapped_column(Uuid, nullable=True)
-    reserved_cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True)
+    reserved_cost_usd: Mapped[Decimal | None] = mapped_column(
+        Numeric(12, 6), nullable=True
+    )
     budget_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     judge_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     judge_model: Mapped[str | None] = mapped_column(Text, nullable=True)
