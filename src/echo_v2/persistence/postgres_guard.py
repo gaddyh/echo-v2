@@ -15,11 +15,13 @@ from echo_v2.domain.guard import (
     GuardianChildLink,
     GuardianChildLinkStatus,
 )
+from echo_v2.domain.guard_consent import GuardianConsentRecord
 from echo_v2.persistence.orm import (
     GuardAlertEvaluationRow,
     GuardAnalysisResultRow,
     GuardChatStateRow,
     GuardianChildLinkRow,
+    GuardianConsentRow,
     WhatsAppConnectionRow,
 )
 from echo_v2.services.guard_taxonomy import GuardDecision
@@ -29,6 +31,7 @@ __all__ = [
     "PostgresGuardAnalysisRepository",
     "PostgresGuardChatStateRepository",
     "PostgresGuardianChildLinkRepository",
+    "PostgresGuardianConsentRepository",
 ]
 
 
@@ -272,6 +275,76 @@ class PostgresGuardianChildLinkRepository:
             safety_enabled_at=row.safety_enabled_at,
             created_at=row.created_at,
             updated_at=row.updated_at,
+        )
+
+
+class PostgresGuardianConsentRepository:
+    """Append-only guardian consent audit trail (``guardian_consents``).
+
+    ``record_consent`` is idempotent on ``provider_event_id`` — a provider
+    webhook redelivery of the same button click must not produce a second
+    record. Rows are never updated or deleted by this repository.
+    """
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def record_consent(self, record: GuardianConsentRecord) -> None:
+        async with self._session_factory() as session:
+            stmt = (
+                pg_insert(GuardianConsentRow)
+                .values(
+                    guardian_user_id=record.guardian_user_id,
+                    child_user_id=record.child_user_id,
+                    consented_at=record.consented_at,
+                    privacy_policy_version=record.privacy_policy_version,
+                    privacy_policy_sha256=record.privacy_policy_sha256,
+                    consent_message_version=record.consent_message_version,
+                    consent_message_snapshot=record.consent_message_snapshot,
+                    provider_event_id=record.provider_event_id,
+                )
+                .on_conflict_do_nothing()
+            )
+            await session.execute(stmt)
+            await session.commit()
+
+    async def get_for_pair(
+        self, *, guardian_user_id: str, child_user_id: str
+    ) -> list[GuardianConsentRecord]:
+        async with self._session_factory() as session:
+            stmt = (
+                select(GuardianConsentRow)
+                .where(
+                    GuardianConsentRow.guardian_user_id == guardian_user_id,
+                    GuardianConsentRow.child_user_id == child_user_id,
+                )
+                .order_by(GuardianConsentRow.consented_at)
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            return [self._to_domain(row) for row in rows]
+
+    async def get_by_provider_event_id(
+        self, provider_event_id: str
+    ) -> GuardianConsentRecord | None:
+        async with self._session_factory() as session:
+            stmt = select(GuardianConsentRow).where(
+                GuardianConsentRow.provider_event_id == provider_event_id
+            )
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            return self._to_domain(row) if row else None
+
+    @staticmethod
+    def _to_domain(row: GuardianConsentRow) -> GuardianConsentRecord:
+        return GuardianConsentRecord(
+            id=str(row.id),
+            guardian_user_id=str(row.guardian_user_id),
+            child_user_id=str(row.child_user_id),
+            consented_at=row.consented_at,
+            privacy_policy_version=row.privacy_policy_version,
+            privacy_policy_sha256=row.privacy_policy_sha256,
+            consent_message_version=row.consent_message_version,
+            consent_message_snapshot=row.consent_message_snapshot,
+            provider_event_id=row.provider_event_id,
         )
 
 

@@ -80,6 +80,7 @@ __all__ = [
     "GuardSimpleAssessmentRow",
     "GuardThresholdStateRow",
     "GuardianChildLinkRow",
+    "GuardianConsentRow",
     "IdempotencyOperationRow",
     "MessageRow",
     "OpsMetricRow",
@@ -808,6 +809,44 @@ class GuardReconnectRequestRow(Base):
             "ix_guard_reconnect_requests_open_child_episode",
             "child_user_id",
             "episode_key",
+        ),
+    )
+
+
+# --- guardian_consents ------------------------------------------------------
+
+
+class GuardianConsentRow(Base):
+    """Append-only audit trail of guardian consent acceptances."""
+
+    __tablename__ = "guardian_consents"
+
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    guardian_user_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    child_user_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    consented_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
+    privacy_policy_version: Mapped[str] = mapped_column(Text, nullable=False)
+    privacy_policy_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    consent_message_version: Mapped[str] = mapped_column(Text, nullable=False)
+    consent_message_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
+    provider_event_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_guardian_consents_pair", "guardian_user_id", "child_user_id"),
+        Index(
+            "uq_guardian_consents_provider_event_id",
+            "provider_event_id",
+            unique=True,
+            postgresql_where=text("provider_event_id IS NOT NULL"),
         ),
     )
 

@@ -362,3 +362,36 @@ execution layer (local WAHA REST API). Echo holds no WAHA credentials.
   explicitly re-requests while the event path delivers; orphaned sessions
   from permanently failed creates are not garbage-collected (the user's
   next attempt reuses the same session name and enqueues a fresh command).
+
+## Guardian consent audit & privacy policy versioning (commercial launch)
+
+- Every `onboarding:authorize` click persists an append-only consent record
+  (`guardian_consents`, migration `0069`) BEFORE the guardian-child link is
+  authorized. Persistence failure (or an unwired `guardian_consents` repo)
+  fails closed: no authorization, no QR provisioning. The record pins
+  guardian/child, UTC `consented_at`, `privacy_policy_version` + SHA-256,
+  `consent_message_version` + full message snapshot, and the inbound
+  `provider_event_id` (unique → webhook redeliveries deduplicate).
+- Authorization copy and policy constants live in
+  `services/guard_consent.py`; the button keeps the stable callback ID
+  `onboarding:authorize`. The body must stay within the WhatsApp interactive
+  message limit (1024 chars) — `tests/services/test_guard_consent.py`
+  enforces it. If a future copy change exceeds the limit, split into a
+  plain-text disclosure followed by a shorter interactive consent request —
+  never drop material disclosures.
+- Provisioning gates: `start_pairing`, `show_pairing_qr` and `_resend_qr`
+  refuse QR/session provisioning for a child whose guardian-child link is
+  pending-unauthorized and re-present the authorization message instead.
+  Links authorized before this table existed are grandfathered via
+  `guardian_authorized_at` (no fabricated consent records, no forced
+  re-consent); a re-consent strategy for them is a separate decision.
+- Policy versioning procedure: when editing
+  `src/echo_v2/app/static/privacy.html`, first copy the current file to
+  `src/echo_v2/app/static/privacy_archive/<old-version>.html`, then bump
+  `PRIVACY_POLICY_VERSION` and `PRIVACY_POLICY_SHA256` in
+  `services/guard_consent.py`. The drift test
+  (`test_privacy_policy_sha_matches_registered_constant`) fails if the file
+  changes without updating the pinned sha. Archived versions are served at
+  `GET /guard/privacy/versions/{version}`.
+- Privacy data-flow/retention audit, open legal/operational issues and the
+  launch readiness checklist live in `docs/privacy-launch-readiness.md`.

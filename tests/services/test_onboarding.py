@@ -27,7 +27,10 @@ import pytest
 
 import echo_v2.services.onboarding as onboarding_module
 from echo_v2.integrations.green.provisioner import GreenProvisioner
-from echo_v2.persistence.guard_repositories import InMemoryGuardianChildLinkRepository
+from echo_v2.persistence.guard_repositories import (
+    InMemoryGuardianChildLinkRepository,
+    InMemoryGuardianConsentRepository,
+)
 from echo_v2.persistence.whatsapp_connections import (
     InMemoryWhatsAppConnectionRepository,
     StoredConnection,
@@ -267,6 +270,7 @@ async def test_guard_click_to_chat_persists_name_then_adds_child(fakes):
         poll_interval=0.01,
         poll_max_attempts=3,
         guardian_child_links=links,
+        guardian_consents=InMemoryGuardianConsentRepository(),
     )
     parent_phone = "+972546610653"
     child_phone = "+972546610654"
@@ -305,6 +309,7 @@ async def test_guard_click_to_chat_persists_name_then_adds_child(fakes):
         green_client=green_client,
         webhook_base_url="https://echo.example.com",
         guardian_child_links=links,
+        guardian_consents=InMemoryGuardianConsentRepository(),
     )
     assert await restarted.handle_name_response(parent_phone, "דנה") is True
     assert await service.handle_name_response(parent_phone, "דנה") is False
@@ -346,6 +351,7 @@ async def test_guardian_name_edge_cases_and_existing_guardian_join(fakes):
         green_client=_green_client,
         webhook_base_url="https://echo.example.com",
         guardian_child_links=links,
+        guardian_consents=InMemoryGuardianConsentRepository(),
     )
     phone = "+972546610653"
     await user_repo.create_user(phone, onboarding_status="awaiting_guardian_name")
@@ -376,6 +382,7 @@ async def test_guardian_join_resumes_pending_authorization_and_authorized_qr(fak
         green_client=_green_client,
         webhook_base_url="https://echo.example.com",
         guardian_child_links=links,
+        guardian_consents=InMemoryGuardianConsentRepository(),
     )
     parent_phone = "+972546610653"
     child_phone = "+972546610654"
@@ -392,9 +399,7 @@ async def test_guardian_join_resumes_pending_authorization_and_authorized_qr(fak
     )
 
     await service._start_guardian_onboarding(parent_phone)
-    assert bot.sent_buttons[-1][2] == [
-        {"id": "onboarding:authorize", "title": "אני מאשר/ת"}
-    ]
+    assert bot.sent_buttons[-1][2] == [{"id": "onboarding:authorize", "title": "אישור"}]
     assert "https://echo.example.com/guard/privacy" in bot.sent_buttons[-1][1]
 
     await links.authorize_guardian(
@@ -418,6 +423,7 @@ async def test_guardian_join_handles_legacy_persistent_statuses(fakes):
         green_client=_green_client,
         webhook_base_url="https://echo.example.com",
         guardian_child_links=links,
+        guardian_consents=InMemoryGuardianConsentRepository(),
     )
     pending_phone = "+972546610653"
     await user_repo.create_user(pending_phone, onboarding_status="pending")
@@ -443,6 +449,7 @@ async def test_parent_contact_validation_and_existing_link_reuse(fakes):
         green_client=_green_client,
         webhook_base_url="https://echo.example.com",
         guardian_child_links=links,
+        guardian_consents=InMemoryGuardianConsentRepository(),
     )
     parent_phone = "+972546610653"
     parent_id = await user_repo.create_user(
@@ -491,6 +498,7 @@ async def test_existing_guardian_click_to_chat_does_not_restart_or_rename(fakes)
         green_client=_green_client,
         webhook_base_url="https://echo.example.com",
         guardian_child_links=links,
+        guardian_consents=InMemoryGuardianConsentRepository(),
     )
     parent_phone = "+972546610653"
     parent_id = await user_repo.create_user(
@@ -523,6 +531,7 @@ async def test_parent_registers_child_authorizes_and_activates(fakes):
         poll_interval=0.01,
         poll_max_attempts=3,
         guardian_child_links=links,
+        guardian_consents=InMemoryGuardianConsentRepository(),
     )
     parent_phone = "+972546610653"
     child_phone = "+972546610654"
@@ -603,6 +612,7 @@ async def test_parent_contact_name_fallback_and_reauthorization(fakes):
         green_client=_green_client,
         webhook_base_url="https://echo.example.com",
         guardian_child_links=links,
+        guardian_consents=InMemoryGuardianConsentRepository(),
     )
     parent_phone = "+972546610653"
     child_phone = "+972546610655"
@@ -658,6 +668,7 @@ async def test_parent_rejects_invalid_or_self_contact(fakes):
         green_client=_green_client,
         webhook_base_url="https://echo.example.com",
         guardian_child_links=links,
+        guardian_consents=InMemoryGuardianConsentRepository(),
     )
     parent_phone = "+972546610653"
     await service.handle_unknown_event(
@@ -691,6 +702,7 @@ async def test_parent_asks_for_name_then_rejects_blank_name(fakes):
         green_client=_green_client,
         webhook_base_url="https://echo.example.com",
         guardian_child_links=links,
+        guardian_consents=InMemoryGuardianConsentRepository(),
     )
     parent_phone = "+972546610653"
     await service.handle_unknown_event(
@@ -732,6 +744,7 @@ async def test_existing_child_without_name_is_updated(fakes):
         green_client=green_client,
         webhook_base_url="https://echo.example.com",
         guardian_child_links=links,
+        guardian_consents=InMemoryGuardianConsentRepository(),
     )
     parent_phone = "+972546610653"
     child_phone = "+972546610654"
@@ -770,6 +783,7 @@ async def test_authorize_without_pending_link_requests_contact(fakes):
         green_client=_green_client,
         webhook_base_url="https://echo.example.com",
         guardian_child_links=links,
+        guardian_consents=InMemoryGuardianConsentRepository(),
     )
     phone = "+972546610653"
     await service.handle_unknown_event(
@@ -796,6 +810,7 @@ async def test_child_activation_rejects_phone_mismatch(fakes):
         green_client=green_client,
         webhook_base_url="https://echo.example.com",
         guardian_child_links=links,
+        guardian_consents=InMemoryGuardianConsentRepository(),
     )
     parent_phone = "+972546610653"
     child_phone = "+972546610654"
@@ -850,6 +865,7 @@ async def test_baileys_activation_uses_provider_phone(fakes):
         green_client=None,
         webhook_base_url="https://echo.example.com",
         guardian_child_links=links,
+        guardian_consents=InMemoryGuardianConsentRepository(),
     )
     guardian = await user_repo.create_user(
         "+972546610653", first_name="Dana", onboarding_status="active"
@@ -1001,6 +1017,7 @@ async def test_guard_resume_and_parent_event_noop_edges(fakes):
         green_client=_green_client,
         webhook_base_url="https://echo.example.com",
         guardian_child_links=links,
+        guardian_consents=InMemoryGuardianConsentRepository(),
     )
     await linked.handle_unknown_event(
         BotEvent(
@@ -1050,6 +1067,7 @@ async def test_onboarding_defensive_edges(fakes):
         green_client=_green_client,
         webhook_base_url="https://echo.example.com",
         guardian_child_links=links,
+        guardian_consents=InMemoryGuardianConsentRepository(),
     )
     await linked_service._send_guard_scan_instructions(link, "+972546610654")
     assert any("הילד/ה" in text for _phone, text in bot.sent)
@@ -1113,6 +1131,7 @@ async def test_child_activation_without_connection_is_not_ready(fakes):
         green_client=_green_client,
         webhook_base_url="https://echo.example.com",
         guardian_child_links=links,
+        guardian_consents=InMemoryGuardianConsentRepository(),
     )
     guardian = await user_repo.create_user(
         "+972546610653", first_name="Dana", onboarding_status="active"
@@ -1794,6 +1813,7 @@ async def _setup_two_guardians(fakes):
         poll_interval=0.01,
         poll_max_attempts=3,
         guardian_child_links=links,
+        guardian_consents=InMemoryGuardianConsentRepository(),
     )
     guardian_a_phone = "+972546610653"
     guardian_b_phone = "+972546610660"

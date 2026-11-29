@@ -277,6 +277,7 @@ def create_app() -> FastAPI:
         webhook_base_url=webhook_base_url,
         pool=pool,
         guardian_child_links=repos.guardian_child_links,
+        guardian_consents=repos.guardian_consents,
         reconnect_requests=repos.baileys_events,
         pipeline_events=repos.pipeline_events,
         waha_reconciler=waha_session_service,

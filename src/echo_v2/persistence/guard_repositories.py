@@ -17,6 +17,7 @@ from echo_v2.domain.guard_alert import (
     GuardAlertEvaluation,
     GuardThresholdState,
 )
+from echo_v2.domain.guard_consent import GuardianConsentRecord
 from echo_v2.services.guard_taxonomy import GuardDecision
 
 __all__ = [
@@ -24,9 +25,11 @@ __all__ = [
     "GuardAnalysisRepository",
     "GuardChatStateRepository",
     "GuardianChildLinkRepository",
+    "GuardianConsentRepository",
     "InMemoryGuardAnalysisRepository",
     "InMemoryGuardChatStateRepository",
     "InMemoryGuardianChildLinkRepository",
+    "InMemoryGuardianConsentRepository",
 ]
 
 
@@ -81,6 +84,27 @@ class GuardianChildLinkRepository(Protocol):
     async def upsert_active(
         self, *, guardian_user_id: str, child_user_id: str, now: datetime
     ) -> GuardianChildLink: ...
+
+
+@runtime_checkable
+class GuardianConsentRepository(Protocol):
+    """Append-only audit trail of guardian consent acceptances.
+
+    Records are specific to a guardian-child enrollment and are never
+    mutated. ``record_consent`` is idempotent on ``provider_event_id``:
+    the same inbound interaction redelivered by the provider must not
+    create a second record.
+    """
+
+    async def record_consent(self, record: GuardianConsentRecord) -> None: ...
+
+    async def get_for_pair(
+        self, *, guardian_user_id: str, child_user_id: str
+    ) -> list[GuardianConsentRecord]: ...
+
+    async def get_by_provider_event_id(
+        self, provider_event_id: str
+    ) -> GuardianConsentRecord | None: ...
 
 
 @runtime_checkable
@@ -372,6 +396,55 @@ class InMemoryGuardianChildLinkRepository:
         )
         self._links[key] = link
         return link
+
+
+class InMemoryGuardianConsentRepository:
+    def __init__(self) -> None:
+        self._records: list[GuardianConsentRecord] = []
+        self._next_id = 1
+
+    async def record_consent(self, record: GuardianConsentRecord) -> None:
+        if (
+            record.provider_event_id is not None
+            and await self.get_by_provider_event_id(record.provider_event_id)
+            is not None
+        ):
+            return
+        stored = GuardianConsentRecord(
+            id=f"consent-{self._next_id}",
+            guardian_user_id=record.guardian_user_id,
+            child_user_id=record.child_user_id,
+            consented_at=record.consented_at,
+            privacy_policy_version=record.privacy_policy_version,
+            privacy_policy_sha256=record.privacy_policy_sha256,
+            consent_message_version=record.consent_message_version,
+            consent_message_snapshot=record.consent_message_snapshot,
+            provider_event_id=record.provider_event_id,
+        )
+        self._next_id += 1
+        self._records.append(stored)
+
+    async def get_for_pair(
+        self, *, guardian_user_id: str, child_user_id: str
+    ) -> list[GuardianConsentRecord]:
+        return [
+            record
+            for record in self._records
+            if record.guardian_user_id == guardian_user_id
+            and record.child_user_id == child_user_id
+        ]
+
+    async def get_by_provider_event_id(
+        self, provider_event_id: str
+    ) -> GuardianConsentRecord | None:
+        return next(
+            (
+                record
+                for record in self._records
+                if record.provider_event_id == provider_event_id
+            ),
+            None,
+        )
 
 
 class InMemoryGuardChatStateRepository:

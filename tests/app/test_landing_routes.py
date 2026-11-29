@@ -11,6 +11,7 @@ from httpx import ASGITransport, AsyncClient
 
 from echo_v2.app.landing_routes import _build_whatsapp_join_url, build_landing_router
 from echo_v2.persistence.waitlist import InMemoryWaitlistRepository
+from echo_v2.services.guard_consent import PRIVACY_POLICY_VERSION
 
 # asyncio_mode=auto in pyproject.toml handles async tests; no pytestmark needed.
 
@@ -680,6 +681,99 @@ async def test_guard_privacy_page_served():
     assert resp.status_code == 200
     assert "text/html" in resp.headers.get("content-type", "")
     assert "מדיניות פרטיות ושקיפות" in resp.text
-    assert "אירועים משמעותיים בסביבת קבוצות" in resp.text
+    assert "אירועים משמעותיים" in resp.text
     assert resp.headers.get("x-content-type-options") == "nosniff"
     assert "default-src 'self'" in resp.headers.get("content-security-policy", "")
+
+
+async def test_guard_privacy_page_rtl_and_commercial_launch_content():
+    app, _ = _make_app()
+    async with _client(app) as client:
+        resp = await client.get("/guard/privacy")
+    assert resp.status_code == 200
+    body = resp.text
+    # Hebrew RTL responsive document.
+    assert 'dir="rtl"' in body
+    assert 'lang="he"' in body
+    assert "width=device-width" in body
+    # Commercial-launch policy structure and key disclosures.
+    assert "2026-11-29.1" in body
+    assert "hello@gaddyh.dev" in body
+    for section_title in [
+        "מטרת השירות",
+        "איזה מידע נאסף",
+        "הודעות היסטוריות",
+        "עיבוד בינה מלאכותית",
+        "ספקים חיצוניים",
+        "מה ההורה מקבל",
+        "פרטיות של אחרים",
+        "שמירת מידע, מחיקה וזכויות",
+        "אבטחת מידע",
+        "מגבלות החיבור ל־WhatsApp",
+        "מגבלות השירות ואחריות הורית",
+        "מפעיל השירות ויצירת קשר",
+        "שינויים במדיניות וגרסאות",
+    ]:
+        assert section_title in body, f"missing policy section: {section_title}"
+    # Pilot terminology must be gone from the commercial policy.
+    assert "פיילוט" not in body
+    # Commercial terms stay out of the privacy policy.
+    assert "29 ₪" not in body
+    assert "חודש ראשון חינם" not in body
+
+
+# --- GET /guard/privacy/versions/{version} ------------------------------------
+
+
+async def test_guard_privacy_current_version_served():
+    app, _ = _make_app()
+    async with _client(app) as client:
+        resp = await client.get(f"/guard/privacy/versions/{PRIVACY_POLICY_VERSION}")
+    assert resp.status_code == 200
+    assert "text/html" in resp.headers.get("content-type", "")
+    # Same document as the live page.
+    live = await _get_privacy_body(app)
+    assert resp.text == live
+
+
+async def test_guard_privacy_archived_version_served_immutable():
+    app, _ = _make_app()
+    async with _client(app) as client:
+        resp = await client.get("/guard/privacy/versions/2026-10-21.1")
+        assert resp.status_code == 200
+        assert "text/html" in resp.headers.get("content-type", "")
+        archived = resp.text
+        # The archived pilot policy differs from the current one and keeps
+        # its original content (immutable historical snapshot).
+        assert "פיילוט" in archived
+        live = await _get_privacy_body(app)
+        assert archived != live
+        # ...and it is not the version guardians accept today.
+        assert "2026-11-29.1" not in archived
+
+
+async def test_guard_privacy_unknown_version_404():
+    app, _ = _make_app()
+    async with _client(app) as client:
+        resp = await client.get("/guard/privacy/versions/1999-01-01.9")
+    assert resp.status_code == 404
+
+
+async def test_guard_privacy_version_rejects_invalid_paths():
+    app, _ = _make_app()
+    async with _client(app) as client:
+        for bad in [
+            "..%2F..%2Fetc%2Fpasswd",
+            "2026-13-99.1",
+            "abc",
+            "2026-11-29.1.html",
+        ]:
+            resp = await client.get(f"/guard/privacy/versions/{bad}")
+            assert resp.status_code == 404, bad
+
+
+async def _get_privacy_body(app) -> str:
+    async with _client(app) as client:
+        resp = await client.get("/guard/privacy")
+    assert resp.status_code == 200
+    return resp.text

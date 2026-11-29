@@ -112,6 +112,8 @@ class OnboardingConnect:
 class OnboardingAuthorize:
     """Guardian confirmed parental responsibility and Guard monitoring."""
 
+    provider_event_id: str | None = None
+
 
 @dataclass(frozen=True)
 class OnboardingShowQr:
@@ -207,13 +209,15 @@ class BotCommandParser:
 
     def parse(self, event: BotEvent) -> BotCommand | None:
         if event.type is BotEventType.BUTTON_REPLY and event.button_id:
-            return self._parse_callback(event.button_id)
+            return self._parse_callback(event.button_id, event)
         if event.type is BotEventType.TEXT and event.text:
             return self._parse_text(event.text)
         return None
 
     @staticmethod
-    def _parse_callback(callback_id: str) -> BotCommand | None:
+    def _parse_callback(
+        callback_id: str, event: BotEvent | None = None
+    ) -> BotCommand | None:
         # action:{active_id}:{action_type}[:preset]
         if callback_id.startswith("action:"):
             parts = callback_id.split(":", 2)
@@ -261,7 +265,9 @@ class BotCommandParser:
         if callback_id == "onboarding:connect":
             return OnboardingConnect()
         if callback_id == "onboarding:authorize":
-            return OnboardingAuthorize()
+            return OnboardingAuthorize(
+                provider_event_id=event.event_id if event is not None else None
+            )
         if callback_id == "onboarding:show_qr":
             return OnboardingShowQr()
         if callback_id == "onboarding:info":
