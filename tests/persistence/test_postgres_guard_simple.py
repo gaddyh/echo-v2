@@ -8,7 +8,11 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from echo_v2.domain.chat import Message
+from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload
 from echo_v2.domain.guard_simple import ChildRole, SafetyAssessment
+from echo_v2.persistence.guard_judge_evaluations import (
+    PostgresGuardJudgeEvaluationRepository,
+)
 from echo_v2.persistence.postgres_chat import PostgresMessageRepository
 from echo_v2.persistence.postgres_guard_simple import (
     PostgresGuardSimpleAssessmentRepository,
@@ -67,6 +71,59 @@ def assessment(
         analyzer_version="baseline-b-test",
         created_at=created_at,
     )
+
+
+async def test_assessment_commit_enqueues_judge_snapshot_atomically(
+    session_factory, clean_db
+) -> None:
+    child = await insert_user(session_factory, "+972546610691")
+    connection_id = await connection(session_factory, child)
+    from sqlalchemy import text
+
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO guard_chat_state "
+                "(child_user_id, chat_id, activity_version, last_message_at, "
+                "connection_id, pending_since, next_analysis_at, is_group) "
+                "VALUES (:child, 'group@g.us', 1, :at, :connection, :at, :at, true)"
+            ),
+            {"child": child, "connection": connection_id, "at": NOW},
+        )
+        await session.commit()
+    repository = PostgresGuardSimpleAssessmentRepository(session_factory)
+    job = GuardJudgeJobPayload(
+        guard_type="security",
+        serialized_input='{"messages":[{"id":"message-1","text":"test"}]}',
+        analyzer_output={"parent_should_know": False, "evidence_message_ids": []},
+        analyzer_model="analyzer-model",
+        analyzer_prompt_version="prompt-v1",
+        analyzer_version="analyzer-v1",
+        analyzer_policy="policy",
+        context_hash="snapshot-hash",
+        judge_prompt_version="guard-security-judge-v1",
+        judge_model="judge-model",
+        judge_provider="openai",
+    )
+
+    status, assessment_id = await repository.commit_if_current(
+        child_user_id=child,
+        chat_id="group@g.us",
+        target_version=1,
+        assessment=assessment(
+            child,
+            connection_id,
+            parent_should_know=False,
+            created_at=NOW,
+        ),
+        judge_job=job,
+    )
+
+    assert status == "committed" and assessment_id
+    [queued] = await PostgresGuardJudgeEvaluationRepository(session_factory).claim_due()
+    assert queued.assessment_id == assessment_id
+    assert queued.serialized_input == job.serialized_input
+    assert queued.configured_judge_model == "judge-model"
 
 
 async def test_assessments_are_isolated_and_resolution_is_separate(

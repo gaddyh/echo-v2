@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta, timezone
 from typing import Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -34,6 +34,14 @@ DEFAULT_SIMPLE_GUARD_MESSAGE_CAP = 100
 
 class ChildTimezoneResolver(Protocol):
     async def get_timezone(self, child_user_id: str) -> str | None: ...
+
+
+@dataclass(frozen=True)
+class GuardSimplePreparedAnalysis:
+    security_assessment: SafetyAssessment
+    exposure_assessment: ExposureAssessment | None
+    security_conversation: SimpleConversation
+    exposure_conversation: SimpleConversation | None
 
 
 class GuardSimpleProcessor:
@@ -70,7 +78,7 @@ class GuardSimpleProcessor:
         child_name: str,
         as_of: datetime | None = None,
     ) -> SafetyAssessment:
-        child_assessment, _ = await self._process_internal(
+        child_assessment, _, _ = await self._process_internal(
             child_user_id=child_user_id,
             connection_id=connection_id,
             chat_id=chat_id,
@@ -90,7 +98,7 @@ class GuardSimpleProcessor:
         as_of: datetime | None = None,
         target_version: int | None = None,
     ) -> tuple[SafetyAssessment, ExposureAssessment | None]:
-        return await self._process_internal(
+        assessment, exposure, _ = await self._process_internal(
             child_user_id=child_user_id,
             connection_id=connection_id,
             chat_id=chat_id,
@@ -98,6 +106,38 @@ class GuardSimpleProcessor:
             as_of=as_of,
             include_exposure=True,
             target_version=target_version,
+        )
+        return assessment, exposure
+
+    async def process_with_context(
+        self,
+        *,
+        child_user_id: str,
+        connection_id: str,
+        chat_id: str,
+        child_name: str,
+        include_exposure: bool,
+        as_of: datetime | None = None,
+        target_version: int | None = None,
+    ) -> GuardSimplePreparedAnalysis:
+        assessment, exposure, conversation = await self._process_internal(
+            child_user_id=child_user_id,
+            connection_id=connection_id,
+            chat_id=chat_id,
+            child_name=child_name,
+            as_of=as_of,
+            include_exposure=include_exposure,
+            target_version=target_version,
+        )
+        return GuardSimplePreparedAnalysis(
+            security_assessment=assessment,
+            exposure_assessment=exposure,
+            security_conversation=conversation,
+            exposure_conversation=(
+                replace(conversation, prior_concern=None)
+                if exposure is not None
+                else None
+            ),
         )
 
     async def _process_internal(
@@ -110,7 +150,7 @@ class GuardSimpleProcessor:
         as_of: datetime | None,
         include_exposure: bool,
         target_version: int | None = None,
-    ) -> tuple[SafetyAssessment, ExposureAssessment | None]:
+    ) -> tuple[SafetyAssessment, ExposureAssessment | None, SimpleConversation]:
         observed_at = _aware_utc(as_of or datetime.now(timezone.utc))
         _logger.info(
             "guard simple processor start child_user_id=%s chat_id=%s as_of=%s",
@@ -306,7 +346,7 @@ class GuardSimpleProcessor:
             if include_exposure
             else None
         )
-        return assessment, exposure
+        return assessment, exposure, conversation
 
     async def _latest_uncertain_context(
         self,

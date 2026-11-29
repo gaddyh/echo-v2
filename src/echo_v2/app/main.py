@@ -631,6 +631,70 @@ def create_app() -> FastAPI:
         async def get_timezone(self, child_user_id: str) -> str | None:
             return await user_repo.get_timezone_by_id(child_user_id)
 
+    security_judge_enabled = os.environ.get(
+        "GUARD_SECURITY_JUDGE_ENABLED", "false"
+    ).lower() in ("1", "true", "yes")
+    exposure_judge_enabled = os.environ.get(
+        "GUARD_EXPOSURE_JUDGE_ENABLED", "false"
+    ).lower() in ("1", "true", "yes")
+    security_judge: Any | None = None
+    exposure_judge: Any | None = None
+    google_judge_client: Any | None = None
+    if security_judge_enabled or exposure_judge_enabled:
+        from echo_v2.services.guard_judge import GuardJudge
+
+        judge_provider = os.environ.get("GUARD_JUDGE_PROVIDER", "openai").lower()
+        judge_client: Any | None = (
+            openai_client
+            if judge_provider == "openai" and os.environ.get("OPENAI_API_KEY")
+            else None
+        )
+        if judge_provider == "google":
+            judge_api_key = os.environ.get("GUARD_JUDGE_API_KEY") or os.environ.get(
+                "GEMINI_API_KEY", ""
+            )
+            if judge_api_key:
+                from google import genai
+
+                google_judge_client = genai.Client(api_key=judge_api_key)
+                judge_client = google_judge_client
+        if judge_client is None:
+            _logger.error(
+                "Guard judge enabled but provider credentials are unavailable; "
+                "judging remains disabled"
+            )
+        else:
+            if security_judge_enabled:
+                security_judge = GuardJudge(
+                    guard_type="security",
+                    client=judge_client,
+                    provider=judge_provider,
+                    model=os.environ.get("GUARD_SECURITY_JUDGE_MODEL", "gpt-5.4"),
+                    reasoning_effort=os.environ.get(
+                        "GUARD_SECURITY_JUDGE_REASONING_EFFORT", "medium"
+                    ),
+                    recorder=ai_usage_recorder,
+                    max_retries=int(os.environ.get("GUARD_JUDGE_MAX_RETRIES", "1")),
+                    timeout_seconds=float(
+                        os.environ.get("GUARD_JUDGE_TIMEOUT_SECONDS", "60")
+                    ),
+                )
+            if exposure_judge_enabled:
+                exposure_judge = GuardJudge(
+                    guard_type="exposure",
+                    client=judge_client,
+                    provider=judge_provider,
+                    model=os.environ.get("GUARD_EXPOSURE_JUDGE_MODEL", "gpt-5.4"),
+                    reasoning_effort=os.environ.get(
+                        "GUARD_EXPOSURE_JUDGE_REASONING_EFFORT", "medium"
+                    ),
+                    recorder=ai_usage_recorder,
+                    max_retries=int(os.environ.get("GUARD_JUDGE_MAX_RETRIES", "1")),
+                    timeout_seconds=float(
+                        os.environ.get("GUARD_JUDGE_TIMEOUT_SECONDS", "60")
+                    ),
+                )
+
     simple_processor = GuardSimpleProcessor(
         message_repo=repos.messages,
         analyzer=SimpleSafetyAnalyzer(
@@ -659,6 +723,28 @@ def create_app() -> FastAPI:
         ),
         excluded_chat_ids=excluded_chat_ids,
         pipeline_events=repos.pipeline_events,
+        security_judge=security_judge,
+        exposure_judge=exposure_judge,
+        security_judge_sample_rate=float(
+            os.environ.get("GUARD_SECURITY_JUDGE_SAMPLE_RATE", "1.0")
+        ),
+        exposure_judge_sample_rate=float(
+            os.environ.get("GUARD_EXPOSURE_JUDGE_SAMPLE_RATE", "1.0")
+        ),
+        random_audit_sample_rate=float(
+            os.environ.get("GUARD_JUDGE_RANDOM_AUDIT_SAMPLE_RATE", "0.05")
+        ),
+        potential_missed_queue_id=os.environ.get(
+            "GUARD_JUDGE_POTENTIAL_MISSED_QUEUE_ID", ""
+        ),
+        disagreement_queue_id=os.environ.get("GUARD_JUDGE_DISAGREEMENT_QUEUE_ID", ""),
+        random_audit_queue_id=os.environ.get("GUARD_JUDGE_RANDOM_AUDIT_QUEUE_ID", ""),
+        langsmith_project_id=os.environ.get("LANGSMITH_PROJECT_ID", ""),
+        ai_usage_events=repos.ai_usage_events,
+        judge_evaluations=repos.guard_judge_evaluations,
+        daily_cost_limit_usd=float(
+            os.environ.get("GUARD_JUDGE_DAILY_COST_LIMIT_USD", "10.0")
+        ),
     )
     from echo_v2.services.guard_analyzer import (
         GUARD_ANALYZER_VERSION,
@@ -1415,6 +1501,7 @@ def create_app() -> FastAPI:
             except asyncio.CancelledError:
                 pass
             _logger.info("Baseline B parent-attention worker loop stopped")
+        await simple_worker.drain_judge_tasks()
         if guard_worker_task is not None:
             guard_worker_task.cancel()
             try:
@@ -1458,6 +1545,12 @@ def create_app() -> FastAPI:
             await raw_openai_client.close()
         except Exception:
             _logger.exception("error closing OpenAI client")
+
+        if google_judge_client is not None:
+            try:
+                await google_judge_client.aio.aclose()
+            except Exception:
+                _logger.exception("error closing Google Guard judge client")
 
         # Close the transcriber if one was built.
         if transcriber is not None:

@@ -8,7 +8,9 @@ from typing import Protocol
 
 from echo_v2.domain.guard import GuardChatState
 from echo_v2.domain.guard_exposure import ExposureAssessment
+from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload
 from echo_v2.persistence.guard_repositories import GuardChatStateRepository
+from echo_v2.persistence.guard_simple_repositories import GuardJudgeJobEnqueuer
 
 
 class GuardExposureAssessmentRepository(Protocol):
@@ -47,13 +49,19 @@ class GuardExposureAssessmentRepository(Protocol):
         chat_id: str,
         target_version: int,
         assessment: ExposureAssessment,
+        judge_job: GuardJudgeJobPayload | None = None,
     ) -> tuple[str, str | None]: ...
 
 
 class InMemoryGuardExposureAssessmentRepository:
-    def __init__(self, state_repo: GuardChatStateRepository | None = None) -> None:
+    def __init__(
+        self,
+        state_repo: GuardChatStateRepository | None = None,
+        judge_evaluations: GuardJudgeJobEnqueuer | None = None,
+    ) -> None:
         self.assessments: list[ExposureAssessment] = []
         self._state = state_repo
+        self._judge_evaluations = judge_evaluations
 
     async def save(self, assessment: ExposureAssessment) -> str:
         assessment_id = assessment.id or f"guard-exposure-{len(self.assessments) + 1}"
@@ -153,6 +161,7 @@ class InMemoryGuardExposureAssessmentRepository:
         chat_id: str,
         target_version: int,
         assessment: ExposureAssessment,
+        judge_job: GuardJudgeJobPayload | None = None,
     ) -> tuple[str, str | None]:
         if self._state is not None:
             state: GuardChatState | None = await self._state.get(child_user_id, chat_id)
@@ -161,6 +170,12 @@ class InMemoryGuardExposureAssessmentRepository:
         assessment_id = await self.save(
             replace(assessment, target_version=target_version)
         )
+        if judge_job is not None and self._judge_evaluations is not None:
+            await self._judge_evaluations.enqueue(
+                child_user_id=child_user_id,
+                assessment_id=assessment_id,
+                payload=judge_job,
+            )
         return "committed", assessment_id
 
 

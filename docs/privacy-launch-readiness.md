@@ -56,6 +56,21 @@ pseudonymized to role labels (`child`, `other_1`, …) in
 `services/guard_conversation.py`; child's name and chat ID are sent; message
 text is sent unredacted. No other redaction exists.
 
+**Guard judge evaluation (new, default off):** when enabled, each judge receives
+both the exact current analyzer input and its complete assessment output. The judge
+provider is configurable (OpenAI or Google); the full judge run input/output is also
+available in the LangSmith trace referenced by annotation-queue items. This adds
+another AI processing purpose/provider call and human-review exposure of children's
+conversation context. Existing consent language does not explicitly distinguish
+judge evaluation or human annotation review; legal/privacy review should consider
+whether policy disclosure, provider terms, reviewer access restrictions, and external
+retention/deletion procedures need updating before enabling these flags. No new
+consent mechanism is implemented by this change. The judges intentionally receive the
+current analyzer payload unchanged: Security receives the configured child name and
+role-labeled messages, while Exposure receives role labels without participant display
+names or sender IDs. That identity-context gap is not changed here and should be tracked
+as a separate product improvement. The evaluation flags default off.
+
 ### 1.4 Parent-facing surfaces (what guardians see) — ✅ verified
 
 - Guard alerts via WhatsApp templates: `[child_name, AI summary]`
@@ -94,6 +109,7 @@ persisted to the analysis DB, but we do **not** claim they are never received.
 | Media binaries | Content-addressed temp cache (`WAHA_MEDIA_CACHE_DIR` / `$TMPDIR`) | Enrichment | ~24 h best-effort unlink | Automatic (best-effort) | OK as-is; document best-effort nature |
 | Media-derived text (transcripts/summaries) | `messages.text`, `message_enrichments` | Analysis | Indefinite | Account deletion cascade | Same as raw messages |
 | Guard assessments/incidents/alerts | `guard_*`, `alerted_incidents`, outcome tables | Audit trail, dedup | Indefinite | Account deletion cascade | Define retention aligned with legal advice |
+| Guard judge outbox snapshots/results | `guard_judge_evaluations` (Postgres), plus LangSmith traces/annotation queues | Async QA, feedback and human review | Indefinite in Postgres; LangSmith provider-controlled | Postgres cascades on child-user deletion; LangSmith deletion/retention is external | Define snapshot TTL and verify LangSmith deletion/retention before enabling |
 | WhatsApp session/auth data | `whatsapp_connections` (credentials Fernet-encrypted), connector `auth_credentials`/`auth_keys`, WAHA VM session state | Connection | While link/connection exists | Deleted on account deletion (scripts); **disconnect does NOT delete** | Document; consider auth-purge on prolonged disconnect |
 | Conversation snapshots (WFM feedback) | feedback tables | Product feedback | 90 days | Automatic | OK |
 | Ops metrics | `ops_metrics` | Monitoring | 30 days | Automatic sweep | OK |

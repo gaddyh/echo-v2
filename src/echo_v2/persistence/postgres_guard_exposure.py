@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
@@ -11,7 +12,11 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from echo_v2.domain.guard_exposure import ExposureAssessment, ExposureCategory
+from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload
+from echo_v2.persistence.guard_judge_evaluations import enqueue_guard_judge_job
 from echo_v2.persistence.orm import GuardChatStateRow, GuardExposureAssessmentRow
+
+_logger = logging.getLogger("echo_v2.persistence.postgres_guard_exposure")
 
 
 class PostgresGuardExposureAssessmentRepository:
@@ -164,6 +169,7 @@ class PostgresGuardExposureAssessmentRepository:
         chat_id: str,
         target_version: int,
         assessment: ExposureAssessment,
+        judge_job: GuardJudgeJobPayload | None = None,
     ) -> tuple[str, str | None]:
         async with self._session_factory() as session:
             state = (
@@ -178,6 +184,20 @@ class PostgresGuardExposureAssessmentRepository:
                 return "stale", None
             values = replace(assessment, target_version=target_version)
             assessment_id = await _save_in_session(session, values)
+            if judge_job is not None:
+                try:
+                    async with session.begin_nested():
+                        await enqueue_guard_judge_job(
+                            session,
+                            child_user_id=child_user_id,
+                            assessment_id=assessment_id,
+                            payload=judge_job,
+                        )
+                except Exception:
+                    _logger.exception(
+                        "failed to enqueue Exposure judge assessment_id=%s",
+                        assessment_id,
+                    )
             await session.commit()
             return "committed", assessment_id
 
