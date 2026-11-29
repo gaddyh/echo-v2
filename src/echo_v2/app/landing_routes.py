@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import logging
 import time
+from html import escape
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -51,6 +53,12 @@ _PHONE_WINDOW = 60 * 60  # 1 hour
 # The live counter is shown only once the list is at least this long —
 # an empty counter hurts conversion more than no counter.
 _COUNTER_DISPLAY_THRESHOLD = 25
+
+# The /guard-v2 marketing page signup CTAs deep-link into a WhatsApp chat
+# with the Echo bot, pre-filled with the exact join phrase the onboarding
+# flow recognizes (echo_v2.services.onboarding::_GUARD_JOIN_PHRASE). A test
+# pins this literal to the onboarding phrase so the two cannot drift.
+_GUARD_JOIN_MESSAGE = "היי, אני רוצה להצטרף לאקו גארד"
 
 _OG_IMAGE_PATH = Path(__file__).parent / "static" / "og.png"
 # The source asset has no extension but is a valid PNG; keep the public URL
@@ -89,9 +97,23 @@ class WaitlistRequest(BaseModel):
         return v
 
 
+def _build_whatsapp_join_url(bot_phone: str) -> str:
+    """Build an HTML-escaped WhatsApp click-to-chat URL for /guard-v2 CTAs."""
+    try:
+        normalized = normalize_phone_e164(bot_phone)
+    except PhoneParseError as exc:
+        raise ValueError(f"invalid ECHO_BOT_PHONE: {exc}") from exc
+    url = (
+        f"https://wa.me/{normalized.lstrip('+')}"
+        f"?text={quote(_GUARD_JOIN_MESSAGE)}"
+    )
+    return escape(url, quote=True)
+
+
 def build_landing_router(
     *,
     waitlist_repo: WaitlistRepository,
+    bot_phone: str,
     base_url: str = "",
     notifier: WaitlistNotifier | None = None,
 ) -> APIRouter:
@@ -99,11 +121,14 @@ def build_landing_router(
 
     Args:
         waitlist_repo: The :class:`WaitlistRepository` for signups.
+        bot_phone: The Echo bot's WhatsApp phone number (E.164 or local
+            Israeli format) used for the /guard-v2 WhatsApp signup CTA.
         base_url: Public base URL (for absolute Open Graph URLs).
         notifier: Optional :class:`WaitlistNotifier` invoked on each *new*
             signup. Failures are logged and never break the signup.
     """
     router = APIRouter()
+    guard_v2_join_url = _build_whatsapp_join_url(bot_phone)
 
     # In-memory limiter state. Each list contains timestamps for accepted
     # attempts and is pruned when that key is checked.
@@ -193,14 +218,10 @@ def build_landing_router(
 
     @router.get("/guard-v2", response_class=HTMLResponse)
     async def guard_v2_landing() -> HTMLResponse:
-        count = await waitlist_repo.count()
-        counter_html = ""
-        if count >= _COUNTER_DISPLAY_THRESHOLD:
-            counter_html = f'<div class="counter">🔥 {count} כבר ברשימה</div>'
         html = (
             GUARD_V2_LANDING_PAGE
-            .replace("{{COUNTER}}", counter_html)
             .replace("{{BASE_URL}}", base_url.rstrip("/"))
+            .replace("{{JOIN_URL}}", guard_v2_join_url)
         )
         return HTMLResponse(content=html, headers=_security_headers())
 

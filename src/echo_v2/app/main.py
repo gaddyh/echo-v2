@@ -1488,6 +1488,7 @@ def create_app() -> FastAPI:
 
     landing_router = build_landing_router(
         waitlist_repo=repos.waitlist,
+        bot_phone=bot_phone,
         base_url=webhook_base_url,
         notifier=notifier,
     )
