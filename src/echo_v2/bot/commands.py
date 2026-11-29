@@ -124,7 +124,14 @@ class OnboardingAuthorize:
 
 @dataclass(frozen=True)
 class OnboardingShowQr:
-    """Pending user tapped 'הצג QR' — fetch + send QR for an existing connection."""
+    """Pending user tapped 'הצג QR' — fetch + send QR for an existing connection.
+
+    ``child_user_id`` is set for Guard-flow buttons
+    (``onboarding:show_qr:<child_user_id>``) so the QR provisions exactly
+    the enrolled child the button was offered for.
+    """
+
+    child_user_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -287,6 +294,11 @@ class BotCommandParser:
             )
         if callback_id == "onboarding:show_qr":
             return OnboardingShowQr()
+        if callback_id.startswith("onboarding:show_qr:"):
+            child_user_id = callback_id.removeprefix("onboarding:show_qr:")
+            if not child_user_id:
+                return None
+            return OnboardingShowQr(child_user_id=child_user_id)
         if callback_id == "onboarding:info":
             return OnboardingInfo()
 

@@ -434,3 +434,268 @@ async def test_consent_rows_cascade_with_user_deletion(
 
     assert await repo.get_by_provider_event_id("wa-cascade") is None
     assert await repo.get_challenge("tok-cascade") is None
+
+
+async def _count_open_challenges(session_factory, enrollment_id: str) -> int:
+    async with session_factory() as session:
+        result = await session.execute(
+            text(
+                "SELECT count(*) FROM guardian_consent_challenges "
+                "WHERE enrollment_id = :id AND status = 'open'"
+            ),
+            {"id": enrollment_id},
+        )
+        return int(result.scalar_one())
+
+
+async def test_concurrent_challenge_creation_single_open(
+    session_factory, clean_db
+) -> None:
+    """REGRESSION: simultaneous create_challenge calls must converge on at
+    most one OPEN challenge per enrollment (partial unique index + retry).
+
+    Production invariant: a guardian can never hold two live consent
+    buttons for the same enrollment — the older would silently supersede.
+    """
+    guardian = await insert_user(session_factory, "+972546610653")
+    child = await insert_user(session_factory, "+972546610654")
+    links = PostgresGuardianChildLinkRepository(session_factory)
+    repo = PostgresGuardianConsentRepository(session_factory)
+    enrollment_id = await _create_link(session_factory, links, guardian, child)
+
+    async def create(token: str):
+        await _create_challenge(
+            repo,
+            token=token,
+            guardian=guardian,
+            child=child,
+            enrollment_id=enrollment_id,
+        )
+
+    await asyncio.gather(create("tok-race-a"), create("tok-race-b"))
+
+    # Exactly one open challenge; the loser retried and superseded.
+    assert await _count_open_challenges(session_factory, enrollment_id) == 1
+    statuses = {}
+    for token in ("tok-race-a", "tok-race-b"):
+        challenge = await repo.get_challenge(token)
+        assert challenge is not None
+        statuses[token] = challenge.status
+    assert sorted(statuses.values()) == ["open", "superseded"]
+
+
+async def test_challenge_creation_racing_acceptance(session_factory, clean_db) -> None:
+    """REGRESSION: a new presentation racing an acceptance converges.
+
+    Production invariant: whichever wins, the final state is consistent —
+    either the acceptance stands (consumed challenge + authorized link +
+    consent record) or the newer presentation superseded the clicked
+    challenge (fail-closed, fresh consent required). Never both, never
+    neither.
+    """
+    guardian = await insert_user(session_factory, "+972546610653")
+    child = await insert_user(session_factory, "+972546610654")
+    links = PostgresGuardianChildLinkRepository(session_factory)
+    repo = PostgresGuardianConsentRepository(session_factory)
+    enrollment_id = await _create_link(session_factory, links, guardian, child)
+    await _create_challenge(
+        repo,
+        token="tok-accept",
+        guardian=guardian,
+        child=child,
+        enrollment_id=enrollment_id,
+    )
+
+    async def accept():
+        try:
+            return await repo.authorize_with_consent(
+                challenge_token="tok-accept",
+                guardian_user_id=guardian,
+                provider_event_id="wa-race-accept",
+                now=datetime.now(timezone.utc),
+            )
+        except ConsentChallengeRejected:
+            return None
+
+    async def create():
+        await _create_challenge(
+            repo,
+            token="tok-newer",
+            guardian=guardian,
+            child=child,
+            enrollment_id=enrollment_id,
+        )
+
+    accept_result, _ = await asyncio.gather(accept(), create())
+
+    # Exactly one open challenge at the end (the newer one, if any).
+    assert await _count_open_challenges(session_factory, enrollment_id) == 1
+    link = await links.get_pending_for_pair(
+        guardian_user_id=guardian, child_user_id=child
+    )
+    assert link is not None
+    if accept_result is not None:
+        # Acceptance committed before the new presentation superseded it.
+        assert accept_result.outcome == "authorized"
+        assert link.guardian_authorized_at is not None
+        assert await repo.get_by_provider_event_id("wa-race-accept") is not None
+        # The accepted challenge stayed consumed (supersede only touches
+        # open rows).
+        assert (await repo.get_challenge("tok-accept")).status == "consumed"
+    else:
+        # The newer presentation superseded the clicked challenge first —
+        # fail closed, fresh consent required.
+        assert link.guardian_authorized_at is None
+        assert await repo.get_by_provider_event_id("wa-race-accept") is None
+
+
+async def test_revocation_concurrent_with_acceptance(session_factory, clean_db) -> None:
+    """REGRESSION: revocation racing an acceptance converges safely.
+
+    Production invariant: a revoked enrollment can never end up authorized
+    (or resumable via replay) — row locks serialize the writers and the
+    loser fails closed.
+    """
+    guardian = await insert_user(session_factory, "+972546610653")
+    child = await insert_user(session_factory, "+972546610654")
+    links = PostgresGuardianChildLinkRepository(session_factory)
+    repo = PostgresGuardianConsentRepository(session_factory)
+    enrollment_id = await _create_link(session_factory, links, guardian, child)
+    await _create_challenge(
+        repo,
+        token="tok-rev-race",
+        guardian=guardian,
+        child=child,
+        enrollment_id=enrollment_id,
+    )
+
+    async def accept():
+        try:
+            return await repo.authorize_with_consent(
+                challenge_token="tok-rev-race",
+                guardian_user_id=guardian,
+                provider_event_id="wa-rev-race",
+                now=datetime.now(timezone.utc),
+            )
+        except ConsentChallengeRejected:
+            return None
+
+    async def revoke():
+        async with session_factory() as session:
+            await session.execute(
+                text(
+                    "UPDATE guardian_child_links SET status = 'revoked', "
+                    "updated_at = now() WHERE id = :id"
+                ),
+                {"id": enrollment_id},
+            )
+            await session.commit()
+
+    accept_result, _ = await asyncio.gather(accept(), revoke())
+
+    async with session_factory() as session:
+        status = (
+            await session.execute(
+                text("SELECT status FROM guardian_child_links WHERE id = :id"),
+                {"id": enrollment_id},
+            )
+        ).scalar_one()
+    assert status == "revoked"  # revocation always wins the final state
+
+    # Whatever the acceptance did, replay cannot resume a revoked enrollment.
+    with pytest.raises(ConsentChallengeRejected):
+        await repo.authorize_with_consent(
+            challenge_token="tok-rev-race",
+            guardian_user_id=guardian,
+            provider_event_id="wa-rev-race-replay",
+            now=datetime.now(timezone.utc),
+        )
+    if accept_result is not None:
+        # The acceptance committed first; the consent record remains as an
+        # audit trail but the revoked link is not resumable via its event.
+        assert await repo.get_by_provider_event_id("wa-rev-race") is not None
+        with pytest.raises(ConsentChallengeRejected):
+            await repo.authorize_with_consent(
+                challenge_token="tok-rev-race",
+                guardian_user_id=guardian,
+                provider_event_id="wa-rev-race",
+                now=datetime.now(timezone.utc),
+            )
+
+
+async def test_re_enrollment_after_revocation_requires_fresh_consent(
+    session_factory, clean_db
+) -> None:
+    """REGRESSION: re-enrolling a revoked pair resets the old authorization;
+    consumed challenges and old provider events fail closed.
+
+    Production invariant: old authorization state can never authorize a
+    new enrollment of the same pair.
+    """
+    guardian = await insert_user(session_factory, "+972546610653")
+    child = await insert_user(session_factory, "+972546610654")
+    links = PostgresGuardianChildLinkRepository(session_factory)
+    repo = PostgresGuardianConsentRepository(session_factory)
+    enrollment_id = await _create_link(session_factory, links, guardian, child)
+    await _create_challenge(
+        repo,
+        token="tok-old-life",
+        guardian=guardian,
+        child=child,
+        enrollment_id=enrollment_id,
+    )
+    await repo.authorize_with_consent(
+        challenge_token="tok-old-life",
+        guardian_user_id=guardian,
+        provider_event_id="wa-old-life",
+        now=datetime.now(timezone.utc),
+    )
+
+    # Revoke, then re-enroll the same pair via the repository.
+    async with session_factory() as session:
+        await session.execute(
+            text("UPDATE guardian_child_links SET status = 'revoked' WHERE id = :id"),
+            {"id": enrollment_id},
+        )
+        await session.commit()
+    re_enrolled = await links.upsert_pending(
+        guardian_user_id=guardian, child_user_id=child, now=datetime.now(timezone.utc)
+    )
+    assert re_enrolled.status.value == "pending"
+    assert re_enrolled.guardian_authorized_at is None
+
+    # Replaying the consumed challenge and the old provider event fails closed.
+    now = datetime.now(timezone.utc)
+    with pytest.raises(ConsentChallengeRejected):
+        await repo.authorize_with_consent(
+            challenge_token="tok-old-life",
+            guardian_user_id=guardian,
+            provider_event_id="wa-replay-1",
+            now=now,
+        )
+    with pytest.raises(ConsentChallengeRejected):
+        await repo.authorize_with_consent(
+            challenge_token="tok-old-life",
+            guardian_user_id=guardian,
+            provider_event_id="wa-old-life",
+            now=now,
+        )
+
+    # A fresh presentation authorizes the new enrollment (append-only:
+    # two consent records for the pair across its two lives).
+    await _create_challenge(
+        repo,
+        token="tok-new-life",
+        guardian=guardian,
+        child=child,
+        enrollment_id=enrollment_id,
+    )
+    result = await repo.authorize_with_consent(
+        challenge_token="tok-new-life",
+        guardian_user_id=guardian,
+        provider_event_id="wa-new-life",
+        now=now,
+    )
+    assert result.outcome == "authorized"
+    records = await repo.get_for_pair(guardian_user_id=guardian, child_user_id=child)
+    assert [r.provider_event_id for r in records] == ["wa-old-life", "wa-new-life"]

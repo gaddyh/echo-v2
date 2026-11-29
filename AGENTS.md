@@ -380,12 +380,24 @@ execution layer (local WAHA REST API). Echo holds no WAHA credentials.
   missing/superseded/consumed/mismatched challenges and legacy token-less
   buttons fail closed with a fresh consent request. Never authorize based on
   "the latest pending enrollment".
+- One OPEN challenge per enrollment is a database invariant (migration
+  `0071`, partial unique index + create-retry) — a guardian never holds two
+  live consent buttons for the same enrollment. Presentation-vs-acceptance
+  and revocation-vs-acceptance races converge safely (row-locked).
+- Guard-flow QR buttons are enrollment-bound
+  (`onboarding:show_qr:<child_user_id>`) and the handler verifies the
+  requester's guardianship before provisioning; token-less legacy buttons
+  keep the old resolution for rolling deployments. WAHA pairing QRs and
+  disconnect notices for an enrolled child are delivered to the GUARDIAN's
+  conversation (the child has no Echo bot chat).
 - An unwired `guardian_consents` repo fails closed at both presentation and
   authorization. Provisioning gates in `start_pairing`, `show_pairing_qr` and
   `_resend_qr` refuse QR/session provisioning for pending-unauthorized child
   enrollments. Links authorized before this audit trail are grandfathered via
   `guardian_authorized_at` (no fabricated consent records, no forced
   re-consent); a re-consent strategy for them is a separate decision.
+  Re-enrolling a revoked pair RESETS the old authorization (fresh consent
+  required); idempotent replays only resume a currently-authorized link.
 - Authorization copy and policy constants live in
   `services/guard_consent.py`; the message links to the immutable
   versioned policy URL `/guard/privacy/versions/{version}`. The body must

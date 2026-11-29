@@ -437,3 +437,51 @@ handling.
 Items requiring business/legal decisions before the separate PRs: D1
 (retention periods), D3 (OpenAI tier), D5 (self-serve deletion), plus L4
 (operator entity) which blocks commercial launch regardless of code.
+
+---
+
+## 10. Final regression & integration review (commit series ending at head)
+
+### 10.1 New regression tests and the production invariants they protect
+
+| Test | Production invariant |
+|---|---|
+| `test_show_qr_provisions_the_intended_child_with_two_enrollments` | A guardian's QR action provisions the exact child whose consent they accepted — never whichever pending enrollment resolves first (multi-enrollment guardians). |
+| `test_show_qr_legacy_button_resolves_authorized_enrollment` | Rolling deployment: old token-less `onboarding:show_qr` buttons keep resolving the authorized enrollment (existing users' flows don't break). |
+| `test_show_qr_foreign_child_id_fails_closed` | A forged/foreign child id in a QR callback never provisions a session and leaks nothing. |
+| `test_show_qr_unauthorized_enrollment_re_presents_consent` | A QR action for an un-authorized enrollment re-presents consent instead of a QR. |
+| `test_consent_commits_message_fails_restart_then_retry_resumes` | Acceptance is exactly-once; WhatsApp delivery is at-least-once: a post-commit send failure + restart + guardian retry converges on the authorized state with ONE consent record, no re-consent, one QR flow, no duplicate session. |
+| `test_consent_disclosure_send_failure_after_challenge_persisted` | A persisted-but-undelivered challenge is superseded by the next presentation and can never be consumed out of band; nothing is authorized. |
+| `test_revoked_then_re_enrolled_pair_requires_fresh_consent` (+ Postgres twin) | Re-enrolling a revoked pair is a fresh enrollment: authorization state resets; consumed challenges and old provider events fail closed; a new consent presentation is required. |
+| Postgres `test_concurrent_challenge_creation_single_open` | At most one OPEN consent challenge per enrollment — the database-level invariant (partial unique index + retry), enforced under true concurrent transactions. |
+| Postgres `test_challenge_creation_racing_acceptance` | A presentation racing an acceptance converges: either the acceptance stands (consumed + authorized + consent) or the newer presentation superseded the clicked challenge (fail-closed). Never both, never neither. |
+| Postgres `test_revocation_concurrent_with_acceptance` | Revocation racing an acceptance always ends revoked and non-resumable via replay; row locks serialize the writers. |
+| `test_full_guard_lifecycle_through_real_routing_and_waha` | The complete commercial funnel works through the REAL boundaries — 360dialog webhook parsing, bot command routing, consent challenges, WAHA agent protocol, account-identity verification, message ingestion, Guard analysis and parent notification — with correct guardian/child/session identities at every step. Notably caught and fixed: the WAHA pairing QR and disconnect notices for an enrolled child were delivered to the CHILD's phone; they now go to the guardian's conversation. |
+| `test_pre_migration_customer_stays_active_and_notified` | Existing (pre-0069) enrollments: still active, still receiving Guard notifications, reconnect after auth loss without re-consent, no fabricated consent records. |
+| `test_pre_migration_customer_enrolls_additional_child_via_consent` | An existing guardian enrolling an additional child goes through the NEW consent process for that child only; the grandfathered child keeps no fabricated record. |
+| Postgres `test_populated_0068_upgrades_to_head_unchanged` | Rollout safety: upgrading a populated revision-0068 database (users, links in all statuses, connections, sessions, messages, incidents) through 0069-0071 changes no existing record, status or connection identity, and creates the consent tables EMPTY. The one-open-challenge index and consent→challenge FK exist. |
+| `test_legacy_button_routes_end_to_end_fail_closed` | Rolling deployment: an OLD token-less `onboarding:authorize` button, through the real 360dialog parser + router, fails closed into a fresh challenge-bound request — never authorizes. |
+
+### 10.2 QR binding fix (review finding 1)
+
+`handle_onboarding_show_qr()` no longer resolves the child via
+`_pending_for_guardian()`. Guard-flow QR buttons now carry the enrolled child
+id (`onboarding:show_qr:<child_user_id>`); the handler verifies the
+requester's guardianship link for that child (fail-closed otherwise) and
+provisions exactly that child. Legacy token-less buttons keep the old
+resolution so in-flight buttons from before the deployment keep working.
+`_prepare_instance`'s ready button is also child-bound when the provisioned
+user is an enrolled child.
+
+### 10.3 Rollback behavior (documented, not auto-executed)
+
+- **0071 → 0070** (safe, verified by test): drops only the partial unique
+  index `uq_guardian_consent_challenges_open_enrollment`. Consent tables and
+  data untouched.
+- **0070 / 0069 downgrade** would DROP `guardian_consent_challenges` /
+  `guardian_consents`. These are **consent audit records** — a production
+  downgrade must export them and get legal sign-off first. Do not downgrade
+  past 0070 without that review; the migrations' docstrings repeat this.
+- Rolling deployment order: application first (new code parses both old and
+  new button formats), then migrations. Old-format clicks fail closed with a
+  fresh consent request (tested end-to-end).

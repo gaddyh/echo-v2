@@ -867,6 +867,14 @@ class GuardianConsentChallengeRow(Base):
             "guardian_user_id",
             "status",
         ),
+        # At most one OPEN challenge per enrollment — the database-level
+        # invariant backing create_challenge's supersede-then-insert.
+        Index(
+            "uq_guardian_consent_challenges_open_enrollment",
+            "enrollment_id",
+            unique=True,
+            postgresql_where=text("status = 'open'"),
+        ),
     )
 
 

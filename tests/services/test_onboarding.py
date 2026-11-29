@@ -440,7 +440,10 @@ async def test_guardian_join_resumes_pending_authorization_and_authorized_qr(fak
         now=datetime.now(timezone.utc),
     )
     await service._start_guardian_onboarding(parent_phone)
-    assert bot.sent_buttons[-1][2] == [{"id": "onboarding:show_qr", "title": "הצג QR"}]
+    qr_buttons = bot.sent_buttons[-1][2]
+    assert len(qr_buttons) == 1
+    assert str(qr_buttons[0]["id"]).startswith(f"onboarding:show_qr:{child_id}")
+    assert qr_buttons[0]["title"] == "הצג QR"
     assert any("אוריה" in text for _phone, text in bot.sent)
 
 
@@ -605,7 +608,12 @@ async def test_parent_registers_child_authorizes_and_activates(fakes):
             text="היי, אני רוצה להצטרף לאקו גארד",
         )
     )
-    assert bot.sent_buttons[-1][2] == [{"id": "onboarding:show_qr", "title": "הצג QR"}]
+    child = await user_repo.get_by_phone(child_phone)
+    assert child is not None
+    qr_buttons = bot.sent_buttons[-1][2]
+    assert len(qr_buttons) == 1
+    assert str(qr_buttons[0]["id"]) == f"onboarding:show_qr:{child[0]}"
+    assert qr_buttons[0]["title"] == "הצג QR"
 
     green_client.set_state_sequence(["notAuthorized", "authorized"])
     green_client.account_phone = child_phone
@@ -1946,7 +1954,7 @@ async def test_second_guardian_authorizes_skips_qr_when_child_connected(fakes):
     # No QR button sent to guardian-b.
     assert not any(
         phone == ids["guardian_b_phone"]
-        and any(b["id"] == "onboarding:show_qr" for b in buttons)
+        and any(str(b["id"]).startswith("onboarding:show_qr:") for b in buttons)
         for phone, _body, buttons in bot.sent_buttons
     )
 
@@ -2041,10 +2049,12 @@ async def test_second_guardian_authorizes_shows_qr_when_no_child_connection(fake
         "מכשירים מקושרים" in text and phone == ids["guardian_b_phone"]
         for phone, text in bot.sent
     )
-    # Guardian-b received QR button.
+    # Guardian-b received QR button (bound to the enrolled child).
     assert any(
         phone == ids["guardian_b_phone"]
-        and any(b["id"] == "onboarding:show_qr" for b in buttons)
+        and any(
+            str(b["id"]) == f"onboarding:show_qr:{ids['child_id']}" for b in buttons
+        )
         for phone, _body, buttons in bot.sent_buttons
     )
 

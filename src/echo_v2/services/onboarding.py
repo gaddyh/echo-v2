@@ -147,7 +147,21 @@ _READY_FOR_QR = "החיבור מוכן! 🎉\nלחץ כדי לקבל את קוד
 _CONNECT_BUTTON = {"id": "onboarding:connect", "title": "חבר אותי"}
 
 # Button sent with _READY_FOR_QR (fetch QR after background creation).
+# Legacy (pre-enrollment-binding) WFM button — resolved to the user themself.
 _SHOW_QR_BUTTON = {"id": "onboarding:show_qr", "title": "הצג QR"}
+
+
+def _show_qr_button(child_user_id: str) -> dict[str, str]:
+    """Guard-flow [הצג QR] button, bound to the specific enrolled child.
+
+    The callback carries the child id under the stable
+    ``onboarding:show_qr`` namespace so the QR provisions the child the
+    guardian was offered — never whichever pending enrollment happens to
+    resolve first (a guardian may have several concurrent enrollments).
+    """
+    return {"id": f"onboarding:show_qr:{child_user_id}", "title": "הצג QR"}
+
+
 _GUARD_QR_BUTTON_BODY = (
     "ההוראות מוכנות. כשתהיו ליד שני הטלפונים, לחצו כדי להציג את ה־QR."
 )
@@ -533,7 +547,7 @@ class OnboardingService:
                 await self._bot.send_buttons(
                     normalized,
                     body_text=_GUARD_QR_BUTTON_BODY,
-                    buttons=[_SHOW_QR_BUTTON],
+                    buttons=[_show_qr_button(link.child_user_id)],
                 )
         elif status == "pending" and name is None:
             await self._bot.send_text(normalized, _NAME_PROMPT)
@@ -774,7 +788,7 @@ class OnboardingService:
         await self._bot.send_buttons(
             ctx.phone,
             body_text=_GUARD_QR_BUTTON_BODY,
-            buttons=[_SHOW_QR_BUTTON],
+            buttons=[_show_qr_button(link.child_user_id)],
         )
 
     async def _present_fresh_consent_request(self, ctx: OnboardingContext) -> None:
@@ -1184,6 +1198,17 @@ class OnboardingService:
                 self._prepare_instance(user_id, phone)
             )
 
+    async def _provisioned_qr_button(self, user_id: str) -> dict[str, str]:
+        """Child-bound [הצג QR] when the provisioned user is an enrolled
+        child; the legacy plain button for single-user (WFM) onboarding."""
+        if self._guardian_child_links is not None:
+            pending = await self._guardian_child_links.list_pending_for_child(user_id)
+            if pending or await self._guardian_child_links.list_active_for_child(
+                user_id
+            ):
+                return _show_qr_button(user_id)
+        return _SHOW_QR_BUTTON
+
     async def _prepare_instance(self, user_id: str, phone: str) -> None:
         """Background task: create a fresh instance for a pool-miss user.
 
@@ -1256,7 +1281,7 @@ class OnboardingService:
                 await self._bot.send_buttons(
                     phone,
                     body_text=_READY_FOR_QR,
-                    buttons=[_SHOW_QR_BUTTON],
+                    buttons=[await self._provisioned_qr_button(user_id)],
                 )
                 _logger.info(
                     "onboarding: WAHA session provisioned, awaiting QR user_hash=%s",
@@ -1294,7 +1319,7 @@ class OnboardingService:
                 await self._bot.send_buttons(
                     phone,
                     body_text=_READY_FOR_QR,
-                    buttons=[_SHOW_QR_BUTTON],
+                    buttons=[await self._provisioned_qr_button(user_id)],
                 )
                 _logger.info(
                     "onboarding: instance ready for user %s, awaiting show_qr click",
@@ -1922,10 +1947,15 @@ class OnboardingService:
         Hook for :class:`~echo_v2.services.waha_session_service.WahaSessionService`
         (WAHA's ``session.status`` SCAN_QR_CODE path): the QR is fetched from
         the assigned worker and pushed to the user's conversation through
-        the standard onboarding QR presentation. Raises on delivery failure
-        so the callback layer can retry (the effect stays queued).
+        the standard onboarding QR presentation. For an enrolled child the
+        QR goes to the GUARDIAN's conversation — the child has no Echo bot
+        chat, and the scan instructions open the QR on the parent's phone.
+        Raises on delivery failure so the callback layer can retry (the
+        effect stays queued).
         """
-        phone = await self._lookup_phone(user_id)
+        phone = await self._guardian_phone_for_child(
+            user_id
+        ) or await self._lookup_phone(user_id)
         if phone is None:
             raise RuntimeError(f"no phone found for user {user_id}")
         try:
@@ -2450,8 +2480,12 @@ class OnboardingService:
 
         Called by the Green webhook dispatcher on a CONNECTED →
         PAIRING_REQUIRED transition. Only sends if the user is ``active``.
+        For an enrolled child, the notice goes to the guardian's
+        conversation instead (the child has no Echo bot chat).
         """
-        phone = await self._lookup_phone(user_id)
+        phone = await self._guardian_phone_for_child(
+            user_id
+        ) or await self._lookup_phone(user_id)
         if phone is None:
             _logger.warning(
                 "onboarding: no phone for disconnect notification %s", user_id
@@ -2520,7 +2554,7 @@ class OnboardingService:
                     await self._bot.send_buttons(
                         parent_ctx.phone,
                         body_text=_GUARD_QR_BUTTON_BODY,
-                        buttons=[_SHOW_QR_BUTTON],
+                        buttons=[_show_qr_button(link.child_user_id)],
                     )
                     return
                 await self._bot.send_text(parent_ctx.phone, _PARENT_CONTACT_PROMPT)
@@ -2538,12 +2572,48 @@ class OnboardingService:
             return
         await self.start_pairing(ctx.user_id, ctx.phone)
 
-    async def handle_onboarding_show_qr(self, phone: str) -> None:
-        """Handle [הצג QR] for either legacy or child pairing."""
+    async def handle_onboarding_show_qr(
+        self, phone: str, child_user_id: str | None = None
+    ) -> None:
+        """Handle [הצג QR] for either legacy or child pairing.
+
+        Guard-flow buttons carry the enrolled child id
+        (``onboarding:show_qr:<child_user_id>``), so the QR provisions
+        exactly the child the guardian was offered — even when the guardian
+        holds several concurrent enrollments. The guardianship link is
+        verified before provisioning; an un-authorized enrollment gets a
+        fresh consent request instead of a QR. Token-less callbacks (old
+        buttons from before this binding) fall back to resolving the
+        guardian's authorized pending enrollment, and legacy single-user
+        onboarding keeps provisioning the user themself.
+        """
         ctx = await self.resolve_context(phone)
         if ctx is None:
             return
         if self._guardian_child_links is not None and ctx.onboarding_status == "active":
+            if child_user_id is not None:
+                link = await self._guardian_child_links.get_pending_for_pair(
+                    guardian_user_id=ctx.user_id, child_user_id=child_user_id
+                )
+                if link is None:
+                    link = await self._guardian_child_links.get_active_for_pair(
+                        guardian_user_id=ctx.user_id, child_user_id=child_user_id
+                    )
+                if link is None:
+                    # Forged/foreign child id — fail closed.
+                    _logger.info(
+                        "onboarding show_qr rejected: no guardianship link "
+                        "guardian_hash=%s child_hash=%s",
+                        _safe_correlation_id(ctx.user_id),
+                        _safe_correlation_id(child_user_id),
+                    )
+                    await self._bot.send_text(ctx.phone, _PARENT_CONTACT_PROMPT)
+                    return
+                if link.guardian_authorized_at is None:
+                    await self._send_guard_authorization(ctx.phone, link)
+                    return
+                await self.show_pairing_qr(link.child_user_id, ctx.phone)
+                return
             link = await self._pending_for_guardian(ctx.user_id)
             if link is not None and link.guardian_authorized_at is not None:
                 await self.show_pairing_qr(link.child_user_id, ctx.phone)
@@ -2771,6 +2841,25 @@ class OnboardingService:
             return True
 
         return await self._send_pairing_qr(user_id, phone, conn.ref, api_token)
+
+    async def _guardian_phone_for_child(self, user_id: str) -> str | None:
+        """Resolve the GUARDIAN's phone when ``user_id`` is an enrolled child.
+
+        Pairing QRs and disconnect notices for a child's WhatsApp belong in
+        the guardian's conversation (the child has no Echo bot chat). Falls
+        back to ``None`` when the user is not an enrolled child.
+        """
+        if self._guardian_child_links is None:
+            return None
+        pending = await self._guardian_child_links.list_pending_for_child(user_id)
+        links = [link for link in pending if link.guardian_authorized_at is not None]
+        if not links:
+            links = pending or await self._guardian_child_links.list_active_for_child(
+                user_id
+            )
+        if not links:
+            return None
+        return await self._lookup_phone(links[0].guardian_user_id)
 
     async def _lookup_phone(self, user_id: str) -> str | None:
         """Look up a user's phone by user_id via the user repo."""

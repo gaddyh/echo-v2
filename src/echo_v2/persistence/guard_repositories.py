@@ -381,6 +381,22 @@ class InMemoryGuardianChildLinkRepository:
         existing = self._links.get((guardian_user_id, child_user_id))
         if existing is not None and existing.status is GuardianChildLinkStatus.ACTIVE:
             return existing
+        if existing is not None and existing.status == "revoked":
+            # Re-enrollment after revocation is a FRESH enrollment: reset
+            # the old authorization so the previous enrollment's consent
+            # state can never authorize the new one.
+            link = GuardianChildLink(
+                id=existing.id,
+                guardian_user_id=guardian_user_id,
+                child_user_id=child_user_id,
+                status=GuardianChildLinkStatus.PENDING,
+                guardian_authorized_at=None,
+                safety_enabled_at=None,
+                created_at=existing.created_at,
+                updated_at=now,
+            )
+            self._links[(guardian_user_id, child_user_id)] = link
+            return link
         return self._upsert(
             guardian_user_id=guardian_user_id,
             child_user_id=child_user_id,
@@ -497,7 +513,7 @@ class InMemoryGuardianConsentRepository:
                 and existing.guardian_user_id == guardian_user_id
                 and existing.child_user_id == challenge.child_user_id
             ):
-                link = self._link_by_enrollment(challenge.enrollment_id)
+                link = self._currently_authorized_link(challenge.enrollment_id)
                 if link is not None:
                     return ConsentAuthorization("already_authorized", link, existing)
             raise ConsentChallengeRejected("provider_event_conflict")
@@ -513,7 +529,7 @@ class InMemoryGuardianConsentRepository:
                 None,
             )
             if consent is not None and consent.guardian_user_id == guardian_user_id:
-                link = self._link_by_enrollment(challenge.enrollment_id)
+                link = self._currently_authorized_link(challenge.enrollment_id)
                 if link is not None:
                     return ConsentAuthorization("already_authorized", link, consent)
             raise ConsentChallengeRejected("not_open")
@@ -598,6 +614,24 @@ class InMemoryGuardianConsentRepository:
             (link for link in self._links._links.values() if link.id == enrollment_id),
             None,
         )
+
+    def _currently_authorized_link(
+        self, enrollment_id: str
+    ) -> GuardianChildLink | None:
+        """Idempotent-replay lookup that refuses stale authorization.
+
+        A replay may only resume an enrollment whose authorization is
+        still in force; a revoked (or revoked-then-re-enrolled, i.e.
+        authorization-reset) link fails closed and requires fresh consent.
+        """
+        link = self._link_by_enrollment(enrollment_id)
+        if (
+            link is None
+            or link.guardian_authorized_at is None
+            or link.status == "revoked"
+        ):
+            return None
+        return link
 
 
 class InMemoryGuardChatStateRepository:
