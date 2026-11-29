@@ -487,22 +487,31 @@ class GuardSimpleAnalysisWorker:
             or not _sampled(sample_key, guard_type, sample_rate)
         ):
             return None
-        serialized_input = serialize_production_input(
-            conversation, guard_type=guard_type
-        )
-        return GuardJudgeJobPayload(
-            guard_type=guard_type,
-            serialized_input=serialized_input,
-            analyzer_output=_assessment_output(assessment, guard_type),
-            analyzer_model=assessment.model,
-            analyzer_prompt_version=assessment.prompt_version,
-            analyzer_version=assessment.analyzer_version,
-            analyzer_policy=_production_policy(guard_type),
-            context_hash=hashlib.sha256(serialized_input.encode("utf-8")).hexdigest(),
-            judge_prompt_version=judge.prompt_version,
-            judge_model=judge.model,
-            judge_provider=judge.provider,
-        )
+        try:
+            serialized_input = serialize_production_input(
+                conversation, guard_type=guard_type
+            )
+            return GuardJudgeJobPayload(
+                guard_type=guard_type,
+                serialized_input=serialized_input,
+                analyzer_output=_assessment_output(assessment, guard_type),
+                analyzer_model=assessment.model,
+                analyzer_prompt_version=assessment.prompt_version,
+                analyzer_version=assessment.analyzer_version,
+                analyzer_policy=_production_policy(guard_type),
+                context_hash=hashlib.sha256(
+                    serialized_input.encode("utf-8")
+                ).hexdigest(),
+                judge_prompt_version=judge.prompt_version,
+                judge_model=judge.model,
+                judge_provider=judge.provider,
+            )
+        except Exception:
+            _logger.exception(
+                "failed to prepare Guard %s judge job; preserving assessment",
+                guard_type,
+            )
+            return None
 
     async def _dispatch_judge_jobs(self) -> bool:
         if (

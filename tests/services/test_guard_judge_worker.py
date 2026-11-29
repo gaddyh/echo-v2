@@ -227,6 +227,50 @@ async def test_judge_runs_after_alert_path_and_queues_potential_missed_case(
 
 
 @pytest.mark.asyncio
+async def test_judge_job_preparation_failure_does_not_block_assessment_or_alert(
+    monkeypatch,
+) -> None:
+    import echo_v2.services.guard_simple_worker as worker_module
+
+    monkeypatch.setattr(
+        worker_module,
+        "serialize_production_input",
+        lambda **kwargs: (_ for _ in ()).throw(RuntimeError("serialization failed")),
+    )
+    states = InMemoryGuardChatStateRepository()
+    await states.upsert_on_message(
+        child_user_id="child",
+        chat_id="chat@c.us",
+        observed_at=NOW,
+        next_analysis_at=NOW,
+        pending_since=NOW,
+        connection_id="connection",
+    )
+    assessments = InMemoryGuardSimpleAssessmentRepository()
+    outbox = InMemoryGuardJudgeEvaluationRepository()
+    events: list[str] = []
+    worker = GuardSimpleAnalysisWorker(
+        state_repo=states,
+        processor=FakeProcessor(),
+        commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
+            states,
+            assessments,
+            InMemoryParentAttentionDeliveryOutcomeRepository(),
+            judge_evaluations=outbox,
+        ),
+        users=FakeUsers(),
+        delivery=FakeDelivery(events),
+        security_judge=FakeJudge(events, asyncio.Event()),
+        judge_evaluations=outbox,
+    )
+
+    assert await worker.run_once()
+    assert events == ["alert-evaluated"]
+    assert len(assessments.assessments) == 1
+    assert outbox.jobs == []
+
+
+@pytest.mark.asyncio
 async def test_provider_failure_does_not_block_assessment_or_alert_delivery() -> None:
     states = InMemoryGuardChatStateRepository()
     await states.upsert_on_message(
