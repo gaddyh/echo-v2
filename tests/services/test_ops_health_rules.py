@@ -7,7 +7,10 @@ from datetime import datetime, timedelta, timezone
 from echo_v2.services.ops_center_service import OpsCenterSettings
 from echo_v2.services.ops_health_rules import OpsHealthRules, overall_status
 
-NOW = datetime(2026, 11, 27, 12, 0, 0, tzinfo=timezone.utc)
+# The rules evaluate ages against the real clock, so the fixture "now" must
+# track it — a hardcoded date turns every below-threshold assertion into a
+# time bomb once the calendar moves past it.
+NOW = datetime.now(timezone.utc)
 
 
 def _settings(**overrides) -> OpsCenterSettings:

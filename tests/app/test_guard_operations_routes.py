@@ -186,6 +186,42 @@ async def test_admin_page_is_echo_operations_center() -> None:
     assert "lorem" not in page.text.lower()
 
 
+def test_admin_page_desktop_refactor_structure() -> None:
+    """Desktop refactor: summary band, attention section, client-side user
+    filters, right-side detail drawer, and worker CPU / RAM resource usage
+    columns next to worker health — all on the existing data contract."""
+    lowered = ADMIN_DASHBOARD_PAGE.lower()
+    for needle in (
+        "attention required",
+        'id="health"',
+        "users needing attention",
+        "healthy monitoring",
+        "available capacity",
+        "pending / failed commands",
+        'id="drawer"',
+        'id="q"',
+        'id="view"',
+        'id="pfilter"',
+        "needs attention",
+        "vm_cpu_percent",
+        "vm_ram_total_bytes",
+    ):
+        assert needle in lowered
+    # Wide tables scroll inside their wrapper, never the page: the page
+    # container has no max-width cap and tables live in overflow wrappers.
+    squashed = ADMIN_DASHBOARD_PAGE.replace(" ", "").replace("\n", "")
+    assert "max-width:1440px" not in squashed
+    assert ".table-wrap{overflow-x:auto" in squashed
+    # Existing health classifications are reused, relabeled client-side only.
+    for classification in (
+        "connected_processing",
+        "worker_unavailable",
+        "awaiting_pairing",
+        "ingestion_backlog",
+    ):
+        assert classification in lowered
+
+
 async def test_admin_session_forwards_admin_scope() -> None:
     sessions = InMemoryWaitingListSessionRepository()
     tokens = WaitingListTokenService(sessions)
