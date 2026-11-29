@@ -860,6 +860,11 @@ async def test_error_view_merges_sanitizes_and_paginates(
         session_factory, child, "waha", "connected", "echo-waha-1"
     )
     await insert_worker(session_factory, "worker-1")
+    # The error view windows against the real clock (it takes no injected
+    # clock), so these rows must be fresh relative to it — the module-level
+    # NOW fixture is frozen for the snapshot tests and would fall outside
+    # the default 24h window as soon as the calendar moves past it.
+    fresh = datetime.now(timezone.utc)
     # Two failed inbox rows (one exhausted), one with a messy error string.
     await insert_inbox_row(
         session_factory,
@@ -867,6 +872,8 @@ async def test_error_view_merges_sanitizes_and_paginates(
         message_id="m-1",
         status="failed",
         attempt_count=1,
+        whatsapp_timestamp=fresh - timedelta(minutes=5),
+        received_at=fresh - timedelta(minutes=4),
     )
     await insert_inbox_row(
         session_factory,
@@ -875,6 +882,8 @@ async def test_error_view_merges_sanitizes_and_paginates(
         status="failed",
         attempt_count=3,
         data="{}",
+        whatsapp_timestamp=fresh - timedelta(minutes=5),
+        received_at=fresh - timedelta(minutes=4),
     )
     await _exec(
         session_factory,
@@ -893,7 +902,7 @@ async def test_error_view_merges_sanitizes_and_paginates(
         VALUES (gen_random_uuid(), 'openai', 'guard_security', 'gpt-5.6-luna',
                 'tokens', 'unknown', 'error', 'RateLimitError', :at)
         """,
-        {"at": NOW - timedelta(hours=1)},
+        {"at": fresh - timedelta(hours=1)},
     )
 
     view = OpsErrorView(
