@@ -195,7 +195,7 @@ After each analysis run, an LLM judge (`services/analysis_judge.py`) evaluates w
 - **0.5** = debatable / ambiguous
 - **0.0** = decision is wrong
 
-The judge uses a different model (`JUDGE_MODEL_NAME`, default `gpt-5.4`) from the analyzer (`gpt-5.6-luna`) to reduce same-model bias. Judge scores are visible in the LangSmith dashboard as feedback on each `wfm.analysis` run.
+The judge uses a different model (`JUDGE_MODEL_NAME`, default `gpt-5.4`) from the analyzer (`gpt-5.6-luna`) to reduce same-model bias. Judge scores are visible in the LangSmith dashboard as feedback on each `wfm.analysis` run. The judge is disabled by default (`WFM_JUDGE_ENABLED=false`); set `WFM_JUDGE_ENABLED=true` to run it.
 
 ### Judge disagreement flywheel
 
@@ -456,6 +456,7 @@ pytest -m eval -k judge -v -s      # Judge eval harness (real API calls)
 | `LANGSMITH_WORKSPACE_ID` | No | — | LangSmith workspace ID |
 | `OBSERVABILITY_HASH_KEY` | If tracing | — | HMAC key for hashing IDs in trace metadata (required when `LANGSMITH_TRACING=true`) |
 | `JUDGE_MODEL_NAME` | No | `gpt-5.4` | LLM model for the judge (different from analyzer to reduce bias) |
+| `WFM_JUDGE_ENABLED` | No | `false` | Enable the WaitingForMe LLM judge (`wfm.judge` runs after each committed analysis) — judge LLM calls, LangSmith judge feedback, and annotation-queue items are all skipped when disabled |
 | `JUDGE_ANNOTATION_QUEUE_ID` | No | — | LangSmith annotation queue ID for judge disagreements (score 0.0/0.5). Create with `scripts/setup_annotation_queue.py` |
 | `USER_ANNOTATION_QUEUE_ID` | No | — | LangSmith annotation queue ID for user-reported false positives ("לא מחכים לי" / detected_incorrectly). Create with `scripts/setup_user_annotation_queue.py` |
 | `ECHO_OWNER_PHONE` | No | — | Phone number for WhatsApp alert summaries |
