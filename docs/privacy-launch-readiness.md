@@ -123,26 +123,43 @@ test_consent_records_cascade_with_user_deletion`).
 
 ## 5. Consent audit trail (this PR)
 
-- **Table** `guardian_consents` (migration `0069`): guardian, child,
-  `consented_at` (UTC), `privacy_policy_version` + `privacy_policy_sha256`,
-  `consent_message_version` + full `consent_message_snapshot`,
-  `provider_event_id` (unique — idempotent on provider redelivery), append-only.
-- **Enforcement:** `handle_onboarding_authorize` persists the record
-  **before** authorizing the link; persistence failure or missing repository
-  ⇒ fail closed (no authorization, no QR). Provisioning gates added to
-  `start_pairing`, `show_pairing_qr`, `_resend_qr` for pending-unauthorized
-  child enrollments. `_activate_child_connection` already required
-  `guardian_authorized_at`.
-- **Stale/duplicate events:** authorize clicks are bound to the enrollment the
-  message was presented for (in-memory challenge map); clicks whose enrollment
-  is no longer pending are rejected and the current enrollment re-presented.
+- **Challenges** `guardian_consent_challenges` (migration `0070`): every
+  consent presentation is persisted BEFORE the interactive message is sent —
+  unique challenge token, guardian, child, enrollment
+  (`guardian_child_links.id`), the exact `privacy_policy_version` + SHA-256
+  and `consent_message_version` + full message snapshot shown, creation
+  timestamp, and consumption status (`open` / `consumed` / `superseded`).
+  The button callback carries the token under the stable
+  `onboarding:authorize:<token>` namespace.
+- **Acceptance** `guardian_consents` (migration `0069`): append-only record
+  per acceptance — guardian, child, UTC `consented_at`, the PRESENTED policy
+  version + SHA-256 and message snapshot (copied from the challenge, never
+  re-read from the deployed constants), `provider_event_id` (unique), and
+  `challenge_token` linking back to the presentation.
+- **Transactional authorization** (`authorize_with_consent`,
+  Postgres row-locked `SELECT … FOR UPDATE` on the challenge): challenge
+  validation + consumption, consent insertion, and guardian-child link
+  authorization commit as ONE transaction. Concurrent clicks serialize;
+  a duplicate provider event is only valid against the exact same challenge
+  and enrollment (replays across enrollments raise
+  `provider_event_conflict` and are never re-recorded); any failure rolls
+  everything back (verified by a DB-trigger rollback test).
+- **Fail-closed semantics:** missing, superseded, consumed-unexplainable,
+  mismatched-guardian, revoked-enrollment and legacy (token-less) clicks
+  authorize nothing and trigger a fresh consent request. Authorization is
+  never resolved from "the latest pending enrollment" — only from the
+  challenge's enrollment.
+- **Provisioning gates** in `start_pairing` / `show_pairing_qr` /
+  `_resend_qr` block QR provisioning for pending-unauthorized child
+  enrollments and re-present the authorization message.
 - **Legacy users:** links authorized before this deployment keep working
   (grandfathered via `guardian_authorized_at`); **no consent records are
   fabricated** for them. A re-consent strategy for them is decision D2 below.
 - **Policy versioning:** `PRIVACY_POLICY_VERSION` + pinned SHA-256
-  (`services/guard_consent.py`); archived versions served at
-  `/guard/privacy/versions/{version}` (`static/privacy_archive/`); drift test
-  forces conscious version bumps.
+  (`services/guard_consent.py`); the authorization message links to the
+  immutable versioned URL `/guard/privacy/versions/{version}`; archived
+  versions served from `static/privacy_archive/`; drift test forces
+  conscious version bumps.
 
 ---
 
@@ -191,9 +208,8 @@ test_consent_records_cascade_with_user_deletion`).
   if the connector forwards history, it is persisted as normal messages.
 - **O9 — Re-consent mechanism for material policy changes** is documented
   (policy §13) but not implemented as a forced re-acceptance flow.
-- **O10 — In-memory consent challenge map** is per-process; after a restart
-  the stale-click check is skipped until the next authorization message.
-  Acceptable for the single-process bot; documented in code.
+- **O10 — Unconsumed consent challenges accumulate** (tiny rows; no TTL or
+  cleanup job). Low priority; superseded automatically per enrollment.
 
 ### Decisions needed from the business
 
@@ -262,4 +278,162 @@ The privacy policy deliberately contains no commercial terms. Before charging:
 - [ ] O7: Minimize raw text on admin surfaces.
 - [ ] O9: Forced re-consent flow on material policy change.
 - [ ] Self-serve account deletion (O5/D5).
-- [ ] O10: Persist consent challenges if the service becomes multi-process.
+- [ ] O10: Add a cleanup job for old unconsumed consent challenges.
+
+---
+
+## 9. Privacy launch blockers — implementation plans & PR scoping
+
+Assessment requested during PR #151 review. **None of these behavior changes
+ship in PR #151** (it is already scoped to the consent audit trail + policy);
+each has a concrete plan below. PR #151 DOES land the wording changes and the
+audit trail they depend on.
+
+### 9.1 OpenAI data-sharing incentives (L2 / D3)
+
+**Verified (repo):** `service_tier=incentivized-tier` is set nowhere in code —
+it is an OpenAI account/project-level setting. Repository evidence:
+`AGENTS.md` ("production OpenAI account runs on the data-sharing incentives
+program"), `src/echo_v2/reporting/pricing.yaml` (`openai_incentivized_tier`
+quota config), `pricing_service.py`, `ops_center_service.py` (quota
+monitoring). **Not verifiable from the repo:** the actual account setting —
+must be confirmed in OpenAI org settings → data controls.
+
+**Implications of disabling:**
+- Lose complimentary daily tokens (~10M/day mini family, ~1M/day large
+  family). Pilot-scale usage would begin billing at list prices.
+- `estimated_cost_usd` semantics improve: today they are list-price exposure
+  while invoices ≈ $0; after disabling they approximate real billing.
+- `pricing.yaml` `openai_incentivized_tier` quota monitoring and the daily
+  pool alerts become obsolete and should be removed in the same PR.
+- Privacy policy §4 currently discloses the tier honestly ("חשבון ה־OpenAI
+  של השירות פועל, נכון למועד עדכון מדיניות זו, במסגרת תוכנית שיתוף נתונים…").
+  If disabled, the sentence must be removed/updated in the same change
+  (bump `PRIVACY_POLICY_VERSION` + sha).
+
+**Plan (separate focused PR, ~half a day):** flip the account setting →
+verify with one live request that responses no longer carry
+`service_tier=incentivized-tier` → remove quota monitoring from
+`pricing.yaml`/ops dashboards → update AGENTS.md + policy §4 + drift-test
+sha. Alternatively keep the tier and accept the disclosure — explicit
+business/legal decision (D3) either way.
+
+### 9.2 LangSmith — prevent child conversation content in traces (L1)
+
+**Verified tracing paths (repo):**
+1. `app/main.py:104-120` — when `LANGSMITH_TRACING` is on, the shared OpenAI
+   client is wrapped with `wrap_openai`, and `LANGSMITH_HIDE_INPUTS/OUTPUTS`
+   are setdefault to **`"false"`** (with a TODO). Unless the production env
+   explicitly sets them to `true`, raw Guard analysis prompts (conversation
+   text, child name, chat JIDs) and model outputs are exported to LangSmith.
+2. `@traceable` service spans (`observability/sanitizers.py`) — PII-safe:
+   IDs HMAC-hashed, text/phones/payloads stripped (verified by
+   `tests/observability/test_sanitizers.py`).
+3. `feedback_service.py` — WFM false-positive runs are enqueued to a LangSmith
+   annotation queue for human review (gated by `USER_ANNOTATION_QUEUE_ID`;
+   best-effort). This is the WaitingForMe (adult, own-account) product — but
+   the runs live in the same LangSmith project as any Guard traces.
+4. `chat_analysis_worker.py` attaches run IDs to WFM results (same project).
+
+**Plan (separate focused PR, ~1 day):**
+- Change `main.py` setdefaults to `"true"` (or delete the setdefaults so the
+  SDK default — hide — applies); update the `observability/tracing.py`
+  docstring that currently contradicts the behavior.
+- Add a startup assertion/warning when tracing is on and either env var is
+  explicitly `"false"` in production.
+- Decide the annotation-queue path (D3-adjacent): keep it disabled in
+  production (`USER_ANNOTATION_QUEUE_ID` unset) or move WFM review traffic to
+  a separate LangSmith project with its own retention.
+- Verify no other custom metadata path attaches raw content
+  (`run_tree.add_metadata` callers — currently hashes only).
+- Update policy §4 (tracing disclosure stays accurate either way — it
+  already says traces "may include" content).
+
+### 9.3 WAHA inbox — purge suppressed history + bounded retention (O1)
+
+**Verified (repo):** history-sync rows are identified
+(`SourceWebMsg` flag), stored verbatim (full content) in
+`waha_event_inbox.data`, skipped before analysis, marked `processed` — and
+**never deleted** (`postgres_waha_event_inbox.py` has no delete path). The
+ingest transaction and `(session, message_id)` dedup key rely on rows
+existing until claimed.
+
+**Plan (separate focused PR, ~1–2 days):**
+1. At suppression time (in `WahaMessageConsumer.run_once`'s bulk
+   `complete_claimed_many` path), blank the `data` payload of
+   history-suppressed rows (set to `{}` / a tombstone) — content never
+   needed again since the row is already processed and will never be
+   reprocessed (`processed_at` guard + revision checks protect redelivery).
+2. Add a bounded retention sweeper for ALL processed rows (configurable
+   `WAHA_INBOX_RETENTION_DAYS`, no invented default — business decision D1
+   required; propose 7 days to match the connector's own sweep). Batched
+   `DELETE ... WHERE processed_at < now() - interval ... LIMIT` in a periodic
+   worker; only ever deletes `processed_at IS NOT NULL` rows so delivery
+   reliability and dedup are untouched (unprocessed rows are never purged).
+3. Guard the sweeper with a feature flag default-off until tested at volume
+   (the 2026-11 event_inbox incident showed index/poll sensitivity).
+4. Tests: suppression blanks payload; sweeper deletes only processed+old
+   rows; dedup key behavior unchanged for fresh batches.
+
+### 9.4 Retention for raw messages and media-derived content (O2 / D1)
+
+**Verified (repo):** no automated retention exists for `messages`,
+`message_enrichments`, guard assessments/incidents/alerts; transcripts are
+written back into `messages.text`; media binaries already auto-expire (~24 h
+best-effort). Backups unverified (hosting config).
+
+**Plan (separate focused PR, ~2–3 days after D1 decides the periods):**
+- New periodic retention worker (pattern: `ops_metrics_recorder`'s 30-day
+  sweep) with per-table configurable periods (`MESSAGES_RETENTION_DAYS`,
+  `ASSESSMENTS_RETENTION_DAYS`, …) — defaults deliberately not invented here.
+- Deleting per child means deleting `messages` + `chats` state +
+  `message_enrichments` + guard records scoped by `child_user_id`
+  (all have the FK / column).
+- Coordinate with backup rotation so the policy can state the effective
+  worst-case retention (active systems vs backups).
+- Update policy §8 matrix rows from "כל עוד החשבון פעיל" to the enforced
+  periods once they exist; drift-test the sha.
+
+### 9.5 Comprehensive child/account deletion (O4/O5/D5)
+
+**Verified (repo):** manual scripts only — `scripts/remove_user_cleanly.py`
+(Baileys: connector logout + connection/auth/`media_blobs` deletion + user
+delete with FK cascade) and `scripts/delete_user_by_name.py` (Green). No
+self-serve path, no WAHA session cleanup in scripts, no external-processor
+handling.
+
+**Plan (separate focused PR(s), ~3–5 days):**
+1. One "delete account" service operation (admin-triggered initially, per
+   decision D5 on self-serve) that orchestrates, with a completion report:
+   - Echo DB: `users` delete (cascades messages, enrichments, links,
+     consents, challenges, assessments, incidents, outcomes).
+   - Baileys connector: logout + delete `whatsapp_connections` row,
+     `auth_credentials`/`auth_keys`, `media_blobs`, remaining `event_inbox`
+     rows (reuse `remove_user_cleanly.py` logic as a service).
+   - WAHA sessions: stop/delete session via the existing agent command path
+     (`waha_sessions` + agent command); verify the agent purges local state.
+   - Media cache: temp-only, 24 h auto-expiry — verify with a forced sweep.
+   - External processors (OpenAI/Gemini/Modal/LangSmith): cannot be deleted
+     — must be documented in the policy (already worded accurately).
+   - Backups: document rotation bounds.
+2. Same operation for a single child enrollment (link revoke + child-scoped
+   purge of the tables in 9.4).
+3. Idempotent + resumable (a checklist table or per-step statuses), since
+   connector/agent calls can partially fail.
+4. Tests: Postgres cascade coverage (exists for consents — extend), service
+   orchestration with fake connectors/agents, partial-failure resume.
+
+### 9.6 Scoping summary
+
+| Change | PR |
+|---|---|
+| Consent challenges, transactional authorization, policy rewrite, audit doc | **PR #151 (this PR)** |
+| OpenAI tier disable + monitoring/policy cleanup | Separate PR (after D3 decision) |
+| LangSmith hide-inputs default + annotation-queue decision | Separate PR (~1 day) |
+| WAHA inbox content purge + processed-row retention | Separate PR (~1–2 days; needs D1) |
+| Messages/assessments retention worker | Separate PR (~2–3 days; needs D1) |
+| Comprehensive deletion service (account + child) | Separate PR(s) (~3–5 days; needs D5) |
+
+Items requiring business/legal decisions before the separate PRs: D1
+(retention periods), D3 (OpenAI tier), D5 (self-serve deletion), plus L4
+(operator entity) which blocks commercial launch regardless of code.

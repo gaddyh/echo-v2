@@ -110,9 +110,16 @@ class OnboardingConnect:
 
 @dataclass(frozen=True)
 class OnboardingAuthorize:
-    """Guardian confirmed parental responsibility and Guard monitoring."""
+    """Guardian confirmed parental responsibility and Guard monitoring.
+
+    ``provider_event_id`` identifies the inbound interaction that
+    constituted acceptance; ``challenge_token`` binds the click to the
+    durable consent challenge presented in the button
+    (``onboarding:authorize:<token>``).
+    """
 
     provider_event_id: str | None = None
+    challenge_token: str | None = None
 
 
 @dataclass(frozen=True)
@@ -267,6 +274,16 @@ class BotCommandParser:
         if callback_id == "onboarding:authorize":
             return OnboardingAuthorize(
                 provider_event_id=event.event_id if event is not None else None
+            )
+        if callback_id.startswith("onboarding:authorize:"):
+            # Challenge-bound consent button: the token suffix binds the
+            # click to the exact durable presentation.
+            challenge_token = callback_id.removeprefix("onboarding:authorize:")
+            if not challenge_token:
+                return None
+            return OnboardingAuthorize(
+                provider_event_id=event.event_id if event is not None else None,
+                challenge_token=challenge_token,
             )
         if callback_id == "onboarding:show_qr":
             return OnboardingShowQr()

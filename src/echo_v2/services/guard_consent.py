@@ -14,10 +14,15 @@ Versioning rules:
   ``src/echo_v2/app/static/privacy.html`` changes materially. The accepted
   version (plus its SHA-256) is stored on every consent record, and past
   versions remain retrievable under ``static/privacy_archive/`` via
-  ``GET /guard/privacy/versions/{version}``.
+  ``GET /guard/privacy/versions/{version}``. The authorization message
+  links to that versioned, immutable URL so the guardian reads the exact
+  policy document their consent will be recorded against.
 - ``CONSENT_MESSAGE_VERSION`` must be bumped whenever the authorization
-  message copy changes. The exact message body is snapshotted into the
-  consent record, so a version bump makes re-consent analysis possible.
+  message copy changes. The exact message body is snapshotted into a
+  durable consent challenge BEFORE the message is sent (see
+  ``OnboardingService._send_guard_authorization``), so the consent record
+  written on acceptance always reflects the versions actually presented —
+  not the versions deployed at click time.
 - ``tests/services/test_guard_consent.py`` fails when ``privacy.html``
   changes without a matching ``PRIVACY_POLICY_SHA256`` update, forcing the
   version bump to happen consciously.
@@ -47,10 +52,10 @@ GUARD_PRIVACY_PATH = "/guard/privacy"
 
 PRIVACY_POLICY_VERSION = "2026-11-29.1"
 PRIVACY_POLICY_SHA256 = (
-    "c47da7cfa7e2a6d978a1539654651fe18f8c7e0d80ef9bccc3606b929dff10da"
+    "2073225d63b8181e64db488de43fbfc462084cd43b8edb2a7f07fae0b12594ce"
 )
 
-CONSENT_MESSAGE_VERSION = "2026-11-29.auth.1"
+CONSENT_MESSAGE_VERSION = "2026-11-29.auth.2"
 
 PRIVACY_POLICY_FILE = (
     Path(__file__).resolve().parent.parent / "app" / "static" / "privacy.html"
@@ -81,7 +86,7 @@ _AUTHORIZATION_BODY_TEMPLATE = (
     "• ניתן לנתק את החיבור בכל עת.\n"
     "\n"
     "למדיניות הפרטיות המלאה:\n"
-    "{base_url}" + GUARD_PRIVACY_PATH + "\n"
+    "{base_url}" + GUARD_PRIVACY_PATH + "/versions/" + PRIVACY_POLICY_VERSION + "\n"
     "\n"
     "בלחיצה על ״אישור״, את/ה מצהיר/ה כי את/ה ההורה או האפוטרופוס המוסמך של "
     "הילד, כי קראת את מדיניות הפרטיות ואת/ה מאשר/ת את תנאיה."

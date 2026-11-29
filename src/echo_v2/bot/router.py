@@ -114,7 +114,10 @@ class OnboardingEntry(Protocol):
     async def handle_onboarding_connect(self, phone: str) -> None: ...
 
     async def handle_onboarding_authorize(
-        self, phone: str, provider_event_id: str | None = None
+        self,
+        phone: str,
+        provider_event_id: str | None = None,
+        challenge_token: str | None = None,
     ) -> None: ...
 
     async def handle_onboarding_qr(self, phone: str) -> bool: ...
@@ -304,11 +307,16 @@ class BotCommandRouter:
             case OnboardingConnect():
                 # Pending user tapped 'חבר אותי' — start pairing.
                 await self._onboarding.handle_onboarding_connect(event.user_phone)
-            case OnboardingAuthorize(provider_event_id=provider_event_id):
-                # Guardian accepted the Guard consent disclosure — persist
-                # the consent audit record tied to this inbound interaction.
+            case OnboardingAuthorize(
+                provider_event_id=provider_event_id,
+                challenge_token=challenge_token,
+            ):
+                # Guardian accepted the Guard consent disclosure — the
+                # challenge token binds the click to the exact durable
+                # presentation, and the provider event identifies the
+                # inbound interaction that constituted acceptance.
                 await self._onboarding.handle_onboarding_authorize(
-                    event.user_phone, provider_event_id
+                    event.user_phone, provider_event_id, challenge_token
                 )
             case OnboardingShowQr():
                 # Pending user tapped 'הצג QR' — fetch + send QR.

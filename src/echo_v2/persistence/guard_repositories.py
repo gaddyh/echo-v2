@@ -17,7 +17,12 @@ from echo_v2.domain.guard_alert import (
     GuardAlertEvaluation,
     GuardThresholdState,
 )
-from echo_v2.domain.guard_consent import GuardianConsentRecord
+from echo_v2.domain.guard_consent import (
+    ConsentAuthorization,
+    ConsentChallengeRejected,
+    GuardianConsentChallenge,
+    GuardianConsentRecord,
+)
 from echo_v2.services.guard_taxonomy import GuardDecision
 
 __all__ = [
@@ -88,15 +93,44 @@ class GuardianChildLinkRepository(Protocol):
 
 @runtime_checkable
 class GuardianConsentRepository(Protocol):
-    """Append-only audit trail of guardian consent acceptances.
+    """Durable consent challenges + append-only acceptance audit trail.
 
-    Records are specific to a guardian-child enrollment and are never
-    mutated. ``record_consent`` is idempotent on ``provider_event_id``:
-    the same inbound interaction redelivered by the provider must not
-    create a second record.
+    Challenges bind each consent presentation to one enrollment
+    (guardian-child link) and snapshot the exact policy + message versions
+    shown. ``authorize_with_consent`` validates the challenge, consumes
+    it, inserts the consent record, and authorizes the guardian-child link
+    in a single transaction — acceptance is atomic and a duplicate
+    provider event is only valid against the same challenge and
+    enrollment. Records are append-only and never mutated.
     """
 
-    async def record_consent(self, record: GuardianConsentRecord) -> None: ...
+    async def create_challenge(
+        self, challenge: GuardianConsentChallenge
+    ) -> GuardianConsentChallenge:
+        """Persist a new open challenge, superseding other open challenges
+        for the same enrollment."""
+        ...
+
+    async def get_challenge(
+        self, challenge_token: str
+    ) -> GuardianConsentChallenge | None: ...
+
+    async def authorize_with_consent(
+        self,
+        *,
+        challenge_token: str,
+        guardian_user_id: str,
+        provider_event_id: str | None,
+        now: datetime,
+    ) -> ConsentAuthorization:
+        """Atomically consume the challenge, record consent, authorize the link.
+
+        Raises :class:`ConsentChallengeRejected` (nothing authorized,
+        nothing persisted) for missing, stale, invalid or mismatched
+        challenges, or when the provider event was already recorded
+        against a different challenge/enrollment.
+        """
+        ...
 
     async def get_for_pair(
         self, *, guardian_user_id: str, child_user_id: str
@@ -399,30 +433,134 @@ class InMemoryGuardianChildLinkRepository:
 
 
 class InMemoryGuardianConsentRepository:
-    def __init__(self) -> None:
+    """In-memory consent challenges + audit trail.
+
+    Pass the SAME ``links`` repository the service uses so
+    ``authorize_with_consent`` can atomically (single-threaded asyncio)
+    validate + consume the challenge, insert the consent record, and
+    authorize the link — mirroring the Postgres single-transaction
+    implementation.
+    """
+
+    def __init__(
+        self, links: InMemoryGuardianChildLinkRepository | None = None
+    ) -> None:
         self._records: list[GuardianConsentRecord] = []
+        self._challenges: dict[str, GuardianConsentChallenge] = {}
+        self._links = links
         self._next_id = 1
 
-    async def record_consent(self, record: GuardianConsentRecord) -> None:
-        if (
-            record.provider_event_id is not None
-            and await self.get_by_provider_event_id(record.provider_event_id)
-            is not None
-        ):
-            return
-        stored = GuardianConsentRecord(
-            id=f"consent-{self._next_id}",
-            guardian_user_id=record.guardian_user_id,
-            child_user_id=record.child_user_id,
-            consented_at=record.consented_at,
-            privacy_policy_version=record.privacy_policy_version,
-            privacy_policy_sha256=record.privacy_policy_sha256,
-            consent_message_version=record.consent_message_version,
-            consent_message_snapshot=record.consent_message_snapshot,
-            provider_event_id=record.provider_event_id,
+    async def create_challenge(
+        self, challenge: GuardianConsentChallenge
+    ) -> GuardianConsentChallenge:
+        for token, existing in self._challenges.items():
+            if (
+                existing.enrollment_id == challenge.enrollment_id
+                and existing.status == "open"
+            ):
+                self._challenges[token] = replace(existing, status="superseded")
+        stored = replace(
+            challenge,
+            id=challenge.id or f"challenge-{self._next_id}",
         )
         self._next_id += 1
+        self._challenges[stored.challenge_token] = stored
+        return stored
+
+    async def get_challenge(
+        self, challenge_token: str
+    ) -> GuardianConsentChallenge | None:
+        return self._challenges.get(challenge_token)
+
+    async def authorize_with_consent(
+        self,
+        *,
+        challenge_token: str,
+        guardian_user_id: str,
+        provider_event_id: str | None,
+        now: datetime,
+    ) -> ConsentAuthorization:
+        if self._links is None:
+            raise RuntimeError(
+                "InMemoryGuardianConsentRepository requires the links "
+                "repository for authorize_with_consent"
+            )
+        challenge = self._challenges.get(challenge_token)
+        if challenge is None:
+            raise ConsentChallengeRejected("missing")
+        if challenge.guardian_user_id != guardian_user_id:
+            raise ConsentChallengeRejected("mismatched_guardian")
+        existing = self._record_for_provider_event(provider_event_id)
+        if existing is not None:
+            if (
+                existing.challenge_token == challenge_token
+                and existing.guardian_user_id == guardian_user_id
+                and existing.child_user_id == challenge.child_user_id
+            ):
+                link = self._link_by_enrollment(challenge.enrollment_id)
+                if link is not None:
+                    return ConsentAuthorization("already_authorized", link, existing)
+            raise ConsentChallengeRejected("provider_event_conflict")
+        if challenge.status == "superseded":
+            raise ConsentChallengeRejected("superseded")
+        if challenge.status == "consumed":
+            consent = next(
+                (
+                    record
+                    for record in self._records
+                    if record.challenge_token == challenge_token
+                ),
+                None,
+            )
+            if consent is not None and consent.guardian_user_id == guardian_user_id:
+                link = self._link_by_enrollment(challenge.enrollment_id)
+                if link is not None:
+                    return ConsentAuthorization("already_authorized", link, consent)
+            raise ConsentChallengeRejected("not_open")
+        link = self._link_by_enrollment(challenge.enrollment_id)
+        if (
+            link is None
+            or link.guardian_user_id != challenge.guardian_user_id
+            or link.child_user_id != challenge.child_user_id
+            or link.status == "revoked"
+        ):
+            raise ConsentChallengeRejected("enrollment_gone")
+        already_authorized = link.guardian_authorized_at is not None
+        record = GuardianConsentRecord(
+            guardian_user_id=challenge.guardian_user_id,
+            child_user_id=challenge.child_user_id,
+            consented_at=now,
+            privacy_policy_version=challenge.privacy_policy_version,
+            privacy_policy_sha256=challenge.privacy_policy_sha256,
+            consent_message_version=challenge.consent_message_version,
+            consent_message_snapshot=challenge.consent_message_snapshot,
+            provider_event_id=provider_event_id,
+            challenge_token=challenge_token,
+        )
+        # Writes in dependency order so an injected failure (e.g. the link
+        # authorization raising) leaves the challenge unconsumed and no
+        # consent record behind — the in-memory analogue of a transaction
+        # rollback.
+        if not already_authorized:
+            link = await self._links.authorize_guardian(
+                guardian_user_id=challenge.guardian_user_id,
+                child_user_id=challenge.child_user_id,
+                now=now,
+            )
+        stored = replace(record, id=f"consent-{self._next_id}")
+        self._next_id += 1
         self._records.append(stored)
+        self._challenges[challenge_token] = replace(
+            challenge,
+            status="consumed",
+            consumed_at=now,
+            consumed_provider_event_id=provider_event_id,
+        )
+        return ConsentAuthorization(
+            "already_authorized" if already_authorized else "authorized",
+            link,
+            stored,
+        )
 
     async def get_for_pair(
         self, *, guardian_user_id: str, child_user_id: str
@@ -437,12 +575,27 @@ class InMemoryGuardianConsentRepository:
     async def get_by_provider_event_id(
         self, provider_event_id: str
     ) -> GuardianConsentRecord | None:
+        return self._record_for_provider_event(provider_event_id)
+
+    def _record_for_provider_event(
+        self, provider_event_id: str | None
+    ) -> GuardianConsentRecord | None:
+        if provider_event_id is None:
+            return None
         return next(
             (
                 record
                 for record in self._records
                 if record.provider_event_id == provider_event_id
             ),
+            None,
+        )
+
+    def _link_by_enrollment(self, enrollment_id: str) -> GuardianChildLink | None:
+        if self._links is None:
+            return None
+        return next(
+            (link for link in self._links._links.values() if link.id == enrollment_id),
             None,
         )
 

@@ -365,26 +365,34 @@ execution layer (local WAHA REST API). Echo holds no WAHA credentials.
 
 ## Guardian consent audit & privacy policy versioning (commercial launch)
 
-- Every `onboarding:authorize` click persists an append-only consent record
-  (`guardian_consents`, migration `0069`) BEFORE the guardian-child link is
-  authorized. Persistence failure (or an unwired `guardian_consents` repo)
-  fails closed: no authorization, no QR provisioning. The record pins
-  guardian/child, UTC `consented_at`, `privacy_policy_version` + SHA-256,
-  `consent_message_version` + full message snapshot, and the inbound
-  `provider_event_id` (unique → webhook redeliveries deduplicate).
-- Authorization copy and policy constants live in
-  `services/guard_consent.py`; the button keeps the stable callback ID
-  `onboarding:authorize`. The body must stay within the WhatsApp interactive
-  message limit (1024 chars) — `tests/services/test_guard_consent.py`
-  enforces it. If a future copy change exceeds the limit, split into a
-  plain-text disclosure followed by a shorter interactive consent request —
-  never drop material disclosures.
-- Provisioning gates: `start_pairing`, `show_pairing_qr` and `_resend_qr`
-  refuse QR/session provisioning for a child whose guardian-child link is
-  pending-unauthorized and re-present the authorization message instead.
-  Links authorized before this table existed are grandfathered via
+- Consent presentations are durable: every authorization message is preceded
+  by persisting a `guardian_consent_challenges` row (migration `0070`) that
+  binds guardian, child, enrollment (`guardian_child_links.id`), and the
+  exact policy + message versions shown. The WhatsApp button callback is
+  `onboarding:authorize:<challenge_token>` (stable command namespace).
+- Acceptance is transactional: `GuardianConsentRepository.authorize_with_consent`
+  validates + consumes the challenge, inserts the append-only
+  `guardian_consents` record (migration `0069`) — copying the PRESENTED
+  versions from the challenge, never the currently-deployed constants — and
+  authorizes the guardian-child link in ONE Postgres transaction
+  (row-locked on the challenge). Concurrent clicks serialize; duplicate
+  `provider_event_id`s are only valid against the same challenge + enrollment;
+  missing/superseded/consumed/mismatched challenges and legacy token-less
+  buttons fail closed with a fresh consent request. Never authorize based on
+  "the latest pending enrollment".
+- An unwired `guardian_consents` repo fails closed at both presentation and
+  authorization. Provisioning gates in `start_pairing`, `show_pairing_qr` and
+  `_resend_qr` refuse QR/session provisioning for pending-unauthorized child
+  enrollments. Links authorized before this audit trail are grandfathered via
   `guardian_authorized_at` (no fabricated consent records, no forced
   re-consent); a re-consent strategy for them is a separate decision.
+- Authorization copy and policy constants live in
+  `services/guard_consent.py`; the message links to the immutable
+  versioned policy URL `/guard/privacy/versions/{version}`. The body must
+  stay within the WhatsApp interactive message limit (1024 chars) —
+  `tests/services/test_guard_consent.py` enforces it. If a future copy
+  change exceeds the limit, split into a plain-text disclosure followed by
+  a shorter interactive consent request — never drop material disclosures.
 - Policy versioning procedure: when editing
   `src/echo_v2/app/static/privacy.html`, first copy the current file to
   `src/echo_v2/app/static/privacy_archive/<old-version>.html`, then bump
@@ -393,5 +401,5 @@ execution layer (local WAHA REST API). Echo holds no WAHA credentials.
   (`test_privacy_policy_sha_matches_registered_constant`) fails if the file
   changes without updating the pinned sha. Archived versions are served at
   `GET /guard/privacy/versions/{version}`.
-- Privacy data-flow/retention audit, open legal/operational issues and the
-  launch readiness checklist live in `docs/privacy-launch-readiness.md`.
+- Privacy data-flow/retention audit, launch-blocker implementation plans and
+  the launch readiness checklist live in `docs/privacy-launch-readiness.md`.
