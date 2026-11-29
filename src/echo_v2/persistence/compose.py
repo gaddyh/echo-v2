@@ -32,6 +32,9 @@ from echo_v2.persistence.green_instance_pool import (
     PostgresGreenInstancePoolRepository,
 )
 from echo_v2.persistence.guard_eval import PostgresGuardEvalRepository
+from echo_v2.persistence.guard_judge_evaluations import (
+    PostgresGuardJudgeEvaluationRepository,
+)
 from echo_v2.persistence.guard_operations import (
     PostgresGuardAnalysisTelemetryRepository,
 )
@@ -141,6 +144,7 @@ class PostgresRepos:
     guard_alerts: PostgresGuardAlertRepository
     guard_feedback: PostgresGuardFeedbackRepository
     guard_eval: PostgresGuardEvalRepository
+    guard_judge_evaluations: PostgresGuardJudgeEvaluationRepository
     alerted_incidents: PostgresAlertedIncidentRepository
     wfm_feedback: PostgresWaitingForMeFeedbackRepository
     wfm_actions: PostgresWaitingForMeActionRepository
@@ -207,6 +211,7 @@ def build_postgres_repos(settings: DBSettings) -> PostgresRepos:
     guard_alerts = PostgresGuardAlertRepository(factory)
     guard_feedback = PostgresGuardFeedbackRepository(factory)
     guard_eval = PostgresGuardEvalRepository(factory)
+    guard_judge_evaluations = PostgresGuardJudgeEvaluationRepository(factory)
     alerted_incidents = PostgresAlertedIncidentRepository(factory)
     wfm_feedback = PostgresWaitingForMeFeedbackRepository(factory)
     wfm_actions = PostgresWaitingForMeActionRepository(factory)
@@ -257,6 +262,7 @@ def build_postgres_repos(settings: DBSettings) -> PostgresRepos:
         guard_alerts=guard_alerts,
         guard_feedback=guard_feedback,
         guard_eval=guard_eval,
+        guard_judge_evaluations=guard_judge_evaluations,
         alerted_incidents=alerted_incidents,
         wfm_feedback=wfm_feedback,
         wfm_actions=wfm_actions,

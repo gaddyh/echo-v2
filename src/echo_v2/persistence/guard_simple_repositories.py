@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Protocol, runtime_checkable
 
 from echo_v2.domain.guard import GuardChatState
+from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload
 from echo_v2.domain.guard_simple import SafetyAssessment
 from echo_v2.persistence.guard_repositories import GuardChatStateRepository
 from echo_v2.persistence.parent_attention_delivery import (
@@ -24,7 +25,18 @@ class GuardSimpleAssessmentCommitRepository(Protocol):
         chat_id: str,
         target_version: int,
         assessment: SafetyAssessment,
+        judge_job: GuardJudgeJobPayload | None = None,
     ) -> tuple[str, str | None]: ...
+
+
+class GuardJudgeJobEnqueuer(Protocol):
+    async def enqueue(
+        self,
+        *,
+        child_user_id: str,
+        assessment_id: str,
+        payload: GuardJudgeJobPayload,
+    ) -> None: ...
 
 
 class GuardSimpleAssessmentRepository(Protocol):
@@ -253,10 +265,12 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
         state_repo: GuardChatStateRepository,
         assessment_repo: InMemoryGuardSimpleAssessmentRepository,
         outcome_repo: ParentAttentionDeliveryOutcomeRepository | None = None,
+        judge_evaluations: GuardJudgeJobEnqueuer | None = None,
     ) -> None:
         self._state = state_repo
         self._assessments = assessment_repo
         self._outcomes = outcome_repo
+        self._judge_evaluations = judge_evaluations
 
     async def commit_if_current(
         self,
@@ -265,6 +279,7 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
         chat_id: str,
         target_version: int,
         assessment: SafetyAssessment,
+        judge_job: GuardJudgeJobPayload | None = None,
     ) -> tuple[str, str | None]:
         state: GuardChatState | None = await self._state.get(child_user_id, chat_id)
         if state is None or state.activity_version != target_version:
@@ -296,7 +311,15 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
             analyzed_at=analyzed_at,
             parent_should_know=assessment.parent_should_know,
         )
-        return ("committed", assessment_id) if committed else ("stale", None)
+        if not committed:
+            return "stale", None
+        if judge_job is not None and self._judge_evaluations is not None:
+            await self._judge_evaluations.enqueue(
+                child_user_id=child_user_id,
+                assessment_id=assessment_id,
+                payload=judge_job,
+            )
+        return "committed", assessment_id
 
 
 def _matches_chat_name(chat_value: str | None, chat_name: str | None) -> bool:
@@ -317,6 +340,7 @@ def _matches_decision(assessment: SafetyAssessment, decision: str | None) -> boo
 
 
 __all__ = [
+    "GuardJudgeJobEnqueuer",
     "GuardSimpleAssessmentCommitRepository",
     "GuardSimpleAssessmentRepository",
     "InMemoryGuardSimpleAssessmentCommitRepository",

@@ -74,6 +74,7 @@ __all__ = [
     "GuardExposureAssessmentRow",
     "GuardExposureDeliveryOutcomeRow",
     "GuardExposureDeliveryRow",
+    "GuardJudgeEvaluationRow",
     "GuardParentAttentionDeliveryOutcomeRow",
     "GuardParentAttentionDeliveryRow",
     "GuardReconnectRequestRow",
@@ -1223,6 +1224,88 @@ class GuardExposureAssessmentRow(Base):
             "chat_id",
             "created_at",
         ),
+    )
+
+
+class GuardJudgeEvaluationRow(Base):
+    __tablename__ = "guard_judge_evaluations"
+
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    child_user_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    guard_type: Mapped[str] = mapped_column(Text, nullable=False)
+    assessment_id: Mapped[str] = mapped_column(Uuid, nullable=False)
+    serialized_input: Mapped[str] = mapped_column(Text, nullable=False)
+    analyzer_output: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    analyzer_model: Mapped[str] = mapped_column(Text, nullable=False)
+    analyzer_prompt_version: Mapped[str] = mapped_column(Text, nullable=False)
+    analyzer_version: Mapped[str] = mapped_column(Text, nullable=False)
+    analyzer_policy: Mapped[str] = mapped_column(Text, nullable=False)
+    context_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    judge_prompt_version: Mapped[str] = mapped_column(Text, nullable=False)
+    configured_judge_model: Mapped[str] = mapped_column(Text, nullable=False)
+    configured_judge_provider: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    queue_attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    lease_token: Mapped[str | None] = mapped_column(Uuid, nullable=True)
+    reserved_cost_usd: Mapped[Decimal | None] = mapped_column(
+        Numeric(12, 6), nullable=True
+    )
+    budget_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    judge_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    judge_model: Mapped[str | None] = mapped_column(Text, nullable=True)
+    judge_provider: Mapped[str | None] = mapped_column(Text, nullable=True)
+    judge_run_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    judge_run_start_time: Mapped[str | None] = mapped_column(Text, nullable=True)
+    queue_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    latency_ms: Mapped[float | None] = mapped_column(nullable=True)
+    prompt_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    completion_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    estimated_cost_usd: Mapped[Decimal | None] = mapped_column(
+        Numeric(12, 6), nullable=True
+    )
+    price_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "guard_type IN ('security', 'exposure')",
+            name="guard_judge_evaluations_guard_type_check",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'running', 'queue_pending', 'completed', 'failed', 'skipped')",
+            name="guard_judge_evaluations_status_check",
+        ),
+        UniqueConstraint(
+            "child_user_id",
+            "guard_type",
+            "assessment_id",
+            "judge_prompt_version",
+            name="guard_judge_evaluations_assessment_key",
+        ),
+        Index("ix_guard_judge_evaluations_due", "status", "next_attempt_at"),
+        Index("ix_guard_judge_evaluations_created", "status", "created_at"),
     )
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import Any, cast
 
@@ -9,11 +10,12 @@ from sqlalchemy import CursorResult, and_, desc, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload
 from echo_v2.domain.guard_simple import ChildRole, SafetyAssessment
-from echo_v2.persistence.orm import (
-    GuardChatStateRow,
-    GuardSimpleAssessmentRow,
-)
+from echo_v2.persistence.guard_judge_evaluations import enqueue_guard_judge_job
+from echo_v2.persistence.orm import GuardChatStateRow, GuardSimpleAssessmentRow
+
+_logger = logging.getLogger("echo_v2.persistence.postgres_guard_simple")
 
 
 class PostgresGuardSimpleAssessmentRepository:
@@ -273,6 +275,7 @@ class PostgresGuardSimpleAssessmentRepository:
         chat_id: str,
         target_version: int,
         assessment: SafetyAssessment,
+        judge_job: GuardJudgeJobPayload | None = None,
     ) -> tuple[str, str | None]:
         values: dict[str, Any] = {
             "child_user_id": assessment.child_user_id,
@@ -365,6 +368,19 @@ class PostgresGuardSimpleAssessmentRepository:
             if updated.rowcount != 1:
                 await session.rollback()
                 return "stale", None
+            if judge_job is not None and not retryable:
+                try:
+                    async with session.begin_nested():
+                        await enqueue_guard_judge_job(
+                            session,
+                            child_user_id=child_user_id,
+                            assessment_id=str(result_id),
+                            payload=judge_job,
+                        )
+                except Exception:
+                    _logger.exception(
+                        "failed to enqueue Security judge assessment_id=%s", result_id
+                    )
             await session.commit()
             return ("deferred" if retryable else "committed"), str(result_id)
 

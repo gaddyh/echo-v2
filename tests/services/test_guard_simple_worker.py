@@ -277,6 +277,91 @@ async def test_worker_handles_exposure_commit_stale() -> None:
     assert await worker.run_once()
 
 
+async def test_parent_attention_delivery_failure_is_recorded_after_assessment_commit() -> (
+    None
+):
+    class FailingDelivery(FakeDelivery):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failed: list[tuple[str, str]] = []
+
+        async def evaluate_committed(self, *, assessment, assessment_id: str) -> str:
+            raise RuntimeError("delivery failed")
+
+        async def mark_evaluation_failed(
+            self, *, assessment_id: str, error: str
+        ) -> None:
+            self.failed.append((assessment_id, error))
+
+    states = InMemoryGuardChatStateRepository()
+    await states.upsert_on_message(
+        child_user_id="child",
+        chat_id="chat@c.us",
+        observed_at=NOW,
+        next_analysis_at=NOW,
+        pending_since=NOW,
+        connection_id="connection",
+    )
+    assessments = InMemoryGuardSimpleAssessmentRepository()
+    delivery = FailingDelivery()
+    worker = GuardSimpleAnalysisWorker(
+        state_repo=states,
+        processor=FakeProcessor(),
+        commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(states, assessments),
+        users=FakeUsers(),
+        delivery=delivery,
+    )
+
+    assert await worker.run_once()
+    assert len(assessments.assessments) == 1
+    assert delivery.failed and delivery.failed[0][1] == "delivery failed"
+
+
+async def test_incident_evaluator_failure_is_marked_for_committed_exposure() -> None:
+    class FailingIncidentEvaluator:
+        def __init__(self) -> None:
+            self.failed: list[str] = []
+
+        async def evaluate_security(self, **kwargs) -> None:
+            return None
+
+        async def evaluate_exposure(self, **kwargs) -> None:
+            raise RuntimeError("exposure incident failed")
+
+        async def mark_evaluation_failed(
+            self, *, assessment_id: str, error: str
+        ) -> None:
+            self.failed.append(assessment_id)
+
+        async def reconcile_pending(self, *, limit: int) -> int:
+            return 0
+
+    states = InMemoryGuardChatStateRepository()
+    await states.upsert_on_message(
+        child_user_id="child",
+        chat_id="group@g.us",
+        observed_at=NOW,
+        next_analysis_at=NOW,
+        pending_since=NOW,
+        connection_id="connection",
+        is_group=True,
+    )
+    incidents = FailingIncidentEvaluator()
+    worker = GuardSimpleAnalysisWorker(
+        state_repo=states,
+        processor=FakeExposureProcessor(),
+        commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
+            states, InMemoryGuardSimpleAssessmentRepository()
+        ),
+        exposure_repo=InMemoryGuardExposureAssessmentRepository(states),
+        users=FakeUsers(),
+        incident_evaluator=incidents,
+    )
+
+    assert await worker.run_once()
+    assert incidents.failed
+
+
 async def test_worker_handles_processor_failure() -> None:
     states = InMemoryGuardChatStateRepository()
     await states.upsert_on_message(

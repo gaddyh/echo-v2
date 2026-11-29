@@ -22,6 +22,38 @@ def _is_chat_analysis_enabled() -> bool:
     )
 
 
+def test_guard_judge_flags_default_off_and_are_independent(monkeypatch):
+    from echo_v2.app.main import _guard_judge_flag
+
+    monkeypatch.delenv("GUARD_SECURITY_JUDGE_ENABLED", raising=False)
+    monkeypatch.delenv("GUARD_EXPOSURE_JUDGE_ENABLED", raising=False)
+    assert not _guard_judge_flag("GUARD_SECURITY_JUDGE_ENABLED")
+    assert not _guard_judge_flag("GUARD_EXPOSURE_JUDGE_ENABLED")
+    monkeypatch.setenv("GUARD_SECURITY_JUDGE_ENABLED", "true")
+    assert _guard_judge_flag("GUARD_SECURITY_JUDGE_ENABLED")
+    assert not _guard_judge_flag("GUARD_EXPOSURE_JUDGE_ENABLED")
+    monkeypatch.setenv("GUARD_EXPOSURE_JUDGE_ENABLED", "yes")
+    assert _guard_judge_flag("GUARD_EXPOSURE_JUDGE_ENABLED")
+
+
+def test_guard_judge_config_parsing_fails_safe(monkeypatch):
+    from echo_v2.app.main import (
+        _guard_judge_daily_limit,
+        _guard_judge_int,
+        _guard_judge_rate,
+        _guard_judge_timeout,
+    )
+
+    monkeypatch.setenv("GUARD_SECURITY_JUDGE_SAMPLE_RATE", "nan")
+    monkeypatch.setenv("GUARD_JUDGE_DAILY_COST_LIMIT_USD", "not-a-number")
+    monkeypatch.setenv("GUARD_JUDGE_TIMEOUT_SECONDS", "-1")
+    monkeypatch.setenv("GUARD_JUDGE_MAX_RETRIES", "100")
+    assert _guard_judge_rate("GUARD_SECURITY_JUDGE_SAMPLE_RATE", 1.0) == 0.0
+    assert _guard_judge_daily_limit() == 0.0
+    assert _guard_judge_timeout() == 60.0
+    assert _guard_judge_int("GUARD_JUDGE_MAX_RETRIES", 1, maximum=3) == 1
+
+
 def test_chat_analysis_disabled_by_default(monkeypatch):
     """CHAT_ANALYSIS_ENABLED defaults to false."""
     monkeypatch.delenv("CHAT_ANALYSIS_ENABLED", raising=False)

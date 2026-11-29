@@ -9,10 +9,14 @@ from datetime import datetime, timezone
 import pytest
 
 from echo_v2.domain.guard_exposure import ExposureAssessment, ExposureCategory
+from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload
 from echo_v2.domain.parent_attention import ParentAttentionOutcomeStatus
 from echo_v2.persistence.guard_exposure_delivery import (
     ExposureDeliveryOutcome,
     ExposureDeliveryState,
+)
+from echo_v2.persistence.guard_judge_evaluations import (
+    PostgresGuardJudgeEvaluationRepository,
 )
 from echo_v2.persistence.postgres_guard_exposure import (
     PostgresGuardExposureAssessmentRepository,
@@ -70,6 +74,54 @@ def assessment(
         analyzer_version="test",
         created_at=NOW,
     )
+
+
+async def test_exposure_commit_enqueues_judge_job_atomically(
+    session_factory, clean_db
+) -> None:
+    child = await insert_user(session_factory, "+972546610692")
+    connection_id = await connection(session_factory, child)
+    from sqlalchemy import text
+
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO guard_chat_state "
+                "(child_user_id, chat_id, activity_version, last_message_at, "
+                "connection_id, pending_since, next_analysis_at, is_group) "
+                "VALUES (:child, 'class@g.us', 1, :at, :connection, :at, :at, true)"
+            ),
+            {"child": child, "connection": connection_id, "at": NOW},
+        )
+        await session.commit()
+    payload = GuardJudgeJobPayload(
+        guard_type="exposure",
+        serialized_input='{"messages":[{"id":"m1","text":"group"}]}',
+        analyzer_output={"significant_exposure": False, "evidence_message_ids": []},
+        analyzer_model="exposure-model",
+        analyzer_prompt_version="exposure-prompt-v1",
+        analyzer_version="exposure-analyzer-v1",
+        analyzer_policy="exposure policy",
+        context_hash="snapshot-hash",
+        judge_prompt_version="guard-exposure-judge-v1",
+        judge_model="judge-model",
+        judge_provider="openai",
+    )
+    status, assessment_id = await PostgresGuardExposureAssessmentRepository(
+        session_factory
+    ).commit_if_current(
+        child_user_id=child,
+        chat_id="class@g.us",
+        target_version=1,
+        assessment=assessment(child, connection_id, decision=False),
+        judge_job=payload,
+    )
+
+    assert status == "committed" and assessment_id
+    [job] = await PostgresGuardJudgeEvaluationRepository(session_factory).claim_due()
+    assert job.assessment_id == assessment_id
+    assert job.guard_type == "exposure"
+    assert job.serialized_input == payload.serialized_input
 
 
 async def test_exposure_json_safe_diagnostics() -> None:

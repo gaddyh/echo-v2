@@ -456,7 +456,26 @@ pytest -m eval -k judge -v -s      # Judge eval harness (real API calls)
 | `LANGSMITH_WORKSPACE_ID` | No | — | LangSmith workspace ID |
 | `OBSERVABILITY_HASH_KEY` | If tracing | — | HMAC key for hashing IDs in trace metadata (required when `LANGSMITH_TRACING=true`) |
 | `JUDGE_MODEL_NAME` | No | `gpt-5.4` | LLM model for the judge (different from analyzer to reduce bias) |
-| `WFM_JUDGE_ENABLED` | No | `false` | Enable the WaitingForMe LLM judge (`wfm.judge` runs after each committed analysis) — judge LLM calls, LangSmith judge feedback, and annotation-queue items are all skipped when disabled |
+| `WFM_JUDGE_ENABLED` | No | `false` | Enable the WaitingForMe LLM judge (`wfm.judge` runs after each committed analysis) |
+| `GUARD_SECURITY_JUDGE_ENABLED` | No | `false` | Enable asynchronous Security Guard LLM-as-a-judge evaluation |
+| `GUARD_EXPOSURE_JUDGE_ENABLED` | No | `false` | Enable asynchronous Exposure Guard LLM-as-a-judge evaluation |
+| `GUARD_JUDGE_PROVIDER` | No | `openai` | Judge provider (`openai` or `google`); independent of production analyzer provider |
+| `GUARD_SECURITY_JUDGE_MODEL` | No | `gpt-5.4` | Security judge model |
+| `GUARD_EXPOSURE_JUDGE_MODEL` | No | `gpt-5.4` | Exposure judge model |
+| `GUARD_SECURITY_JUDGE_REASONING_EFFORT` | No | `medium` | OpenAI reasoning effort / Google thinking level for Security judge |
+| `GUARD_EXPOSURE_JUDGE_REASONING_EFFORT` | No | `medium` | OpenAI reasoning effort / Google thinking level for Exposure judge |
+| `GUARD_JUDGE_API_KEY` | No | — | Optional judge-provider API key override (Google falls back to `GEMINI_API_KEY`) |
+| `GUARD_SECURITY_JUDGE_SAMPLE_RATE` | No | `1.0` | Fraction of committed substantive Security assessments evaluated |
+| `GUARD_EXPOSURE_JUDGE_SAMPLE_RATE` | No | `1.0` | Fraction of committed substantive Exposure assessments evaluated |
+| `GUARD_JUDGE_RANDOM_AUDIT_SAMPLE_RATE` | No | `0.05` | Fraction of correct judge verdicts routed to the random-audit queue |
+| `GUARD_JUDGE_TIMEOUT_SECONDS` | No | `60` | Per-attempt judge request timeout |
+| `GUARD_JUDGE_MAX_RETRIES` | No | `1` | Bounded retries for judge provider/schema failures |
+| `GUARD_JUDGE_DAILY_COST_LIMIT_USD` | No | `10.0` | Daily estimate budget enforced with database reservations across workers; provider billing may differ from token-based estimates |
+| `GUARD_JUDGE_RETENTION_DAYS` | No | `30` | Retention for terminal judge snapshots/results in Postgres; active/retryable jobs are retained |
+| `GUARD_JUDGE_JOB_LEASE_SECONDS` | No | `300` | Outbox claim lease; raised automatically if needed to cover configured timeout/retries |
+| `GUARD_JUDGE_POTENTIAL_MISSED_QUEUE_ID` | No | — | LangSmith queue for likely missed concerns/exposures; create the queues with `scripts/setup_guard_judge_queues.py` |
+| `GUARD_JUDGE_DISAGREEMENT_QUEUE_ID` | No | — | LangSmith queue for other incorrect/uncertain judge verdicts |
+| `GUARD_JUDGE_RANDOM_AUDIT_QUEUE_ID` | No | — | LangSmith queue for random audits, including model agreement |
 | `JUDGE_ANNOTATION_QUEUE_ID` | No | — | LangSmith annotation queue ID for judge disagreements (score 0.0/0.5). Create with `scripts/setup_annotation_queue.py` |
 | `USER_ANNOTATION_QUEUE_ID` | No | — | LangSmith annotation queue ID for user-reported false positives ("לא מחכים לי" / detected_incorrectly). Create with `scripts/setup_user_annotation_queue.py` |
 | `ECHO_OWNER_PHONE` | No | — | Phone number for WhatsApp alert summaries |

@@ -3,24 +3,37 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 from dataclasses import replace
-from datetime import datetime, timezone
-from typing import Protocol
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from enum import Enum
+from typing import Any, Literal, Protocol
 
 from echo_v2.domain.guard import GuardChatState
 from echo_v2.domain.guard_exposure import ExposureAssessment
-from echo_v2.domain.guard_simple import SafetyAssessment
+from echo_v2.domain.guard_judge_evaluation import (
+    GuardJudgeEvaluation,
+    GuardJudgeJobPayload,
+    GuardJudgeOutboxJob,
+    GuardJudgeVerdict,
+)
+from echo_v2.domain.guard_simple import SafetyAssessment, SimpleConversation
 from echo_v2.domain.pipeline_event import PipelineEvent
+from echo_v2.observability.tracing import tracing_client
 from echo_v2.persistence.guard_exposure_repositories import (
     GuardExposureAssessmentRepository,
 )
+from echo_v2.persistence.guard_judge_evaluations import GuardJudgeEvaluationRepository
 from echo_v2.persistence.guard_repositories import GuardChatStateRepository
 from echo_v2.persistence.guard_simple_repositories import (
     GuardSimpleAssessmentCommitRepository,
 )
 from echo_v2.persistence.pipeline_events import PipelineEventRepository
+from echo_v2.services.guard_conversation_payload import serialize_production_input
+from echo_v2.services.guard_judge import GuardJudge
 from echo_v2.services.guard_simple_processor import GuardSimpleProcessor
 
 _logger = logging.getLogger("echo_v2.services.guard_simple_worker")
@@ -99,6 +112,19 @@ class GuardSimpleAnalysisWorker:
         poll_interval_seconds: float = 10.0,
         excluded_chat_ids: frozenset[str] = frozenset(),
         pipeline_events: PipelineEventRepository | None = None,
+        security_judge: GuardJudge | None = None,
+        exposure_judge: GuardJudge | None = None,
+        security_judge_sample_rate: float = 1.0,
+        exposure_judge_sample_rate: float = 1.0,
+        random_audit_sample_rate: float = 0.05,
+        potential_missed_queue_id: str = "",
+        disagreement_queue_id: str = "",
+        random_audit_queue_id: str = "",
+        langsmith_project_id: str = "",
+        judge_evaluations: GuardJudgeEvaluationRepository | None = None,
+        daily_cost_limit_usd: float | None = 10.0,
+        judge_job_lease_seconds: int = 300,
+        judge_retention_days: int = 30,
     ) -> None:
         self._state = state_repo
         self._processor = processor
@@ -111,6 +137,39 @@ class GuardSimpleAnalysisWorker:
         self._poll_interval = poll_interval_seconds
         self._excluded = excluded_chat_ids
         self._pipeline_events = pipeline_events
+        for rate in (
+            security_judge_sample_rate,
+            exposure_judge_sample_rate,
+            random_audit_sample_rate,
+        ):
+            if not 0.0 <= rate <= 1.0:
+                raise ValueError("judge sample rates must be between 0 and 1")
+        self._security_judge = security_judge
+        self._exposure_judge = exposure_judge
+        self._security_judge_sample_rate = security_judge_sample_rate
+        self._exposure_judge_sample_rate = exposure_judge_sample_rate
+        self._random_audit_sample_rate = random_audit_sample_rate
+        self._potential_missed_queue_id = potential_missed_queue_id
+        self._disagreement_queue_id = disagreement_queue_id
+        self._random_audit_queue_id = random_audit_queue_id
+        if daily_cost_limit_usd is not None and daily_cost_limit_usd < 0:
+            raise ValueError("daily_cost_limit_usd must be non-negative")
+        if judge_job_lease_seconds <= 0:
+            raise ValueError("judge_job_lease_seconds must be positive")
+        if judge_retention_days < 1:
+            raise ValueError("judge_retention_days must be positive")
+        self._judge_retention_days = judge_retention_days
+        self._last_judge_retention_sweep: datetime | None = None
+        self._langsmith_project_id = langsmith_project_id
+        self._judge_evaluations = judge_evaluations
+        self._judge_job_lease_seconds = judge_job_lease_seconds
+        self._daily_cost_limit = (
+            Decimal(str(daily_cost_limit_usd))
+            if daily_cost_limit_usd is not None
+            else None
+        )
+        self._judge_call_semaphore = asyncio.Semaphore(1)
+        self._judge_tasks: set[asyncio.Task[None]] = set()
 
     async def _record_event(self, event: PipelineEvent) -> None:
         """Best-effort analysis telemetry; never breaks the worker loop."""
@@ -166,7 +225,8 @@ class GuardSimpleAnalysisWorker:
             if self._exposure_delivery is not None:
                 recovered = await self._exposure_delivery.reconcile_pending(limit=limit)
                 touched = touched or recovered > 0
-        return touched
+        dispatched = await self._dispatch_judge_jobs()
+        return touched or dispatched
 
     async def run_loop(self) -> None:  # pragma: no cover - lifecycle loop
         while True:
@@ -190,8 +250,20 @@ class GuardSimpleAnalysisWorker:
             chat.activity_version,
         )
         started = time.perf_counter()
+        prepared = None
         try:
-            if self._exposure is not None and chat.is_group:
+            if self._security_judge is not None or self._exposure_judge is not None:
+                prepared = await self._processor.process_with_context(
+                    child_user_id=chat.child_user_id,
+                    connection_id=chat.connection_id,
+                    chat_id=chat.chat_id,
+                    child_name=child_name,
+                    include_exposure=self._exposure is not None and chat.is_group,
+                    target_version=chat.activity_version,
+                )
+                assessment = prepared.security_assessment
+                exposure = prepared.exposure_assessment
+            elif self._exposure is not None and chat.is_group:
                 assessment, exposure = await self._processor.process_with_exposure(
                     child_user_id=chat.child_user_id,
                     connection_id=chat.connection_id,
@@ -223,6 +295,32 @@ class GuardSimpleAnalysisWorker:
         assessment = replace(
             assessment, chat_type="group" if chat.is_group else "private"
         )
+        security_judge_job = (
+            self._make_judge_job(
+                guard_type="security",
+                judge=self._security_judge,
+                sample_rate=self._security_judge_sample_rate,
+                assessment=assessment,
+                conversation=prepared.security_conversation,
+                sample_key=f"{chat.child_user_id}:{chat.chat_id}:{chat.activity_version}",
+            )
+            if prepared is not None
+            else None
+        )
+        exposure_judge_job = (
+            self._make_judge_job(
+                guard_type="exposure",
+                judge=self._exposure_judge,
+                sample_rate=self._exposure_judge_sample_rate,
+                assessment=exposure,
+                conversation=prepared.exposure_conversation,
+                sample_key=f"{chat.child_user_id}:{chat.chat_id}:{chat.activity_version}",
+            )
+            if prepared is not None
+            and exposure is not None
+            and prepared.exposure_conversation is not None
+            else None
+        )
         _logger.info(
             "guard simple assessment prepared child_user_id=%s chat_id=%s parent_should_know=%s reason=%s input_count=%d",
             chat.child_user_id,
@@ -236,6 +334,7 @@ class GuardSimpleAnalysisWorker:
             chat_id=chat.chat_id,
             target_version=chat.activity_version,
             assessment=assessment,
+            judge_job=security_judge_job,
         )
         exposure_id: str | None = None
         exposure_status: str | None = None
@@ -249,6 +348,7 @@ class GuardSimpleAnalysisWorker:
                 chat_id=chat.chat_id,
                 target_version=chat.activity_version,
                 assessment=exposure,
+                judge_job=exposure_judge_job,
             )
             if exposure_status == "stale":
                 _logger.info(
@@ -338,6 +438,8 @@ class GuardSimpleAnalysisWorker:
                     "model": assessment.model,
                     "chat_type": assessment.chat_type,
                     "parent_should_know": assessment.parent_should_know,
+                    "input_message_count": len(assessment.input_message_ids),
+                    "empty_context": not assessment.input_message_ids,
                     "llm_skipped": bool(
                         (assessment.diagnostics or {}).get("llm_skipped")
                     ),
@@ -359,10 +461,466 @@ class GuardSimpleAnalysisWorker:
                         "chat_type": exposure.chat_type,
                         "significant_exposure": exposure.significant_exposure,
                         "category": exposure.category,
+                        "input_message_count": len(exposure.input_message_ids),
+                        "empty_context": not exposure.input_message_ids,
                     },
                 )
             )
         return status
+
+    def _make_judge_job(
+        self,
+        *,
+        guard_type: Literal["security", "exposure"],
+        judge: GuardJudge | None,
+        sample_rate: float,
+        assessment: SafetyAssessment | ExposureAssessment,
+        conversation: SimpleConversation,
+        sample_key: str,
+    ) -> GuardJudgeJobPayload | None:
+        if (
+            judge is None
+            or self._judge_evaluations is None
+            or not conversation.messages
+            or assessment.model == "none"
+            or (assessment.diagnostics or {}).get("llm_skipped")
+            or not _sampled(sample_key, guard_type, sample_rate)
+        ):
+            return None
+        try:
+            serialized_input = serialize_production_input(
+                conversation, guard_type=guard_type
+            )
+            return GuardJudgeJobPayload(
+                guard_type=guard_type,
+                serialized_input=serialized_input,
+                analyzer_output=_assessment_output(assessment, guard_type),
+                analyzer_model=assessment.model,
+                analyzer_prompt_version=assessment.prompt_version,
+                analyzer_version=assessment.analyzer_version,
+                analyzer_policy=_production_policy(guard_type),
+                context_hash=hashlib.sha256(
+                    serialized_input.encode("utf-8")
+                ).hexdigest(),
+                judge_prompt_version=judge.prompt_version,
+                judge_model=judge.model,
+                judge_provider=judge.provider,
+            )
+        except Exception:
+            _logger.exception(
+                "failed to prepare Guard %s judge job; preserving assessment",
+                guard_type,
+            )
+            return None
+
+    async def _dispatch_judge_jobs(self) -> bool:
+        if (
+            self._judge_evaluations is None
+            or (self._security_judge is None and self._exposure_judge is None)
+            or self._judge_tasks
+        ):
+            return False
+        jobs = await self._judge_evaluations.claim_due(
+            limit=1, lease_seconds=self._judge_job_lease_seconds
+        )
+        for job in jobs:
+            task = asyncio.create_task(self._evaluate_judge_job(job))
+            self._judge_tasks.add(task)
+            task.add_done_callback(self._judge_task_done)
+        return bool(jobs)
+
+    def _judge_task_done(self, task: asyncio.Task[None]) -> None:
+        self._judge_tasks.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            _logger.error(
+                "unhandled Guard judge task error",
+                exc_info=(type(error), error, error.__traceback__),
+            )
+
+    async def _evaluate_judge_job(self, job: GuardJudgeOutboxJob) -> None:
+        assert self._judge_evaluations is not None
+        if job.judge_result is not None:
+            await self._route_saved_judgment(job)
+            return
+
+        judge = (
+            self._security_judge
+            if job.guard_type == "security"
+            else self._exposure_judge
+        )
+        if (
+            judge is None
+            or judge.model != job.configured_judge_model
+            or judge.provider != job.configured_judge_provider
+            or judge.prompt_version != job.judge_prompt_version
+        ):
+            await self._judge_evaluations.skip(
+                job, reason="configured judge changed or disabled"
+            )
+            await self._record_judge_event(job, status="skipped")
+            return
+
+        async with self._judge_call_semaphore:
+            try:
+                estimated_call_cost = judge.estimate_max_call_cost(
+                    serialized_input=job.serialized_input,
+                    analyzer_output=job.analyzer_output,
+                    analyzer_policy=job.analyzer_policy,
+                )
+                reserved_cost = estimated_call_cost * 2 * (judge.max_retries + 1)
+                if not await self._judge_evaluations.reserve_daily_budget(
+                    job,
+                    daily_limit_usd=(
+                        float(self._daily_cost_limit)
+                        if self._daily_cost_limit is not None
+                        else None
+                    ),
+                    reservation_usd=reserved_cost,
+                ):
+                    deferred = await self._judge_evaluations.defer_for_budget(job)
+                    if deferred:
+                        await self._record_judge_event(
+                            job, status="cost_limit_deferred"
+                        )
+                    return
+                result = await judge.evaluate(
+                    serialized_input=job.serialized_input,
+                    analyzer_output=job.analyzer_output,
+                    assessment_id=job.assessment_id,
+                    analyzer_model=job.analyzer_model,
+                    analyzer_prompt_version=job.analyzer_prompt_version,
+                    analyzer_version=job.analyzer_version,
+                    analyzer_policy=job.analyzer_policy,
+                    policy_version=job.analyzer_prompt_version,
+                    context_hash=job.context_hash,
+                    session_id=self._langsmith_project_id or None,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                _logger.exception(
+                    "Guard %s judge failed assessment_id=%s",
+                    job.guard_type,
+                    job.assessment_id,
+                )
+                await self._judge_evaluations.retry_or_fail(
+                    job,
+                    error=type(exc).__name__,
+                    max_attempts=2,
+                    backoff_seconds=30,
+                )
+                await self._record_judge_event(job, status="failed", error=exc)
+                return
+
+        queue_id = self._annotation_queue_for_result(result, job)
+        if not result.run_id or not result.run_start_time:
+            queue_id = None
+        try:
+            saved = await self._judge_evaluations.save_judgment(
+                job.id,
+                lease_token=job.lease_token or "",
+                result=_judge_result_payload(result),
+                judge_model=result.model,
+                judge_provider=result.provider,
+                judge_run_id=result.run_id,
+                judge_run_start_time=result.run_start_time,
+                latency_ms=result.latency_ms or 0,
+                prompt_tokens=result.prompt_tokens,
+                completion_tokens=result.completion_tokens,
+                total_tokens=result.total_tokens,
+                estimated_cost_usd=result.estimated_cost_usd,
+                price_version=result.price_version,
+                queue_id=queue_id,
+            )
+            if not saved:
+                _logger.warning(
+                    "Guard judge lost lease before result save job_id=%s", job.id
+                )
+                return
+        except Exception as exc:
+            _logger.exception("failed to persist Guard judge result job_id=%s", job.id)
+            await self._judge_evaluations.retry_or_fail(
+                job,
+                error=type(exc).__name__,
+                max_attempts=2,
+                backoff_seconds=30,
+            )
+            await self._record_judge_event(
+                job, status="result_persist_failed", error=exc
+            )
+            return
+        if result.run_id:
+            try:
+                await asyncio.to_thread(
+                    tracing_client.create_feedback,
+                    run_id=result.run_id,
+                    key=f"guard_{job.guard_type}_judge_verdict",
+                    score=result.score,
+                    comment=result.explanation,
+                    session_id=self._langsmith_project_id or None,
+                )
+            except Exception:
+                _logger.exception("Guard judge LangSmith feedback failed")
+        await self._record_judge_event(
+            job,
+            status="completed" if queue_id is None else "judged",
+            result=result,
+        )
+
+    async def _route_saved_judgment(self, job: GuardJudgeOutboxJob) -> None:
+        assert self._judge_evaluations is not None
+        if not job.queue_id or not job.judge_run_id or not job.judge_run_start_time:
+            await self._judge_evaluations.mark_completed(
+                job.id, lease_token=job.lease_token or ""
+            )
+            return
+        try:
+            await tracing_client.annotation_queues.items.create(
+                queue_id=job.queue_id,
+                items=[
+                    {
+                        "item_type": "RUN",
+                        "run_id": job.judge_run_id,
+                        "session_id": self._langsmith_project_id,
+                        "start_time": job.judge_run_start_time,
+                    }
+                ],
+                timeout=30.0,
+            )
+            completed = await self._judge_evaluations.mark_completed(
+                job.id, lease_token=job.lease_token or ""
+            )
+            if completed:
+                await self._record_judge_event(job, status="queue_routed")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _logger.exception(
+                "Guard judge annotation queue submission failed queue_id=%s",
+                job.queue_id,
+            )
+            await self._judge_evaluations.retry_or_fail(
+                job,
+                error=type(exc).__name__,
+                max_attempts=3,
+                backoff_seconds=30,
+                queue_stage=True,
+            )
+            await self._record_judge_event(job, status="queue_failed", error=exc)
+
+    def _annotation_queue_for_result(
+        self, result: GuardJudgeEvaluation, job: GuardJudgeOutboxJob
+    ) -> str | None:
+        correction = result.expected_correction
+        analyzer_decision = (
+            job.analyzer_output["parent_should_know"]
+            if job.guard_type == "security"
+            else job.analyzer_output["significant_exposure"]
+        )
+        if (
+            correction is not None
+            and correction.decision is True
+            and analyzer_decision is not True
+        ):
+            return self._potential_missed_queue_id or None
+        if result.verdict != GuardJudgeVerdict.CORRECT:
+            return self._disagreement_queue_id or None
+        return (
+            self._random_audit_queue_id
+            if _sampled(
+                job.assessment_id,
+                f"{job.guard_type}:audit",
+                self._random_audit_sample_rate,
+            )
+            else None
+        )
+
+    async def _record_judge_event(
+        self,
+        job: GuardJudgeOutboxJob,
+        *,
+        status: str,
+        result: GuardJudgeEvaluation | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        await self._record_event(
+            PipelineEvent(
+                event_name=(
+                    "guard.judge.failed"
+                    if error is not None
+                    else "guard.judge.completed"
+                    if result is not None
+                    else "guard.judge.queue"
+                    if status.startswith("queue_")
+                    else "guard.judge.skipped"
+                ),
+                pipeline="guard_judge",
+                status=status,
+                duration_ms=result.latency_ms if result is not None else None,
+                error_type=type(error).__name__ if error else None,
+                user_id_hash=job.child_user_id,
+                metadata={
+                    "guard_type": job.guard_type,
+                    "assessment_id": job.assessment_id,
+                    "verdict": result.verdict.value if result else None,
+                    "score": result.score if result else None,
+                    "failure_categories": list(result.failure_categories)
+                    if result
+                    else [],
+                    "judge_model": result.model
+                    if result
+                    else job.configured_judge_model,
+                    "judge_provider": result.provider
+                    if result
+                    else job.configured_judge_provider,
+                    "judge_prompt_version": job.judge_prompt_version,
+                    "analyzer_model": job.analyzer_model,
+                    "analyzer_prompt_version": job.analyzer_prompt_version,
+                    "analyzer_version": job.analyzer_version,
+                    "context_hash": job.context_hash,
+                    "run_id": result.run_id if result else job.judge_run_id,
+                    "total_tokens": result.total_tokens if result else None,
+                    "estimated_cost_usd": result.estimated_cost_usd if result else None,
+                    "price_version": result.price_version if result else None,
+                    "queue_id": job.queue_id,
+                },
+            )
+        )
+
+    async def cleanup_judge_evaluations(self) -> int:
+        if self._judge_evaluations is None:
+            return 0
+        now = datetime.now(timezone.utc)
+        if self._last_judge_retention_sweep is not None and (
+            now - self._last_judge_retention_sweep < timedelta(hours=24)
+        ):
+            return 0
+        try:
+            deleted = await self._judge_evaluations.cleanup_terminal_before(
+                cutoff=now - timedelta(days=self._judge_retention_days),
+                limit=500,
+            )
+        except Exception:
+            _logger.exception("Guard judge retention cleanup failed")
+            return 0
+        self._last_judge_retention_sweep = now
+        if deleted:
+            _logger.info("Guard judge retention cleanup deleted_rows=%d", deleted)
+        return deleted
+
+    async def run_retention_loop(self) -> None:  # pragma: no cover - lifecycle loop
+        while True:
+            await self.cleanup_judge_evaluations()
+            await asyncio.sleep(3600)
+
+    async def drain_judge_tasks(self, timeout_seconds: float = 5.0) -> None:
+        if not self._judge_tasks:
+            return
+        _, pending = await asyncio.wait(self._judge_tasks, timeout=timeout_seconds)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
+def _judge_result_payload(result: GuardJudgeEvaluation) -> dict[str, Any]:
+    correction = result.expected_correction
+    return {
+        "guard_type": result.guard_type,
+        "verdict": result.verdict.value,
+        "score": result.score,
+        "failure_categories": list(result.failure_categories),
+        "explanation": result.explanation,
+        "expected_correction": (
+            {
+                "decision": correction.decision,
+                "category": correction.category,
+                "child_role": correction.child_role,
+                "evidence_message_ids": list(correction.evidence_message_ids),
+            }
+            if correction is not None
+            else None
+        ),
+        "evidence_message_ids": list(result.evidence_message_ids),
+        "model": result.model,
+        "provider": result.provider,
+        "prompt_version": result.prompt_version,
+        "assessment_id": result.assessment_id,
+        "run_id": result.run_id,
+        "run_start_time": result.run_start_time,
+        "latency_ms": result.latency_ms,
+        "prompt_tokens": result.prompt_tokens,
+        "completion_tokens": result.completion_tokens,
+        "total_tokens": result.total_tokens,
+        "estimated_cost_usd": result.estimated_cost_usd,
+        "price_version": result.price_version,
+        "metadata": result.metadata,
+    }
+
+
+def _sampled(assessment_id: str, guard_type: str, rate: float) -> bool:
+    if rate <= 0:
+        return False
+    if rate >= 1:
+        return True
+    digest = hashlib.sha256(f"{guard_type}:{assessment_id}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") / (2**64) < rate
+
+
+def _assessment_output(
+    assessment: SafetyAssessment | ExposureAssessment,
+    guard_type: Literal["security", "exposure"],
+) -> dict[str, Any]:
+    if guard_type == "security":
+        if not isinstance(assessment, SafetyAssessment):
+            raise TypeError("Security judge requires SafetyAssessment")
+        return {
+            "parent_should_know": assessment.parent_should_know,
+            "child_role": assessment.child_role.value,
+            "summary": assessment.summary,
+            "evidence_message_ids": list(assessment.evidence_message_ids),
+            "reason": assessment.reason,
+            "model": assessment.model,
+            "prompt_version": assessment.prompt_version,
+            "analyzer_version": assessment.analyzer_version,
+            "diagnostics": _json_safe(assessment.diagnostics),
+        }
+    if not isinstance(assessment, ExposureAssessment):
+        raise TypeError("Exposure judge requires ExposureAssessment")
+    return {
+        "significant_exposure": assessment.significant_exposure,
+        "category": assessment.category.value if assessment.category else None,
+        "summary": assessment.summary,
+        "evidence_message_ids": list(assessment.evidence_message_ids),
+        "reason": assessment.reason,
+        "model": assessment.model,
+        "prompt_version": assessment.prompt_version,
+        "analyzer_version": assessment.analyzer_version,
+        "diagnostics": _json_safe(assessment.diagnostics),
+    }
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _production_policy(guard_type: Literal["security", "exposure"]) -> str:
+    if guard_type == "security":
+        from echo_v2.services.guard_simple_analyzer import _SYSTEM_PROMPT
+    else:
+        from echo_v2.services.guard_exposure_analyzer import _SYSTEM_PROMPT
+    return _SYSTEM_PROMPT
 
 
 __all__ = [

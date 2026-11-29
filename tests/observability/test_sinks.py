@@ -144,6 +144,9 @@ def test_logging_sink_respects_custom_level(caplog):
 
 def test_logging_sink_uses_default_logger_when_none_given(caplog):
     sink = LoggingEventSink(level=logging.INFO)
+    logger = logging.getLogger("echo_v2.observability")
+    logger.disabled = False
+    logger.propagate = True
     caplog.set_level(logging.INFO, logger="echo_v2.observability")
 
     sink.emit(_event("operation.started", "run-default"))

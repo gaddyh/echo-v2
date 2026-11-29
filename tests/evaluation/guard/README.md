@@ -67,6 +67,60 @@ previous frozen baseline and must not be interpreted as a result for the new
 matcher or taxonomy. The harness requires `OPENAI_API_KEY`. The model can be overridden with
 `GUARD_LLM_MODEL` or `LLM_MODEL_NAME`.
 
+## LLM-as-a-judge evaluation
+
+These opt-in evaluations reuse `guard_simple_cases.py` and
+`guard_exposure_cases.py`. They serialize each Gold conversation with the
+production Security or Exposure analyzer serializer, then pass a Gold-consistent
+or deliberately corrupted analyzer output directly to the real judge. The
+production analyzer is not called. Expected verdicts remain in the harness and
+are never included in judge input. Normal pytest runs exclude these tests through
+the existing `eval_guard` marker.
+
+Load credentials from `.env` and run Security and Exposure independently:
+
+```bash
+set -a && . ./.env && set +a
+GUARD_JUDGE_EVAL_CASE_LIMIT=20 .venv/bin/python -m pytest \\
+  tests/evaluation/guard/test_guard_judge_eval.py -m eval_guard -k security -v -s
+GUARD_JUDGE_EVAL_CASE_LIMIT=20 .venv/bin/python -m pytest \\
+  tests/evaluation/guard/test_guard_judge_eval.py -m eval_guard -k exposure -v -s
+```
+
+The defaults match production: `GUARD_JUDGE_PROVIDER=openai`, model
+`gpt-5.4` for both guards, and reasoning effort `medium`. Configure each guard
+independently with `GUARD_SECURITY_JUDGE_MODEL`,
+`GUARD_EXPOSURE_JUDGE_MODEL`, `GUARD_SECURITY_JUDGE_REASONING_EFFORT`, and
+`GUARD_EXPOSURE_JUDGE_REASONING_EFFORT`. Set `GUARD_JUDGE_PROVIDER=google` and
+supported Gemini models to compare providers. For quick model comparisons,
+`GUARD_JUDGE_EVAL_MODEL` and `GUARD_JUDGE_EVAL_REASONING_EFFORT` override the
+per-guard values when those are unset. `GUARD_JUDGE_EVAL_CONCURRENCY` defaults
+to 4 concurrent requests (allowed 1–16). Re-run both commands with the same Gold
+case generator to compare models against identical variant IDs. OpenAI uses
+`OPENAI_API_KEY`; Google uses `GUARD_JUDGE_API_KEY` or `GEMINI_API_KEY`.
+
+Reports include overall accuracy; correct-positive and correct-negative
+acceptance separately; incorrect-assessment detection; false-negative,
+underestimation, false-positive, and premature-alert detection; evidence-error
+detection; failure classification; uncertain rate; confusion matrix; per-category
+breakdown; tokens, latency, cost; and failed-case explanations. Correct-positive
+acceptance is unavailable where Gold lacks annotations needed to construct a fully
+correct positive analyzer output. A JSON report is written to the ignored
+`tests/evaluation/results/` directory; it contains case IDs and judge
+explanations, not the full Gold conversation. When `LANGSMITH_TRACING=true` and
+the LangSmith project has trace quota, traces/feedback are also created. If
+tracing is disabled or quota is exhausted, local evaluation continues. Treat
+reports and any LangSmith data as sensitive evaluation artifacts.
+By default, pytest fails if any verdict or expected failure-category check
+fails; set `GUARD_JUDGE_EVAL_REPORT_ONLY=1` for report-only exploration.
+
+Gold-label limits are explicit: Security Gold lacks expected evidence IDs, and
+Exposure Gold lacks expected category labels. Accordingly, the harness does not
+invent correct positive evidence/category labels or evaluate wrong Exposure
+categories. It uses only existing singleton child-role labels, partial Exposure
+evidence labels, and input-contract violations such as a citation to an ID
+absent from the exact analyzer input.
+
 ## Current files
 
 | File | Purpose |

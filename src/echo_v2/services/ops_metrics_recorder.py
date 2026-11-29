@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -52,11 +53,13 @@ class OpsMetricsRecorder:
         bucket_seconds: int = 60,
         flush_interval_seconds: float = 60.0,
         retention_days: int = 30,
+        retention_cleanup: Callable[[], Awaitable[int]] | None = None,
     ) -> None:
         self._repo = repo
         self._bucket_seconds = bucket_seconds
         self._flush_interval_seconds = flush_interval_seconds
         self._retention_days = retention_days
+        self._retention_cleanup = retention_cleanup
         self._buffer: dict[tuple[datetime, str, str, str], OpsMetricPoint] = {}
         self._last_retention_sweep: datetime | None = None
 
@@ -152,6 +155,15 @@ class OpsMetricsRecorder:
         )
         if deleted:
             _logger.info("ops metrics retention sweep deleted_rows=%d", deleted)
+        if self._retention_cleanup is not None:
+            try:
+                judge_deleted = await self._retention_cleanup()
+                if judge_deleted:
+                    _logger.info(
+                        "Guard judge retention sweep deleted_rows=%d", judge_deleted
+                    )
+            except Exception:
+                _logger.exception("Guard judge retention sweep failed")
 
     def buffered_points(self) -> int:
         """Test hook: number of coalesced points currently buffered."""

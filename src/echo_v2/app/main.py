@@ -25,9 +25,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from dotenv import load_dotenv
 from fastapi import FastAPI
@@ -79,6 +80,62 @@ __all__ = ["create_app"]
 
 _logger = logging.getLogger("echo_v2.app")
 logging.basicConfig(level=logging.INFO)
+
+
+def _guard_judge_flag(name: str) -> bool:
+    return os.environ.get(name, "false").lower() in ("1", "true", "yes")
+
+
+def _guard_judge_rate(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, str(default)))
+    except ValueError:
+        _logger.error("invalid %s; evaluation sampling disabled", name)
+        return 0.0
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        _logger.error("invalid %s; evaluation sampling disabled", name)
+        return 0.0
+    return value
+
+
+def _guard_judge_daily_limit() -> float:
+    try:
+        value = float(os.environ.get("GUARD_JUDGE_DAILY_COST_LIMIT_USD", "10.0"))
+    except ValueError:
+        _logger.error(
+            "invalid GUARD_JUDGE_DAILY_COST_LIMIT_USD; judge calls will be skipped"
+        )
+        return 0.0
+    if not math.isfinite(value) or value < 0:
+        _logger.error(
+            "invalid GUARD_JUDGE_DAILY_COST_LIMIT_USD; judge calls will be skipped"
+        )
+        return 0.0
+    return value
+
+
+def _guard_judge_int(name: str, default: int, *, maximum: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except ValueError:
+        _logger.error("invalid %s; using safe default %s", name, default)
+        return default
+    if not 0 <= value <= maximum:
+        _logger.error("invalid %s; using safe default %s", name, default)
+        return default
+    return value
+
+
+def _guard_judge_timeout() -> float:
+    try:
+        value = float(os.environ.get("GUARD_JUDGE_TIMEOUT_SECONDS", "60"))
+    except ValueError:
+        _logger.error("invalid GUARD_JUDGE_TIMEOUT_SECONDS; using 60")
+        return 60.0
+    if not math.isfinite(value) or not 1 <= value <= 300:
+        _logger.error("invalid GUARD_JUDGE_TIMEOUT_SECONDS; using 60")
+        return 60.0
+    return value
 
 
 def _build_openai_client() -> tuple[Any, AsyncOpenAI]:
@@ -631,6 +688,92 @@ def create_app() -> FastAPI:
         async def get_timezone(self, child_user_id: str) -> str | None:
             return await user_repo.get_timezone_by_id(child_user_id)
 
+    security_judge_enabled = _guard_judge_flag("GUARD_SECURITY_JUDGE_ENABLED")
+    exposure_judge_enabled = _guard_judge_flag("GUARD_EXPOSURE_JUDGE_ENABLED")
+    security_judge: Any | None = None
+    exposure_judge: Any | None = None
+    google_judge_client: Any | None = None
+    judge_retries = _guard_judge_int("GUARD_JUDGE_MAX_RETRIES", 1, maximum=3)
+    judge_timeout = _guard_judge_timeout()
+    configured_lease = _guard_judge_int(
+        "GUARD_JUDGE_JOB_LEASE_SECONDS", 300, maximum=3600
+    )
+    judge_lease_seconds = max(
+        configured_lease,
+        int(judge_timeout * (judge_retries + 1) * 2 + 30),
+    )
+    judge_retention_days = max(
+        1, _guard_judge_int("GUARD_JUDGE_RETENTION_DAYS", 30, maximum=3650)
+    )
+    if judge_lease_seconds != configured_lease:
+        _logger.warning(
+            "Guard judge lease increased to %d seconds to cover timeout/retries",
+            judge_lease_seconds,
+        )
+    if security_judge_enabled or exposure_judge_enabled:
+        from echo_v2.services.guard_judge import GuardJudge
+
+        judge_provider = os.environ.get("GUARD_JUDGE_PROVIDER", "openai").lower()
+        judge_client: Any | None = (
+            openai_client
+            if judge_provider == "openai" and os.environ.get("OPENAI_API_KEY")
+            else None
+        )
+        if judge_provider == "google":
+            judge_api_key = os.environ.get("GUARD_JUDGE_API_KEY") or os.environ.get(
+                "GEMINI_API_KEY", ""
+            )
+            if judge_api_key:
+                try:
+                    from google import genai
+
+                    google_judge_client = genai.Client(api_key=judge_api_key)
+                    judge_client = google_judge_client
+                except Exception:
+                    _logger.exception("failed to initialize Google Guard judge client")
+        if judge_client is None:
+            _logger.error(
+                "Guard judge enabled but provider credentials are unavailable; "
+                "judging remains disabled"
+            )
+        else:
+
+            def _make_guard_judge(
+                *,
+                guard_type: Literal["security", "exposure"],
+                model_env: str,
+                reasoning_env: str,
+            ) -> Any | None:
+                try:
+                    return GuardJudge(
+                        guard_type=guard_type,
+                        client=judge_client,
+                        provider=judge_provider,
+                        model=os.environ.get(model_env, "gpt-5.4").strip() or "gpt-5.4",
+                        reasoning_effort=os.environ.get(reasoning_env, "medium"),
+                        recorder=ai_usage_recorder,
+                        max_retries=judge_retries,
+                        timeout_seconds=judge_timeout,
+                    )
+                except ValueError:
+                    _logger.exception(
+                        "invalid %s Guard judge configuration", guard_type
+                    )
+                    return None
+
+            if security_judge_enabled:
+                security_judge = _make_guard_judge(
+                    guard_type="security",
+                    model_env="GUARD_SECURITY_JUDGE_MODEL",
+                    reasoning_env="GUARD_SECURITY_JUDGE_REASONING_EFFORT",
+                )
+            if exposure_judge_enabled:
+                exposure_judge = _make_guard_judge(
+                    guard_type="exposure",
+                    model_env="GUARD_EXPOSURE_JUDGE_MODEL",
+                    reasoning_env="GUARD_EXPOSURE_JUDGE_REASONING_EFFORT",
+                )
+
     simple_processor = GuardSimpleProcessor(
         message_repo=repos.messages,
         analyzer=SimpleSafetyAnalyzer(
@@ -659,6 +802,27 @@ def create_app() -> FastAPI:
         ),
         excluded_chat_ids=excluded_chat_ids,
         pipeline_events=repos.pipeline_events,
+        security_judge=security_judge,
+        exposure_judge=exposure_judge,
+        security_judge_sample_rate=_guard_judge_rate(
+            "GUARD_SECURITY_JUDGE_SAMPLE_RATE", 1.0
+        ),
+        exposure_judge_sample_rate=_guard_judge_rate(
+            "GUARD_EXPOSURE_JUDGE_SAMPLE_RATE", 1.0
+        ),
+        random_audit_sample_rate=_guard_judge_rate(
+            "GUARD_JUDGE_RANDOM_AUDIT_SAMPLE_RATE", 0.05
+        ),
+        potential_missed_queue_id=os.environ.get(
+            "GUARD_JUDGE_POTENTIAL_MISSED_QUEUE_ID", ""
+        ),
+        disagreement_queue_id=os.environ.get("GUARD_JUDGE_DISAGREEMENT_QUEUE_ID", ""),
+        random_audit_queue_id=os.environ.get("GUARD_JUDGE_RANDOM_AUDIT_QUEUE_ID", ""),
+        langsmith_project_id=os.environ.get("LANGSMITH_PROJECT_ID", ""),
+        judge_evaluations=repos.guard_judge_evaluations,
+        daily_cost_limit_usd=_guard_judge_daily_limit(),
+        judge_job_lease_seconds=judge_lease_seconds,
+        judge_retention_days=judge_retention_days,
     )
     from echo_v2.services.guard_analyzer import (
         GUARD_ANALYZER_VERSION,
@@ -1196,6 +1360,7 @@ def create_app() -> FastAPI:
                 os.environ.get("OPS_METRICS_FLUSH_SECONDS", "60")
             ),
             retention_days=int(os.environ.get("OPS_METRICS_RETENTION_DAYS", "30")),
+            retention_cleanup=simple_worker.cleanup_judge_evaluations,
         )
 
     waha_router = build_waha_router(
@@ -1215,6 +1380,7 @@ def create_app() -> FastAPI:
     analysis_worker_task: asyncio.Task[None] | None = None
     guard_worker_task: asyncio.Task[None] | None = None
     guard_simple_worker_task: asyncio.Task[None] | None = None
+    guard_judge_retention_task: asyncio.Task[None] | None = None
     digest_worker_task: asyncio.Task[None] | None = None
     daily_stats_worker_task: asyncio.Task[None] | None = None
     snooze_worker_task: asyncio.Task[None] | None = None
@@ -1270,6 +1436,7 @@ def create_app() -> FastAPI:
             analysis_worker_task, \
             guard_worker_task, \
             guard_simple_worker_task, \
+            guard_judge_retention_task, \
             digest_worker_task
         nonlocal daily_stats_worker_task
         nonlocal snooze_worker_task, alert_checker_task
@@ -1319,6 +1486,11 @@ def create_app() -> FastAPI:
         if pool is not None:
             pool_warmup_task = asyncio.create_task(pool.ensure_capacity())
             _logger.info("instance pool warm-up started in background")
+
+        guard_judge_retention_task = asyncio.create_task(
+            simple_worker.run_retention_loop()
+        )
+        _logger.info("Guard judge snapshot retention loop started")
 
         # Start chat analysis worker only if explicitly enabled.
         if chat_analysis_enabled:
@@ -1415,6 +1587,14 @@ def create_app() -> FastAPI:
             except asyncio.CancelledError:
                 pass
             _logger.info("Baseline B parent-attention worker loop stopped")
+        await simple_worker.drain_judge_tasks()
+        if guard_judge_retention_task is not None:
+            guard_judge_retention_task.cancel()
+            try:
+                await guard_judge_retention_task
+            except asyncio.CancelledError:
+                pass
+            _logger.info("Guard judge retention loop stopped")
         if guard_worker_task is not None:
             guard_worker_task.cancel()
             try:
@@ -1458,6 +1638,12 @@ def create_app() -> FastAPI:
             await raw_openai_client.close()
         except Exception:
             _logger.exception("error closing OpenAI client")
+
+        if google_judge_client is not None:
+            try:
+                await google_judge_client.aio.aclose()
+            except Exception:
+                _logger.exception("error closing Google Guard judge client")
 
         # Close the transcriber if one was built.
         if transcriber is not None:
