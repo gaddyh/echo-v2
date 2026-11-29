@@ -388,8 +388,11 @@ execution layer (local WAHA REST API). Echo holds no WAHA credentials.
   (`onboarding:show_qr:<child_user_id>`) and the handler verifies the
   requester's guardianship before provisioning; token-less legacy buttons
   keep the old resolution for rolling deployments. WAHA pairing QRs and
-  disconnect notices for an enrolled child are delivered to the GUARDIAN's
-  conversation (the child has no Echo bot chat).
+  disconnect notices for an enrolled child are delivered to the AUTHORIZED
+  REQUESTING guardian (in-memory pairing-requester hint, re-verified at
+  delivery; fallback: most-recently-authorized guardian). Never to an
+  unauthorized guardian, never to the child — with no authorized guardian
+  the message is dropped.
 - An unwired `guardian_consents` repo fails closed at both presentation and
   authorization. Provisioning gates in `start_pairing`, `show_pairing_qr` and
   `_resend_qr` refuse QR/session provisioning for pending-unauthorized child

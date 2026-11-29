@@ -215,6 +215,9 @@ _DISCONNECTED = "החיבור של Echo ל־WhatsApp התנתק.\nשלח קוד 
 
 _RESEND_KEYWORD = "קוד"
 
+# Minimal tz-aware datetime — comparison key for "most recently authorized".
+_MIN_DT = datetime.min.replace(tzinfo=timezone.utc)
+
 # --- Consent-first introduction ---------------------------------------------
 _INTRO_BODY = (
     "היי, אני Echo 👋\n\n"
@@ -445,6 +448,15 @@ class OnboardingService:
         self._qr_retry_max_attempts = qr_retry_max_attempts
         self._waha_reconciler = waha_reconciler
         self._pending_contacts: dict[str, BotContact] = {}
+        # Guardian USER ID of the most recent pairing requester for an
+        # enrolled child, keyed by child_user_id. Routes asynchronous WAHA
+        # QR events (and disconnect notices) to the AUTHORIZED REQUESTING
+        # guardian — a child may have several guardians, and the async QR
+        # event carries no requester context of its own. In-memory by
+        # design: it covers an in-flight pairing interaction only; after a
+        # restart the safe fallback (most-recently-authorized guardian)
+        # applies. Cleared when the connection is established.
+        self._pairing_requesters: dict[str, str] = {}
         # Background instance-preparation tasks (pool miss path), keyed by
         # user_id. Prevents double-click from creating two instances.
         self._prepare_tasks: dict[str, asyncio.Task[None]] = {}
@@ -1163,6 +1175,7 @@ class OnboardingService:
         """
         if not await self._guard_child_provisioning_gate(user_id, phone):
             return
+        await self._record_pairing_requester(user_id, phone)
         user_hash = _safe_correlation_id(user_id)
         self._trace_funnel_event("pairing_start", user_id)
         existing = await self._connection_repo.get_by_user(user_id)
@@ -1198,15 +1211,32 @@ class OnboardingService:
                 self._prepare_instance(user_id, phone)
             )
 
+    async def _is_enrolled_child(self, user_id: str) -> bool:
+        """True when ``user_id`` is a child in a guardian-child enrollment."""
+        if self._guardian_child_links is None:
+            return False
+        pending = await self._guardian_child_links.list_pending_for_child(user_id)
+        return bool(pending) or bool(
+            await self._guardian_child_links.list_active_for_child(user_id)
+        )
+
+    async def _record_pairing_requester(self, user_id: str, phone: str) -> None:
+        """Remember who requested pairing for an enrolled child.
+
+        Only recorded for guard-flow children (the requester is a
+        guardian); legacy single-user onboarding resolves to the user
+        themself and needs no routing hint.
+        """
+        if await self._is_enrolled_child(user_id):
+            requester = await self._user_repo.get_by_phone(phone)
+            if requester is not None:
+                self._pairing_requesters[user_id] = requester[0]
+
     async def _provisioned_qr_button(self, user_id: str) -> dict[str, str]:
         """Child-bound [הצג QR] when the provisioned user is an enrolled
         child; the legacy plain button for single-user (WFM) onboarding."""
-        if self._guardian_child_links is not None:
-            pending = await self._guardian_child_links.list_pending_for_child(user_id)
-            if pending or await self._guardian_child_links.list_active_for_child(
-                user_id
-            ):
-                return _show_qr_button(user_id)
+        if await self._is_enrolled_child(user_id):
+            return _show_qr_button(user_id)
         return _SHOW_QR_BUTTON
 
     async def _prepare_instance(self, user_id: str, phone: str) -> None:
@@ -1349,6 +1379,7 @@ class OnboardingService:
         """
         if not await self._guard_child_provisioning_gate(user_id, phone):
             return
+        await self._record_pairing_requester(user_id, phone)
         conn = await self._connection_repo.get_by_user(user_id)
         if conn is None:
             await self.start_pairing(user_id, phone)
@@ -1948,16 +1979,24 @@ class OnboardingService:
         (WAHA's ``session.status`` SCAN_QR_CODE path): the QR is fetched from
         the assigned worker and pushed to the user's conversation through
         the standard onboarding QR presentation. For an enrolled child the
-        QR goes to the GUARDIAN's conversation — the child has no Echo bot
-        chat, and the scan instructions open the QR on the parent's phone.
-        Raises on delivery failure so the callback layer can retry (the
-        effect stays queued).
+        QR goes to the AUTHORIZED REQUESTING guardian's conversation — the
+        child has no Echo bot chat, and the scan instructions open the QR
+        on the parent's phone. If no authorized guardian exists (e.g. the
+        enrollment was revoked mid-pairing), the QR is DROPPED — it is
+        never sent to the child or to an unauthorized guardian. Raises on
+        delivery failure so the callback layer can retry (the effect stays
+        queued).
         """
-        phone = await self._guardian_phone_for_child(
-            user_id
-        ) or await self._lookup_phone(user_id)
+        phone = await self._child_system_message_recipient(user_id)
+        if phone is None and not await self._is_enrolled_child(user_id):
+            phone = await self._lookup_phone(user_id)
         if phone is None:
-            raise RuntimeError(f"no phone found for user {user_id}")
+            _logger.warning(
+                "onboarding: dropping WAHA pairing QR — no authorized "
+                "guardian for child user_hash=%s",
+                _safe_correlation_id(user_id),
+            )
+            return
         try:
             await self._bot.send_image(
                 phone,
@@ -2440,6 +2479,7 @@ class OnboardingService:
         phone: str,
     ) -> None:
         """Complete either child-link activation or legacy onboarding."""
+        self._pairing_requesters.pop(user_id, None)
         if await self._activate_child_connection(user_id):
             return
         self._trace_funnel_event("authorized", user_id)
@@ -2480,15 +2520,18 @@ class OnboardingService:
 
         Called by the Green webhook dispatcher on a CONNECTED →
         PAIRING_REQUIRED transition. Only sends if the user is ``active``.
-        For an enrolled child, the notice goes to the guardian's
-        conversation instead (the child has no Echo bot chat).
+        For an enrolled child, the notice goes to the authorized requesting
+        guardian's conversation instead (the child has no Echo bot chat) —
+        never to the child or to an unauthorized guardian.
         """
-        phone = await self._guardian_phone_for_child(
-            user_id
-        ) or await self._lookup_phone(user_id)
+        phone = await self._child_system_message_recipient(user_id)
+        if phone is None and not await self._is_enrolled_child(user_id):
+            phone = await self._lookup_phone(user_id)
         if phone is None:
             _logger.warning(
-                "onboarding: no phone for disconnect notification %s", user_id
+                "onboarding: dropping disconnect notification — no authorized "
+                "guardian for child user_hash=%s",
+                _safe_correlation_id(user_id),
             )
             return
 
@@ -2843,23 +2886,74 @@ class OnboardingService:
         return await self._send_pairing_qr(user_id, phone, conn.ref, api_token)
 
     async def _guardian_phone_for_child(self, user_id: str) -> str | None:
-        """Resolve the GUARDIAN's phone when ``user_id`` is an enrolled child.
+        """Safe fallback guardian for a child's system messages.
 
         Pairing QRs and disconnect notices for a child's WhatsApp belong in
-        the guardian's conversation (the child has no Echo bot chat). Falls
-        back to ``None`` when the user is not an enrolled child.
+        a guardian's conversation (the child has no Echo bot chat). With
+        several guardians, the most-recently-authorized one is used.
+
+        NEVER returns an unauthorized guardian: only currently-authorized
+        pending links, then active links. Returns ``None`` when the user is
+        not an enrolled child or no authorized guardian exists — callers
+        must drop the message rather than guess (never fall back to the
+        child's own phone for an enrolled child).
         """
         if self._guardian_child_links is None:
             return None
         pending = await self._guardian_child_links.list_pending_for_child(user_id)
-        links = [link for link in pending if link.guardian_authorized_at is not None]
-        if not links:
-            links = pending or await self._guardian_child_links.list_active_for_child(
-                user_id
-            )
-        if not links:
+        authorized = [
+            link for link in pending if link.guardian_authorized_at is not None
+        ]
+        if not authorized:
+            authorized = await self._guardian_child_links.list_active_for_child(user_id)
+        if not authorized:
             return None
-        return await self._lookup_phone(links[0].guardian_user_id)
+        recipient = max(
+            authorized, key=lambda link: link.guardian_authorized_at or _MIN_DT
+        )
+        return await self._lookup_phone(recipient.guardian_user_id)
+
+    async def _authorized_guardian_phone(
+        self, guardian_user_id: str, child_user_id: str
+    ) -> str | None:
+        """The guardian's phone ONLY while their enrollment is authorized.
+
+        Used to verify a recorded pairing requester is still authorized at
+        delivery time (a revoked requester must not receive the QR).
+        """
+        assert self._guardian_child_links is not None
+        link = await self._guardian_child_links.get_pending_for_pair(
+            guardian_user_id=guardian_user_id, child_user_id=child_user_id
+        )
+        if link is None or link.guardian_authorized_at is None:
+            link = await self._guardian_child_links.get_active_for_pair(
+                guardian_user_id=guardian_user_id, child_user_id=child_user_id
+            )
+        if link is None or link.guardian_authorized_at is None:
+            return None
+        return await self._lookup_phone(guardian_user_id)
+
+    async def _child_system_message_recipient(self, user_id: str) -> str | None:
+        """Resolve the recipient for a child's asynchronous system message.
+
+        Preference order (both strictly authorization-checked):
+        1. The guardian who REQUESTED the current pairing, if a pairing is
+           in flight and their enrollment is still authorized.
+        2. The most-recently-authorized guardian (fallback after restarts
+           or for notices with no requester).
+
+        NEVER an unauthorized guardian, and never the child themself.
+        """
+        if self._guardian_child_links is None:
+            return None
+        requester_id = self._pairing_requesters.get(user_id)
+        if requester_id is not None:
+            phone = await self._authorized_guardian_phone(requester_id, user_id)
+            if phone is not None:
+                return phone
+            # Requester no longer authorized — drop the routing hint.
+            self._pairing_requesters.pop(user_id, None)
+        return await self._guardian_phone_for_child(user_id)
 
     async def _lookup_phone(self, user_id: str) -> str | None:
         """Look up a user's phone by user_id via the user repo."""

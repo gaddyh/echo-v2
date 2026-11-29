@@ -1315,3 +1315,242 @@ def _child_message_event(ref, provider_message_id: str, at: datetime):
 
 async def _has_child_connection(h: GuardHarness, child_user_id: str) -> bool:
     return await h.connections.get_by_user(child_user_id) is not None
+
+
+# --- Multi-guardian async QR delivery ---------------------------------------------
+
+
+async def test_second_guardian_requesting_pairing_receives_async_qr() -> None:
+    """REGRESSION (multi-guardian): two guardians enroll the same child; the
+    SECOND guardian requests pairing. The asynchronous WAHA QR event must
+    reach the AUTHORIZED REQUESTING guardian (B) — never guardian A, never
+    the child.
+
+    Production invariant: an async pairing QR is delivered to the guardian
+    who requested it; the child (who has no Echo bot chat) and other
+    guardians never receive it.
+    """
+    from echo_v2.persistence.guard_repositories import (
+        InMemoryGuardianChildLinkRepository,
+        InMemoryGuardianConsentRepository,
+    )
+
+    h = Harness()
+    links = InMemoryGuardianChildLinkRepository()
+    guardian_a_phone = "+972500000301"
+    guardian_b_phone = "+972500000302"
+    guardian_a = await h.users.create_user(
+        guardian_a_phone, first_name="אביב", onboarding_status="active"
+    )
+    guardian_b = await h.users.create_user(
+        guardian_b_phone, first_name="בר", onboarding_status="active"
+    )
+    child = await h.users.create_user(CHILD_PHONE, first_name="אוריה")
+    # Both guardians authorized for the same child.
+    for guardian_id in (guardian_a, guardian_b):
+        await links.upsert_pending(
+            guardian_user_id=guardian_id,
+            child_user_id=child,
+            now=datetime.now(timezone.utc),
+        )
+        await links.authorize_guardian(
+            guardian_user_id=guardian_id,
+            child_user_id=child,
+            now=datetime.now(timezone.utc),
+        )
+    # Re-wire onboarding with the multi-guardian links (base Harness has none).
+    h.onboarding = OnboardingService(
+        bot=h.bot,  # type: ignore[arg-type]
+        user_repo=h.users,  # type: ignore[arg-type]
+        connection_repo=h.connections,
+        provisioner=h.router,  # type: ignore[arg-type]
+        webhook_base_url="https://echo.example",
+        poll_interval=0.01,
+        poll_max_attempts=3,
+        waha_reconciler=h.service,
+        guardian_child_links=links,  # type: ignore[arg-type]
+        guardian_consents=InMemoryGuardianConsentRepository(links=links),  # type: ignore[arg-type]
+    )
+    h.service.bind_onboarding_hooks(h.onboarding)
+
+    # Guardian B (the second guardian) requests the QR.
+    await h.onboarding.handle_onboarding_show_qr(guardian_b_phone, child)
+    await _until(lambda: _has_child_connection(h, child))
+    child_conn = await h.connections.get_by_user(child)
+    assert child_conn is not None
+    session_name = child_conn.ref.provider_connection_id
+
+    # The agent creates the session and WAHA produces the QR — the async
+    # event must route to guardian B only.
+    await h.agent.pump()
+    await h.agent.emit_qr(session_name, "cXItMQ==")
+    assert len(h.bot.sent_images) == 1
+    phone, image, _caption = h.bot.sent_images[0]
+    assert phone == guardian_b_phone
+    assert image == b"qr-1"
+    assert not any(
+        p in (guardian_a_phone, CHILD_PHONE) for p, _i, _c in h.bot.sent_images
+    )
+
+    # A QR REFRESH (new code, different image — identical images are
+    # deduplicated by the QR-hash fence) keeps going to the requester.
+    await h.agent.emit_qr(session_name, "cXItMg==")
+    assert len(h.bot.sent_images) == 2
+    assert h.bot.sent_images[1][0] == guardian_b_phone
+
+
+async def test_async_qr_never_reaches_unauthorized_guardian() -> None:
+    """REGRESSION (multi-guardian, security): guardian A requests pairing
+    and is then revoked while guardian B is only PENDING-UNAUTHORIZED. The
+    async QR event must be DROPPED — never delivered to unauthorized B, to
+    guardian A (revoked), or to the child.
+
+    Production invariant: no pairing QR is ever sent to an unauthorized
+    guardian; when no authorized guardian exists, the QR is dropped.
+    """
+    from dataclasses import replace as _replace
+
+    from echo_v2.persistence.guard_repositories import (
+        InMemoryGuardianChildLinkRepository,
+        InMemoryGuardianConsentRepository,
+    )
+
+    h = Harness()
+    links = InMemoryGuardianChildLinkRepository()
+    guardian_a_phone = "+972500000301"
+    guardian_b_phone = "+972500000302"
+    guardian_a = await h.users.create_user(
+        guardian_a_phone, first_name="אביב", onboarding_status="active"
+    )
+    guardian_b = await h.users.create_user(
+        guardian_b_phone, first_name="בר", onboarding_status="active"
+    )
+    child = await h.users.create_user(CHILD_PHONE, first_name="אוריה")
+    # Guardian A authorized; guardian B pending-UNAUTHORIZED.
+    await links.upsert_pending(
+        guardian_user_id=guardian_a,
+        child_user_id=child,
+        now=datetime.now(timezone.utc),
+    )
+    await links.authorize_guardian(
+        guardian_user_id=guardian_a,
+        child_user_id=child,
+        now=datetime.now(timezone.utc),
+    )
+    await links.upsert_pending(
+        guardian_user_id=guardian_b,
+        child_user_id=child,
+        now=datetime.now(timezone.utc),
+    )
+    h.onboarding = OnboardingService(
+        bot=h.bot,  # type: ignore[arg-type]
+        user_repo=h.users,  # type: ignore[arg-type]
+        connection_repo=h.connections,
+        provisioner=h.router,  # type: ignore[arg-type]
+        webhook_base_url="https://echo.example",
+        poll_interval=0.01,
+        poll_max_attempts=3,
+        waha_reconciler=h.service,
+        guardian_child_links=links,  # type: ignore[arg-type]
+        guardian_consents=InMemoryGuardianConsentRepository(links=links),  # type: ignore[arg-type]
+    )
+    h.service.bind_onboarding_hooks(h.onboarding)
+
+    # Guardian A requests the QR; provisioning starts.
+    await h.onboarding.handle_onboarding_show_qr(guardian_a_phone, child)
+    await _until(lambda: _has_child_connection(h, child))
+    child_conn = await h.connections.get_by_user(child)
+    assert child_conn is not None
+    session_name = child_conn.ref.provider_connection_id
+
+    # A's enrollment is revoked while the pairing is in flight.
+    link_a = await links.get_pending_for_pair(
+        guardian_user_id=guardian_a, child_user_id=child
+    )
+    assert link_a is not None
+    links._links[(guardian_a, child)] = _replace(link_a, status="revoked")
+
+    # The agent produces the QR — it must be dropped (no recipient is
+    # authorized), never routed to unauthorized B, revoked A, or the child.
+    await h.agent.pump()
+    await h.agent.emit_qr(session_name, "cXItMQ==")
+    assert h.bot.sent_images == []
+
+    # Guardian B (unauthorized) still cannot even request pairing — the
+    # provisioning gate re-presents the consent request instead.
+    await h.onboarding.handle_onboarding_show_qr(guardian_b_phone, child)
+    assert any(
+        any(str(b["id"]).startswith("onboarding:authorize:") for b in buttons)
+        for _p, body, buttons in h.bot.sent_buttons
+        if "Echo Guard" in body
+    )
+    assert not any(p == guardian_b_phone for p, _i, _c in h.bot.sent_images)
+
+
+async def test_async_qr_falls_back_to_most_recent_authorized_guardian() -> None:
+    """Fallback after a restart mid-pairing (no requester recorded): the
+    QR goes to the MOST-RECENTLY-AUTHORIZED guardian — deterministic, and
+    never an unauthorized one."""
+    from echo_v2.persistence.guard_repositories import (
+        InMemoryGuardianChildLinkRepository,
+        InMemoryGuardianConsentRepository,
+    )
+
+    h = Harness()
+    links = InMemoryGuardianChildLinkRepository()
+    guardian_a_phone = "+972500000301"
+    guardian_b_phone = "+972500000302"
+    guardian_a = await h.users.create_user(
+        guardian_a_phone, first_name="אביב", onboarding_status="active"
+    )
+    guardian_b = await h.users.create_user(
+        guardian_b_phone, first_name="בר", onboarding_status="active"
+    )
+    child = await h.users.create_user(CHILD_PHONE, first_name="אוריה")
+    # Guardian A authorized first, guardian B (the newer enrollment)
+    # authorized later.
+    await links.upsert_pending(
+        guardian_user_id=guardian_a,
+        child_user_id=child,
+        now=datetime.now(timezone.utc),
+    )
+    await links.authorize_guardian(
+        guardian_user_id=guardian_a,
+        child_user_id=child,
+        now=datetime(2026, 11, 1, 10, 0, tzinfo=timezone.utc),
+    )
+    await links.upsert_pending(
+        guardian_user_id=guardian_b,
+        child_user_id=child,
+        now=datetime.now(timezone.utc),
+    )
+    await links.authorize_guardian(
+        guardian_user_id=guardian_b,
+        child_user_id=child,
+        now=datetime(2026, 11, 2, 10, 0, tzinfo=timezone.utc),
+    )
+    onboarding = OnboardingService(
+        bot=h.bot,  # type: ignore[arg-type]
+        user_repo=h.users,  # type: ignore[arg-type]
+        connection_repo=h.connections,
+        provisioner=h.router,  # type: ignore[arg-type]
+        webhook_base_url="https://echo.example",
+        poll_interval=0.01,
+        poll_max_attempts=3,
+        waha_reconciler=h.service,
+        guardian_child_links=links,  # type: ignore[arg-type]
+        guardian_consents=InMemoryGuardianConsentRepository(links=links),  # type: ignore[arg-type]
+    )
+    h.service.bind_onboarding_hooks(onboarding)
+
+    # Simulate a restart: the QR event arrives with NO requester recorded
+    # (fresh service instance, empty _pairing_requesters).
+    await onboarding.deliver_pairing_qr(child, "cXItMQ==")
+    assert len(h.bot.sent_images) == 1
+    phone, _image, _caption = h.bot.sent_images[0]
+    # Guardian B authorized most recently — B is the fallback recipient.
+    assert phone == guardian_b_phone
+
+
+async def _has_child_connection(h: Harness, child_user_id: str) -> bool:
+    return await h.connections.get_by_user(child_user_id) is not None

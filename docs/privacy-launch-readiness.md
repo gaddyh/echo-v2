@@ -457,6 +457,9 @@ Items requiring business/legal decisions before the separate PRs: D1
 | Postgres `test_challenge_creation_racing_acceptance` | A presentation racing an acceptance converges: either the acceptance stands (consumed + authorized + consent) or the newer presentation superseded the clicked challenge (fail-closed). Never both, never neither. |
 | Postgres `test_revocation_concurrent_with_acceptance` | Revocation racing an acceptance always ends revoked and non-resumable via replay; row locks serialize the writers. |
 | `test_full_guard_lifecycle_through_real_routing_and_waha` | The complete commercial funnel works through the REAL boundaries — 360dialog webhook parsing, bot command routing, consent challenges, WAHA agent protocol, account-identity verification, message ingestion, Guard analysis and parent notification — with correct guardian/child/session identities at every step. Notably caught and fixed: the WAHA pairing QR and disconnect notices for an enrolled child were delivered to the CHILD's phone; they now go to the guardian's conversation. |
+| `test_second_guardian_requesting_pairing_receives_async_qr` | With two guardians for the same child, the asynchronous WAHA QR event reaches the AUTHORIZED REQUESTING guardian (the one who clicked the QR button) — never the other guardian, never the child. QR refreshes keep routing to the requester. |
+| `test_async_qr_never_reaches_unauthorized_guardian` | A pairing QR is NEVER sent to an unauthorized guardian: when the requesting guardian's enrollment is revoked mid-pairing (and the only other guardian is pending-unauthorized), the async QR is dropped. Unauthorized guardians cannot even request pairing (the gate re-presents consent). |
+| `test_async_qr_falls_back_to_most_recent_authorized_guardian` | After a restart mid-pairing (no requester recorded), the QR falls back to the most-recently-authorized guardian — deterministic and still never unauthorized. |
 | `test_pre_migration_customer_stays_active_and_notified` | Existing (pre-0069) enrollments: still active, still receiving Guard notifications, reconnect after auth loss without re-consent, no fabricated consent records. |
 | `test_pre_migration_customer_enrolls_additional_child_via_consent` | An existing guardian enrolling an additional child goes through the NEW consent process for that child only; the grandfathered child keeps no fabricated record. |
 | Postgres `test_populated_0068_upgrades_to_head_unchanged` | Rollout safety: upgrading a populated revision-0068 database (users, links in all statuses, connections, sessions, messages, incidents) through 0069-0071 changes no existing record, status or connection identity, and creates the consent tables EMPTY. The one-open-challenge index and consent→challenge FK exist. |
@@ -472,6 +475,28 @@ provisions exactly that child. Legacy token-less buttons keep the old
 resolution so in-flight buttons from before the deployment keep working.
 `_prepare_instance`'s ready button is also child-bound when the provisioned
 user is an enrolled child.
+
+### 10.2b Multi-guardian QR recipient resolution
+
+`_guardian_phone_for_child()` no longer picks `links[0]` or falls back to
+unauthorized pending links. Recipient resolution for a child's asynchronous
+system messages (WAHA pairing QR, disconnect notices) is now:
+
+1. The **authorized requesting guardian** — recorded in-memory when a
+   guardian clicks a child-bound QR/provisioning action
+   (`_pairing_requesters`), and re-verified against their link at delivery
+   time (a revoked requester receives nothing).
+2. Fallback (restart mid-pairing, or notices without a requester): the
+   **most-recently-authorized** guardian (pending-authorized links first,
+   then active links).
+3. If NO authorized guardian exists → the message is **dropped** with a
+   warning — never sent to the child's own phone and never to an
+   unauthorized guardian.
+
+The routing hint is deliberately in-memory: it covers an in-flight pairing
+interaction (QR TTL ~120 s); a restart falls back to the deterministic
+authorized-first resolution, and the guardian can re-request the QR via the
+on-demand path (which delivers synchronously to the requester).
 
 ### 10.3 Rollback behavior (documented, not auto-executed)
 
