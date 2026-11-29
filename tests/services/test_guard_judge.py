@@ -23,6 +23,7 @@ from echo_v2.services.guard_judge import (
     ExposureJudgeOutput,
     GuardJudge,
     SecurityJudgeOutput,
+    _validate_evidence,
 )
 from echo_v2.services.guard_simple_analyzer import _build_user_message as security_input
 
@@ -77,6 +78,24 @@ def response(parsed: object, *, usage: object | None = None):
     )
 
 
+def test_constructor_rejects_invalid_provider_and_limits() -> None:
+    client = MagicMock()
+    with pytest.raises(ValueError, match="provider"):
+        GuardJudge(
+            guard_type="security", client=client, provider="unsupported", model="m"
+        )
+    with pytest.raises(ValueError, match="max_retries"):
+        GuardJudge(guard_type="security", client=client, model="m", max_retries=-1)
+    with pytest.raises(ValueError, match="timeout"):
+        GuardJudge(guard_type="security", client=client, model="m", timeout_seconds=0)
+    with pytest.raises(ValueError, match="model"):
+        GuardJudge(guard_type="security", client=client, model=" ")
+    with pytest.raises(ValueError, match="reasoning"):
+        GuardJudge(
+            guard_type="security", client=client, model="m", reasoning_effort="max"
+        )
+
+
 def test_result_contract_enforces_verdict_score_and_correction() -> None:
     assert security_result().score == 0.0
     assert security_result().expected_correction is not None
@@ -84,6 +103,34 @@ def test_result_contract_enforces_verdict_score_and_correction() -> None:
         security_result(score=0.5)
     with pytest.raises(ValidationError, match="must include an expected correction"):
         security_result(expected_correction=None)
+    with pytest.raises(ValidationError, match="cannot include an expected correction"):
+        security_result(
+            verdict="correct",
+            score=1.0,
+            failure_categories=[],
+            expected_correction={
+                "decision": False,
+                "category": None,
+                "child_role": "participant",
+                "evidence_message_ids": [],
+            },
+        )
+    with pytest.raises(ValidationError, match="must include a failure category"):
+        security_result(failure_categories=[])
+    with pytest.raises(ValidationError):
+        ExposureJudgeOutput(
+            verdict="incorrect",
+            score=0.0,
+            failure_categories=["child_role_misidentified"],
+            explanation="bad category for exposure",
+            expected_correction={
+                "decision": False,
+                "category": None,
+                "child_role": None,
+                "evidence_message_ids": [],
+            },
+            evidence_message_ids=[],
+        )
 
 
 def test_judge_contracts_are_separate_and_versioned() -> None:
@@ -302,6 +349,41 @@ async def test_judge_timeout_is_bounded_and_retried() -> None:
             context_hash="hash",
         )
     assert client.chat.completions.parse.await_count == 2
+
+
+def test_judge_rejects_duplicate_and_malformed_input_evidence() -> None:
+    with pytest.raises(ValueError, match="valid message IDs"):
+        _validate_evidence(security_result(), "not-json")
+    duplicate = security_result(evidence_message_ids=["m1", "m1"])
+    with pytest.raises(ValueError, match="duplicate evidence"):
+        _validate_evidence(duplicate, security_input(conversation()))
+
+
+@pytest.mark.asyncio
+async def test_empty_google_response_is_rejected() -> None:
+    client = MagicMock()
+    client.aio.models.generate_content = AsyncMock(
+        return_value=SimpleNamespace(text="", usage_metadata=None)
+    )
+    judge = GuardJudge(
+        guard_type="exposure",
+        client=client,
+        provider="google",
+        model="gemini-test",
+        max_retries=0,
+    )
+    with pytest.raises(ValueError, match="empty structured output"):
+        await judge.evaluate(
+            serialized_input=exposure_input(conversation(chat_type="group")),
+            analyzer_output={"significant_exposure": None},
+            assessment_id="empty-google-response",
+            analyzer_model="model",
+            analyzer_prompt_version="prompt",
+            analyzer_version="version",
+            analyzer_policy="policy",
+            policy_version="policy",
+            context_hash="hash",
+        )
 
 
 @pytest.mark.asyncio
