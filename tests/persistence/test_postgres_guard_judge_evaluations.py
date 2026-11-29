@@ -306,6 +306,30 @@ async def test_expired_lease_fences_stale_judge_result(
     assert (model, run_id) == ("current-model", "current-run")
 
 
+async def test_skip_transition_and_empty_retention_sweep(
+    session_factory, clean_db
+) -> None:
+    child_id = await insert_user(session_factory)
+    async with session_factory() as session:
+        await enqueue_guard_judge_job(
+            session,
+            child_user_id=child_id,
+            assessment_id=str(uuid4()),
+            payload=payload(),
+        )
+        await session.commit()
+    repository = PostgresGuardJudgeEvaluationRepository(session_factory)
+    [job] = await repository.claim_due()
+    assert await repository.skip(job, reason="judge disabled")
+    assert await repository.claim_due() == []
+    assert (
+        await repository.cleanup_terminal_before(
+            cutoff=datetime.now(timezone.utc) - timedelta(days=30)
+        )
+        == 0
+    )
+
+
 async def test_all_persistence_transitions_reject_expired_lease_owner(
     session_factory, clean_db
 ) -> None:
