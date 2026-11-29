@@ -7,6 +7,7 @@ from typing import Any, cast
 
 from sqlalchemy import CursorResult, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from echo_v2.domain.guard import (
@@ -15,11 +16,19 @@ from echo_v2.domain.guard import (
     GuardianChildLink,
     GuardianChildLinkStatus,
 )
+from echo_v2.domain.guard_consent import (
+    ConsentAuthorization,
+    ConsentChallengeRejected,
+    GuardianConsentChallenge,
+    GuardianConsentRecord,
+)
 from echo_v2.persistence.orm import (
     GuardAlertEvaluationRow,
     GuardAnalysisResultRow,
     GuardChatStateRow,
     GuardianChildLinkRow,
+    GuardianConsentChallengeRow,
+    GuardianConsentRow,
     WhatsAppConnectionRow,
 )
 from echo_v2.services.guard_taxonomy import GuardDecision
@@ -29,6 +38,7 @@ __all__ = [
     "PostgresGuardAnalysisRepository",
     "PostgresGuardChatStateRepository",
     "PostgresGuardianChildLinkRepository",
+    "PostgresGuardianConsentRepository",
 ]
 
 
@@ -204,6 +214,30 @@ class PostgresGuardianChildLinkRepository:
         )
         if active is not None:
             return active
+        # Re-enrollment after revocation is a FRESH enrollment: reset the
+        # old authorization so the previous enrollment's consent state can
+        # never authorize the new one (old challenges/events fail closed).
+        async with self._session_factory() as session:
+            row = (
+                await session.execute(
+                    update(GuardianChildLinkRow)
+                    .where(
+                        GuardianChildLinkRow.guardian_user_id == guardian_user_id,
+                        GuardianChildLinkRow.child_user_id == child_user_id,
+                        GuardianChildLinkRow.status == "revoked",
+                    )
+                    .values(
+                        status=GuardianChildLinkStatus.PENDING.value,
+                        guardian_authorized_at=None,
+                        safety_enabled_at=None,
+                        updated_at=now,
+                    )
+                    .returning(GuardianChildLinkRow)
+                )
+            ).scalar_one_or_none()
+            if row is not None:
+                await session.commit()
+                return self._to_domain(row)
         return await self._upsert(
             guardian_user_id=guardian_user_id,
             child_user_id=child_user_id,
@@ -272,6 +306,340 @@ class PostgresGuardianChildLinkRepository:
             safety_enabled_at=row.safety_enabled_at,
             created_at=row.created_at,
             updated_at=row.updated_at,
+        )
+
+
+class PostgresGuardianConsentRepository:
+    """Durable consent challenges + append-only acceptance audit trail.
+
+    ``authorize_with_consent`` runs challenge validation, challenge
+    consumption, consent insertion and link authorization in ONE
+    transaction, row-locked on the challenge (``SELECT ... FOR UPDATE``),
+    so concurrent clicks serialize and any rejection or failure rolls
+    everything back. A duplicate ``provider_event_id`` is only accepted
+    when it belongs to the exact same challenge and enrollment; a replay
+    against a different enrollment is rejected, never re-recorded.
+    """
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def create_challenge(
+        self, challenge: GuardianConsentChallenge
+    ) -> GuardianConsentChallenge:
+        # Invariant: at most one OPEN challenge per enrollment, enforced by
+        # the partial unique index uq_guardian_consent_challenges_open_
+        # enrollment. Two concurrent presentations each supersede the
+        # currently-visible open rows and insert; the loser's INSERT blocks
+        # on the winner's uncommitted index entry and fails once it commits.
+        # Retry once — by then the winner is visible, the supersede catches
+        # it, and this insert becomes the single open challenge.
+        last_error: Exception | None = None
+        for _ in range(2):
+            try:
+                return await self._create_challenge_once(challenge)
+            except IntegrityError as exc:
+                last_error = exc
+        assert last_error is not None
+        raise last_error
+
+    async def _create_challenge_once(
+        self, challenge: GuardianConsentChallenge
+    ) -> GuardianConsentChallenge:
+        async with self._session_factory() as session:
+            await session.execute(
+                update(GuardianConsentChallengeRow)
+                .where(
+                    GuardianConsentChallengeRow.enrollment_id
+                    == challenge.enrollment_id,
+                    GuardianConsentChallengeRow.status == "open",
+                )
+                .values(status="superseded")
+            )
+            stmt = (
+                pg_insert(GuardianConsentChallengeRow)
+                .values(
+                    challenge_token=challenge.challenge_token,
+                    guardian_user_id=challenge.guardian_user_id,
+                    child_user_id=challenge.child_user_id,
+                    enrollment_id=challenge.enrollment_id,
+                    privacy_policy_version=challenge.privacy_policy_version,
+                    privacy_policy_sha256=challenge.privacy_policy_sha256,
+                    consent_message_version=challenge.consent_message_version,
+                    consent_message_snapshot=challenge.consent_message_snapshot,
+                    status=challenge.status,
+                    created_at=challenge.created_at,
+                )
+                .returning(GuardianConsentChallengeRow)
+            )
+            row = (await session.execute(stmt)).scalar_one()
+            await session.commit()
+            return self._challenge_to_domain(row)
+
+    async def get_challenge(
+        self, challenge_token: str
+    ) -> GuardianConsentChallenge | None:
+        async with self._session_factory() as session:
+            stmt = select(GuardianConsentChallengeRow).where(
+                GuardianConsentChallengeRow.challenge_token == challenge_token
+            )
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            return self._challenge_to_domain(row) if row else None
+
+    async def authorize_with_consent(
+        self,
+        *,
+        challenge_token: str,
+        guardian_user_id: str,
+        provider_event_id: str | None,
+        now: datetime,
+    ) -> ConsentAuthorization:
+        # Everything below runs in a single transaction: any
+        # ConsentChallengeRejected (or unexpected error) leaves the
+        # challenge open, no consent record, and no authorization.
+        async with self._session_factory() as session:
+            challenge_row = (
+                await session.execute(
+                    select(GuardianConsentChallengeRow)
+                    .where(
+                        GuardianConsentChallengeRow.challenge_token == challenge_token
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if challenge_row is None:
+                raise ConsentChallengeRejected("missing")
+            if str(challenge_row.guardian_user_id) != guardian_user_id:
+                raise ConsentChallengeRejected("mismatched_guardian")
+            existing_row = await self._provider_event_row(session, provider_event_id)
+            if existing_row is not None:
+                if self._matches_acceptance(
+                    existing_row, challenge_row, guardian_user_id
+                ):
+                    link = await self._authorized_enrollment_link(
+                        session, challenge_row.enrollment_id
+                    )
+                    return ConsentAuthorization(
+                        "already_authorized",
+                        link,
+                        self._to_domain(existing_row),
+                    )
+                raise ConsentChallengeRejected("provider_event_conflict")
+            if challenge_row.status == "superseded":
+                raise ConsentChallengeRejected("superseded")
+            if challenge_row.status == "consumed":
+                consent_row = (
+                    await session.execute(
+                        select(GuardianConsentRow).where(
+                            GuardianConsentRow.challenge_token == challenge_token
+                        )
+                    )
+                ).scalar_one_or_none()
+                if (
+                    consent_row is not None
+                    and str(consent_row.guardian_user_id) == guardian_user_id
+                ):
+                    link = await self._authorized_enrollment_link(
+                        session, challenge_row.enrollment_id
+                    )
+                    return ConsentAuthorization(
+                        "already_authorized",
+                        link,
+                        self._to_domain(consent_row),
+                    )
+                raise ConsentChallengeRejected("not_open")
+            # status == "open" — validate the enrollment the challenge was
+            # presented for (never "the latest pending enrollment").
+            link_row = (
+                await session.execute(
+                    select(GuardianChildLinkRow)
+                    .where(GuardianChildLinkRow.id == challenge_row.enrollment_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if (
+                link_row is None
+                or link_row.status == "revoked"
+                or str(link_row.guardian_user_id) != guardian_user_id
+                or str(link_row.child_user_id) != str(challenge_row.child_user_id)
+            ):
+                raise ConsentChallengeRejected("enrollment_gone")
+            already_authorized = link_row.guardian_authorized_at is not None
+            insert_stmt = (
+                pg_insert(GuardianConsentRow)
+                .values(
+                    guardian_user_id=guardian_user_id,
+                    child_user_id=str(challenge_row.child_user_id),
+                    consented_at=now,
+                    privacy_policy_version=challenge_row.privacy_policy_version,
+                    privacy_policy_sha256=challenge_row.privacy_policy_sha256,
+                    consent_message_version=challenge_row.consent_message_version,
+                    consent_message_snapshot=challenge_row.consent_message_snapshot,
+                    provider_event_id=provider_event_id,
+                    challenge_token=challenge_token,
+                )
+                .on_conflict_do_nothing()
+                .returning(GuardianConsentRow)
+            )
+            inserted_row = (await session.execute(insert_stmt)).scalar_one_or_none()
+            if inserted_row is None:
+                # Lost a race against a concurrent insert for the same
+                # provider event — only valid if it is the same acceptance.
+                raced_row = await self._provider_event_row(session, provider_event_id)
+                if raced_row is not None and self._matches_acceptance(
+                    raced_row, challenge_row, guardian_user_id
+                ):
+                    link = await self._authorized_enrollment_link(
+                        session, challenge_row.enrollment_id
+                    )
+                    return ConsentAuthorization(
+                        "already_authorized",
+                        link,
+                        self._to_domain(raced_row),
+                    )
+                raise ConsentChallengeRejected("provider_event_conflict")
+            await session.execute(
+                update(GuardianConsentChallengeRow)
+                .where(GuardianConsentChallengeRow.id == challenge_row.id)
+                .values(
+                    status="consumed",
+                    consumed_at=now,
+                    consumed_provider_event_id=provider_event_id,
+                )
+            )
+            if not already_authorized:
+                await session.execute(
+                    update(GuardianChildLinkRow)
+                    .where(
+                        GuardianChildLinkRow.id == challenge_row.enrollment_id,
+                        GuardianChildLinkRow.status == "pending",
+                        GuardianChildLinkRow.guardian_authorized_at.is_(None),
+                    )
+                    .values(
+                        guardian_authorized_at=now,
+                        updated_at=now,
+                    )
+                )
+                link_row.guardian_authorized_at = now
+            await session.commit()
+            return ConsentAuthorization(
+                "already_authorized" if already_authorized else "authorized",
+                PostgresGuardianChildLinkRepository._to_domain(link_row),
+                self._to_domain(inserted_row),
+            )
+
+    async def get_for_pair(
+        self, *, guardian_user_id: str, child_user_id: str
+    ) -> list[GuardianConsentRecord]:
+        async with self._session_factory() as session:
+            stmt = (
+                select(GuardianConsentRow)
+                .where(
+                    GuardianConsentRow.guardian_user_id == guardian_user_id,
+                    GuardianConsentRow.child_user_id == child_user_id,
+                )
+                .order_by(GuardianConsentRow.consented_at)
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            return [self._to_domain(row) for row in rows]
+
+    async def get_by_provider_event_id(
+        self, provider_event_id: str
+    ) -> GuardianConsentRecord | None:
+        async with self._session_factory() as session:
+            row = await self._provider_event_row(session, provider_event_id)
+            return self._to_domain(row) if row else None
+
+    @staticmethod
+    async def _provider_event_row(
+        session: AsyncSession, provider_event_id: str | None
+    ) -> GuardianConsentRow | None:
+        if provider_event_id is None:
+            return None
+        stmt = select(GuardianConsentRow).where(
+            GuardianConsentRow.provider_event_id == provider_event_id
+        )
+        return (await session.execute(stmt)).scalar_one_or_none()
+
+    @staticmethod
+    def _matches_acceptance(
+        row: GuardianConsentRow,
+        challenge_row: GuardianConsentChallengeRow,
+        guardian_user_id: str,
+    ) -> bool:
+        """A duplicate provider event is only valid against the exact same
+        challenge (and therefore enrollment and guardian)."""
+        return (
+            row.challenge_token == challenge_row.challenge_token
+            and str(row.guardian_user_id) == guardian_user_id
+            and str(row.child_user_id) == str(challenge_row.child_user_id)
+        )
+
+    @staticmethod
+    async def _enrollment_link(
+        session: AsyncSession, enrollment_id: Any
+    ) -> GuardianChildLink:
+        row = (
+            await session.execute(
+                select(GuardianChildLinkRow).where(
+                    GuardianChildLinkRow.id == enrollment_id
+                )
+            )
+        ).scalar_one()
+        return PostgresGuardianChildLinkRepository._to_domain(row)
+
+    @staticmethod
+    async def _authorized_enrollment_link(
+        session: AsyncSession, enrollment_id: Any
+    ) -> GuardianChildLink:
+        """Idempotent-replay link lookup that refuses stale authorization.
+
+        A replay (same provider event or a consumed challenge) may only
+        resume an enrollment whose authorization is STILL in force. A
+        revoked — or revoked-then-re-enrolled (authorization reset) — link
+        must fail closed and require a fresh consent, never resume on the
+        old acceptance.
+        """
+        link = await PostgresGuardianConsentRepository._enrollment_link(
+            session, enrollment_id
+        )
+        if link.guardian_authorized_at is None or link.status == "revoked":
+            raise ConsentChallengeRejected("enrollment_gone")
+        return link
+
+    @staticmethod
+    def _challenge_to_domain(
+        row: GuardianConsentChallengeRow,
+    ) -> GuardianConsentChallenge:
+        return GuardianConsentChallenge(
+            id=str(row.id),
+            challenge_token=row.challenge_token,
+            guardian_user_id=str(row.guardian_user_id),
+            child_user_id=str(row.child_user_id),
+            enrollment_id=str(row.enrollment_id),
+            privacy_policy_version=row.privacy_policy_version,
+            privacy_policy_sha256=row.privacy_policy_sha256,
+            consent_message_version=row.consent_message_version,
+            consent_message_snapshot=row.consent_message_snapshot,
+            status=row.status,
+            created_at=row.created_at,
+            consumed_at=row.consumed_at,
+            consumed_provider_event_id=row.consumed_provider_event_id,
+        )
+
+    @staticmethod
+    def _to_domain(row: GuardianConsentRow) -> GuardianConsentRecord:
+        return GuardianConsentRecord(
+            id=str(row.id),
+            guardian_user_id=str(row.guardian_user_id),
+            child_user_id=str(row.child_user_id),
+            consented_at=row.consented_at,
+            privacy_policy_version=row.privacy_policy_version,
+            privacy_policy_sha256=row.privacy_policy_sha256,
+            consent_message_version=row.consent_message_version,
+            consent_message_snapshot=row.consent_message_snapshot,
+            provider_event_id=row.provider_event_id,
+            challenge_token=row.challenge_token,
         )
 
 

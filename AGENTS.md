@@ -362,3 +362,59 @@ execution layer (local WAHA REST API). Echo holds no WAHA credentials.
   explicitly re-requests while the event path delivers; orphaned sessions
   from permanently failed creates are not garbage-collected (the user's
   next attempt reuses the same session name and enqueues a fresh command).
+
+## Guardian consent audit & privacy policy versioning (commercial launch)
+
+- Consent presentations are durable: every authorization message is preceded
+  by persisting a `guardian_consent_challenges` row (migration `0070`) that
+  binds guardian, child, enrollment (`guardian_child_links.id`), and the
+  exact policy + message versions shown. The WhatsApp button callback is
+  `onboarding:authorize:<challenge_token>` (stable command namespace).
+- Acceptance is transactional: `GuardianConsentRepository.authorize_with_consent`
+  validates + consumes the challenge, inserts the append-only
+  `guardian_consents` record (migration `0069`) — copying the PRESENTED
+  versions from the challenge, never the currently-deployed constants — and
+  authorizes the guardian-child link in ONE Postgres transaction
+  (row-locked on the challenge). Concurrent clicks serialize; duplicate
+  `provider_event_id`s are only valid against the same challenge + enrollment;
+  missing/superseded/consumed/mismatched challenges and legacy token-less
+  buttons fail closed with a fresh consent request. Never authorize based on
+  "the latest pending enrollment".
+- One OPEN challenge per enrollment is a database invariant (migration
+  `0071`, partial unique index + create-retry) — a guardian never holds two
+  live consent buttons for the same enrollment. Presentation-vs-acceptance
+  and revocation-vs-acceptance races converge safely (row-locked).
+- Guard-flow QR buttons are enrollment-bound
+  (`onboarding:show_qr:<child_user_id>`) and the handler verifies the
+  requester's guardianship before provisioning; token-less legacy buttons
+  keep the old resolution for rolling deployments. WAHA pairing QRs and
+  disconnect notices for an enrolled child are delivered to the AUTHORIZED
+  REQUESTING guardian (in-memory pairing-requester hint, re-verified at
+  delivery; fallback: most-recently-authorized guardian). Never to an
+  unauthorized guardian, never to the child — with no authorized guardian
+  the message is dropped.
+- An unwired `guardian_consents` repo fails closed at both presentation and
+  authorization. Provisioning gates in `start_pairing`, `show_pairing_qr` and
+  `_resend_qr` refuse QR/session provisioning for pending-unauthorized child
+  enrollments. Links authorized before this audit trail are grandfathered via
+  `guardian_authorized_at` (no fabricated consent records, no forced
+  re-consent); a re-consent strategy for them is a separate decision.
+  Re-enrolling a revoked pair RESETS the old authorization (fresh consent
+  required); idempotent replays only resume a currently-authorized link.
+- Authorization copy and policy constants live in
+  `services/guard_consent.py`; the message links to the immutable
+  versioned policy URL `/guard/privacy/versions/{version}`. The body must
+  stay within the WhatsApp interactive message limit (1024 chars) —
+  `tests/services/test_guard_consent.py` enforces it. If a future copy
+  change exceeds the limit, split into a plain-text disclosure followed by
+  a shorter interactive consent request — never drop material disclosures.
+- Policy versioning procedure: when editing
+  `src/echo_v2/app/static/privacy.html`, first copy the current file to
+  `src/echo_v2/app/static/privacy_archive/<old-version>.html`, then bump
+  `PRIVACY_POLICY_VERSION` and `PRIVACY_POLICY_SHA256` in
+  `services/guard_consent.py`. The drift test
+  (`test_privacy_policy_sha_matches_registered_constant`) fails if the file
+  changes without updating the pinned sha. Archived versions are served at
+  `GET /guard/privacy/versions/{version}`.
+- Privacy data-flow/retention audit, launch-blocker implementation plans and
+  the launch readiness checklist live in `docs/privacy-launch-readiness.md`.

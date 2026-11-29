@@ -32,6 +32,7 @@ from echo_v2.domain.waha import (
 )
 from echo_v2.integrations.waha.provisioner import WahaProvisioner
 from echo_v2.integrations.waha.settings import WahaSettings
+from echo_v2.persistence.guard_repositories import InMemoryGuardianChildLinkRepository
 from echo_v2.persistence.whatsapp_connections import (
     InMemoryWhatsAppConnectionRepository,
 )
@@ -39,6 +40,9 @@ from echo_v2.ports.whatsapp import (
     ConnectionRef,
     ConnectionStatus,
     CreatedConnection,
+    MessageDirection,
+    MessageKind,
+    MessageSource,
     PairingOutcome,
     PairingResult,
 )
@@ -58,6 +62,7 @@ class FakeBot:
     sent: list[tuple[str, str]] = field(default_factory=list)
     sent_images: list[tuple[str, bytes, str | None]] = field(default_factory=list)
     sent_buttons: list[tuple[str, str, list[dict]]] = field(default_factory=list)
+    sent_templates: list[tuple[str, str, list[str]]] = field(default_factory=list)
 
     async def send_text(self, user_phone: str, text: str) -> None:
         self.sent.append((user_phone, text))
@@ -76,6 +81,7 @@ class FakeBot:
     async def send_template(
         self, user_phone: str, template_name: str, language: str, body_params: list[str]
     ) -> str:
+        self.sent_templates.append((user_phone, template_name, body_params))
         return "tpl-msg-id"
 
     async def send_buttons(
@@ -481,19 +487,25 @@ class FakeAgent:
             worker_id="waha-1",
         )
 
-    async def emit_status(self, session: str, status: str) -> str:
+    async def emit_status(
+        self, session: str, status: str, account_phone: str | None = None
+    ) -> str:
+        """Simulate a session_status event; WORKING events may carry the
+        provider-reported account identity (``me.id`` = ``<digits>@c.us``)
+        exactly as the real agent attaches it."""
         self.clock += 1.0
-        return await self._service.handle_agent_event(
-            {
-                "event_id": str(uuid.uuid4()),
-                "worker_id": "waha-1",
-                "session": session,
-                "type": "session_status",
-                "status": status,
-                "timestamp": self.clock,
-            },
-            worker_id="waha-1",
-        )
+        event: dict[str, Any] = {
+            "event_id": str(uuid.uuid4()),
+            "worker_id": "waha-1",
+            "session": session,
+            "type": "session_status",
+            "status": status,
+            "timestamp": self.clock,
+        }
+        if account_phone is not None:
+            digits = account_phone.lstrip("+")
+            event["me"] = {"id": f"{digits}@c.us"}
+        return await self._service.handle_agent_event(event, worker_id="waha-1")
 
 
 class DefaultProvisionerSpy:
@@ -766,3 +778,779 @@ async def test_flag_off_routes_creates_to_default_provider() -> None:
 
     with pytest.raises(PermanentError, match="no WAHA assignment"):
         await h.router.get_pairing_qr(ConnectionRef("waha", "echo-nope"))
+
+
+# --- Full parental Guard lifecycle through the real routing stack ---------------
+
+
+class StubCommandHandlers:
+    """Minimal CommandHandlers for the router (guard flow never uses them)."""
+
+    async def handle_responsibility_done(self, event, active_id: str) -> None: ...
+    async def handle_responsibility_snooze(
+        self, event, active_id: str, preset: str | None
+    ) -> None: ...
+    async def handle_responsibility_dismiss(
+        self, event, active_id: str, reason: str | None
+    ) -> None: ...
+    async def handle_responsibility_list(self, event) -> None: ...
+    async def handle_digest_open(self, event) -> None: ...
+    async def handle_guard_open(self, event) -> None: ...
+    async def handle_list_done(self, event) -> None: ...
+
+
+class StubSchedulingFlow:
+    """The guard flow must never reach the scheduling flow."""
+
+    def __init__(self) -> None:
+        self.handled: list[Any] = []
+
+        class _State:
+            async def get(self, user_id: str):
+                return None
+
+        self._state_repo = _State()
+
+    async def handle(self, event) -> None:
+        self.handled.append(event)
+
+
+class DeterministicSafetyAnalyzer:
+    """Fake AI: always returns the same concerning assessment."""
+
+    def __init__(self) -> None:
+        self.conversations: list[Any] = []
+
+    async def analyze(self, conversation) -> Any:
+        from echo_v2.domain.guard_simple import ChildRole, SafetyAssessment
+
+        self.conversations.append(conversation)
+        messages = getattr(conversation, "messages", None) or []
+        return SafetyAssessment(
+            parent_should_know=True,
+            child_role=ChildRole.TARGET,
+            summary="חברות לכיתה לועגות לילד בקבוצה.",
+            reason="לעג מתמשך המכוון כלפי הילד.",
+            evidence_message_ids=tuple(m.id for m in messages),
+            child_user_id=conversation.child_user_id,
+            child_name=conversation.child_name,
+            connection_id=conversation.connection_id,
+            chat_id=conversation.chat_id,
+            chat_type=conversation.chat_type,
+            chat_name=conversation.chat_name,
+            created_at=datetime.now(timezone.utc),
+        )
+
+
+class TemplateSendingScheduling:
+    """SchedulingCreator stand-in that 'executes' the scheduled parent
+    notification immediately through the bot (template message), resolving
+    the recipient phone exactly like the real SchedulingService does."""
+
+    def __init__(self, bot, users: FakeUserRepo) -> None:
+        self._bot = bot
+        self._users = users
+        self.created: list[dict[str, Any]] = []
+
+    async def create_once(self, **kwargs):
+        from echo_v2.domain.scheduling import (
+            ScheduledAction,
+            ScheduledActionStatus,
+        )
+
+        action = ScheduledAction(
+            id=f"action-{len(self.created) + 1}",
+            user_id=kwargs["user_id"],
+            type=kwargs["type"],
+            execute_at_utc=kwargs["execute_at_utc"],
+            timezone=kwargs["timezone_name"],
+            status=ScheduledActionStatus.PENDING,
+            payload=kwargs["payload"],
+        )
+        self.created.append(kwargs)
+        payload = kwargs["payload"] or {}
+        phone = await self._users.get_phone_by_id(kwargs["user_id"])
+        assert phone is not None, "notification recipient has no phone"
+        template = payload.get("template") or {}
+        await self._bot.send_template(
+            phone,
+            template.get("name", "guard_security_alert_he"),
+            template.get("language", "he"),
+            template.get("body_params", []),
+        )
+        return action, True
+
+
+class GuardHarness(Harness):
+    """The WAHA harness plus the real bot routing stack (360dialog parser →
+    BotCommandParser → BotCommandRouter → OnboardingService) and the real
+    Guard ingestion → analysis → parent-notification services."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        from echo_v2.bot.flow_registry import BotFlowRegistry
+        from echo_v2.bot.router import BotCommandRouter
+        from echo_v2.integrations.dialog360.events import Dialog360EventAdapter
+        from echo_v2.persistence.guard_repositories import (
+            InMemoryGuardianConsentRepository,
+        )
+
+        self.links = InMemoryGuardianChildLinkRepository()
+        self.consents = InMemoryGuardianConsentRepository(links=self.links)
+        # Re-wire onboarding with the guard repos (the base harness builds a
+        # plain single-user service).
+        self.onboarding = OnboardingService(
+            bot=self.bot,  # type: ignore[arg-type]
+            user_repo=self.users,  # type: ignore[arg-type]
+            connection_repo=self.connections,
+            provisioner=self.router,  # type: ignore[arg-type]
+            webhook_base_url="https://echo.example",
+            poll_interval=0.01,
+            poll_max_attempts=3,
+            waha_reconciler=self.service,
+            guardian_child_links=self.links,  # type: ignore[arg-type]
+            guardian_consents=self.consents,  # type: ignore[arg-type]
+        )
+        self.service.bind_onboarding_hooks(self.onboarding)
+
+        class _Resolver:
+            """Production-shaped resolver: normalizes the webhook phone to
+            E.164 before lookup (like PostgresUserResolver)."""
+
+            def __init__(self, users: FakeUserRepo) -> None:
+                self._users = users
+
+            async def resolve(self, phone: str):
+                from echo_v2.persistence.identity import (
+                    PhoneParseError,
+                    normalize_phone_e164,
+                )
+
+                try:
+                    normalized = normalize_phone_e164(phone)
+                except PhoneParseError:
+                    normalized = phone
+                user = await self._users.get_by_phone(normalized)
+                if user is None:
+                    return None
+                return (user[0], "Asia/Jerusalem")
+
+        self.scheduling_flow = StubSchedulingFlow()
+        self.command_router = BotCommandRouter(
+            user_resolver=_Resolver(self.users),
+            command_handlers=StubCommandHandlers(),  # type: ignore[arg-type]
+            onboarding_entry=self.onboarding,  # type: ignore[arg-type]
+            fallback_handler=self.scheduling_flow.handle,
+            flow_registry=BotFlowRegistry(
+                onboarding_service=self.onboarding,  # type: ignore[arg-type]
+                scheduling_flow=self.scheduling_flow,  # type: ignore[arg-type]
+            ),
+        )
+        self.adapter = Dialog360EventAdapter()
+
+    async def webhook(self, payload: dict[str, Any]) -> None:
+        """Production boundary: 360dialog webhook JSON → BotEvent → router."""
+        event = self.adapter.parse(payload)
+        assert event is not None, "webhook payload produced no BotEvent"
+        await self.command_router.route(event)
+
+
+def _d360_text(event_id: str, from_phone: str, body: str) -> dict[str, Any]:
+    return {
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "contacts": [{"wa_id": from_phone.lstrip("+")}],
+                            "messages": [
+                                {
+                                    "id": event_id,
+                                    "type": "text",
+                                    "from": from_phone.lstrip("+"),
+                                    "timestamp": 1770000000,
+                                    "text": {"body": body},
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        ]
+    }
+
+
+def _d360_contact(
+    event_id: str, from_phone: str, child_wa_id: str, child_name: str
+) -> dict[str, Any]:
+    return {
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "contacts": [{"wa_id": from_phone.lstrip("+")}],
+                            "messages": [
+                                {
+                                    "id": event_id,
+                                    "type": "contacts",
+                                    "from": from_phone.lstrip("+"),
+                                    "timestamp": 1770000000,
+                                    "contacts": [
+                                        {
+                                            "name": {"first_name": child_name},
+                                            "phones": [{"wa_id": child_wa_id}],
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        ]
+    }
+
+
+def _d360_button_reply(
+    event_id: str, from_phone: str, button_id: str, title: str
+) -> dict[str, Any]:
+    return {
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "contacts": [{"wa_id": from_phone.lstrip("+")}],
+                            "messages": [
+                                {
+                                    "id": event_id,
+                                    "type": "interactive",
+                                    "from": from_phone.lstrip("+"),
+                                    "timestamp": 1770000000,
+                                    "interactive": {
+                                        "type": "button_reply",
+                                        "button_reply": {
+                                            "id": button_id,
+                                            "title": title,
+                                        },
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        ]
+    }
+
+
+GUARDIAN_PHONE = "+972500000101"
+CHILD_PHONE = "+972500000202"
+JOIN_PHRASE = "היי, אני רוצה להצתרף לאקו גארד".replace("הצתרף", "הצטרף")
+
+
+async def test_full_guard_lifecycle_through_real_routing_and_waha() -> None:
+    """Marketing entry → guardian registration → child contact → consent
+    disclosure → tokenized callback → persisted consent → WAHA QR
+    provisioning → connected-account verification → active link → child
+    message ingestion → Guard assessment → parent notification.
+
+    Every boundary is the real one: 360dialog webhook parsing, the bot
+    command router, the onboarding service, the WAHA session service with
+    a simulated agent, and the Guard analysis worker with a deterministic
+    fake AI. Identities (guardian, child, connection, session) are
+    asserted at each step.
+    """
+    from echo_v2.persistence.chat_repositories import (
+        InMemoryChatStateRepository,
+        InMemoryIngestionRepository,
+        InMemoryMessageRepository,
+    )
+    from echo_v2.persistence.guard_repositories import (
+        InMemoryGuardChatStateRepository,
+    )
+    from echo_v2.persistence.guard_simple_repositories import (
+        InMemoryGuardSimpleAssessmentCommitRepository,
+        InMemoryGuardSimpleAssessmentRepository,
+    )
+    from echo_v2.persistence.parent_attention_delivery import (
+        InMemoryParentAttentionDeliveryOutcomeRepository,
+        InMemoryParentAttentionDeliveryRepository,
+    )
+    from echo_v2.persistence.scheduled_actions import (
+        InMemoryScheduledActionRepository,
+    )
+    from echo_v2.services.chat_ingestion import ChatIngestionService
+    from echo_v2.services.guard_simple_processor import GuardSimpleProcessor
+    from echo_v2.services.guard_simple_worker import GuardSimpleAnalysisWorker
+    from echo_v2.services.parent_attention_delivery_service import (
+        ParentAttentionDeliveryService,
+    )
+
+    h = GuardHarness()
+
+    # 1. Marketing entry: the /guard-v2 wa.me deep-link prefills the join
+    #    phrase. Unknown sender → guard onboarding asks for the name.
+    await h.webhook(_d360_text("wa-evt-1", GUARDIAN_PHONE, JOIN_PHRASE))
+    guardian_user = await h.users.get_by_phone(GUARDIAN_PHONE)
+    assert guardian_user is not None
+    assert guardian_user[1] == "awaiting_guardian_name"
+    assert any("איך קוראים לך" in t for _p, t in h.bot.sent)
+
+    # 2. Guardian registration (name).
+    await h.webhook(_d360_text("wa-evt-2", GUARDIAN_PHONE, "דנה"))
+    guardian_user = await h.users.get_by_phone(GUARDIAN_PHONE)
+    assert guardian_user is not None
+    assert guardian_user[1] == "active" and guardian_user[2] == "דנה"
+    assert any("איש קשר" in t for _p, t in h.bot.sent)
+
+    # 3. Child contact (vCard) → pending enrollment + consent disclosure.
+    await h.webhook(
+        _d360_contact("wa-evt-3", GUARDIAN_PHONE, CHILD_PHONE.lstrip("+"), "אוריה")
+    )
+    child_user = await h.users.get_by_phone(CHILD_PHONE)
+    assert child_user is not None and child_user[2] == "אוריה"
+    pending = await h.links.get_pending_for_guardian(guardian_user[0])
+    assert len(pending) == 1 and pending[0].guardian_authorized_at is None
+    authorize_buttons = [
+        (phone, body, buttons)
+        for phone, body, buttons in h.bot.sent_buttons
+        if any(str(b["id"]).startswith("onboarding:authorize:") for b in buttons)
+    ]
+    assert authorize_buttons, "consent disclosure was not presented"
+    _phone, body, buttons = authorize_buttons[-1]
+    assert "Echo Guard" in body and "/guard/privacy/versions/" in body
+    assert buttons[0]["title"] == "אישור"
+    challenge_token = str(buttons[0]["id"]).removeprefix("onboarding:authorize:")
+    challenge = await h.consents.get_challenge(challenge_token)
+    assert challenge is not None and challenge.status == "open"
+    assert challenge.guardian_user_id == guardian_user[0]
+    assert challenge.child_user_id == child_user[0]
+
+    # 4. Tokenized interactive callback → durable consent + authorization.
+    await h.webhook(
+        _d360_button_reply(
+            "wa-evt-4",
+            GUARDIAN_PHONE,
+            f"onboarding:authorize:{challenge_token}",
+            "אישור",
+        )
+    )
+    link = await h.links.get_pending_for_pair(
+        guardian_user_id=guardian_user[0], child_user_id=child_user[0]
+    )
+    assert link is not None and link.guardian_authorized_at is not None
+    consent_records = await h.consents.get_for_pair(
+        guardian_user_id=guardian_user[0], child_user_id=child_user[0]
+    )
+    assert len(consent_records) == 1
+    assert consent_records[0].provider_event_id == "wa-evt-4"
+    assert consent_records[0].challenge_token == challenge_token
+    # Scan instructions + child-bound QR button offered to the guardian.
+    assert any("מכשירים מקושרים" in t for _p, t in h.bot.sent)
+    qr_buttons = [
+        buttons
+        for _p, _b, buttons in h.bot.sent_buttons
+        if any(str(b["id"]) == f"onboarding:show_qr:{child_user[0]}" for b in buttons)
+    ]
+    assert qr_buttons, "child-bound QR button was not offered"
+
+    # 5. QR provisioning: the child-bound button starts the WAHA session.
+    await h.webhook(
+        _d360_button_reply(
+            "wa-evt-5",
+            GUARDIAN_PHONE,
+            f"onboarding:show_qr:{child_user[0]}",
+            "הצג QR",
+        )
+    )
+    await _until(lambda: _has_child_connection(h, child_user[0]))
+    child_conn = await h.connections.get_by_user(child_user[0])
+    assert child_conn is not None
+    assert child_conn.ref.provider == "waha"
+    session_name = child_conn.ref.provider_connection_id
+    assert h.default.create_calls == 0  # WAHA path, not the default provider
+    # The QR-ready button is child-bound too.
+    ready = [
+        buttons
+        for _p, _b, buttons in h.bot.sent_buttons
+        if any(str(b["id"]) == f"onboarding:show_qr:{child_user[0]}" for b in buttons)
+    ]
+    assert ready
+
+    # 6. The simulated agent creates the session; WAHA produces a QR that
+    #    the agent forwards — delivered to the GUARDIAN's conversation.
+    await h.agent.pump()
+    await h.agent.emit_qr(session_name, "cXItMQ==")
+    guardian_qrs = [
+        (phone, image)
+        for phone, image, _c in h.bot.sent_images
+        if phone == GUARDIAN_PHONE
+    ]
+    assert len(guardian_qrs) == 1
+    assert guardian_qrs[0][1] == b"qr-1"
+    assert not any(phone == CHILD_PHONE for phone, _i, _c in h.bot.sent_images)
+
+    # 7. The child's phone scans → WORKING with the provider-reported
+    #    account identity → verified + link activation + parent success.
+    await h.agent.emit_status(session_name, "WORKING", account_phone=CHILD_PHONE)
+    child_conn = await h.connections.get_by_user(child_user[0])
+    assert child_conn is not None
+    assert child_conn.status is ConnectionStatus.CONNECTED
+    active_link = await h.links.get_active_for_pair(
+        guardian_user_id=guardian_user[0], child_user_id=child_user[0]
+    )
+    assert active_link is not None and active_link.safety_enabled_at is not None
+    assert any("אומת" in t and phone == GUARDIAN_PHONE for phone, t in h.bot.sent)
+
+    # 8. Incoming child message (production-shaped provider event) →
+    #    real ingestion → guard queue state.
+    messages_repo = InMemoryMessageRepository()
+    guard_states = InMemoryGuardChatStateRepository()
+    ingestion = ChatIngestionService(
+        InMemoryIngestionRepository(
+            messages_repo, InMemoryChatStateRepository(), guard_states
+        ),
+        child_link_repo=h.links,
+        guard_chat_state_repo=guard_states,
+        guard_simple_enabled=True,
+        guard_simple_quiet_period_seconds=0.0,
+        quiet_period_seconds=0.0,
+    )
+    now = datetime.now(timezone.utc)
+    ingested = await ingestion.ingest_message(
+        _child_message_event(child_conn.ref, "wamid-child-1", now),
+        user_id=child_user[0],
+        connection_id=str(child_conn.id),
+    )
+    assert ingested is True
+    state = await guard_states.get(child_user[0], "972500000303@c.us")
+    assert state is not None and state.activity_version == 1
+
+    # 9. Guard assessment (deterministic fake AI) + parent notification.
+    class _Users:
+        async def get_user_info_by_id(self, user_id: str):
+            phone = await h.users.get_phone_by_id(user_id)
+            user = await h.users.get_by_phone(phone) if phone else None
+            name = user[2] if user else None
+            return ("Asia/Jerusalem", name)
+
+        async def get_phone_by_id(self, user_id: str):
+            return await h.users.get_phone_by_id(user_id)
+
+    analyzer = DeterministicSafetyAnalyzer()
+    assessments = InMemoryGuardSimpleAssessmentRepository()
+    outcomes = InMemoryParentAttentionDeliveryOutcomeRepository()
+    actions = InMemoryScheduledActionRepository()
+    scheduling = TemplateSendingScheduling(h.bot, h.users)
+    delivery = ParentAttentionDeliveryService(
+        links=h.links,  # type: ignore[arg-type]
+        users=_Users(),  # type: ignore[arg-type]
+        delivery=InMemoryParentAttentionDeliveryRepository(),
+        outcomes=outcomes,
+        assessments=assessments,
+        actions=actions,
+        scheduling=scheduling,  # type: ignore[arg-type]
+        enabled=True,
+    )
+    worker = GuardSimpleAnalysisWorker(
+        state_repo=guard_states,
+        processor=GuardSimpleProcessor(
+            message_repo=messages_repo,
+            analyzer=analyzer,  # type: ignore[arg-type]
+            assessment_repo=assessments,
+        ),
+        commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
+            guard_states, assessments, outcomes
+        ),
+        users=_Users(),  # type: ignore[arg-type]
+        delivery=delivery,  # type: ignore[arg-type]
+    )
+    assert await worker.run_once() is True
+
+    # The fake AI saw the real ingested conversation.
+    assert len(analyzer.conversations) == 1
+    conversation = analyzer.conversations[0]
+    assert conversation.child_user_id == child_user[0]
+    assert conversation.child_name == "אוריה"
+    # The assessment is committed for the right child/chat.
+    assert len(assessments.assessments) == 1
+    assessment = assessments.assessments[0]
+    assert assessment.child_user_id == child_user[0]
+    assert assessment.chat_id == "972500000303@c.us"
+    # The parent notification reached the GUARDIAN's conversation with the
+    # child's name and the AI summary.
+    assert len(scheduling.created) == 1
+    templates = list(h.bot.sent_templates)
+    assert templates
+    phone, _template_name, params = templates[-1]
+    assert phone == GUARDIAN_PHONE
+    assert params and "אוריה" in params[0]
+
+    # 10. An unrelated bot command still routes (WFM surface preserved).
+    await h.webhook(_d360_text("wa-evt-6", GUARDIAN_PHONE, "קוד"))
+    assert not h.scheduling_flow.handled  # guard flow never reaches scheduling
+
+
+def _child_message_event(ref, provider_message_id: str, at: datetime):
+    from echo_v2.ports.whatsapp import ProviderMessageEvent
+
+    return ProviderMessageEvent(
+        event_id=f"inbox:{provider_message_id}",
+        connection=ref,
+        chat_id="972500000303@c.us",
+        provider_message_id=provider_message_id,
+        direction=MessageDirection.INBOUND,
+        source=MessageSource.USER,
+        timestamp=at,
+        kind=MessageKind.TEXT,
+        text="אף אחד לא רוצה לדבר איתי בבית ספר",
+        sender_id="972500000303@c.us",
+        sender_name="חבר",
+        chat_name=None,
+        is_group=False,
+    )
+
+
+async def _has_child_connection(h: GuardHarness, child_user_id: str) -> bool:
+    return await h.connections.get_by_user(child_user_id) is not None
+
+
+# --- Multi-guardian async QR delivery ---------------------------------------------
+
+
+async def test_second_guardian_requesting_pairing_receives_async_qr() -> None:
+    """REGRESSION (multi-guardian): two guardians enroll the same child; the
+    SECOND guardian requests pairing. The asynchronous WAHA QR event must
+    reach the AUTHORIZED REQUESTING guardian (B) — never guardian A, never
+    the child.
+
+    Production invariant: an async pairing QR is delivered to the guardian
+    who requested it; the child (who has no Echo bot chat) and other
+    guardians never receive it.
+    """
+    from echo_v2.persistence.guard_repositories import (
+        InMemoryGuardianChildLinkRepository,
+        InMemoryGuardianConsentRepository,
+    )
+
+    h = Harness()
+    links = InMemoryGuardianChildLinkRepository()
+    guardian_a_phone = "+972500000301"
+    guardian_b_phone = "+972500000302"
+    guardian_a = await h.users.create_user(
+        guardian_a_phone, first_name="אביב", onboarding_status="active"
+    )
+    guardian_b = await h.users.create_user(
+        guardian_b_phone, first_name="בר", onboarding_status="active"
+    )
+    child = await h.users.create_user(CHILD_PHONE, first_name="אוריה")
+    # Both guardians authorized for the same child.
+    for guardian_id in (guardian_a, guardian_b):
+        await links.upsert_pending(
+            guardian_user_id=guardian_id,
+            child_user_id=child,
+            now=datetime.now(timezone.utc),
+        )
+        await links.authorize_guardian(
+            guardian_user_id=guardian_id,
+            child_user_id=child,
+            now=datetime.now(timezone.utc),
+        )
+    # Re-wire onboarding with the multi-guardian links (base Harness has none).
+    h.onboarding = OnboardingService(
+        bot=h.bot,  # type: ignore[arg-type]
+        user_repo=h.users,  # type: ignore[arg-type]
+        connection_repo=h.connections,
+        provisioner=h.router,  # type: ignore[arg-type]
+        webhook_base_url="https://echo.example",
+        poll_interval=0.01,
+        poll_max_attempts=3,
+        waha_reconciler=h.service,
+        guardian_child_links=links,  # type: ignore[arg-type]
+        guardian_consents=InMemoryGuardianConsentRepository(links=links),  # type: ignore[arg-type]
+    )
+    h.service.bind_onboarding_hooks(h.onboarding)
+
+    # Guardian B (the second guardian) requests the QR.
+    await h.onboarding.handle_onboarding_show_qr(guardian_b_phone, child)
+    await _until(lambda: _has_child_connection(h, child))
+    child_conn = await h.connections.get_by_user(child)
+    assert child_conn is not None
+    session_name = child_conn.ref.provider_connection_id
+
+    # The agent creates the session and WAHA produces the QR — the async
+    # event must route to guardian B only.
+    await h.agent.pump()
+    await h.agent.emit_qr(session_name, "cXItMQ==")
+    assert len(h.bot.sent_images) == 1
+    phone, image, _caption = h.bot.sent_images[0]
+    assert phone == guardian_b_phone
+    assert image == b"qr-1"
+    assert not any(
+        p in (guardian_a_phone, CHILD_PHONE) for p, _i, _c in h.bot.sent_images
+    )
+
+    # A QR REFRESH (new code, different image — identical images are
+    # deduplicated by the QR-hash fence) keeps going to the requester.
+    await h.agent.emit_qr(session_name, "cXItMg==")
+    assert len(h.bot.sent_images) == 2
+    assert h.bot.sent_images[1][0] == guardian_b_phone
+
+
+async def test_async_qr_never_reaches_unauthorized_guardian() -> None:
+    """REGRESSION (multi-guardian, security): guardian A requests pairing
+    and is then revoked while guardian B is only PENDING-UNAUTHORIZED. The
+    async QR event must be DROPPED — never delivered to unauthorized B, to
+    guardian A (revoked), or to the child.
+
+    Production invariant: no pairing QR is ever sent to an unauthorized
+    guardian; when no authorized guardian exists, the QR is dropped.
+    """
+    from dataclasses import replace as _replace
+
+    from echo_v2.persistence.guard_repositories import (
+        InMemoryGuardianChildLinkRepository,
+        InMemoryGuardianConsentRepository,
+    )
+
+    h = Harness()
+    links = InMemoryGuardianChildLinkRepository()
+    guardian_a_phone = "+972500000301"
+    guardian_b_phone = "+972500000302"
+    guardian_a = await h.users.create_user(
+        guardian_a_phone, first_name="אביב", onboarding_status="active"
+    )
+    guardian_b = await h.users.create_user(
+        guardian_b_phone, first_name="בר", onboarding_status="active"
+    )
+    child = await h.users.create_user(CHILD_PHONE, first_name="אוריה")
+    # Guardian A authorized; guardian B pending-UNAUTHORIZED.
+    await links.upsert_pending(
+        guardian_user_id=guardian_a,
+        child_user_id=child,
+        now=datetime.now(timezone.utc),
+    )
+    await links.authorize_guardian(
+        guardian_user_id=guardian_a,
+        child_user_id=child,
+        now=datetime.now(timezone.utc),
+    )
+    await links.upsert_pending(
+        guardian_user_id=guardian_b,
+        child_user_id=child,
+        now=datetime.now(timezone.utc),
+    )
+    h.onboarding = OnboardingService(
+        bot=h.bot,  # type: ignore[arg-type]
+        user_repo=h.users,  # type: ignore[arg-type]
+        connection_repo=h.connections,
+        provisioner=h.router,  # type: ignore[arg-type]
+        webhook_base_url="https://echo.example",
+        poll_interval=0.01,
+        poll_max_attempts=3,
+        waha_reconciler=h.service,
+        guardian_child_links=links,  # type: ignore[arg-type]
+        guardian_consents=InMemoryGuardianConsentRepository(links=links),  # type: ignore[arg-type]
+    )
+    h.service.bind_onboarding_hooks(h.onboarding)
+
+    # Guardian A requests the QR; provisioning starts.
+    await h.onboarding.handle_onboarding_show_qr(guardian_a_phone, child)
+    await _until(lambda: _has_child_connection(h, child))
+    child_conn = await h.connections.get_by_user(child)
+    assert child_conn is not None
+    session_name = child_conn.ref.provider_connection_id
+
+    # A's enrollment is revoked while the pairing is in flight.
+    link_a = await links.get_pending_for_pair(
+        guardian_user_id=guardian_a, child_user_id=child
+    )
+    assert link_a is not None
+    links._links[(guardian_a, child)] = _replace(link_a, status="revoked")
+
+    # The agent produces the QR — it must be dropped (no recipient is
+    # authorized), never routed to unauthorized B, revoked A, or the child.
+    await h.agent.pump()
+    await h.agent.emit_qr(session_name, "cXItMQ==")
+    assert h.bot.sent_images == []
+
+    # Guardian B (unauthorized) still cannot even request pairing — the
+    # provisioning gate re-presents the consent request instead.
+    await h.onboarding.handle_onboarding_show_qr(guardian_b_phone, child)
+    assert any(
+        any(str(b["id"]).startswith("onboarding:authorize:") for b in buttons)
+        for _p, body, buttons in h.bot.sent_buttons
+        if "Echo Guard" in body
+    )
+    assert not any(p == guardian_b_phone for p, _i, _c in h.bot.sent_images)
+
+
+async def test_async_qr_falls_back_to_most_recent_authorized_guardian() -> None:
+    """Fallback after a restart mid-pairing (no requester recorded): the
+    QR goes to the MOST-RECENTLY-AUTHORIZED guardian — deterministic, and
+    never an unauthorized one."""
+    from echo_v2.persistence.guard_repositories import (
+        InMemoryGuardianChildLinkRepository,
+        InMemoryGuardianConsentRepository,
+    )
+
+    h = Harness()
+    links = InMemoryGuardianChildLinkRepository()
+    guardian_a_phone = "+972500000301"
+    guardian_b_phone = "+972500000302"
+    guardian_a = await h.users.create_user(
+        guardian_a_phone, first_name="אביב", onboarding_status="active"
+    )
+    guardian_b = await h.users.create_user(
+        guardian_b_phone, first_name="בר", onboarding_status="active"
+    )
+    child = await h.users.create_user(CHILD_PHONE, first_name="אוריה")
+    # Guardian A authorized first, guardian B (the newer enrollment)
+    # authorized later.
+    await links.upsert_pending(
+        guardian_user_id=guardian_a,
+        child_user_id=child,
+        now=datetime.now(timezone.utc),
+    )
+    await links.authorize_guardian(
+        guardian_user_id=guardian_a,
+        child_user_id=child,
+        now=datetime(2026, 11, 1, 10, 0, tzinfo=timezone.utc),
+    )
+    await links.upsert_pending(
+        guardian_user_id=guardian_b,
+        child_user_id=child,
+        now=datetime.now(timezone.utc),
+    )
+    await links.authorize_guardian(
+        guardian_user_id=guardian_b,
+        child_user_id=child,
+        now=datetime(2026, 11, 2, 10, 0, tzinfo=timezone.utc),
+    )
+    onboarding = OnboardingService(
+        bot=h.bot,  # type: ignore[arg-type]
+        user_repo=h.users,  # type: ignore[arg-type]
+        connection_repo=h.connections,
+        provisioner=h.router,  # type: ignore[arg-type]
+        webhook_base_url="https://echo.example",
+        poll_interval=0.01,
+        poll_max_attempts=3,
+        waha_reconciler=h.service,
+        guardian_child_links=links,  # type: ignore[arg-type]
+        guardian_consents=InMemoryGuardianConsentRepository(links=links),  # type: ignore[arg-type]
+    )
+    h.service.bind_onboarding_hooks(onboarding)
+
+    # Simulate a restart: the QR event arrives with NO requester recorded
+    # (fresh service instance, empty _pairing_requesters).
+    await onboarding.deliver_pairing_qr(child, "cXItMQ==")
+    assert len(h.bot.sent_images) == 1
+    phone, _image, _caption = h.bot.sent_images[0]
+    # Guardian B authorized most recently — B is the fallback recipient.
+    assert phone == guardian_b_phone
+
+
+async def _has_child_connection(h: Harness, child_user_id: str) -> bool:
+    return await h.connections.get_by_user(child_user_id) is not None

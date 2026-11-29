@@ -20,6 +20,7 @@ Security:
 from __future__ import annotations
 
 import logging
+import re
 import time
 from html import escape
 from pathlib import Path
@@ -35,6 +36,7 @@ from echo_v2.app.landing_page_echo_guard_clean import LANDING_PAGE as GUARD_LAND
 from echo_v2.app.landing_page_echo_guard_v2 import LANDING_PAGE as GUARD_V2_LANDING_PAGE
 from echo_v2.persistence.identity import PhoneParseError, normalize_phone_e164
 from echo_v2.persistence.waitlist import WaitlistRepository
+from echo_v2.services.guard_consent import PRIVACY_POLICY_VERSION
 from echo_v2.services.waitlist_notifier import WaitlistNotifier
 
 __all__ = ["build_landing_router"]
@@ -66,6 +68,14 @@ _OG_IMAGE_PATH = Path(__file__).parent / "static" / "og.png"
 _OG_GUARD_IMAGE_PATH = Path(__file__).parent / "static" / "og.guard.png"
 _OG_GUARD_V3_IMAGE_PATH = Path(__file__).parent / "static" / "og-guard-v3.png"
 _PRIVACY_PAGE_PATH = Path(__file__).parent / "static" / "privacy.html"
+# Immutable snapshots of past privacy policies. When the current policy is
+# materially changed: bump PRIVACY_POLICY_VERSION (services/guard_consent.py),
+# copy the previous privacy.html into this directory under its old version
+# name, then edit privacy.html. Consent records pin the version accepted, and
+# these archived files keep the exact accepted document retrievable.
+_PRIVACY_ARCHIVE_DIR = Path(__file__).parent / "static" / "privacy_archive"
+# Version format accepted by /guard/privacy/versions/{version}.
+_PRIVACY_VERSION_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.\d+$")
 
 
 class WaitlistRequest(BaseModel):
@@ -222,6 +232,25 @@ def build_landing_router(
         if not _PRIVACY_PAGE_PATH.exists():
             raise HTTPException(status_code=404, detail="not found")
         return FileResponse(_PRIVACY_PAGE_PATH, headers=_security_headers())
+
+    @router.get("/guard/privacy/versions/{version}")
+    async def guard_privacy_version(version: str) -> FileResponse:
+        """Serve an immutable snapshot of a privacy policy version.
+
+        The current version serves the live ``privacy.html``; past versions
+        serve their archived snapshot from ``static/privacy_archive/``. The
+        version string is strictly validated before any filesystem use.
+        """
+        if not _PRIVACY_VERSION_RE.match(version):
+            raise HTTPException(status_code=404, detail="not found")
+        if version == PRIVACY_POLICY_VERSION:
+            if not _PRIVACY_PAGE_PATH.exists():
+                raise HTTPException(status_code=404, detail="not found")
+            return FileResponse(_PRIVACY_PAGE_PATH, headers=_security_headers())
+        archived = _PRIVACY_ARCHIVE_DIR / f"{version}.html"
+        if not archived.is_file():
+            raise HTTPException(status_code=404, detail="not found")
+        return FileResponse(archived, headers=_security_headers())
 
     @router.get("/og.png")
     async def og_image() -> FileResponse:

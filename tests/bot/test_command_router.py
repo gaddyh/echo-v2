@@ -117,6 +117,30 @@ def test_parse_onboarding_authorize():
     parser = BotCommandParser()
     cmd = parser.parse(_button_event("onboarding:authorize"))
     assert isinstance(cmd, OnboardingAuthorize)
+    # The provider event id travels with the command so the consent audit
+    # record can pin the exact inbound interaction that constituted
+    # acceptance.
+    assert cmd.provider_event_id == "evt-1"
+
+
+def test_parse_onboarding_authorize_without_event_context():
+    cmd = BotCommandParser._parse_callback("onboarding:authorize")
+    assert isinstance(cmd, OnboardingAuthorize)
+    assert cmd.provider_event_id is None
+
+
+def test_parse_onboarding_authorize_with_challenge_token():
+    parser = BotCommandParser()
+    cmd = parser.parse(_button_event("onboarding:authorize:Ab3-xY9pQ2kLmN4v"))
+    assert isinstance(cmd, OnboardingAuthorize)
+    # The challenge token binds the click to the durable presentation.
+    assert cmd.challenge_token == "Ab3-xY9pQ2kLmN4v"
+    assert cmd.provider_event_id == "evt-1"
+
+
+def test_parse_onboarding_authorize_empty_token_rejected():
+    parser = BotCommandParser()
+    assert parser.parse(_button_event("onboarding:authorize:")) is None
 
 
 def test_parse_reconnect_callbacks():

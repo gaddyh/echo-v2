@@ -80,6 +80,8 @@ __all__ = [
     "GuardSimpleAssessmentRow",
     "GuardThresholdStateRow",
     "GuardianChildLinkRow",
+    "GuardianConsentChallengeRow",
+    "GuardianConsentRow",
     "IdempotencyOperationRow",
     "MessageRow",
     "OpsMetricRow",
@@ -808,6 +810,111 @@ class GuardReconnectRequestRow(Base):
             "ix_guard_reconnect_requests_open_child_episode",
             "child_user_id",
             "episode_key",
+        ),
+    )
+
+
+# --- guardian_consents ------------------------------------------------------
+
+
+class GuardianConsentChallengeRow(Base):
+    """Durable, enrollment-specific consent presentations.
+
+    Created and persisted BEFORE the authorization message is sent; the
+    unique ``challenge_token`` travels in the WhatsApp button callback so
+    an acceptance click binds to exactly this presentation (guardian,
+    child, enrollment, and the exact policy/message versions shown).
+    """
+
+    __tablename__ = "guardian_consent_challenges"
+
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    challenge_token: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    guardian_user_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    child_user_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    enrollment_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("guardian_child_links.id", ondelete="CASCADE"), nullable=False
+    )
+    privacy_policy_version: Mapped[str] = mapped_column(Text, nullable=False)
+    privacy_policy_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    consent_message_version: Mapped[str] = mapped_column(Text, nullable=False)
+    consent_message_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'open'")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    consumed_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    consumed_provider_event_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('open', 'consumed', 'superseded')",
+            name="guardian_consent_challenges_status_check",
+        ),
+        Index("ix_guardian_consent_challenges_enrollment", "enrollment_id"),
+        Index(
+            "ix_guardian_consent_challenges_guardian_status",
+            "guardian_user_id",
+            "status",
+        ),
+        # At most one OPEN challenge per enrollment — the database-level
+        # invariant backing create_challenge's supersede-then-insert.
+        Index(
+            "uq_guardian_consent_challenges_open_enrollment",
+            "enrollment_id",
+            unique=True,
+            postgresql_where=text("status = 'open'"),
+        ),
+    )
+
+
+class GuardianConsentRow(Base):
+    """Append-only audit trail of guardian consent acceptances."""
+
+    __tablename__ = "guardian_consents"
+
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    guardian_user_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    child_user_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    consented_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
+    privacy_policy_version: Mapped[str] = mapped_column(Text, nullable=False)
+    privacy_policy_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    consent_message_version: Mapped[str] = mapped_column(Text, nullable=False)
+    consent_message_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
+    provider_event_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    challenge_token: Mapped[str | None] = mapped_column(
+        Text,
+        ForeignKey("guardian_consent_challenges.challenge_token", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_guardian_consents_pair", "guardian_user_id", "child_user_id"),
+        Index("ix_guardian_consents_challenge_token", "challenge_token"),
+        Index(
+            "uq_guardian_consents_provider_event_id",
+            "provider_event_id",
+            unique=True,
+            postgresql_where=text("provider_event_id IS NOT NULL"),
         ),
     )
 

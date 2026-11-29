@@ -9,7 +9,11 @@ confirmation and then:
 
 1. Logs the Baileys connection out of WhatsApp through the connector.
 2. Deletes the connector connection, which cascades its auth state and data.
-3. Deletes the Echo user, allowing Echo's foreign-key cascades to remove all
+3. Deletes the user's ``alerted_incidents`` rows explicitly, in the same
+   transaction as the user delete (``child_user_id`` has no FK to users, so
+   they would otherwise be orphaned); any ``related_incident_id`` links
+   pointing at them are detached first.
+4. Deletes the Echo user, allowing Echo's foreign-key cascades to remove all
    user-owned records, including guardian-child links.
 
 The Echo DATABASE_URL is loaded from ``echo-v2/.env``. The connector API URL
@@ -63,6 +67,12 @@ _CONNECTOR_TABLES = (
 # Column names that commonly reference users.id but may lack a foreign key.
 # Used to warn about tables not covered by FK cascades (e.g. idempotency).
 _USER_COLUMN_NAMES = ("user_id", "child_user_id", "guardian_user_id")
+
+# User-linked columns WITHOUT a FK that this script deletes EXPLICITLY in
+# the user-delete transaction. alerted_incidents holds the AI-derived alert
+# records for a child; without this step they would be orphaned (and the
+# post-deletion assertion fails).
+_EXPLICIT_DELETE_KEYS = ("alerted_incidents.child_user_id",)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -344,6 +354,17 @@ async def _verify_deletion(
                 f"guardian_child_links for user {user_id}: {remaining_links} row(s) still exist"
             )
 
+        remaining_incidents = await _scalar(
+            conn,
+            "SELECT count(*) FROM alerted_incidents WHERE child_user_id = :id",
+            {"id": user_id},
+        )
+        if remaining_incidents:
+            failures.append(
+                f"alerted_incidents.child_user_id={user_id}: "
+                f"{remaining_incidents} row(s) still exist"
+            )
+
         for cid in connection_ids:
             conn_count = await _scalar(
                 conn,
@@ -404,9 +425,15 @@ def _print_preview(
         print("  (no rows found in FK-linked tables)")
     for entry in impacts:
         print(f"  {entry['key']}: {entry['count']} (on_delete={entry['on_delete']})")
-    if uncovered:
+    explicit = [e for e in uncovered if e["key"] in _EXPLICIT_DELETE_KEYS]
+    remaining = [e for e in uncovered if e["key"] not in _EXPLICIT_DELETE_KEYS]
+    if explicit:
+        print("Explicit deletions (no FK -- removed by this script)")
+        for entry in explicit:
+            print(f"  {entry['key']}: {entry['count']}")
+    if remaining:
         print("WARNING: user-linked columns without FK (will NOT cascade)")
-        for entry in uncovered:
+        for entry in remaining:
             print(f"  {entry['key']}: {entry['count']}")
 
 
@@ -512,6 +539,26 @@ async def main() -> None:
 
         async with engine.begin() as conn:
             for target, _connections, _impacts, _uncovered, _infos in plans:
+                # alerted_incidents.child_user_id has no FK to users --
+                # remove the child's incidents explicitly (same transaction
+                # as the user delete), detaching any related-incident links
+                # first (the self-FK is NO ACTION and would block the
+                # delete).
+                await conn.execute(
+                    text(
+                        "UPDATE alerted_incidents SET related_incident_id = NULL "
+                        "WHERE related_incident_id IN ("
+                        "SELECT id FROM alerted_incidents "
+                        "WHERE child_user_id = :user_id)"
+                    ),
+                    {"user_id": target["id"]},
+                )
+                await conn.execute(
+                    text(
+                        "DELETE FROM alerted_incidents WHERE child_user_id = :user_id"
+                    ),
+                    {"user_id": target["id"]},
+                )
                 await conn.execute(
                     text("DELETE FROM users WHERE id = :user_id"),
                     {"user_id": target["id"]},

@@ -110,12 +110,28 @@ class OnboardingConnect:
 
 @dataclass(frozen=True)
 class OnboardingAuthorize:
-    """Guardian confirmed parental responsibility and Guard monitoring."""
+    """Guardian confirmed parental responsibility and Guard monitoring.
+
+    ``provider_event_id`` identifies the inbound interaction that
+    constituted acceptance; ``challenge_token`` binds the click to the
+    durable consent challenge presented in the button
+    (``onboarding:authorize:<token>``).
+    """
+
+    provider_event_id: str | None = None
+    challenge_token: str | None = None
 
 
 @dataclass(frozen=True)
 class OnboardingShowQr:
-    """Pending user tapped 'הצג QR' — fetch + send QR for an existing connection."""
+    """Pending user tapped 'הצג QR' — fetch + send QR for an existing connection.
+
+    ``child_user_id`` is set for Guard-flow buttons
+    (``onboarding:show_qr:<child_user_id>``) so the QR provisions exactly
+    the enrolled child the button was offered for.
+    """
+
+    child_user_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -207,13 +223,15 @@ class BotCommandParser:
 
     def parse(self, event: BotEvent) -> BotCommand | None:
         if event.type is BotEventType.BUTTON_REPLY and event.button_id:
-            return self._parse_callback(event.button_id)
+            return self._parse_callback(event.button_id, event)
         if event.type is BotEventType.TEXT and event.text:
             return self._parse_text(event.text)
         return None
 
     @staticmethod
-    def _parse_callback(callback_id: str) -> BotCommand | None:
+    def _parse_callback(
+        callback_id: str, event: BotEvent | None = None
+    ) -> BotCommand | None:
         # action:{active_id}:{action_type}[:preset]
         if callback_id.startswith("action:"):
             parts = callback_id.split(":", 2)
@@ -261,9 +279,26 @@ class BotCommandParser:
         if callback_id == "onboarding:connect":
             return OnboardingConnect()
         if callback_id == "onboarding:authorize":
-            return OnboardingAuthorize()
+            return OnboardingAuthorize(
+                provider_event_id=event.event_id if event is not None else None
+            )
+        if callback_id.startswith("onboarding:authorize:"):
+            # Challenge-bound consent button: the token suffix binds the
+            # click to the exact durable presentation.
+            challenge_token = callback_id.removeprefix("onboarding:authorize:")
+            if not challenge_token:
+                return None
+            return OnboardingAuthorize(
+                provider_event_id=event.event_id if event is not None else None,
+                challenge_token=challenge_token,
+            )
         if callback_id == "onboarding:show_qr":
             return OnboardingShowQr()
+        if callback_id.startswith("onboarding:show_qr:"):
+            child_user_id = callback_id.removeprefix("onboarding:show_qr:")
+            if not child_user_id:
+                return None
+            return OnboardingShowQr(child_user_id=child_user_id)
         if callback_id == "onboarding:info":
             return OnboardingInfo()
 

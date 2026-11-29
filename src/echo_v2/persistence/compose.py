@@ -59,6 +59,7 @@ from echo_v2.persistence.postgres_guard import (
     PostgresGuardAnalysisRepository,
     PostgresGuardChatStateRepository,
     PostgresGuardianChildLinkRepository,
+    PostgresGuardianConsentRepository,
 )
 from echo_v2.persistence.postgres_guard_alert import PostgresGuardAlertRepository
 from echo_v2.persistence.postgres_guard_daily_stats import (
@@ -127,6 +128,7 @@ class PostgresRepos:
     wfm_active: PostgresWaitingForMeActiveRepository
     analysis_commit: PostgresAnalysisCommitRepository
     guardian_child_links: PostgresGuardianChildLinkRepository
+    guardian_consents: PostgresGuardianConsentRepository
     guard_chat_state: PostgresGuardChatStateRepository
     guard_analysis_results: PostgresGuardAnalysisRepository
     guard_analysis_commit: PostgresGuardAnalysisCommitRepository
@@ -190,6 +192,7 @@ def build_postgres_repos(settings: DBSettings) -> PostgresRepos:
     wfm_active = PostgresWaitingForMeActiveRepository(factory)
     analysis_commit = PostgresAnalysisCommitRepository(factory)
     guardian_child_links = PostgresGuardianChildLinkRepository(factory)
+    guardian_consents = PostgresGuardianConsentRepository(factory)
     guard_chat_state = PostgresGuardChatStateRepository(factory)
     guard_analysis_results = PostgresGuardAnalysisRepository(factory)
     guard_analysis_commit = PostgresGuardAnalysisCommitRepository(factory)
@@ -241,6 +244,7 @@ def build_postgres_repos(settings: DBSettings) -> PostgresRepos:
         wfm_active=wfm_active,
         analysis_commit=analysis_commit,
         guardian_child_links=guardian_child_links,
+        guardian_consents=guardian_consents,
         guard_chat_state=guard_chat_state,
         guard_analysis_results=guard_analysis_results,
         guard_analysis_commit=guard_analysis_commit,
