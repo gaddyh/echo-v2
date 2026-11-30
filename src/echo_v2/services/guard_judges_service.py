@@ -6,9 +6,15 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from typing import Any
 from urllib.parse import quote
+from uuid import UUID
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from echo_v2.persistence.orm import (
+    GuardJudgeEvaluationRow,
+    GuardJudgeReviewEventRow,
+)
 
 GUARD_JUDGE_PERIODS = {"today", "24h", "7d", "30d"}
 
@@ -260,6 +266,243 @@ class GuardJudgesService:
             "disagreements": disagreement_rows,
         }
 
+    async def evaluations(
+        self,
+        *,
+        period: str,
+        guard_type: str | None = None,
+        verdict: str | None = None,
+        failure_category: str | None = None,
+        potential_category: str | None = None,
+        limit: int = 50,
+        before_created_at: datetime | None = None,
+        before_id: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        now = now or datetime.now(timezone.utc)
+        since = self._since(period, now)
+        security_since = max(
+            since,
+            now - timedelta(days=self._config["security"].snapshot_retention_days),
+        )
+        exposure_since = max(
+            since,
+            now - timedelta(days=self._config["exposure"].snapshot_retention_days),
+        )
+        limit = min(max(limit, 1), 100)
+        async with self._session_factory() as session:
+            rows = await self._rows(
+                session,
+                """
+                WITH latest AS (
+                    SELECT DISTINCT ON (guard_type, assessment_id)
+                        id, assessment_id, guard_type, created_at, status,
+                        analyzer_model, analyzer_prompt_version, analyzer_version,
+                        judge_model, judge_result
+                    FROM guard_judge_evaluations
+                    WHERE created_at >= CASE guard_type
+                        WHEN 'security' THEN :security_since ELSE :exposure_since END
+                      AND judge_result IS NOT NULL
+                    ORDER BY guard_type, assessment_id, created_at DESC
+                )
+                SELECT l.id::text AS evaluation_id,
+                       l.assessment_id::text AS assessment_id,
+                       l.guard_type, l.created_at, l.status,
+                       l.analyzer_model, l.analyzer_prompt_version,
+                       l.analyzer_version, l.judge_model,
+                       l.judge_result->>'verdict' AS verdict,
+                       l.judge_result->'failure_categories' AS failure_categories,
+                       CASE WHEN l.guard_type = 'security' THEN
+                           CASE a.parent_should_know WHEN true THEN 'true'
+                               WHEN false THEN 'false' ELSE 'null' END
+                           ELSE CASE e.significant_exposure WHEN true THEN 'true'
+                               WHEN false THEN 'false' ELSE 'null' END
+                       END AS analyzer_decision
+                FROM latest AS l
+                LEFT JOIN guard_simple_assessments AS a
+                    ON l.guard_type = 'security' AND l.assessment_id = a.id
+                LEFT JOIN guard_exposure_assessments AS e
+                    ON l.guard_type = 'exposure' AND l.assessment_id = e.id
+                WHERE (CAST(:guard_type AS text) IS NULL OR l.guard_type = :guard_type)
+                  AND (CAST(:verdict AS text) IS NULL OR
+                       l.judge_result->>'verdict' = :verdict)
+                  AND (CAST(:failure_category AS text) IS NULL OR
+                       l.judge_result->'failure_categories' ? :failure_category)
+                  AND (CAST(:potential_category AS text) IS NULL OR
+                       l.judge_result->'failure_categories' ? :potential_category)
+                  AND (CAST(:before_created_at AS timestamptz) IS NULL OR
+                       (l.created_at, l.id) <
+                       (:before_created_at, CAST(:before_id AS uuid)))
+                ORDER BY l.created_at DESC, l.id DESC
+                LIMIT :limit
+                """,
+                {
+                    "security_since": security_since,
+                    "exposure_since": exposure_since,
+                    "guard_type": guard_type,
+                    "verdict": verdict,
+                    "failure_category": failure_category,
+                    "potential_category": potential_category,
+                    "before_created_at": before_created_at,
+                    "before_id": before_id,
+                    "limit": limit + 1,
+                },
+            )
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        for row in rows:
+            row["created_at"] = row["created_at"].isoformat()
+            row["failure_categories"] = row["failure_categories"] or []
+        next_cursor = None
+        if has_more and rows:
+            next_cursor = {
+                "created_at": rows[-1]["created_at"],
+                "id": rows[-1]["evaluation_id"],
+            }
+        return {"period": period, "items": rows, "next_cursor": next_cursor}
+
+    async def evaluation_detail(
+        self, *, evaluation_id: str, reviewer_user_id: str
+    ) -> dict[str, Any] | None:
+        async with self._session_factory() as session:
+            row = (
+                await session.execute(
+                    select(GuardJudgeEvaluationRow)
+                    .where(
+                        GuardJudgeEvaluationRow.id == UUID(evaluation_id),
+                        GuardJudgeEvaluationRow.judge_result.is_not(None),
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                await session.rollback()
+                return None
+            retention_days = self._config[row.guard_type].snapshot_retention_days
+            if row.created_at < datetime.now(timezone.utc) - timedelta(
+                days=retention_days
+            ):
+                await session.rollback()
+                return None
+            session.add(
+                GuardJudgeReviewEventRow(
+                    evaluation_id=evaluation_id,
+                    reviewer_user_id=reviewer_user_id,
+                    event_type="snapshot_viewed",
+                )
+            )
+            review_rows = await self._rows(
+                session,
+                """
+                SELECT reviewer_user_id::text AS reviewer_user_id,
+                       human_verdict, created_at
+                FROM guard_judge_review_events
+                WHERE evaluation_id = :evaluation_id
+                  AND event_type = 'human_review'
+                ORDER BY created_at DESC
+                """,
+                {"evaluation_id": evaluation_id},
+            )
+            detail = {
+                "evaluation_id": str(row.id),
+                "assessment_id": str(row.assessment_id),
+                "guard_type": row.guard_type,
+                "serialized_input": row.serialized_input,
+                "analyzer_output": row.analyzer_output,
+                "analyzer_policy": row.analyzer_policy,
+                "context_hash": row.context_hash,
+                "analyzer_model": row.analyzer_model,
+                "analyzer_prompt_version": row.analyzer_prompt_version,
+                "analyzer_version": row.analyzer_version,
+                "judge_prompt_version": row.judge_prompt_version,
+                "configured_judge_model": row.configured_judge_model,
+                "configured_judge_provider": row.configured_judge_provider,
+                "judge_result": row.judge_result,
+                "status": row.status,
+                "attempt_count": row.attempt_count,
+                "queue_attempt_count": row.queue_attempt_count,
+                "budget_date": row.budget_date.isoformat() if row.budget_date else None,
+                "reserved_cost_usd": (
+                    float(row.reserved_cost_usd)
+                    if row.reserved_cost_usd is not None
+                    else None
+                ),
+                "created_at": row.created_at.isoformat(),
+                "updated_at": row.updated_at.isoformat(),
+                "judge_model": row.judge_model,
+                "judge_provider": row.judge_provider,
+                "judge_run_start_time": row.judge_run_start_time,
+                "latency_ms": row.latency_ms,
+                "prompt_tokens": row.prompt_tokens,
+                "completion_tokens": row.completion_tokens,
+                "total_tokens": row.total_tokens,
+                "estimated_cost_usd": (
+                    float(row.estimated_cost_usd)
+                    if row.estimated_cost_usd is not None
+                    else None
+                ),
+                "price_version": row.price_version,
+                "langsmith_url": self._langsmith_url(row.judge_run_id),
+                "human_reviews": [
+                    {**review, "created_at": review["created_at"].isoformat()}
+                    for review in review_rows
+                ],
+            }
+            await session.commit()
+        return detail
+
+    async def record_human_review(
+        self,
+        *,
+        evaluation_id: str,
+        reviewer_user_id: str,
+        human_verdict: str,
+    ) -> bool:
+        if human_verdict not in {
+            "analyzer_correct",
+            "judge_correct",
+            "both_incorrect",
+            "insufficient_information",
+        }:
+            raise ValueError("invalid human verdict")
+        async with self._session_factory() as session:
+            row = (
+                await session.execute(
+                    select(GuardJudgeEvaluationRow)
+                    .where(
+                        GuardJudgeEvaluationRow.id == UUID(evaluation_id),
+                        GuardJudgeEvaluationRow.judge_result.is_not(None),
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                await session.rollback()
+                return False
+            if row.created_at < datetime.now(timezone.utc) - timedelta(
+                days=self._config[row.guard_type].snapshot_retention_days
+            ):
+                await session.rollback()
+                return False
+            session.add(
+                GuardJudgeReviewEventRow(
+                    evaluation_id=evaluation_id,
+                    reviewer_user_id=reviewer_user_id,
+                    event_type="human_review",
+                    human_verdict=human_verdict,
+                )
+            )
+            await session.commit()
+            return True
+
+    @staticmethod
+    def _since(period: str, now: datetime) -> datetime:
+        if period == "today":
+            return datetime.combine(now.date(), time.min, tzinfo=timezone.utc)
+        return now - timedelta(
+            hours=24 if period == "24h" else 24 * (7 if period == "7d" else 30)
+        )
+
     async def _rows(
         self,
         session: AsyncSession,
@@ -283,13 +526,14 @@ class GuardJudgesService:
             """
             WITH latest AS (
                 SELECT DISTINCT ON (guard_type, assessment_id)
-                    created_at, updated_at, guard_type, assessment_id,
+                    id, created_at, updated_at, guard_type, assessment_id,
                     judge_result, judge_run_id
                 FROM guard_judge_evaluations
                 WHERE created_at >= :since AND judge_result IS NOT NULL
                 ORDER BY guard_type, assessment_id, created_at DESC
             )
-            SELECT j.updated_at AS timestamp, j.guard_type, j.assessment_id,
+            SELECT j.id::text AS evaluation_id, j.updated_at AS timestamp,
+                j.guard_type, j.assessment_id,
                 CASE WHEN j.guard_type = 'security' THEN
                     CASE a.parent_should_know WHEN true THEN 'yes'
                         WHEN false THEN 'no' ELSE 'uncertain' END

@@ -148,6 +148,38 @@ class FakeGuardJudgesService:
         self.calls.append(kwargs)
         return self.payload
 
+    async def evaluations(self, **kwargs):
+        self.calls.append({"method": "evaluations", **kwargs})
+        return {
+            "items": [
+                {
+                    "evaluation_id": "00000000-0000-0000-0000-000000000001",
+                    "assessment_id": "assessment-1",
+                    "guard_type": "security",
+                    "verdict": "incorrect",
+                    "failure_categories": ["potential_false_negative"],
+                }
+            ],
+            "next_cursor": None,
+        }
+
+    async def evaluation_detail(self, **kwargs):
+        self.calls.append({"method": "evaluation_detail", **kwargs})
+        if self.payload.get("deleted"):
+            return None
+        return {
+            "evaluation_id": "00000000-0000-0000-0000-000000000001",
+            "serialized_input": '{"messages":[{"id":"m1","text":"private"}]}',
+            "analyzer_output": {"parent_should_know": False},
+            "judge_result": {"verdict": "incorrect"},
+            "langsmith_url": None,
+            "human_reviews": [],
+        }
+
+    async def record_human_review(self, **kwargs):
+        self.calls.append({"method": "record_human_review", **kwargs})
+        return not self.payload.get("deleted")
+
 
 class FakeErrorView:
     def __init__(self) -> None:
@@ -287,6 +319,49 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
         !html.includes('waiting_for_me')) {
       throw new Error('native analyzer decision distributions did not render');
     }
+    renderJudges({
+      guards: {
+        security: {config: {enabled: true, sampling_rate: 1, provider: 'openai', model: 'gpt-5.4'}, statistics: {eligible_assessments: 1, evaluated_assessments: 1, correct_count: 0, incorrect_count: 1, uncertain_count: 0, correct_percent: 0, incorrect_percent: 100, uncertain_percent: 0, potential_false_negatives: 1, potential_false_positives: 0, failure_categories: {potential_false_negative: 1}}, operations: {}},
+        exposure: {config: {enabled: true, sampling_rate: 1, provider: 'openai', model: 'gpt-5.4'}, statistics: {}, operations: {}}
+      },
+      daily_budget_utilization: {},
+      daily_cost_limit_usd: 10,
+      verdict_trends: [],
+      disagreements: []
+    });
+    const judgeCards = elements.get('judge-security').innerHTML;
+    if (!judgeCards.includes('judge-drill') ||
+        !judgeCards.includes('potential_false_negative') ||
+        !judgeCards.includes('correct')) {
+      throw new Error('judge verdict and failure-category controls are not clickable');
+    }
+    renderJudgeInvestigation({
+      evaluation_id: 'evaluation-1',
+      assessment_id: 'assessment-1',
+      guard_type: 'security',
+      serialized_input: JSON.stringify({
+        monitored_child: {name: 'Ari', role: 'child'},
+        chat: {type: 'group'},
+        window: {start: '2026-11-30T00:00:00Z', end: '2026-11-30T01:00:00Z'},
+        messages: [
+          {id: 'm1', sender: 'Ari', text: 'first'},
+          {id: 'm2', sender: 'Parent', text: 'second'}
+        ]
+      }),
+      analyzer_output: {parent_should_know: false, child_role: 'target', reason: 'analyzer reason', evidence_message_ids: ['m1']},
+      judge_result: {verdict: 'incorrect', explanation: 'judge explanation', evidence_message_ids: ['m1', 'm2'], failure_categories: ['potential_false_negative'], expected_correction: {decision: true, child_role: 'target', evidence_message_ids: ['m2']}},
+      status: 'completed',
+      human_reviews: [],
+      langsmith_url: null
+    });
+    const detail = elements.get('judge-investigation-body').innerHTML;
+    if (!detail.includes('class="judge-message both"') ||
+        !detail.includes('class="judge-message judge-only"') ||
+        !detail.includes('Judge evidence — missed by analyzer') ||
+        !detail.includes('judge explanation') ||
+        !detail.includes('2026-11-30T00:00:00Z')) {
+      throw new Error('persisted investigation comparison/context did not render');
+    }
     """
     result = subprocess.run(
         [node, "-"],
@@ -320,7 +395,6 @@ async def test_admin_page_is_echo_operations_center() -> None:
     assert 'id="judge-category-filter"' in page.text
     assert "No incorrect or uncertain judge verdicts match these filters" in page.text
     assert "Human-confirmed correctness is unavailable" in page.text
-    assert "serialized_input" not in page.text
     assert "Judge explanation" not in page.text
     assert "Expected correction" not in page.text
     assert "parent_should_know=true" in page.text
@@ -505,6 +579,74 @@ async def test_ai_execution_history_is_admin_only_and_bounded() -> None:
         "before_id": None,
     }
     assert invalid.status_code == 422
+
+
+async def test_judge_evaluation_investigation_and_human_review_are_admin_only() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    guardian_session, _ = await tokens.issue(user_id="guardian")
+    judges = FakeGuardJudgesService()
+    evaluation_id = "00000000-0000-0000-0000-000000000001"
+    async with _client(
+        FakeOperationsService(), tokens, {"admin"}, FakeOpsSnapshot(), judges=judges
+    ) as client:
+        denied_list = await client.get(
+            "/api/debug/guard/admin/judge-evaluations",
+            cookies={"wls": guardian_session},
+        )
+        listed = await client.get(
+            "/api/debug/guard/admin/judge-evaluations",
+            params={
+                "period": "7d",
+                "guard_type": "security",
+                "verdict": "incorrect",
+                "potential_category": "potential_false_negative",
+            },
+            cookies={"wls": admin_session},
+        )
+        denied_detail = await client.get(
+            f"/api/debug/guard/admin/judge-evaluations/{evaluation_id}",
+            cookies={"wls": guardian_session},
+        )
+        detail = await client.get(
+            f"/api/debug/guard/admin/judge-evaluations/{evaluation_id}",
+            cookies={"wls": admin_session},
+        )
+        review = await client.post(
+            f"/api/debug/guard/admin/judge-evaluations/{evaluation_id}/review",
+            json={"verdict": "judge_correct"},
+            cookies={"wls": admin_session},
+        )
+        invalid_review = await client.post(
+            f"/api/debug/guard/admin/judge-evaluations/{evaluation_id}/review",
+            json={"verdict": "proven_correct"},
+            cookies={"wls": admin_session},
+        )
+        judges.payload["deleted"] = True
+        deleted = await client.get(
+            f"/api/debug/guard/admin/judge-evaluations/{evaluation_id}",
+            cookies={"wls": admin_session},
+        )
+
+    assert denied_list.status_code == 401
+    assert listed.status_code == 200
+    assert "serialized_input" not in listed.json()["items"][0]
+    assert "analyzer_output" not in listed.json()["items"][0]
+    assert denied_detail.status_code == 401
+    assert detail.status_code == 200
+    assert detail.json()["serialized_input"] == (
+        '{"messages":[{"id":"m1","text":"private"}]}'
+    )
+    assert review.status_code == 200
+    assert review.json()["human_verdict"] == "judge_correct"
+    assert invalid_review.status_code == 422
+    assert deleted.status_code == 404
+    assert any(
+        call.get("reviewer_user_id") == "admin"
+        for call in judges.calls
+        if call.get("method") == "evaluation_detail"
+    )
 
 
 async def test_guard_judges_route_is_admin_only_and_forwards_filters() -> None:

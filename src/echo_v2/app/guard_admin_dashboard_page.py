@@ -125,6 +125,12 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 .judge-metric b{display:block;font-size:.95rem;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .judge-health{border-top:1px solid #edf0f3;margin-top:8px;padding-top:8px}
 .judge-health h4{margin:0 0 4px;font-size:.78rem}
+.judge-drill{width:100%;text-align:left;background:#fff;color:inherit;font:inherit;cursor:pointer}
+.judge-drill:hover,.judge-category:hover{border-color:#7aa6d8;background:#f3f8ff}
+.judge-category{font:inherit;font-size:.75rem;cursor:pointer;margin:3px;padding:4px 8px}
+.judge-message{border:1px solid #dfe6ec;border-radius:8px;padding:8px;margin:6px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.judge-message.analyzer-only{border-left:5px solid #2e75b6}.judge-message.judge-only{border-left:5px solid #d38b20;background:#fffaf0}.judge-message.both{border-left:5px solid #6c4bb8;background:#f8f4ff}
+.judge-compare{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px}.judge-diff{border:1px solid #dfe6ec;border-radius:8px;padding:10px}.judge-diff.changed{border-color:#d38b20;background:#fffaf0}.judge-raw{max-height:420px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#f6f8fa;padding:10px;border-radius:8px}.judge-actions{display:flex;gap:8px;flex-wrap:wrap}.judge-actions button,.judge-copy{font:inherit;border:1px solid #cbd5dc;border-radius:8px;padding:6px 10px;background:#fff;cursor:pointer}
 </style></head><body>
 <aside id="drawer" class="drawer" aria-hidden="true"><div class="drawer-head"><h3 id="drawer-title">User detail</h3><button class="btn" id="drawer-close">Close</button></div><div id="drawer-body" class="drawer-body"></div></aside>
 <main class="wrap">
@@ -178,10 +184,10 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 
 <section class="panel" id="ai-funnel"><h2>Guard pipeline funnel</h2><p class="muted">Stages show persisted counts only. Stages with mismatched units or no cohort linkage are not converted into rates.</p><div id="ai-funnel-body"></div></section>
 
-<section class="panel" id="guard-judges"><h2>Judges and analysis quality · Guard Judges</h2><p class="muted">Production judge evaluations are independent judge-assessed signals, not analyzer accuracy. Human-confirmed correctness is unavailable here; offline gold evaluation is a separate test metric and is not shown as production quality. This view reads PostgreSQL only and never loads conversation snapshots or message text.</p>
+<section class="panel" id="guard-judges"><h2>Judges and analysis quality · Guard Judges</h2><p class="muted">Production judge evaluations are independent judge-assessed signals, not analyzer accuracy. Human-confirmed correctness is unavailable here; offline gold evaluation is a separate test metric and is not shown as production quality. Aggregate views never load conversation content. Sensitive snapshots load only after an authorized operator opens an evaluation; those accesses and human validations are audited and retained with the evaluation.</p>
 <div class="toolbar"><label class="tiny" for="judge-period">Time range</label><select id="judge-period"><option value="today">Today (UTC)</option><option value="24h" selected>Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option></select><label class="tiny" for="judge-guard-filter">Guard</label><select id="judge-guard-filter"><option value="">Both guards</option><option value="security">Security</option><option value="exposure">Exposure</option></select><label class="tiny" for="judge-verdict-filter">Verdict</label><select id="judge-verdict-filter"><option value="">Incorrect and uncertain</option><option value="incorrect">Incorrect</option><option value="uncertain">Uncertain</option></select><label class="tiny" for="judge-category-filter">Failure category</label><select id="judge-category-filter"><option value="">All categories</option></select><button id="judge-refresh">Refresh judges</button></div>
 <div id="judge-budget" class="grid"></div><div class="row"><div><h3>Security Judge</h3><div id="judge-security"></div></div><div><h3>Exposure Judge</h3><div id="judge-exposure"></div></div></div>
-<h3 style="margin-top:14px">Verdict trends by day and version</h3><div id="judge-verdict-trends"></div><h3 style="margin-top:14px">Recent disagreements</h3><div id="judge-disagreements"></div><h3 style="margin-top:14px">Waiting For Me Judge</h3><div id="wfm-judge-status"></div></section>
+<h3 style="margin-top:14px">Verdict trends by day and version</h3><div id="judge-verdict-trends"></div><h3 style="margin-top:14px">Recent disagreements</h3><div id="judge-disagreements"></div><h3 style="margin-top:14px">Waiting For Me Judge</h3><div id="wfm-judge-status"></div><section id="judge-evaluation-browser" class="panel" hidden><div class="panel-head"><h3 id="judge-evaluation-title">Filtered evaluations</h3><button type="button" class="btn" id="judge-evaluation-close">Close</button></div><div id="judge-evaluation-list"></div><button type="button" class="more" id="judge-evaluation-more" hidden>Load more</button></section><section id="judge-investigation" class="panel" hidden><div id="judge-investigation-body"></div></section></section>
 
 <section class="panel"><h2>Parent notification delivery</h2><p class="muted">"Sent" = provider API acceptance. No device delivery receipts exist anywhere in Echo — do not read it as delivered-to-device.</p><div id="notifications"></div></section>
 
@@ -207,7 +213,7 @@ const usd=v=>v===null||v===undefined?'<span class="na">N/A</span>':'$'+Number(v)
 const secs=v=>v===null||v===undefined?'<span class="na">N/A</span>':(v<10?Number(v).toFixed(1)+'s':Math.round(v)+'s');
 const pill=(v,label)=>v===null||v===undefined?'<span class="pill na">N/A</span>':`<span class="pill ${esc(v)}"${label&&label!==v?` title="${esc(v)}"`:''}>${esc(label||v)}</span>`;
 const cell=v=>v===null||v===undefined?'<span class="na">N/A</span>':esc(v);
-let state={paused:false,users:[],errors:[],errOffset:0,sortUsers:{key:null,dir:1},expanded:new Set(),drawerUser:null,workersCache:[],wahaNotes:{},userNotes:'',judgeSnapshot:null,aiHistory:[],aiHistoryCursor:null};
+let state={paused:false,users:[],errors:[],errOffset:0,sortUsers:{key:null,dir:1},expanded:new Set(),drawerUser:null,workersCache:[],wahaNotes:{},userNotes:'',judgeSnapshot:null,aiHistory:[],aiHistoryCursor:null,judgeEvaluationFilters:null,judgeEvaluationCursor:null};
 const $=id=>document.getElementById(id);
 
 // Existing health classifications, relabeled for humans. Raw enum values stay
@@ -237,6 +243,116 @@ async function loadJudges(){
   renderJudges(state.judgeSnapshot);
   const analysis=document.querySelector('#ai-analyzers #guard');
   if(analysis)renderGuard(state.guardSnapshot||{},state.aiRuntimeConfig||{},state.notificationsSnapshot||{});
+}
+async function loadJudgeEvaluations(filters,append=false){
+  if(!append){state.judgeEvaluationFilters=filters;state.judgeEvaluationCursor=null}
+  const active=state.judgeEvaluationFilters||{};
+  const q=new URLSearchParams({period:$('judge-period').value,limit:50});
+  for(const [key,value] of Object.entries(active))if(value!==undefined&&value!==null&&value!=='')q.set(key,value);
+  if(append&&state.judgeEvaluationCursor){q.set('before_created_at',state.judgeEvaluationCursor.created_at);q.set('before_id',state.judgeEvaluationCursor.id)}
+  const r=await fetch('/api/debug/guard/admin/judge-evaluations?'+q);
+  $('judge-evaluation-browser').hidden=false;$('judge-investigation').hidden=true;
+  if(!r.ok){$('judge-evaluation-list').innerHTML=unavailable('judge evaluations');$('judge-evaluation-more').hidden=true;return}
+  const data=await r.json();
+  state.judgeEvaluationItems=append?(state.judgeEvaluationItems||[]).concat(data.items||[]):(data.items||[]);
+  state.judgeEvaluationCursor=data.next_cursor;
+  renderJudgeEvaluationList(data);
+}
+function renderJudgeEvaluationList(data){
+  const filters=state.judgeEvaluationFilters||{};
+  $('judge-evaluation-title').textContent=`${filters.guard_type||'Guard'} evaluations${filters.verdict?' · '+filters.verdict:''}${filters.failure_category?' · '+filters.failure_category:''}${filters.potential_category?' · '+filters.potential_category:''}`;
+  const rows=state.judgeEvaluationItems||[];
+  $('judge-evaluation-list').innerHTML=rows.length?table(['Timestamp','Guard','Assessment','Analyzer decision','Judge verdict','Failure categories','Analyzer / judge model','Status'],rows.map(x=>`<tr class="clickable" data-judge-evaluation-id="${esc(x.evaluation_id)}"><td>${fmt(x.created_at)}</td><td>${esc(x.guard_type)}</td><td class="mono">${esc(x.assessment_id)}</td><td>${esc(x.analyzer_decision||'N/A')}</td><td>${pill(x.verdict)}</td><td>${(x.failure_categories||[]).map(esc).join(', ')||'—'}</td><td class="mono">${esc(x.analyzer_model||'N/A')} / ${esc(x.judge_model||'N/A')}</td><td>${pill(x.status)}</td></tr>`),{tall:true}):'<p class="empty">No persisted judge evaluations match these filters.</p>';
+  $('judge-evaluation-more').hidden=!state.judgeEvaluationCursor;
+}
+async function openJudgeInvestigation(evaluationId){
+  const panel=$('judge-investigation');panel.hidden=false;$('judge-investigation-body').innerHTML='<p class="empty">Loading the persisted evaluation snapshot…</p>';
+  const response=await fetch('/api/debug/guard/admin/judge-evaluations/'+encodeURIComponent(evaluationId));
+  if(response.status===404){$('judge-investigation-body').innerHTML='<p class="empty">Snapshot unavailable: it expired or was deleted under the configured retention policy.</p>';panel.scrollIntoView({behavior:'smooth',block:'start'});return}
+  if(!response.ok){$('judge-investigation-body').innerHTML=unavailable('authorized judge investigation');return}
+  renderJudgeInvestigation(await response.json());panel.scrollIntoView({behavior:'smooth',block:'start'});
+}
+function renderJudgeInvestigation(d){
+  const analyzer=d.analyzer_output||{},judge=d.judge_result||{},correction=judge.expected_correction||{};
+  let input={};try{input=JSON.parse(d.serialized_input)}catch{}
+  const actualDecision=d.guard_type==='security'?analyzer.parent_should_know:analyzer.significant_exposure;
+  const expectedDecision=correction.decision;
+  const fmtValue=value=>value===undefined?'Unavailable':value===null?'null':String(value);
+  const diff=(label,actual,expected)=>`<div class="judge-diff ${expected!==undefined&&JSON.stringify(actual)!==JSON.stringify(expected)?'changed':''}"><b>${esc(label)}</b><div>Analyzer: ${esc(fmtValue(actual))}</div><div>Judge-proposed: ${esc(fmtValue(expected))}</div></div>`;
+  const analyzerEvidence=new Set(analyzer.evidence_message_ids||[]);
+  const judgeEvidence=new Set([...(judge.evidence_message_ids||[]),...(correction.evidence_message_ids||[])]);
+  const messages=Array.isArray(input.messages)?input.messages:[];
+  const evidenceClass=id=>analyzerEvidence.has(id)&&judgeEvidence.has(id)?'both':analyzerEvidence.has(id)?'analyzer-only':judgeEvidence.has(id)?'judge-only':'';
+  const context=messages.length?messages.map(message=>{const kind=evidenceClass(message.id);const label=kind==='both'?'Analyzer + judge evidence':kind==='analyzer-only'?'Analyzer evidence':kind==='judge-only'?'Judge evidence — missed by analyzer':'Context';return `<div class="judge-message ${kind}"><b>${esc(label)} · ${esc(message.id||'No message ID')}</b><div>${esc(message.sender||'Unknown sender')}</div><div>${esc(message.text??JSON.stringify(message))}</div>${message.enrichment_status?`<div class="tiny">Media status: ${esc(message.enrichment_status)}</div>`:''}</div>`}).join(''):'<p class="empty">No message array in the persisted input. See the exact raw input below.</p>';
+  const json=(value)=>JSON.stringify(value,null,2);
+  const valueChips=(label,values)=>`<div><b>${esc(label)}</b><div>${(values||[]).map(value=>`<span class="pill unknown">${esc(value)}</span>`).join(' ')||'None recorded'}</div></div>`;
+  const humanReviews=d.human_reviews||[];
+  $('judge-investigation-body').innerHTML=`<div class="panel-head"><div><h3>${esc(d.guard_type)} investigation · ${esc(d.assessment_id)}</h3><p class="muted">Judge-suggested corrections are not confirmed ground truth. Human reviews are stored separately.</p></div><button type="button" data-close-judge-investigation>Close</button></div>
+    <h4>Actual analyzer output vs. judge-proposed correction</h4><div class="judge-compare">${diff('Decision',actualDecision,expectedDecision)}${d.guard_type==='security'?diff('Child role',analyzer.child_role,correction.child_role):diff('Exposure category',analyzer.category,correction.category)}<div class="judge-diff"><b>Analyzer reasoning</b><div>${esc(analyzer.reason||'Unavailable')}</div></div><div class="judge-diff"><b>Judge verdict / explanation</b><div>${esc(judge.verdict||'Unavailable')}</div><div>${esc(judge.explanation||'Unavailable')}</div></div></div>
+    <div class="judge-compare">${valueChips('Analyzer evidence',analyzer.evidence_message_ids)}${valueChips('Judge evidence',judge.evidence_message_ids)}${valueChips('Judge-proposed correction evidence',correction.evidence_message_ids)}${valueChips('Failure categories',judge.failure_categories)}</div>
+    <h4>Exact persisted conversation context</h4><p class="tiny">This view parses only the stored serialization. It does not reconstruct messages from current records. Context window: ${esc(input.window?.start||'N/A')} → ${esc(input.window?.end||'N/A')} · type: ${esc(input.chat?.type||'N/A')} · child: ${esc(input.monitored_child?.name||'not included in this analyzer snapshot')}</p><div class="tiny">Evidence legend: analyzer-only (blue), judge-only/missed (amber), selected by both (purple).</div>${context}
+    <h4>Human validation</h4><div class="judge-actions">${[['analyzer_correct','Analyzer correct'],['judge_correct','Judge correct'],['both_incorrect','Both incorrect'],['insufficient_information','Insufficient information']].map(([value,label])=>`<button type="button" data-human-verdict="${value}" data-evaluation-id="${esc(d.evaluation_id)}">${label}</button>`).join('')}</div><div id="judge-human-review-status"></div>${humanReviews.length?table(['Recorded at','Reviewer','Human verdict'],humanReviews.map(review=>`<tr><td>${fmt(review.created_at)}</td><td class="mono">${esc(review.reviewer_user_id)}</td><td>${esc(review.human_verdict)}</td></tr>`)):'<p class="tiny">No human validation recorded.</p>'}
+    <h4>Raw inspection</h4>${[['judge-raw-input','Raw analyzer input',d.serialized_input],['judge-raw-analyzer-output','Raw analyzer output JSON',json(analyzer)],['judge-raw-judge-output','Raw judge output JSON',json(judge)],['judge-raw-policy','Production analyzer policy',d.analyzer_policy],['judge-raw-metadata','Models, prompt versions, context hash, execution metadata',json({analyzer_model:d.analyzer_model,analyzer_prompt_version:d.analyzer_prompt_version,analyzer_version:d.analyzer_version,judge_model:d.judge_model,judge_provider:d.judge_provider,judge_prompt_version:d.judge_prompt_version,configured_judge_model:d.configured_judge_model,configured_judge_provider:d.configured_judge_provider,context_hash:d.context_hash,status:d.status,attempt_count:d.attempt_count,queue_attempt_count:d.queue_attempt_count,created_at:d.created_at,updated_at:d.updated_at,latency_ms:d.latency_ms,prompt_tokens:d.prompt_tokens,completion_tokens:d.completion_tokens,total_tokens:d.total_tokens,estimated_cost_usd:d.estimated_cost_usd,price_version:d.price_version})]].map(([id,title,value])=>`<details><summary>${esc(title)} <button class="judge-copy" type="button" data-copy-target="${id}">Copy</button></summary><pre class="judge-raw" id="${id}">${esc(value||'Unavailable')}</pre></details>`).join('')}
+    <p>${d.langsmith_url?`<a href="${esc(d.langsmith_url)}" target="_blank" rel="noopener noreferrer">Open LangSmith trace</a>`:'LangSmith trace unavailable; local snapshot is complete.'}</p>`;
+}
+async function submitHumanJudgeReview(evaluationId,verdict){
+  const response=await fetch('/api/debug/guard/admin/judge-evaluations/'+encodeURIComponent(evaluationId)+'/review',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({verdict})});
+  if(!response.ok){$('judge-human-review-status').textContent=response.status===404?'Snapshot unavailable for review.':'Review could not be saved.';return}
+  $('judge-human-review-status').textContent='Human review saved separately from the judge verdict.';
+  await openJudgeInvestigation(evaluationId);
+}
+async function loadJudgeEvaluations(filters,append=false){
+  if(!append){state.judgeEvaluationFilters=filters;state.judgeEvaluationCursor=null;$('judge-investigation').hidden=true;$('judge-investigation-body').innerHTML=''}
+  const active=state.judgeEvaluationFilters||{},q=new URLSearchParams({period:$('judge-period').value,limit:50});
+  for(const [key,value] of Object.entries(active))if(value!==undefined&&value!==null&&value!=='')q.set(key,value);
+  if(append&&state.judgeEvaluationCursor){q.set('before_created_at',state.judgeEvaluationCursor.created_at);q.set('before_id',state.judgeEvaluationCursor.id)}
+  $('judge-evaluation-browser').hidden=false;$('judge-investigation').hidden=true;
+  const response=await fetch('/api/debug/guard/admin/judge-evaluations?'+q);
+  if(!response.ok){$('judge-evaluation-list').innerHTML=unavailable('filtered judge evaluations');$('judge-evaluation-more').hidden=true;return}
+  const data=await response.json();
+  state.judgeEvaluationItems=append?(state.judgeEvaluationItems||[]).concat(data.items||[]):(data.items||[]);
+  state.judgeEvaluationCursor=data.next_cursor;
+  renderJudgeEvaluationList(data);
+}
+function renderJudgeEvaluationList(data){
+  const filters=state.judgeEvaluationFilters||{};
+  $('judge-evaluation-title').textContent=`${filters.guard_type||'Guard'} evaluations${filters.verdict?' · '+filters.verdict:''}${filters.failure_category?' · '+filters.failure_category:''}${filters.potential_category?' · '+filters.potential_category:''}`;
+  const rows=state.judgeEvaluationItems||[];
+  $('judge-evaluation-list').innerHTML=rows.length?table(['Timestamp','Guard','Assessment','Analyzer decision','Judge verdict','Failure categories','Analyzer / judge model','Status'],rows.map(x=>`<tr class="clickable" data-judge-evaluation-id="${esc(x.evaluation_id)}"><td>${fmt(x.created_at)}</td><td>${esc(x.guard_type)}</td><td class="mono">${esc(x.assessment_id)}</td><td>${esc(x.analyzer_decision||'N/A')}</td><td>${pill(x.verdict)}</td><td>${(x.failure_categories||[]).map(esc).join(', ')||'—'}</td><td class="mono">${esc(x.analyzer_model||'N/A')} / ${esc(x.judge_model||'N/A')}</td><td>${pill(x.status)}</td></tr>`),{tall:true}):'<p class="empty">No persisted judge evaluations match these filters.</p>';
+  $('judge-evaluation-more').hidden=!state.judgeEvaluationCursor;
+}
+async function openJudgeInvestigation(evaluationId){
+  const panel=$('judge-investigation');panel.hidden=false;$('judge-investigation-body').innerHTML='<p class="empty">Loading persisted evaluation snapshot…</p>';
+  const response=await fetch('/api/debug/guard/admin/judge-evaluations/'+encodeURIComponent(evaluationId));
+  if(response.status===404){$('judge-investigation-body').innerHTML='<p class="empty">Snapshot unavailable: it expired or was deleted under the configured retention policy.</p>';panel.scrollIntoView({behavior:'smooth',block:'start'});return}
+  if(!response.ok){$('judge-investigation-body').innerHTML=unavailable('authorized judge investigation');return}
+  renderJudgeInvestigation(await response.json());panel.scrollIntoView({behavior:'smooth',block:'start'});
+}
+function renderJudgeInvestigation(d){
+  const analyzer=d.analyzer_output||{},judge=d.judge_result||{},correction=judge.expected_correction||{};
+  let input={};try{input=JSON.parse(d.serialized_input)}catch{}
+  const actual=d.guard_type==='security'?analyzer.parent_should_know:analyzer.significant_exposure;
+  const expected=correction.decision;
+  const value=v=>v===undefined?'Unavailable':v===null?'null':String(v);
+  const diff=(label,a,e)=>`<div class="judge-diff ${e!==undefined&&JSON.stringify(a)!==JSON.stringify(e)?'changed':''}"><b>${esc(label)}</b><div>Analyzer: ${esc(value(a))}</div><div>Judge-proposed: ${esc(value(e))}</div></div>`;
+  const analyzerIds=new Set(analyzer.evidence_message_ids||[]);
+  const judgeIds=new Set([...(judge.evidence_message_ids||[]),...(correction.evidence_message_ids||[])]);
+  const messages=Array.isArray(input.messages)?input.messages:[];
+  const kind=id=>analyzerIds.has(id)&&judgeIds.has(id)?'both':analyzerIds.has(id)?'analyzer-only':judgeIds.has(id)?'judge-only':'';
+  const context=messages.length?messages.map(m=>{const evidence=kind(m.id),label=evidence==='both'?'Analyzer + judge evidence':evidence==='analyzer-only'?'Analyzer evidence':evidence==='judge-only'?'Judge evidence — missed by analyzer':'Context';return `<div class="judge-message ${evidence}"><b>${esc(label)} · ${esc(m.id||'No message ID')}</b><div>${esc(m.sender||'Unknown sender')}${m.timestamp?` · ${esc(m.timestamp)}`:''}</div><div>${esc(m.text??JSON.stringify(m))}</div>${m.enrichment_status?`<div class="tiny">Media status: ${esc(m.enrichment_status)}</div>`:''}</div>`}).join(''):'<p class="empty">No message array in the persisted snapshot. See the exact raw input below.</p>';
+  const contextMetadata={monitored_child:input.monitored_child,chat:input.chat,window:input.window,unresolved_prior_concern:input.unresolved_prior_concern};
+  const json=v=>JSON.stringify(v,null,2);
+  const evidence=(label,ids)=>`<div><b>${esc(label)}</b><div>${(ids||[]).map(id=>`<span class="pill unknown">${esc(id)}</span>`).join(' ')||'None recorded'}</div></div>`;
+  const humanReviews=d.human_reviews||[];
+  const humanControls=[['analyzer_correct','Analyzer correct'],['judge_correct','Judge correct'],['both_incorrect','Both incorrect'],['insufficient_information','Insufficient information']].map(([value,label])=>`<button type="button" data-human-verdict="${value}" data-evaluation-id="${esc(d.evaluation_id)}">${label}</button>`).join('');
+  const raw=[['judge-raw-input','Exact analyzer input',d.serialized_input],['judge-raw-analyzer-output','Persisted analyzer output JSON',json(analyzer)],['judge-raw-judge-output','Persisted judge output JSON',json(judge)],['judge-raw-policy','Production analyzer policy',d.analyzer_policy],['judge-raw-metadata','Model, prompt, context hash and execution metadata',json({analyzer_model:d.analyzer_model,analyzer_prompt_version:d.analyzer_prompt_version,analyzer_version:d.analyzer_version,judge_model:d.judge_model,judge_provider:d.judge_provider,judge_prompt_version:d.judge_prompt_version,configured_judge_model:d.configured_judge_model,configured_judge_provider:d.configured_judge_provider,context_hash:d.context_hash,status:d.status,attempt_count:d.attempt_count,queue_attempt_count:d.queue_attempt_count,created_at:d.created_at,updated_at:d.updated_at,latency_ms:d.latency_ms,prompt_tokens:d.prompt_tokens,completion_tokens:d.completion_tokens,total_tokens:d.total_tokens,estimated_cost_usd:d.estimated_cost_usd,price_version:d.price_version})]];
+  $('judge-investigation-body').innerHTML=`<div class="panel-head"><div><h3>${esc(d.guard_type)} investigation · ${esc(d.assessment_id)}</h3><p class="muted">The judge’s expected correction is a proposal, not confirmed ground truth.</p></div><button type="button" data-close-judge-investigation>Close</button></div><h4>Actual analyzer output vs. judge-proposed correction</h4><div class="judge-compare">${diff('Decision',actual,expected)}${d.guard_type==='security'?diff('Child role',analyzer.child_role,correction.child_role):diff('Exposure category',analyzer.category,correction.category)}<div class="judge-diff"><b>Original analyzer reasoning</b><div>${esc(analyzer.reason||'Unavailable')}</div></div><div class="judge-diff"><b>Judge verdict and explanation</b><div>${esc(judge.verdict||'Unavailable')}</div><div>${esc(judge.explanation||'Unavailable')}</div></div></div><div class="judge-compare">${evidence('Analyzer evidence',analyzer.evidence_message_ids)}${evidence('Judge evidence',judge.evidence_message_ids)}${evidence('Judge-proposed correction evidence',correction.evidence_message_ids)}${evidence('Failure categories',judge.failure_categories)}</div><h4>Exact persisted conversation context</h4><p class="tiny">Rendered only from the stored serialized input, never reconstructed from live messages. Window ${esc(input.window?.start||'N/A')} → ${esc(input.window?.end||'N/A')} · conversation type ${esc(input.chat?.type||'N/A')} · child ${esc(input.monitored_child?.name||'not included')}</p><pre class="judge-raw">${esc(json(contextMetadata))}</pre><p class="tiny">Evidence markers: blue = analyzer, amber = judge evidence missed by analyzer, purple = both.</p>${context}<h4>Human validation</h4><div class="judge-actions">${humanControls}</div><div id="judge-human-review-status"></div>${humanReviews.length?table(['Recorded at','Reviewer ID','Human verdict'],humanReviews.map(r=>`<tr><td>${fmt(r.created_at)}</td><td class="mono">${esc(r.reviewer_user_id)}</td><td>${esc(r.human_verdict)}</td></tr>`)):'<p class="tiny">No human validation recorded.</p>'}<h4>Raw inspection</h4>${raw.map(([id,title,content])=>`<details><summary>${esc(title)} <button class="judge-copy" type="button" data-copy-target="${id}">Copy</button></summary><pre class="judge-raw" id="${id}">${esc(content||'Unavailable')}</pre></details>`).join('')}<p>${d.langsmith_url?`<a href="${esc(d.langsmith_url)}" target="_blank" rel="noopener noreferrer">Open LangSmith trace</a>`:'LangSmith trace unavailable; local snapshot is complete.'}</p>`;
+}
+async function submitHumanJudgeReview(evaluationId,verdict){
+  const response=await fetch('/api/debug/guard/admin/judge-evaluations/'+encodeURIComponent(evaluationId)+'/review',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({verdict})});
+  if(!response.ok){$('judge-human-review-status').textContent=response.status===404?'Snapshot unavailable for review.':'Review could not be saved.';return}
+  await openJudgeInvestigation(evaluationId);
+  $('judge-human-review-status').textContent='Human review saved separately from the model verdict.';
 }
 async function loadAIHistory(append=false){
   const q=new URLSearchParams({period:$('period').value,limit:50});
@@ -546,11 +662,21 @@ function renderJudges(d){
     ['Reserved today',usd(budget.reserved_usd)],
     ['Daily utilization',budget.percent===null?'N/A':num(budget.percent,2)+'%']
   ].map(([label,value])=>`<div class="card"><span>${esc(label)}</span><strong>${value}</strong></div>`).join('');
+  const categorySelect=$('judge-category-filter'),selected=categorySelect.value;
   for(const [name,id] of [['security','judge-security'],['exposure','judge-exposure']]){
     const g=guards[name]||{},c=g.config||{},s=g.statistics||{},o=g.operations||{};
     if(!g.config){$(id).innerHTML=unavailable(name+' judge');continue}
     const categories=Object.entries(s.failure_categories||{});
     const latency=v=>v===null||v===undefined?'N/A':num(v,0)+' ms';
+    const drill=(label,value,filters)=>`<button type="button" class="judge-metric judge-drill" data-judge-filter="${encodeURIComponent(JSON.stringify({guard_type:name,...filters}))}"><span>${esc(label)}</span><b>${value}</b></button>`;
+    const verdictMetrics=[
+      drill('Correct verdicts',`${num(s.correct_count)} · ${s.correct_percent===null?'N/A':num(s.correct_percent,2)+'%'}`,{verdict:'correct'}),
+      drill('Incorrect verdicts',`${num(s.incorrect_count)} · ${s.incorrect_percent===null?'N/A':num(s.incorrect_percent,2)+'%'}`,{verdict:'incorrect'}),
+      drill('Uncertain verdicts',`${num(s.uncertain_count)} · ${s.uncertain_percent===null?'N/A':num(s.uncertain_percent,2)+'%'}`,{verdict:'uncertain'}),
+      drill('Potential false negatives',num(s.potential_false_negatives),{potential_category:'potential_false_negative'}),
+      drill('Potential false positives',num(s.potential_false_positives),{potential_category:'potential_false_positive'}),
+    ];
+    const failureCategoryButtons=categories.map(([category,count])=>drill(category,num(count),{failure_category:category})).join('');
     $(id).innerHTML=`<div class="judge-config"><h4>Effective runtime configuration · ${pill(c.enabled?'healthy':'unknown',c.enabled?'Enabled':'Disabled')}</h4>
       <div class="kv"><span>Sampling</span><b>${num(Number(c.sampling_rate||0)*100,2)}%</b></div>
       <div class="kv"><span>Provider / model</span><b>${esc(c.provider)} / ${esc(c.model)}</b></div>
@@ -560,24 +686,24 @@ function renderJudges(d){
       <div class="kv"><span>Snapshot retention</span><b>${num(c.snapshot_retention_days)} days</b></div>
       <div class="kv"><span>Shared daily evaluation limit</span><b>${d.daily_cost_limit_usd===null?'Unlimited':usd(d.daily_cost_limit_usd)}</b></div></div>
       <div class="judge-metrics">
-        ${[['Eligible assessments',s.eligible_assessments],['Evaluated assessments',s.evaluated_assessments],['Actual coverage',s.evaluation_coverage_percent===null?'N/A':num(s.evaluation_coverage_percent,2)+'%'],['Correct verdicts',`${num(s.correct_count)} · ${s.correct_percent===null?'N/A':num(s.correct_percent,2)+'%'}`],['Incorrect verdicts',`${num(s.incorrect_count)} · ${s.incorrect_percent===null?'N/A':num(s.incorrect_percent,2)+'%'}`],['Uncertain verdicts',`${num(s.uncertain_count)} · ${s.uncertain_percent===null?'N/A':num(s.uncertain_percent,2)+'%'}`],['Potential false negatives',s.potential_false_negatives],['Potential false positives',s.potential_false_positives],['Avg / p95 latency',`${latency(s.average_latency_ms)} / ${latency(s.p95_latency_ms)}`],['Tokens (prompt / completion / total)',`${num(s.prompt_tokens)} / ${num(s.completion_tokens)} / ${num(s.total_tokens)}`],['Estimated evaluation cost',usd(s.estimated_cost_usd)],['Evaluations without cost estimate',s.unpriced_evaluations]]
+        ${[['Eligible assessments',s.eligible_assessments],['Evaluated assessments',s.evaluated_assessments],['Actual coverage',s.evaluation_coverage_percent===null?'N/A':num(s.evaluation_coverage_percent,2)+'%'],['Avg / p95 latency',`${latency(s.average_latency_ms)} / ${latency(s.p95_latency_ms)}`],['Tokens (prompt / completion / total)',`${num(s.prompt_tokens)} / ${num(s.completion_tokens)} / ${num(s.total_tokens)}`],['Estimated evaluation cost',usd(s.estimated_cost_usd)],['Evaluations without cost estimate',s.unpriced_evaluations]]
           .map(([label,value])=>`<div class="judge-metric"><span>${esc(label)}</span><b>${value}</b></div>`).join('')}
+        ${verdictMetrics.join('')}
       </div>
       <div class="judge-health"><h4>Operational health</h4><div class="counters">
         ${[['Pending',o.pending_jobs],['Running',o.running_jobs],['Completed',o.completed_jobs],['Failed',o.failed_jobs],['Skipped',o.skipped_jobs],['Budget-deferred',o.budget_deferred_jobs],['Oldest pending',o.oldest_pending_age_seconds===null?'N/A':agoDuration(o.oldest_pending_age_seconds)],['Job retries',o.execution_retries],['LangSmith retries',o.langsmith_retries],['Judge execution failures',o.execution_failures],['LangSmith delivery failures',o.langsmith_delivery_failures],['Daily reserved',usd(o.daily_reserved_cost_usd)]]
           .map(([label,value])=>`<div class="chip">${esc(label)}<b>${value}</b></div>`).join('')}
       </div><p class="tiny">LangSmith queue delivery: ${num(o.langsmith_delivered)} delivered · ${num(o.langsmith_delivery_pending)} pending · ${num(o.langsmith_delivery_failures)} failed · ${num(o.langsmith_not_required)} not required. Judge execution and LangSmith delivery failures are counted separately.</p>
-      <p class="tiny">Failure categories: ${categories.length?categories.map(([category,count])=>`${esc(category)} ${num(count)}`).join(' · '):'None in this range'}</p></div>`;
+      <p class="tiny">Failure categories — select to investigate:</p><div class="judge-metrics">${categories.length?failureCategoryButtons:'<span class="tiny">None in this range</span>'}</div></div>`;
   }
   const wfm=state.aiRuntimeConfig?.wfm_judge||{};
   $('wfm-judge-status').innerHTML=`<p class="tiny">${wfm.enabled?'Enabled':'Disabled'} · ${esc(wfm.provider||'N/A')} / ${esc(wfm.model||'N/A')} · production verdicts, failure categories, evaluation coverage, and queue state are unavailable because WFM judge outcomes are not persisted locally. AI usage cost may be present in the provider ledger; it is not a quality result.</p>`;
-  const categorySelect=$('judge-category-filter'),selected=categorySelect.value;
   const allCategories=[...new Set(Object.values(guards).flatMap(g=>Object.keys((g.statistics||{}).failure_categories||{})))].sort();
   categorySelect.innerHTML='<option value="">All categories</option>'+allCategories.map(x=>`<option value="${esc(x)}">${esc(x)}</option>`).join('');
   categorySelect.value=allCategories.includes(selected)?selected:'';
   $('judge-verdict-trends').innerHTML=table(['Day','Guard','Verdict','Analyzer model','Analyzer prompt / version','Judge model','Evaluations'],(d.verdict_trends||[]).map(x=>`<tr><td>${new Date(x.day).toLocaleDateString()}</td><td>${esc(x.guard_type)}</td><td>${pill(x.verdict)}</td><td class="mono">${esc(x.analyzer_model||'N/A')}</td><td class="mono">${esc(x.analyzer_prompt_version||'N/A')} / ${esc(x.analyzer_version||'N/A')}</td><td class="mono">${esc(x.judge_model||'N/A')}</td><td class="num">${num(x.count)}</td></tr>`));
   const rows=d.disagreements||[];
-  $('judge-disagreements').innerHTML=rows.length?`<div class="table-wrap"><table class="table"><thead><tr><th>Timestamp</th><th>Guard</th><th>Assessment ID</th><th>Analyzer decision</th><th>Judge verdict</th><th>Failure categories</th><th>LangSmith</th></tr></thead><tbody>${rows.map(x=>`<tr><td>${esc(fmt(x.timestamp))}</td><td>${esc(x.guard_type)}</td><td class="mono">${esc(x.assessment_id)}</td><td>${esc(x.analyzer_decision)}</td><td>${pill(x.verdict)}</td><td>${(x.failure_categories||[]).map(y=>esc(y)).join(', ')||'—'}</td><td>${x.langsmith_url?`<a href="${esc(x.langsmith_url)}" target="_blank" rel="noopener noreferrer">Open trace</a>`:'—'}</td></tr>`).join('')}</tbody></table></div>`:'<p class="empty ok">No incorrect or uncertain judge verdicts match these filters.</p>';
+  $('judge-disagreements').innerHTML=rows.length?`<div class="table-wrap"><table class="table"><thead><tr><th>Timestamp</th><th>Guard</th><th>Assessment ID</th><th>Analyzer decision</th><th>Judge verdict</th><th>Failure categories</th><th>LangSmith</th></tr></thead><tbody>${rows.map(x=>`<tr class="clickable" data-judge-evaluation-id="${esc(x.evaluation_id)}"><td>${esc(fmt(x.timestamp))}</td><td>${esc(x.guard_type)}</td><td class="mono">${esc(x.assessment_id)}</td><td>${esc(x.analyzer_decision)}</td><td>${pill(x.verdict)}</td><td>${(x.failure_categories||[]).map(y=>esc(y)).join(', ')||'—'}</td><td>${x.langsmith_url?`<a href="${esc(x.langsmith_url)}" target="_blank" rel="noopener noreferrer">Open trace</a>`:'—'}</td></tr>`).join('')}</tbody></table></div>`:'<p class="empty ok">No incorrect or uncertain judge verdicts match these filters.</p>';
 }
 function agoDuration(seconds){if(seconds===null||seconds===undefined)return'N/A';if(seconds<60)return Math.round(seconds)+'s';if(seconds<3600)return Math.round(seconds/60)+'m';if(seconds<86400)return Math.round(seconds/3600)+'h';return Math.round(seconds/86400)+'d'}
 function renderNotifications(n){
@@ -646,6 +772,20 @@ function renderErrors(d){
 
 // -- interactions ------------------------------------------------------------
 document.addEventListener('click',e=>{
+  const judgeFilter=e.target.closest('[data-judge-filter]');
+  if(judgeFilter){loadJudgeEvaluations(JSON.parse(decodeURIComponent(judgeFilter.dataset.judgeFilter)));return}
+  const moreEvaluations=e.target.closest('#judge-evaluation-more');
+  if(moreEvaluations){loadJudgeEvaluations(state.judgeEvaluationFilters||{},true);return}
+  const closeEvaluations=e.target.closest('#judge-evaluation-close');
+  if(closeEvaluations){$('judge-evaluation-browser').hidden=true;return}
+  const closeInvestigation=e.target.closest('[data-close-judge-investigation]');
+  if(closeInvestigation){$('judge-investigation').hidden=true;$('judge-investigation-body').innerHTML='';return}
+  const evaluation=e.target.closest('[data-judge-evaluation-id]');
+  if(evaluation){openJudgeInvestigation(evaluation.dataset.judgeEvaluationId);return}
+  const humanVerdict=e.target.closest('[data-human-verdict]');
+  if(humanVerdict){submitHumanJudgeReview(humanVerdict.dataset.evaluationId,humanVerdict.dataset.humanVerdict);return}
+  const copy=e.target.closest('[data-copy-target]');
+  if(copy){const source=$(copy.dataset.copyTarget);if(source&&navigator.clipboard)navigator.clipboard.writeText(source.textContent).then(()=>{copy.textContent='Copied'}).catch(()=>{copy.textContent='Copy unavailable'});return}
   const th=e.target.closest('#users th[data-k]');
   if(th){const key=th.dataset.k;state.sortUsers={key,dir:state.sortUsers.key===key?-state.sortUsers.dir:1};renderUsers({available:true,users:state.users,notes:''});return}
   const issue=e.target.closest('.issue[data-user],.issue[data-worker],#pairing-issue');
