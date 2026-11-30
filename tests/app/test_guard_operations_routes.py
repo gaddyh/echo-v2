@@ -362,6 +362,20 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
         !detail.includes('2026-11-30T00:00:00Z')) {
       throw new Error('persisted investigation comparison/context did not render');
     }
+    let requested = '';
+    let scrolled = false;
+    document.getElementById('judge-evaluation-browser').scrollIntoView = () => {scrolled = true};
+    globalThis.fetch = async url => {
+      requested = String(url);
+      return {ok: true, json: async () => ({items: [], next_cursor: null})};
+    };
+    (async () => {
+      await loadJudgeEvaluations({guard_type: 'security', verdict: 'incorrect'});
+      if (!requested.includes('verdict=incorrect') || !scrolled ||
+          elements.get('judge-evaluation-browser').hidden) {
+        throw new Error('filtered evaluation results did not open or scroll into view');
+      }
+    })().catch(error => {console.error(error); process.exitCode = 1});
     """
     result = subprocess.run(
         [node, "-"],
