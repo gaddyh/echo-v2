@@ -12,6 +12,10 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 
 from echo_v2.app.guard_admin_dashboard_page import ADMIN_DASHBOARD_PAGE
 from echo_v2.app.guard_operations_page import GUARD_ACTIVITY_PAGE
+from echo_v2.services.guard_judges_service import (
+    GUARD_JUDGE_PERIODS,
+    GuardJudgesService,
+)
 from echo_v2.services.guard_simple_telemetry_service import GuardSimpleTelemetryService
 from echo_v2.services.ops_center_service import (
     DEFAULT_PERIOD,
@@ -45,6 +49,7 @@ def build_guard_operations_router(
     ops_center_service: OpsCenterService | None = None,
     ops_health_rules: OpsHealthRules | None = None,
     ops_error_view: OpsErrorView | None = None,
+    guard_judges_service: GuardJudgesService | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -109,6 +114,31 @@ def build_guard_operations_router(
             content=jsonable_encoder(snapshot),
             headers=_headers(),
         )
+
+    @router.get("/api/debug/guard/admin/judges")
+    async def admin_guard_judges(
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+        period: str = Query(default="24h"),
+        guard_type: str | None = Query(default=None),
+        verdict: str | None = Query(default=None),
+        failure_category: str | None = Query(default=None),
+    ) -> JSONResponse:
+        await _require_admin(wls)
+        if guard_judges_service is None:
+            raise HTTPException(status_code=503, detail="Guard judges unavailable")
+        if period not in GUARD_JUDGE_PERIODS:
+            raise HTTPException(status_code=422, detail="invalid time range")
+        if guard_type not in (None, "security", "exposure"):
+            raise HTTPException(status_code=422, detail="invalid guard type")
+        if verdict not in (None, "incorrect", "uncertain"):
+            raise HTTPException(status_code=422, detail="invalid judge verdict")
+        snapshot = await guard_judges_service.snapshot(
+            period=period,
+            guard_type=guard_type,
+            verdict=verdict,
+            failure_category=failure_category,
+        )
+        return JSONResponse(content=jsonable_encoder(snapshot), headers=_headers())
 
     @router.get("/api/debug/guard/admin/users/{user_id}")
     async def admin_user_detail(

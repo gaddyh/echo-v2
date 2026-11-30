@@ -71,6 +71,10 @@ from echo_v2.services.chat_analysis_worker import (
     ChatAnalysisWorker,
 )
 from echo_v2.services.chat_ingestion import ChatIngestionService
+from echo_v2.services.guard_judges_service import (
+    GuardJudgeRuntimeConfig,
+    GuardJudgesService,
+)
 from echo_v2.services.scheduler import Scheduler
 from echo_v2.services.scheduling import SchedulingService
 from echo_v2.services.scheduling_flow import SchedulingFlowService
@@ -693,8 +697,28 @@ def create_app() -> FastAPI:
     security_judge: Any | None = None
     exposure_judge: Any | None = None
     google_judge_client: Any | None = None
+    judge_provider = os.environ.get("GUARD_JUDGE_PROVIDER", "openai").lower()
+    security_judge_model = (
+        os.environ.get("GUARD_SECURITY_JUDGE_MODEL", "gpt-5.4").strip() or "gpt-5.4"
+    )
+    exposure_judge_model = (
+        os.environ.get("GUARD_EXPOSURE_JUDGE_MODEL", "gpt-5.4").strip() or "gpt-5.4"
+    )
+    security_reasoning_effort = os.environ.get(
+        "GUARD_SECURITY_JUDGE_REASONING_EFFORT", "medium"
+    )
+    exposure_reasoning_effort = os.environ.get(
+        "GUARD_EXPOSURE_JUDGE_REASONING_EFFORT", "medium"
+    )
     judge_retries = _guard_judge_int("GUARD_JUDGE_MAX_RETRIES", 1, maximum=3)
     judge_timeout = _guard_judge_timeout()
+    security_judge_sample_rate = _guard_judge_rate(
+        "GUARD_SECURITY_JUDGE_SAMPLE_RATE", 1.0
+    )
+    exposure_judge_sample_rate = _guard_judge_rate(
+        "GUARD_EXPOSURE_JUDGE_SAMPLE_RATE", 1.0
+    )
+    judge_daily_cost_limit = _guard_judge_daily_limit()
     configured_lease = _guard_judge_int(
         "GUARD_JUDGE_JOB_LEASE_SECONDS", 300, maximum=3600
     )
@@ -713,7 +737,6 @@ def create_app() -> FastAPI:
     if security_judge_enabled or exposure_judge_enabled:
         from echo_v2.services.guard_judge import GuardJudge
 
-        judge_provider = os.environ.get("GUARD_JUDGE_PROVIDER", "openai").lower()
         judge_client: Any | None = (
             openai_client
             if judge_provider == "openai" and os.environ.get("OPENAI_API_KEY")
@@ -739,18 +762,23 @@ def create_app() -> FastAPI:
         else:
 
             def _make_guard_judge(
-                *,
-                guard_type: Literal["security", "exposure"],
-                model_env: str,
-                reasoning_env: str,
+                *, guard_type: Literal["security", "exposure"]
             ) -> Any | None:
                 try:
                     return GuardJudge(
                         guard_type=guard_type,
                         client=judge_client,
                         provider=judge_provider,
-                        model=os.environ.get(model_env, "gpt-5.4").strip() or "gpt-5.4",
-                        reasoning_effort=os.environ.get(reasoning_env, "medium"),
+                        model=(
+                            security_judge_model
+                            if guard_type == "security"
+                            else exposure_judge_model
+                        ),
+                        reasoning_effort=(
+                            security_reasoning_effort
+                            if guard_type == "security"
+                            else exposure_reasoning_effort
+                        ),
                         recorder=ai_usage_recorder,
                         max_retries=judge_retries,
                         timeout_seconds=judge_timeout,
@@ -762,17 +790,9 @@ def create_app() -> FastAPI:
                     return None
 
             if security_judge_enabled:
-                security_judge = _make_guard_judge(
-                    guard_type="security",
-                    model_env="GUARD_SECURITY_JUDGE_MODEL",
-                    reasoning_env="GUARD_SECURITY_JUDGE_REASONING_EFFORT",
-                )
+                security_judge = _make_guard_judge(guard_type="security")
             if exposure_judge_enabled:
-                exposure_judge = _make_guard_judge(
-                    guard_type="exposure",
-                    model_env="GUARD_EXPOSURE_JUDGE_MODEL",
-                    reasoning_env="GUARD_EXPOSURE_JUDGE_REASONING_EFFORT",
-                )
+                exposure_judge = _make_guard_judge(guard_type="exposure")
 
     simple_processor = GuardSimpleProcessor(
         message_repo=repos.messages,
@@ -804,12 +824,8 @@ def create_app() -> FastAPI:
         pipeline_events=repos.pipeline_events,
         security_judge=security_judge,
         exposure_judge=exposure_judge,
-        security_judge_sample_rate=_guard_judge_rate(
-            "GUARD_SECURITY_JUDGE_SAMPLE_RATE", 1.0
-        ),
-        exposure_judge_sample_rate=_guard_judge_rate(
-            "GUARD_EXPOSURE_JUDGE_SAMPLE_RATE", 1.0
-        ),
+        security_judge_sample_rate=security_judge_sample_rate,
+        exposure_judge_sample_rate=exposure_judge_sample_rate,
         random_audit_sample_rate=_guard_judge_rate(
             "GUARD_JUDGE_RANDOM_AUDIT_SAMPLE_RATE", 0.05
         ),
@@ -820,7 +836,7 @@ def create_app() -> FastAPI:
         random_audit_queue_id=os.environ.get("GUARD_JUDGE_RANDOM_AUDIT_QUEUE_ID", ""),
         langsmith_project_id=os.environ.get("LANGSMITH_PROJECT_ID", ""),
         judge_evaluations=repos.guard_judge_evaluations,
-        daily_cost_limit_usd=_guard_judge_daily_limit(),
+        daily_cost_limit_usd=judge_daily_cost_limit,
         judge_job_lease_seconds=judge_lease_seconds,
         judge_retention_days=judge_retention_days,
     )
@@ -1285,6 +1301,34 @@ def create_app() -> FastAPI:
         session_factory=repos.session_factory,
         settings=ops_center_settings,
     )
+    guard_judges_service = GuardJudgesService(
+        session_factory=repos.session_factory,
+        security=GuardJudgeRuntimeConfig(
+            enabled=security_judge is not None,
+            sampling_rate=security_judge_sample_rate,
+            provider=judge_provider,
+            model=security_judge_model,
+            reasoning_effort=security_reasoning_effort,
+            timeout_seconds=judge_timeout,
+            max_retries=judge_retries,
+            snapshot_retention_days=judge_retention_days,
+        ),
+        exposure=GuardJudgeRuntimeConfig(
+            enabled=exposure_judge is not None,
+            sampling_rate=exposure_judge_sample_rate,
+            provider=judge_provider,
+            model=exposure_judge_model,
+            reasoning_effort=exposure_reasoning_effort,
+            timeout_seconds=judge_timeout,
+            max_retries=judge_retries,
+            snapshot_retention_days=judge_retention_days,
+        ),
+        daily_cost_limit_usd=judge_daily_cost_limit,
+        langsmith_workspace_id=os.environ.get(
+            "LANGSMITH_WORKSPACE_ID", os.environ.get("LANGSMITH_TENANT_ID", "")
+        ),
+        langsmith_project_id=os.environ.get("LANGSMITH_PROJECT_ID", ""),
+    )
     ops_health_rules = OpsHealthRules(ops_center_settings)
     ops_error_view = OpsErrorView(
         session_factory=repos.session_factory,
@@ -1302,6 +1346,7 @@ def create_app() -> FastAPI:
         ops_center_service=ops_center_service,
         ops_health_rules=ops_health_rules,
         ops_error_view=ops_error_view,
+        guard_judges_service=guard_judges_service,
     )
     guard_demo_router = build_guard_demo_router(live_compare=guard_live_compare)
 
