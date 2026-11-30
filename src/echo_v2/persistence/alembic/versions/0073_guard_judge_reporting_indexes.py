@@ -1,6 +1,6 @@
 """Add time-window indexes for Guard Judge Operations Center aggregates.
 
-Revision ID: 0073_guard_judge_reporting_indexes
+Revision ID: 0073_guard_judge_report_idx
 Revises: 0072_guard_judge_evaluations
 """
 
@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from alembic import op
 
-revision = "0073_guard_judge_reporting_indexes"
+revision = "0073_guard_judge_report_idx"
 down_revision = "0072_guard_judge_evaluations"
 branch_labels = None
 depends_on = None

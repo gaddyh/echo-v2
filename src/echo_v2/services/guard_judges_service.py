@@ -259,7 +259,8 @@ class GuardJudgesService:
             """
             WITH latest AS (
                 SELECT DISTINCT ON (guard_type, assessment_id)
-                    updated_at, guard_type, assessment_id, judge_result, judge_run_id
+                    created_at, updated_at, guard_type, assessment_id,
+                    judge_result, judge_run_id
                 FROM guard_judge_evaluations
                 WHERE created_at >= :since AND judge_result IS NOT NULL
                 ORDER BY guard_type, assessment_id, created_at DESC
@@ -283,9 +284,9 @@ class GuardJudgesService:
                 ON j.guard_type = 'exposure' AND j.assessment_id = e.id
             WHERE j.created_at >= :since
                 AND j.judge_result->>'verdict' IN ('incorrect', 'uncertain')
-                AND (:guard_type IS NULL OR j.guard_type = :guard_type)
-                AND (:verdict IS NULL OR j.judge_result->>'verdict' = :verdict)
-                AND (:failure_category IS NULL OR
+                AND (CAST(:guard_type AS text) IS NULL OR j.guard_type = :guard_type)
+                AND (CAST(:verdict AS text) IS NULL OR j.judge_result->>'verdict' = :verdict)
+                AND (CAST(:failure_category AS text) IS NULL OR
                     j.judge_result->'failure_categories' ? :failure_category)
             ORDER BY j.created_at DESC
             LIMIT 100
