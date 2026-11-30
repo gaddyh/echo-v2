@@ -89,10 +89,12 @@ class OpsCenterService:
         session_factory: async_sessionmaker[AsyncSession],
         settings: OpsCenterSettings | None = None,
         clock: Callable[[], datetime] | None = None,
+        ai_runtime_config: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._settings = settings or OpsCenterSettings()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._ai_runtime_config = ai_runtime_config or {}
         self._cache: dict[str, dict[str, Any]] = {}
         self._cache_at: dict[str, datetime] = {}
         self._cache_lock = asyncio.Lock()
@@ -160,6 +162,86 @@ class OpsCenterService:
                 ),
             }
 
+    async def ai_execution_history(
+        self,
+        *,
+        period: str = DEFAULT_PERIOD,
+        component: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        status: str | None = None,
+        error_type: str | None = None,
+        limit: int = 50,
+        before_created_at: datetime | None = None,
+        before_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return a bounded, privacy-safe page of recorded provider attempts."""
+        now = self._clock()
+        since = now - timedelta(
+            seconds=PERIOD_SECONDS.get(period, PERIOD_SECONDS[DEFAULT_PERIOD])
+        )
+        limit = min(max(limit, 1), 100)
+        async with self._session_factory() as session:
+            rows = await self._rows(
+                session,
+                """
+                SELECT invocation_id::text AS execution_id, created_at,
+                       operation AS component, provider, model, status,
+                       duration_ms, prompt_tokens, completion_tokens,
+                       cached_tokens, total_tokens, estimated_cost_usd,
+                       cost_source, price_version, error_type
+                  FROM ai_usage_events
+                 WHERE created_at >= :since
+                   AND (CAST(:component AS text) IS NULL OR operation = :component)
+                   AND (CAST(:provider AS text) IS NULL OR provider = :provider)
+                   AND (CAST(:model AS text) IS NULL OR model = :model)
+                   AND (CAST(:status AS text) IS NULL OR status = :status)
+                   AND (CAST(:error_type AS text) IS NULL OR error_type = :error_type)
+                   AND (CAST(:before_created_at AS timestamptz) IS NULL
+                        OR (created_at, invocation_id) <
+                           (:before_created_at, CAST(:before_id AS uuid)))
+                 ORDER BY created_at DESC, invocation_id DESC
+                 LIMIT :limit
+                """,
+                {
+                    "since": since,
+                    "component": component,
+                    "provider": provider,
+                    "model": model,
+                    "status": status,
+                    "error_type": error_type,
+                    "before_created_at": before_created_at,
+                    "before_id": before_id,
+                    "limit": limit + 1,
+                },
+            )
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        for row in rows:
+            row["created_at"] = row["created_at"].isoformat()
+            if row["estimated_cost_usd"] is not None:
+                row["estimated_cost_usd"] = float(row["estimated_cost_usd"])
+        next_cursor = None
+        if has_more and rows:
+            last = rows[-1]
+            next_cursor = {
+                "created_at": last["created_at"],
+                "id": last["execution_id"],
+            }
+        return {
+            "available": True,
+            "period": period if period in PERIOD_SECONDS else DEFAULT_PERIOD,
+            "items": rows,
+            "next_cursor": next_cursor,
+            "unavailable_fields": [
+                "assessment decision and ID: no invocation-to-assessment link",
+                "prompt version: not linked to the billable invocation",
+                "judge verdict: not joined to the billable invocation",
+                "failure details: raw provider error text is withheld",
+                "LangSmith link: no local trace link is persisted for provider attempts",
+            ],
+        }
+
     # -- snapshot assembly ------------------------------------------------------
 
     async def _build_snapshot(
@@ -226,6 +308,7 @@ class OpsCenterService:
                     self._settings.baileys_message_max_attempts
                 ),
             },
+            "ai_runtime_config": self._ai_runtime_config,
             "sections": sections,
         }
 
@@ -1539,7 +1622,9 @@ class OpsCenterService:
                 "enrichment latency (no separate stage timing — N/A). "
                 "WahaMediaDownloadError / WahaMediaDecryptError / "
                 "WahaMediaUnavailableError classify retrieval vs "
-                "decryption; older events only show WahaMediaError."
+                "decryption; older events only show WahaMediaError. HTTP "
+                "status codes, cache-hit counters, explicit media expiry, and "
+                "retrieval-vs-AI substage latency are not persisted."
             ),
         }
 
@@ -1580,10 +1665,10 @@ class OpsCenterService:
         security_versions = await self._rows(
             session,
             """
-            SELECT model, analyzer_version, count(*) AS count
+            SELECT model, prompt_version, analyzer_version, count(*) AS count
               FROM guard_simple_assessments
              WHERE created_at >= :since
-             GROUP BY model, analyzer_version
+             GROUP BY model, prompt_version, analyzer_version
             """,
             {"since": since},
         )
@@ -1612,19 +1697,120 @@ class OpsCenterService:
             """,
             {"since": since},
         )
+        security_roles = await self._rows(
+            session,
+            """
+            SELECT child_role, count(*) AS count
+              FROM guard_simple_assessments
+             WHERE created_at >= :since
+             GROUP BY child_role
+             ORDER BY count DESC
+            """,
+            {"since": since},
+        )
+        exposure_versions = await self._rows(
+            session,
+            """
+            SELECT model, prompt_version, analyzer_version, count(*) AS count
+              FROM guard_exposure_assessments
+             WHERE created_at >= :since
+             GROUP BY model, prompt_version, analyzer_version
+             ORDER BY count DESC
+            """,
+            {"since": since},
+        )
+        decision_trends = await self._rows(
+            session,
+            """
+            SELECT date_trunc('day', created_at) AS day, 'security' AS analyzer,
+                   CASE parent_should_know WHEN true THEN 'true'
+                       WHEN false THEN 'false' ELSE 'null' END AS decision,
+                   model, prompt_version, analyzer_version, count(*) AS count
+              FROM guard_simple_assessments
+             WHERE created_at >= :since
+             GROUP BY 1, 3, model, prompt_version, analyzer_version
+            UNION ALL
+            SELECT date_trunc('day', created_at) AS day, 'exposure' AS analyzer,
+                   CASE significant_exposure WHEN true THEN 'true'
+                       WHEN false THEN 'false' ELSE 'null' END AS decision,
+                   model, prompt_version, analyzer_version, count(*) AS count
+              FROM guard_exposure_assessments
+             WHERE created_at >= :since
+             GROUP BY 1, 3, model, prompt_version, analyzer_version
+            UNION ALL
+            SELECT date_trunc('day', created_at) AS day, 'wfm' AS analyzer,
+                   decision, model, prompt_version, analyzer_version,
+                   count(*) AS count
+              FROM waiting_for_me_results
+             WHERE created_at >= :since
+             GROUP BY 1, decision, model, prompt_version, analyzer_version
+             ORDER BY day, analyzer, decision
+            """,
+            {"since": since},
+        )
+        wfm = await self._one(
+            session,
+            """
+            SELECT count(*) AS committed,
+                   count(*) FILTER (WHERE decision = 'waiting_for_me') AS waiting_for_me,
+                   count(*) FILTER (WHERE decision = 'not_waiting_for_me') AS not_waiting_for_me,
+                   count(*) FILTER (WHERE decision = 'uncertain') AS uncertain,
+                   count(DISTINCT user_id) AS monitored_users
+              FROM waiting_for_me_results
+             WHERE created_at >= :since
+            """,
+            {"since": since},
+        )
+        wfm_versions = await self._rows(
+            session,
+            """
+            SELECT model, prompt_version, analyzer_version, count(*) AS count
+              FROM waiting_for_me_results
+             WHERE created_at >= :since
+             GROUP BY model, prompt_version, analyzer_version
+             ORDER BY count DESC
+            """,
+            {"since": since},
+        )
         ai_attempts = await self._rows(
             session,
             """
             SELECT operation, status, count(*) AS count,
+                   sum(prompt_tokens) AS prompt_tokens,
+                   sum(completion_tokens) AS completion_tokens,
+                   sum(cached_tokens) AS cached_tokens,
+                   sum(total_tokens) AS total_tokens,
+                   sum(estimated_cost_usd) AS estimated_cost_usd,
                    percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms)
                        AS latency_p50_ms,
                    percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)
                        AS latency_p95_ms
               FROM ai_usage_events
              WHERE operation IN ('guard_security', 'guard_exposure',
-                                 'guard_incident_match')
+                                 'guard_incident_match', 'wfm_analyzer')
                AND created_at >= :since
              GROUP BY operation, status
+            """,
+            {"since": since},
+        )
+        ai_execution_metrics = await self._rows(
+            session,
+            """
+            SELECT operation, count(*) AS invocations,
+                   count(estimated_cost_usd) AS priced_invocations,
+                   count(*) FILTER (WHERE status = 'success') AS successful,
+                   count(*) FILTER (WHERE status = 'error') AS failed,
+                   sum(prompt_tokens) AS prompt_tokens,
+                   sum(completion_tokens) AS completion_tokens,
+                   sum(cached_tokens) AS cached_tokens,
+                   sum(estimated_cost_usd) AS estimated_cost_usd,
+                   avg(duration_ms) AS average_latency_ms,
+                   percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)
+                       AS p95_latency_ms
+              FROM ai_usage_events
+             WHERE operation IN ('guard_security', 'guard_exposure', 'wfm_analyzer')
+               AND created_at >= :since
+             GROUP BY operation
             """,
             {"since": since},
         )
@@ -1633,6 +1819,17 @@ class OpsCenterService:
             """
             SELECT event_name, metadata->>'analyzer' AS analyzer, status,
                    count(*) AS count,
+                   count(*) FILTER (
+                       WHERE metadata->>'empty_context' = 'true'
+                   ) AS empty_context_count,
+                   count(*) FILTER (
+                       WHERE metadata->>'llm_skipped' = 'true'
+                   ) AS skipped_llm_count,
+                   count(*) FILTER (WHERE metadata ? 'llm_skipped')
+                       AS llm_skip_samples,
+                   avg(CASE WHEN metadata->>'input_message_count' ~ '^[0-9]+$'
+                       THEN (metadata->>'input_message_count')::numeric END)
+                       AS average_context_messages,
                    percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms)
                        AS latency_p50_ms,
                    percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)
@@ -1685,7 +1882,13 @@ class OpsCenterService:
             "security_versions": security_versions,
             "exposure": exposure,
             "exposure_categories": exposure_categories,
+            "security_roles": security_roles,
+            "exposure_versions": exposure_versions,
+            "decision_trends": decision_trends,
+            "wfm": wfm,
+            "wfm_versions": wfm_versions,
             "ai_call_attempts": ai_attempts,
+            "ai_execution_metrics": ai_execution_metrics,
             "analysis_events": analysis_events,
             "scheduled": scheduled,
             "legacy_attempts": legacy_attempts,
@@ -1793,6 +1996,21 @@ class OpsCenterService:
             """,
             {"since": since},
         )
+        incidents_by_type = await self._rows(
+            session,
+            """
+            SELECT alert_type, count(*) AS created,
+                   count(*) FILTER (WHERE closed_at IS NULL) AS open,
+                   count(*) FILTER (WHERE related_incident_id IS NOT NULL)
+                       AS recurrences,
+                   count(*) FILTER (WHERE notification_version > 1)
+                       AS re_notified
+              FROM alerted_incidents
+             WHERE created_at >= :since
+             GROUP BY alert_type
+            """,
+            {"since": since},
+        )
 
         def _status_count(rows: list[dict[str, Any]], status: str) -> int:
             return sum(row["count"] for row in rows if row["status"] == status)
@@ -1805,6 +2023,7 @@ class OpsCenterService:
             "legacy_alert_evaluations": alert_evaluations,
             "legacy_alerts": alerts,
             "incidents": incidents,
+            "incidents_by_type": incidents_by_type,
             "summary": {
                 "sent": _status_count(security_outcomes, "sent")
                 + _status_count(exposure_outcomes, "sent"),
@@ -1962,14 +2181,22 @@ class OpsCenterService:
         overview = await self._one(
             session,
             """
-            SELECT coalesce(sum(estimated_cost_usd), 0) AS total_cost_usd,
+            SELECT sum(estimated_cost_usd) AS total_cost_usd,
                    count(*) AS calls,
                    count(*) FILTER (WHERE status = 'success') AS successful_calls,
                    count(*) FILTER (WHERE status = 'error') AS failed_calls,
+                   count(estimated_cost_usd) AS priced_calls,
+                   count(*) FILTER (WHERE cost_source = 'unknown') AS unknown_cost_calls,
                    coalesce(sum(prompt_tokens), 0) AS prompt_tokens,
                    coalesce(sum(completion_tokens), 0) AS completion_tokens,
                    coalesce(sum(cached_tokens), 0) AS cached_tokens,
+                   CASE WHEN count(*) FILTER (
+                       WHERE usage_details->>'reasoning_tokens' ~ '^[0-9]+$'
+                   ) > 0 THEN sum(CASE WHEN usage_details->>'reasoning_tokens'
+                       ~ '^[0-9]+$' THEN (usage_details->>'reasoning_tokens')::bigint
+                       ELSE 0 END) END AS reasoning_tokens,
                    count(DISTINCT logical_ref) AS logical_operations,
+                   avg(duration_ms) AS latency_avg_ms,
                    percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms)
                        AS latency_p50_ms,
                    percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)
@@ -1983,7 +2210,7 @@ class OpsCenterService:
             session,
             """
             SELECT provider, count(*) AS calls,
-                   coalesce(sum(estimated_cost_usd), 0) AS cost_usd,
+                   sum(estimated_cost_usd) AS cost_usd,
                    coalesce(sum(total_tokens), 0) AS total_tokens
               FROM ai_usage_events
              WHERE created_at >= :since
@@ -1995,7 +2222,7 @@ class OpsCenterService:
             session,
             """
             SELECT operation, count(*) AS calls,
-                   coalesce(sum(estimated_cost_usd), 0) AS cost_usd
+                   sum(estimated_cost_usd) AS cost_usd
               FROM ai_usage_events
              WHERE created_at >= :since
              GROUP BY operation
@@ -2006,15 +2233,27 @@ class OpsCenterService:
         by_model = await self._rows(
             session,
             """
-            SELECT model, count(*) AS calls,
-                   coalesce(sum(estimated_cost_usd), 0) AS cost_usd,
+            SELECT provider, model, price_version, count(*) AS calls,
+                   sum(estimated_cost_usd) AS cost_usd,
                    coalesce(sum(prompt_tokens), 0) AS prompt_tokens,
                    coalesce(sum(completion_tokens), 0) AS completion_tokens,
                    coalesce(sum(cached_tokens), 0) AS cached_tokens
               FROM ai_usage_events
              WHERE created_at >= :since
-             GROUP BY model
+             GROUP BY provider, model, price_version
              ORDER BY cost_usd DESC
+            """,
+            {"since": since},
+        )
+        by_cost_source = await self._rows(
+            session,
+            """
+            SELECT cost_source, count(*) AS calls,
+                   sum(estimated_cost_usd) AS cost_usd
+              FROM ai_usage_events
+             WHERE created_at >= :since
+             GROUP BY cost_source
+             ORDER BY cost_usd DESC NULLS LAST
             """,
             {"since": since},
         )
@@ -2035,14 +2274,26 @@ class OpsCenterService:
             session,
             """
             SELECT date_trunc('day', created_at) AS day, count(*) AS calls,
-                   coalesce(sum(estimated_cost_usd), 0) AS cost_usd,
-                   coalesce(sum(total_tokens), 0) AS total_tokens
+                   sum(estimated_cost_usd) AS cost_usd,
+                   sum(total_tokens) AS total_tokens
               FROM ai_usage_events
              WHERE created_at >= :since
              GROUP BY 1
              ORDER BY 1
             """,
             {"since": since},
+        )
+        run_rate = await self._one(
+            session,
+            """
+            SELECT sum(estimated_cost_usd) AS cost_usd,
+                   count(*) AS calls,
+                   count(estimated_cost_usd) AS priced_calls,
+                   count(DISTINCT date_trunc('day', created_at)) AS active_days
+              FROM ai_usage_events
+             WHERE created_at >= :since
+            """,
+            {"since": now - timedelta(days=7)},
         )
         committed = (
             await session.execute(
@@ -2062,20 +2313,65 @@ class OpsCenterService:
                 text("SELECT count(DISTINCT user_id) FROM whatsapp_connections")
             )
         ).scalar() or 0
-        total_cost = float(overview["total_cost_usd"] or 0)
+        active_ai_users = (
+            await session.execute(
+                text(
+                    "SELECT count(DISTINCT child_user_id) FROM ai_usage_events "
+                    "WHERE created_at >= :since AND child_user_id IS NOT NULL"
+                ),
+                {"since": since},
+            )
+        ).scalar() or 0
+        total_cost = (
+            float(overview["total_cost_usd"])
+            if overview["total_cost_usd"] is not None
+            else None
+        )
         return {
             "available": True,
             "overview": overview,
             "by_provider": by_provider,
             "by_operation": by_operation,
             "by_model": by_model,
+            "by_cost_source": by_cost_source,
             "by_child": by_child,
             "daily": daily,
+            "monitored_users": int(monitored),
+            "active_ai_users": int(active_ai_users),
             "cost_per_monitored_user_usd": (
-                round(total_cost / monitored, 6) if monitored else None
+                round(total_cost / monitored, 6)
+                if total_cost is not None and monitored
+                else None
             ),
+            "cost_per_active_ai_user_usd": (
+                round(total_cost / active_ai_users, 6)
+                if total_cost is not None and active_ai_users
+                else None
+            ),
+            "cost_per_execution_usd": (
+                round(total_cost / int(overview["calls"]), 6)
+                if total_cost is not None
+                and overview.get("calls")
+                and overview.get("priced_calls") == overview.get("calls")
+                else None
+            ),
+            "cost_per_priced_execution_usd": (
+                round(total_cost / int(overview["priced_calls"]), 6)
+                if total_cost is not None and overview.get("priced_calls")
+                else None
+            ),
+            "monthly_run_rate_usd": (
+                round(float(run_rate["cost_usd"]) / 7 * 30, 6)
+                if run_rate["cost_usd"] is not None
+                and run_rate["active_days"] >= 3
+                and run_rate["priced_calls"] == run_rate["calls"]
+                else None
+            ),
+            "monthly_run_rate_observed_days": int(run_rate["active_days"] or 0),
             "cost_per_committed_analysis_usd": (
-                round(total_cost / committed, 6) if committed else None
+                round(total_cost / committed, 6)
+                if total_cost is not None and committed
+                else None
             ),
             "notes": (
                 "estimated_cost_usd is list-price exposure from the "
@@ -2084,7 +2380,7 @@ class OpsCenterService:
                 "approximated by calls - logical_operations (logical_ref "
                 "groups related attempts; best-effort). Model latency "
                 "requires call sites passing duration_ms; older rows have "
-                "no sample (N/A). Infrastructure/VM costs are not in Echo."
+                "no sample (N/A). Cost per monitored user uses current connection count; active AI users are distinct attributed child IDs in-window, while total cost includes unattributed operations. Infrastructure/VM costs are not in Echo."
             ),
         }
 

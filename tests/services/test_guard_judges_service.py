@@ -37,6 +37,8 @@ class _Session:
             key = "eligible"
         elif "evaluated_count" in sql:
             key = "evaluations"
+        elif "judge_model, analyzer_model" in sql:
+            key = "verdict_trends"
         elif "AS failure(category)" in sql:
             key = "categories"
         elif "pending_jobs" in sql:
@@ -115,6 +117,14 @@ async def test_snapshot_aggregates_verdicts_operations_and_budget_separately() -
                     "estimated_cost_usd": 0.012,
                 }
             ],
+            "verdict_trends": [
+                {
+                    "day": datetime(2026, 11, 30, tzinfo=timezone.utc),
+                    "guard_type": "security",
+                    "verdict": "incorrect",
+                    "count": 1,
+                }
+            ],
             "categories": [
                 {
                     "guard_type": "security",
@@ -174,6 +184,10 @@ async def test_snapshot_aggregates_verdicts_operations_and_budget_separately() -
     assert security["operations"]["execution_failures"] == 1
     assert security["operations"]["langsmith_delivery_failures"] == 1
     assert security["operations"]["langsmith_retries"] == 2
+    assert result["verdict_trends"][0]["verdict"] == "incorrect"
+    assert result["verdict_trends"][0]["count"] == 1
+    assert all("explanation" not in row for row in result["disagreements"])
+    assert all("expected_correction" not in row for row in result["disagreements"])
     assert result["daily_budget_utilization"] == {
         "reserved_usd": 1.0,
         "limit_usd": 10.0,
@@ -184,6 +198,8 @@ async def test_snapshot_aggregates_verdicts_operations_and_budget_separately() -
     queries = service._session_factory.session.queries
     assert all("serialized_input" not in query for query in queries)
     assert all("analyzer_output" not in query for query in queries)
+    assert all("explanation" not in query for query in queries)
+    assert all("expected_correction" not in query for query in queries)
 
 
 async def test_empty_disabled_snapshot_has_no_fabricated_accuracy_or_langsmith_link() -> (

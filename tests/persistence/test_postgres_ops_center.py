@@ -610,20 +610,75 @@ async def test_snapshot_media_guard_notifications_management_costs(
     await _exec(
         session_factory,
         """
-        INSERT INTO ai_usage_events (invocation_id, provider, operation,
-            model, usage_type, prompt_tokens, completion_tokens, total_tokens,
-            estimated_cost_usd, cost_source, status, duration_ms, created_at)
-        VALUES (gen_random_uuid(), 'openai', 'guard_security',
+        INSERT INTO waiting_for_me_results (user_id, chat_id, target_version,
+            decision, model, prompt_version, analyzer_version, created_at)
+        VALUES (:child, 'wfm-chat', 1, 'waiting_for_me', 'gpt-5.6-luna',
+                'wfm-prompt-v1', 'wfm-analyzer-v1', :at)
+        """,
+        {"child": child, "at": NOW - timedelta(hours=1)},
+    )
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO pipeline_events (event_name, pipeline, status, metadata, created_at)
+        VALUES ('guard.analysis.completed', 'guard_analysis', 'committed',
+                CAST(:security_meta AS jsonb), :at),
+               ('guard.analysis.completed', 'guard_analysis', 'committed',
+                CAST(:exposure_meta AS jsonb), :at)
+        """,
+        {
+            "security_meta": '{"analyzer":"security","input_message_count":0,"empty_context":true,"llm_skipped":true}',
+            "exposure_meta": '{"analyzer":"exposure","input_message_count":1,"empty_context":false}',
+            "at": NOW - timedelta(hours=1),
+        },
+    )
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO ai_usage_events (invocation_id, child_user_id, provider,
+            operation, model, usage_type, prompt_tokens, completion_tokens,
+            total_tokens, estimated_cost_usd, cost_source, status, duration_ms,
+            created_at)
+        VALUES (gen_random_uuid(), :child, 'openai', 'guard_security',
                 'gpt-5.6-luna', 'tokens', 1000, 200, 1200, 0.001,
                 'measured_usage_priced', 'success', 850.0, :at),
-               (gen_random_uuid(), 'google', 'media_video',
+               (gen_random_uuid(), NULL, 'google', 'media_video',
                 'gemini-3.5-flash-lite', 'tokens', 500, 100, 600, 0.0005,
-                'measured_usage_priced', 'success', 2500.0, :at)
+                'measured_usage_priced', 'success', 2500.0, :at),
+               (gen_random_uuid(), :child, 'openai', 'wfm_analyzer',
+                'gpt-5.6-luna', 'tokens', 300, 50, 350, 0.002,
+                'measured_usage_priced', 'success', NULL, :at),
+               (gen_random_uuid(), :child, 'openai', 'summary_rewriter',
+                'gpt-5.6-luna', 'tokens', 100, 20, 120, 0.001,
+                'measured_usage_priced', 'success', 50.0, :recent),
+               (gen_random_uuid(), :child, 'openai', 'time_parser',
+                'gpt-5.6-luna', 'tokens', 100, 20, 120, 0.001,
+                'measured_usage_priced', 'success', 50.0, :older)
         """,
-        {"at": NOW - timedelta(hours=1)},
+        {
+            "child": child,
+            "at": NOW - timedelta(hours=1),
+            "recent": NOW - timedelta(hours=13),
+            "older": NOW - timedelta(hours=60),
+        },
     )
 
-    snapshot = await _service(session_factory).snapshot(period="24h")
+    service = _service(session_factory)
+    snapshot = await service.snapshot(period="24h")
+    history = await service.ai_execution_history(period="24h", limit=1)
+    assert len(history["items"]) == 1
+    assert history["next_cursor"] is not None
+    assert "child_user_id" not in history["items"][0]
+    assert "logical_ref" not in history["items"][0]
+    cursor = history["next_cursor"]
+    next_page = await service.ai_execution_history(
+        period="24h",
+        limit=1,
+        before_created_at=datetime.fromisoformat(cursor["created_at"]),
+        before_id=cursor["id"],
+    )
+    assert len(next_page["items"]) == 1
+    assert next_page["items"][0]["execution_id"] != history["items"][0]["execution_id"]
     sections = snapshot["sections"]
 
     media = sections["media"]
@@ -649,11 +704,29 @@ async def test_snapshot_media_guard_notifications_management_costs(
     assert guard["exposure"]["significant_true"] == 1
     assert guard["scheduled"]["overdue"] == 1
     assert guard["scheduled"]["significantly_overdue"] == 1
+    assert guard["wfm"]["committed"] == 1
+    assert guard["wfm"]["waiting_for_me"] == 1
+    assert guard["wfm_versions"][0]["prompt_version"] == "wfm-prompt-v1"
+    security_events = next(
+        row for row in guard["analysis_events"] if row["analyzer"] == "security"
+    )
+    assert security_events["empty_context_count"] == 1
+    assert security_events["skipped_llm_count"] == 1
+    assert (
+        next(
+            row
+            for row in guard["ai_execution_metrics"]
+            if row["operation"] == "wfm_analyzer"
+        )["invocations"]
+        == 1
+    )
 
     notifications = sections["notifications"]
     assert notifications["summary"]["sent"] == 1
     assert notifications["summary"]["failed"] == 1
     assert notifications["incidents"]["re_notified"] == 1
+    assert notifications["incidents_by_type"][0]["alert_type"] == "security"
+    assert notifications["incidents_by_type"][0]["created"] == 1
 
     management = sections["management"]
     assert management["session_statuses"][0]["status"] == "connected"
@@ -665,9 +738,15 @@ async def test_snapshot_media_guard_notifications_management_costs(
     assert commands[("create_and_start", "completed")]["pickup_p50_s"] is not None
 
     costs = sections["ai_costs"]
-    assert float(costs["overview"]["total_cost_usd"]) == pytest.approx(0.0015)
-    assert costs["overview"]["calls"] == 2
+    assert float(costs["overview"]["total_cost_usd"]) == pytest.approx(0.0045)
+    assert costs["overview"]["calls"] == 4
     assert costs["overview"]["latency_p50_ms"] is not None
+    assert costs["overview"]["reasoning_tokens"] is None
+    assert costs["active_ai_users"] == 1
+    assert costs["cost_per_active_ai_user_usd"] == pytest.approx(0.0045)
+    assert costs["monthly_run_rate_usd"] == pytest.approx(0.0055 / 7 * 30, abs=1e-6)
+    assert costs["monthly_run_rate_observed_days"] == 3
+    assert any(row["price_version"] is None for row in costs["by_model"])
 
     users = {u["user_id"]: u for u in sections["users"]["users"]}
     assert users[child]["overdue_analyses"] == 1
@@ -748,6 +827,8 @@ async def test_snapshot_empty_database_is_all_na_not_zero(
     overview = sections["overview"]
     assert overview["monitored_users"] == 0
     assert overview["healthy_workers"] == 0
+    assert sections["ai_costs"]["overview"]["total_cost_usd"] is None
+    assert sections["ai_costs"]["monthly_run_rate_usd"] is None
     # Provider with no rows still renders N/A backlog rather than zero.
     providers = sections["providers"]["providers"]
     assert providers == []

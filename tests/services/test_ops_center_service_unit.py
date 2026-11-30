@@ -132,6 +132,77 @@ def test_user_health_stale_then_unknown() -> None:
     ) == ("unknown", "Connection status: unknown")
 
 
+async def test_ai_execution_history_is_bounded_filtered_and_privacy_safe() -> None:
+    from decimal import Decimal
+
+    class Mappings:
+        def all(self):
+            return rows
+
+    class Result:
+        def mappings(self):
+            return Mappings()
+
+    class Session:
+        async def execute(self, statement, params):
+            nonlocal query, query_params
+            query = str(statement)
+            query_params = params
+            return Result()
+
+    class Context:
+        async def __aenter__(self):
+            return Session()
+
+        async def __aexit__(self, *args):
+            return None
+
+    rows = [
+        {
+            "execution_id": f"invocation-{i}",
+            "created_at": datetime(2026, 11, 27, 12 - i, tzinfo=timezone.utc),
+            "component": "guard_security",
+            "provider": "openai",
+            "model": "gpt-6-luna",
+            "status": "success",
+            "duration_ms": 20.0,
+            "prompt_tokens": 100,
+            "completion_tokens": 10,
+            "cached_tokens": 5,
+            "total_tokens": 110,
+            "estimated_cost_usd": Decimal("0.001"),
+            "cost_source": "measured_usage_priced",
+            "price_version": "2026-11",
+            "error_type": None,
+        }
+        for i in range(3)
+    ]
+    query = ""
+    query_params = {}
+    service = OpsCenterService(
+        session_factory=lambda: Context(),  # type: ignore[arg-type]
+        clock=lambda: datetime(2026, 11, 27, 12, tzinfo=timezone.utc),
+    )
+
+    result = await service.ai_execution_history(
+        period="24h", component="guard_security", limit=2
+    )
+
+    assert len(result["items"]) == 2
+    assert result["next_cursor"] == {
+        "created_at": "2026-11-27T11:00:00+00:00",
+        "id": "invocation-1",
+    }
+    assert query_params["limit"] == 3
+    assert query_params["component"] == "guard_security"
+    assert "child_user_id" not in query.lower()
+    assert "logical_ref" not in query.lower()
+    assert "serialized_input" not in query.lower()
+    assert "conversation_snapshot" not in query.lower()
+    assert "assessment decision and ID" in result["unavailable_fields"][0]
+    assert "error_message" not in result["items"][0]
+
+
 def test_mask_phone() -> None:
     assert _mask_phone("+972500000001") == "+97250000****"
     assert _mask_phone("1234") == "****"

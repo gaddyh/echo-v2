@@ -525,15 +525,27 @@ def create_app() -> FastAPI:
     from echo_v2.services.guard_analysis import GuardAnalysisProcessor
     from echo_v2.services.guard_analysis_worker import GuardAnalysisWorker
     from echo_v2.services.guard_analyzer import LLMGuardAnalyzer
-    from echo_v2.services.guard_exposure_analyzer import ExposureAnalyzer
-    from echo_v2.services.guard_simple_analyzer import SimpleSafetyAnalyzer
+    from echo_v2.services.guard_exposure_analyzer import (
+        EXPOSURE_GUARD_ANALYZER_VERSION,
+        EXPOSURE_GUARD_PROMPT_VERSION,
+        ExposureAnalyzer,
+    )
+    from echo_v2.services.guard_simple_analyzer import (
+        SIMPLE_GUARD_ANALYZER_VERSION,
+        SIMPLE_GUARD_PROMPT_VERSION,
+        SimpleSafetyAnalyzer,
+    )
     from echo_v2.services.guard_simple_processor import GuardSimpleProcessor
     from echo_v2.services.guard_simple_worker import GuardSimpleAnalysisWorker
     from echo_v2.services.media_enrichment import MediaEnrichmentService
     from echo_v2.services.media_summarizer import OpenAIMediaSummarizer
     from echo_v2.services.summary_rewriter import SummaryRewriter
     from echo_v2.services.transcription_factory import build_transcriber
-    from echo_v2.services.waiting_for_me_analyzer import LLMWaitingForMeAnalyzer
+    from echo_v2.services.waiting_for_me_analyzer import (
+        WFM_ANALYZER_VERSION,
+        WFM_PROMPT_VERSION,
+        LLMWaitingForMeAnalyzer,
+    )
 
     transcriber = build_transcriber(recorder=ai_usage_recorder)
     _logger.info(
@@ -621,9 +633,10 @@ def create_app() -> FastAPI:
     )
     _logger.info("summary rewriter built: %s", type(summary_rewriter).__name__)
 
+    wfm_model = os.environ.get("LLM_MODEL_NAME", "gpt-4.1")
     analyzer = LLMWaitingForMeAnalyzer(
         client=openai_client,
-        model=os.environ.get("LLM_MODEL_NAME", "gpt-4.1"),
+        model=wfm_model,
         summary_rewriter=summary_rewriter,
         recorder=ai_usage_recorder,
     )
@@ -794,16 +807,18 @@ def create_app() -> FastAPI:
             if exposure_judge_enabled:
                 exposure_judge = _make_guard_judge(guard_type="exposure")
 
+    security_model = os.environ.get("GUARD_SIMPLE_LLM_MODEL", guard_model)
+    exposure_model = os.environ.get("GUARD_EXPOSURE_LLM_MODEL", guard_model)
     simple_processor = GuardSimpleProcessor(
         message_repo=repos.messages,
         analyzer=SimpleSafetyAnalyzer(
             client=openai_client,
-            model=os.environ.get("GUARD_SIMPLE_LLM_MODEL", guard_model),
+            model=security_model,
             recorder=ai_usage_recorder,
         ),
         exposure_analyzer=ExposureAnalyzer(
             client=openai_client,
-            model=os.environ.get("GUARD_EXPOSURE_LLM_MODEL", guard_model),
+            model=exposure_model,
             recorder=ai_usage_recorder,
         ),
         assessment_repo=repos.guard_simple_assessments,
@@ -1300,6 +1315,67 @@ def create_app() -> FastAPI:
     ops_center_service = OpsCenterService(
         session_factory=repos.session_factory,
         settings=ops_center_settings,
+        ai_runtime_config={
+            "security": {
+                "enabled": guard_simple_enabled,
+                "provider": "openai",
+                "model": security_model,
+                "reasoning_effort": None,
+                "prompt_version": SIMPLE_GUARD_PROMPT_VERSION,
+                "analyzer_version": SIMPLE_GUARD_ANALYZER_VERSION,
+                "schedule_seconds": float(
+                    os.environ.get("GUARD_SIMPLE_ANALYSIS_POLL_INTERVAL", "10")
+                ),
+                "context_window_messages": int(
+                    os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "100")
+                ),
+                "thresholds": None,
+            },
+            "exposure": {
+                "enabled": guard_simple_enabled,
+                "provider": "openai",
+                "model": exposure_model,
+                "reasoning_effort": None,
+                "prompt_version": EXPOSURE_GUARD_PROMPT_VERSION,
+                "analyzer_version": EXPOSURE_GUARD_ANALYZER_VERSION,
+                "schedule_seconds": float(
+                    os.environ.get("GUARD_SIMPLE_ANALYSIS_POLL_INTERVAL", "10")
+                ),
+                "context_window_messages": int(
+                    os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "100")
+                ),
+                "thresholds": None,
+            },
+            "wfm": {
+                "enabled": chat_analysis_enabled,
+                "provider": "openai",
+                "model": wfm_model,
+                "reasoning_effort": None,
+                "prompt_version": WFM_PROMPT_VERSION,
+                "analyzer_version": WFM_ANALYZER_VERSION,
+                "schedule_seconds": float(
+                    os.environ.get("CHAT_ANALYSIS_POLL_INTERVAL", "60")
+                ),
+                "context_window_messages": {
+                    "before_last_outbound": 5,
+                    "without_outbound": 20,
+                },
+                "thresholds": None,
+            },
+            "wfm_judge": {
+                "enabled": wfm_judge_enabled,
+                "provider": "openai",
+                "model": os.environ.get("JUDGE_MODEL_NAME", "gpt-5.4"),
+                "quality_persistence": False,
+            },
+            "media": {
+                "video_enabled": gemini_video_enabled and video_summarizer is not None,
+                "video_model": getattr(video_summarizer, "_model", None),
+                "video_link_enabled": video_link_enabled,
+                "transcriber_enabled": transcriber is not None,
+                "transcriber_model": getattr(transcriber, "model", None),
+            },
+        },
     )
     guard_judges_service = GuardJudgesService(
         session_factory=repos.session_factory,
