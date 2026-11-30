@@ -96,6 +96,38 @@ class FakeOpsSnapshot:
         return {"available": True, "user": {"user_id": user_id, "first_name": "Shay"}}
 
 
+class FakeGuardJudgesService:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+        self.payload = {
+            "period": "24h",
+            "daily_cost_limit_usd": 10.0,
+            "guards": {
+                "security": {
+                    "config": {
+                        "enabled": False,
+                        "sampling_rate": 0.25,
+                        "provider": "openai",
+                        "model": "gpt-5.4",
+                        "reasoning_effort": "medium",
+                        "timeout_seconds": 60,
+                        "max_retries": 1,
+                        "job_max_attempts": 2,
+                        "langsmith_max_attempts": 3,
+                        "snapshot_retention_days": 30,
+                    },
+                    "statistics": {},
+                    "operations": {},
+                }
+            },
+            "disagreements": [],
+        }
+
+    async def snapshot(self, **kwargs):
+        self.calls.append(kwargs)
+        return self.payload
+
+
 class FakeErrorView:
     def __init__(self) -> None:
         self.calls: list[dict[str, object]] = []
@@ -138,6 +170,7 @@ def _client(
     admin_user_ids: set[str] | None = None,
     ops_snapshot: FakeOpsSnapshot | None = None,
     error_view: FakeErrorView | None = None,
+    judges: FakeGuardJudgesService | None = None,
 ) -> AsyncClient:
     app = FastAPI()
     app.include_router(
@@ -148,6 +181,7 @@ def _client(
             ops_center_service=ops_snapshot,
             ops_health_rules=OpsHealthRules() if ops_snapshot else None,
             ops_error_view=error_view,
+            guard_judges_service=judges,
         )
     )
     return AsyncClient(transport=ASGITransport(app=app), base_url="https://test")
@@ -201,6 +235,12 @@ async def test_admin_page_is_echo_operations_center() -> None:
     assert "WAHA infrastructure" in page.text
     assert "Per-user monitoring health" in page.text
     assert "Recent errors and operational incidents" in page.text
+    assert "Guard Judges" in page.text
+    assert 'id="judge-period"' in page.text
+    assert 'id="judge-category-filter"' in page.text
+    assert "No incorrect or uncertain judge verdicts match these filters" in page.text
+    assert "human-validated analyzer accuracy" in page.text
+    assert "serialized_input" not in page.text
     assert "'YES','NO','UNCERTAIN'" in page.text
     assert "semantic /" in page.text
     # No fake metrics in the shipped page.
@@ -348,6 +388,69 @@ async def test_admin_route_requires_admin_session_and_returns_snapshot() -> None
     assert ops.calls == [
         {"period": "1h", "provider": "waha", "worker_id": "w1", "user_id": None}
     ]
+
+
+async def test_guard_judges_route_is_admin_only_and_forwards_filters() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    guardian_session, _ = await tokens.issue(user_id="guardian")
+    judges = FakeGuardJudgesService()
+    async with _client(
+        FakeOperationsService(), tokens, {"admin"}, FakeOpsSnapshot(), judges=judges
+    ) as client:
+        denied = await client.get(
+            "/api/debug/guard/admin/judges", cookies={"wls": guardian_session}
+        )
+        response = await client.get(
+            "/api/debug/guard/admin/judges",
+            params={
+                "period": "7d",
+                "guard_type": "security",
+                "verdict": "incorrect",
+                "failure_category": "potential_false_negative",
+            },
+            cookies={"wls": admin_session},
+        )
+        invalid = await client.get(
+            "/api/debug/guard/admin/judges?period=15m",
+            cookies={"wls": admin_session},
+        )
+
+    assert denied.status_code == 401
+    assert response.status_code == 200
+    config = response.json()["guards"]["security"]["config"]
+    assert config["enabled"] is False
+    assert config["sampling_rate"] == 0.25
+    assert config["model"] == "gpt-5.4"
+    assert config["timeout_seconds"] == 60
+    assert config["max_retries"] == 1
+    assert config["job_max_attempts"] == 2
+    assert config["langsmith_max_attempts"] == 3
+    assert config["snapshot_retention_days"] == 30
+    assert response.json()["disagreements"] == []
+    assert judges.calls == [
+        {
+            "period": "7d",
+            "guard_type": "security",
+            "verdict": "incorrect",
+            "failure_category": "potential_false_negative",
+        }
+    ]
+    assert invalid.status_code == 422
+
+
+async def test_guard_judges_route_reports_missing_reporting_service() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    async with _client(
+        FakeOperationsService(), tokens, {"admin"}, FakeOpsSnapshot()
+    ) as client:
+        response = await client.get(
+            "/api/debug/guard/admin/judges", cookies={"wls": admin_session}
+        )
+    assert response.status_code == 503
 
 
 async def test_admin_route_rejects_non_admin_and_missing_service() -> None:

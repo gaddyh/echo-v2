@@ -1164,6 +1164,7 @@ class GuardSimpleAssessmentRow(Base):
             "chat_id",
             "created_at",
         ),
+        Index("ix_guard_simple_assessments_created_at", "created_at"),
     )
 
 
@@ -1224,6 +1225,7 @@ class GuardExposureAssessmentRow(Base):
             "chat_id",
             "created_at",
         ),
+        Index("ix_guard_exposure_assessments_created_at", "created_at"),
     )
 
 
@@ -1306,6 +1308,8 @@ class GuardJudgeEvaluationRow(Base):
         ),
         Index("ix_guard_judge_evaluations_due", "status", "next_attempt_at"),
         Index("ix_guard_judge_evaluations_created", "status", "created_at"),
+        Index("ix_guard_judge_evaluations_created_at", "created_at"),
+        Index("ix_guard_judge_evaluations_budget_date", "budget_date"),
     )
 
 

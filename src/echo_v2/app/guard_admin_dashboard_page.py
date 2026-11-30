@@ -116,6 +116,19 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
  .band .kpi:nth-child(odd){border-left:none;padding-left:0}
  .toolbar input{min-width:0;flex:1 1 160px}
 }
+.judge-config{background:#f8fafb;border:1px solid #e6ecf0;border-radius:9px;padding:10px 12px;margin:8px 0}
+.judge-config h4{margin:0 0 6px;font-size:.8rem}
+.judge-config .kv b{max-width:65%;overflow-wrap:anywhere}
+.judge-metrics{display:grid;grid-template-columns:repeat(auto-fill,minmax(135px,1fr));gap:7px;margin:8px 0}
+.judge-metric{border:1px solid #edf0f3;border-radius:8px;padding:7px 9px;min-width:0}
+.judge-metric span{display:block;color:#6d7b86;font-size:.69rem;text-transform:uppercase;letter-spacing:.03em}
+.judge-metric b{display:block;font-size:.95rem;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.judge-health{border-top:1px solid #edf0f3;margin-top:8px;padding-top:8px}
+.judge-health h4{margin:0 0 4px;font-size:.78rem}
+.judge-disagreement td{white-space:normal;min-width:100px;max-width:280px;vertical-align:top}
+.judge-disagreement .explanation{min-width:240px;max-width:420px}
+.judge-disagreement .correction{min-width:150px}
+@media(max-width:600px){.judge-disagreement td{max-width:220px}.judge-disagreement .explanation{min-width:200px}}
 </style></head><body>
 <aside id="drawer" class="drawer" aria-hidden="true"><div class="drawer-head"><h3 id="drawer-title">User detail</h3><button class="btn" id="drawer-close">Close</button></div><div id="drawer-body" class="drawer-body"></div></aside>
 <main class="wrap">
@@ -164,6 +177,11 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 
 <section class="panel"><h2>Guard analysis</h2><p class="muted">Committed assessments vs. AI call attempts. Decision distributions use the current analyzer schemas (parent_should_know / significant_exposure).</p><div id="guard"></div></section>
 
+<section class="panel" id="guard-judges"><h2>Guard Judges</h2><p class="muted">Production judge evaluations are independent quality signals, not human-validated analyzer accuracy. This view reads PostgreSQL only and never loads conversation snapshots or message text.</p>
+<div class="toolbar"><label class="tiny" for="judge-period">Time range</label><select id="judge-period"><option value="today">Today (UTC)</option><option value="24h" selected>Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option></select><label class="tiny" for="judge-guard-filter">Guard</label><select id="judge-guard-filter"><option value="">Both guards</option><option value="security">Security</option><option value="exposure">Exposure</option></select><label class="tiny" for="judge-verdict-filter">Verdict</label><select id="judge-verdict-filter"><option value="">Incorrect and uncertain</option><option value="incorrect">Incorrect</option><option value="uncertain">Uncertain</option></select><label class="tiny" for="judge-category-filter">Failure category</label><select id="judge-category-filter"><option value="">All categories</option></select><button id="judge-refresh">Refresh judges</button></div>
+<div id="judge-budget" class="grid"></div><div class="row"><div><h3>Security Judge</h3><div id="judge-security"></div></div><div><h3>Exposure Judge</h3><div id="judge-exposure"></div></div></div>
+<h3 style="margin-top:14px">Recent disagreements</h3><div id="judge-disagreements"></div></section>
+
 <section class="panel"><h2>Parent notification delivery</h2><p class="muted">"Sent" = provider API acceptance. No device delivery receipts exist anywhere in Echo — do not read it as delivered-to-device.</p><div id="notifications"></div></section>
 
 <section class="panel"><h2>WAHA session management and onboarding</h2><p class="muted">Command lifecycle, session lifecycle, onboarding timings. Read-only — no management actions.</p><div id="management"></div></section>
@@ -204,6 +222,15 @@ async function loadSnapshot(){
   const r=await fetch('/api/debug/guard/admin?'+q);
   if(!r.ok){$('sub').textContent=r.status===401?'Admin access denied':'Snapshot failed ('+r.status+')';return}
   const d=await r.json();render(d);
+}
+async function loadJudges(){
+  const q=new URLSearchParams({period:$('judge-period').value});
+  if($('judge-guard-filter').value)q.set('guard_type',$('judge-guard-filter').value);
+  if($('judge-verdict-filter').value)q.set('verdict',$('judge-verdict-filter').value);
+  if($('judge-category-filter').value)q.set('failure_category',$('judge-category-filter').value);
+  const r=await fetch('/api/debug/guard/admin/judges?'+q);
+  if(!r.ok){$('judge-security').innerHTML=unavailable('Guard judge reporting');$('judge-exposure').innerHTML='';$('judge-disagreements').innerHTML='';return}
+  renderJudges(await r.json());
 }
 async function loadErrors(append){
   const q=new URLSearchParams({hours:24,limit:50,offset:append?state.errOffset:0});
@@ -484,6 +511,49 @@ function renderGuard(g){
   ${(g.legacy_attempts||[]).length?table(['Legacy attempts','Count','Latency p50/p95'],(g.legacy_attempts||[]).map(x=>`<tr><td>${pill(x.status)}</td><td class="num">${num(x.count)}</td><td class="num">${secs(x.latency_p50_s)} / ${secs(x.latency_p95_s)}</td></tr>`)):''}
   <p class="tiny">${esc(g.notes||'')}</p>`;
 }
+function renderJudges(d){
+  const guards=d.guards||{};
+  const budget=d.daily_budget_utilization||{};
+  $('judge-budget').innerHTML=[
+    ['Shared daily limit',budget.limit_usd===null?'Unlimited':usd(budget.limit_usd)],
+    ['Reserved today',usd(budget.reserved_usd)],
+    ['Daily utilization',budget.percent===null?'N/A':num(budget.percent,2)+'%']
+  ].map(([label,value])=>`<div class="card"><span>${esc(label)}</span><strong>${value}</strong></div>`).join('');
+  for(const [name,id] of [['security','judge-security'],['exposure','judge-exposure']]){
+    const g=guards[name]||{},c=g.config||{},s=g.statistics||{},o=g.operations||{};
+    if(!g.config){$(id).innerHTML=unavailable(name+' judge');continue}
+    const categories=Object.entries(s.failure_categories||{});
+    const latency=v=>v===null||v===undefined?'N/A':num(v,0)+' ms';
+    $(id).innerHTML=`<div class="judge-config"><h4>Effective runtime configuration · ${pill(c.enabled?'healthy':'unknown',c.enabled?'Enabled':'Disabled')}</h4>
+      <div class="kv"><span>Sampling</span><b>${num(Number(c.sampling_rate||0)*100,2)}%</b></div>
+      <div class="kv"><span>Provider / model</span><b>${esc(c.provider)} / ${esc(c.model)}</b></div>
+      <div class="kv"><span>Reasoning effort</span><b>${esc(c.reasoning_effort)}</b></div>
+      <div class="kv"><span>Timeout / provider retries</span><b>${num(c.timeout_seconds)}s / ${num(c.max_retries)}</b></div>
+      <div class="kv"><span>Job / LangSmith attempt caps</span><b>${num(c.job_max_attempts)} / ${num(c.langsmith_max_attempts)}</b></div>
+      <div class="kv"><span>Snapshot retention</span><b>${num(c.snapshot_retention_days)} days</b></div>
+      <div class="kv"><span>Shared daily evaluation limit</span><b>${d.daily_cost_limit_usd===null?'Unlimited':usd(d.daily_cost_limit_usd)}</b></div></div>
+      <div class="judge-metrics">
+        ${[['Eligible assessments',s.eligible_assessments],['Evaluated assessments',s.evaluated_assessments],['Actual coverage',s.evaluation_coverage_percent===null?'N/A':num(s.evaluation_coverage_percent,2)+'%'],['Correct verdicts',`${num(s.correct_count)} · ${s.correct_percent===null?'N/A':num(s.correct_percent,2)+'%'}`],['Incorrect verdicts',`${num(s.incorrect_count)} · ${s.incorrect_percent===null?'N/A':num(s.incorrect_percent,2)+'%'}`],['Uncertain verdicts',`${num(s.uncertain_count)} · ${s.uncertain_percent===null?'N/A':num(s.uncertain_percent,2)+'%'}`],['Potential false negatives',s.potential_false_negatives],['Potential false positives',s.potential_false_positives],['Avg / p95 latency',`${latency(s.average_latency_ms)} / ${latency(s.p95_latency_ms)}`],['Tokens (prompt / completion / total)',`${num(s.prompt_tokens)} / ${num(s.completion_tokens)} / ${num(s.total_tokens)}`],['Estimated evaluation cost',usd(s.estimated_cost_usd)],['Evaluations without cost estimate',s.unpriced_evaluations]]
+          .map(([label,value])=>`<div class="judge-metric"><span>${esc(label)}</span><b>${value}</b></div>`).join('')}
+      </div>
+      <div class="judge-health"><h4>Operational health</h4><div class="counters">
+        ${[['Pending',o.pending_jobs],['Running',o.running_jobs],['Completed',o.completed_jobs],['Failed',o.failed_jobs],['Skipped',o.skipped_jobs],['Budget-deferred',o.budget_deferred_jobs],['Oldest pending',o.oldest_pending_age_seconds===null?'N/A':agoDuration(o.oldest_pending_age_seconds)],['Job retries',o.execution_retries],['LangSmith retries',o.langsmith_retries],['Judge execution failures',o.execution_failures],['LangSmith delivery failures',o.langsmith_delivery_failures],['Daily reserved',usd(o.daily_reserved_cost_usd)]]
+          .map(([label,value])=>`<div class="chip">${esc(label)}<b>${value}</b></div>`).join('')}
+      </div><p class="tiny">LangSmith queue delivery: ${num(o.langsmith_delivered)} delivered · ${num(o.langsmith_delivery_pending)} pending · ${num(o.langsmith_delivery_failures)} failed · ${num(o.langsmith_not_required)} not required. Judge execution and LangSmith delivery failures are counted separately.</p>
+      <p class="tiny">Failure categories: ${categories.length?categories.map(([category,count])=>`${esc(category)} ${num(count)}`).join(' · '):'None in this range'}</p></div>`;
+  }
+  const categorySelect=$('judge-category-filter'),selected=categorySelect.value;
+  const allCategories=[...new Set(Object.values(guards).flatMap(g=>Object.keys((g.statistics||{}).failure_categories||{})))].sort();
+  categorySelect.innerHTML='<option value="">All categories</option>'+allCategories.map(x=>`<option value="${esc(x)}">${esc(x)}</option>`).join('');
+  categorySelect.value=allCategories.includes(selected)?selected:'';
+  const rows=d.disagreements||[];
+  $('judge-disagreements').innerHTML=rows.length?`<div class="table-wrap"><table class="table judge-disagreement"><thead><tr><th>Timestamp</th><th>Guard</th><th>Assessment ID</th><th>Analyzer decision</th><th>Judge verdict</th><th>Failure categories</th><th>Judge explanation</th><th>Expected correction</th><th>LangSmith</th></tr></thead><tbody>${rows.map(x=>{
+    const correction=x.expected_correction||{};
+    const decision=v=>v===true?'yes':v===false?'no':v===null||v===undefined?'uncertain':String(v);
+    return `<tr><td>${esc(fmt(x.timestamp))}</td><td>${esc(x.guard_type)}</td><td class="mono">${esc(x.assessment_id)}</td><td>${esc(x.analyzer_decision)}</td><td>${pill(x.verdict)}</td><td>${(x.failure_categories||[]).map(y=>esc(y)).join(', ')||'—'}</td><td class="explanation">${esc(x.explanation||'—')}</td><td class="correction">${correction.decision===undefined?'—':esc(decision(correction.decision))}${correction.category?` · ${esc(correction.category)}`:''}${correction.child_role?` · ${esc(correction.child_role)}`:''}</td><td>${x.langsmith_url?`<a href="${esc(x.langsmith_url)}" target="_blank" rel="noopener noreferrer">Open trace</a>`:'—'}</td></tr>`;
+  }).join('')}</tbody></table></div>`:'<p class="empty ok">No incorrect or uncertain judge verdicts match these filters.</p>';
+}
+function agoDuration(seconds){if(seconds===null||seconds===undefined)return'N/A';if(seconds<60)return Math.round(seconds)+'s';if(seconds<3600)return Math.round(seconds/60)+'m';if(seconds<86400)return Math.round(seconds/3600)+'h';return Math.round(seconds/86400)+'d'}
 function renderNotifications(n){
   if(!n.available){$('notifications').innerHTML=unavailable('notifications');return}
   const sum=n.summary||{};
@@ -546,7 +616,10 @@ document.addEventListener('click',e=>{
 });
 $('drawer-close').onclick=closeDrawer;
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeDrawer()});
-$('refresh').onclick=()=>{loadSnapshot();loadErrors(false)};
+$('refresh').onclick=()=>{loadSnapshot();loadErrors(false);loadJudges()};
+$('judge-refresh').onclick=loadJudges;
+$('judge-period').onchange=loadJudges;$('judge-guard-filter').onchange=loadJudges;
+$('judge-verdict-filter').onchange=loadJudges;$('judge-category-filter').onchange=loadJudges;
 $('pause').onclick=()=>{state.paused=!state.paused;$('pause').textContent=state.paused?'Resume auto':'Pause auto';$('clock').textContent=state.paused?'auto-refresh paused':''};
 $('period').onchange=()=>{loadSnapshot();loadErrors(false)};
 $('provider').onchange=loadSnapshot;$('worker').onchange=loadSnapshot;
@@ -556,8 +629,8 @@ $('view').onchange=()=>renderUsers({available:true,users:state.users,notes:''});
 $('pfilter').onchange=()=>renderUsers({available:true,users:state.users,notes:''});
 $('err-sub').onchange=()=>loadErrors(false);$('err-sev').onchange=()=>loadErrors(false);
 $('err-more').onclick=()=>loadErrors(true);
-loadSnapshot();loadErrors(false);
-setInterval(()=>{if(!state.paused){loadSnapshot()}},30000);
+loadSnapshot();loadErrors(false);loadJudges();
+setInterval(()=>{if(!state.paused){loadSnapshot();loadJudges()}},30000);
 setInterval(()=>{if(!state.paused){loadErrors(false)}},120000);
 </script></body></html>"""
 

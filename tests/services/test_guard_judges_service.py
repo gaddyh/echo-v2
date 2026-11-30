@@ -1,0 +1,229 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from echo_v2.services.guard_judges_service import (
+    GuardJudgeRuntimeConfig,
+    GuardJudgesService,
+)
+
+
+class _Mappings:
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self._rows = rows
+
+    def all(self) -> list[dict[str, Any]]:
+        return self._rows
+
+
+class _Result:
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self._rows = rows
+
+    def mappings(self) -> _Mappings:
+        return _Mappings(self._rows)
+
+
+class _Session:
+    def __init__(self, rows: dict[str, list[dict[str, Any]]]) -> None:
+        self.rows = rows
+        self.queries: list[str] = []
+
+    async def execute(self, statement, params=None):
+        sql = str(statement)
+        self.queries.append(sql)
+        if "UNION ALL" in sql:
+            key = "eligible"
+        elif "evaluated_count" in sql:
+            key = "evaluations"
+        elif "AS failure(category)" in sql:
+            key = "categories"
+        elif "pending_jobs" in sql:
+            key = "health"
+        elif "reserved_cost_usd" in sql:
+            key = "budget"
+        elif "analyzer_decision" in sql:
+            key = "disagreements"
+        else:
+            raise AssertionError(f"unexpected query: {sql}")
+        return _Result(self.rows.get(key, []))
+
+
+class _SessionContext:
+    def __init__(self, session: _Session) -> None:
+        self.session = session
+
+    async def __aenter__(self) -> _Session:
+        return self.session
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
+class _SessionFactory:
+    def __init__(self, rows: dict[str, list[dict[str, Any]]]) -> None:
+        self.session = _Session(rows)
+
+    def __call__(self) -> _SessionContext:
+        return _SessionContext(self.session)
+
+
+def _config(*, enabled: bool = True) -> GuardJudgeRuntimeConfig:
+    return GuardJudgeRuntimeConfig(
+        enabled=enabled,
+        sampling_rate=0.25,
+        provider="openai",
+        model="gpt-5.4",
+        reasoning_effort="medium",
+        timeout_seconds=60,
+        max_retries=1,
+        snapshot_retention_days=30,
+    )
+
+
+def _service(rows: dict[str, list[dict[str, Any]]]) -> GuardJudgesService:
+    return GuardJudgesService(
+        session_factory=_SessionFactory(rows),  # type: ignore[arg-type]
+        security=_config(),
+        exposure=_config(enabled=False),
+        daily_cost_limit_usd=10.0,
+    )
+
+
+async def test_snapshot_aggregates_verdicts_operations_and_budget_separately() -> None:
+    service = _service(
+        {
+            "eligible": [
+                {"guard_type": "security", "eligible_count": 10},
+                {"guard_type": "exposure", "eligible_count": 4},
+            ],
+            "evaluations": [
+                {
+                    "guard_type": "security",
+                    "evaluated_count": 4,
+                    "correct_count": 2,
+                    "incorrect_count": 1,
+                    "uncertain_count": 1,
+                    "potential_false_negatives": 1,
+                    "potential_false_positives": 1,
+                    "average_latency_ms": 100.0,
+                    "p95_latency_ms": 250.0,
+                    "prompt_tokens": 500,
+                    "completion_tokens": 100,
+                    "total_tokens": 600,
+                    "estimated_cost_usd": 0.012,
+                }
+            ],
+            "categories": [
+                {
+                    "guard_type": "security",
+                    "category": "potential_false_negative",
+                    "count": 1,
+                },
+                {
+                    "guard_type": "security",
+                    "category": "evidence_incomplete",
+                    "count": 1,
+                },
+            ],
+            "health": [
+                {
+                    "guard_type": "security",
+                    "pending_jobs": 2,
+                    "running_jobs": 1,
+                    "completed_jobs": 4,
+                    "failed_jobs": 2,
+                    "skipped_jobs": 1,
+                    "budget_deferred_jobs": 1,
+                    "oldest_pending_age_seconds": 120.0,
+                    "execution_retries": 3,
+                    "langsmith_retries": 2,
+                    "execution_failures": 1,
+                    "langsmith_delivery_failures": 1,
+                    "langsmith_delivery_pending": 1,
+                    "langsmith_delivered": 2,
+                    "langsmith_not_required": 2,
+                }
+            ],
+            "budget": [
+                {"guard_type": "security", "reserved_cost_usd": 0.75},
+                {"guard_type": "exposure", "reserved_cost_usd": 0.25},
+            ],
+            "disagreements": [],
+        }
+    )
+
+    result = await service.snapshot(
+        period="7d", now=datetime(2026, 11, 30, tzinfo=timezone.utc)
+    )
+    security = result["guards"]["security"]
+    exposure = result["guards"]["exposure"]
+
+    assert security["statistics"]["eligible_assessments"] == 10
+    assert security["statistics"]["evaluated_assessments"] == 4
+    assert security["statistics"]["evaluation_coverage_percent"] == 40.0
+    assert security["statistics"]["correct_percent"] == 50.0
+    assert security["statistics"]["incorrect_percent"] == 25.0
+    assert security["statistics"]["uncertain_percent"] == 25.0
+    assert security["statistics"]["potential_false_negatives"] == 1
+    assert security["statistics"]["failure_categories"]["evidence_incomplete"] == 1
+    assert security["statistics"]["p95_latency_ms"] == 250.0
+    assert security["statistics"]["total_tokens"] == 600
+    assert security["statistics"]["estimated_cost_usd"] == 0.012
+    assert security["operations"]["execution_failures"] == 1
+    assert security["operations"]["langsmith_delivery_failures"] == 1
+    assert security["operations"]["langsmith_retries"] == 2
+    assert result["daily_budget_utilization"] == {
+        "reserved_usd": 1.0,
+        "limit_usd": 10.0,
+        "percent": 10.0,
+    }
+    assert exposure["statistics"]["eligible_assessments"] == 4
+    assert exposure["config"]["enabled"] is False
+    queries = service._session_factory.session.queries
+    assert all("serialized_input" not in query for query in queries)
+    assert all("analyzer_output" not in query for query in queries)
+
+
+async def test_empty_disabled_snapshot_has_no_fabricated_accuracy_or_langsmith_link() -> (
+    None
+):
+    service = GuardJudgesService(
+        session_factory=_SessionFactory({}),  # type: ignore[arg-type]
+        security=_config(enabled=False),
+        exposure=_config(enabled=False),
+        daily_cost_limit_usd=0.0,
+    )
+
+    result = await service.snapshot(
+        period="today", now=datetime(2026, 11, 30, 9, tzinfo=timezone.utc)
+    )
+    security = result["guards"]["security"]
+    assert security["config"]["enabled"] is False
+    assert security["config"]["sampling_rate"] == 0.25
+    assert security["statistics"]["eligible_assessments"] == 0
+    assert security["statistics"]["evaluation_coverage_percent"] is None
+    assert security["statistics"]["correct_percent"] is None
+    assert security["statistics"]["failure_categories"] == {}
+    assert result["disagreements"] == []
+    assert result["daily_budget_utilization"]["percent"] is None
+
+
+def test_langsmith_trace_link_is_only_present_with_workspace_and_project_configured() -> (
+    None
+):
+    service = GuardJudgesService(
+        session_factory=_SessionFactory({}),  # type: ignore[arg-type]
+        security=_config(),
+        exposure=_config(),
+        daily_cost_limit_usd=10.0,
+        langsmith_workspace_id="workspace-id",
+        langsmith_project_id="project-id",
+    )
+
+    assert service._langsmith_url("run-id") == (
+        "https://smith.langchain.com/o/workspace-id/projects/p/project-id"
+        "?peek=run-id&peeked_trace=run-id"
+    )
+    assert _service({})._langsmith_url("run-id") is None
