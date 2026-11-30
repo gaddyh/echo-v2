@@ -66,6 +66,7 @@ class FakeOpsSnapshot:
             "period_seconds": 86400,
             "filters": {"provider": "all", "worker_id": None, "user_id": None},
             "settings": {},
+            "ai_runtime_config": {"security": {"enabled": True}},
             "sections": {
                 "providers": {
                     "available": True,
@@ -91,6 +92,23 @@ class FakeOpsSnapshot:
     async def snapshot(self, **kwargs):
         self.calls.append(kwargs)
         return {**self.payload, "period": kwargs.get("period", "24h")}
+
+    async def ai_execution_history(self, **kwargs):
+        self.calls.append(kwargs)
+        return {
+            "available": True,
+            "items": [
+                {
+                    "execution_id": "invocation-1",
+                    "component": "guard_security",
+                    "provider": "openai",
+                    "model": "gpt-6-luna",
+                    "status": "success",
+                    "estimated_cost_usd": 0.001,
+                }
+            ],
+            "next_cursor": None,
+        }
 
     async def user_detail(self, user_id: str):
         return {"available": True, "user": {"user_id": user_id, "first_name": "Shay"}}
@@ -236,13 +254,18 @@ async def test_admin_page_is_echo_operations_center() -> None:
     assert "Per-user monitoring health" in page.text
     assert "Recent errors and operational incidents" in page.text
     assert "Guard Judges" in page.text
+    assert "AI Intelligence Center" in page.text
+    assert 'id="ai-analyzers"' in page.text
+    assert 'id="ai-history"' in page.text
     assert 'id="judge-period"' in page.text
     assert 'id="judge-category-filter"' in page.text
     assert "No incorrect or uncertain judge verdicts match these filters" in page.text
-    assert "human-validated analyzer accuracy" in page.text
+    assert "Human-confirmed correctness is unavailable" in page.text
     assert "serialized_input" not in page.text
-    assert "'YES','NO','UNCERTAIN'" in page.text
-    assert "semantic /" in page.text
+    assert "Judge explanation" not in page.text
+    assert "Expected correction" not in page.text
+    assert "parent_should_know=true" in page.text
+    assert "semantic / operational uncertainty" in page.text
     # No fake metrics in the shipped page.
     assert "lorem" not in page.text.lower()
 
@@ -384,10 +407,45 @@ async def test_admin_route_requires_admin_session_and_returns_snapshot() -> None
     body = response.json()
     assert body["period"] == "1h"
     assert body["sections"]["providers"]["available"] is True
+    assert body["ai_runtime_config"]["security"]["enabled"] is True
     assert "health" in body
     assert ops.calls == [
         {"period": "1h", "provider": "waha", "worker_id": "w1", "user_id": None}
     ]
+
+
+async def test_ai_execution_history_is_admin_only_and_bounded() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    ops = FakeOpsSnapshot()
+    async with _client(FakeOperationsService(), tokens, {"admin"}, ops) as client:
+        denied = await client.get("/api/debug/guard/admin/ai-executions")
+        response = await client.get(
+            "/api/debug/guard/admin/ai-executions",
+            params={"period": "7d", "component": "guard_security", "limit": 20},
+            cookies={"wls": admin_session},
+        )
+        invalid = await client.get(
+            "/api/debug/guard/admin/ai-executions?provider=invalid",
+            cookies={"wls": admin_session},
+        )
+
+    assert denied.status_code == 401
+    assert response.status_code == 200
+    assert response.json()["items"][0]["component"] == "guard_security"
+    assert ops.calls[-1] == {
+        "period": "7d",
+        "component": "guard_security",
+        "provider": None,
+        "model": None,
+        "status": None,
+        "error_type": None,
+        "limit": 20,
+        "before_created_at": None,
+        "before_id": None,
+    }
+    assert invalid.status_code == 422
 
 
 async def test_guard_judges_route_is_admin_only_and_forwards_filters() -> None:

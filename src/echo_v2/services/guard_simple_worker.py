@@ -463,6 +463,9 @@ class GuardSimpleAnalysisWorker:
                         "category": exposure.category,
                         "input_message_count": len(exposure.input_message_ids),
                         "empty_context": not exposure.input_message_ids,
+                        "llm_skipped": bool(
+                            (exposure.diagnostics or {}).get("llm_skipped")
+                        ),
                     },
                 )
             )

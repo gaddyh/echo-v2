@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
+from uuid import UUID
 
 from fastapi import APIRouter, Cookie, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
@@ -139,6 +140,43 @@ def build_guard_operations_router(
             failure_category=failure_category,
         )
         return JSONResponse(content=jsonable_encoder(snapshot), headers=_headers())
+
+    @router.get("/api/debug/guard/admin/ai-executions")
+    async def admin_ai_executions(
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+        period: str = Query(default=DEFAULT_PERIOD),
+        component: str | None = Query(default=None, max_length=80),
+        provider: str | None = Query(default=None),
+        model: str | None = Query(default=None, max_length=160),
+        status: str | None = Query(default=None),
+        failure_category: str | None = Query(default=None, max_length=120),
+        limit: int = Query(default=50, ge=1, le=100),
+        before_created_at: datetime | None = None,
+        before_id: UUID | None = None,
+    ) -> JSONResponse:
+        await _require_admin(wls)
+        if ops_center_service is None:
+            raise HTTPException(status_code=503, detail="ops center unavailable")
+        if period not in PERIOD_SECONDS:
+            raise HTTPException(status_code=422, detail="invalid time range")
+        if provider not in (None, "openai", "google", "modal"):
+            raise HTTPException(status_code=422, detail="invalid provider")
+        if status not in (None, "success", "error"):
+            raise HTTPException(status_code=422, detail="invalid execution status")
+        if (before_created_at is None) != (before_id is None):
+            raise HTTPException(status_code=422, detail="invalid history cursor")
+        result = await ops_center_service.ai_execution_history(
+            period=period,
+            component=component,
+            provider=provider,
+            model=model,
+            status=status,
+            error_type=failure_category,
+            limit=limit,
+            before_created_at=before_created_at,
+            before_id=str(before_id) if before_id is not None else None,
+        )
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
 
     @router.get("/api/debug/guard/admin/users/{user_id}")
     async def admin_user_detail(

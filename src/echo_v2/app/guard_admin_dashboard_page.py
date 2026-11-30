@@ -125,10 +125,6 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 .judge-metric b{display:block;font-size:.95rem;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .judge-health{border-top:1px solid #edf0f3;margin-top:8px;padding-top:8px}
 .judge-health h4{margin:0 0 4px;font-size:.78rem}
-.judge-disagreement td{white-space:normal;min-width:100px;max-width:280px;vertical-align:top}
-.judge-disagreement .explanation{min-width:240px;max-width:420px}
-.judge-disagreement .correction{min-width:150px}
-@media(max-width:600px){.judge-disagreement td{max-width:220px}.judge-disagreement .explanation{min-width:200px}}
 </style></head><body>
 <aside id="drawer" class="drawer" aria-hidden="true"><div class="drawer-head"><h3 id="drawer-title">User detail</h3><button class="btn" id="drawer-close">Close</button></div><div id="drawer-body" class="drawer-body"></div></aside>
 <main class="wrap">
@@ -156,6 +152,9 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 <div class="strip" id="overview"></div>
 </section>
 
+<nav class="panel toolbar" aria-label="AI Intelligence Center"><b>AI Intelligence</b><a href="#ai-center">Overview</a><a href="#ai-analyzers">Analyzers</a><a href="#guard-judges">Judges & quality</a><a href="#ai-cost-panel">Costs</a><a href="#ai-funnel">Pipeline health</a><a href="#ai-history">Execution history</a></nav>
+<section class="panel" id="ai-center"><h2>AI Intelligence Center</h2><p class="muted">Production AI telemetry from persisted assessments, provider usage, pipeline events, and local judge records. No conversation content is loaded here.</p><div id="ai-center-kpis" class="grid"></div><div class="row"><div><h3>Daily estimated cost</h3><div id="ai-cost-trend" class="chart"></div></div><div><h3>Component cost mix</h3><div id="ai-component-mix"></div></div></div><p class="tiny" id="ai-center-notes"></p></section>
+
 <section class="panel" id="attention-panel"><h2>Attention required <span class="muted" id="issue-count"></span></h2><div id="issues"></div></section>
 
 <section class="panel"><h2>WAHA infrastructure</h2><p class="muted">Echo-assigned session counts are authoritative; agent-reported counts are observational. CPU / RAM come from optional agent resource telemetry; missing telemetry shows N/A. Click a worker for secondary detail.</p>
@@ -173,21 +172,25 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 
 <section class="panel"><h2>Provider health</h2><p class="muted">Persisted connection state per provider; messages are canonical ingested rows. N/A means not measurable for that provider — never zero.</p><div id="providers"></div></section>
 
-<section class="panel"><h2>Media processing</h2><p class="muted">Retrieval / decryption / enrichment / transcription classified by typed errors. Success rate denominator: media with an enrichment row.</p><div id="media"></div></section>
+<section class="panel" id="ai-media-health"><h2>Media AI execution health</h2><p class="muted">Retrieval / decryption / enrichment / transcription classified by typed errors. Success rate denominator: media with an enrichment row; retrieval and AI processing failures remain distinct where persisted.</p><div id="media"></div></section>
 
-<section class="panel"><h2>Guard analysis</h2><p class="muted">Committed assessments vs. AI call attempts. Decision distributions use the current analyzer schemas (parent_should_know / significant_exposure).</p><div id="guard"></div></section>
+<section class="panel" id="ai-analyzers"><h2>AI analyzers</h2><p class="muted">Assessments, provider invocation attempts, and skipped/empty contexts are separate measures. Analyzer decision distributions preserve each component’s native labels.</p><div id="guard"></div></section>
 
-<section class="panel" id="guard-judges"><h2>Guard Judges</h2><p class="muted">Production judge evaluations are independent quality signals, not human-validated analyzer accuracy. This view reads PostgreSQL only and never loads conversation snapshots or message text.</p>
+<section class="panel" id="ai-funnel"><h2>Guard pipeline funnel</h2><p class="muted">Stages show persisted counts only. Stages with mismatched units or no cohort linkage are not converted into rates.</p><div id="ai-funnel-body"></div></section>
+
+<section class="panel" id="guard-judges"><h2>Judges and analysis quality · Guard Judges</h2><p class="muted">Production judge evaluations are independent judge-assessed signals, not analyzer accuracy. Human-confirmed correctness is unavailable here; offline gold evaluation is a separate test metric and is not shown as production quality. This view reads PostgreSQL only and never loads conversation snapshots or message text.</p>
 <div class="toolbar"><label class="tiny" for="judge-period">Time range</label><select id="judge-period"><option value="today">Today (UTC)</option><option value="24h" selected>Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option></select><label class="tiny" for="judge-guard-filter">Guard</label><select id="judge-guard-filter"><option value="">Both guards</option><option value="security">Security</option><option value="exposure">Exposure</option></select><label class="tiny" for="judge-verdict-filter">Verdict</label><select id="judge-verdict-filter"><option value="">Incorrect and uncertain</option><option value="incorrect">Incorrect</option><option value="uncertain">Uncertain</option></select><label class="tiny" for="judge-category-filter">Failure category</label><select id="judge-category-filter"><option value="">All categories</option></select><button id="judge-refresh">Refresh judges</button></div>
 <div id="judge-budget" class="grid"></div><div class="row"><div><h3>Security Judge</h3><div id="judge-security"></div></div><div><h3>Exposure Judge</h3><div id="judge-exposure"></div></div></div>
-<h3 style="margin-top:14px">Recent disagreements</h3><div id="judge-disagreements"></div></section>
+<h3 style="margin-top:14px">Verdict trends by day and version</h3><div id="judge-verdict-trends"></div><h3 style="margin-top:14px">Recent disagreements</h3><div id="judge-disagreements"></div><h3 style="margin-top:14px">Waiting For Me Judge</h3><div id="wfm-judge-status"></div></section>
 
 <section class="panel"><h2>Parent notification delivery</h2><p class="muted">"Sent" = provider API acceptance. No device delivery receipts exist anywhere in Echo — do not read it as delivered-to-device.</p><div id="notifications"></div></section>
 
 <section class="panel"><h2>WAHA session management and onboarding</h2><p class="muted">Command lifecycle, session lifecycle, onboarding timings. Read-only — no management actions.</p><div id="management"></div></section>
 
-<section class="panel"><h2>AI usage and costs</h2><p class="muted">estimated_cost_usd is list-price exposure from pricing.yaml, not the billed amount (incentivized tier).</p>
+<section class="panel" id="ai-cost-panel"><h2>AI cost intelligence</h2><p class="muted">Estimated list-price exposure from versioned pricing.yaml, not provider invoices or discounted amounts. Unpriced usage remains unknown.</p>
 <div id="ai-overview" class="grid"></div><div id="ai-costs"></div></section>
+
+<section class="panel" id="ai-history"><h2>Recent AI execution history</h2><p class="muted">One row per persisted provider attempt. Raw prompts, outputs, user IDs, chat IDs, and provider error text are excluded. Decisions and judge verdicts are unavailable because no invocation-to-assessment link is persisted.</p><div class="toolbar"><select id="ai-history-component"><option value="">All components</option><option>guard_security</option><option>guard_exposure</option><option>wfm_analyzer</option><option>analysis_judge</option><option>media_audio</option><option>media_image</option><option>media_document</option><option>media_video</option><option>media_link</option><option>guard_incident_match</option><option>summary_rewriter</option><option>time_parser</option><option>other</option></select><select id="ai-history-provider"><option value="">All providers</option><option value="openai">OpenAI</option><option value="google">Google</option><option value="modal">Modal</option></select><select id="ai-history-model"><option value="">All models</option></select><select id="ai-history-status"><option value="">All statuses</option><option value="success">Success</option><option value="error">Error</option></select><input id="ai-history-failure" placeholder="Failure category" size="18"><button id="ai-history-refresh">Refresh history</button></div><div id="ai-history-table"></div><button id="ai-history-more" class="more" hidden>Load more</button><p class="tiny" id="ai-history-note"></p></section>
 
 <section class="panel"><h2>Recent errors and operational incidents</h2>
 <div class="err-filters"><select id="err-sub"><option value="">All subsystems</option></select><select id="err-sev"><option value="">All severities</option><option value="retryable">Retryable</option><option value="terminal">Terminal</option></select><button id="err-more">Load more</button></div>
@@ -204,7 +207,7 @@ const usd=v=>v===null||v===undefined?'<span class="na">N/A</span>':'$'+Number(v)
 const secs=v=>v===null||v===undefined?'<span class="na">N/A</span>':(v<10?Number(v).toFixed(1)+'s':Math.round(v)+'s');
 const pill=(v,label)=>v===null||v===undefined?'<span class="pill na">N/A</span>':`<span class="pill ${esc(v)}"${label&&label!==v?` title="${esc(v)}"`:''}>${esc(label||v)}</span>`;
 const cell=v=>v===null||v===undefined?'<span class="na">N/A</span>':esc(v);
-let state={paused:false,users:[],errors:[],errOffset:0,sortUsers:{key:null,dir:1},expanded:new Set(),drawerUser:null,workersCache:[],wahaNotes:{},userNotes:''};
+let state={paused:false,users:[],errors:[],errOffset:0,sortUsers:{key:null,dir:1},expanded:new Set(),drawerUser:null,workersCache:[],wahaNotes:{},userNotes:'',judgeSnapshot:null,aiHistory:[],aiHistoryCursor:null};
 const $=id=>document.getElementById(id);
 
 // Existing health classifications, relabeled for humans. Raw enum values stay
@@ -230,7 +233,21 @@ async function loadJudges(){
   if($('judge-category-filter').value)q.set('failure_category',$('judge-category-filter').value);
   const r=await fetch('/api/debug/guard/admin/judges?'+q);
   if(!r.ok){$('judge-security').innerHTML=unavailable('Guard judge reporting');$('judge-exposure').innerHTML='';$('judge-disagreements').innerHTML='';return}
-  renderJudges(await r.json());
+  state.judgeSnapshot=await r.json();
+  renderJudges(state.judgeSnapshot);
+  const analysis=document.querySelector('#ai-analyzers #guard');
+  if(analysis)renderGuard(state.guardSnapshot||{},state.aiRuntimeConfig||{},state.notificationsSnapshot||{});
+}
+async function loadAIHistory(append=false){
+  const q=new URLSearchParams({period:$('period').value,limit:50});
+  for(const [id,key] of [['ai-history-component','component'],['ai-history-provider','provider'],['ai-history-model','model'],['ai-history-status','status'],['ai-history-failure','failure_category']]){const value=$(id).value.trim();if(value)q.set(key,value)}
+  if(append&&state.aiHistoryCursor){q.set('before_created_at',state.aiHistoryCursor.created_at);q.set('before_id',state.aiHistoryCursor.id)}
+  const r=await fetch('/api/debug/guard/admin/ai-executions?'+q);
+  if(!r.ok){$('ai-history-table').innerHTML=unavailable('AI execution history');$('ai-history-more').hidden=true;return}
+  const data=await r.json();
+  state.aiHistory=append?state.aiHistory.concat(data.items||[]):(data.items||[]);
+  state.aiHistoryCursor=data.next_cursor;
+  renderAIHistory(data);
 }
 async function loadErrors(append){
   const q=new URLSearchParams({hours:24,limit:50,offset:append?state.errOffset:0});
@@ -250,6 +267,8 @@ async function loadUserDetail(uid){
 
 function render(d){
   const s=d.sections,h=d.health||{status:'unknown',issues:[]};
+  state.guardSnapshot=s.guard_analysis||{};state.aiRuntimeConfig=d.ai_runtime_config||{};state.notificationsSnapshot=s.notifications||{};
+  if(state.judgeSnapshot){const wfm=state.aiRuntimeConfig.wfm_judge||{};$('wfm-judge-status').innerHTML=`<p class="tiny">${wfm.enabled?'Enabled':'Disabled'} · ${esc(wfm.provider||'N/A')} / ${esc(wfm.model||'N/A')} · production verdicts, failure categories, evaluation coverage, and queue state are unavailable because WFM judge outcomes are not persisted locally.</p>`}
   $('sub').textContent=`Generated ${fmt(d.generated_at)} · window ${d.period} · ${d.filters.provider==='all'?'all providers':d.filters.provider}`;
   $('clock').textContent=state.paused?'auto-refresh paused':'';
   const hb=$('health');hb.className='badge '+(h.status||'unknown');
@@ -262,7 +281,8 @@ function render(d){
   renderProviders(s.providers||{});
   renderIngestion(s.ingestion||{});
   renderMedia(s.media||{});
-  renderGuard(s.guard_analysis||{});
+  renderGuard(s.guard_analysis||{},d.ai_runtime_config||{},s.notifications||{});
+  renderAIFunnel(s);
   renderNotifications(s.notifications||{});
   renderManagement(s.management||{});
   renderAI(s.ai_costs||{});
@@ -495,21 +515,28 @@ function renderMedia(m){
   ${table(['Enrichment kind','Status','Count'],(m.by_enrichment_kind||[]).map(x=>`<tr><td class="mono">${esc(x.kind)}</td><td>${pill(x.status)}</td><td class="num">${num(x.count)}</td></tr>`))}
   <p class="tiny">${esc(m.notes||'')}</p>`;
 }
-function renderGuard(g){
-  if(!g.available){$('guard').innerHTML=unavailable('guard analysis');return}
-  const sec=g.security||{},exp=g.exposure||{},sch=g.scheduled||{};
-  $('guard').innerHTML=`<div class="row"><div><h3>Security (Baseline B)</h3>${table(['Committed','YES','NO','UNCERTAIN','Analysis delay p50/p95'],
-    [`<tr><td class="num">${num(sec.committed)}</td><td class="num">${num(sec.parent_should_know_true)}</td><td class="num">${num(sec.parent_should_know_false)}</td><td class="num">${num(sec.parent_should_know_null)} (${num(sec.parent_should_know_semantic_uncertain)} semantic / ${num(sec.parent_should_know_operational_uncertain)} operational)</td><td class="num">${secs(sec.analysis_delay_p50_s)} / ${secs(sec.analysis_delay_p95_s)}</td></tr>`])}
-  ${table(['Model','Analyzer version','Count'],(g.security_versions||[]).map(x=>`<tr><td class="mono">${esc(x.model)}</td><td class="mono">${esc(x.analyzer_version)}</td><td class="num">${num(x.count)}</td></tr>`))}</div>
-  <div><h3>Exposure</h3>${table(['Committed','YES','NO','UNCERTAIN'],
-    [`<tr><td class="num">${num(exp.committed)}</td><td class="num">${num(exp.significant_true)}</td><td class="num">${num(exp.significant_false)}</td><td class="num">${num(exp.significant_null)}</td></tr>`])}
-  ${table(['Category','Count'],(g.exposure_categories||[]).map(x=>`<tr><td>${esc(x.category)}</td><td class="num">${num(x.count)}</td></tr>`))}</div>
-  <div><h3>Scheduled work (current)</h3>${table(['Scheduled','Overdue','Significantly overdue','Oldest due','Oldest pending since'],
-    [`<tr><td class="num">${num(sch.scheduled)}</td><td class="num">${num(sch.overdue)}</td><td class="num">${num(sch.significantly_overdue)}</td><td>${fmt(sch.oldest_due_at)}</td><td>${fmt(sch.oldest_pending_since)}</td></tr>`])}
-  ${table(['AI attempts (operation)','Status','Count','Latency p50/p95'],(g.ai_call_attempts||[]).map(x=>`<tr><td class="mono">${esc(x.operation)}</td><td>${pill(x.status)}</td><td class="num">${num(x.count)}</td><td class="num">${x.latency_p50_ms===null||x.latency_p50_ms===undefined?'—':num(x.latency_p50_ms,0)+'ms / '+num(x.latency_p95_ms,0)+'ms'}</td></tr>`))}
-  ${table(['Analysis events (analyzer)','Status','Count','Latency p50/p95'],(g.analysis_events||[]).map(x=>`<tr><td class="mono">${esc(x.analyzer||'?')}</td><td>${esc(x.event_name)}</td><td class="num">${num(x.count)}</td><td class="num">${x.latency_p50_ms===null||x.latency_p50_ms===undefined?'—':num(x.latency_p50_ms,0)+'ms / '+num(x.latency_p95_ms,0)+'ms'}</td></tr>`))}</div></div>
-  ${(g.legacy_attempts||[]).length?table(['Legacy attempts','Count','Latency p50/p95'],(g.legacy_attempts||[]).map(x=>`<tr><td>${pill(x.status)}</td><td class="num">${num(x.count)}</td><td class="num">${secs(x.latency_p50_s)} / ${secs(x.latency_p95_s)}</td></tr>`)):''}
-  <p class="tiny">${esc(g.notes||'')}</p>`;
+function renderGuard(g,runtime={},notifications={}){
+  if(!g.available){$('guard').innerHTML=unavailable('AI analyzers');return}
+  const events=g.analysis_events||[],sch=g.scheduled||{};
+  const sum=(rows,key)=>rows.reduce((total,row)=>total+Number(row[key]||0),0);
+  const operation=name=>{const row=(g.ai_execution_metrics||[]).find(x=>x.operation===name)||{};return{calls:Number(row.invocations||0),priced:Number(row.priced_invocations||0),success:Number(row.successful||0),failed:Number(row.failed||0),cost:row.estimated_cost_usd==null?null:Number(row.estimated_cost_usd),prompt:row.prompt_tokens,completion:row.completion_tokens,cached:row.cached_tokens,avgLatency:row.average_latency_ms,p95:row.p95_latency_ms}};
+  const eventStats=name=>{const rows=events.filter(x=>x.analyzer===name);const count=sum(rows,'count'),skipSamples=sum(rows,'llm_skip_samples');return{count,empty:sum(rows,'empty_context_count'),skipped:skipSamples?sum(rows,'skipped_llm_count'):null,context:count?rows.reduce((n,x)=>n+Number(x.average_context_messages||0)*Number(x.count||0),0)/count:null,deferred:sum(rows.filter(x=>x.status==='deferred'),'count')}};
+  const distribution=(labels,values)=>{const total=values.reduce((a,x)=>a+Number(x[1]||0),0);return `<div class="tiny">${labels.map((label,i)=>`${esc(label)} ${num(values[i][1])}`).join(' · ')}</div><div class="meter" style="display:flex;width:100%;height:9px;margin:5px 0 10px">${values.map((x,i)=>`<span title="${esc(labels[i])}: ${num(x[1])}" style="width:${total?Number(x[1]||0)/total*100:0}%;background:${['#c85b68','#42a477','#d49a3a'][i]}"></span>`).join('')}</div>`};
+  const judge=(name)=>{const stats=state.judgeSnapshot?.guards?.[name]?.statistics;if(!stats)return'<p class="tiny">Judge quality unavailable.</p>';return `<p class="tiny">Judge-assessed only · ${num(stats.evaluated_assessments)} evaluated · correct ${num(stats.correct_count)} (${stats.correct_percent===null?'N/A':num(stats.correct_percent,1)+'%'}) · incorrect ${num(stats.incorrect_count)} · uncertain ${num(stats.uncertain_count)} · potential false negatives ${num(stats.potential_false_negatives)} · cost ${usd(stats.estimated_cost_usd)}. <a href="#guard-judges">Detailed judge view</a></p>`};
+  const card=(key,title,metrics,decisions,versions,extra='')=>{const c=runtime[key]||{},m=metrics;return `<article class="panel"><div class="panel-head"><div><h3>${esc(title)}</h3><span class="pill ${c.enabled?'healthy':'unknown'}">${c.enabled?'Enabled':'Disabled'}</span></div><a href="#guard-judges">Judge details</a></div><div class="kv"><span>Effective runtime</span><b>${esc(c.provider||'N/A')} / ${esc(c.model||'N/A')}</b></div><div class="kv"><span>Prompt / analyzer version</span><b>${esc(c.prompt_version||'N/A')} / ${esc(c.analyzer_version||'N/A')}</b></div><div class="kv"><span>Schedule / context</span><b>${c.schedule_seconds==null?'N/A':esc(c.schedule_seconds)+'s'} / ${esc(typeof c.context_window_messages==='object'?JSON.stringify(c.context_window_messages):c.context_window_messages??'N/A')}</b></div><div class="kv"><span>Decision thresholds</span><b>${c.thresholds===null?'N/A — native decision contract; no tunable threshold':esc(c.thresholds??'N/A')}</b></div><div class="grid">${[['Assessments',m.assessments],['Provider attempts',m.calls],['Successful calls',m.success],['Failed calls',m.failed],['Skipped LLM',m.skipped],['Empty contexts',m.empty],['Deferred assessments',m.deferred],['Retried provider attempts',null],['Avg context messages',m.context===null?null:num(m.context,1)],['Input / output tokens per call',m.calls&&m.prompt!=null&&m.completion!=null?`${num(m.prompt/m.calls)} / ${num(m.completion/m.calls)}`:null],['Cached tokens',m.cached],['Estimated cost',m.cost==null?null:usd(m.cost)],['Cost per call',m.calls&&m.priced===m.calls&&m.cost!=null?usd(m.cost/m.calls):null],['Latency avg / p95',m.avgLatency==null||m.p95==null?null:`${num(m.avgLatency,0)} / ${num(m.p95,0)} ms`]].map(([label,value])=>`<div class="card"><span>${esc(label)}</span><strong>${value===null||value===undefined?'<span class="na">N/A</span>':value}</strong></div>`).join('')}</div><h4>Native decision distribution</h4>${distribution(decisions.map(x=>x[0]),decisions)}${extra}${versions.length?table(['Model','Prompt version','Analyzer version','Assessments'],versions.map(x=>`<tr><td class="mono">${esc(x.model||'N/A')}</td><td class="mono">${esc(x.prompt_version||'N/A')}</td><td class="mono">${esc(x.analyzer_version||'N/A')}</td><td class="num">${num(x.count)}</td></tr>`)):''}${judge(key)}</article>`};
+  const sec=g.security||{},exp=g.exposure||{},wfm=g.wfm||{};
+  const secCalls=operation('guard_security'),secEvents=eventStats('security');
+  const expCalls=operation('guard_exposure'),expEvents=eventStats('exposure');
+  const wfmCalls=operation('wfm_analyzer');
+  const statusCount=(rows,status)=>sum((rows||[]).filter(x=>x.status===status),'count');
+  const securityIncident=(notifications.incidents_by_type||[]).find(x=>x.alert_type==='security')||{};
+  const exposureIncident=(notifications.incidents_by_type||[]).find(x=>x.alert_type==='exposure')||{};
+  const securityExtra=`<p class="tiny">Role distribution: ${(g.security_roles||[]).map(x=>`${esc(x.child_role)} ${num(x.count)}`).join(' · ')||'N/A'} · semantic / operational uncertainty ${num(sec.parent_should_know_semantic_uncertain)} / ${num(sec.parent_should_know_operational_uncertain)} · analysis delay p50/p95 ${secs(sec.analysis_delay_p50_s)} / ${secs(sec.analysis_delay_p95_s)}</p><p class="tiny">Parent alert outcomes: ${statusCount(notifications.security_outcomes,'sent')} provider-accepted · ${statusCount(notifications.security_outcomes,'failed')} failed · incidents ${num(securityIncident.created)} new / ${num(securityIncident.open)} open / ${num(securityIncident.recurrences)} linked recurrences / ${num(securityIncident.re_notified)} re-notified. Suppression reasons are not persisted.</p>`;
+  const exposureExtra=table(['Exposure category','Assessments'],(g.exposure_categories||[]).map(x=>`<tr><td>${esc(x.category||'uncertain')}</td><td class="num">${num(x.count)}</td></tr>`))+`<p class="tiny">Parent alert outcomes: ${statusCount(notifications.exposure_outcomes,'sent')} provider-accepted · ${statusCount(notifications.exposure_outcomes,'failed')} failed · incidents ${num(exposureIncident.created)} new / ${num(exposureIncident.open)} open / ${num(exposureIncident.recurrences)} linked recurrences / ${num(exposureIncident.re_notified)} re-notified. Suppression reasons are not persisted.</p>`;
+  const wfmExtra=`<p class="tiny">WFM judge: ${runtime.wfm_judge?.enabled?'enabled':'disabled'}; production judge verdict persistence is unavailable. <a href="#ai-history">Provider usage history</a></p>`;
+  const build=(assessments,calls,events,decisions,versions,extra)=>({assessments,calls:calls.calls,success:calls.success,failed:calls.failed,skipped:events.skipped,empty:events.empty,deferred:events.deferred,context:events.context,prompt:calls.prompt,completion:calls.completion,cached:calls.cached,cost:calls.cost,avgLatency:calls.avgLatency,p95:calls.p95,decisions,versions,extra});
+  const cards=[card('security','Security Guard',build(sec.committed,secCalls,secEvents,[['parent_should_know=true',sec.parent_should_know_true],['parent_should_know=false',sec.parent_should_know_false],['parent_should_know=null',sec.parent_should_know_null]],g.security_versions||[],securityExtra)),card('exposure','Exposure Guard',build(exp.committed,expCalls,expEvents,[['significant_exposure=true',exp.significant_true],['significant_exposure=false',exp.significant_false],['significant_exposure=null',exp.significant_null]],g.exposure_versions||[],exposureExtra)),card('wfm','Waiting For Me',build(wfm.committed,wfmCalls,{skipped:null,empty:null,context:null},[['waiting_for_me',wfm.waiting_for_me],['not_waiting_for_me',wfm.not_waiting_for_me],['uncertain',wfm.uncertain]],g.wfm_versions||[],wfmExtra))];
+  $('guard').innerHTML=`<div class="row">${cards.join('')}</div><h3>Decision mix by day and version</h3>${table(['Day','Analyzer','Native decision','Model','Prompt version','Analyzer version','Assessments'],(g.decision_trends||[]).map(x=>`<tr><td>${new Date(x.day).toLocaleDateString()}</td><td>${esc(x.analyzer)}</td><td>${esc(x.decision)}</td><td class="mono">${esc(x.model||'N/A')}</td><td class="mono">${esc(x.prompt_version||'N/A')}</td><td class="mono">${esc(x.analyzer_version||'N/A')}</td><td class="num">${num(x.count)}</td></tr>`))}<h3>Current Guard scheduling backlog</h3>${table(['Scheduled','Overdue','Significantly overdue','Oldest due','Oldest pending since'],[`<tr><td class="num">${num(sch.scheduled)}</td><td class="num">${num(sch.overdue)}</td><td class="num">${num(sch.significantly_overdue)}</td><td>${fmt(sch.oldest_due_at)}</td><td>${fmt(sch.oldest_pending_since)}</td></tr>`)}<p class="tiny">Decision mix is descriptive and is not evidence of quality regression. ${esc(g.notes||'')}</p>`;
 }
 function renderJudges(d){
   const guards=d.guards||{};
@@ -542,16 +569,15 @@ function renderJudges(d){
       </div><p class="tiny">LangSmith queue delivery: ${num(o.langsmith_delivered)} delivered · ${num(o.langsmith_delivery_pending)} pending · ${num(o.langsmith_delivery_failures)} failed · ${num(o.langsmith_not_required)} not required. Judge execution and LangSmith delivery failures are counted separately.</p>
       <p class="tiny">Failure categories: ${categories.length?categories.map(([category,count])=>`${esc(category)} ${num(count)}`).join(' · '):'None in this range'}</p></div>`;
   }
+  const wfm=state.aiRuntimeConfig?.wfm_judge||{};
+  $('wfm-judge-status').innerHTML=`<p class="tiny">${wfm.enabled?'Enabled':'Disabled'} · ${esc(wfm.provider||'N/A')} / ${esc(wfm.model||'N/A')} · production verdicts, failure categories, evaluation coverage, and queue state are unavailable because WFM judge outcomes are not persisted locally. AI usage cost may be present in the provider ledger; it is not a quality result.</p>`;
   const categorySelect=$('judge-category-filter'),selected=categorySelect.value;
   const allCategories=[...new Set(Object.values(guards).flatMap(g=>Object.keys((g.statistics||{}).failure_categories||{})))].sort();
   categorySelect.innerHTML='<option value="">All categories</option>'+allCategories.map(x=>`<option value="${esc(x)}">${esc(x)}</option>`).join('');
   categorySelect.value=allCategories.includes(selected)?selected:'';
+  $('judge-verdict-trends').innerHTML=table(['Day','Guard','Verdict','Analyzer model','Analyzer prompt / version','Judge model','Evaluations'],(d.verdict_trends||[]).map(x=>`<tr><td>${new Date(x.day).toLocaleDateString()}</td><td>${esc(x.guard_type)}</td><td>${pill(x.verdict)}</td><td class="mono">${esc(x.analyzer_model||'N/A')}</td><td class="mono">${esc(x.analyzer_prompt_version||'N/A')} / ${esc(x.analyzer_version||'N/A')}</td><td class="mono">${esc(x.judge_model||'N/A')}</td><td class="num">${num(x.count)}</td></tr>`));
   const rows=d.disagreements||[];
-  $('judge-disagreements').innerHTML=rows.length?`<div class="table-wrap"><table class="table judge-disagreement"><thead><tr><th>Timestamp</th><th>Guard</th><th>Assessment ID</th><th>Analyzer decision</th><th>Judge verdict</th><th>Failure categories</th><th>Judge explanation</th><th>Expected correction</th><th>LangSmith</th></tr></thead><tbody>${rows.map(x=>{
-    const correction=x.expected_correction||{};
-    const decision=v=>v===true?'yes':v===false?'no':v===null||v===undefined?'uncertain':String(v);
-    return `<tr><td>${esc(fmt(x.timestamp))}</td><td>${esc(x.guard_type)}</td><td class="mono">${esc(x.assessment_id)}</td><td>${esc(x.analyzer_decision)}</td><td>${pill(x.verdict)}</td><td>${(x.failure_categories||[]).map(y=>esc(y)).join(', ')||'—'}</td><td class="explanation">${esc(x.explanation||'—')}</td><td class="correction">${correction.decision===undefined?'—':esc(decision(correction.decision))}${correction.category?` · ${esc(correction.category)}`:''}${correction.child_role?` · ${esc(correction.child_role)}`:''}</td><td>${x.langsmith_url?`<a href="${esc(x.langsmith_url)}" target="_blank" rel="noopener noreferrer">Open trace</a>`:'—'}</td></tr>`;
-  }).join('')}</tbody></table></div>`:'<p class="empty ok">No incorrect or uncertain judge verdicts match these filters.</p>';
+  $('judge-disagreements').innerHTML=rows.length?`<div class="table-wrap"><table class="table"><thead><tr><th>Timestamp</th><th>Guard</th><th>Assessment ID</th><th>Analyzer decision</th><th>Judge verdict</th><th>Failure categories</th><th>LangSmith</th></tr></thead><tbody>${rows.map(x=>`<tr><td>${esc(fmt(x.timestamp))}</td><td>${esc(x.guard_type)}</td><td class="mono">${esc(x.assessment_id)}</td><td>${esc(x.analyzer_decision)}</td><td>${pill(x.verdict)}</td><td>${(x.failure_categories||[]).map(y=>esc(y)).join(', ')||'—'}</td><td>${x.langsmith_url?`<a href="${esc(x.langsmith_url)}" target="_blank" rel="noopener noreferrer">Open trace</a>`:'—'}</td></tr>`).join('')}</tbody></table></div>`:'<p class="empty ok">No incorrect or uncertain judge verdicts match these filters.</p>';
 }
 function agoDuration(seconds){if(seconds===null||seconds===undefined)return'N/A';if(seconds<60)return Math.round(seconds)+'s';if(seconds<3600)return Math.round(seconds/60)+'m';if(seconds<86400)return Math.round(seconds/3600)+'h';return Math.round(seconds/86400)+'d'}
 function renderNotifications(n){
@@ -577,16 +603,35 @@ function renderManagement(m){
   <p class="tiny">${esc(m.notes||'')}</p>`;
 }
 function renderAI(a){
-  if(!a.available){$('ai-overview').innerHTML='';$('ai-costs').innerHTML=unavailable('AI costs');return}
-  const o=a.overview||{};
-  $('ai-overview').innerHTML=[['Cost (window)',o.total_cost_usd===null||o.total_cost_usd===undefined?null:'$'+Number(o.total_cost_usd).toFixed(4)],['Calls',o.calls],['Successful',o.successful_calls],['Failed',o.failed_calls],['Prompt tokens',o.prompt_tokens],['Completion tokens',o.completion_tokens],['Cached tokens',o.cached_tokens],['Per monitored user',a.cost_per_monitored_user_usd===null||a.cost_per_monitored_user_usd===undefined?null:'$'+a.cost_per_monitored_user_usd],['Per committed analysis',a.cost_per_committed_analysis_usd===null||a.cost_per_committed_analysis_usd===undefined?null:'$'+a.cost_per_committed_analysis_usd],['Latency p50/p95',o.latency_p50_ms===null||o.latency_p50_ms===undefined?null:num(o.latency_p50_ms,0)+'ms / '+num(o.latency_p95_ms,0)+'ms']]
-    .map(([l,v])=>`<div class="card"><span>${esc(l)}</span><strong>${v===null||v===undefined?'<span class="na">N/A</span>':v}</strong></div>`).join('');
-  $('ai-costs').innerHTML=`<div class="row"><div>${table(['Provider','Calls','Cost','Tokens'],(a.by_provider||[]).map(x=>`<tr><td>${esc(x.provider)}</td><td class="num">${num(x.calls)}</td><td class="num">${usd(x.cost_usd)}</td><td class="num">${num(x.total_tokens)}</td></tr>`))}
-  ${table(['Operation','Calls','Cost'],(a.by_operation||[]).map(x=>`<tr><td class="mono">${esc(x.operation)}</td><td class="num">${num(x.calls)}</td><td class="num">${usd(x.cost_usd)}</td></tr>`))}</div>
-  <div>${table(['Model','Calls','Cost','Prompt','Completion','Cached'],(a.by_model||[]).map(x=>`<tr><td class="mono">${esc(x.model)}</td><td class="num">${num(x.calls)}</td><td class="num">${usd(x.cost_usd)}</td><td class="num">${num(x.prompt_tokens)}</td><td class="num">${num(x.completion_tokens)}</td><td class="num">${num(x.cached_tokens)}</td></tr>`))}
-  ${table(['Top children by cost','Calls','Cost'],(a.by_child||[]).map(x=>`<tr><td class="mono">${esc(x.child_user_id).slice(0,8)}…</td><td class="num">${num(x.calls)}</td><td class="num">${usd(x.cost_usd)}</td></tr>`))}</div></div>
-  ${table(['Day','Calls','Cost','Tokens'],(a.daily||[]).map(x=>`<tr><td>${new Date(x.day).toLocaleDateString()}</td><td class="num">${num(x.calls)}</td><td class="num">${usd(x.cost_usd)}</td><td class="num">${num(x.total_tokens)}</td></tr>`))}
-  <p class="tiny">${esc(a.notes||'')}</p>`;
+  if(!a.available){$('ai-overview').innerHTML='';$('ai-costs').innerHTML=unavailable('AI costs');$('ai-center-kpis').innerHTML=unavailable('AI overview');return}
+  const o=a.overview||{},success=o.calls?Number(o.successful_calls||0)/Number(o.calls)*100:null;
+  const cards=[['Provider invocations',o.calls],['Successful',o.successful_calls],['Failed',o.failed_calls],['Success rate',success===null?null:num(success,2)+'%'],['Input tokens',o.prompt_tokens],['Output tokens',o.completion_tokens],['Cached input tokens',o.cached_tokens],['Reasoning tokens',o.reasoning_tokens],['Active models',(a.by_model||[]).length],['Unknown-cost invocations',o.unknown_cost_calls],['Estimated cost',usd(o.total_cost_usd)],['Cost / invocation',usd(a.cost_per_execution_usd)],['Latency avg / p95',o.latency_avg_ms==null?null:num(o.latency_avg_ms,0)+' / '+num(o.latency_p95_ms,0)+' ms'],['Monitored users (current)',a.monitored_users],['Cost / currently monitored user',usd(a.cost_per_monitored_user_usd)],['Active users with AI usage',a.active_ai_users],['Cost / active AI-attributed user',usd(a.cost_per_active_ai_user_usd)],['Monthly run rate (7d sample; >=3 active days)',usd(a.monthly_run_rate_usd)]];
+  $('ai-center-kpis').innerHTML=cards.map(([label,value])=>`<div class="card"><span>${esc(label)}</span><strong>${value===null||value===undefined?'<span class="na">N/A</span>':value}</strong></div>`).join('');
+  $('ai-overview').innerHTML=cards.slice(0,11).map(([label,value])=>`<div class="card"><span>${esc(label)}</span><strong>${value===null||value===undefined?'<span class="na">N/A</span>':value}</strong></div>`).join('');
+  const dailySeries={};(a.daily||[]).forEach(x=>{dailySeries[new Date(x.day).toLocaleDateString()]=Number(x.cost_usd||0)});
+  barChart('ai-cost-trend',dailySeries,{cls:()=>'blue'});
+  $('ai-component-mix').innerHTML=table(['AI component','Invocations','Estimated list cost'],(a.by_operation||[]).map(x=>`<tr><td class="mono">${esc(x.operation)}</td><td class="num">${num(x.calls)}</td><td class="num">${usd(x.cost_usd)}</td></tr>`));
+  $('ai-center-notes').textContent=`${a.notes||''} Reasoning-token detail and cached-token splits are unavailable unless provider payloads persist them; current ledger has cached input totals only.`;
+  $('ai-costs').innerHTML=`<div class="row"><div>${table(['Provider','Invocations','Estimated cost','Tokens'],(a.by_provider||[]).map(x=>`<tr><td>${esc(x.provider)}</td><td class="num">${num(x.calls)}</td><td class="num">${usd(x.cost_usd)}</td><td class="num">${num(x.total_tokens)}</td></tr>`))}
+  ${table(['Cost source','Invocations','Estimated cost'],(a.by_cost_source||[]).map(x=>`<tr><td class="mono">${esc(x.cost_source)}</td><td class="num">${num(x.calls)}</td><td class="num">${usd(x.cost_usd)}</td></tr>`))}</div>
+  <div>${table(['Provider','Model','Price version','Calls','Estimated cost','Input','Output','Cached'],(a.by_model||[]).map(x=>`<tr><td>${esc(x.provider)}</td><td class="mono">${esc(x.model)}</td><td class="mono">${esc(x.price_version||'N/A')}</td><td class="num">${num(x.calls)}</td><td class="num">${usd(x.cost_usd)}</td><td class="num">${num(x.prompt_tokens)}</td><td class="num">${num(x.completion_tokens)}</td><td class="num">${num(x.cached_tokens)}</td></tr>`))}</div></div>
+  ${table(['Day','Invocations','Estimated cost','Tokens'],(a.daily||[]).map(x=>`<tr><td>${new Date(x.day).toLocaleDateString()}</td><td class="num">${num(x.calls)}</td><td class="num">${usd(x.cost_usd)}</td><td class="num">${num(x.total_tokens)}</td></tr>`))}
+  <p class="tiny">Judge budget covers Guard judge reservations only; there is no global provider budget/reservation ledger. Provider invoices and actual discounts are not connected.</p><p class="tiny">${esc(a.notes||'')}</p>`;
+}
+function renderAIFunnel(s){
+  const g=s.guard_analysis||{},c=s.ai_costs||{},n=s.notifications||{},j=state.judgeSnapshot?.guards||{};
+  const totalAssessments=Number(g.security?.committed||0)+Number(g.exposure?.committed||0)+Number(g.wfm?.committed||0);
+  const guardCalls=(g.ai_execution_metrics||[]).reduce((sum,x)=>sum+Number(x.invocations||0),0);
+  const judgeCount=Object.values(j).reduce((sum,x)=>sum+Number(x.statistics?.evaluated_assessments||0),0);
+  const incidents=n.incidents?.created;
+  const stages=[['Messages received',s.overview?.messages_received_period,'Message rows; not every message is eligible'],['Eligible for analysis',null,'Eligibility cohort is not persisted'],['Analysis scheduled',g.scheduled?.scheduled,'Current queue state, not a historical cohort'],['Context constructed',null,'No persisted stage event'],['LLM invocation attempts',guardCalls,'One row per provider attempt; retry may count again'],['Assessment persisted',totalAssessments,'Security + Exposure + WFM rows; not same unit as messages'],['Concern identified',Number(g.security?.parent_should_know_true||0)+Number(g.exposure?.significant_true||0),'Native positive decisions; overlaps are possible'],['Incident created',incidents,'Persisted incident count; not a positive-assessment conversion'],['Alert eligible',null,'Eligibility/suppression reasons are not fully persisted'],['Alert accepted by provider',n.summary?.sent,'Provider acceptance, not device delivery'],['Judge evaluation complete',judgeCount,'Independent quality branch; not an alert prerequisite'],['Human review complete',null,'No linked human-confirmed outcome metric']];
+  $('ai-funnel-body').innerHTML=table(['Pipeline stage','Persisted count','Conversion','Cohort / limitation'],stages.map(x=>`<tr><td>${esc(x[0])}</td><td class="num">${num(x[1])}</td><td class="num"><span class="na">N/A</span></td><td class="tiny">${esc(x[2])}</td></tr>`))+`<p class="tiny">No stage-to-stage conversion is calculated because stage records do not share reliable cohort identifiers and compatible units. Alert delivery is independent of judge and human review.</p>`;
+}
+function renderAIHistory(data){
+  const rows=state.aiHistory||[];
+  $('ai-history-table').innerHTML=rows.length?table(['Timestamp','Component','Execution ID','Provider / model','Status / failure type','Latency','Input / output / cached tokens','Estimated cost','Price version','Decision / judge'],rows.map(x=>`<tr><td>${fmt(x.created_at)}</td><td class="mono">${esc(x.component)}</td><td class="mono">${esc(x.execution_id)}</td><td>${esc(x.provider)} / <span class="mono">${esc(x.model)}</span></td><td>${pill(x.status)} ${x.error_type?`<span class="mono">${esc(x.error_type)}</span>`:''}</td><td class="num">${x.duration_ms==null?'<span class="na">N/A</span>':num(x.duration_ms,0)+' ms'}</td><td class="num">${num(x.prompt_tokens)} / ${num(x.completion_tokens)} / ${num(x.cached_tokens)}</td><td class="num">${usd(x.estimated_cost_usd)}</td><td class="mono">${esc(x.price_version||'N/A')}</td><td><span class="na">N/A · not linked</span></td></tr>`),{tall:true}):'<p class="empty">No provider attempts match this window and filter.</p>';
+  $('ai-history-more').hidden=!state.aiHistoryCursor;
+  $('ai-history-note').textContent=(data.unavailable_fields||[]).join(' · ');
 }
 function renderErrors(d){
   const subs=[...new Set(state.errors.map(e=>e.subsystem))];
@@ -616,12 +661,16 @@ document.addEventListener('click',e=>{
 });
 $('drawer-close').onclick=closeDrawer;
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeDrawer()});
-$('refresh').onclick=()=>{loadSnapshot();loadErrors(false);loadJudges()};
+$('refresh').onclick=()=>{loadSnapshot();loadErrors(false);loadJudges();loadAIHistory()};
 $('judge-refresh').onclick=loadJudges;
+$('ai-history-refresh').onclick=()=>loadAIHistory(false);
+$('ai-history-more').onclick=()=>loadAIHistory(true);
+for(const id of ['ai-history-component','ai-history-provider','ai-history-model','ai-history-status'])$(id).onchange=()=>loadAIHistory(false);
+$('ai-history-model').oninput=()=>{clearTimeout(state.aiModelTimer);state.aiModelTimer=setTimeout(()=>loadAIHistory(false),300)};
 $('judge-period').onchange=loadJudges;$('judge-guard-filter').onchange=loadJudges;
 $('judge-verdict-filter').onchange=loadJudges;$('judge-category-filter').onchange=loadJudges;
 $('pause').onclick=()=>{state.paused=!state.paused;$('pause').textContent=state.paused?'Resume auto':'Pause auto';$('clock').textContent=state.paused?'auto-refresh paused':''};
-$('period').onchange=()=>{loadSnapshot();loadErrors(false)};
+$('period').onchange=()=>{loadSnapshot();loadErrors(false);loadAIHistory(false)};
 $('provider').onchange=loadSnapshot;$('worker').onchange=loadSnapshot;
 $('user').onchange=loadSnapshot;
 $('q').oninput=()=>renderUsers({available:true,users:state.users,notes:''});
@@ -629,8 +678,8 @@ $('view').onchange=()=>renderUsers({available:true,users:state.users,notes:''});
 $('pfilter').onchange=()=>renderUsers({available:true,users:state.users,notes:''});
 $('err-sub').onchange=()=>loadErrors(false);$('err-sev').onchange=()=>loadErrors(false);
 $('err-more').onclick=()=>loadErrors(true);
-loadSnapshot();loadErrors(false);loadJudges();
-setInterval(()=>{if(!state.paused){loadSnapshot();loadJudges()}},30000);
+loadSnapshot();loadErrors(false);loadJudges();loadAIHistory();
+setInterval(()=>{if(!state.paused){loadSnapshot();loadJudges();loadAIHistory()}},30000);
 setInterval(()=>{if(!state.paused){loadErrors(false)}},120000);
 </script></body></html>"""
 

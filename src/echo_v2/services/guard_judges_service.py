@@ -111,6 +111,29 @@ class GuardJudgesService:
                 """,
                 {"since": since},
             )
+            verdict_trend_rows = await self._rows(
+                session,
+                """
+                WITH latest AS (
+                    SELECT DISTINCT ON (guard_type, assessment_id)
+                        updated_at, guard_type, judge_model, analyzer_model,
+                        analyzer_prompt_version, analyzer_version, judge_result
+                    FROM guard_judge_evaluations
+                    WHERE updated_at >= :since AND judge_result IS NOT NULL
+                    ORDER BY guard_type, assessment_id, updated_at DESC
+                )
+                SELECT date_trunc('day', updated_at) AS day, guard_type,
+                       judge_model, analyzer_model, analyzer_prompt_version,
+                       analyzer_version, judge_result->>'verdict' AS verdict,
+                       count(*) AS count
+                FROM latest
+                GROUP BY 1, guard_type, judge_model, analyzer_model,
+                         analyzer_prompt_version, analyzer_version,
+                         judge_result->>'verdict'
+                ORDER BY day, guard_type, verdict
+                """,
+                {"since": since},
+            )
             category_rows = await self._rows(
                 session,
                 """
@@ -233,6 +256,7 @@ class GuardJudgesService:
                 ),
             },
             "guards": guards,
+            "verdict_trends": verdict_trend_rows,
             "disagreements": disagreement_rows,
         }
 
@@ -274,8 +298,6 @@ class GuardJudgesService:
                 END AS analyzer_decision,
                 j.judge_result->>'verdict' AS verdict,
                 j.judge_result->'failure_categories' AS failure_categories,
-                j.judge_result->>'explanation' AS explanation,
-                j.judge_result->'expected_correction' AS expected_correction,
                 j.judge_run_id
             FROM latest AS j
             LEFT JOIN guard_simple_assessments AS a
