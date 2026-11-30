@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
 from datetime import datetime, timezone
 
+import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
@@ -237,6 +240,21 @@ async def test_operations_route_requires_session_and_serializes_activity() -> No
     assert "YES / NO / UNCERTAIN" in page.text
     assert "Uncertainty:" in page.text
     assert 'placeholder="Chat name"' in page.text
+
+
+def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is unavailable")
+    script = ADMIN_DASHBOARD_PAGE.split("<script>", 1)[1].split("</script>", 1)[0]
+    result = subprocess.run(
+        [node, "--check", "-"],
+        check=False,
+        input=script,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 async def test_admin_page_is_echo_operations_center() -> None:
