@@ -255,6 +255,47 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
         capture_output=True,
     )
     assert result.returncode == 0, result.stderr
+    startup = "loadSnapshot();loadErrors(false);loadJudges();loadAIHistory();"
+    executable_script = script.replace(startup, "")
+    assert executable_script != script
+    harness = """
+    const elements = new Map();
+    globalThis.document = {
+      getElementById(id) {
+        if (!elements.has(id)) elements.set(id, {value: '', options: []});
+        return elements.get(id);
+      },
+      addEventListener() {},
+    };
+    globalThis.setInterval = () => 0;
+    globalThis.setTimeout = () => 0;
+    globalThis.clearTimeout = () => 0;
+    """
+    render = """
+    renderGuard({
+      available: true,
+      security: {committed: 1, parent_should_know_true: 1, parent_should_know_false: 0, parent_should_know_null: 0},
+      exposure: {committed: 1, significant_true: 1, significant_false: 0, significant_null: 0},
+      wfm: {committed: 1, waiting_for_me: 1, not_waiting_for_me: 0, uncertain: 0},
+      security_versions: [], exposure_versions: [], wfm_versions: [],
+      security_roles: [], exposure_categories: [], decision_trends: [],
+      analysis_events: [], ai_execution_metrics: [], scheduled: {}, notes: ''
+    }, {}, {});
+    const html = elements.get('guard').innerHTML;
+    if (!html.includes('parent_should_know=true') ||
+        !html.includes('significant_exposure=true') ||
+        !html.includes('waiting_for_me')) {
+      throw new Error('native analyzer decision distributions did not render');
+    }
+    """
+    result = subprocess.run(
+        [node, "-"],
+        check=False,
+        input=harness + executable_script + render,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 async def test_admin_page_is_echo_operations_center() -> None:
