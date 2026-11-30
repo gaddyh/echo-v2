@@ -29,11 +29,15 @@ class _Session:
     def __init__(self, rows: dict[str, list[dict[str, Any]]]) -> None:
         self.rows = rows
         self.queries: list[str] = []
+        self.params: list[dict[str, Any] | None] = []
 
     async def execute(self, statement, params=None):
         sql = str(statement)
         self.queries.append(sql)
-        if "UNION ALL" in sql:
+        self.params.append(params)
+        if "l.judge_result->>'verdict' AS verdict" in sql:
+            key = "evaluation_list"
+        elif "UNION ALL" in sql:
             key = "eligible"
         elif "evaluated_count" in sql:
             key = "evaluations"
@@ -224,6 +228,47 @@ async def test_empty_disabled_snapshot_has_no_fabricated_accuracy_or_langsmith_l
     assert security["statistics"]["failure_categories"] == {}
     assert result["disagreements"] == []
     assert result["daily_budget_utilization"]["percent"] is None
+
+
+async def test_evaluation_list_filters_without_loading_sensitive_snapshots() -> None:
+    rows = [
+        {
+            "evaluation_id": "evaluation-1",
+            "assessment_id": "assessment-1",
+            "guard_type": "security",
+            "created_at": datetime(2026, 11, 30, tzinfo=timezone.utc),
+            "status": "completed",
+            "analyzer_model": "gpt-6-luna",
+            "analyzer_prompt_version": "prompt-v1",
+            "analyzer_version": "analyzer-v1",
+            "judge_model": "gpt-5.4",
+            "verdict": "incorrect",
+            "failure_categories": ["potential_false_negative"],
+            "analyzer_decision": "false",
+        }
+    ]
+    service = _service({"evaluation_list": rows})
+
+    result = await service.evaluations(
+        period="7d",
+        guard_type="security",
+        verdict="incorrect",
+        failure_category="potential_false_negative",
+        potential_category="potential_false_negative",
+        limit=10,
+        now=datetime(2026, 11, 30, tzinfo=timezone.utc),
+    )
+
+    assert result["items"][0]["evaluation_id"] == "evaluation-1"
+    assert result["items"][0]["created_at"] == "2026-11-30T00:00:00+00:00"
+    query = service._session_factory.session.queries[-1]
+    assert "serialized_input" not in query
+    assert "analyzer_output" not in query
+    assert "judge_result->>'explanation'" not in query
+    params = service._session_factory.session.params[-1]
+    assert params["guard_type"] == "security"
+    assert params["verdict"] == "incorrect"
+    assert params["potential_category"] == "potential_false_negative"
 
 
 def test_langsmith_trace_link_is_only_present_with_workspace_and_project_configured() -> (

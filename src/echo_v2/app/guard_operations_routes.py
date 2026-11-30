@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Cookie, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from pydantic import BaseModel
 
 from echo_v2.app.guard_admin_dashboard_page import ADMIN_DASHBOARD_PAGE
 from echo_v2.app.guard_operations_page import GUARD_ACTIVITY_PAGE
@@ -28,6 +29,15 @@ from echo_v2.services.ops_health_rules import OpsHealthRules
 from echo_v2.services.waiting_list_token_service import WaitingListTokenService
 
 _SESSION_COOKIE = "wls"
+
+
+class GuardJudgeHumanReviewRequest(BaseModel):
+    verdict: Literal[
+        "analyzer_correct",
+        "judge_correct",
+        "both_incorrect",
+        "insufficient_information",
+    ]
 
 
 def _headers() -> dict[str, str]:
@@ -85,12 +95,13 @@ def build_guard_operations_router(
 
     async def _require_admin(
         wls: str | None,
-    ) -> None:
+    ) -> str:
         if wls is None or ops_center_service is None:
             raise HTTPException(status_code=401, detail="admin access required")
         resolved = await token_service.resolve_session(wls)
         if resolved is None or resolved.user_id not in admin_user_ids:
             raise HTTPException(status_code=401, detail="admin access required")
+        return resolved.user_id
 
     @router.get("/api/debug/guard/admin")
     async def admin_data(
@@ -140,6 +151,89 @@ def build_guard_operations_router(
             failure_category=failure_category,
         )
         return JSONResponse(content=jsonable_encoder(snapshot), headers=_headers())
+
+    @router.get("/api/debug/guard/admin/judge-evaluations")
+    async def admin_judge_evaluations(
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+        period: str = Query(default="24h"),
+        guard_type: str | None = Query(default=None),
+        verdict: str | None = Query(default=None),
+        failure_category: str | None = Query(default=None, max_length=80),
+        potential_category: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=100),
+        before_created_at: datetime | None = None,
+        before_id: UUID | None = None,
+    ) -> JSONResponse:
+        await _require_admin(wls)
+        if guard_judges_service is None:
+            raise HTTPException(status_code=503, detail="Guard judges unavailable")
+        if period not in GUARD_JUDGE_PERIODS:
+            raise HTTPException(status_code=422, detail="invalid time range")
+        if guard_type not in (None, "security", "exposure"):
+            raise HTTPException(status_code=422, detail="invalid guard type")
+        if verdict not in (None, "correct", "incorrect", "uncertain"):
+            raise HTTPException(status_code=422, detail="invalid judge verdict")
+        if potential_category not in (
+            None,
+            "potential_false_negative",
+            "potential_false_positive",
+        ):
+            raise HTTPException(status_code=422, detail="invalid potential category")
+        if (before_created_at is None) != (before_id is None):
+            raise HTTPException(status_code=422, detail="invalid evaluation cursor")
+        result = await guard_judges_service.evaluations(
+            period=period,
+            guard_type=guard_type,
+            verdict=verdict,
+            failure_category=failure_category,
+            potential_category=potential_category,
+            limit=limit,
+            before_created_at=before_created_at,
+            before_id=str(before_id) if before_id is not None else None,
+        )
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
+
+    @router.get("/api/debug/guard/admin/judge-evaluations/{evaluation_id}")
+    async def admin_judge_evaluation_detail(
+        evaluation_id: UUID,
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+    ) -> JSONResponse:
+        reviewer_user_id = await _require_admin(wls)
+        if guard_judges_service is None:
+            raise HTTPException(status_code=503, detail="Guard judges unavailable")
+        result = await guard_judges_service.evaluation_detail(
+            evaluation_id=str(evaluation_id), reviewer_user_id=reviewer_user_id
+        )
+        if result is None:
+            raise HTTPException(
+                status_code=404,
+                detail="evaluation snapshot unavailable (expired or deleted)",
+            )
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
+
+    @router.post("/api/debug/guard/admin/judge-evaluations/{evaluation_id}/review")
+    async def admin_judge_evaluation_review(
+        evaluation_id: UUID,
+        body: GuardJudgeHumanReviewRequest,
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+    ) -> JSONResponse:
+        reviewer_user_id = await _require_admin(wls)
+        if guard_judges_service is None:
+            raise HTTPException(status_code=503, detail="Guard judges unavailable")
+        saved = await guard_judges_service.record_human_review(
+            evaluation_id=str(evaluation_id),
+            reviewer_user_id=reviewer_user_id,
+            human_verdict=body.verdict,
+        )
+        if not saved:
+            raise HTTPException(
+                status_code=404,
+                detail="evaluation snapshot unavailable (expired or deleted)",
+            )
+        return JSONResponse(
+            content={"saved": True, "human_verdict": body.verdict},
+            headers=_headers(),
+        )
 
     @router.get("/api/debug/guard/admin/ai-executions")
     async def admin_ai_executions(

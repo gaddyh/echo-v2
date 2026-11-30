@@ -1313,6 +1313,48 @@ class GuardJudgeEvaluationRow(Base):
     )
 
 
+class GuardJudgeReviewEventRow(Base):
+    __tablename__ = "guard_judge_review_events"
+
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    evaluation_id: Mapped[str] = mapped_column(
+        Uuid,
+        ForeignKey("guard_judge_evaluations.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    reviewer_user_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    event_type: Mapped[str] = mapped_column(Text, nullable=False)
+    human_verdict: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "(event_type = 'snapshot_viewed' AND human_verdict IS NULL) OR "
+            "(event_type = 'human_review' AND human_verdict IS NOT NULL AND human_verdict IN "
+            "('analyzer_correct', 'judge_correct', 'both_incorrect', "
+            "'insufficient_information'))",
+            name="guard_judge_review_events_payload_check",
+        ),
+        Index(
+            "ix_guard_judge_review_events_eval_type_created",
+            "evaluation_id",
+            "event_type",
+            "created_at",
+        ),
+        Index(
+            "ix_guard_judge_review_events_reviewer_created",
+            "reviewer_user_id",
+            "created_at",
+        ),
+    )
+
+
 class GuardExposureDeliveryRow(Base):
     """Exposure-only delivery state, separate from Security delivery."""
 
