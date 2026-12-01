@@ -322,8 +322,11 @@ async def test_guard_v2_landing_page_serves_marketing_page():
     assert "לדעת כשהילד שלך צריך אותך" in html
     assert "גם כשהוא לא מספר" in html
     assert "חודש ראשון חינם" in html
-    assert "לאחר מכן, רק 29 ₪ לחודש" in html
+    assert "לאחר מכן, רק 39 ₪ לחודש" in html
     assert "חודש ראשון במתנה" in html
+    assert 'id="media"' in html
+    assert "הודעות קוליות" in html
+    assert "סרטוני וידאו" in html
     assert "מה קורה לילד, ומה קורה סביבו" in html
     assert "כשהילד עצמו מעורב" in html
     assert "כשמשהו חמור קורה בקבוצה" in html
