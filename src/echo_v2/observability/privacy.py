@@ -5,10 +5,9 @@ appear in trace metadata. Phone numbers are enumerable, so plain SHA-256
 is not sufficient — an attacker could enumerate numbers and compare
 hashes. A keyed HMAC prevents this.
 
-The key is read from ``OBSERVABILITY_HASH_KEY``. When tracing is
-enabled (``LANGSMITH_TRACING=true``), the key is required — startup
-fails without it. When tracing is disabled, :func:`correlation_id` is
-not called and the key is not needed.
+The key is read from ``OBSERVABILITY_HASH_KEY``. It is required only for
+explicit non-production tracing; ``LANGSMITH_TRACING=true`` alone does not
+enable tracing in the production application.
 """
 
 from __future__ import annotations
@@ -46,19 +45,12 @@ def correlation_id(value: str) -> str:
 
 
 def ensure_hash_key_or_fail() -> None:
-    """Validate that OBSERVABILITY_HASH_KEY is set when tracing is enabled.
+    """Validate the HMAC key only for explicit non-production tracing."""
+    from echo_v2.observability.tracing import dev_tracing_enabled
 
-    Call this at application startup. Raises ``RuntimeError`` if
-    ``LANGSMITH_TRACING=true`` but ``OBSERVABILITY_HASH_KEY`` is missing.
-    """
-    tracing = os.environ.get("LANGSMITH_TRACING", "false").lower() in (
-        "1",
-        "true",
-        "yes",
-    )
-    if tracing and not os.environ.get("OBSERVABILITY_HASH_KEY"):
+    if dev_tracing_enabled() and not os.environ.get("OBSERVABILITY_HASH_KEY"):
         raise RuntimeError(
-            "OBSERVABILITY_HASH_KEY is required when LANGSMITH_TRACING=true"
+            "OBSERVABILITY_HASH_KEY is required when development tracing is enabled"
         )
 
 

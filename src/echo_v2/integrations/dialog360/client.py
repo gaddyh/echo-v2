@@ -17,10 +17,10 @@ import logging
 from typing import Any
 
 import httpx
-from langsmith import traceable
 
 from echo_v2.integrations.dialog360.settings import Dialog360Settings
 from echo_v2.observability.sanitizers import safe_dialog360_http_inputs
+from echo_v2.observability.tracing import dev_traceable as traceable
 from echo_v2.observability.tracing import tracing_client
 from echo_v2.runtime.errors import (
     IndeterminateError,

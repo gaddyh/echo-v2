@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
-from langsmith import traceable
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr, ValidationError
 
 from echo_v2.domain.ai_usage_event import AiUsageStatus, AiUsageType
@@ -21,6 +20,7 @@ from echo_v2.observability.sanitizers import (
     safe_guard_analysis_inputs,
     safe_guard_analysis_output,
 )
+from echo_v2.observability.tracing import dev_traceable as traceable
 from echo_v2.observability.tracing import tracing_client
 
 if TYPE_CHECKING:

@@ -68,6 +68,8 @@ class GuardJudgeOutboxJob:
     judge_provider: str | None = None
     judge_run_id: str | None = None
     judge_run_start_time: str | None = None
+    evaluation_run_id: str | None = None
+    evaluation_run_start_time: str | None = None
     queue_id: str | None = None
 
 

@@ -75,8 +75,12 @@ def _set_required_env(monkeypatch, database_url: str) -> None:
     # Disable background workers so the lifespan is quiet.
     monkeypatch.setenv("CHAT_ANALYSIS_ENABLED", "false")
     monkeypatch.setenv("DIGEST_ENABLED", "false")
-    # Disable LangSmith tracing in tests — no OBSERVABILITY_HASH_KEY.
+    monkeypatch.setenv("ECHO_ENVIRONMENT", "production")
     monkeypatch.setenv("LANGSMITH_TRACING", "false")
+    monkeypatch.setenv("LANGSMITH_DEV_TRACING_ENABLED", "false")
+    monkeypatch.setenv("LANGSMITH_EVAL_PUBLISHING_ENABLED", "false")
+    monkeypatch.setenv("LANGSMITH_EVAL_CONTENT_EXPORT_APPROVED", "false")
+    monkeypatch.setenv("LANGSMITH_EVAL_RETENTION_VERIFIED", "false")
 
 
 def test_create_app_returns_fastapi_instance(monkeypatch, postgres_url):

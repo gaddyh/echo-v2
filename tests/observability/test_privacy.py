@@ -98,31 +98,45 @@ def test_correlation_id_does_not_reveal_input(monkeypatch):
 
 
 def test_ensure_hash_key_passes_when_tracing_disabled(monkeypatch):
+    monkeypatch.setenv("ECHO_ENVIRONMENT", "production")
     monkeypatch.setenv("LANGSMITH_TRACING", "false")
     monkeypatch.delenv("OBSERVABILITY_HASH_KEY", raising=False)
-    # Should not raise
     ensure_hash_key_or_fail()
 
 
-def test_ensure_hash_key_fails_when_tracing_enabled_without_key(monkeypatch):
+def test_global_tracing_flag_does_not_enable_production_tracing(monkeypatch):
+    from echo_v2.observability.tracing import dev_tracing_enabled
+
+    monkeypatch.setenv("ECHO_ENVIRONMENT", "production")
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_DEV_TRACING_ENABLED", "true")
+    assert not dev_tracing_enabled()
+    ensure_hash_key_or_fail()
+
+
+def test_ensure_hash_key_fails_when_dev_tracing_enabled_without_key(monkeypatch):
+    monkeypatch.setenv("ECHO_ENVIRONMENT", "development")
+    monkeypatch.setenv("LANGSMITH_DEV_TRACING_ENABLED", "true")
     monkeypatch.setenv("LANGSMITH_TRACING", "true")
     monkeypatch.delenv("OBSERVABILITY_HASH_KEY", raising=False)
     with pytest.raises(RuntimeError, match="OBSERVABILITY_HASH_KEY is required"):
         ensure_hash_key_or_fail()
 
 
-def test_ensure_hash_key_passes_when_tracing_enabled_with_key(monkeypatch):
+def test_ensure_hash_key_passes_when_dev_tracing_enabled_with_key(monkeypatch):
+    monkeypatch.setenv("ECHO_ENVIRONMENT", "development")
+    monkeypatch.setenv("LANGSMITH_DEV_TRACING_ENABLED", "true")
     monkeypatch.setenv("LANGSMITH_TRACING", "true")
     monkeypatch.setenv("OBSERVABILITY_HASH_KEY", "test-key-12345")
     ensure_hash_key_or_fail()
 
 
-def test_ensure_hash_key_tracing_enabled_variants(monkeypatch):
-    for val in ("1", "true", "yes"):
-        monkeypatch.setenv("LANGSMITH_TRACING", val)
-        monkeypatch.delenv("OBSERVABILITY_HASH_KEY", raising=False)
-        with pytest.raises(RuntimeError):
-            ensure_hash_key_or_fail()
+def test_ensure_hash_key_requires_both_dev_flags(monkeypatch):
+    monkeypatch.setenv("ECHO_ENVIRONMENT", "development")
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_DEV_TRACING_ENABLED", "false")
+    monkeypatch.delenv("OBSERVABILITY_HASH_KEY", raising=False)
+    ensure_hash_key_or_fail()
 
 
 # --- safe_analysis_inputs ---------------------------------------------------

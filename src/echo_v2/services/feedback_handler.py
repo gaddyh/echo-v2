@@ -32,14 +32,13 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 
-from langsmith import traceable
-
 from echo_v2.bot.commands import _DIGEST_KEYWORDS
 from echo_v2.domain.feedback import HandlingOutcome
 from echo_v2.observability.sanitizers import (
     safe_feedback_handle_inputs,
     safe_feedback_handle_output,
 )
+from echo_v2.observability.tracing import dev_traceable as traceable
 from echo_v2.observability.tracing import tracing_client
 from echo_v2.persistence.chat_repositories import (
     ChatStateRepository,

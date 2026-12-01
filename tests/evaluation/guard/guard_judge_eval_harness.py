@@ -372,6 +372,9 @@ async def run_real_judge_evaluation(
                             f"expected={case.expected_verdict}; actual={result.verdict.value}"
                         ),
                         session_id=session_id,
+                        trace_id=result.run_id,
+                        feedback_id=uuid4(),
+                        extend_trace_retention=False,
                     )
                 except LangSmithError as exc:
                     feedback_error = f"{type(exc).__name__}: {exc}"

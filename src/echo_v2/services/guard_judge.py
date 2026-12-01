@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from typing import Any, Literal
 from uuid import uuid4
 
-from langsmith import traceable
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -26,6 +25,7 @@ from echo_v2.domain.guard_judge_evaluation import (
     GuardJudgeExpectedCorrection,
     GuardJudgeVerdict,
 )
+from echo_v2.observability.tracing import dev_traceable as traceable
 from echo_v2.observability.tracing import tracing_client
 from echo_v2.services.reporting.ai_usage_recorder import (
     AiUsageRecorder,

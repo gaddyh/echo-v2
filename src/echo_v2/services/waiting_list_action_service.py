@@ -22,12 +22,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal, Protocol, runtime_checkable
 
-from langsmith import traceable
 from langsmith.run_helpers import get_current_run_tree
 
 from echo_v2.domain.feedback import HandlingOutcome, WaitingForMeActionType
 from echo_v2.domain.scheduling import ScheduledActionType
 from echo_v2.observability.privacy import correlation_id
+from echo_v2.observability.tracing import dev_traceable as traceable
 from echo_v2.persistence.chat_repositories import (
     ChatStateRepository,
     MessageRepository,

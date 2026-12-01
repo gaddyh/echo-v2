@@ -262,9 +262,8 @@ class MediaSummarizer(Protocol):
 class OpenAIMediaSummarizer:
     """Implements :class:`MediaSummarizer` using the injected OpenAI client.
 
-    The client is injected (not created per-call) so it can be wrapped
-    with ``langsmith.wrappers.wrap_openai`` for tracing, matching the
-    analyzer pattern.
+    The client is injected (not created per-call). Development-only
+    LangSmith wrapping is selected by the application bootstrap.
 
     Args:
         client: An OpenAI-compatible async client (e.g.

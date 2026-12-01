@@ -29,9 +29,9 @@ from typing import Any, cast
 
 import httpx
 import websockets
-from langsmith import traceable
 
 from echo_v2.integrations.green.settings import GreenSettings
+from echo_v2.observability.tracing import dev_traceable as traceable
 from echo_v2.runtime.errors import (
     IndeterminateError,
     PermanentError,

@@ -27,7 +27,6 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Request
-from langsmith import traceable
 
 from echo_v2.app.webhooks.inbox import InMemoryWebhookInbox, WebhookInbox
 from echo_v2.integrations.dialog360.events import Dialog360EventAdapter
@@ -36,6 +35,7 @@ from echo_v2.observability.sanitizers import (
     safe_webhook_inputs,
     safe_webhook_output,
 )
+from echo_v2.observability.tracing import dev_traceable as traceable
 from echo_v2.observability.tracing import tracing_client
 from echo_v2.ports.bot import BotEvent, BotEventAdapter, BotEventType
 from echo_v2.services.scheduling_flow import SchedulingFlowService

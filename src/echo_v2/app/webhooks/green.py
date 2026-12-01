@@ -46,7 +46,6 @@ import logging
 from typing import Any, Protocol, runtime_checkable
 
 from fastapi import APIRouter, Header, HTTPException, Request
-from langsmith import traceable
 
 from echo_v2.app.webhooks.dedup import InMemoryWebhookDedupStore, WebhookDedupStore
 from echo_v2.integrations.green.events import GreenEventAdapter
@@ -54,6 +53,7 @@ from echo_v2.observability.sanitizers import (
     safe_ingest_green_inputs,
     safe_ingest_green_output,
 )
+from echo_v2.observability.tracing import dev_traceable as traceable
 from echo_v2.observability.tracing import tracing_client
 from echo_v2.persistence.state_webhook import StateWebhookRepository
 from echo_v2.persistence.whatsapp_connections import (

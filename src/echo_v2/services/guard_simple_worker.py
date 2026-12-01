@@ -22,7 +22,6 @@ from echo_v2.domain.guard_judge_evaluation import (
 )
 from echo_v2.domain.guard_simple import SafetyAssessment, SimpleConversation
 from echo_v2.domain.pipeline_event import PipelineEvent
-from echo_v2.observability.tracing import tracing_client
 from echo_v2.persistence.guard_exposure_repositories import (
     GuardExposureAssessmentRepository,
 )
@@ -32,6 +31,11 @@ from echo_v2.persistence.guard_simple_repositories import (
     GuardSimpleAssessmentCommitRepository,
 )
 from echo_v2.persistence.pipeline_events import PipelineEventRepository
+from echo_v2.services.evaluation_publisher import (
+    EvaluationCaseExpired,
+    EvaluationCaseInvalid,
+    LangSmithEvaluationPublisher,
+)
 from echo_v2.services.guard_conversation_payload import serialize_production_input
 from echo_v2.services.guard_judge import GuardJudge
 from echo_v2.services.guard_simple_processor import GuardSimpleProcessor
@@ -116,12 +120,13 @@ class GuardSimpleAnalysisWorker:
         exposure_judge: GuardJudge | None = None,
         security_judge_sample_rate: float = 1.0,
         exposure_judge_sample_rate: float = 1.0,
-        random_audit_sample_rate: float = 0.05,
+        random_audit_sample_rate: float = 0.01,
         potential_missed_queue_id: str = "",
         disagreement_queue_id: str = "",
         random_audit_queue_id: str = "",
         langsmith_project_id: str = "",
         judge_evaluations: GuardJudgeEvaluationRepository | None = None,
+        evaluation_publisher: LangSmithEvaluationPublisher | None = None,
         daily_cost_limit_usd: float | None = 10.0,
         judge_job_lease_seconds: int = 300,
         judge_retention_days: int = 30,
@@ -162,6 +167,7 @@ class GuardSimpleAnalysisWorker:
         self._last_judge_retention_sweep: datetime | None = None
         self._langsmith_project_id = langsmith_project_id
         self._judge_evaluations = judge_evaluations
+        self._evaluation_publisher = evaluation_publisher
         self._judge_job_lease_seconds = judge_job_lease_seconds
         self._daily_cost_limit = (
             Decimal(str(daily_cost_limit_usd))
@@ -619,8 +625,6 @@ class GuardSimpleAnalysisWorker:
                 return
 
         queue_id = self._annotation_queue_for_result(result, job)
-        if not result.run_id or not result.run_start_time:
-            queue_id = None
         try:
             saved = await self._judge_evaluations.save_judgment(
                 job.id,
@@ -655,18 +659,6 @@ class GuardSimpleAnalysisWorker:
                 job, status="result_persist_failed", error=exc
             )
             return
-        if result.run_id:
-            try:
-                await asyncio.to_thread(
-                    tracing_client.create_feedback,
-                    run_id=result.run_id,
-                    key=f"guard_{job.guard_type}_judge_verdict",
-                    score=result.score,
-                    comment=result.explanation,
-                    session_id=self._langsmith_project_id or None,
-                )
-            except Exception:
-                _logger.exception("Guard judge LangSmith feedback failed")
         await self._record_judge_event(
             job,
             status="completed" if queue_id is None else "judged",
@@ -675,35 +667,48 @@ class GuardSimpleAnalysisWorker:
 
     async def _route_saved_judgment(self, job: GuardJudgeOutboxJob) -> None:
         assert self._judge_evaluations is not None
-        if not job.queue_id or not job.judge_run_id or not job.judge_run_start_time:
+        if (
+            job.queue_id is None
+            or self._evaluation_publisher is None
+            or not self._evaluation_publisher.enabled
+        ):
             await self._judge_evaluations.mark_completed(
                 job.id, lease_token=job.lease_token or ""
             )
             return
         try:
-            await tracing_client.annotation_queues.items.create(
+            (
+                run_id,
+                run_start_time,
+            ) = await self._evaluation_publisher.publish_guard_judgment(
+                job=job,
                 queue_id=job.queue_id,
-                items=[
-                    {
-                        "item_type": "RUN",
-                        "run_id": job.judge_run_id,
-                        "session_id": self._langsmith_project_id,
-                        "start_time": job.judge_run_start_time,
-                    }
-                ],
-                timeout=30.0,
             )
             completed = await self._judge_evaluations.mark_completed(
-                job.id, lease_token=job.lease_token or ""
+                job.id,
+                lease_token=job.lease_token or "",
+                evaluation_run_id=run_id,
+                evaluation_run_start_time=run_start_time,
             )
             if completed:
-                await self._record_judge_event(job, status="queue_routed")
+                await self._record_judge_event(
+                    replace(
+                        job,
+                        evaluation_run_id=run_id,
+                        evaluation_run_start_time=run_start_time,
+                    ),
+                    status="queue_routed" if job.queue_id else "published",
+                )
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
-            _logger.exception(
-                "Guard judge annotation queue submission failed queue_id=%s",
+        except (EvaluationCaseExpired, EvaluationCaseInvalid) as exc:
+            if await self._judge_evaluations.skip(job, reason=type(exc).__name__):
+                await self._record_judge_event(job, status="publication_skipped")
+        except Exception as exc:  # noqa: BLE001 - do not affect analysis or alerts
+            _logger.error(
+                "Guard evaluation publication failed queue_id=%s error_type=%s",
                 job.queue_id,
+                type(exc).__name__,
             )
             await self._judge_evaluations.retry_or_fail(
                 job,
@@ -717,6 +722,12 @@ class GuardSimpleAnalysisWorker:
     def _annotation_queue_for_result(
         self, result: GuardJudgeEvaluation, job: GuardJudgeOutboxJob
     ) -> str | None:
+        if (
+            self._evaluation_publisher is None
+            or job.created_at is None
+            or not self._evaluation_publisher.can_publish_timestamp(job.created_at)
+        ):
+            return None
         correction = result.expected_correction
         analyzer_decision = (
             job.analyzer_output["parent_should_know"]
@@ -728,9 +739,9 @@ class GuardSimpleAnalysisWorker:
             and correction.decision is True
             and analyzer_decision is not True
         ):
-            return self._potential_missed_queue_id or None
+            return self._potential_missed_queue_id
         if result.verdict != GuardJudgeVerdict.CORRECT:
-            return self._disagreement_queue_id or None
+            return self._disagreement_queue_id
         return (
             self._random_audit_queue_id
             if _sampled(

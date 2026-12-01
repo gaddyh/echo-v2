@@ -12,8 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
-from langsmith import traceable
-
+from echo_v2.observability.tracing import dev_traceable as traceable
 from echo_v2.persistence.waiting_list_tokens import WaitingListSessionRepository
 
 __all__ = ["ResolvedWaitingSession", "WaitingListTokenService"]

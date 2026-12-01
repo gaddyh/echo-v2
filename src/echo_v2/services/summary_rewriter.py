@@ -15,8 +15,7 @@ The rewriter is best-effort: on any failure (API error, invalid output,
 empty response) it falls back to the original summary so the analysis
 pipeline is never broken by a tone-rewrite glitch.
 
-The OpenAI client is injected (not created per-call) so it can be wrapped
-with ``langsmith.wrappers.wrap_openai`` for automatic LLM tracing.
+The shared OpenAI client may be wrapped for explicitly enabled development tracing.
 """
 
 from __future__ import annotations
@@ -25,9 +24,8 @@ import logging
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
-from langsmith import traceable
-
 from echo_v2.domain.ai_usage_event import AiUsageStatus, AiUsageType
+from echo_v2.observability.tracing import dev_traceable as traceable
 from echo_v2.observability.tracing import tracing_client
 
 if TYPE_CHECKING:
@@ -81,8 +79,7 @@ class SummaryRewriterProtocol(Protocol):
 class SummaryRewriter:
     """Rewrites a cold summary into a warmer tone via a separate LLM call.
 
-    The OpenAI client is injected so it can be wrapped with
-    ``langsmith.wrappers.wrap_openai`` for automatic LLM tracing.
+    The shared OpenAI client may be wrapped for explicitly enabled development tracing.
 
     Args:
         client: An OpenAI-compatible async client.

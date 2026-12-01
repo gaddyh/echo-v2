@@ -7,12 +7,11 @@ import logging
 import socket
 from typing import Any
 
-from langsmith import traceable
-
 from echo_v2.observability.sanitizers import (
     safe_baileys_connection_inputs,
     safe_baileys_connection_output,
 )
+from echo_v2.observability.tracing import dev_traceable as traceable
 from echo_v2.observability.tracing import tracing_client
 from echo_v2.persistence.baileys_events import BaileysEventRepository
 from echo_v2.ports.whatsapp import ConnectionStatus

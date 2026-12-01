@@ -29,9 +29,8 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-from langsmith import traceable
-
 from echo_v2.domain.digest import DailyDigestStatus
+from echo_v2.observability.tracing import dev_traceable as traceable
 from echo_v2.persistence.digest_repositories import DailyDigestRepository
 from echo_v2.ports.bot import BotChannel
 from echo_v2.runtime.errors import IndeterminateError, PermanentError

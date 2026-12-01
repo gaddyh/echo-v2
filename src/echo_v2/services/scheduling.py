@@ -30,8 +30,6 @@ from datetime import datetime
 from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from langsmith import traceable
-
 from echo_v2.domain.scheduling import (
     ScheduledAction,
     ScheduledActionStatus,
@@ -41,6 +39,7 @@ from echo_v2.observability.sanitizers import (
     safe_bot_send_inputs,
     safe_bot_send_output,
 )
+from echo_v2.observability.tracing import dev_traceable as traceable
 from echo_v2.observability.tracing import tracing_client
 from echo_v2.persistence.scheduled_actions import ScheduledActionRepository
 from echo_v2.persistence.whatsapp_connections import (

@@ -35,13 +35,10 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
-import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import urlparse
-
-from langsmith import traceable
 
 from echo_v2.domain.chat import ChatState, Message
 from echo_v2.domain.waiting_for_me import (
@@ -49,12 +46,14 @@ from echo_v2.domain.waiting_for_me import (
     WaitingForMeDecision,
     WaitingForMeResult,
 )
+from echo_v2.observability.tracing import dev_traceable as traceable
 from echo_v2.observability.tracing import tracing_client
 from echo_v2.persistence.chat_repositories import (
     AnalysisCommitRepository,
     ChatStateRepository,
     MessageRepository,
 )
+from echo_v2.services.evaluation_publisher import LangSmithEvaluationPublisher
 from echo_v2.services.media_enrichment import MediaEnrichmentService
 from echo_v2.services.media_summarizer import MediaSummarizer
 from echo_v2.services.transcription import Transcriber, handle_direct_audio_download_url
@@ -561,6 +560,7 @@ class ChatAnalysisWorker:
         *,
         poll_interval_seconds: float = 60.0,
         judge: Any | None = None,
+        evaluation_publisher: LangSmithEvaluationPublisher | None = None,
         excluded_chat_ids: frozenset[str] = frozenset(),
     ) -> None:
         self._chat_state_repo = chat_state_repo
@@ -568,6 +568,7 @@ class ChatAnalysisWorker:
         self._commit_repo = commit_repo
         self._poll_interval = poll_interval_seconds
         self._judge = judge
+        self._evaluation_publisher = evaluation_publisher
         self._excluded_chat_ids = excluded_chat_ids
 
     async def run_once(self, *, limit: int = 20) -> bool:
@@ -660,6 +661,7 @@ class ChatAnalysisWorker:
         ``"missing"`` if the chat disappeared during processing.
         """
         version_being_processed = chat.activity_version
+        execution_started_at = datetime.now(timezone.utc)
 
         # Add user/chat metadata to the trace for dashboard grouping (cost per user).
         from langsmith.run_helpers import get_current_run_tree
@@ -700,7 +702,11 @@ class ChatAnalysisWorker:
             )
             # Run the LLM judge and store score as LangSmith feedback.
             if self._judge is not None and prepared.conversation_input is not None:
-                await self._run_judge(prepared)
+                await self._run_judge(
+                    prepared,
+                    result_id=outcome.result_id,
+                    execution_started_at=execution_started_at,
+                )
         elif outcome.status == "stale":
             _logger.info(
                 "chat %s/%s version changed during processing (%d), discarding result",
@@ -717,64 +723,37 @@ class ChatAnalysisWorker:
 
         return outcome.status
 
-    async def _run_judge(self, prepared: PreparedAnalysis) -> None:
-        """Run the LLM judge and store the score as LangSmith feedback."""
+    async def _run_judge(
+        self,
+        prepared: PreparedAnalysis,
+        *,
+        result_id: str | None = None,
+        execution_started_at: datetime | None = None,
+    ) -> None:
+        """Run the LLM judge and enqueue selected feedback after persistence."""
         if prepared.conversation_input is None:
             return
+        execution_started_at = execution_started_at or datetime.now(timezone.utc)
         try:
             judge_result = await self._judge.judge(  # type: ignore[union-attr]
                 conversation=prepared.conversation_input,
                 result=prepared.result,
             )
-            # Attach the score as feedback to the current wfm.analysis run.
-            from langsmith.run_helpers import get_current_run_tree
-
-            run_tree = get_current_run_tree()
-            session_id = os.environ.get("LANGSMITH_PROJECT_ID", "")
-            if run_tree is not None:
-                tracing_client.create_feedback(
-                    run_id=str(run_tree.id),
-                    key="judge_correctness",
-                    score=judge_result.score,
-                    comment=judge_result.explanation,
-                    session_id=session_id or None,
-                )
-            # Flywheel: send disagreements (0.0) and ambiguous cases (0.5)
-            # to the annotation queue for human review. We add the wfm.judge
-            # run (not wfm.analysis) because the judge trace has the full
-            # conversation and result as inputs — visible to the reviewer.
-            queue_id = os.environ.get("JUDGE_ANNOTATION_QUEUE_ID", "")
-            if queue_id and judge_result.score <= 0.5 and judge_result.run_id:
+            if self._evaluation_publisher is not None and result_id is not None:
                 try:
-                    # Flush tracing client so the judge run is persisted to the
-                    # server before we try to add it to the annotation queue.
-                    tracing_client.flush()
-                    # Use the new annotation-queues items API (POST /items)
-                    # instead of the deprecated runs/by-key endpoint.
-                    # Each item needs run_id, session_id (project UUID), and
-                    # start_time for the SmithDB-backed lookup.
-                    await tracing_client.annotation_queues.items.create(
-                        queue_id=queue_id,
-                        items=[
-                            {
-                                "item_type": "RUN",
-                                "run_id": judge_result.run_id,
-                                "session_id": session_id,
-                                "start_time": judge_result.run_start_time or "",
-                            }
-                        ],
+                    await self._evaluation_publisher.enqueue_wfm_judge(
+                        result_id=result_id,
+                        result=prepared.result,
+                        conversation=prepared.conversation_input,
+                        judge_result=judge_result,
+                        execution_started_at=execution_started_at,
                     )
-                    _logger.info(
-                        "judge score=%.1f → added judge run %s to annotation queue %s",
-                        judge_result.score,
-                        judge_result.run_id,
-                        queue_id,
-                    )
-                except Exception:
-                    _logger.warning(
-                        "failed to add run to annotation queue %s",
-                        queue_id,
-                        exc_info=True,
+                except Exception as exc:  # noqa: BLE001 - publication is best-effort
+                    _logger.error(
+                        "WFM evaluation publication enqueue failed "
+                        "result_id=%s error_type=%s",
+                        result_id,
+                        type(exc).__name__,
                     )
             _logger.info(
                 "judge score=%.1f: %s",

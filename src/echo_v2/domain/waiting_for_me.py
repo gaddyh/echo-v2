@@ -147,6 +147,7 @@ class WaitingForMeResult:
     model: str | None = None
     prompt_version: str | None = None
     analyzer_version: str | None = None
+    created_at: datetime | None = None
 
 
 @dataclass(frozen=True)

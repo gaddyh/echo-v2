@@ -115,6 +115,7 @@ class WaitingForMeFeedback:
     provider_message_id: str | None = None
     created_at: datetime | None = None
     expires_at: datetime | None = None
+    id: str | None = None
 
 
 @dataclass(frozen=True)
