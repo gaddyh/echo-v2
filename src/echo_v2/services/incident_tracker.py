@@ -153,6 +153,7 @@ class IncidentTracker:
             child_user_id=assessment.child_user_id,
             chat_id=assessment.chat_id,
             child_name=assessment.child_name,
+            chat_name="",
             evidence_timestamp=assessment.last_evidence_at,
         )
 
@@ -190,7 +191,8 @@ class IncidentTracker:
             evidence_message_ids=assessment.evidence_message_ids,
             child_user_id=assessment.child_user_id,
             chat_id=assessment.chat_id,
-            child_name=assessment.child_name or assessment.chat_name,
+            child_name=assessment.child_name,
+            chat_name=assessment.chat_name,
             evidence_timestamp=assessment.window_end,
         )
 
@@ -205,6 +207,7 @@ class IncidentTracker:
         child_user_id: str,
         chat_id: str,
         child_name: str,
+        chat_name: str,
         evidence_timestamp: datetime | None,
     ) -> str:
         now = datetime.now(timezone.utc)
@@ -283,6 +286,7 @@ class IncidentTracker:
                 child_user_id=child_user_id,
                 chat_id=chat_id,
                 child_name=child_name,
+                chat_name=chat_name,
                 now=now,
                 last_seen=last_seen,
                 matcher_assessment=matcher_assessment,
@@ -298,6 +302,7 @@ class IncidentTracker:
             child_user_id=child_user_id,
             chat_id=chat_id,
             child_name=child_name,
+            chat_name=chat_name,
             now=now,
             last_seen=last_seen,
             matcher_assessment=matcher_assessment,
@@ -321,6 +326,7 @@ class IncidentTracker:
         child_user_id: str,
         chat_id: str,
         child_name: str,
+        chat_name: str,
         now: datetime,
         last_seen: datetime,
         matcher_assessment: MatcherAssessment,
@@ -370,6 +376,7 @@ class IncidentTracker:
                     child_user_id=child_user_id,
                     chat_id=chat_id,
                     child_name=child_name,
+                    chat_name=chat_name,
                     now=now,
                     last_seen=last_seen,
                 )
@@ -391,6 +398,7 @@ class IncidentTracker:
         child_user_id: str,
         chat_id: str,
         child_name: str,
+        chat_name: str,
         now: datetime,
         last_seen: datetime,
         matcher_assessment: MatcherAssessment,
@@ -434,6 +442,7 @@ class IncidentTracker:
                 child_user_id=child_user_id,
                 chat_id=chat_id,
                 child_name=child_name,
+                chat_name=chat_name,
                 now=now,
                 last_seen=last_seen,
             )
@@ -455,6 +464,7 @@ class IncidentTracker:
         child_user_id: str,
         chat_id: str,
         child_name: str,
+        chat_name: str,
         now: datetime,
         last_seen: datetime,
     ) -> str:
@@ -469,6 +479,7 @@ class IncidentTracker:
                 child_user_id=child_user_id,
                 chat_id=chat_id,
                 child_name=child_name,
+                chat_name=chat_name,
                 last_seen=last_seen,
                 related_incident_id=None,
             )
@@ -485,6 +496,7 @@ class IncidentTracker:
                 child_user_id=child_user_id,
                 chat_id=chat_id,
                 child_name=child_name,
+                chat_name=chat_name,
                 alert_type=alert_type,
                 now=now,
                 last_seen=last_seen,
@@ -502,6 +514,7 @@ class IncidentTracker:
                 child_user_id=child_user_id,
                 chat_id=chat_id,
                 child_name=child_name,
+                chat_name=chat_name,
                 alert_type=alert_type,
                 now=now,
                 last_seen=last_seen,
@@ -526,6 +539,7 @@ class IncidentTracker:
         child_user_id: str,
         chat_id: str,
         child_name: str,
+        chat_name: str,
         last_seen: datetime,
         related_incident_id: str | None,
     ) -> str:
@@ -577,6 +591,7 @@ class IncidentTracker:
                     assessment_id=assessment_id,
                     evidence_message_ids=evidence_message_ids,
                     child_name=child_name,
+                    chat_name=chat_name,
                     summary=summary,
                     request_id=f"guard-incident:{incident_id}:{guardian_id}:v1",
                 ),
@@ -609,6 +624,7 @@ class IncidentTracker:
         child_user_id: str,
         chat_id: str,
         child_name: str,
+        chat_name: str,
         alert_type: str,
         now: datetime,
         last_seen: datetime,
@@ -637,6 +653,7 @@ class IncidentTracker:
                 child_user_id=child_user_id,
                 chat_id=chat_id,
                 child_name=child_name,
+                chat_name=chat_name,
                 last_seen=last_seen,
                 related_incident_id=incident_id,
             )
@@ -671,6 +688,7 @@ class IncidentTracker:
         child_user_id: str,
         chat_id: str,
         child_name: str,
+        chat_name: str,
         alert_type: str,
         now: datetime,
         last_seen: datetime,
@@ -726,6 +744,7 @@ class IncidentTracker:
                     assessment_id=assessment_id,
                     evidence_message_ids=evidence_message_ids,
                     child_name=child_name,
+                    chat_name=chat_name,
                     summary=summary,
                     request_id=f"guard-incident:{incident_id}:{guardian_id}:v{new_version}",
                 ),
@@ -786,6 +805,7 @@ class IncidentTracker:
         assessment_id: str,
         evidence_message_ids: tuple[str, ...],
         child_name: str,
+        chat_name: str,
         summary: str,
         request_id: str,
     ) -> dict[str, object]:
@@ -816,7 +836,12 @@ class IncidentTracker:
             "template": {
                 "name": template_name,
                 "language": template_language,
-                "body_params": [child_name, summary],
+                "body_params": [
+                    child_name or "הילד/ה",
+                    f"{chat_name.strip() or 'קבוצה ללא שם'}: {summary}"
+                    if alert_type == "exposure"
+                    else summary,
+                ],
             },
         }
 
