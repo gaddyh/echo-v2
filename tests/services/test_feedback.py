@@ -1820,8 +1820,20 @@ class _FakeAnnotationItems:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
 
-    async def create(self, *, queue_id: str, items: list[dict[str, Any]]) -> None:
-        self.calls.append({"queue_id": queue_id, "items": items})
+    async def create(
+        self,
+        *,
+        queue_id: str,
+        items: list[dict[str, Any]],
+        extend_trace_retention: bool = False,
+    ) -> None:
+        self.calls.append(
+            {
+                "queue_id": queue_id,
+                "items": items,
+                "extend_trace_retention": extend_trace_retention,
+            }
+        )
 
 
 class _FakeTracingClient:
@@ -1879,6 +1891,13 @@ def _seed_result(
     return result_id
 
 
+def _enable_development_tracing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ECHO_ENVIRONMENT", "development")
+    monkeypatch.setenv("LANGSMITH_DEV_TRACING_ENABLED", "true")
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_EVAL_CONTENT_EXPORT_APPROVED", "true")
+
+
 def _patch_annotation_infra(
     action_service: WaitingForMeActionService,
     monkeypatch: pytest.MonkeyPatch,
@@ -1899,6 +1918,10 @@ def _patch_annotation_infra(
     is treated as immediately queryable) so tests don't hit the network.
     """
     monkeypatch.setenv("OBSERVABILITY_HASH_KEY", "test-key-12345")
+    monkeypatch.setenv("ECHO_ENVIRONMENT", "development")
+    monkeypatch.setenv("LANGSMITH_DEV_TRACING_ENABLED", "true")
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_EVAL_CONTENT_EXPORT_APPROVED", "true")
     fake_client = _FakeTracingClient()
     monkeypatch.setattr("echo_v2.services.feedback_service.tracing_client", fake_client)
 
@@ -2146,7 +2169,11 @@ async def test_dismiss_with_reason_already_handled_no_enqueue(monkeypatch):
 
 
 async def test_enqueue_polls_until_run_queryable(monkeypatch):
-    """Enqueue polls until the run is queryable, then enqueues it."""
+    """Development smoke path polls until a run is queryable."""
+    monkeypatch.setenv("ECHO_ENVIRONMENT", "development")
+    monkeypatch.setenv("LANGSMITH_DEV_TRACING_ENABLED", "true")
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_EVAL_CONTENT_EXPORT_APPROVED", "true")
     monkeypatch.setenv("USER_ANNOTATION_QUEUE_ID", "q-user-test")
     monkeypatch.setenv("OBSERVABILITY_HASH_KEY", "test-key-12345")
     bot = FakeBot()
@@ -2945,8 +2972,9 @@ async def test_trace_user_false_positive_no_run_tree():
     assert result == (None, None)
 
 
-async def test_trace_user_false_positive_with_run_tree():
-    """_trace_user_false_positive returns (run_id, start_time) with run tree."""
+async def test_trace_user_false_positive_with_run_tree(monkeypatch):
+    """Development tracing returns the current run coordinates when opted in."""
+    _enable_development_tracing(monkeypatch)
     action_service = WaitingForMeActionService(
         active_repo=MagicMock(),
         action_repo=MagicMock(),
@@ -3109,7 +3137,8 @@ async def test_enqueue_user_annotation_exception(monkeypatch):
 
 
 async def test_enqueue_with_retry_success(monkeypatch):
-    """_enqueue_with_retry enqueues when run is immediately queryable."""
+    """Development helper enqueues when the run is immediately queryable."""
+    _enable_development_tracing(monkeypatch)
     monkeypatch.setenv("OBSERVABILITY_HASH_KEY", "test-key")
     fake_client = _FakeTracingClient()
     monkeypatch.setattr("echo_v2.services.feedback_service.tracing_client", fake_client)
@@ -3139,7 +3168,8 @@ async def test_enqueue_with_retry_success(monkeypatch):
 
 
 async def test_enqueue_with_retry_timeout(monkeypatch):
-    """_enqueue_with_retry gives up after max_wait when run never queryable."""
+    """Development helper gives up after max_wait when run never queryable."""
+    _enable_development_tracing(monkeypatch)
     monkeypatch.setenv("OBSERVABILITY_HASH_KEY", "test-key")
     fake_client = _FakeTracingClient()
     monkeypatch.setattr("echo_v2.services.feedback_service.tracing_client", fake_client)
@@ -3166,7 +3196,8 @@ async def test_enqueue_with_retry_timeout(monkeypatch):
 
 
 async def test_enqueue_with_retry_polls_then_succeeds(monkeypatch):
-    """_enqueue_with_retry polls multiple times before succeeding."""
+    """Development helper polls multiple times before succeeding."""
+    _enable_development_tracing(monkeypatch)
     monkeypatch.setenv("OBSERVABILITY_HASH_KEY", "test-key")
     fake_client = _FakeTracingClient()
     monkeypatch.setattr("echo_v2.services.feedback_service.tracing_client", fake_client)
@@ -3231,7 +3262,8 @@ async def test_dismiss_with_reason_not_found():
 
 
 async def test_enqueue_with_retry_default_checker_success(monkeypatch):
-    """_enqueue_with_retry uses default LangSmith checker when _run_checker is None."""
+    """The dev helper uses the default LangSmith checker without live services."""
+    _enable_development_tracing(monkeypatch)
     monkeypatch.setenv("OBSERVABILITY_HASH_KEY", "test-key")
     monkeypatch.setenv("LANGSMITH_API_KEY", "test-key")
     monkeypatch.setenv("LANGSMITH_PROJECT_ID", "proj-1")
@@ -3275,7 +3307,8 @@ async def test_enqueue_with_retry_default_checker_success(monkeypatch):
 
 
 async def test_enqueue_with_retry_default_checker_exception(monkeypatch):
-    """_enqueue_with_retry default checker catches exceptions and returns False."""
+    """The dev helper catches checker errors and returns False."""
+    _enable_development_tracing(monkeypatch)
     monkeypatch.setenv("OBSERVABILITY_HASH_KEY", "test-key")
     monkeypatch.setenv("LANGSMITH_API_KEY", "test-key")
     monkeypatch.setenv("LANGSMITH_PROJECT_ID", "proj-1")
@@ -3307,7 +3340,8 @@ async def test_enqueue_with_retry_default_checker_exception(monkeypatch):
 
 
 async def test_enqueue_with_retry_default_checker_empty_paginator(monkeypatch):
-    """_enqueue_with_retry default checker returns False when paginator is empty."""
+    """The dev helper handles an empty query page as not yet indexed."""
+    _enable_development_tracing(monkeypatch)
     monkeypatch.setenv("OBSERVABILITY_HASH_KEY", "test-key")
     monkeypatch.setenv("LANGSMITH_API_KEY", "test-key")
     monkeypatch.setenv("LANGSMITH_PROJECT_ID", "proj-1")
@@ -3403,6 +3437,33 @@ async def test_action_repo_record_without_provider_message_id():
     assert result is not None
     assert result.action_type == WaitingForMeActionType.RESOLVE
     assert result.provider_message_id is None
+
+
+async def test_evaluation_publisher_failure_does_not_block_user_feedback_action():
+    class FailingPublisher:
+        async def enqueue_user_feedback(self, _feedback):
+            raise RuntimeError("publisher unavailable")
+
+    handler, action_service, _, active_repo, feedback_repo = _make_handler(
+        bot=FakeBot()
+    )
+    await _setup_chat_state(handler, CHAT_ID, version=1)
+    result_repo = action_service._result_repo
+    assert result_repo is not None
+    _seed_result(result_repo, result_id=RESULT_ID)
+    active_id = await _setup_active(active_repo, result_id=RESULT_ID)
+    action_service._evaluation_publisher = FailingPublisher()
+
+    applied = await handler.handle(
+        _make_event(
+            event_id="evt-publisher-failure",
+            button_id=f"dismiss:{active_id}:not_waiting",
+        )
+    )
+
+    assert applied is True
+    assert len(feedback_repo._rows) == 1
+    assert feedback_repo._rows[0].verdict == FeedbackVerdict.FALSE_POSITIVE
 
 
 async def test_action_repo_record_duplicate_provider_message_id_returns_none():

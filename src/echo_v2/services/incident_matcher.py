@@ -20,12 +20,12 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import uuid4
 
-from langsmith import traceable
 from pydantic import BaseModel, ConfigDict, StrictStr, ValidationError
 
 from echo_v2.domain.ai_usage_event import AiUsageStatus, AiUsageType
 from echo_v2.domain.guard_exposure import ExposureAssessment
 from echo_v2.domain.guard_simple import SafetyAssessment
+from echo_v2.observability.tracing import dev_traceable as traceable
 from echo_v2.observability.tracing import tracing_client
 
 if TYPE_CHECKING:

@@ -33,6 +33,8 @@ from typing import TYPE_CHECKING, Any, Literal
 from dotenv import load_dotenv
 from fastapi import FastAPI
 
+load_dotenv()
+
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
@@ -143,43 +145,18 @@ def _guard_judge_timeout() -> float:
 
 
 def _build_openai_client() -> tuple[Any, AsyncOpenAI]:
-    """Build a single shared OpenAI client, optionally LangSmith-wrapped.
-
-    When ``LANGSMITH_TRACING=true``, the client is wrapped with
-    ``langsmith.wrappers.wrap_openai`` so every chat completion becomes
-    a child span under the current trace.
-
-    Returns ``(client, raw_client)`` where ``raw_client`` is the
-    underlying ``AsyncOpenAI`` that must be closed on shutdown. When
-    tracing is disabled, ``client is raw_client``.
-
-    When ``OPENAI_API_KEY`` is empty, a dummy key is used so the client
-    constructs without error — actual API calls will fail, but the app
-    can still boot (e.g. for tests or when LLM features are disabled).
-    """
+    """Build the shared OpenAI client with optional development tracing."""
     from openai import AsyncOpenAI
 
     api_key = os.environ.get("OPENAI_API_KEY", "") or "dummy-key-for-boot"
     raw_client = AsyncOpenAI(api_key=api_key)
 
-    tracing_enabled = os.environ.get("LANGSMITH_TRACING", "false").lower() in (
-        "1",
-        "true",
-        "yes",
-    )
-    if tracing_enabled:
-        # While developing observability, show all inputs/outputs in LangSmith.
-        # The @traceable sanitizers still hash IDs on the service-level traces.
-        # TODO: re-enable hiding once we're confident in what's visible.
-        os.environ.setdefault("LANGSMITH_HIDE_INPUTS", "false")
-        os.environ.setdefault("LANGSMITH_HIDE_OUTPUTS", "false")
+    from echo_v2.observability.tracing import dev_tracing_enabled
 
+    if dev_tracing_enabled():
         from langsmith.wrappers import wrap_openai
 
-        traced_client = wrap_openai(raw_client)
-        _logger.info("OpenAI client wrapped with LangSmith tracing")
-        return traced_client, raw_client
-
+        return wrap_openai(raw_client), raw_client
     return raw_client, raw_client
 
 
@@ -202,8 +179,6 @@ class _SessionUserResolver:
 
 def create_app() -> FastAPI:
     """Build the fully wired FastAPI application."""
-    load_dotenv()
-
     # --- persistence -------------------------------------------------------
     db_settings = load_db_settings()
     repos = build_postgres_repos(db_settings)
@@ -221,6 +196,16 @@ def create_app() -> FastAPI:
     ai_usage_recorder = AiUsageRecorder(
         repo=repos.ai_usage_events,
         pricing=PricingService(),
+    )
+    from echo_v2.services.evaluation_publisher import (
+        EvaluationPublisherSettings,
+        LangSmithEvaluationPublisher,
+    )
+
+    evaluation_publisher = LangSmithEvaluationPublisher(
+        repository=repos.evaluation_publications,
+        wfm_results=repos.wfm_results,
+        settings=EvaluationPublisherSettings.from_env(),
     )
     _logger.info("ai usage recorder built")
 
@@ -676,6 +661,7 @@ def create_app() -> FastAPI:
             os.environ.get("CHAT_ANALYSIS_POLL_INTERVAL", "60")
         ),
         judge=judge,
+        evaluation_publisher=evaluation_publisher,
         excluded_chat_ids=excluded_chat_ids,
     )
     guard_model = os.environ.get(
@@ -842,15 +828,17 @@ def create_app() -> FastAPI:
         security_judge_sample_rate=security_judge_sample_rate,
         exposure_judge_sample_rate=exposure_judge_sample_rate,
         random_audit_sample_rate=_guard_judge_rate(
-            "GUARD_JUDGE_RANDOM_AUDIT_SAMPLE_RATE", 0.05
+            "LANGSMITH_EVAL_AGREEMENT_SAMPLE_RATE", 0.01
         ),
-        potential_missed_queue_id=os.environ.get(
-            "GUARD_JUDGE_POTENTIAL_MISSED_QUEUE_ID", ""
+        potential_missed_queue_id=(
+            os.environ.get("GUARD_JUDGE_POTENTIAL_MISSED_QUEUE_ID", "")
+            or os.environ.get("GUARD_JUDGE_DISAGREEMENT_QUEUE_ID", "")
         ),
         disagreement_queue_id=os.environ.get("GUARD_JUDGE_DISAGREEMENT_QUEUE_ID", ""),
         random_audit_queue_id=os.environ.get("GUARD_JUDGE_RANDOM_AUDIT_QUEUE_ID", ""),
         langsmith_project_id=os.environ.get("LANGSMITH_PROJECT_ID", ""),
         judge_evaluations=repos.guard_judge_evaluations,
+        evaluation_publisher=evaluation_publisher,
         daily_cost_limit_usd=judge_daily_cost_limit,
         judge_job_lease_seconds=judge_lease_seconds,
         judge_retention_days=judge_retention_days,
@@ -1164,10 +1152,12 @@ def create_app() -> FastAPI:
             "SNOOZE_REMINDER_TEMPLATE_NAME", "snooze_reminder_v1"
         ),
         click_repo=repos.chat_not_interested_clicks,
+        evaluation_publisher=evaluation_publisher,
     )
     feedback_service = WaitingForMeFeedbackService(
         feedback_repo=repos.wfm_feedback,
         result_repo=repos.wfm_results,
+        evaluation_publisher=evaluation_publisher,
     )
     feedback_handler = FeedbackHandler(
         bot=d360_client,
@@ -1512,6 +1502,7 @@ def create_app() -> FastAPI:
     waha_message_consumer_task: asyncio.Task[None] | None = None
     ops_metrics_task: asyncio.Task[None] | None = None
     ops_gauge_task: asyncio.Task[None] | None = None
+    evaluation_publisher_task: asyncio.Task[None] | None = None
 
     async def _sample_ops_gauges() -> None:
         """Sample live gauges (inbox backlog, worker state) into ops_metrics.
@@ -1564,7 +1555,7 @@ def create_app() -> FastAPI:
         nonlocal pool_warmup_task, baileys_event_consumer_task
         nonlocal baileys_message_consumer_task
         nonlocal waha_message_consumer_task
-        nonlocal ops_metrics_task, ops_gauge_task
+        nonlocal ops_metrics_task, ops_gauge_task, evaluation_publisher_task
         # Startup: recover stale actions and isolated Guard Live Compare runs.
         try:
             recovered_guard_runs = await guard_live_compare.recover_stale_runs()
@@ -1601,6 +1592,11 @@ def create_app() -> FastAPI:
             ops_metrics_task = asyncio.create_task(ops_metrics_recorder.run())
             ops_gauge_task = asyncio.create_task(_sample_ops_gauges())
             _logger.info("ops metrics recorder started")
+        evaluation_publisher_task = asyncio.create_task(evaluation_publisher.run_loop())
+        _logger.info(
+            "evaluation publication worker started enabled=%s",
+            evaluation_publisher.enabled,
+        )
 
         # Start instance pool warm-up in the background (non-blocking).
         # Early users fall to the slow path if the pool isn't warm yet.
@@ -1680,6 +1676,13 @@ def create_app() -> FastAPI:
                 await ops_gauge_task
             except asyncio.CancelledError:
                 pass
+        if evaluation_publisher_task is not None:
+            evaluation_publisher_task.cancel()
+            try:
+                await evaluation_publisher_task
+            except asyncio.CancelledError:
+                pass
+            _logger.info("LangSmith evaluation publisher stopped")
         if alert_checker_task is not None:
             alert_checker_task.cancel()
             try:

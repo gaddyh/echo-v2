@@ -107,9 +107,11 @@ breakdown; tokens, latency, cost; and failed-case explanations. Correct-positive
 acceptance is unavailable where Gold lacks annotations needed to construct a fully
 correct positive analyzer output. A JSON report is written to the ignored
 `tests/evaluation/results/` directory; it contains case IDs and judge
-explanations, not the full Gold conversation. When `LANGSMITH_TRACING=true` and
-the LangSmith project has trace quota, traces/feedback are also created. If
-tracing is disabled or quota is exhausted, local evaluation continues. Treat
+explanations, not the full Gold conversation. Local evaluation always runs
+without LangSmith. To opt into development/offline traces, set
+`ECHO_ENVIRONMENT=evaluation`, `LANGSMITH_DEV_TRACING_ENABLED=true`, and
+`LANGSMITH_TRACING=true` before pytest imports the application modules. The
+LangSmith feedback call explicitly opts out of extended retention. Treat
 reports and any LangSmith data as sensitive evaluation artifacts.
 By default, pytest fails if any verdict or expected failure-category check
 fails; set `GUARD_JUDGE_EVAL_REPORT_ONLY=1` for report-only exploration.

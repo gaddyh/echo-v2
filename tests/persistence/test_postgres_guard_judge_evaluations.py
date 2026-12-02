@@ -131,9 +131,25 @@ async def test_queue_retry_claims_saved_judgment_without_recalling_judge(
     assert queue_retry.judge_result == {"verdict": "incorrect", "score": 0.0}
     assert queue_retry.attempt_count == 1
     assert queue_retry.queue_attempt_count == 2
+    assert queue_retry.judge_run_id == "langsmith-run-id"
     assert await repository.mark_completed(
-        queue_retry.id, lease_token=queue_retry.lease_token or ""
+        queue_retry.id,
+        lease_token=queue_retry.lease_token or "",
+        evaluation_run_id="retrospective-evaluation-run",
+        evaluation_run_start_time="2026-11-29T12:01:00+00:00",
     )
+    async with session_factory() as session:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT judge_run_id, evaluation_run_id "
+                    "FROM guard_judge_evaluations WHERE id = :id"
+                ),
+                {"id": queue_retry.id},
+            )
+        ).one()
+    assert row.judge_run_id == "langsmith-run-id"
+    assert row.evaluation_run_id == "retrospective-evaluation-run"
     assert await repository.claim_due() == []
 
 

@@ -432,6 +432,7 @@ class GuardJudgesService:
                 "judge_model": row.judge_model,
                 "judge_provider": row.judge_provider,
                 "judge_run_start_time": row.judge_run_start_time,
+                "evaluation_run_start_time": row.evaluation_run_start_time,
                 "latency_ms": row.latency_ms,
                 "prompt_tokens": row.prompt_tokens,
                 "completion_tokens": row.completion_tokens,
@@ -442,7 +443,9 @@ class GuardJudgesService:
                     else None
                 ),
                 "price_version": row.price_version,
-                "langsmith_url": self._langsmith_url(row.judge_run_id),
+                "langsmith_url": self._langsmith_url(
+                    row.evaluation_run_id or row.judge_run_id
+                ),
                 "human_reviews": [
                     {**review, "created_at": review["created_at"].isoformat()}
                     for review in review_rows
@@ -527,7 +530,7 @@ class GuardJudgesService:
             WITH latest AS (
                 SELECT DISTINCT ON (guard_type, assessment_id)
                     id, created_at, updated_at, guard_type, assessment_id,
-                    judge_result, judge_run_id
+                    judge_result, judge_run_id, evaluation_run_id
                 FROM guard_judge_evaluations
                 WHERE created_at >= :since AND judge_result IS NOT NULL
                 ORDER BY guard_type, assessment_id, created_at DESC
@@ -542,7 +545,8 @@ class GuardJudgesService:
                 END AS analyzer_decision,
                 j.judge_result->>'verdict' AS verdict,
                 j.judge_result->'failure_categories' AS failure_categories,
-                j.judge_run_id
+                j.judge_run_id,
+                j.evaluation_run_id
             FROM latest AS j
             LEFT JOIN guard_simple_assessments AS a
                 ON j.guard_type = 'security' AND j.assessment_id = a.id
@@ -567,7 +571,11 @@ class GuardJudgesService:
         for row in rows:
             row["assessment_id"] = str(row["assessment_id"])
             row["timestamp"] = row["timestamp"].isoformat()
-            row["langsmith_url"] = self._langsmith_url(row.pop("judge_run_id"))
+            evaluation_run_id = row.pop("evaluation_run_id")
+            judge_run_id = row.pop("judge_run_id")
+            row["langsmith_url"] = self._langsmith_url(
+                evaluation_run_id or judge_run_id
+            )
         return rows
 
     def _langsmith_url(self, run_id: str | None) -> str | None:

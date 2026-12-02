@@ -160,14 +160,17 @@ claim → processing → processed (terminal success)
 
 ## Privacy
 
-### LangSmith tracing
+### LangSmith evaluation and development tracing
 
-When `LANGSMITH_TRACING=true`:
+Routine production tracing is disabled by design. `LANGSMITH_TRACING=true` alone does not enable decorators or wrap the shared OpenAI client. On-demand development/offline tracing requires all of:
 
-- Service-level traces (`wfm.analysis`, `wfm.llm_analyze`, `wfm.judge`, `wfm.ingest.green`, etc.) use a separate `tracing_client` with `LANGSMITH_HIDE_INPUTS=false` — the `@traceable` sanitizers hash IDs and strip PII at the application level.
-- LLM call traces (via `wrap_openai`) use the default client. During development, `LANGSMITH_HIDE_INPUTS=false` and `LANGSMITH_HIDE_OUTPUTS=false` show full prompts/completions. Re-enable hiding for production privacy.
-- `OBSERVABILITY_HASH_KEY` is required (startup fails without it).
-- All user/chat IDs in trace metadata are HMAC-hashed via `correlation_id()` — not reversible, not enumerable.
+- `ECHO_ENVIRONMENT=development`, `test`, or `evaluation`;
+- `LANGSMITH_DEV_TRACING_ENABLED=true`; and
+- `LANGSMITH_TRACING=true`.
+
+Production evaluation publishing is separate and defaults off. It additionally requires `LANGSMITH_EVAL_PUBLISHING_ENABLED=true`, `LANGSMITH_EVAL_CONTENT_EXPORT_APPROVED=true`, and, in production, `LANGSMITH_EVAL_RETENTION_VERIFIED=true`. The seven-day retention commitment is not currently compatible with LangSmith Cloud's documented 14-day base retention, so keep production publishing disabled until that is resolved. The publisher caps source-case age at seven days, uses a durable outbox, reuses existing annotation queues, uses deterministic run/feedback IDs, and explicitly disables trace-retention extension for feedback and queue items.
+
+Judge execution and judge execution sampling are independent of LangSmith publishing. The publisher selects WFM/Guard disagreements, a configurable 1% agreement audit, and configured negative user feedback without submitting every production trace first. It never adds cases to a dataset automatically; human review remains necessary before golden-set promotion. See `.env.example` for the configuration contract. Offline evaluation can opt into development tracing explicitly; treat any non-synthetic evaluation content as sensitive.
 
 ### LangSmith dashboards
 
@@ -447,14 +450,23 @@ pytest -m eval -k judge -v -s      # Judge eval harness (real API calls)
 | `DIGEST_POLL_INTERVAL` | No | `300` | Digest worker poll interval (seconds) |
 | `DIGEST_TEMPLATE_NAME` | No | `morning_waiting_digest6` | WhatsApp template name for the morning digest |
 | `ECHO_WAITING_LIST_TOKEN_TTL_HOURS` | No | `48` | Waiting-list session token TTL |
-| `LANGSMITH_TRACING` | No | `false` | Enable LangSmith LLM tracing |
-| `LANGSMITH_HIDE_INPUTS` | No | `false` | Hide raw LLM inputs from LangSmith (set `true` for production privacy) |
-| `LANGSMITH_HIDE_OUTPUTS` | No | `false` | Hide raw LLM outputs from LangSmith (set `true` for production privacy) |
+| `ECHO_ENVIRONMENT` | No | `production` in deployment; `development` locally | Runtime environment; development tracing is rejected in production |
+| `LANGSMITH_TRACING` | No | `false` | Secondary explicit enable for development/offline tracing only |
+| `LANGSMITH_DEV_TRACING_ENABLED` | No | `false` | Enables on-demand tracing only in `development`, `test`, or `evaluation` |
+| `LANGSMITH_HIDE_INPUTS` | No | `true` | Hide inputs from development traces by default |
+| `LANGSMITH_HIDE_OUTPUTS` | No | `true` | Hide outputs from development traces by default |
 | `LANGSMITH_API_KEY` | No | — | LangSmith API key (read by LangSmith SDK) |
 | `LANGSMITH_PROJECT` | No | `echo-v2-local` | LangSmith project name |
-| `LANGSMITH_PROJECT_ID` | No | — | LangSmith project UUID |
+| `LANGSMITH_PROJECT_ID` | No | — | LangSmith project UUID for feedback/queue coordinates |
 | `LANGSMITH_WORKSPACE_ID` | No | — | LangSmith workspace ID |
-| `OBSERVABILITY_HASH_KEY` | If tracing | — | HMAC key for hashing IDs in trace metadata (required when `LANGSMITH_TRACING=true`) |
+| `OBSERVABILITY_HASH_KEY` | If development tracing | — | HMAC key for development trace correlation fields |
+| `LANGSMITH_EVAL_PUBLISHING_ENABLED` | No | `false` | Independently enables selected retrospective evaluation publication |
+| `LANGSMITH_EVAL_CONTENT_EXPORT_APPROVED` | No | `false` | Explicit approval gate for exporting case content |
+| `LANGSMITH_EVAL_RETENTION_VERIFIED` | No | `false` | Additional production gate; do not enable until retention is verified against policy |
+| `LANGSMITH_EVAL_MAX_AGE_DAYS` | No | `7` | Maximum source-case age before publication is rejected |
+| `LANGSMITH_EVAL_AGREEMENT_SAMPLE_RATE` | No | `0.01` | Local publication rate for judge agreements/random audits |
+| `LANGSMITH_EVAL_NEGATIVE_FEEDBACK_ENABLED` | No | `true` | Publish supported negative user feedback when publishing is enabled |
+| `LANGSMITH_EVAL_POSITIVE_FEEDBACK_SAMPLE_RATE` | No | `0.0` | Local sample rate for positive user feedback |
 | `JUDGE_MODEL_NAME` | No | `gpt-5.4` | LLM model for the judge (different from analyzer to reduce bias) |
 | `WFM_JUDGE_ENABLED` | No | `false` | Enable the WaitingForMe LLM judge (`wfm.judge` runs after each committed analysis) |
 | `GUARD_SECURITY_JUDGE_ENABLED` | No | `false` | Enable asynchronous Security Guard LLM-as-a-judge evaluation |
@@ -467,7 +479,6 @@ pytest -m eval -k judge -v -s      # Judge eval harness (real API calls)
 | `GUARD_JUDGE_API_KEY` | No | — | Optional judge-provider API key override (Google falls back to `GEMINI_API_KEY`) |
 | `GUARD_SECURITY_JUDGE_SAMPLE_RATE` | No | `1.0` | Fraction of committed substantive Security assessments evaluated |
 | `GUARD_EXPOSURE_JUDGE_SAMPLE_RATE` | No | `1.0` | Fraction of committed substantive Exposure assessments evaluated |
-| `GUARD_JUDGE_RANDOM_AUDIT_SAMPLE_RATE` | No | `0.05` | Fraction of correct judge verdicts routed to the random-audit queue |
 | `GUARD_JUDGE_TIMEOUT_SECONDS` | No | `60` | Per-attempt judge request timeout |
 | `GUARD_JUDGE_MAX_RETRIES` | No | `1` | Bounded retries for judge provider/schema failures |
 | `GUARD_JUDGE_DAILY_COST_LIMIT_USD` | No | `10.0` | Daily estimate budget enforced with database reservations across workers; provider billing may differ from token-based estimates |

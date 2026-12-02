@@ -54,7 +54,14 @@ class GuardJudgeEvaluationRepository(Protocol):
         queue_id: str | None,
     ) -> bool: ...
 
-    async def mark_completed(self, job_id: str, *, lease_token: str) -> bool: ...
+    async def mark_completed(
+        self,
+        job_id: str,
+        *,
+        lease_token: str,
+        evaluation_run_id: str | None = None,
+        evaluation_run_start_time: str | None = None,
+    ) -> bool: ...
 
     async def retry_or_fail(
         self,
@@ -291,7 +298,7 @@ class PostgresGuardJudgeEvaluationRepository:
                 row.budget_date = row.budget_date or now.date()
             row.price_version = price_version
             row.queue_id = queue_id
-            row.status = "queue_pending" if queue_id else "completed"
+            row.status = "queue_pending" if queue_id is not None else "completed"
             row.lease_expires_at = None
             row.next_attempt_at = now
             row.updated_at = now
@@ -299,7 +306,14 @@ class PostgresGuardJudgeEvaluationRepository:
             await session.commit()
             return True
 
-    async def mark_completed(self, job_id: str, *, lease_token: str) -> bool:
+    async def mark_completed(
+        self,
+        job_id: str,
+        *,
+        lease_token: str,
+        evaluation_run_id: str | None = None,
+        evaluation_run_start_time: str | None = None,
+    ) -> bool:
         now = datetime.now(timezone.utc)
         async with self._session_factory() as session:
             row = (
@@ -320,6 +334,10 @@ class PostgresGuardJudgeEvaluationRepository:
                 await session.rollback()
                 return False
             row.status = "completed"
+            if evaluation_run_id is not None:
+                row.evaluation_run_id = evaluation_run_id
+            if evaluation_run_start_time is not None:
+                row.evaluation_run_start_time = evaluation_run_start_time
             row.lease_expires_at = None
             row.lease_token = None
             row.last_error = None
@@ -597,7 +615,11 @@ class InMemoryGuardJudgeEvaluationRepository:
                     judge_run_id=values["judge_run_id"],
                     judge_run_start_time=values["judge_run_start_time"],
                     queue_id=values["queue_id"],
-                    status="queue_pending" if values["queue_id"] else "completed",
+                    status=(
+                        "queue_pending"
+                        if values["queue_id"] is not None
+                        else "completed"
+                    ),
                     lease_expires_at=None,
                     lease_token=None,
                     reserved_cost_usd=(
@@ -607,7 +629,14 @@ class InMemoryGuardJudgeEvaluationRepository:
                 return True
         return False
 
-    async def mark_completed(self, job_id: str, *, lease_token: str) -> bool:
+    async def mark_completed(
+        self,
+        job_id: str,
+        *,
+        lease_token: str,
+        evaluation_run_id: str | None = None,
+        evaluation_run_start_time: str | None = None,
+    ) -> bool:
         current = next((job for job in self.jobs if job.id == job_id), None)
         if (
             current is None
@@ -619,6 +648,10 @@ class InMemoryGuardJudgeEvaluationRepository:
         self._update(
             job_id,
             status="completed",
+            evaluation_run_id=evaluation_run_id or current.evaluation_run_id,
+            evaluation_run_start_time=(
+                evaluation_run_start_time or current.evaluation_run_start_time
+            ),
             lease_expires_at=None,
             lease_token=None,
             last_error=None,
@@ -731,6 +764,8 @@ def _to_job(row: GuardJudgeEvaluationRow) -> GuardJudgeOutboxJob:
         judge_provider=row.judge_provider,
         judge_run_id=row.judge_run_id,
         judge_run_start_time=row.judge_run_start_time,
+        evaluation_run_id=row.evaluation_run_id,
+        evaluation_run_start_time=row.evaluation_run_start_time,
         queue_id=row.queue_id,
     )
 

@@ -207,7 +207,7 @@ async def test_activity_merges_exposure_without_message_content() -> None:
             timezone="UTC",
             window_start=NOW - timedelta(hours=1),
             window_end=NOW,
-            created_at=NOW + timedelta(minutes=1),
+            created_at=NOW,
         )
     )
     service._exposure_assessments = exposure

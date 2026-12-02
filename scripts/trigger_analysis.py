@@ -29,19 +29,33 @@ import logging
 import os
 from datetime import datetime, timezone
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+)
 _logger = logging.getLogger("trigger_analysis")
 
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description="Manually trigger chat analysis")
     parser.add_argument("--chat", help="Chat ID to analyze (e.g. 972546610653@c.us)")
-    parser.add_argument("--user", help="User ID (required if multiple users have the same chat)")
+    parser.add_argument(
+        "--user", help="User ID (required if multiple users have the same chat)"
+    )
     parser.add_argument("--due", action="store_true", help="Analyze all due chats")
-    parser.add_argument("--force", action="store_true", help="Force analyze even if not due (resets next_analysis_at)")
-    parser.add_argument("--dry-run", action="store_true", help="Show what would be analyzed without calling LLM")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Force analyze even if not due (resets next_analysis_at)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show what would be analyzed without calling LLM",
+    )
     parser.add_argument("--no-judge", action="store_true", help="Skip the LLM judge")
-    parser.add_argument("--limit", type=int, default=20, help="Max chats to process (default 20)")
+    parser.add_argument(
+        "--limit", type=int, default=20, help="Max chats to process (default 20)"
+    )
     args = parser.parse_args()
 
     if not args.chat and not args.due:
@@ -71,10 +85,11 @@ async def main() -> None:
     raw_client = AsyncOpenAI()
     openai_client = raw_client
 
-    # Wrap with LangSmith if tracing is enabled
-    tracing_enabled = os.environ.get("LANGSMITH_TRACING", "false").lower() in ("1", "true", "yes")
-    if tracing_enabled:
+    from echo_v2.observability.tracing import dev_tracing_enabled
+
+    if dev_tracing_enabled():
         from langsmith.wrappers import wrap_openai
+
         openai_client = wrap_openai(raw_client)
 
     # Exclude the Echo bot's own service chat from analysis (same as main.py).
@@ -128,11 +143,16 @@ async def main() -> None:
             chats = result.scalars().all()
 
             if not chats:
-                print(f"No chat found with id={args.chat}" + (f" user={args.user}" if args.user else ""))
+                print(
+                    f"No chat found with id={args.chat}"
+                    + (f" user={args.user}" if args.user else "")
+                )
                 print("Available chats:")
                 all_chats = await session.execute(select(ChatRow).limit(20))
                 for c in all_chats.scalars().all():
-                    print(f"  user={c.user_id} chat={c.chat_id} version={c.activity_version}")
+                    print(
+                        f"  user={c.user_id} chat={c.chat_id} version={c.activity_version}"
+                    )
                 return
 
             if args.force:
@@ -140,7 +160,9 @@ async def main() -> None:
                 for c in chats:
                     await session.execute(
                         update(ChatRow)
-                        .where(ChatRow.user_id == c.user_id, ChatRow.chat_id == c.chat_id)
+                        .where(
+                            ChatRow.user_id == c.user_id, ChatRow.chat_id == c.chat_id
+                        )
                         .values(next_analysis_at=datetime.now(timezone.utc))
                     )
                 await session.commit()
@@ -152,12 +174,16 @@ async def main() -> None:
                 due = c.next_analysis_at is not None and c.next_analysis_at <= now
                 pending = c.activity_version > c.last_processed_version
                 status = "PENDING" if pending else "already processed (skip)"
-                print(f"Chat {c.chat_id} user={c.user_id}: version={c.activity_version} processed={c.last_processed_version} next={c.next_analysis_at} due={due} {status}")
+                print(
+                    f"Chat {c.chat_id} user={c.user_id}: version={c.activity_version} processed={c.last_processed_version} next={c.next_analysis_at} due={due} {status}"
+                )
 
             # Filter to only chats with new unprocessed versions
             chats = [c for c in chats if c.activity_version > c.last_processed_version]
             if not chats:
-                print("No chats with unprocessed versions. Use --force with a new message to trigger re-analysis.")
+                print(
+                    "No chats with unprocessed versions. Use --force with a new message to trigger re-analysis."
+                )
                 return
 
         elif args.due:
@@ -167,7 +193,9 @@ async def main() -> None:
             chats = due_chats
             print(f"Found {len(chats)} due chats")
             for c in chats:
-                print(f"  user={c.user_id} chat={c.chat_id} version={c.activity_version} processed={c.last_processed_version}")
+                print(
+                    f"  user={c.user_id} chat={c.chat_id} version={c.activity_version} processed={c.last_processed_version}"
+                )
 
     if args.dry_run:
         print("\nDry run — not calling LLM.")
@@ -179,9 +207,10 @@ async def main() -> None:
 
     print(f"\nAnalyzing {len(chats)} chat(s)...")
     for chat in chats:
-        if hasattr(chat, 'user_id'):
+        if hasattr(chat, "user_id"):
             # It's a ChatRow ORM object — convert to ChatState
             from echo_v2.domain.chat import ChatState, MessageDirection
+
             chat_state = ChatState(
                 user_id=chat.user_id,
                 chat_id=chat.chat_id,
@@ -194,7 +223,9 @@ async def main() -> None:
         else:
             chat_state = chat  # Already a ChatState from list_due
 
-        print(f"\n--- Processing {chat_state.chat_id} (user={chat_state.user_id}, version={chat_state.activity_version}) ---")
+        print(
+            f"\n--- Processing {chat_state.chat_id} (user={chat_state.user_id}, version={chat_state.activity_version}) ---"
+        )
         try:
             result = await worker._process_chat(chat_state)
             print(f"  Result: {result}")

@@ -132,6 +132,7 @@ class PostgresWaitingForMeFeedbackRepository:
             provider_message_id=row.provider_message_id,
             created_at=row.created_at,
             expires_at=row.expires_at,
+            id=str(row.id),
         )
 
 

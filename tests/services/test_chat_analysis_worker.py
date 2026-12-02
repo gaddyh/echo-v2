@@ -1222,6 +1222,20 @@ class _FakeJudge:
         return self._result
 
 
+class _FakeEvaluationPublisher:
+    enabled = True
+
+    def __init__(self, *, error: Exception | None = None) -> None:
+        self.calls: list[dict] = []
+        self.error = error
+
+    async def enqueue_wfm_judge(self, **kwargs) -> bool:
+        self.calls.append(kwargs)
+        if self.error is not None:
+            raise self.error
+        return True
+
+
 class _JudgeTestProcessor:
     """Processor that returns a PreparedAnalysis with conversation_input set."""
 
@@ -1301,99 +1315,47 @@ async def test_run_judge_calls_judge_and_logs_score():
     assert len(judge.calls) == 1
 
 
-async def test_run_judge_creates_feedback_when_run_tree_exists():
-    """_run_judge creates LangSmith feedback when run_tree is not None."""
+async def test_run_judge_enqueues_selected_case_after_analysis_commit():
     repo = InMemoryChatStateRepository()
-    judge = _FakeJudge(score=1.0, explanation="perfect", run_id="judge-run-1")
+    judge = _FakeJudge(score=0.0, explanation="wrong")
+    publisher = _FakeEvaluationPublisher()
     worker = ChatAnalysisWorker(
         chat_state_repo=repo,
         processor=RecordingAnalysisProcessor(),
         commit_repo=_make_commit_repo(repo),
         judge=judge,
+        evaluation_publisher=publisher,
     )
 
-    run_tree = MagicMock()
-    run_tree.id = "analysis-run-123"
-
-    with (
-        patch("langsmith.run_helpers.get_current_run_tree", return_value=run_tree),
-        patch("echo_v2.services.chat_analysis_worker.tracing_client") as mock_client,
-    ):
-        await worker._run_judge(_make_prepared(conv_input=_make_conv_input()))
-
-    mock_client.create_feedback.assert_called_once()
-    fb_kwargs = mock_client.create_feedback.call_args.kwargs
-    assert fb_kwargs["run_id"] == "analysis-run-123"
-    assert fb_kwargs["key"] == "judge_correctness"
-    assert fb_kwargs["score"] == 1.0
-    assert fb_kwargs["comment"] == "perfect"
+    await worker._run_judge(
+        _make_prepared(conv_input=_make_conv_input()),
+        result_id="result-1",
+        execution_started_at=datetime.now(timezone.utc),
+    )
+    assert len(judge.calls) == 1
+    assert publisher.calls[0]["result_id"] == "result-1"
+    assert publisher.calls[0]["judge_result"].score == 0.0
 
 
-async def test_run_judge_adds_to_annotation_queue_on_low_score():
-    """_run_judge adds to annotation queue when score <= 0.5 and queue_id is set."""
+async def test_run_judge_publication_failure_does_not_fail_judge():
     repo = InMemoryChatStateRepository()
-    judge = _FakeJudge(score=0.0, explanation="wrong", run_id="judge-run-2")
+    judge = _FakeJudge(score=0.0, explanation="wrong")
+    publisher = _FakeEvaluationPublisher(error=RuntimeError("publisher down"))
     worker = ChatAnalysisWorker(
         chat_state_repo=repo,
         processor=RecordingAnalysisProcessor(),
         commit_repo=_make_commit_repo(repo),
         judge=judge,
+        evaluation_publisher=publisher,
     )
 
-    run_tree = MagicMock()
-    run_tree.id = "analysis-run-456"
-
-    env = {
-        "JUDGE_ANNOTATION_QUEUE_ID": "queue-123",
-        "LANGSMITH_PROJECT_ID": "proj-123",
-    }
-    with (
-        patch.dict(os.environ, env),
-        patch("langsmith.run_helpers.get_current_run_tree", return_value=run_tree),
-        patch("echo_v2.services.chat_analysis_worker.tracing_client") as mock_client,
-    ):
-        mock_client.annotation_queues.items.create = AsyncMock()
-        await worker._run_judge(_make_prepared(conv_input=_make_conv_input()))
-
-    mock_client.flush.assert_called_once()
-    mock_client.annotation_queues.items.create.assert_called_once()
-    create_kwargs = mock_client.annotation_queues.items.create.call_args.kwargs
-    assert create_kwargs["queue_id"] == "queue-123"
-    items = create_kwargs["items"]
-    assert items[0]["run_id"] == "judge-run-2"
-    assert items[0]["session_id"] == "proj-123"
-
-
-async def test_run_judge_annotation_queue_failure_logged():
-    """_run_judge logs when adding to annotation queue fails."""
-    repo = InMemoryChatStateRepository()
-    judge = _FakeJudge(score=0.0, explanation="wrong", run_id="judge-run-3")
-    worker = ChatAnalysisWorker(
-        chat_state_repo=repo,
-        processor=RecordingAnalysisProcessor(),
-        commit_repo=_make_commit_repo(repo),
-        judge=judge,
+    await worker._run_judge(
+        _make_prepared(conv_input=_make_conv_input()),
+        result_id="result-2",
+        execution_started_at=datetime.now(timezone.utc),
     )
-
-    run_tree = MagicMock()
-    run_tree.id = "analysis-run-789"
-
-    env = {
-        "JUDGE_ANNOTATION_QUEUE_ID": "queue-456",
-        "LANGSMITH_PROJECT_ID": "proj-456",
-    }
-    with (
-        patch.dict(os.environ, env),
-        patch("langsmith.run_helpers.get_current_run_tree", return_value=run_tree),
-        patch("echo_v2.services.chat_analysis_worker.tracing_client") as mock_client,
-    ):
-        mock_client.annotation_queues.items.create = AsyncMock(
-            side_effect=RuntimeError("queue API down")
-        )
-        # Should not raise — failure is logged
-        await worker._run_judge(_make_prepared(conv_input=_make_conv_input()))
-
-    mock_client.flush.assert_called_once()
+    assert len(judge.calls) == 1
+    assert len(publisher.calls) == 1
 
 
 async def test_run_judge_handles_exception():
@@ -1412,16 +1374,18 @@ async def test_run_judge_handles_exception():
     await worker._run_judge(_make_prepared(conv_input=_make_conv_input()))
 
 
-async def test_process_chat_runs_judge_on_commit():
-    """_process_chat runs the judge after a successful commit."""
+async def test_process_chat_persists_result_and_runs_judge_when_publisher_fails():
     repo = InMemoryChatStateRepository()
     judge = _FakeJudge(score=1.0)
     processor = _JudgeTestProcessor()
+    commit_repo = _make_commit_repo(repo)
+    publisher = _FakeEvaluationPublisher(error=RuntimeError("publisher unavailable"))
     worker = ChatAnalysisWorker(
         chat_state_repo=repo,
         processor=processor,
-        commit_repo=_make_commit_repo(repo),
+        commit_repo=commit_repo,
         judge=judge,
+        evaluation_publisher=publisher,
     )
 
     now = datetime.now(timezone.utc)
@@ -1433,3 +1397,5 @@ async def test_process_chat_runs_judge_on_commit():
     assert result == "committed"
     assert len(processor.calls) == 1
     assert len(judge.calls) == 1
+    assert len(commit_repo._results._results) == 1
+    assert len(publisher.calls) == 1

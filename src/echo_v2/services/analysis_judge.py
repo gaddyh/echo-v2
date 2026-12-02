@@ -19,14 +19,14 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import uuid4
-
-from langsmith import traceable
 
 from echo_v2.domain.ai_usage_event import AiUsageStatus, AiUsageType
 from echo_v2.domain.waiting_for_me import WaitingForMeResult
+from echo_v2.observability.tracing import dev_traceable as traceable
 from echo_v2.observability.tracing import tracing_client
 
 if TYPE_CHECKING:
@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 __all__ = ["AnalysisJudge", "ChatCompletionClient", "JudgeResult"]
 
 _logger = logging.getLogger("echo_v2.services.analysis_judge")
+ANALYSIS_JUDGE_PROMPT_VERSION = "wfm-judge-v1"
 
 
 class ChatCompletionClient(Protocol):
@@ -137,6 +138,9 @@ class JudgeResult:
     explanation: str
     run_id: str | None = None
     run_start_time: str | None = None
+    status: Literal["success", "failed", "invalid"] = "success"
+    model: str | None = None
+    prompt_version: str | None = None
 
 
 class AnalysisJudge:
@@ -210,6 +214,9 @@ class AnalysisJudge:
                 explanation=f"judge error: {exc}",
                 run_id=run_id,
                 run_start_time=run_start_time,
+                status="failed",
+                model=self._model,
+                prompt_version=ANALYSIS_JUDGE_PROMPT_VERSION,
             )
 
         usage = getattr(response, "usage", None)
@@ -223,6 +230,8 @@ class AnalysisJudge:
         parsed = _parse_judge_output(raw)
         parsed.run_id = run_id
         parsed.run_start_time = run_start_time
+        parsed.model = self._model
+        parsed.prompt_version = ANALYSIS_JUDGE_PROMPT_VERSION
         return parsed
 
     async def _record_usage(
@@ -283,16 +292,26 @@ def _parse_judge_output(raw: str) -> JudgeResult:
         data = json.loads(raw)
     except json.JSONDecodeError:
         _logger.warning("judge output not valid JSON: %r", raw)
-        return JudgeResult(score=0.5, explanation="judge output parse error")
+        return JudgeResult(
+            score=0.5, explanation="judge output parse error", status="invalid"
+        )
 
     score = data.get("score")
     if score is None:
-        return JudgeResult(score=0.5, explanation="judge output missing score")
+        return JudgeResult(
+            score=0.5, explanation="judge output missing score", status="invalid"
+        )
 
+    status: Literal["success", "invalid"] = "success"
     try:
         score = float(score)
     except (TypeError, ValueError):
         score = 0.5
+        status = "invalid"
+    else:
+        if not math.isfinite(score):
+            score = 0.5
+            status = "invalid"
 
     # Clamp to allowed values.
     if score >= 0.75:
@@ -303,4 +322,4 @@ def _parse_judge_output(raw: str) -> JudgeResult:
         score = 0.5
 
     explanation = str(data.get("explanation", ""))
-    return JudgeResult(score=score, explanation=explanation)
+    return JudgeResult(score=score, explanation=explanation, status=status)

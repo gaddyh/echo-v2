@@ -58,8 +58,7 @@ class LLMTimeParser:
     ``utc_datetime`` field in ISO 8601 format. The parser validates the
     output and raises :class:`TimeParseError` on any problem.
 
-    The OpenAI client is injected (not created per-call) so it can be
-    wrapped with ``langsmith.wrappers.wrap_openai`` for automatic tracing.
+    The shared OpenAI client may be wrapped for explicitly enabled development tracing.
 
     Args:
         client: An OpenAI-compatible async client (e.g.

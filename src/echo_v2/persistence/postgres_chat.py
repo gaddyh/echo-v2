@@ -691,6 +691,7 @@ class PostgresWaitingForMeResultRepository:
             model=row.model,
             prompt_version=row.prompt_version,
             analyzer_version=row.analyzer_version,
+            created_at=row.created_at,
         )
 
 

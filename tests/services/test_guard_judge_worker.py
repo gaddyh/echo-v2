@@ -6,7 +6,6 @@ import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -34,6 +33,7 @@ from echo_v2.persistence.guard_simple_repositories import (
 from echo_v2.persistence.parent_attention_delivery import (
     InMemoryParentAttentionDeliveryOutcomeRepository,
 )
+from echo_v2.services.evaluation_publisher import EvaluationCaseExpired
 from echo_v2.services.guard_simple_processor import GuardSimplePreparedAnalysis
 from echo_v2.services.guard_simple_worker import GuardSimpleAnalysisWorker
 
@@ -150,31 +150,28 @@ class FakeDelivery:
         raise AssertionError("judge failure must not affect delivery")
 
 
-class FakeAnnotationQueues:
-    def __init__(self) -> None:
-        self.items = AsyncMock()
+class FakeEvaluationPublisher:
+    enabled = True
 
+    def __init__(self, *, fail: bool = False, error: Exception | None = None) -> None:
+        self.calls: list[tuple[str, str]] = []
+        self.fail = fail
+        self.error = error
 
-class FakeTracing:
-    def __init__(self) -> None:
-        self.feedback = []
-        self.annotation_queues = FakeAnnotationQueues()
+    def can_publish_timestamp(self, _timestamp: datetime) -> bool:
+        return True
 
-    def create_feedback(self, **kwargs) -> None:
-        self.feedback.append(kwargs)
-
-
-class FailingTracing(FakeTracing):
-    def create_feedback(self, **kwargs) -> None:
-        raise RuntimeError("LangSmith unavailable")
+    async def publish_guard_judgment(self, *, job, queue_id: str) -> tuple[str, str]:
+        if self.error is not None:
+            raise self.error
+        if self.fail:
+            raise RuntimeError("LangSmith unavailable")
+        self.calls.append((job.assessment_id, queue_id))
+        return "evaluation-run-1", NOW.isoformat()
 
 
 @pytest.mark.asyncio
-async def test_judge_runs_after_alert_path_and_queues_potential_missed_case(
-    monkeypatch,
-) -> None:
-    import echo_v2.services.guard_simple_worker as worker_module
-
+async def test_judge_runs_after_alert_path_and_queues_potential_missed_case() -> None:
     states = InMemoryGuardChatStateRepository()
     await states.upsert_on_message(
         child_user_id="child",
@@ -189,8 +186,7 @@ async def test_judge_runs_after_alert_path_and_queues_potential_missed_case(
     events: list[str] = []
     release = asyncio.Event()
     judge = FakeJudge(events, release)
-    tracing = FakeTracing()
-    monkeypatch.setattr(worker_module, "tracing_client", tracing)
+    publisher = FakeEvaluationPublisher()
     worker = GuardSimpleAnalysisWorker(
         state_repo=states,
         processor=FakeProcessor(),
@@ -204,6 +200,7 @@ async def test_judge_runs_after_alert_path_and_queues_potential_missed_case(
         delivery=FakeDelivery(events),
         security_judge=judge,
         judge_evaluations=judge_evaluations,
+        evaluation_publisher=publisher,
         potential_missed_queue_id="missed-queue",
         disagreement_queue_id="disagreement-queue",
         random_audit_queue_id="audit-queue",
@@ -222,12 +219,9 @@ async def test_judge_runs_after_alert_path_and_queues_potential_missed_case(
     assert await worker.run_once()
     await worker.drain_judge_tasks()
 
-    assert tracing.feedback[0]["key"] == "guard_security_judge_verdict"
-    tracing.annotation_queues.items.create.assert_awaited_once()
-    assert (
-        tracing.annotation_queues.items.create.await_args.kwargs["queue_id"]
-        == "missed-queue"
-    )
+    assert publisher.calls == [("guard-simple-1", "missed-queue")]
+    assert judge_evaluations.jobs[0].judge_run_id == "judge-run-1"
+    assert judge_evaluations.jobs[0].evaluation_run_id == "evaluation-run-1"
 
 
 @pytest.mark.asyncio
@@ -355,10 +349,9 @@ async def test_judge_result_database_failure_does_not_block_alerts() -> None:
 
 
 @pytest.mark.asyncio
-async def test_langsmith_failure_keeps_evaluation_retryable_without_alert_effects(
-    monkeypatch,
-) -> None:
-    import echo_v2.services.guard_simple_worker as worker_module
+async def test_evaluation_publisher_failure_keeps_retryable_without_alert_effects() -> (
+    None
+):
 
     states = InMemoryGuardChatStateRepository()
     await states.upsert_on_message(
@@ -375,11 +368,7 @@ async def test_langsmith_failure_keeps_evaluation_retryable_without_alert_effect
     release = asyncio.Event()
     release.set()
     judge = FakeJudge(events, release)
-    tracing = FailingTracing()
-    tracing.annotation_queues.items.create = AsyncMock(
-        side_effect=RuntimeError("LangSmith down")
-    )
-    monkeypatch.setattr(worker_module, "tracing_client", tracing)
+    publisher = FakeEvaluationPublisher(fail=True)
     worker = GuardSimpleAnalysisWorker(
         state_repo=states,
         processor=FakeProcessor(),
@@ -393,6 +382,7 @@ async def test_langsmith_failure_keeps_evaluation_retryable_without_alert_effect
         delivery=FakeDelivery(events),
         security_judge=judge,
         judge_evaluations=outbox,
+        evaluation_publisher=publisher,
         potential_missed_queue_id="missed-queue",
     )
 
@@ -454,6 +444,7 @@ def _make_worker_for_helper_tests(
     outbox: InMemoryGuardJudgeEvaluationRepository | None = None,
     judge: FakeJudge | None = None,
     pipeline_events=None,
+    evaluation_publisher=None,
     daily_cost_limit_usd: float | None = 10.0,
     security_sample_rate: float = 1.0,
     judge_job_lease_seconds: int = 300,
@@ -475,11 +466,19 @@ def _make_worker_for_helper_tests(
         security_judge=judge,
         judge_evaluations=repository,
         pipeline_events=pipeline_events,
+        evaluation_publisher=evaluation_publisher,
         daily_cost_limit_usd=daily_cost_limit_usd,
         security_judge_sample_rate=security_sample_rate,
         judge_job_lease_seconds=judge_job_lease_seconds,
         judge_retention_days=judge_retention_days,
     )
+
+
+class ExpiredEvaluationPublisher:
+    enabled = True
+
+    async def publish_guard_judgment(self, **_kwargs):
+        raise EvaluationCaseExpired("expired")
 
 
 @pytest.mark.asyncio
@@ -662,6 +661,41 @@ async def test_judge_job_payload_uses_current_serializer_and_skips_ineligible_in
 
 
 @pytest.mark.asyncio
+async def test_expired_publication_candidate_is_skipped_without_retries() -> None:
+    events: list[str] = []
+    release = asyncio.Event()
+    release.set()
+    judge = FakeJudge(events, release)
+    repository = InMemoryGuardJudgeEvaluationRepository()
+    worker = _make_worker_for_helper_tests(
+        outbox=repository,
+        judge=judge,
+        evaluation_publisher=ExpiredEvaluationPublisher(),
+    )
+    job = await _claimed_security_job(repository, judge)
+    saved = await repository.save_judgment(
+        job.id,
+        lease_token=job.lease_token or "",
+        result={"verdict": "incorrect", "score": 0.0},
+        judge_model="judge-model",
+        judge_provider="openai",
+        judge_run_id="judge-run",
+        judge_run_start_time=NOW.isoformat(),
+        latency_ms=1,
+        prompt_tokens=None,
+        completion_tokens=None,
+        total_tokens=None,
+        estimated_cost_usd=None,
+        price_version=None,
+        queue_id="queue-id",
+    )
+    assert saved
+    [queue_job] = await repository.claim_due()
+    await worker._route_saved_judgment(queue_job)
+    assert repository.jobs[0].status == "skipped"
+    assert repository.jobs[0].judge_run_id == "judge-run"
+
+
 async def test_worker_configuration_and_telemetry_fail_closed() -> None:
     from echo_v2.services.guard_simple_worker import _sampled
 

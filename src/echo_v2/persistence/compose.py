@@ -1,9 +1,7 @@
 """Composition helpers for the Postgres persistence layer.
 
-Builds standalone repositories and a :class:`PostgresUnitOfWork` factory
-from :class:`DBSettings`, for use by the future app bootstrap. Not wired
-into FastAPI in this milestone — the module-level ``green_webhook_router``
-singleton stays in-memory so tests without Docker keep working.
+Builds repositories and a :class:`PostgresUnitOfWork` factory from
+:class:`DBSettings` for the FastAPI application and persistence tests.
 """
 
 from __future__ import annotations
@@ -27,6 +25,9 @@ from echo_v2.persistence.credential_cipher import (
 from echo_v2.persistence.db import (
     async_session_factory,
     create_async_engine_from_settings,
+)
+from echo_v2.persistence.evaluation_publications import (
+    PostgresEvaluationPublicationRepository,
 )
 from echo_v2.persistence.green_instance_pool import (
     PostgresGreenInstancePoolRepository,
@@ -145,6 +146,7 @@ class PostgresRepos:
     guard_feedback: PostgresGuardFeedbackRepository
     guard_eval: PostgresGuardEvalRepository
     guard_judge_evaluations: PostgresGuardJudgeEvaluationRepository
+    evaluation_publications: PostgresEvaluationPublicationRepository
     alerted_incidents: PostgresAlertedIncidentRepository
     wfm_feedback: PostgresWaitingForMeFeedbackRepository
     wfm_actions: PostgresWaitingForMeActionRepository
@@ -212,6 +214,7 @@ def build_postgres_repos(settings: DBSettings) -> PostgresRepos:
     guard_feedback = PostgresGuardFeedbackRepository(factory)
     guard_eval = PostgresGuardEvalRepository(factory)
     guard_judge_evaluations = PostgresGuardJudgeEvaluationRepository(factory)
+    evaluation_publications = PostgresEvaluationPublicationRepository(factory)
     alerted_incidents = PostgresAlertedIncidentRepository(factory)
     wfm_feedback = PostgresWaitingForMeFeedbackRepository(factory)
     wfm_actions = PostgresWaitingForMeActionRepository(factory)
@@ -263,6 +266,7 @@ def build_postgres_repos(settings: DBSettings) -> PostgresRepos:
         guard_feedback=guard_feedback,
         guard_eval=guard_eval,
         guard_judge_evaluations=guard_judge_evaluations,
+        evaluation_publications=evaluation_publications,
         alerted_incidents=alerted_incidents,
         wfm_feedback=wfm_feedback,
         wfm_actions=wfm_actions,

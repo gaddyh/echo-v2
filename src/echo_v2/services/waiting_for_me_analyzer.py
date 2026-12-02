@@ -12,8 +12,7 @@ Returns a :class:`WaitingForMeResult` with one of three decisions:
 The prompt is designed to be narrow — it does not ask the LLM to decide
 importance, urgency, timing, or what to notify. Only: where is the ball?
 
-The OpenAI client is injected (not created per-call) so it can be wrapped
-with ``langsmith.wrappers.wrap_openai`` for automatic LLM tracing.
+The shared OpenAI client may be wrapped for explicitly enabled development tracing.
 """
 
 from __future__ import annotations
@@ -24,14 +23,13 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
-from langsmith import traceable
-
 from echo_v2.domain.ai_usage_event import AiUsageStatus, AiUsageType
 from echo_v2.domain.waiting_for_me import (
     NextOwner,
     WaitingForMeDecision,
     WaitingForMeResult,
 )
+from echo_v2.observability.tracing import dev_traceable as traceable
 from echo_v2.observability.tracing import tracing_client
 from echo_v2.services.waiting_for_me_prompts import (
     DEFAULT_PROMPT_VERSION,
@@ -139,7 +137,7 @@ class AnalysisError(Exception):
 class ChatCompletionClient(Protocol):
     """Narrow protocol for an OpenAI-compatible chat completion client.
 
-    Both ``AsyncOpenAI`` and ``wrap_openai(AsyncOpenAI(...))`` satisfy this.
+    The application may inject a development-wrapped client when explicitly enabled.
     """
 
     chat: Any
@@ -189,8 +187,7 @@ def safe_analysis_output(output: WaitingForMeResult) -> dict[str, Any]:
 class LLMWaitingForMeAnalyzer:
     """LLM-based WaitingForMe analyzer using the OpenAI API.
 
-    The OpenAI client is injected so it can be wrapped with
-    ``langsmith.wrappers.wrap_openai`` for automatic LLM tracing.
+    The shared OpenAI client may be wrapped for explicitly enabled development tracing.
 
     Args:
         client: An OpenAI-compatible async client (e.g.

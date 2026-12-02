@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Protocol
+from uuid import uuid4
 
 from echo_v2.domain.feedback import (
     ActionCommandResult,
@@ -120,6 +121,7 @@ class InMemoryWaitingForMeFeedbackRepository:
             provider_message_id=provider_message_id,
             created_at=datetime.now(timezone.utc),
             expires_at=expires_at,
+            id=str(uuid4()),
         )
         self._rows.append(feedback)
         return feedback

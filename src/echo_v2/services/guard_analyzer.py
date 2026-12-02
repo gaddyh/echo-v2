@@ -11,8 +11,7 @@ The analyzer will likely add prompt versioning, tracing, a summary rewriter,
 and a separate alert policy, but the semantic output contract is expected
 to stay stable.
 
-The OpenAI client is injected (not created per-call) so it can be wrapped
-with ``langsmith.wrappers.wrap_openai`` for automatic LLM tracing.
+The shared OpenAI client may be wrapped for explicitly enabled development tracing.
 """
 
 from __future__ import annotations

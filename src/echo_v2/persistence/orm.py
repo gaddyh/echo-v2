@@ -1273,6 +1273,8 @@ class GuardJudgeEvaluationRow(Base):
     judge_provider: Mapped[str | None] = mapped_column(Text, nullable=True)
     judge_run_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     judge_run_start_time: Mapped[str | None] = mapped_column(Text, nullable=True)
+    evaluation_run_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    evaluation_run_start_time: Mapped[str | None] = mapped_column(Text, nullable=True)
     queue_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     latency_ms: Mapped[float | None] = mapped_column(nullable=True)
     prompt_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -2918,3 +2920,60 @@ class OpsMetricRow(Base):
     )
 
     __table_args__ = (Index("ix_ops_metrics_metric_bucket", "metric", "bucket_start"),)
+
+
+class EvaluationPublicationRow(Base):
+    __tablename__ = "evaluation_publications"
+
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    case_key: Mapped[str] = mapped_column(Text, nullable=False)
+    case_type: Mapped[str] = mapped_column(Text, nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    queue_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    queued_queue_ids: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="pending")
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    lease_token: Mapped[str | None] = mapped_column(Uuid, nullable=True)
+    run_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    run_start_time: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("case_key", name="evaluation_publications_case_key"),
+        CheckConstraint(
+            "status IN ('pending', 'running', 'completed', 'failed', 'expired')",
+            name="evaluation_publications_status_check",
+        ),
+        Index(
+            "ix_evaluation_publications_due",
+            "status",
+            "next_attempt_at",
+            "lease_expires_at",
+        ),
+        Index("ix_evaluation_publications_expiry", "expires_at"),
+        Index(
+            "ix_evaluation_publications_terminal_cleanup",
+            "status",
+            "updated_at",
+        ),
+    )

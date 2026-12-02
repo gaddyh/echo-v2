@@ -577,14 +577,14 @@ claim → processing → processed (terminal success)
 
 ## Observability and privacy
 
-### LangSmith tracing
+### LangSmith evaluation and development tracing
 
-When `LANGSMITH_TRACING=true`:
-- Service-level traces (`wfm.analysis`, `wfm.llm_analyze`, `wfm.judge`, `wfm.ingest.green`, etc.) use a separate `tracing_client` (`observability/tracing.py`) with `LANGSMITH_HIDE_INPUTS=false` — the `@traceable` sanitizers hash IDs and strip PII at the application level, so hiding is redundant and harmful for these traces.
-- LLM call traces (via `wrap_openai`) use the default client. During development, `LANGSMITH_HIDE_INPUTS=false` and `LANGSMITH_HIDE_OUTPUTS=false` show full prompts/completions. Set to `true` for production privacy.
-- `OBSERVABILITY_HASH_KEY` is required (startup fails without it).
-- All user/chat IDs in trace metadata are HMAC-hashed via `correlation_id()` — not reversible, not enumerable.
-- `@traceable` sanitizers strip PII from every traced method's inputs/outputs.
+- Routine production tracing is disabled: `@dev_traceable` and the shared OpenAI wrapper require `ECHO_ENVIRONMENT` to be `development`, `test`, or `evaluation`, plus both `LANGSMITH_DEV_TRACING_ENABLED=true` and `LANGSMITH_TRACING=true`.
+- Production evaluation publication is independently disabled by default. It uses selected persisted cases and a short-lived PG outbox; it does not require an existing production trace ID.
+- The publisher only sends after `LANGSMITH_EVAL_PUBLISHING_ENABLED=true` and explicit content approval. Production additionally requires `LANGSMITH_EVAL_RETENTION_VERIFIED=true`.
+- Publisher selection is local: disagreements 100%, agreements/random audit 1%, negative user feedback 100%, positive feedback 0% by default. This does not change judge execution or its sampling.
+- LangSmith Cloud's documented 14-day base retention exceeds the intended 7-day message-content commitment. Production content publishing remains disabled until the policy/retention conflict is resolved. Cases older than `LANGSMITH_EVAL_MAX_AGE_DAYS` (capped at 7) are not published.
+- Feedback and queue item calls explicitly use `extend_trace_retention=False`; queue items are checked before insertion and run/feedback IDs are deterministic for retry idempotency.
 
 ### LangSmith dashboards
 

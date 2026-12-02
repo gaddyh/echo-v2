@@ -42,14 +42,14 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from langsmith import traceable
-
 from echo_v2.domain.feedback import (
     FeedbackVerdict,
     HandlingOutcome,
+    WaitingForMeFeedback,
 )
 from echo_v2.observability.privacy import correlation_id
-from echo_v2.observability.tracing import tracing_client
+from echo_v2.observability.tracing import dev_traceable as traceable
+from echo_v2.observability.tracing import dev_tracing_enabled, tracing_client
 from echo_v2.persistence.chat_repositories import (
     WaitingForMeActiveRepository,
     WaitingForMeResultRepository,
@@ -60,6 +60,7 @@ from echo_v2.persistence.feedback_repositories import (
     WaitingForMeActionRepository,
     WaitingForMeFeedbackRepository,
 )
+from echo_v2.services.evaluation_publisher import LangSmithEvaluationPublisher
 from echo_v2.services.time_presets import preset_to_utc as _preset_to_utc
 
 __all__ = ["WaitingForMeActionService", "WaitingForMeFeedbackService"]
@@ -78,6 +79,12 @@ DEFAULT_TZ = "Asia/Jerusalem"
 _NOT_INTERESTED_SNOOZE_HOURS = 24
 _NOT_INTERESTED_SNOOZE_DAYS_WEEK = 7
 _NOT_INTERESTED_PERMANENT_THRESHOLD = 4
+
+
+def _development_feedback_export_enabled() -> bool:
+    return dev_tracing_enabled() and os.environ.get(
+        "LANGSMITH_EVAL_CONTENT_EXPORT_APPROVED", "false"
+    ).strip().lower() in {"1", "true", "yes"}
 
 
 def _next_digest_at(
@@ -167,6 +174,7 @@ class WaitingForMeActionService:
         token_service: Any | None = None,
         reminder_template_name: str = "snooze_reminder_v1",
         click_repo: ChatNotInterestedClickRepository | None = None,
+        evaluation_publisher: LangSmithEvaluationPublisher | None = None,
     ) -> None:
         self._active_repo = active_repo
         self._action_repo = action_repo
@@ -179,6 +187,160 @@ class WaitingForMeActionService:
         self._token_service = token_service
         self._reminder_template_name = reminder_template_name
         self._click_repo = click_repo
+        self._evaluation_publisher = evaluation_publisher
+        self._feedback_annotation_tasks: set[asyncio.Task[None]] = set()
+
+    async def _enqueue_evaluation_feedback(
+        self, feedback: WaitingForMeFeedback | None
+    ) -> None:
+        if feedback is None or self._evaluation_publisher is None:
+            return
+        try:
+            await self._evaluation_publisher.enqueue_user_feedback(feedback)
+        except Exception as exc:  # noqa: BLE001 - feedback action must not fail
+            _logger.error(
+                "user-feedback evaluation enqueue failed error_type=%s",
+                type(exc).__name__,
+            )
+
+    def _schedule_false_positive_annotation(
+        self, *, result_id: str | None, user_id: str
+    ) -> None:
+        if (
+            self._evaluation_publisher is not None
+            or result_id is None
+            or not _development_feedback_export_enabled()
+        ):
+            return
+        asyncio.create_task(
+            self._enqueue_user_annotation(result_id=result_id, user_id=user_id)
+        )
+
+    @traceable(name="wfm.user_false_positive", client=tracing_client)
+    async def _trace_user_false_positive(
+        self,
+        *,
+        conversation: list[dict[str, Any]],
+        analyzer_decision: str,
+        next_owner: str | None,
+        open_obligation: str | None,
+        analyzer_reason: str | None,
+        analyzer_confidence: float | None,
+        model: str | None,
+        prompt_version: str | None,
+        analyzer_version: str | None,
+        target_version: int,
+        user_id_hash: str,
+    ) -> tuple[str | None, str | None]:
+        from langsmith.run_helpers import get_current_run_tree
+
+        if not _development_feedback_export_enabled():
+            return None, None
+        run_tree = get_current_run_tree()
+        if run_tree is None:
+            return None, None
+        run_tree.add_metadata(
+            {"user_id_hash": user_id_hash, "feedback_source": "user_false_positive"}
+        )
+        return str(run_tree.id), run_tree.start_time.isoformat()
+
+    async def _enqueue_user_annotation(self, *, result_id: str, user_id: str) -> None:
+        if not _development_feedback_export_enabled():
+            return
+        queue_id = os.environ.get("USER_ANNOTATION_QUEUE_ID", "")
+        if not queue_id or self._result_repo is None:
+            return
+        try:
+            result = await self._result_repo.get_by_id(result_id)
+            if result is None or not result.conversation_snapshot:
+                return
+            messages = result.conversation_snapshot.get("messages")
+            if not messages:
+                return
+            run_id, run_start_time = await self._trace_user_false_positive(
+                conversation=messages,
+                analyzer_decision=result.decision.value,
+                next_owner=(result.next_owner.value if result.next_owner else None),
+                open_obligation=result.open_obligation,
+                analyzer_reason=result.reason,
+                analyzer_confidence=result.confidence,
+                model=result.model,
+                prompt_version=result.prompt_version,
+                analyzer_version=result.analyzer_version,
+                target_version=result.target_version,
+                user_id_hash=correlation_id(user_id),
+            )
+            if run_id is not None and run_start_time is not None:
+                tracing_client.flush()
+                await self._enqueue_with_retry(
+                    queue_id=queue_id,
+                    run_id=run_id,
+                    session_id=os.environ.get("LANGSMITH_PROJECT_ID", ""),
+                    run_start_time=run_start_time,
+                    result_id=result_id,
+                )
+        except Exception as exc:  # noqa: BLE001 - development helper is best-effort
+            _logger.warning(
+                "development annotation verification failed result_id=%s error_type=%s",
+                result_id,
+                type(exc).__name__,
+            )
+
+    async def _enqueue_with_retry(
+        self,
+        *,
+        queue_id: str,
+        run_id: str,
+        session_id: str,
+        run_start_time: str,
+        result_id: str,
+        max_wait: float = 60.0,
+        poll_interval: float = 3.0,
+        _run_checker: Any = None,
+    ) -> None:
+        if not _development_feedback_export_enabled():
+            return
+        if _run_checker is None:
+            from langsmith import Client
+
+            client = Client(
+                api_key=os.environ.get("LANGSMITH_API_KEY", ""),
+                hide_inputs=False,
+                hide_outputs=False,
+            )
+
+            async def _default_checker(rid: str) -> bool:
+                try:
+                    paginator = await client.runs.query(
+                        project_ids=[session_id], ids=[rid], page_size=1
+                    )
+                    async for _ in paginator:
+                        return True
+                    return False
+                except Exception:  # noqa: BLE001 - index polling is best-effort
+                    return False
+
+            _run_checker = _default_checker
+        elapsed = 0.0
+        while elapsed < max_wait:
+            if await _run_checker(run_id):
+                break
+            await asyncio.sleep(poll_interval)
+            elapsed += poll_interval
+        else:
+            return
+        await tracing_client.annotation_queues.items.create(
+            queue_id=queue_id,
+            items=[
+                {
+                    "item_type": "RUN",
+                    "run_id": run_id,
+                    "session_id": session_id,
+                    "start_time": run_start_time,
+                }
+            ],
+            extend_trace_retention=False,
+        )
 
     async def _apply_not_interested_snooze(
         self,
@@ -272,7 +434,7 @@ class WaitingForMeActionService:
 
         # Record implicit CORRECT feedback.
         if self._feedback_repo is not None and result.chat_id is not None:
-            await self._feedback_repo.record(
+            feedback = await self._feedback_repo.record(
                 user_id=user_id,
                 chat_id=result.chat_id,
                 verdict=FeedbackVerdict.CORRECT,
@@ -280,6 +442,7 @@ class WaitingForMeActionService:
                 target_version=target_version,
                 provider_message_id=f"implicit:{provider_message_id}",
             )
+            await self._enqueue_evaluation_feedback(feedback)
 
         # User re-engaged — reset the not-interested click counter.
         if result.chat_id is not None:
@@ -524,7 +687,7 @@ class WaitingForMeActionService:
 
         # Record implicit FALSE_POSITIVE feedback.
         if self._feedback_repo is not None and result.chat_id is not None:
-            await self._feedback_repo.record(
+            feedback = await self._feedback_repo.record(
                 user_id=user_id,
                 chat_id=result.chat_id,
                 verdict=FeedbackVerdict.FALSE_POSITIVE,
@@ -532,15 +695,12 @@ class WaitingForMeActionService:
                 target_version=target_version,
                 provider_message_id=f"implicit:{provider_message_id}",
             )
-
-        # Fire-and-forget: enqueue the conversation + analyzer decision to a
-        # dedicated LangSmith annotation queue for human review. The DB
-        # feedback above is the durable source of truth; this is a best-effort
-        # projection. Non-blocking — the user's dismiss returns immediately.
-        self._schedule_false_positive_annotation(
-            result_id=result.result_id,
-            user_id=user_id,
-        )
+            await self._enqueue_evaluation_feedback(feedback)
+            if feedback is not None and self._evaluation_publisher is None:
+                self._schedule_false_positive_annotation(
+                    result_id=result.result_id,
+                    user_id=user_id,
+                )
 
         _logger.info(
             "action: dismiss_not_waiting user=%s active_id=%s version=%d",
@@ -712,7 +872,7 @@ class WaitingForMeActionService:
             and self._feedback_repo is not None
             and result.chat_id is not None
         ):
-            await self._feedback_repo.record(
+            feedback = await self._feedback_repo.record(
                 user_id=user_id,
                 chat_id=result.chat_id,
                 verdict=FeedbackVerdict.FALSE_POSITIVE,
@@ -720,12 +880,12 @@ class WaitingForMeActionService:
                 target_version=target_version,
                 provider_message_id=f"implicit:{provider_message_id}",
             )
-            # Fire-and-forget: enqueue to the user false-positive annotation
-            # queue (same signal as the WhatsApp "לא מחכים לי" path).
-            self._schedule_false_positive_annotation(
-                result_id=result.result_id,
-                user_id=user_id,
-            )
+            await self._enqueue_evaluation_feedback(feedback)
+            if feedback is not None and self._evaluation_publisher is None:
+                self._schedule_false_positive_annotation(
+                    result_id=result.result_id,
+                    user_id=user_id,
+                )
 
         # Escalating chat snooze for "לא מעניין, שיחכו" (web path).
         if reason == "no_response_required" and result.chat_id is not None:
@@ -790,230 +950,6 @@ class WaitingForMeActionService:
         _logger.info("action: unmute_chat user=%s chat=%s", user_id, chat_id)
         return HandlingOutcome.APPLIED
 
-    # --- User false-positive annotation flywheel -----------------------------
-
-    def _schedule_false_positive_annotation(
-        self,
-        *,
-        result_id: str | None,
-        user_id: str,
-    ) -> None:
-        """Fire-and-forget: enqueue a user false-positive to the annotation queue.
-
-        Called from both false-positive paths (``dismiss_not_waiting`` and
-        ``dismiss_with_reason("detected_incorrectly")``) after the durable
-        DB feedback is persisted. The annotation queue is a best-effort
-        projection for human review — never blocks the user's action.
-        """
-        if result_id is None:
-            return
-        asyncio.create_task(
-            self._enqueue_user_annotation(
-                result_id=result_id,
-                user_id=user_id,
-            )
-        )
-
-    @traceable(
-        name="wfm.user_false_positive",
-        client=tracing_client,
-    )
-    async def _trace_user_false_positive(
-        self,
-        *,
-        conversation: list[dict[str, Any]],
-        analyzer_decision: str,
-        next_owner: str | None,
-        open_obligation: str | None,
-        analyzer_reason: str | None,
-        analyzer_confidence: float | None,
-        model: str | None,
-        prompt_version: str | None,
-        analyzer_version: str | None,
-        target_version: int,
-        user_id_hash: str,
-    ) -> tuple[str | None, str | None]:
-        """Create a self-contained trace for a user-reported false positive.
-
-        The kwargs become the run's inputs in LangSmith — visible to the
-        annotator and filterable by ``prompt_version`` / ``model`` /
-        ``next_owner``. ``user_id`` is never passed raw; only the HMAC
-        hash (``user_id_hash``) is attached via run metadata.
-
-        Returns ``(run_id, run_start_time)`` or ``(None, None)`` when
-        tracing is disabled (``get_current_run_tree()`` is None).
-        """
-        from langsmith.run_helpers import get_current_run_tree
-
-        run_tree = get_current_run_tree()
-        if run_tree is None:
-            return None, None
-        run_tree.add_metadata(
-            {
-                "user_id_hash": user_id_hash,
-                "feedback_source": "user_false_positive",
-            }
-        )
-        return (
-            str(run_tree.id),
-            run_tree.start_time.isoformat(),
-        )
-
-    async def _enqueue_user_annotation(
-        self,
-        *,
-        result_id: str,
-        user_id: str,
-    ) -> None:
-        """Load the immutable result, trace it, and enqueue to the annotation queue.
-
-        Best-effort: any failure (network, missing queue, missing result)
-        logs a warning and returns — never propagates to the caller. The
-        DB ``waiting_for_me_feedback`` row is the durable source of truth.
-        """
-        queue_id = os.environ.get("USER_ANNOTATION_QUEUE_ID", "")
-        if not queue_id or self._result_repo is None:
-            return
-        try:
-            result = await self._result_repo.get_by_id(result_id)
-            if result is None or not result.conversation_snapshot:
-                return
-            messages = result.conversation_snapshot.get("messages")
-            if not messages:
-                return
-
-            run_id, run_start_time = await self._trace_user_false_positive(
-                conversation=messages,
-                analyzer_decision=result.decision.value,
-                next_owner=(
-                    result.next_owner.value if result.next_owner is not None else None
-                ),
-                open_obligation=result.open_obligation,
-                analyzer_reason=result.reason,
-                analyzer_confidence=result.confidence,
-                model=result.model,
-                prompt_version=result.prompt_version,
-                analyzer_version=result.analyzer_version,
-                target_version=result.target_version,
-                user_id_hash=correlation_id(user_id),
-            )
-
-            if run_id is None or run_start_time is None:
-                return
-
-            # Flush so the run is persisted before the queue references it.
-            tracing_client.flush()
-            session_id = os.environ.get("LANGSMITH_PROJECT_ID", "")
-            # LangSmith's indexing is asynchronous — the run may not be
-            # queryable immediately after flush. Retry with backoff.
-            await self._enqueue_with_retry(
-                queue_id=queue_id,
-                run_id=run_id,
-                session_id=session_id,
-                run_start_time=run_start_time,
-                result_id=result_id,
-            )
-        except Exception:
-            _logger.warning(
-                "failed to enqueue user false-positive annotation result_id=%s",
-                result_id,
-                exc_info=True,
-            )
-
-    async def _enqueue_with_retry(
-        self,
-        *,
-        queue_id: str,
-        run_id: str,
-        session_id: str,
-        run_start_time: str,
-        result_id: str,
-        max_wait: float = 60.0,
-        poll_interval: float = 3.0,
-        _run_checker: Any = None,
-    ) -> None:
-        """Poll LangSmith until the run is queryable, then enqueue it.
-
-        LangSmith's run indexing is asynchronous — ``flush()`` returns
-        before the run is queryable by the annotation queue API. We poll
-        using ``runs.query(ids=[run_id])`` until the run appears, then
-        enqueue it.
-
-        Note: the deprecated ``list_runs(run_id=...)`` does NOT filter by
-        run_id — it returns all runs in the project, so the poll would
-        always succeed immediately. We use the new ``runs.query()`` API
-        with ``ids=[...]`` which properly filters.
-
-        Args:
-            _run_checker: Optional async callable ``(run_id) -> bool``
-                for testing. Returns True if the run is queryable.
-                Defaults to querying LangSmith via ``runs.query``.
-        """
-        import asyncio as _asyncio
-
-        if _run_checker is None:
-            from langsmith import Client
-
-            client = Client(
-                api_key=os.environ.get("LANGSMITH_API_KEY", ""),
-                hide_inputs=False,
-                hide_outputs=False,
-            )
-            project_id = os.environ.get("LANGSMITH_PROJECT_ID", "")
-
-            async def _default_checker(rid: str) -> bool:
-                try:
-                    paginator = await client.runs.query(
-                        project_ids=[project_id],
-                        ids=[rid],
-                        page_size=1,
-                    )
-                    async for _ in paginator:
-                        return True
-                    return False
-                except Exception:  # noqa: BLE001 - poll, transient ok
-                    return False
-
-            _run_checker = _default_checker
-
-        # Poll until the run is queryable.
-        elapsed = 0.0
-        while elapsed < max_wait:
-            if await _run_checker(run_id):
-                break
-            await _asyncio.sleep(poll_interval)
-            elapsed += poll_interval
-        else:
-            _logger.warning(
-                "user false-positive: run %s not queryable after %.0fs, "
-                "giving up (result_id=%s)",
-                run_id,
-                max_wait,
-                result_id,
-            )
-            return
-
-        # Run is queryable — enqueue it.
-        await tracing_client.annotation_queues.items.create(
-            queue_id=queue_id,
-            items=[
-                {
-                    "item_type": "RUN",
-                    "run_id": run_id,
-                    "session_id": session_id,
-                    "start_time": run_start_time,
-                }
-            ],
-        )
-        _logger.info(
-            "user false-positive: enqueued run %s to annotation queue %s "
-            "(result_id=%s, waited %.1fs)",
-            run_id,
-            queue_id,
-            result_id,
-            elapsed,
-        )
-
 
 class WaitingForMeFeedbackService:
     """Record correctness signals on analysis results.
@@ -1036,9 +972,11 @@ class WaitingForMeFeedbackService:
         *,
         feedback_repo: WaitingForMeFeedbackRepository,
         result_repo: WaitingForMeResultRepository,
+        evaluation_publisher: LangSmithEvaluationPublisher | None = None,
     ) -> None:
         self._feedback_repo = feedback_repo
         self._result_repo = result_repo
+        self._evaluation_publisher = evaluation_publisher
 
     async def record(
         self,
@@ -1065,6 +1003,11 @@ class WaitingForMeFeedbackService:
         )
         if feedback is None:
             return HandlingOutcome.DUPLICATE
+        if self._evaluation_publisher is not None:
+            try:
+                await self._evaluation_publisher.enqueue_user_feedback(feedback)
+            except Exception:
+                _logger.exception("user-feedback evaluation enqueue failed")
 
         _logger.info(
             "feedback: verdict=%s user=%s result_id=%s",
