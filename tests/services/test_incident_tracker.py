@@ -479,6 +479,7 @@ async def test_exposure_evaluation() -> None:
         child_user_id="child-001",
         child_name="Mikush",
         chat_id="chat-001",
+        chat_name="Class group",
         created_at=BASE,
     )
 
@@ -489,6 +490,10 @@ async def test_exposure_evaluation() -> None:
 
     assert result == "scheduled"
     assert len(scheduling.created) == 1
+    assert scheduling.created[0].payload["template"]["body_params"] == [
+        "Mikush",
+        "Class group: Violent content in group",
+    ]
 
 
 async def test_exposure_suppressed_by_security_precedence() -> None:

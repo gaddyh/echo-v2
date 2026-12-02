@@ -275,8 +275,8 @@ class ExposureDeliveryService:
                     "name": self._template_name,
                     "language": self._template_language,
                     "body_params": [
-                        assessment.chat_name or assessment.chat_id,
-                        assessment.summary,
+                        assessment.child_name or "הילד/ה",
+                        f"{assessment.chat_name or assessment.chat_id}: {assessment.summary}",
                     ],
                 },
             },

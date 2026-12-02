@@ -79,6 +79,7 @@ def exposure(
         reason="קיימת השפלה חוזרת בקבוצה.",
         evidence_message_ids=evidence,
         child_user_id="child",
+        child_name="שי",
         chat_id="class@g.us",
         chat_name="הכיתה שלנו",
         created_at=NOW,
@@ -137,12 +138,31 @@ async def test_exposure_yes_schedules_calmer_template_without_url() -> None:
     assert pending[0].payload["template"] == {
         "name": "guard_exposure_alert_he",
         "language": "he",
-        "body_params": ["הכיתה שלנו", "זוהתה השפלה חוזרת של אחד המשתתפים."],
+        "body_params": ["שי", "הכיתה שלנו: זוהתה השפלה חוזרת של אחד המשתתפים."],
     }
     outcome = await delivery.get_outcome("exposure-1", guardian_user_id="guardian")
     assert (
         outcome is not None and outcome.status is ParentAttentionOutcomeStatus.SCHEDULED
     )
+
+
+async def test_missing_names_use_generic_child_and_chat_fallbacks() -> None:
+    service, _delivery, actions = await setup()
+    assessment = replace(
+        exposure(assessment_id="missing-names"), child_name="", chat_name=""
+    )
+
+    assert (
+        await service.evaluate_committed(
+            assessment=assessment, assessment_id="missing-names"
+        )
+        == "scheduled"
+    )
+    pending = await actions.list_pending("guardian")
+    assert pending[0].payload["template"]["body_params"] == [
+        "הילד/ה",
+        "class@g.us: זוהתה השפלה חוזרת של אחד המשתתפים.",
+    ]
 
 
 async def test_disabled_unknown_and_non_exposure_do_not_schedule() -> None:
