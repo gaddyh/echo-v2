@@ -198,10 +198,71 @@ async def test_send_template_with_quick_reply_payload():
     )
     button = captured["components"][1]
     assert button["sub_type"] == "quick_reply"
+    assert button["index"] == 0
     assert button["parameters"] == [
         {"type": "payload", "payload": "guard:reconnect:request-1"}
     ]
     await client.aclose()
+
+
+async def test_send_template_with_indexed_quick_reply_payloads():
+    """Multiple quick-reply buttons get one component per payload, indexed."""
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        captured["components"] = json.loads(request.content)["template"]["components"]
+        return httpx.Response(200, json={"messages": [{"id": "m3"}]})
+
+    client = _make_client(handler)
+    await client.send_template(
+        "972500000001",
+        "guard_security_alert_he_v2",
+        "he",
+        ["שי", "summary"],
+        quick_reply_payloads=[
+            "guard:feedback:11111111-1111-1111-1111-111111111111:yes",
+            "guard:feedback:11111111-1111-1111-1111-111111111111:no",
+        ],
+    )
+    buttons = [c for c in captured["components"] if c.get("sub_type") == "quick_reply"]
+    assert len(buttons) == 2
+    assert buttons[0]["index"] == 0
+    assert buttons[0]["parameters"] == [
+        {
+            "type": "payload",
+            "payload": "guard:feedback:11111111-1111-1111-1111-111111111111:yes",
+        }
+    ]
+    assert buttons[1]["index"] == 1
+    assert buttons[1]["parameters"] == [
+        {
+            "type": "payload",
+            "payload": "guard:feedback:11111111-1111-1111-1111-111111111111:no",
+        }
+    ]
+    # Body component stays first.
+    assert captured["components"][0]["type"] == "body"
+    await client.aclose()
+
+
+async def test_send_template_rejects_both_payload_forms():
+    client = _make_client(lambda request: httpx.Response(200, json={}))
+    try:
+        await client.send_template(
+            "972500000001",
+            "guard_security_alert_he_v2",
+            "he",
+            ["שי"],
+            quick_reply_payload="a",
+            quick_reply_payloads=["b"],
+        )
+        raise AssertionError("expected ValueError")
+    except ValueError:
+        pass
+    finally:
+        await client.aclose()
 
 
 async def test_send_text_message_id_from_top_level():

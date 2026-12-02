@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
-from uuid import NAMESPACE_URL, uuid5
 
 from echo_v2.domain.guard_exposure import ExposureAssessment
 from echo_v2.domain.guard_simple import SafetyAssessment
@@ -26,6 +25,12 @@ from echo_v2.persistence.guard_simple_repositories import (
 )
 from echo_v2.persistence.scheduled_actions import ScheduledActionRepository
 from echo_v2.persistence.user_repository import PostgresUserRepository
+from echo_v2.services.guard_feedback_ids import (
+    build_fallback_template,
+    build_feedback_template,
+    scheduled_action_id,
+    trim_exposure_summary,
+)
 
 
 class SchedulingCreator(Protocol):
@@ -55,6 +60,7 @@ class ExposureDeliveryService:
         scheduling: SchedulingCreator,
         template_name: str = "guard_exposure_alert_he",
         template_language: str = "he",
+        feedback_template_name: str | None = None,
         enabled: bool = False,
     ) -> None:
         self._links = links
@@ -65,6 +71,7 @@ class ExposureDeliveryService:
         self._scheduling = scheduling
         self._template_name = template_name
         self._template_language = template_language
+        self._feedback_template_name = feedback_template_name
         self._enabled = enabled
 
     async def evaluate_committed(
@@ -234,9 +241,7 @@ class ExposureDeliveryService:
             return "no_guardian_phone"
 
         request_id = f"guard-exposure:{guardian_user_id}:{assessment.child_user_id}:{assessment.chat_id}:{assessment_id}"
-        action_id = str(
-            uuid5(NAMESPACE_URL, f"echo:send:{guardian_user_id}:{request_id}")
-        )
+        action_id = scheduled_action_id(guardian_user_id, request_id)
         reserved = await self._delivery.reserve_state(
             ExposureDeliveryState(
                 guardian_user_id=guardian_user_id,
@@ -255,13 +260,40 @@ class ExposureDeliveryService:
                 reason="already_notified",
             )
             return "duplicate_evidence"
-        action, _created = await self._scheduling.create_once(
-            request_id=request_id,
-            user_id=guardian_user_id,
-            type=ScheduledActionType.SEND_BOT_MESSAGE,
-            execute_at_utc=now,
-            timezone_name="UTC",
-            payload={
+        body_params = [
+            assessment.child_name or "הילד/ה",
+            (
+                f"{assessment.chat_name.strip() or 'קבוצה ללא שם'}: "
+                f"{trim_exposure_summary(assessment.summary)}"
+            ),
+        ]
+        if self._feedback_template_name is not None:
+            # Feedback-enabled v2 notification: embed the quick-reply
+            # payloads keyed to the durable action ID and keep the old
+            # template as the scheduler-time rollback fallback.
+            template: dict[str, object] = build_feedback_template(
+                template_name=self._feedback_template_name,
+                language=self._template_language,
+                body_params=body_params,
+                action_id=action_id,
+            )
+            payload: dict[str, object] = {
+                "feedback_fallback_template": build_fallback_template(
+                    template_name=self._template_name,
+                    language=self._template_language,
+                    body_params=body_params,
+                ),
+                "guard_feedback_enabled": True,
+            }
+        else:
+            template = build_fallback_template(
+                template_name=self._template_name,
+                language=self._template_language,
+                body_params=body_params,
+            )
+            payload = {}
+        payload.update(
+            {
                 "kind": "guard_exposure_alert",
                 "chat_id": guardian_phone,
                 "guardian_user_id": guardian_user_id,
@@ -271,15 +303,16 @@ class ExposureDeliveryService:
                 "expires_at": (now + timedelta(hours=2)).isoformat(),
                 "idempotency_key": f"guard-exposure:{request_id}",
                 "message": "",
-                "template": {
-                    "name": self._template_name,
-                    "language": self._template_language,
-                    "body_params": [
-                        assessment.child_name or "הילד/ה",
-                        f"{assessment.chat_name.strip() or 'קבוצה ללא שם'}: {assessment.summary}",
-                    ],
-                },
-            },
+                "template": template,
+            }
+        )
+        action, _created = await self._scheduling.create_once(
+            request_id=request_id,
+            user_id=guardian_user_id,
+            type=ScheduledActionType.SEND_BOT_MESSAGE,
+            execute_at_utc=now,
+            timezone_name="UTC",
+            payload=payload,
         )
         await self._save(
             outcome,

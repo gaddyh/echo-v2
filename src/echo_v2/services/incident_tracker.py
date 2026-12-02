@@ -34,7 +34,6 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
-from uuid import NAMESPACE_URL, uuid5
 
 from echo_v2.domain.alerted_incident import AlertedIncident
 from echo_v2.domain.guard_exposure import ExposureAssessment
@@ -49,6 +48,12 @@ from echo_v2.persistence.alerted_incident_repository import (
 )
 from echo_v2.persistence.guard_repositories import GuardianChildLinkRepository
 from echo_v2.persistence.scheduled_actions import ScheduledActionRepository
+from echo_v2.services.guard_feedback_ids import (
+    build_fallback_template,
+    build_feedback_template,
+    scheduled_action_id,
+    trim_exposure_summary,
+)
 from echo_v2.services.incident_matcher import (
     IncidentCandidate,
     IncidentMatchDecision,
@@ -119,6 +124,8 @@ class IncidentTracker:
         security_template_language: str = "he",
         exposure_template_name: str = "guard_exposure_alert_he",
         exposure_template_language: str = "he",
+        security_feedback_template_name: str | None = None,
+        exposure_feedback_template_name: str | None = None,
         close_after_hours: int = 24,
         recurrence_link_window_days: int = 30,
         enabled: bool = False,
@@ -133,6 +140,8 @@ class IncidentTracker:
         self._security_template_language = security_template_language
         self._exposure_template_name = exposure_template_name
         self._exposure_template_language = exposure_template_language
+        self._security_feedback_template_name = security_feedback_template_name
+        self._exposure_feedback_template_name = exposure_feedback_template_name
         self._close_after_hours = close_after_hours
         self._recurrence_link_window_days = recurrence_link_window_days
         self._enabled = enabled
@@ -783,7 +792,7 @@ class IncidentTracker:
         payload: dict[str, object],
     ) -> ScheduledAction:
         """Build a ScheduledAction with a deterministic id (uuid5)."""
-        action_id = str(uuid5(NAMESPACE_URL, f"echo:send:{user_id}:{request_id}"))
+        action_id = scheduled_action_id(user_id, request_id)
         return ScheduledAction(
             id=action_id,
             user_id=user_id,
@@ -819,31 +828,62 @@ class IncidentTracker:
             if alert_type == "security"
             else self._exposure_template_language
         )
-        return {
-            "kind": (
-                "guard_parent_attention"
-                if alert_type == "security"
-                else "guard_exposure_alert"
-            ),
-            "chat_id": guardian_phone,
-            "guardian_user_id": guardian_user_id,
-            "child_user_id": child_user_id,
-            "incident_id": incident_id,
-            "assessment_id": assessment_id,
-            "evidence_message_ids": list(evidence_message_ids),
-            "idempotency_key": f"guard-incident:{request_id}",
-            "message": "",
-            "template": {
-                "name": template_name,
-                "language": template_language,
-                "body_params": [
-                    child_name or "הילד/ה",
-                    f"{chat_name.strip() or 'קבוצה ללא שם'}: {summary}"
-                    if alert_type == "exposure"
-                    else summary,
-                ],
-            },
-        }
+        feedback_template_name = (
+            self._security_feedback_template_name
+            if alert_type == "security"
+            else self._exposure_feedback_template_name
+        )
+        body_params = [
+            child_name or "הילד/ה",
+            f"{chat_name.strip() or 'קבוצה ללא שם'}: {trim_exposure_summary(summary)}"
+            if alert_type == "exposure"
+            else summary,
+        ]
+        if feedback_template_name is not None:
+            # Feedback-enabled v2 notification: embed the quick-reply
+            # payloads keyed to the durable action ID and keep the old
+            # template as the scheduler-time rollback fallback.
+            action_id = scheduled_action_id(guardian_user_id, request_id)
+            template: dict[str, object] = build_feedback_template(
+                template_name=feedback_template_name,
+                language=template_language,
+                body_params=body_params,
+                action_id=action_id,
+            )
+            payload: dict[str, object] = {
+                "feedback_fallback_template": build_fallback_template(
+                    template_name=template_name,
+                    language=template_language,
+                    body_params=body_params,
+                ),
+                "guard_feedback_enabled": True,
+            }
+        else:
+            template = build_fallback_template(
+                template_name=template_name,
+                language=template_language,
+                body_params=body_params,
+            )
+            payload = {}
+        payload.update(
+            {
+                "kind": (
+                    "guard_parent_attention"
+                    if alert_type == "security"
+                    else "guard_exposure_alert"
+                ),
+                "chat_id": guardian_phone,
+                "guardian_user_id": guardian_user_id,
+                "child_user_id": child_user_id,
+                "incident_id": incident_id,
+                "assessment_id": assessment_id,
+                "evidence_message_ids": list(evidence_message_ids),
+                "idempotency_key": f"guard-incident:{request_id}",
+                "message": "",
+                "template": template,
+            }
+        )
+        return payload
 
     async def _auto_close_stale(
         self,

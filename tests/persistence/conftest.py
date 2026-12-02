@@ -185,6 +185,8 @@ async def clean_db(engine) -> AsyncIterator[None]:
             "guard_reconnect_requests, "
             "guard_analysis_feedback_events, "
             "guard_analysis_feedback, "
+            "guard_parent_feedback_events, "
+            "guard_parent_feedback, "
             "guard_daily_stats, "
             "alerted_incidents, "
             "messages, "

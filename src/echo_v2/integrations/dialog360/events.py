@@ -64,6 +64,7 @@ class Dialog360EventAdapter:
 
         msg_type = message.get("type")
         timestamp = _timestamp(message.get("timestamp"))
+        reply_to_message_id = _reply_to_message_id(message)
 
         if msg_type == "text":
             body = message.get("text", {})
@@ -76,6 +77,7 @@ class Dialog360EventAdapter:
                 type=BotEventType.TEXT,
                 text=str(text),
                 timestamp=timestamp,
+                reply_to_message_id=reply_to_message_id,
             )
 
         if msg_type == "contacts":
@@ -91,6 +93,7 @@ class Dialog360EventAdapter:
                 type=BotEventType.CONTACT,
                 contact=parsed,
                 timestamp=timestamp,
+                reply_to_message_id=reply_to_message_id,
             )
 
         if msg_type == "button":
@@ -112,6 +115,7 @@ class Dialog360EventAdapter:
                 button_id=str(button_payload) if button_payload else None,
                 button_payload=str(button_payload) if button_payload else None,
                 timestamp=timestamp,
+                reply_to_message_id=reply_to_message_id,
             )
 
         if msg_type == "interactive":
@@ -140,6 +144,7 @@ class Dialog360EventAdapter:
                     text=str(title) if title else None,
                     button_id=str(button_id),
                     timestamp=timestamp,
+                    reply_to_message_id=reply_to_message_id,
                 )
 
             # List reply: interactive.type == "list_reply"
@@ -160,6 +165,7 @@ class Dialog360EventAdapter:
                     text=str(title) if title else None,
                     list_id=str(list_id),
                     timestamp=timestamp,
+                    reply_to_message_id=reply_to_message_id,
                 )
 
             _logger.info(
@@ -170,6 +176,21 @@ class Dialog360EventAdapter:
 
         _logger.info("provider=dialog360 event=unknown message_type=%s", msg_type)
         return None
+
+
+def _reply_to_message_id(message: dict[str, Any]) -> str | None:
+    """Extract ``message.context.id`` — the outbound message being replied to.
+
+    Per the Meta webhook reference, ``context.id`` is the WhatsApp message ID
+    of the message containing the button the user tapped (present on button
+    and list replies). It is the strongest provider-supplied evidence linking
+    an inbound reply to the exact outbound notification.
+    """
+    context = message.get("context")
+    if not isinstance(context, dict):
+        return None
+    value = context.get("id")
+    return str(value) if value else None
 
 
 def _parse_contact(contact_obj: dict[str, Any]) -> BotContact | None:

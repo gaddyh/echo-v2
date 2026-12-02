@@ -722,3 +722,77 @@ async def test_disabled_with_no_links_creates_placeholder() -> None:
     )
     outcome = await outcomes.get("a1", guardian_user_id="")
     assert outcome is not None and outcome.reason == "disabled"
+
+
+async def feedback_test_service(
+    *, feedback_template_name: str | None = None
+) -> tuple[ParentAttentionDeliveryService, FakeScheduling]:
+    links = InMemoryGuardianChildLinkRepository()
+    await links.upsert_active(
+        guardian_user_id="guardian", child_user_id="child", now=NOW
+    )
+    scheduling = FakeScheduling()
+    delivery = ParentAttentionDeliveryService(
+        links=links,
+        users=FakeUsers(),
+        delivery=InMemoryParentAttentionDeliveryRepository(),
+        outcomes=InMemoryParentAttentionDeliveryOutcomeRepository(),
+        assessments=InMemoryGuardSimpleAssessmentRepository(),
+        actions=InMemoryScheduledActionRepository(),
+        scheduling=scheduling,
+        template_name="guard_security_alert_he",
+        template_language="he",
+        feedback_template_name=feedback_template_name,
+        enabled=True,
+    )
+    return delivery, scheduling
+
+
+async def test_feedback_enabled_payload_embeds_action_id_buttons() -> None:
+    """With a feedback template, the action carries quick replies + fallback."""
+    from echo_v2.services.guard_feedback_ids import (
+        guard_feedback_button_payloads,
+        scheduled_action_id,
+    )
+
+    delivery, scheduling = await feedback_test_service(
+        feedback_template_name="guard_security_alert_he_v2"
+    )
+    assert (
+        await delivery.evaluate_committed(
+            assessment=assessment(evidence=("m1",), parent_should_know=True),
+            assessment_id="fb-a1",
+        )
+        == "scheduled"
+    )
+    assert len(scheduling.actions) == 1
+    payload = scheduling.actions[0].payload
+    assert payload["guard_feedback_enabled"] is True
+    request_id = "guard-parent-attention:guardian:child:class@g.us:fb-a1"
+    expected_action_id = scheduled_action_id("guardian", request_id)
+    assert payload["template"]["name"] == "guard_security_alert_he_v2"
+    assert payload["template"]["quick_reply_payloads"] == (
+        guard_feedback_button_payloads(expected_action_id)
+    )
+    # Old template embedded as the rollback fallback, without buttons.
+    fallback = payload["feedback_fallback_template"]
+    assert fallback["name"] == "guard_security_alert_he"
+    assert "quick_reply_payloads" not in fallback
+    # Body params unchanged: child name + description.
+    assert payload["template"]["body_params"][0] == "Shay"
+
+
+async def test_feedback_disabled_payload_matches_existing_behavior() -> None:
+    delivery, scheduling = await feedback_test_service()
+    assert (
+        await delivery.evaluate_committed(
+            assessment=assessment(evidence=("m1",), parent_should_know=True),
+            assessment_id="plain-a1",
+        )
+        == "scheduled"
+    )
+    payload = scheduling.actions[0].payload
+    assert "guard_feedback_enabled" not in payload
+    assert "feedback_fallback_template" not in payload
+    assert payload["template"]["name"] == "guard_security_alert_he"
+    assert "quick_reply_payloads" not in payload["template"]

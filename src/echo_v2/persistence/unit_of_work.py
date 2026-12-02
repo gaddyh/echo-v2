@@ -55,6 +55,9 @@ from echo_v2.persistence.postgres_feedback import (
     PostgresWaitingForMeFeedbackRepository,
 )
 from echo_v2.persistence.postgres_guard_alert import PostgresGuardAlertRepository
+from echo_v2.persistence.postgres_guard_parent_feedback import (
+    PostgresGuardParentFeedbackRepository,
+)
 from echo_v2.persistence.postgres_idempotency import PostgresIdempotencyStore
 from echo_v2.persistence.postgres_scheduled_actions import (
     PostgresScheduledActionRepository,
@@ -90,6 +93,7 @@ class UnitOfWorkRepos:
     scheduled_actions: PostgresScheduledActionRepository
     guard_alerts: PostgresGuardAlertRepository
     alerted_incidents: PostgresAlertedIncidentRepository
+    guard_parent_feedback: PostgresGuardParentFeedbackRepository
 
 
 class PostgresUnitOfWork:
@@ -176,6 +180,10 @@ class PostgresUnitOfWork:
                 session=self._session,
             ),
             alerted_incidents=PostgresAlertedIncidentRepository(
+                self._session_factory,
+                session=self._session,
+            ),
+            guard_parent_feedback=PostgresGuardParentFeedbackRepository(
                 self._session_factory,
                 session=self._session,
             ),
@@ -269,3 +277,8 @@ class PostgresUnitOfWork:
     def alerted_incidents(self) -> PostgresAlertedIncidentRepository:
         assert self.repos is not None, "UnitOfWork not entered"
         return self.repos.alerted_incidents
+
+    @property
+    def guard_parent_feedback(self) -> PostgresGuardParentFeedbackRepository:
+        assert self.repos is not None, "UnitOfWork not entered"
+        return self.repos.guard_parent_feedback

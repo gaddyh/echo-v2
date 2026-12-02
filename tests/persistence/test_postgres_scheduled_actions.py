@@ -239,3 +239,80 @@ async def test_save_upserts_on_conflict(scheduled_actions_repo, session_factory)
     )
     fetched = await scheduled_actions_repo.get(_ACT1)
     assert fetched.status is ScheduledActionStatus.SUCCEEDED
+
+
+async def test_record_selected_template_ownership_guard(
+    scheduled_actions_repo, session_factory
+) -> None:
+    """The claimed_at ownership token prevents stale-worker writes.
+
+    A stale worker whose lease was recovered (row reset to PENDING and
+    re-claimed by another worker with a different claimed_at) writes
+    nothing and cannot corrupt the new owner's metadata.
+    """
+    user_id = await insert_user(session_factory)
+    execute_at = datetime(2026, 9, 5, 8, 0, tzinfo=timezone.utc)
+    await scheduled_actions_repo.save(
+        _make_action(user_id, id=_ACT1, execute_at=execute_at)
+    )
+    # Worker 1 claims.
+    claim_time_1 = execute_at
+    claimed_1 = await scheduled_actions_repo.claim_due(claim_time_1, lease_seconds=0)
+    assert claimed_1 is not None
+    worker_1_claimed_at = claimed_1.claimed_at
+    # Worker 1 writes its selected template — applies.
+    assert (
+        await scheduled_actions_repo.record_selected_template(
+            _ACT1, worker_1_claimed_at, "guard_security_alert_he_v2"
+        )
+        is True
+    )
+    # Lease expires; the row is recovered to PENDING and re-claimed.
+    assert (
+        await scheduled_actions_repo.recover_stale(
+            worker_1_claimed_at + timedelta(seconds=1), lease_seconds=0
+        )
+        == 1
+    )
+    claim_time_2 = worker_1_claimed_at + timedelta(seconds=10)
+    claimed_2 = await scheduled_actions_repo.claim_due(claim_time_2, lease_seconds=300)
+    assert claimed_2 is not None and claimed_2.id == _ACT1
+    # Worker 2 writes its own template — applies.
+    assert (
+        await scheduled_actions_repo.record_selected_template(
+            _ACT1, claimed_2.claimed_at, "guard_security_alert_he"
+        )
+        is True
+    )
+    # Stale worker 1's late write is a no-op (different claimed_at).
+    assert (
+        await scheduled_actions_repo.record_selected_template(
+            _ACT1, worker_1_claimed_at, "STALE"
+        )
+        is False
+    )
+    fetched = await scheduled_actions_repo.get(_ACT1)
+    assert fetched is not None
+    assert fetched.payload["selected_template"] == "guard_security_alert_he"
+    assert fetched.status is ScheduledActionStatus.IN_PROGRESS
+
+
+async def test_record_selected_template_rejects_terminal_and_missing(
+    scheduled_actions_repo, session_factory
+) -> None:
+    user_id = await insert_user(session_factory)
+    now = datetime(2026, 9, 5, 8, 0, tzinfo=timezone.utc)
+    await scheduled_actions_repo.save(
+        _make_action(
+            user_id, id=_ACT1, status=ScheduledActionStatus.SUCCEEDED, claimed_at=now
+        )
+    )
+    assert (
+        await scheduled_actions_repo.record_selected_template(_ACT1, now, "x") is False
+    )
+    assert (
+        await scheduled_actions_repo.record_selected_template(
+            str(uuid.uuid4()), now, "x"
+        )
+        is False
+    )

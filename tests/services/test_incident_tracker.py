@@ -1350,3 +1350,122 @@ async def test_last_seen_at_falls_back_to_now_when_no_evidence_timestamp() -> No
     # last_seen_at should be close to now (within a few seconds)
     now = datetime.now(timezone.utc)
     assert abs((active[0].last_seen_at - now).total_seconds()) < 10
+
+
+# --- Guard parent feedback (Phase 1) ---------------------------------------
+
+
+def _make_feedback_tracker(
+    links: InMemoryGuardianChildLinkRepository,
+) -> tuple[IncidentTracker, FakeMatcher, FakeScheduling]:
+    matcher = FakeMatcher()
+    incidents = InMemoryAlertedIncidentRepository()
+    scheduling = FakeScheduling()
+    tracker = IncidentTracker(
+        matcher=matcher,
+        incidents=incidents,
+        links=links,
+        users=FakeUsers(),
+        scheduling=scheduling,
+        security_feedback_template_name="guard_security_alert_he_v2",
+        exposure_feedback_template_name="guard_exposure_alert_he_v2",
+        enabled=True,
+    )
+    return tracker, matcher, scheduling
+
+
+async def test_incident_new_and_escalation_carry_feedback_payloads() -> None:
+    """NEW and ESCALATION actions embed feedback buttons keyed by action ID."""
+    from echo_v2.services.guard_feedback_ids import (
+        guard_feedback_button_payloads,
+        scheduled_action_id,
+    )
+
+    links = InMemoryGuardianChildLinkRepository()
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
+    tracker, matcher, scheduling = _make_feedback_tracker(links)
+
+    result = await tracker.evaluate_security(
+        assessment=_make_safety(), assessment_id="sec-fb-001"
+    )
+    assert result == "scheduled"
+    new_action = scheduling.created[0]
+    assert new_action.payload["guard_feedback_enabled"] is True
+    request_id = f"guard-incident:{new_action.payload['incident_id']}:guardian-001:v1"
+    expected_action_id = scheduled_action_id("guardian-001", request_id)
+    assert new_action.payload["template"]["name"] == "guard_security_alert_he_v2"
+    assert new_action.payload["template"]["quick_reply_payloads"] == (
+        guard_feedback_button_payloads(expected_action_id)
+    )
+    fallback = new_action.payload["feedback_fallback_template"]
+    assert fallback["name"] == "guard_security_alert_he"
+    assert "quick_reply_payloads" not in fallback
+
+    # ESCALATION: version v2 gets its own deterministic action and buttons.
+    incident_id = new_action.payload["incident_id"]
+    matcher.set_next(
+        IncidentMatchResult(
+            decision=IncidentMatchDecision.SIGNIFICANT_ESCALATION,
+            incident_id=incident_id,
+            reason="worsening",
+        )
+    )
+    escalated = await tracker.evaluate_security(
+        assessment=_make_safety(summary="Worse", evidence=("msg-3",), yes=True),
+        assessment_id="sec-fb-002",
+    )
+    assert escalated == "escalation_scheduled"
+    escalation_action = scheduling.created[1]
+    escalation_request = f"guard-incident:{incident_id}:guardian-001:v2"
+    expected_escalation_id = scheduled_action_id("guardian-001", escalation_request)
+    assert escalation_action.payload["template"]["quick_reply_payloads"] == (
+        guard_feedback_button_payloads(expected_escalation_id)
+    )
+
+
+async def test_incident_without_feedback_templates_unchanged() -> None:
+    links = InMemoryGuardianChildLinkRepository()
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
+    tracker, _, _, _, scheduling = _make_tracker(links=links)
+    assert (
+        await tracker.evaluate_security(
+            assessment=_make_safety(), assessment_id="sec-plain"
+        )
+        == "scheduled"
+    )
+    payload = scheduling.created[0].payload
+    assert "guard_feedback_enabled" not in payload
+    assert "feedback_fallback_template" not in payload
+    assert payload["template"]["name"] == "guard_security_alert_he"
+    assert "quick_reply_payloads" not in payload["template"]
+
+
+async def test_incident_exposure_feedback_payload_trims_period() -> None:
+    links = InMemoryGuardianChildLinkRepository()
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
+    tracker, _, scheduling = _make_feedback_tracker(links)
+    exposure = ExposureAssessment(
+        significant_exposure=True,
+        category=ExposureCategory.BULLYING,
+        summary="זוהתה השפלה חוזרת.",
+        evidence_message_ids=("msg-1",),
+        reason="Bullying",
+        child_user_id="child-001",
+        child_name="שי",
+        chat_id="chat-001",
+        chat_name="הכיתה שלנו",
+        created_at=BASE,
+    )
+    assert (
+        await tracker.evaluate_exposure(assessment=exposure, assessment_id="exp-fb")
+        == "scheduled"
+    )
+    payload = scheduling.created[0].payload
+    assert payload["template"]["name"] == "guard_exposure_alert_he_v2"
+    assert payload["template"]["body_params"][1] == ("הכיתה שלנו: זוהתה השפלה חוזרת")

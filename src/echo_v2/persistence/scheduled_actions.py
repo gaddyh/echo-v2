@@ -89,6 +89,23 @@ class ScheduledActionRepository:
     async def mark_cancelled(self, action_id: str, reason: str) -> None:
         """Cancel a claimed action before its external side effect occurs."""
 
+    async def record_selected_template(
+        self,
+        action_id: str,
+        claimed_at: datetime | None,
+        template_name: str,
+    ) -> bool:
+        """Persist the actually-selected template name onto an in-flight action.
+
+        Ownership-guarded: the write only applies while the action is
+        ``IN_PROGRESS`` and was claimed at exactly ``claimed_at``. A stale
+        worker whose lease expired (action recovered to PENDING and
+        re-claimed with a different ``claimed_at``) writes nothing and
+        cannot corrupt the new owner's metadata. Returns ``True`` when the
+        write applied.
+        """
+        raise NotImplementedError
+
     async def cancel(self, action_id: str, user_id: str) -> bool:
         """Cancel a PENDING action. Returns ``True`` if cancelled, ``False``
         if not found, not owned by ``user_id``, or not in PENDING status."""
@@ -230,6 +247,25 @@ class InMemoryScheduledActionRepository(ScheduledActionRepository):
                 )
                 recovered += 1
         return recovered
+
+    async def record_selected_template(
+        self,
+        action_id: str,
+        claimed_at: datetime | None,
+        template_name: str,
+    ) -> bool:
+        action = self._actions.get(action_id)
+        if action is None:
+            return False
+        if action.status is not ScheduledActionStatus.IN_PROGRESS:
+            return False
+        if action.claimed_at != claimed_at:
+            return False
+        self._actions[action_id] = replace(
+            action,
+            payload={**action.payload, "selected_template": template_name},
+        )
+        return True
 
     def _update_terminal(
         self,

@@ -264,6 +264,41 @@ class PostgresScheduledActionRepository(ScheduledActionRepository):
             result = cast(CursorResult[Any], await session.execute(stmt))
             return result.rowcount
 
+    async def record_selected_template(
+        self,
+        action_id: str,
+        claimed_at: datetime | None,
+        template_name: str,
+    ) -> bool:
+        """Ownership-guarded merge of the selected template into the payload.
+
+        Only applies while the row is ``in_progress`` and was claimed at
+        exactly ``claimed_at`` (this execution's ownership token). A stale
+        worker after lease recovery writes nothing. The row is locked with
+        ``FOR UPDATE`` and the payload merged in Python, preserving all
+        other keys.
+        """
+        async with self._session() as session:
+            stmt = (
+                select(ScheduledActionRow)
+                .where(
+                    ScheduledActionRow.id == action_id,
+                    ScheduledActionRow.status
+                    == ScheduledActionStatus.IN_PROGRESS.value,
+                    ScheduledActionRow.claimed_at == claimed_at,
+                )
+                .with_for_update()
+            )
+            row = (await session.execute(stmt)).scalar_one_or_none()
+            if row is None:
+                return False
+            row.payload = {
+                **(row.payload or {}),
+                "selected_template": template_name,
+            }
+            row.updated_at = datetime.now(timezone.utc)
+            return True
+
     async def _mark_terminal(
         self,
         action_id: str,

@@ -135,10 +135,12 @@ async def test_exposure_yes_schedules_calmer_template_without_url() -> None:
     pending = await actions.list_pending("guardian")
     assert len(pending) == 1
     assert pending[0].payload["kind"] == "guard_exposure_alert"
+    # One trailing summary period is trimmed: the approved template body
+    # renders "{{2}}." so the final output has exactly one period.
     assert pending[0].payload["template"] == {
         "name": "guard_exposure_alert_he",
         "language": "he",
-        "body_params": ["שי", "הכיתה שלנו: זוהתה השפלה חוזרת של אחד המשתתפים."],
+        "body_params": ["שי", "הכיתה שלנו: זוהתה השפלה חוזרת של אחד המשתתפים"],
     }
     outcome = await delivery.get_outcome("exposure-1", guardian_user_id="guardian")
     assert (
@@ -161,7 +163,7 @@ async def test_missing_names_use_generic_child_and_chat_fallbacks() -> None:
     pending = await actions.list_pending("guardian")
     assert pending[0].payload["template"]["body_params"] == [
         "הילד/ה",
-        "קבוצה ללא שם: זוהתה השפלה חוזרת של אחד המשתתפים.",
+        "קבוצה ללא שם: זוהתה השפלה חוזרת של אחד המשתתפים",
     ]
 
 
@@ -562,3 +564,95 @@ async def test_terminal_not_sent_outcome_is_not_retried() -> None:
         assessment=exposure(assessment_id="terminal"), assessment_id="terminal"
     )
     assert result == "no_guardian_phone"
+
+
+async def test_exposure_feedback_payload_and_period_trimming() -> None:
+    """Feedback-enabled Exposure actions embed buttons and trim one period."""
+    from echo_v2.services.guard_feedback_ids import (
+        guard_feedback_button_payloads,
+        scheduled_action_id,
+    )
+
+    links = InMemoryGuardianChildLinkRepository()
+    await links.upsert_active(
+        guardian_user_id="guardian", child_user_id="child", now=NOW
+    )
+    actions = InMemoryScheduledActionRepository()
+    scheduling = FakeScheduling(actions)
+    service = ExposureDeliveryService(
+        links=links,
+        users=FakeUsers(),
+        security_assessments=InMemoryGuardSimpleAssessmentRepository(),
+        delivery=InMemoryExposureDeliveryRepository(),
+        actions=actions,
+        scheduling=scheduling,
+        template_name="guard_exposure_alert_he",
+        template_language="he",
+        feedback_template_name="guard_exposure_alert_he_v2",
+        enabled=True,
+    )
+    assert (
+        await service.evaluate_committed(
+            assessment=exposure(assessment_id="exp-fb-1"), assessment_id="exp-fb-1"
+        )
+        == "scheduled"
+    )
+    payload = next(iter(actions._actions.values())).payload
+    assert payload["guard_feedback_enabled"] is True
+    request_id = "guard-exposure:guardian:child:class@g.us:exp-fb-1"
+    expected_action_id = scheduled_action_id("guardian", request_id)
+    assert payload["template"]["name"] == "guard_exposure_alert_he_v2"
+    assert payload["template"]["quick_reply_payloads"] == (
+        guard_feedback_button_payloads(expected_action_id)
+    )
+    fallback = payload["feedback_fallback_template"]
+    assert fallback["name"] == "guard_exposure_alert_he"
+    assert "quick_reply_payloads" not in fallback
+    # PR #162 contract: child name first, chat-prefixed summary second, with
+    # one trailing summary period trimmed (template body adds its own).
+    assert payload["template"]["body_params"][0] == "שי"
+    assert payload["template"]["body_params"][1] == (
+        "הכיתה שלנו: זוהתה השפלה חוזרת של אחד המשתתפים"
+    )
+
+
+async def test_exposure_summary_without_period_is_untouched() -> None:
+    from echo_v2.services.guard_feedback_ids import trim_exposure_summary
+
+    assert trim_exposure_summary("סיכום") == "סיכום"
+    assert trim_exposure_summary("סיכום.") == "סיכום"
+    assert trim_exposure_summary("סיכום..") == "סיכום."
+
+
+async def test_exposure_missing_names_fall_back() -> None:
+    links = InMemoryGuardianChildLinkRepository()
+    await links.upsert_active(
+        guardian_user_id="guardian", child_user_id="child", now=NOW
+    )
+    actions = InMemoryScheduledActionRepository()
+    scheduling = FakeScheduling(actions)
+    service = ExposureDeliveryService(
+        links=links,
+        users=FakeUsers(),
+        security_assessments=InMemoryGuardSimpleAssessmentRepository(),
+        delivery=InMemoryExposureDeliveryRepository(),
+        actions=actions,
+        scheduling=scheduling,
+        template_name="guard_exposure_alert_he",
+        feedback_template_name="guard_exposure_alert_he_v2",
+        enabled=True,
+    )
+    missing_names = replace(
+        exposure(assessment_id="exp-fb-2"), child_name="", chat_name="  "
+    )
+    assert (
+        await service.evaluate_committed(
+            assessment=missing_names, assessment_id="exp-fb-2"
+        )
+        == "scheduled"
+    )
+    payload = next(iter(actions._actions.values())).payload
+    assert payload["template"]["body_params"] == [
+        "הילד/ה",
+        "קבוצה ללא שם: זוהתה השפלה חוזרת של אחד המשתתפים",
+    ]

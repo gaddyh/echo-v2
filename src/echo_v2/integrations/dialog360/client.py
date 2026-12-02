@@ -115,6 +115,7 @@ class Dialog360Client:
         *,
         url_suffix: str | None = None,
         quick_reply_payload: str | None = None,
+        quick_reply_payloads: list[str] | None = None,
     ) -> str:
         """Send a template message from the bot to ``recipient``.
 
@@ -128,9 +129,19 @@ class Dialog360Client:
                 variable. The template must be approved with a URL
                 button containing ``{{1}}``. When provided, a button
                 component is added to the payload.
+            quick_reply_payload: Optional payload for a single
+                quick-reply button (button index 0).
+            quick_reply_payloads: Optional ordered payloads for the
+                template's quick-reply buttons — index ``i`` corresponds
+                to the ``i``-th quick-reply button. Mutually exclusive
+                with ``quick_reply_payload``.
 
         Returns the message ID assigned by 360dialog.
         """
+        if quick_reply_payload is not None and quick_reply_payloads is not None:
+            raise ValueError(
+                "provide either quick_reply_payload or quick_reply_payloads, not both"
+            )
         phone = _normalize_phone(recipient)
         components: list[dict[str, Any]] = [
             {
@@ -158,6 +169,16 @@ class Dialog360Client:
                     "parameters": [{"type": "payload", "payload": quick_reply_payload}],
                 }
             )
+        elif quick_reply_payloads is not None:
+            for index, reply_payload in enumerate(quick_reply_payloads):
+                components.append(
+                    {
+                        "type": "button",
+                        "sub_type": "quick_reply",
+                        "index": index,
+                        "parameters": [{"type": "payload", "payload": reply_payload}],
+                    }
+                )
         payload: dict[str, Any] = {
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
