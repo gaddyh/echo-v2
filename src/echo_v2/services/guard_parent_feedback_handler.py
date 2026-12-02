@@ -78,6 +78,9 @@ THANK_YOU_TEXT = "תודה על המשוב! 💜"
 _IN_PROGRESS_WAIT_SECONDS = 15.0
 _IN_PROGRESS_POLL_INTERVAL = 0.2
 
+# Retention sweep cadence (mirrors the judge retention loop's hourly cadence).
+_RETENTION_SWEEP_INTERVAL_SECONDS = 3600.0
+
 _GUARD_KINDS = {"guard_parent_attention", "guard_exposure_alert"}
 
 
@@ -116,6 +119,7 @@ class GuardParentFeedbackHandler:
         thank_you_text: str = THANK_YOU_TEXT,
         thank_you_window_hours: int = 24,
         in_progress_wait_seconds: float = _IN_PROGRESS_WAIT_SECONDS,
+        retention_sweep_interval_seconds: float = _RETENTION_SWEEP_INTERVAL_SECONDS,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._user_resolver = user_resolver
@@ -129,10 +133,52 @@ class GuardParentFeedbackHandler:
         self._thank_you_window_hours = thank_you_window_hours
         self._in_progress_wait_seconds = in_progress_wait_seconds
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._retention_sweep_interval_seconds = retention_sweep_interval_seconds
 
     @property
     def enabled(self) -> bool:
         return self._enabled
+
+    # --- retention ----------------------------------------------------------
+
+    async def cleanup_expired_feedback(self) -> int:
+        """Bounded retention sweep for feedback metadata.
+
+        Gated on the retention configuration (``retention_days > 0``), NOT
+        on the handler or template-rollout flags: cleanup must continue
+        while feedback data exists under a valid retention configuration —
+        including after template rollout is disabled (delayed-callback
+        window) or processing is turned off.
+
+        Semantics are compatible with the callback eligibility window:
+        eligibility ends at ``send time + retention_days`` while rows are
+        purged at ``persisted/updated time + retention_days``; because a
+        record is always persisted at or after the notification's send
+        time, a row is never purged while its callback is still eligible.
+        """
+        if self._retention_days <= 0:
+            return 0
+        cutoff = self._clock() - timedelta(days=self._retention_days)
+        async with self._uow_factory() as uow:
+            deleted = await uow.guard_parent_feedback.delete_expired(
+                cutoff=cutoff, limit=500
+            )
+        if deleted:
+            _logger.info(
+                "guard parent feedback retention sweep deleted_rows=%d", deleted
+            )
+        return deleted
+
+    async def run_feedback_retention_loop(self) -> None:  # pragma: no cover
+        """Periodic retention sweep (mirrors the judge retention loop)."""
+        while True:
+            try:
+                await self.cleanup_expired_feedback()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _logger.exception("guard parent feedback retention cleanup failed")
+            await asyncio.sleep(self._retention_sweep_interval_seconds)
 
     async def handle(self, event: BotEvent) -> bool:
         """Handle one bot event. Returns ``True`` when consumed.
@@ -178,6 +224,18 @@ class GuardParentFeedbackHandler:
         if not self._is_feedback_notification(action):
             _logger.info("guard feedback rejected reason=not_feedback_action")
             return
+        # Explicit terminal-status rejection, independent of any provider
+        # message ID presence: a FAILED or CANCELLED notification never
+        # reached the guardian (or was withdrawn before sending).
+        if action.status in (
+            ScheduledActionStatus.FAILED,
+            ScheduledActionStatus.CANCELLED,
+        ):
+            _logger.info(
+                "guard feedback rejected reason=action_terminal status=%s",
+                action.status.value,
+            )
+            return
         if action.user_id != guardian_user_id:
             _logger.info("guard feedback rejected reason=not_recipient")
             return
@@ -204,7 +262,21 @@ class GuardParentFeedbackHandler:
         if provider_message_id is None:
             _logger.info("guard feedback rejected reason=send_not_proven")
             return
-        if event.reply_to_message_id is not None and (
+        if action.status is ScheduledActionStatus.INDETERMINATE:
+            # Agreed stronger proof for an indeterminate send: an
+            # independent success record (the idempotency outcome above)
+            # AND a matching inbound reply context. Either alone — or a
+            # webhook-authenticated payload without context — is not proof
+            # that this specific notification was delivered.
+            if (
+                event.reply_to_message_id is None
+                or event.reply_to_message_id != provider_message_id
+            ):
+                _logger.info(
+                    "guard feedback rejected reason=indeterminate_context_unproven"
+                )
+                return
+        elif event.reply_to_message_id is not None and (
             event.reply_to_message_id != provider_message_id
         ):
             _logger.info("guard feedback rejected reason=context_mismatch")

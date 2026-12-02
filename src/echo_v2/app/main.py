@@ -1606,6 +1606,7 @@ def create_app() -> FastAPI:
     guard_worker_task: asyncio.Task[None] | None = None
     guard_simple_worker_task: asyncio.Task[None] | None = None
     guard_judge_retention_task: asyncio.Task[None] | None = None
+    guard_feedback_retention_task: asyncio.Task[None] | None = None
     digest_worker_task: asyncio.Task[None] | None = None
     daily_stats_worker_task: asyncio.Task[None] | None = None
     snooze_worker_task: asyncio.Task[None] | None = None
@@ -1662,6 +1663,7 @@ def create_app() -> FastAPI:
             guard_worker_task, \
             guard_simple_worker_task, \
             guard_judge_retention_task, \
+            guard_feedback_retention_task, \
             digest_worker_task
         nonlocal daily_stats_worker_task
         nonlocal snooze_worker_task, alert_checker_task
@@ -1716,6 +1718,16 @@ def create_app() -> FastAPI:
             simple_worker.run_retention_loop()
         )
         _logger.info("Guard judge snapshot retention loop started")
+
+        # Guard parent feedback retention: runs whenever a valid retention
+        # duration is configured — independent of the template-rollout and
+        # processing flags — so feedback metadata is purged on schedule
+        # even while only delayed callbacks remain processable.
+        if guard_feedback_retention_days is not None:
+            guard_feedback_retention_task = asyncio.create_task(
+                guard_parent_feedback_handler.run_feedback_retention_loop()
+            )
+            _logger.info("Guard parent feedback retention loop started")
 
         # Start chat analysis worker only if explicitly enabled.
         if chat_analysis_enabled:
@@ -1820,6 +1832,13 @@ def create_app() -> FastAPI:
             except asyncio.CancelledError:
                 pass
             _logger.info("Guard judge retention loop stopped")
+        if guard_feedback_retention_task is not None:
+            guard_feedback_retention_task.cancel()
+            try:
+                await guard_feedback_retention_task
+            except asyncio.CancelledError:
+                pass
+            _logger.info("Guard parent feedback retention loop stopped")
         if guard_worker_task is not None:
             guard_worker_task.cancel()
             try:

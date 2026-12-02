@@ -139,25 +139,39 @@ class InMemoryGuardParentFeedbackRepository:
                 provider_timestamp=provider_timestamp,
                 persisted_at=now,
             )
+        # The stored event is the immutable identity — a duplicate delivery
+        # never applies newly supplied (possibly conflicting) fields.
+        stored = self._events[inbound_message_id]
         key = (notification_action_id, guardian_user_id)
         current = self._rows.get(key)
-        new_key = ordering_key(provider_timestamp, inbound_message_id)
-        if current is None or new_key > ordering_key(
-            current.provider_timestamp, current.inbound_message_id
-        ):
+        if current is None:
             self._rows[key] = GuardParentFeedback(
                 notification_action_id=notification_action_id,
                 guardian_user_id=guardian_user_id,
                 child_user_id=child_user_id,
                 guard_type=guard_type,
                 assessment_id=assessment_id,
-                rating=rating,
-                inbound_message_id=inbound_message_id,
-                provider_timestamp=provider_timestamp,
-                thank_you_scheduled=current.thank_you_scheduled
-                if current is not None
-                else False,
-                created_at=current.created_at if current is not None else now,
+                rating=stored.rating,
+                inbound_message_id=stored.inbound_message_id,
+                provider_timestamp=stored.provider_timestamp,
+                thank_you_scheduled=False,
+                created_at=now,
+                updated_at=now,
+            )
+        elif ordering_key(
+            stored.provider_timestamp, stored.inbound_message_id
+        ) > ordering_key(current.provider_timestamp, current.inbound_message_id):
+            self._rows[key] = GuardParentFeedback(
+                notification_action_id=notification_action_id,
+                guardian_user_id=guardian_user_id,
+                child_user_id=child_user_id,
+                guard_type=guard_type,
+                assessment_id=assessment_id,
+                rating=stored.rating,
+                inbound_message_id=stored.inbound_message_id,
+                provider_timestamp=stored.provider_timestamp,
+                thank_you_scheduled=current.thank_you_scheduled,
+                created_at=current.created_at,
                 updated_at=now,
             )
         return self._rows[key]

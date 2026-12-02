@@ -10,7 +10,11 @@ from uuid import uuid4
 
 import pytest
 
-from echo_v2.domain.guard_parent_feedback import GuardFeedbackRating
+from echo_v2.domain.guard_parent_feedback import (
+    GuardFeedbackRating,
+    GuardParentFeedback,
+    GuardParentFeedbackEvent,
+)
 from echo_v2.domain.scheduling import (
     ScheduledAction,
     ScheduledActionStatus,
@@ -613,3 +617,303 @@ async def test_concurrent_duplicate_calls_single_thank_you() -> None:
         1 for a in actions._actions.values() if a.payload.get("kind") == THANK_YOU_KIND
     )
     assert thank_you_count == 1
+
+
+async def test_duplicate_message_id_with_conflicting_payload_cannot_flip_rating() -> (
+    None
+):
+    """A re-delivered message ID carrying a tampered payload (different
+    answer) cannot flip the effective rating — the stored event identity
+    is immutable."""
+    h, actions, feedback, _ = handler()
+    action = feedback_action()
+    await actions.save(action)
+    # Original delivery: "no".
+    first_event = button_event(action=action, answer="no", message_id="wamid.TAMPER")
+    assert await h.handle(first_event) is True
+    effective = await feedback.get(
+        notification_action_id=action.id, guardian_user_id=GUARDIAN_ID
+    )
+    assert effective is not None
+    assert effective.rating is GuardFeedbackRating.NOT_HELPFUL
+    # Tampered re-delivery: same message ID, "yes" payload.
+    tampered_event = button_event(
+        action=action, answer="yes", message_id="wamid.TAMPER"
+    )
+    assert await h.handle(tampered_event) is True
+    effective = await feedback.get(
+        notification_action_id=action.id, guardian_user_id=GUARDIAN_ID
+    )
+    assert effective is not None
+    assert effective.rating is GuardFeedbackRating.NOT_HELPFUL
+    assert effective.inbound_message_id == "wamid.TAMPER"
+    events = await feedback.list_events(action.id)
+    assert len(events) == 1
+    assert events[0].rating is GuardFeedbackRating.NOT_HELPFUL
+
+
+async def test_duplicate_message_id_with_conflicting_timestamp_cannot_win() -> None:
+    """A re-delivered message ID with a later timestamp cannot outrank a
+    newer stored answer via the ordering rule."""
+    h, actions, feedback, _ = handler()
+    action = feedback_action()
+    await actions.save(action)
+    later = NOW + timedelta(minutes=5)
+    # Newer answer (m2) first.
+    assert (
+        await h.handle(
+            button_event(action=action, answer="no", message_id="m2", timestamp=later)
+        )
+        is True
+    )
+    # Older answer (m1) — processed after, loses.
+    assert (
+        await h.handle(
+            button_event(action=action, answer="yes", message_id="m1", timestamp=NOW)
+        )
+        is True
+    )
+    effective = await feedback.get(
+        notification_action_id=action.id, guardian_user_id=GUARDIAN_ID
+    )
+    assert effective is not None
+    assert effective.inbound_message_id == "m2"
+    # Retried m1 claiming a LATER timestamp — still cannot win: the
+    # stored m1 event's identity (original timestamp) is the ordering input.
+    assert (
+        await h.handle(
+            button_event(action=action, answer="yes", message_id="m1", timestamp=later)
+        )
+        is True
+    )
+    effective = await feedback.get(
+        notification_action_id=action.id, guardian_user_id=GUARDIAN_ID
+    )
+    assert effective is not None
+    assert effective.inbound_message_id == "m2"
+    assert effective.rating is GuardFeedbackRating.NOT_HELPFUL
+
+
+async def test_failed_action_with_result_rejected_regardless() -> None:
+    """FAILED status is rejected even if a provider message ID is present
+    in the result (inconsistent status/result combination)."""
+    h, actions, feedback, _ = handler()
+    action = feedback_action(status=ScheduledActionStatus.FAILED)
+    action.result = {"sent": False, "provider_message_id": "wamid.OUT1"}
+    await actions.save(action)
+    assert await h.handle(button_event(action=action)) is True
+    assert not feedback._rows
+
+
+async def test_cancelled_action_with_result_rejected_regardless() -> None:
+    h, actions, feedback, _ = handler()
+    action = feedback_action(status=ScheduledActionStatus.CANCELLED)
+    action.result = {"provider_message_id": "wamid.OUT1"}
+    await actions.save(action)
+    assert await h.handle(button_event(action=action)) is True
+    assert not feedback._rows
+
+
+async def test_failed_action_with_idempotency_success_rejected() -> None:
+    """A FAILED action with a stale success outcome is still rejected."""
+    h, actions, feedback, idem = handler()
+    action = feedback_action(status=ScheduledActionStatus.FAILED)
+    idem.seed_outcome(IDEMPOTENCY_KEY, SuccessOutcome("wamid.OUT1", 1, 5.0))
+    await actions.save(action)
+    assert await h.handle(button_event(action=action)) is True
+    assert not feedback._rows
+
+
+async def test_indeterminate_with_success_but_no_context_rejected() -> None:
+    """INDETERMINATE + independent success record WITHOUT a matching reply
+    context is unverifiable — rejected."""
+    h, actions, feedback, idem = handler()
+    action = feedback_action(
+        status=ScheduledActionStatus.INDETERMINATE,
+        executed_at=None,
+        provider_message_id=None,
+    )
+    idem.seed_outcome(IDEMPOTENCY_KEY, SuccessOutcome("wamid.OUT1", 1, 5.0))
+    await actions.save(action)
+    event = button_event(action=action, reply_to=None)
+    assert await h.handle(event) is True
+    assert not feedback._rows
+
+
+async def test_indeterminate_with_success_and_matching_context_accepted() -> None:
+    """INDETERMINATE + independent success record WITH a matching reply
+    context is the agreed stronger proof — accepted."""
+    h, actions, feedback, idem = handler()
+    action = feedback_action(
+        status=ScheduledActionStatus.INDETERMINATE,
+        executed_at=None,
+        provider_message_id=None,
+    )
+    idem.seed_outcome(IDEMPOTENCY_KEY, SuccessOutcome("wamid.OUT1", 1, 5.0))
+    await actions.save(action)
+    event = button_event(action=action, reply_to="wamid.OUT1")
+    assert await h.handle(event) is True
+    effective = await feedback.get(
+        notification_action_id=action.id, guardian_user_id=GUARDIAN_ID
+    )
+    assert effective is not None
+
+
+async def test_indeterminate_with_success_and_mismatched_context_rejected() -> None:
+    h, actions, feedback, idem = handler()
+    action = feedback_action(
+        status=ScheduledActionStatus.INDETERMINATE,
+        executed_at=None,
+        provider_message_id=None,
+    )
+    idem.seed_outcome(IDEMPOTENCY_KEY, SuccessOutcome("wamid.OUT1", 1, 5.0))
+    await actions.save(action)
+    event = button_event(action=action, reply_to="wamid.OTHER")
+    assert await h.handle(event) is True
+    assert not feedback._rows
+
+
+async def test_succeeded_without_result_uses_idempotency_lookup() -> None:
+    """A SUCCEEDED action whose terminal result was lost can still prove
+    the send via the idempotency success outcome."""
+    h, actions, feedback, idem = handler()
+    action = feedback_action(
+        status=ScheduledActionStatus.SUCCEEDED, provider_message_id=None
+    )
+    idem.seed_outcome(IDEMPOTENCY_KEY, SuccessOutcome("wamid.OUT1", 1, 5.0))
+    await actions.save(action)
+    assert await h.handle(button_event(action=action)) is True
+    effective = await feedback.get(
+        notification_action_id=action.id, guardian_user_id=GUARDIAN_ID
+    )
+    assert effective is not None
+
+
+async def test_retention_cleanup_runs_with_valid_retention_config() -> None:
+    """cleanup_expired_feedback purges via the repository with the correct
+    cutoff (clock - retention_days), bounded."""
+    h, _actions, feedback, _ = handler(retention_days=7, now=NOW)
+    action_id = str(uuid4())
+    # Seed a row whose persisted/updated times predate the cutoff (a real
+    # record becomes this old by waiting; the handler itself cannot accept
+    # a backdated event — it rejects timestamps before action creation).
+    feedback._events["wamid.OLDRET"] = GuardParentFeedbackEvent(
+        id="wamid.OLDRET",
+        notification_action_id=action_id,
+        guardian_user_id=GUARDIAN_ID,
+        child_user_id=CHILD_ID,
+        guard_type="security",
+        rating=GuardFeedbackRating.HELPFUL,
+        inbound_message_id="wamid.OLDRET",
+        provider_timestamp=NOW - timedelta(days=10),
+        persisted_at=NOW - timedelta(days=10),
+    )
+    feedback._rows[(action_id, GUARDIAN_ID)] = GuardParentFeedback(
+        notification_action_id=action_id,
+        guardian_user_id=GUARDIAN_ID,
+        child_user_id=CHILD_ID,
+        guard_type="security",
+        assessment_id=None,
+        rating=GuardFeedbackRating.HELPFUL,
+        inbound_message_id="wamid.OLDRET",
+        provider_timestamp=NOW - timedelta(days=10),
+        thank_you_scheduled=True,
+        created_at=NOW - timedelta(days=10),
+        updated_at=NOW - timedelta(days=10),
+    )
+    deleted = await h.cleanup_expired_feedback()
+    assert deleted == 2  # one event + one effective row
+    assert (
+        await feedback.get(
+            notification_action_id=action_id, guardian_user_id=GUARDIAN_ID
+        )
+        is None
+    )
+
+
+async def test_retention_cleanup_noop_without_retention_config() -> None:
+    h, _actions, feedback, _ = handler(retention_days=0, now=NOW)
+    # Seed a row directly: with retention_days=0 there is no sweep and no
+    # eligibility window, so stored rows remain untouched.
+    action_id = str(uuid4())
+    feedback._events["wamid.ZERO"] = GuardParentFeedbackEvent(
+        id="wamid.ZERO",
+        notification_action_id=action_id,
+        guardian_user_id=GUARDIAN_ID,
+        child_user_id=CHILD_ID,
+        guard_type="security",
+        rating=GuardFeedbackRating.HELPFUL,
+        inbound_message_id="wamid.ZERO",
+        provider_timestamp=NOW - timedelta(days=30),
+        persisted_at=NOW - timedelta(days=30),
+    )
+    feedback._rows[(action_id, GUARDIAN_ID)] = GuardParentFeedback(
+        notification_action_id=action_id,
+        guardian_user_id=GUARDIAN_ID,
+        child_user_id=CHILD_ID,
+        guard_type="security",
+        assessment_id=None,
+        rating=GuardFeedbackRating.HELPFUL,
+        inbound_message_id="wamid.ZERO",
+        provider_timestamp=NOW - timedelta(days=30),
+        thank_you_scheduled=True,
+        created_at=NOW - timedelta(days=30),
+        updated_at=NOW - timedelta(days=30),
+    )
+    assert await h.cleanup_expired_feedback() == 0
+    assert (action_id, GUARDIAN_ID) in feedback._rows
+
+
+async def test_retention_cleanup_continues_when_processing_disabled() -> None:
+    """Cleanup is gated on the retention configuration, NOT the processing
+    flag: it keeps purging after feedback processing (or template rollout)
+    is disabled, so records do not linger past their retention window."""
+    h, _actions, feedback, _ = handler(retention_days=7, now=NOW, enabled=False)
+    # Seed rows directly (processing is disabled, so no callbacks persist).
+    feedback._events["wamid.DIS1"] = GuardParentFeedbackEvent(
+        id="wamid.DIS1",
+        notification_action_id=str(uuid4()),
+        guardian_user_id=GUARDIAN_ID,
+        child_user_id=CHILD_ID,
+        guard_type="security",
+        rating=GuardFeedbackRating.HELPFUL,
+        inbound_message_id="wamid.DIS1",
+        provider_timestamp=NOW - timedelta(days=10),
+        persisted_at=NOW - timedelta(days=10),
+    )
+    key = (str(feedback._events["wamid.DIS1"].notification_action_id), GUARDIAN_ID)
+    feedback._rows[key] = GuardParentFeedback(
+        notification_action_id=key[0],
+        guardian_user_id=GUARDIAN_ID,
+        child_user_id=CHILD_ID,
+        guard_type="security",
+        assessment_id=None,
+        rating=GuardFeedbackRating.HELPFUL,
+        inbound_message_id="wamid.DIS1",
+        provider_timestamp=NOW - timedelta(days=10),
+        thank_you_scheduled=True,
+        created_at=NOW - timedelta(days=10),
+        updated_at=NOW - timedelta(days=10),
+    )
+    assert await h.cleanup_expired_feedback() == 2
+    assert not feedback._rows
+
+
+async def test_retention_cleanup_never_purges_eligible_callbacks() -> None:
+    """Compatibility with the eligibility window: a record whose callback
+    is still eligible (notification within send-time + retention) is never
+    purged — records are persisted at or after the send time, so
+    persisted_at + retention >= send_time + retention."""
+    h, actions, feedback, _ = handler(retention_days=7, now=NOW)
+    action = feedback_action(executed_at=NOW)
+    await actions.save(action)
+    assert await h.handle(button_event(action=action)) is True
+    # The notification was just sent; the callback is eligible for 7 more
+    # days. The sweep cutoff (NOW - 7d) is well before the record.
+    assert await h.cleanup_expired_feedback() == 0
+    assert (
+        await feedback.get(
+            notification_action_id=action.id, guardian_user_id=GUARDIAN_ID
+        )
+        is not None
+    )

@@ -224,11 +224,21 @@ def build_router(
                 try:
                     await guard_parent_feedback_handler.handle(event)
                 except Exception:
+                    # Do NOT call fail() — this request does not own the
+                    # inbox claim and must not overwrite another owner's
+                    # state. A retryable non-2xx response keeps the
+                    # provider retrying until a claim owner or a later
+                    # duplicate reprocess succeeds; acknowledging with
+                    # 200 here could permanently lose the feedback after a
+                    # crash plus a transient database failure.
                     _logger.exception(
                         "guard feedback duplicate reprocess failed for %s",
                         event.event_id,
                     )
-                    return {"status": "duplicate"}
+                    raise HTTPException(
+                        status_code=503,
+                        detail="guard feedback reprocessing failed",
+                    )
                 await inbox_store.succeed(event.event_id)
                 return {"status": "received"}
             _logger.info("dialog360 webhook duplicate event type=%s", event.type.value)

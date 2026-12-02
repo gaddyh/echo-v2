@@ -398,3 +398,149 @@ async def test_no_fk_blocks_scheduled_action_cleanup(session_factory, clean_db) 
         await repo.get(notification_action_id=action_id, guardian_user_id=guardian)
         is not None
     )
+
+
+async def test_concurrent_first_time_responses_initialize_atomically(
+    session_factory, clean_db, unit_of_work_factory
+) -> None:
+    """Two distinct first-time responses race before the effective row exists.
+
+    A SELECT FOR UPDATE cannot lock a nonexistent row, so without atomic
+    INSERT ON CONFLICT initialization both transactions would observe a
+    missing row and attempt conflicting inserts (unique violation). Both
+    must succeed; the newer answer wins; exactly one effective row and one
+    thank-you action exist.
+    """
+    repo = PostgresGuardParentFeedbackRepository(session_factory)
+    action_id, guardian, child = await _seed_pair(session_factory, "first-race")
+
+    async def responder(message_id: str, rating: GuardFeedbackRating) -> None:
+        # Each responder uses its own session/UoW — true concurrency.
+        await _process_one(
+            unit_of_work_factory,
+            action_id=action_id,
+            guardian=guardian,
+            child=child,
+            message_id=message_id,
+            rating=rating,
+        )
+
+    # Distinct first-time responses racing (interleaved at the DB).
+    await asyncio.gather(
+        responder("wamid.RACE1", GuardFeedbackRating.NOT_HELPFUL),
+        responder("wamid.RACE2", GuardFeedbackRating.HELPFUL),
+        responder("wamid.RACE3", GuardFeedbackRating.NOT_HELPFUL),
+    )
+    effective = await repo.get(
+        notification_action_id=action_id, guardian_user_id=guardian
+    )
+    assert effective is not None
+    # Both message IDs sort below RACE3? No — deterministic winner: the
+    # responses share NOW timestamps, so the greatest message ID wins.
+    assert effective.inbound_message_id == "wamid.RACE3"
+    assert effective.rating is GuardFeedbackRating.NOT_HELPFUL
+    assert effective.thank_you_scheduled is True
+    events = await repo.list_events(action_id)
+    assert {e.inbound_message_id for e in events} == {
+        "wamid.RACE1",
+        "wamid.RACE2",
+        "wamid.RACE3",
+    }
+    async with session_factory() as session:
+        count = await session.execute(
+            text(
+                "SELECT count(*) FROM scheduled_actions "
+                "WHERE payload->>'kind' = 'guard_parent_feedback_thank_you'"
+            )
+        )
+        assert count.scalar() == 1
+
+
+async def test_duplicate_message_id_with_conflicting_fields_is_noop(
+    session_factory, clean_db
+) -> None:
+    """A duplicate inbound message ID must not update the effective rating
+    from newly supplied or conflicting payload fields — the stored event is
+    the immutable identity."""
+    repo = PostgresGuardParentFeedbackRepository(session_factory)
+    action_id, guardian, child = await _seed_pair(session_factory, "dup-conflict")
+    first = await repo.record_response(
+        notification_action_id=action_id,
+        guardian_user_id=guardian,
+        child_user_id=child,
+        guard_type="security",
+        assessment_id=None,
+        rating=GuardFeedbackRating.HELPFUL,
+        inbound_message_id="wamid.CONFLICT",
+        provider_timestamp=NOW,
+    )
+    assert first.rating is GuardFeedbackRating.HELPFUL
+    # Conflicting re-delivery: same message ID, different rating and a
+    # LATER provider timestamp. The stored event identity wins — the
+    # effective row must not change.
+    second = await repo.record_response(
+        notification_action_id=action_id,
+        guardian_user_id=guardian,
+        child_user_id=child,
+        guard_type="security",
+        assessment_id=None,
+        rating=GuardFeedbackRating.NOT_HELPFUL,
+        inbound_message_id="wamid.CONFLICT",
+        provider_timestamp=NOW + timedelta(hours=1),
+    )
+    assert second.rating is GuardFeedbackRating.HELPFUL
+    assert second.inbound_message_id == "wamid.CONFLICT"
+    # Exactly one immutable event row — never updated, never duplicated.
+    events = await repo.list_events(action_id)
+    assert len(events) == 1
+    assert events[0].rating is GuardFeedbackRating.HELPFUL
+    assert events[0].provider_timestamp == NOW
+
+
+async def test_duplicate_after_partial_retention_purge_restores_stored_identity(
+    session_factory, clean_db
+) -> None:
+    """If retention purged the effective row but not its event, a duplicate
+    delivery re-initializes the row from the STORED event fields — never
+    from newly supplied conflicting fields."""
+    repo = PostgresGuardParentFeedbackRepository(session_factory)
+    action_id, guardian, child = await _seed_pair(session_factory, "dup-partial")
+    await repo.record_response(
+        notification_action_id=action_id,
+        guardian_user_id=guardian,
+        child_user_id=child,
+        guard_type="security",
+        assessment_id=None,
+        rating=GuardFeedbackRating.NOT_HELPFUL,
+        inbound_message_id="wamid.PARTIAL",
+        provider_timestamp=NOW,
+    )
+    # Purge ONLY the effective row (simulating a limit-bounded sweep that
+    # removed the row but not the event).
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "DELETE FROM guard_parent_feedback "
+                "WHERE notification_action_id = CAST(:id AS uuid)"
+            ).bindparams(id=action_id)
+        )
+        await session.commit()
+    assert (
+        await repo.get(notification_action_id=action_id, guardian_user_id=guardian)
+        is None
+    )
+    # Duplicate delivery with conflicting fields re-creates the effective
+    # row from the stored event's identity.
+    restored = await repo.record_response(
+        notification_action_id=action_id,
+        guardian_user_id=guardian,
+        child_user_id=child,
+        guard_type="security",
+        assessment_id=None,
+        rating=GuardFeedbackRating.HELPFUL,
+        inbound_message_id="wamid.PARTIAL",
+        provider_timestamp=NOW + timedelta(hours=2),
+    )
+    assert restored.rating is GuardFeedbackRating.NOT_HELPFUL
+    assert restored.inbound_message_id == "wamid.PARTIAL"
+    assert len(await repo.list_events(action_id)) == 1

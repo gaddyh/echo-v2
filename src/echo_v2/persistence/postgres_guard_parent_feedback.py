@@ -94,27 +94,77 @@ class PostgresGuardParentFeedbackRepository:
         inbound_message_id: str,
         provider_timestamp: datetime | None,
     ) -> GuardParentFeedback:
+        """Record one inbound response and return the effective rating row.
+
+        Concurrency + duplicate-delivery contract:
+
+        * The event insert is idempotent on the unique inbound message ID
+          (``ON CONFLICT DO NOTHING``); on a duplicate, the *stored* event
+          row is the immutable identity — newly supplied (possibly
+          conflicting) rating/timestamp fields are never applied.
+        * ``SELECT ... FOR UPDATE`` cannot lock a nonexistent row, so two
+          distinct first-time responses racing before the effective row
+          exists would both attempt inserts (unique violation). The
+          effective row is therefore initialized atomically with
+          ``INSERT ... ON CONFLICT DO NOTHING`` from the stored event's
+          identity fields, then locked and updated under the latest-answer
+          ordering rule.
+        * The row lock is held until the UoW commits, so the caller's
+          thank-you ``create_once`` serializes per notification-recipient
+          pair.
+        """
         async with self._session() as session:
-            # 1. Insert the event idempotently (unique inbound message ID).
-            #    A duplicate webhook delivery inserts nothing.
+            # 1. Insert the event idempotently. A duplicate delivery
+            #    inserts nothing; the stored event row (immutable
+            #    identity) is loaded instead.
+            event_row = (
+                await session.execute(
+                    pg_insert(GuardParentFeedbackEventRow)
+                    .values(
+                        notification_action_id=notification_action_id,
+                        guardian_user_id=guardian_user_id,
+                        child_user_id=child_user_id,
+                        guard_type=guard_type,
+                        rating=rating.value,
+                        inbound_message_id=inbound_message_id,
+                        provider_timestamp=provider_timestamp,
+                    )
+                    .on_conflict_do_nothing(index_elements=["inbound_message_id"])
+                    .returning(GuardParentFeedbackEventRow)
+                )
+            ).scalar_one_or_none()
+            if event_row is None:
+                event_row = (
+                    await session.execute(
+                        select(GuardParentFeedbackEventRow).where(
+                            GuardParentFeedbackEventRow.inbound_message_id
+                            == inbound_message_id
+                        )
+                    )
+                ).scalar_one()
+
+            # 2. Atomically initialize the effective row from the stored
+            #    event's identity. Concurrent first-time responses both
+            #    succeed here; the ordering rule below reconciles them.
             await session.execute(
-                pg_insert(GuardParentFeedbackEventRow)
+                pg_insert(GuardParentFeedbackRow)
                 .values(
                     notification_action_id=notification_action_id,
                     guardian_user_id=guardian_user_id,
                     child_user_id=child_user_id,
                     guard_type=guard_type,
-                    rating=rating.value,
-                    inbound_message_id=inbound_message_id,
-                    provider_timestamp=provider_timestamp,
+                    assessment_id=assessment_id,
+                    rating=event_row.rating,
+                    inbound_message_id=event_row.inbound_message_id,
+                    provider_timestamp=event_row.provider_timestamp,
+                    thank_you_scheduled=False,
                 )
-                .on_conflict_do_nothing(index_elements=["inbound_message_id"])
+                .on_conflict_do_nothing(
+                    index_elements=["notification_action_id", "guardian_user_id"]
+                )
             )
 
-            # 2. Load the effective row with a row lock. Concurrent
-            #    callbacks for the same pair serialize here; the lock is
-            #    held until the UoW commits (or this standalone call
-            #    commits), so the thank-you create_once below cannot race.
+            # 3. Lock the (now guaranteed to exist) effective row.
             row = (
                 await session.execute(
                     select(GuardParentFeedbackRow)
@@ -125,30 +175,21 @@ class PostgresGuardParentFeedbackRepository:
                     )
                     .with_for_update()
                 )
-            ).scalar_one_or_none()
+            ).scalar_one()
 
-            new_key = ordering_key(provider_timestamp, inbound_message_id)
-            if row is None:
-                row = GuardParentFeedbackRow(
-                    notification_action_id=notification_action_id,
-                    guardian_user_id=guardian_user_id,
-                    child_user_id=child_user_id,
-                    guard_type=guard_type,
-                    assessment_id=assessment_id,
-                    rating=rating.value,
-                    inbound_message_id=inbound_message_id,
-                    provider_timestamp=provider_timestamp,
-                    thank_you_scheduled=False,
-                )
-                session.add(row)
-                await session.flush()
-            elif new_key > ordering_key(row.provider_timestamp, row.inbound_message_id):
+            # 4. Latest-answer ordering: strictly greater wins. A duplicate
+            #    delivery can never strictly exceed a row that already
+            #    reflects its own stored event, so duplicates are no-ops.
+            event_key = ordering_key(
+                event_row.provider_timestamp, event_row.inbound_message_id
+            )
+            if event_key > ordering_key(row.provider_timestamp, row.inbound_message_id):
                 # This response wins the latest-answer ordering.
                 row.guard_type = guard_type
                 row.assessment_id = assessment_id
-                row.rating = rating.value
-                row.inbound_message_id = inbound_message_id
-                row.provider_timestamp = provider_timestamp
+                row.rating = event_row.rating
+                row.inbound_message_id = event_row.inbound_message_id
+                row.provider_timestamp = event_row.provider_timestamp
                 row.updated_at = datetime.now(timezone.utc)
                 await session.flush()
             return self._to_domain(row)

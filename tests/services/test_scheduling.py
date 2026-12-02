@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -18,6 +19,7 @@ from echo_v2.persistence.whatsapp_connections import (
     InMemoryWhatsAppConnectionRepository,
     StoredConnection,
 )
+from echo_v2.ports.bot import BotEvent, BotEventType
 from echo_v2.ports.whatsapp import (
     ConnectionRef,
     ConnectionStatus,
@@ -25,7 +27,7 @@ from echo_v2.ports.whatsapp import (
     WhatsAppMessaging,
 )
 from echo_v2.runtime.errors import IndeterminateError, PermanentError
-from echo_v2.runtime.idempotency import InMemoryIdempotencyStore
+from echo_v2.runtime.idempotency import InMemoryIdempotencyStore, SuccessOutcome
 from echo_v2.services.scheduling import SchedulingService
 
 # --- fakes -----------------------------------------------------------------
@@ -812,6 +814,7 @@ def _feedback_bot_action(
     *,
     kind: str = "guard_parent_attention",
     extra_payload: dict[str, Any] | None = None,
+    action_id: str = "bot-act-1",
 ) -> ScheduledAction:
     payload: dict[str, Any] = {
         "kind": kind,
@@ -837,7 +840,7 @@ def _feedback_bot_action(
         "idempotency_key": "bot:send:user-1:bot-act-1",
     }
     payload.update(extra_payload or {})
-    return _make_bot_action(payload=payload)
+    return _make_bot_action(payload=payload, id=action_id)
 
 
 async def test_feedback_template_sent_when_active():
@@ -982,3 +985,204 @@ async def test_thank_you_action_inside_window_is_sent():
     result = await service.execute(action)
     assert result == "bot_sent"
     assert bot.sent == [("972500000001", "תודה על המשוב! 💜")]
+
+
+def _seeded_outcome(key: str, message_id: str) -> InMemoryIdempotencyStore:
+    store = InMemoryIdempotencyStore()
+    store.seed_outcome(key, SuccessOutcome(message_id, 1, 10.0))
+    return store
+
+
+async def test_stale_ownership_aborts_send_without_terminal_mark():
+    """A stale worker whose record_selected_template ownership check fails
+    must not proceed with a new external send."""
+    service, bot = _make_bot_service()
+    service.set_guard_feedback_template_active(lambda: True)
+    action = _feedback_bot_action()
+    action.status = ScheduledActionStatus.PENDING
+    action.claimed_at = None
+    await service._action_repo.save(action)
+    # Another worker claims with a different claimed_at.
+    claimed = await service._action_repo.claim_due(
+        action.execute_at_utc, lease_seconds=300
+    )
+    assert claimed is not None
+    real_claimed_at = claimed.claimed_at
+    # The stale worker holds an action snapshot with a mismatched
+    # claimed_at (e.g. its lease expired and was recovered mid-flight).
+    stale_snapshot = _feedback_bot_action()
+    stale_snapshot.status = ScheduledActionStatus.IN_PROGRESS
+    stale_snapshot.claimed_at = real_claimed_at - timedelta(seconds=999)
+    result = await service.execute(stale_snapshot)
+    assert result == "bot_stale_claim"
+    # No provider send and no terminal transition by the stale worker.
+    assert bot.template_sends == []
+    fetched = await service._action_repo.get("bot-act-1")
+    assert fetched is not None
+    assert fetched.status is ScheduledActionStatus.IN_PROGRESS
+    assert "selected_template" not in fetched.payload
+
+
+async def test_v2_send_crash_recovery_with_rollout_disabled_preserves_metadata():
+    """Successful v2 send, crash before terminal persistence, recovery
+    with the template rollout disabled.
+
+    The recovering attempt must NOT overwrite selected_template (the send
+    is served from the cached idempotency success), must not re-send, and
+    must mark the action succeeded with the original provider message ID —
+    so the v2 callback remains authorized.
+    """
+
+    service, bot = _make_bot_service()
+    service.set_guard_feedback_template_active(lambda: False)  # rollout disabled
+    action = _feedback_bot_action()
+    # Crash state: the v2 send already happened (selected_template
+    # persisted by the original attempt) but the terminal result was not.
+    action.payload["selected_template"] = "guard_security_alert_he_v2"
+    action.result = None
+    await service._action_repo.save(action)
+    key = action.payload["idempotency_key"]
+    idem = _seeded_outcome(key, "wamid.V2SENT")
+    service._idempotency_store = idem
+
+    result = await service.execute(action)
+    assert result == "wamid.V2SENT"
+    # No new provider send — the cached outcome was replayed.
+    assert bot.template_sends == []
+    fetched = await service._action_repo.get("bot-act-1")
+    assert fetched is not None
+    assert fetched.status is ScheduledActionStatus.SUCCEEDED
+    assert fetched.result["provider_message_id"] == "wamid.V2SENT"
+    # The metadata still describes the template actually sent (v2), so a
+    # v2 callback remains authorized after recovery.
+    assert fetched.payload["selected_template"] == "guard_security_alert_he_v2"
+
+
+async def test_recovery_after_rollout_disabled_sends_fallback_with_fresh_metadata():
+    """Crash BEFORE the send (no cached outcome): recovery with rollout
+    disabled sends the fallback and records the fallback metadata."""
+    service, bot = _make_bot_service()
+    service.set_guard_feedback_template_active(lambda: False)
+    action = _feedback_bot_action()
+    await service._action_repo.save(action)
+    result = await service.execute(action)
+    assert result == "wamid.TEMPLATE"
+    assert len(bot.template_sends) == 1
+    assert bot.template_sends[0][1] == "guard_security_alert_he"
+    assert bot.template_sends[0][6] is None  # no quick-reply payloads
+    fetched = await service._action_repo.get("bot-act-1")
+    assert fetched is not None
+    assert fetched.payload["selected_template"] == "guard_security_alert_he"
+
+
+async def test_callback_authorization_after_crash_recovery():
+    """End-to-end: after the crash-recovery sequence, the callback handler
+    authorizes the v2 feedback (provider ID from the terminal result and
+    selected_template describing the actually-sent v2 template)."""
+    from echo_v2.persistence.guard_parent_feedback_repositories import (
+        InMemoryGuardParentFeedbackRepository,
+    )
+    from echo_v2.services.guard_parent_feedback_handler import (
+        GuardParentFeedbackHandler,
+    )
+
+    service, _bot = _make_bot_service()
+    service.set_guard_feedback_template_active(lambda: False)
+    action_id = str(uuid4())
+    action = _feedback_bot_action(action_id=action_id)
+    action.payload["selected_template"] = "guard_security_alert_he_v2"
+    action.created_at = datetime(2026, 9, 5, 8, tzinfo=timezone.utc)
+    await service._action_repo.save(action)
+    idem = _seeded_outcome(action.payload["idempotency_key"], "wamid.V2SENT")
+    service._idempotency_store = idem
+    await service.execute(action)
+
+    # The handler reads the recovered action.
+    class _Resolver:
+        async def resolve(self, phone: str):
+            return ("user-1", "UTC")
+
+    class _Uow:
+        def __init__(self, feedback_repo: Any, actions_repo: Any) -> None:
+            self._feedback = feedback_repo
+            self._actions = actions_repo
+
+        @property
+        def guard_parent_feedback(self) -> Any:
+            return self._feedback
+
+        @property
+        def scheduled_actions(self) -> Any:
+            return self._actions
+
+    feedback_repo = InMemoryGuardParentFeedbackRepository()
+
+    class _UowFactory:
+        def __init__(self, feedback_r: Any, actions_r: Any) -> None:
+            self._feedback = feedback_r
+            self._actions = actions_r
+
+        def __call__(self) -> Any:
+            outer = self
+
+            class _Ctx:
+                async def __aenter__(self) -> Any:
+                    return _Uow(outer._feedback, outer._actions)
+
+                async def __aexit__(self, *args: object) -> None:
+                    return None
+
+            return _Ctx()
+
+    handler = GuardParentFeedbackHandler(
+        user_resolver=_Resolver(),
+        actions=service._action_repo,
+        idempotency=idem,
+        uow_factory=_UowFactory(feedback_repo, service._action_repo),
+        feedback_template_names={
+            "guard_security_alert_he_v2",
+            "guard_exposure_alert_he_v2",
+        },
+        retention_days=90,
+        enabled=True,
+        in_progress_wait_seconds=0.2,
+    )
+    event = BotEvent(
+        event_id="wamid.CB1",
+        user_phone="972500000001",
+        type=BotEventType.BUTTON_REPLY,
+        button_id=f"guard:feedback:{action_id}:yes",
+        button_payload=f"guard:feedback:{action_id}:yes",
+        timestamp=datetime(2026, 9, 5, 9, tzinfo=timezone.utc),
+        reply_to_message_id="wamid.V2SENT",
+    )
+    assert await handler.handle(event) is True
+    effective = await feedback_repo.get(
+        notification_action_id=action_id, guardian_user_id="user-1"
+    )
+    assert effective is not None
+    assert effective.thank_you_scheduled is True
+
+
+async def test_cached_failure_outcome_also_preserves_metadata():
+    """A cached permanent-failure outcome also skips the metadata write —
+    execute replays the failure without a new provider call."""
+    from echo_v2.runtime.idempotency import PermanentFailureOutcome
+
+    service, bot = _make_bot_service()
+    service.set_guard_feedback_template_active(lambda: True)
+    action = _feedback_bot_action()
+    action.payload["selected_template"] = "guard_security_alert_he_v2"
+    await service._action_repo.save(action)
+    store = InMemoryIdempotencyStore()
+    store.seed_outcome(
+        action.payload["idempotency_key"],
+        PermanentFailureOutcome("PermanentError", "provider rejected"),
+    )
+    service._idempotency_store = store
+    with pytest.raises(PermanentError):
+        await service.execute(action)
+    assert bot.template_sends == []
+    fetched = await service._action_repo.get("bot-act-1")
+    assert fetched is not None
+    assert fetched.payload["selected_template"] == "guard_security_alert_he_v2"

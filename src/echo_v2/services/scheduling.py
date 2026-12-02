@@ -378,13 +378,45 @@ class SchedulingService:
             )
             # Persist the actually-selected template name before the
             # external send so the callback handler can prove which
-            # template a notification carried (crash/rollback safe). The
-            # claimed_at guard means a stale worker whose lease was
-            # recovered and re-claimed by another worker writes nothing.
+            # template a notification carried (crash/rollback safe).
             if selected_name is not None:
-                await self._action_repo.record_selected_template(
-                    action.id, action.claimed_at, selected_name
+                precheck_key = str(
+                    action.payload.get("idempotency_key")
+                    or f"bot:send:{action.user_id}:{action.id}"
                 )
+                cached_outcome = await self._idempotency_store.get(precheck_key)
+                if cached_outcome is not None:
+                    # A prior attempt already completed this send —
+                    # execute() below will replay the cached provider
+                    # message ID without a new provider call. The recorded
+                    # selected_template must keep describing the template
+                    # the original attempt actually sent, so this attempt
+                    # does not overwrite it (e.g. after a crash between
+                    # send and terminal persistence, with the rollout
+                    # flag since disabled).
+                    pass
+                elif not await self._action_repo.record_selected_template(
+                    action.id, action.claimed_at, selected_name
+                ):
+                    # Ownership lost: the claim's claimed_at no longer
+                    # matches (stale lease recovered and re-claimed by
+                    # another worker) or the row is already terminal. This
+                    # worker must not perform a new external send — the
+                    # current owner executes it.
+                    _logger.info(
+                        "scheduling: stale claim on action %s; skipping send",
+                        action.id,
+                    )
+                    return "bot_stale_claim"
+                # Residual window (documented): if another worker's send
+                # is IN FLIGHT (no terminal outcome yet), this attempt
+                # writes its own selection and then waits on that
+                # worker's outcome. If the rollout flag flipped between
+                # the two claims, the recorded template can diverge from
+                # the in-flight send. The divergence is always in the
+                # restrictive direction: a v2 send recorded as fallback
+                # can only LOSE a callback (rejected as not
+                # feedback-enabled), never falsely authorize one.
         else:
             message = action.payload.get("message", "")
             buttons = action.payload.get("buttons")
