@@ -192,7 +192,7 @@ class IncidentTracker:
             child_user_id=assessment.child_user_id,
             chat_id=assessment.chat_id,
             child_name=assessment.child_name,
-            chat_name=assessment.chat_name or assessment.chat_id,
+            chat_name=assessment.chat_name,
             evidence_timestamp=assessment.window_end,
         )
 
@@ -838,7 +838,9 @@ class IncidentTracker:
                 "language": template_language,
                 "body_params": [
                     child_name or "הילד/ה",
-                    f"{chat_name}: {summary}" if alert_type == "exposure" else summary,
+                    f"{chat_name.strip() or 'קבוצה ללא שם'}: {summary}"
+                    if alert_type == "exposure"
+                    else summary,
                 ],
             },
         }

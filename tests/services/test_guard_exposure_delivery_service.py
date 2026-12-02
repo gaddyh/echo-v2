@@ -161,7 +161,7 @@ async def test_missing_names_use_generic_child_and_chat_fallbacks() -> None:
     pending = await actions.list_pending("guardian")
     assert pending[0].payload["template"]["body_params"] == [
         "הילד/ה",
-        "class@g.us: זוהתה השפלה חוזרת של אחד המשתתפים.",
+        "קבוצה ללא שם: זוהתה השפלה חוזרת של אחד המשתתפים.",
     ]
 
 

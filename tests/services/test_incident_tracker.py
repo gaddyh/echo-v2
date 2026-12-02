@@ -496,6 +496,60 @@ async def test_exposure_evaluation() -> None:
     ]
 
 
+async def test_exposure_missing_names_and_escalation_formatting() -> None:
+    links = InMemoryGuardianChildLinkRepository()
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
+    tracker, matcher, incidents, _, scheduling = _make_tracker(links=links)
+
+    initial = ExposureAssessment(
+        significant_exposure=True,
+        category=ExposureCategory.VIOLENCE,
+        summary="Violent content in group",
+        evidence_message_ids=("msg-1",),
+        reason="Violent content detected",
+        child_user_id="child-001",
+        chat_id="chat-001",
+        created_at=BASE,
+    )
+    assert (
+        await tracker.evaluate_exposure(assessment=initial, assessment_id="exp-001")
+        == "scheduled"
+    )
+    assert scheduling.created[0].payload["template"]["body_params"] == [
+        "הילד/ה",
+        "קבוצה ללא שם: Violent content in group",
+    ]
+
+    incident = (await incidents.list_active("child-001", "chat-001", "exposure"))[0]
+    matcher.set_next(
+        IncidentMatchResult(
+            decision=IncidentMatchDecision.SIGNIFICANT_ESCALATION,
+            incident_id=incident.id,
+            reason="worsening exposure",
+        )
+    )
+    escalated = ExposureAssessment(
+        significant_exposure=True,
+        category=ExposureCategory.VIOLENCE,
+        summary="More severe violent content",
+        evidence_message_ids=("msg-2",),
+        reason="Worsening violent content",
+        child_user_id="child-001",
+        chat_id="chat-001",
+        created_at=BASE + timedelta(minutes=1),
+    )
+    assert (
+        await tracker.evaluate_exposure(assessment=escalated, assessment_id="exp-002")
+        == "escalation_scheduled"
+    )
+    assert scheduling.created[1].payload["template"]["body_params"] == [
+        "הילד/ה",
+        "קבוצה ללא שם: More severe violent content",
+    ]
+
+
 async def test_exposure_suppressed_by_security_precedence() -> None:
     links = InMemoryGuardianChildLinkRepository()
     await links.upsert_active(

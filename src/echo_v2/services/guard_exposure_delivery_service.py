@@ -276,7 +276,7 @@ class ExposureDeliveryService:
                     "language": self._template_language,
                     "body_params": [
                         assessment.child_name or "הילד/ה",
-                        f"{assessment.chat_name or assessment.chat_id}: {assessment.summary}",
+                        f"{assessment.chat_name.strip() or 'קבוצה ללא שם'}: {assessment.summary}",
                     ],
                 },
             },
