@@ -445,6 +445,63 @@ def create_app() -> FastAPI:
         "true",
         "yes",
     )
+
+    # --- Guard parent feedback (Phase 1) -----------------------------------
+    # Feature-level fail-closed: invalid or missing retention configuration
+    # disables feedback processing and feedback-template selection for this
+    # process (with a prominent operational error) but never prevents Echo
+    # from starting or interrupts Guard monitoring and alert delivery.
+    guard_parent_feedback_requested = os.environ.get(
+        "GUARD_PARENT_FEEDBACK_ENABLED", "false"
+    ).lower() in ("1", "true", "yes")
+    guard_feedback_template_requested = os.environ.get(
+        "GUARD_FEEDBACK_TEMPLATE_ENABLED", "false"
+    ).lower() in ("1", "true", "yes")
+    guard_feedback_retention_days: int | None = None
+    try:
+        parsed_retention = int(
+            os.environ.get("GUARD_PARENT_FEEDBACK_RETENTION_DAYS", "")
+        )
+        if parsed_retention > 0:
+            guard_feedback_retention_days = parsed_retention
+    except ValueError:
+        guard_feedback_retention_days = None
+
+    guard_parent_feedback_enabled = guard_parent_feedback_requested
+    guard_feedback_template_enabled = guard_feedback_template_requested
+    if guard_parent_feedback_requested and guard_feedback_retention_days is None:
+        _logger.error(
+            "GUARD_PARENT_FEEDBACK_ENABLED=true but "
+            "GUARD_PARENT_FEEDBACK_RETENTION_DAYS is unset or invalid — "
+            "disabling Guard parent feedback processing and feedback-template "
+            "selection for this process; Guard monitoring and alert delivery "
+            "continue with the existing templates. Provide a reviewed positive "
+            "retention duration before enabling the feature."
+        )
+        guard_parent_feedback_enabled = False
+        guard_feedback_template_enabled = False
+    if not guard_parent_feedback_enabled and guard_feedback_template_enabled:
+        _logger.warning(
+            "GUARD_FEEDBACK_TEMPLATE_ENABLED=true without a functioning "
+            "feedback handler — forcing the existing Guard templates so no "
+            "feedback buttons are sent without callback handling."
+        )
+        guard_feedback_template_enabled = False
+    guard_feedback_templates_effective = (
+        guard_parent_feedback_enabled and guard_feedback_template_enabled
+    )
+    guard_feedback_security_template_name = os.environ.get(
+        "GUARD_SECURITY_FEEDBACK_ALERT_TEMPLATE_NAME", "guard_security_alert_he_v2"
+    )
+    guard_feedback_exposure_template_name = os.environ.get(
+        "GUARD_EXPOSURE_FEEDBACK_ALERT_TEMPLATE_NAME", "guard_exposure_alert_he_v2"
+    )
+    _logger.info(
+        "guard parent feedback: handler=%s templates=%s retention_days=%s",
+        guard_parent_feedback_enabled,
+        guard_feedback_templates_effective,
+        guard_feedback_retention_days,
+    )
     ingestion_service = ChatIngestionService(
         repos.ingestion,
         quiet_period_seconds=float(os.environ.get("CHAT_QUIET_PERIOD_SECONDS", "300")),
@@ -945,6 +1002,11 @@ def create_app() -> FastAPI:
         template_language=os.environ.get(
             "GUARD_EXPOSURE_ALERT_TEMPLATE_LANGUAGE", "he"
         ),
+        feedback_template_name=(
+            guard_feedback_exposure_template_name
+            if guard_feedback_templates_effective
+            else None
+        ),
         enabled=os.environ.get("GUARD_EXPOSURE_DELIVERY_ENABLED", "false").lower()
         in ("1", "true", "yes"),
     )
@@ -962,6 +1024,11 @@ def create_app() -> FastAPI:
         ),
         template_language=os.environ.get(
             "GUARD_SECURITY_ALERT_TEMPLATE_LANGUAGE", "he"
+        ),
+        feedback_template_name=(
+            guard_feedback_security_template_name
+            if guard_feedback_templates_effective
+            else None
         ),
         enabled=os.environ.get("GUARD_SIMPLE_DELIVERY_ENABLED", "false").lower()
         in ("1", "true", "yes"),
@@ -1005,6 +1072,16 @@ def create_app() -> FastAPI:
             exposure_template_language=os.environ.get(
                 "GUARD_EXPOSURE_ALERT_TEMPLATE_LANGUAGE", "he"
             ),
+            security_feedback_template_name=(
+                guard_feedback_security_template_name
+                if guard_feedback_templates_effective
+                else None
+            ),
+            exposure_feedback_template_name=(
+                guard_feedback_exposure_template_name
+                if guard_feedback_templates_effective
+                else None
+            ),
             close_after_hours=int(
                 os.environ.get("GUARD_INCIDENT_CLOSE_AFTER_HOURS", "24")
             ),
@@ -1033,6 +1110,33 @@ def create_app() -> FastAPI:
         scheduling_service.set_guard_send_validator(
             guard_alert_service.validate_before_send
         )
+    # Scheduler-time v2 template selection: already-queued feedback-enabled
+    # actions fall back to their embedded old template whenever feedback
+    # handling is disabled or its configuration is invalid at execution
+    # time — no feedback buttons are sent without a functioning handler.
+    scheduling_service.set_guard_feedback_template_active(
+        lambda: guard_feedback_templates_effective
+    )
+
+    # --- Guard parent feedback handler (Phase 1) ---------------------------
+    from echo_v2.services.guard_parent_feedback_handler import (
+        GuardParentFeedbackHandler,
+    )
+
+    # The handler is always wired so the entire guard:feedback namespace is
+    # consumed consistently; its enabled flag controls processing.
+    guard_parent_feedback_handler = GuardParentFeedbackHandler(
+        user_resolver=flow_service._user_resolver,
+        actions=repos.scheduled_actions,
+        idempotency=repos.idempotency,
+        uow_factory=repos.unit_of_work,
+        feedback_template_names={
+            guard_feedback_security_template_name,
+            guard_feedback_exposure_template_name,
+        },
+        retention_days=guard_feedback_retention_days or 0,
+        enabled=guard_parent_feedback_enabled,
+    )
 
     # Shared name resolver — used by the query service (for current_views)
     # and by the action service (for contact creation fallback).
@@ -1816,6 +1920,7 @@ def create_app() -> FastAPI:
         onboarding_service=onboarding_service,
         feedback_handler=feedback_handler,
         command_router=command_router,
+        guard_parent_feedback_handler=guard_parent_feedback_handler,
     )
     app.include_router(dialog360_router)
 

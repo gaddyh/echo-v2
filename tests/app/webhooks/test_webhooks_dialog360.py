@@ -466,3 +466,199 @@ def test_non_dict_payload_returns_400():
             headers=AUTH_HEADER,
         )
         assert resp.status_code == 400
+
+
+class RecordingGuardFeedbackHandler:
+    """Fake Guard parent feedback handler recording consumed events."""
+
+    def __init__(self, enabled: bool = True) -> None:
+        self.events: list[BotEvent] = []
+        self.enabled = enabled
+
+    async def handle(self, event: BotEvent) -> bool:
+        self.events.append(event)
+        return True
+
+
+class FailingGuardFeedbackHandler:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def handle(self, event: BotEvent) -> bool:
+        self.calls += 1
+        raise RuntimeError("transient failure")
+
+
+def _feedback_button_payload(
+    msg_id: str = "wamid.FB1",
+    payload: str = "guard:feedback:11111111-1111-1111-1111-111111111111:yes",
+    from_phone: str = "972500000001",
+) -> dict:
+    return {
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "messages": [
+                                {
+                                    "id": msg_id,
+                                    "from": from_phone,
+                                    "type": "button",
+                                    "button": {"text": "👍 כן", "payload": payload},
+                                    "timestamp": "1700000000",
+                                    "context": {"id": "wamid.OUT1"},
+                                }
+                            ],
+                            "contacts": [{"wa_id": from_phone}],
+                        }
+                    }
+                ]
+            }
+        ]
+    }
+
+
+def test_guard_feedback_dispatched_before_command_router():
+    """The guard:feedback namespace never reaches the command router."""
+    flow = RecordingFlowService()
+
+    class RecordingRouter:
+        def __init__(self) -> None:
+            self.routed: list[BotEvent] = []
+
+        async def route(self, event: BotEvent) -> None:
+            self.routed.append(event)
+
+    router_obj = RecordingRouter()
+    feedback = RecordingGuardFeedbackHandler()
+    app = FastAPI()
+    app.include_router(
+        build_router(
+            flow_service=flow,
+            webhook_secret=WEBHOOK_SECRET,
+            command_router=router_obj,
+            guard_parent_feedback_handler=feedback,
+        )
+    )
+    with TestClient(app, raise_server_exceptions=False) as c:
+        resp = c.post(
+            "/webhooks/bot/dialog360",
+            json=_feedback_button_payload(),
+            headers=AUTH_HEADER,
+        )
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "received"
+    assert len(feedback.events) == 1
+    assert feedback.events[0].reply_to_message_id == "wamid.OUT1"
+    assert router_obj.routed == []
+    assert flow.handled == []
+
+
+def test_guard_feedback_malformed_payload_still_consumed():
+    """Malformed guard:feedback payloads must not leak to generic handlers."""
+    flow = RecordingFlowService()
+    feedback = RecordingGuardFeedbackHandler()
+    app = FastAPI()
+    app.include_router(
+        build_router(
+            flow_service=flow,
+            webhook_secret=WEBHOOK_SECRET,
+            guard_parent_feedback_handler=feedback,
+        )
+    )
+    with TestClient(app) as c:
+        resp = c.post(
+            "/webhooks/bot/dialog360",
+            json=_feedback_button_payload(payload="guard:feedback:junk:yes"),
+            headers=AUTH_HEADER,
+        )
+    assert resp.status_code == 200
+    assert len(feedback.events) == 1
+    assert flow.handled == []
+
+
+def test_guard_feedback_without_handler_falls_through():
+    """Without a handler wired, feedback payloads follow normal routing."""
+    flow = RecordingFlowService()
+    app = FastAPI()
+    app.include_router(build_router(flow_service=flow, webhook_secret=WEBHOOK_SECRET))
+    with TestClient(app) as c:
+        resp = c.post(
+            "/webhooks/bot/dialog360",
+            json=_feedback_button_payload(),
+            headers=AUTH_HEADER,
+        )
+    assert resp.status_code == 200
+    assert len(flow.handled) == 1
+
+
+def test_guard_feedback_duplicate_claim_reprocesses_idempotently():
+    """A failed claim for a guard-feedback event re-runs the idempotent handler.
+
+    Simulates a provider retry after a crash between claim and commit: the
+    second delivery must dispatch only to the guard feedback handler and
+    succeed without touching the generic path.
+    """
+    flow = RecordingFlowService()
+    feedback = RecordingGuardFeedbackHandler()
+    inbox = InMemoryWebhookInbox()
+    app = FastAPI()
+    app.include_router(
+        build_router(
+            flow_service=flow,
+            webhook_secret=WEBHOOK_SECRET,
+            inbox=inbox,
+            guard_parent_feedback_handler=feedback,
+        )
+    )
+    with TestClient(app, raise_server_exceptions=False) as c:
+        first = c.post(
+            "/webhooks/bot/dialog360",
+            json=_feedback_button_payload(msg_id="wamid.FBDUP"),
+            headers=AUTH_HEADER,
+        )
+        assert first.status_code == 200
+        assert len(feedback.events) == 1
+        second = c.post(
+            "/webhooks/bot/dialog360",
+            json=_feedback_button_payload(msg_id="wamid.FBDUP"),
+            headers=AUTH_HEADER,
+        )
+    assert second.status_code == 200
+    # The duplicate-claim path re-dispatched to the handler.
+    assert len(feedback.events) == 2
+    assert flow.handled == []
+
+
+def test_guard_feedback_duplicate_claim_failure_does_not_fail():
+    """A failing duplicate reprocess must not 500 or overwrite inbox state."""
+    flow = RecordingFlowService()
+    feedback = FailingGuardFeedbackHandler()
+    inbox = InMemoryWebhookInbox()
+    app = FastAPI()
+    app.include_router(
+        build_router(
+            flow_service=flow,
+            webhook_secret=WEBHOOK_SECRET,
+            inbox=inbox,
+            guard_parent_feedback_handler=feedback,
+        )
+    )
+    with TestClient(app, raise_server_exceptions=False) as c:
+        first = c.post(
+            "/webhooks/bot/dialog360",
+            json=_feedback_button_payload(msg_id="wamid.FBFAIL"),
+            headers=AUTH_HEADER,
+        )
+        # First delivery fails (500) and the inbox row is marked failed.
+        assert first.status_code == 500
+        assert feedback.calls == 1
+        # Provider retry: the claim succeeds again (failed → reclaimable).
+        second = c.post(
+            "/webhooks/bot/dialog360",
+            json=_feedback_button_payload(msg_id="wamid.FBFAIL"),
+            headers=AUTH_HEADER,
+        )
+        assert second.status_code == 500
+        assert feedback.calls == 2

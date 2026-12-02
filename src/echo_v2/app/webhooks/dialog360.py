@@ -38,6 +38,7 @@ from echo_v2.observability.sanitizers import (
 )
 from echo_v2.observability.tracing import tracing_client
 from echo_v2.ports.bot import BotEvent, BotEventAdapter, BotEventType
+from echo_v2.services.guard_feedback_ids import is_guard_feedback_payload
 from echo_v2.services.scheduling_flow import SchedulingFlowService
 
 __all__ = ["build_router"]
@@ -61,6 +62,7 @@ def build_router(
     onboarding_service: Any | None = None,
     feedback_handler: Any | None = None,
     command_router: Any | None = None,
+    guard_parent_feedback_handler: Any | None = None,
 ) -> APIRouter:
     """Build a 360dialog bot webhook router.
 
@@ -84,6 +86,12 @@ def build_router(
             webhook uses it for explicit command dispatch instead of the
             legacy pre-handler chain. The legacy chain is kept as a
             fallback for backward compatibility.
+        guard_parent_feedback_handler: Optional
+            :class:`GuardParentFeedbackHandler`. Dispatched first for the
+            strict ``guard:feedback:`` quick-reply namespace (valid and
+            malformed payloads alike) so Guard feedback callbacks never
+            reach WaitingForMe feedback, onboarding, commands, or the
+            generic fallback.
     """
     if not webhook_secret:
         raise ValueError(
@@ -98,6 +106,15 @@ def build_router(
 
     async def _dispatch(event: BotEvent) -> None:
         """Route the event to the appropriate handler."""
+        # Guard parent feedback: strict namespace interception first, so
+        # recognized-but-invalid payloads never leak into unrelated
+        # handlers (WaitingForMe, onboarding, commands, generic fallback).
+        if _is_guard_feedback_event(event) and (
+            guard_parent_feedback_handler is not None
+        ):
+            await guard_parent_feedback_handler.handle(event)
+            return
+
         # New path: explicit command router.
         if command_router is not None:
             await command_router.route(event)
@@ -187,6 +204,33 @@ def build_router(
         # Claim the event in the persistent inbox. Returns False if already
         # processed (true duplicate) or currently processing.
         if not await inbox_store.claim(event.event_id):
+            # Narrow Guard-feedback recovery: the inbox claim and the
+            # feedback UoW are not one transaction, so a crash between
+            # claim and commit can leave the row `processing` while the
+            # provider retries. The handler is fully idempotent (unique
+            # inbound message ID, deterministic thank-you action), so it
+            # is safe to re-run here. On success we transition the row to
+            # `processed` (the conditional update only fires from
+            # `processing`); on failure we do NOT call ``fail`` — this
+            # request does not own the claim and must not overwrite
+            # another request's inbox state. Provider retries re-enter.
+            if _is_guard_feedback_event(event) and (
+                guard_parent_feedback_handler is not None
+            ):
+                _logger.info(
+                    "dialog360 guard feedback duplicate-claim reprocess type=%s",
+                    event.type.value,
+                )
+                try:
+                    await guard_parent_feedback_handler.handle(event)
+                except Exception:
+                    _logger.exception(
+                        "guard feedback duplicate reprocess failed for %s",
+                        event.event_id,
+                    )
+                    return {"status": "duplicate"}
+                await inbox_store.succeed(event.event_id)
+                return {"status": "received"}
             _logger.info("dialog360 webhook duplicate event type=%s", event.type.value)
             return {"status": "duplicate"}
 
@@ -235,6 +279,13 @@ def build_router(
         return await _handle_webhook(request, authorization)
 
     return router
+
+
+def _is_guard_feedback_event(event: BotEvent) -> bool:
+    """True when the event is in the Guard feedback button namespace."""
+    return event.type is BotEventType.BUTTON_REPLY and is_guard_feedback_payload(
+        event.button_payload or event.button_id
+    )
 
 
 def _valid_bearer(authorization: str | None, expected_hash: bytes) -> bool:

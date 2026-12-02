@@ -77,6 +77,8 @@ __all__ = [
     "GuardJudgeEvaluationRow",
     "GuardParentAttentionDeliveryOutcomeRow",
     "GuardParentAttentionDeliveryRow",
+    "GuardParentFeedbackEventRow",
+    "GuardParentFeedbackRow",
     "GuardReconnectRequestRow",
     "GuardSimpleAssessmentRow",
     "GuardThresholdStateRow",
@@ -1565,6 +1567,127 @@ class GuardThresholdStateRow(Base):
         CheckConstraint(
             "current_kind IS NULL OR current_kind IN ('notify', 'urgent')",
             name="guard_threshold_state_kind_check",
+        ),
+    )
+
+
+# --- guard parent feedback -----------------------------------------------------
+
+
+class GuardParentFeedbackRow(Base):
+    """The effective parent usefulness rating for one notification-recipient.
+
+    Exactly one row per ``(notification_action_id, guardian_user_id)``. The
+    ``notification_action_id`` is the durable scheduled-action UUID of the
+    Guard notification that carried the feedback buttons. The assessment ID
+    is a nullable raw UUID correlation — no FK, so analysis cleanup is never
+    blocked and feedback metadata survives assessment deletion. Guardian
+    and child FKs cascade on account deletion.
+    """
+
+    __tablename__ = "guard_parent_feedback"
+
+    notification_action_id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, autoincrement=False
+    )
+    guardian_user_id: Mapped[str] = mapped_column(
+        Uuid,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    child_user_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    guard_type: Mapped[str] = mapped_column(Text, nullable=False)
+    assessment_id: Mapped[str | None] = mapped_column(Uuid, nullable=True)
+    rating: Mapped[str] = mapped_column(Text, nullable=False)
+    inbound_message_id: Mapped[str] = mapped_column(Text, nullable=False)
+    provider_timestamp: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    thank_you_scheduled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "rating IN ('helpful', 'not_helpful')",
+            name="guard_parent_feedback_rating_check",
+        ),
+        CheckConstraint(
+            "guard_type IN ('security', 'exposure')",
+            name="guard_parent_feedback_guard_type_check",
+        ),
+        Index(
+            "ix_guard_parent_feedback_guardian_created",
+            "guardian_user_id",
+            "created_at",
+        ),
+        Index(
+            "ix_guard_parent_feedback_child_created",
+            "child_user_id",
+            "created_at",
+        ),
+    )
+
+
+class GuardParentFeedbackEventRow(Base):
+    """One immutable inbound feedback response (per WhatsApp message ID).
+
+    Append-only history of every quick-reply click. The effective rating is
+    derived by ordering on ``(provider_timestamp, inbound_message_id)`` so a
+    webhook retry of an older click can never overwrite a newer answer. The
+    unique inbound message ID is the idempotency boundary for duplicate
+    webhook deliveries. No FK to the scheduled action — feedback events must
+    not block scheduled-action cleanup; the handler resolves the action only
+    while it still exists.
+    """
+
+    __tablename__ = "guard_parent_feedback_events"
+
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    notification_action_id: Mapped[str] = mapped_column(Uuid, nullable=False)
+    guardian_user_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    child_user_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    guard_type: Mapped[str] = mapped_column(Text, nullable=False)
+    rating: Mapped[str] = mapped_column(Text, nullable=False)
+    inbound_message_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    provider_timestamp: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    persisted_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "rating IN ('helpful', 'not_helpful')",
+            name="guard_parent_feedback_events_rating_check",
+        ),
+        CheckConstraint(
+            "guard_type IN ('security', 'exposure')",
+            name="guard_parent_feedback_events_guard_type_check",
+        ),
+        Index(
+            "ix_guard_parent_feedback_events_action",
+            "notification_action_id",
+        ),
+        Index(
+            "ix_guard_parent_feedback_events_guardian_persisted",
+            "guardian_user_id",
+            "persisted_at",
         ),
     )
 

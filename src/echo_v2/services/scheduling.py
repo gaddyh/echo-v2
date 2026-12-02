@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -111,9 +111,26 @@ class SchedulingService:
         self._send_validator = send_validator
         self._guard_send_validator = guard_send_validator
         self._baileys_event_repo = baileys_event_repo
+        self._guard_feedback_template_active: Any | None = None
 
     def set_guard_send_validator(self, validator: Any) -> None:
         self._guard_send_validator = validator
+
+    def set_guard_feedback_template_active(self, active: Any) -> None:
+        """Set the callable deciding whether feedback-enabled (v2) Guard
+        templates are currently effective.
+
+        Called at scheduler execution time so already-queued v2 actions fall
+        back to their embedded old template when feedback handling is
+        disabled or its configuration is invalid — no feedback buttons are
+        sent without a functioning callback handler.
+        """
+        self._guard_feedback_template_active = active
+
+    async def _guard_feedback_templates_active(self) -> bool:
+        if self._guard_feedback_template_active is None:
+            return False
+        return bool(self._guard_feedback_template_active())
 
     async def create(
         self,
@@ -315,16 +332,59 @@ class SchedulingService:
                 await self._action_repo.mark_cancelled(action.id, reason)
                 return "guard_alert_suppressed"
 
+        # Guard feedback thank-you: WhatsApp's 24-hour customer-service
+        # window is opened by the inbound quick reply that triggered this
+        # action. Once that window has elapsed, sending would be rejected
+        # by the provider — skip instead of failing.
+        if action.payload.get("kind") == "guard_parent_feedback_thank_you":
+            expires_at = _parse_expires_at(action.payload.get("expires_at"))
+            if expires_at is not None and expires_at <= datetime.now(timezone.utc):
+                _logger.info(
+                    "scheduling: skipping expired guard feedback thank-you %s",
+                    action.id,
+                )
+                await self._action_repo.mark_succeeded(
+                    action.id,
+                    {"skipped": True, "reason": "guard_feedback_window_expired"},
+                )
+                return "bot_skipped"
+
         template = action.payload.get("template")
         if template is not None:
+            selected_name: str | None = None
+            fallback = action.payload.get("feedback_fallback_template")
+            if fallback is not None and action.payload.get("kind") in {
+                "guard_parent_attention",
+                "guard_exposure_alert",
+            }:
+                # Feedback-enabled v2 alert with an embedded old-template
+                # fallback. Send v2 only while feedback handling (and its
+                # configuration) is currently effective; otherwise roll
+                # back to the old template without quick-reply buttons.
+                if await self._guard_feedback_templates_active():
+                    selected = template
+                else:
+                    selected = fallback
+                selected_name = str(selected.get("name", ""))
+            else:
+                selected = template
             # Template send (e.g. snooze reminder). No free-text validation —
             # the template is pre-approved by WhatsApp and can be delivered
             # outside the 24-hour session window.
             send_input = _BotSendInput(
                 chat_id=chat_id,
                 message="",
-                template=template,
+                template=selected,
             )
+            # Persist the actually-selected template name before the
+            # external send so the callback handler can prove which
+            # template a notification carried (crash/rollback safe). The
+            # claimed_at guard means a stale worker whose lease was
+            # recovered and re-claimed by another worker writes nothing.
+            if selected_name is not None:
+                await self._action_repo.record_selected_template(
+                    action.id, action.claimed_at, selected_name
+                )
         else:
             message = action.payload.get("message", "")
             buttons = action.payload.get("buttons")
@@ -431,6 +491,10 @@ class SchedulingService:
                 template_kwargs["quick_reply_payload"] = inp.template[
                     "quick_reply_payload"
                 ]
+            if inp.template.get("quick_reply_payloads") is not None:
+                template_kwargs["quick_reply_payloads"] = inp.template[
+                    "quick_reply_payloads"
+                ]
             msg_id = await bot.send_template(
                 inp.chat_id,
                 inp.template["name"],
@@ -448,3 +512,16 @@ class SchedulingService:
             return msg_id or "bot_sent"
         await bot.send_text(inp.chat_id, inp.message)
         return "bot_sent"
+
+
+def _parse_expires_at(raw: Any) -> datetime | None:
+    """Parse an ISO-8601 ``expires_at`` payload value, tolerating junk."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)

@@ -27,6 +27,11 @@ from echo_v2.persistence.parent_attention_delivery import (
 )
 from echo_v2.persistence.scheduled_actions import ScheduledActionRepository
 from echo_v2.persistence.user_repository import PostgresUserRepository
+from echo_v2.services.guard_feedback_ids import (
+    build_fallback_template,
+    build_feedback_template,
+    scheduled_action_id,
+)
 
 
 class SchedulingCreator(Protocol):
@@ -62,6 +67,7 @@ class ParentAttentionDeliveryService:
         exposure_precedence: ExposurePrecedence | None = None,
         template_name: str = "guard_security_alert_he",
         template_language: str = "he",
+        feedback_template_name: str | None = None,
         enabled: bool = False,
     ) -> None:
         self._links = links
@@ -74,6 +80,7 @@ class ParentAttentionDeliveryService:
         self._exposure_precedence = exposure_precedence
         self._template_name = template_name
         self._template_language = template_language
+        self._feedback_template_name = feedback_template_name
         self._enabled = enabled
 
     async def evaluate_committed(
@@ -235,13 +242,35 @@ class ParentAttentionDeliveryService:
             f"{assessment.child_user_id}:"
             f"{assessment.chat_id}:{assessment_id}"
         )
-        action, _created = await self._scheduling.create_once(
-            request_id=request_id,
-            user_id=guardian_user_id,
-            type=ScheduledActionType.SEND_BOT_MESSAGE,
-            execute_at_utc=now,
-            timezone_name="UTC",
-            payload={
+        body_params = [assessment.child_name, description]
+        if self._feedback_template_name is not None:
+            # Feedback-enabled v2 notification: embed the quick-reply
+            # payloads keyed to the durable action ID and keep the old
+            # template as the scheduler-time rollback fallback.
+            action_id = scheduled_action_id(guardian_user_id, request_id)
+            template: dict[str, object] = build_feedback_template(
+                template_name=self._feedback_template_name,
+                language=self._template_language,
+                body_params=body_params,
+                action_id=action_id,
+            )
+            payload: dict[str, object] = {
+                "feedback_fallback_template": build_fallback_template(
+                    template_name=self._template_name,
+                    language=self._template_language,
+                    body_params=body_params,
+                ),
+                "guard_feedback_enabled": True,
+            }
+        else:
+            template = build_fallback_template(
+                template_name=self._template_name,
+                language=self._template_language,
+                body_params=body_params,
+            )
+            payload = {}
+        payload.update(
+            {
                 "kind": "guard_parent_attention",
                 "chat_id": guardian_phone,
                 "guardian_user_id": guardian_user_id,
@@ -250,12 +279,16 @@ class ParentAttentionDeliveryService:
                 "evidence_message_ids": list(assessment.evidence_message_ids),
                 "idempotency_key": f"guard-parent-attention:{request_id}",
                 "message": "",
-                "template": {
-                    "name": self._template_name,
-                    "language": self._template_language,
-                    "body_params": [assessment.child_name, description],
-                },
-            },
+                "template": template,
+            }
+        )
+        action, _created = await self._scheduling.create_once(
+            request_id=request_id,
+            user_id=guardian_user_id,
+            type=ScheduledActionType.SEND_BOT_MESSAGE,
+            execute_at_utc=now,
+            timezone_name="UTC",
+            payload=payload,
         )
         await self._delivery.save(
             ParentAttentionDeliveryState(

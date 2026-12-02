@@ -67,7 +67,11 @@ class BotEvent:
     For ``CONTACT`` events, ``contact`` carries the parsed vCard data.
     For ``BUTTON_REPLY`` events, ``button_id`` carries the structured
         callback ID (e.g. ``wfm_feedback:{active_id}:{version}:now``)
-        and ``text`` carries the button's display text.
+        and ``text`` carries the button's display text. When the provider
+        supplies a reply context, ``reply_to_message_id`` carries the
+        WhatsApp message ID of the outbound message whose button was
+        tapped — the strongest evidence linking a response to the exact
+        notification that carried it.
     For ``LIST_REPLY`` events, ``list_id`` carries the structured
         callback ID (e.g. ``wfm_item:{active_id}:{version}``) and ``text``
         carries the row's display text.
@@ -82,6 +86,7 @@ class BotEvent:
     button_payload: str | None = None
     list_id: str | None = None
     timestamp: datetime | None = None
+    reply_to_message_id: str | None = None
 
 
 @runtime_checkable
@@ -136,6 +141,7 @@ class BotChannel(Protocol):
         *,
         url_suffix: str | None = None,
         quick_reply_payload: str | None = None,
+        quick_reply_payloads: list[str] | None = None,
     ) -> str:
         """Send a template message. Returns the provider message ID.
 
@@ -144,6 +150,12 @@ class BotChannel(Protocol):
                 When provided, the provider appends it to the configured
                 base URL. Used by the digest worker to embed a waiting-list
                 session token.
+            quick_reply_payload: Optional payload for the template's single
+                quick-reply button (button index 0).
+            quick_reply_payloads: Optional ordered payloads for the
+                template's quick-reply buttons — index 0 is the first
+                button, index 1 the second, and so on. Mutually exclusive
+                with ``quick_reply_payload``.
         """
         ...
 

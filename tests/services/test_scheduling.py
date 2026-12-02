@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -366,9 +366,18 @@ class FakeBot:
         *,
         url_suffix: str | None = None,
         quick_reply_payload: str | None = None,
+        quick_reply_payloads: list[str] | None = None,
     ) -> str:
         self.template_sends.append(
-            (user_phone, template_name, language, body_params, url_suffix)
+            (
+                user_phone,
+                template_name,
+                language,
+                body_params,
+                url_suffix,
+                quick_reply_payload,
+                quick_reply_payloads,
+            )
         )
         if self.fail_with is not None:
             raise self.fail_with
@@ -605,7 +614,7 @@ async def test_bot_send_with_template_succeeds():
 
     assert result == "wamid.TEMPLATE"
     assert len(bot.template_sends) == 1
-    phone, name, lang, params, url_suffix = bot.template_sends[0]
+    phone, name, lang, params, url_suffix, _, _ = bot.template_sends[0]
     assert phone == "972500000001"
     assert name == "snooze_reminder_v1"
     assert lang == "he"
@@ -635,7 +644,7 @@ async def test_bot_send_with_template_no_url_suffix_succeeds():
     result = await service.execute(action)
 
     assert result == "wamid.TEMPLATE"
-    _, _, _, _, url_suffix = bot.template_sends[0]
+    _, _, _, _, url_suffix, _, _ = bot.template_sends[0]
     assert url_suffix is None
 
 
@@ -794,3 +803,182 @@ async def test_bot_send_operation_returns_bot_sent_when_bot_is_none():
         _BotSendInput(chat_id="972@c.us", message="hi")
     )
     assert result == "bot_sent"
+
+
+# --- Guard parent feedback template selection / persistence -----------------
+
+
+def _feedback_bot_action(
+    *,
+    kind: str = "guard_parent_attention",
+    extra_payload: dict[str, Any] | None = None,
+) -> ScheduledAction:
+    payload: dict[str, Any] = {
+        "kind": kind,
+        "chat_id": "972500000001",
+        "guardian_user_id": "user-1",
+        "child_user_id": "child-1",
+        "message": "",
+        "template": {
+            "name": "guard_security_alert_he_v2",
+            "language": "he",
+            "body_params": ["Shay", "summary"],
+            "quick_reply_payloads": [
+                "guard:feedback:bot-act-1:yes",
+                "guard:feedback:bot-act-1:no",
+            ],
+        },
+        "feedback_fallback_template": {
+            "name": "guard_security_alert_he",
+            "language": "he",
+            "body_params": ["Shay", "summary"],
+        },
+        "guard_feedback_enabled": True,
+        "idempotency_key": "bot:send:user-1:bot-act-1",
+    }
+    payload.update(extra_payload or {})
+    return _make_bot_action(payload=payload)
+
+
+async def test_feedback_template_sent_when_active():
+    """v2 template with quick replies is sent while feedback is effective."""
+    service, bot = _make_bot_service()
+    service.set_guard_feedback_template_active(lambda: True)
+    action = _feedback_bot_action()
+    await service._action_repo.save(action)
+    await service.execute(action)
+
+    assert len(bot.template_sends) == 1
+    _phone, name, _lang, _params, _url, _qr, payloads = bot.template_sends[0]
+    assert name == "guard_security_alert_he_v2"
+    assert payloads == ["guard:feedback:bot-act-1:yes", "guard:feedback:bot-act-1:no"]
+    # The actually-selected template is persisted on the action payload
+    # (crash/rollback safe proof for the callback handler).
+    fetched = await service._action_repo.get("bot-act-1")
+    assert fetched is not None
+    assert fetched.payload["selected_template"] == "guard_security_alert_he_v2"
+
+
+async def test_feedback_template_falls_back_when_inactive():
+    """Queued v2 actions send the old template when feedback is disabled."""
+    service, bot = _make_bot_service()
+    service.set_guard_feedback_template_active(lambda: False)
+    action = _feedback_bot_action()
+    await service._action_repo.save(action)
+    await service.execute(action)
+
+    assert len(bot.template_sends) == 1
+    _phone, name, _lang, _params, _url, _qr, payloads = bot.template_sends[0]
+    assert name == "guard_security_alert_he"
+    assert payloads is None
+    fetched = await service._action_repo.get("bot-act-1")
+    assert fetched is not None
+    assert fetched.payload["selected_template"] == "guard_security_alert_he"
+
+
+async def test_feedback_template_falls_back_when_unset():
+    """Without a selector wired, v2 actions fall back to the old template."""
+    service, _bot = _make_bot_service()
+    action = _feedback_bot_action()
+    await service._action_repo.save(action)
+    await service.execute(action)
+
+    assert _bot.template_sends[0][1] == "guard_security_alert_he"
+    assert _bot.template_sends[0][6] is None
+
+
+async def test_selected_template_persistence_respects_claim_ownership():
+    """A stale worker after lease recovery writes nothing; the new owner wins."""
+    service, _bot = _make_bot_service()
+    service.set_guard_feedback_template_active(lambda: True)
+    action = _feedback_bot_action()
+    action.status = ScheduledActionStatus.PENDING
+    action.claimed_at = None
+    await service._action_repo.save(action)
+    claimed = await service._action_repo.claim_due(
+        action.execute_at_utc, lease_seconds=0
+    )
+    assert claimed is not None
+    stale_claimed_at = claimed.claimed_at
+
+    # Lease expires; another worker recovers and re-claims the action.
+    recovered = await service._action_repo.recover_stale(
+        claimed.execute_at_utc + timedelta(seconds=1), lease_seconds=0
+    )
+    assert recovered == 1
+    re_claim_time = action.execute_at_utc + timedelta(seconds=10)
+    re_claimed = await service._action_repo.claim_due(re_claim_time, lease_seconds=300)
+    assert re_claimed is not None and re_claimed.id == "bot-act-1"
+    assert re_claimed.claimed_at == re_claim_time
+    assert re_claimed.claimed_at != stale_claimed_at
+
+    # The new owner persists the selected template.
+    assert (
+        await service._action_repo.record_selected_template(
+            "bot-act-1", re_claimed.claimed_at, "guard_security_alert_he_v2"
+        )
+        is True
+    )
+    # The stale worker's write is a no-op — different claimed_at ownership.
+    assert (
+        await service._action_repo.record_selected_template(
+            "bot-act-1", stale_claimed_at, "guard_security_alert_he"
+        )
+        is False
+    )
+    fetched = await service._action_repo.get("bot-act-1")
+    assert fetched is not None
+    assert fetched.payload["selected_template"] == "guard_security_alert_he_v2"
+
+
+async def test_selected_template_persistence_rejects_terminal_actions():
+    service, _bot = _make_bot_service()
+    action = _feedback_bot_action()
+    action.status = ScheduledActionStatus.SUCCEEDED
+    await service._action_repo.save(action)
+    assert (
+        await service._action_repo.record_selected_template(
+            "bot-act-1", action.claimed_at, "guard_security_alert_he_v2"
+        )
+        is False
+    )
+
+
+async def test_thank_you_action_expires_outside_service_window():
+    """An expired guard feedback thank-you is skipped, not failed."""
+    service, bot = _make_bot_service()
+    action = _make_bot_action(
+        payload={
+            "kind": "guard_parent_feedback_thank_you",
+            "chat_id": "972500000001",
+            "message": "תודה על המשוב! 💜",
+            "expires_at": "2020-01-01T00:00:00+00:00",
+        }
+    )
+    await service._action_repo.save(action)
+    result = await service.execute(action)
+    assert result == "bot_skipped"
+    assert bot.sent == []
+    fetched = await service._action_repo.get("bot-act-1")
+    assert fetched is not None
+    assert fetched.status is ScheduledActionStatus.SUCCEEDED
+    assert fetched.result == {
+        "skipped": True,
+        "reason": "guard_feedback_window_expired",
+    }
+
+
+async def test_thank_you_action_inside_window_is_sent():
+    service, bot = _make_bot_service()
+    action = _make_bot_action(
+        payload={
+            "kind": "guard_parent_feedback_thank_you",
+            "chat_id": "972500000001",
+            "message": "תודה על המשוב! 💜",
+            "expires_at": "2099-01-01T00:00:00+00:00",
+        }
+    )
+    await service._action_repo.save(action)
+    result = await service.execute(action)
+    assert result == "bot_sent"
+    assert bot.sent == [("972500000001", "תודה על המשוב! 💜")]

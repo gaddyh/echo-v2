@@ -959,3 +959,133 @@ def test_parse_messages_not_list_returns_none():
         ]
     }
     assert adapter.parse(payload) is None
+
+
+def test_parse_button_reply_context_id():
+    """Template quick replies carry context.id — the outbound message ID."""
+    adapter = Dialog360EventAdapter()
+    payload = {
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "messages": [
+                                {
+                                    "id": "wamid.INBOUND",
+                                    "from": "972500000001",
+                                    "type": "button",
+                                    "button": {
+                                        "text": "👍 כן",
+                                        "payload": "guard:feedback:abc:yes",
+                                    },
+                                    "context": {
+                                        "from": "15550783881",
+                                        "id": "wamid.OUTBOUND",
+                                    },
+                                    "timestamp": "1700000000",
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        ]
+    }
+    event = adapter.parse(payload)
+    assert event is not None
+    assert event.type is BotEventType.BUTTON_REPLY
+    assert event.button_payload == "guard:feedback:abc:yes"
+    assert event.reply_to_message_id == "wamid.OUTBOUND"
+
+
+def test_parse_interactive_button_reply_context_id():
+    """Interactive button replies carry context.id too."""
+    adapter = Dialog360EventAdapter()
+    payload = {
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "messages": [
+                                {
+                                    "id": "wamid.INBOUND2",
+                                    "from": "972500000001",
+                                    "type": "interactive",
+                                    "interactive": {
+                                        "type": "button_reply",
+                                        "button_reply": {
+                                            "id": "guard:feedback:abc:no",
+                                            "title": "👎 לא",
+                                        },
+                                    },
+                                    "context": {"id": "wamid.OUTBOUND2"},
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        ]
+    }
+    event = adapter.parse(payload)
+    assert event is not None
+    assert event.type is BotEventType.BUTTON_REPLY
+    assert event.button_id == "guard:feedback:abc:no"
+    assert event.reply_to_message_id == "wamid.OUTBOUND2"
+
+
+def test_parse_text_without_context_has_none():
+    adapter = Dialog360EventAdapter()
+    payload = {
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "messages": [
+                                {
+                                    "id": "wamid.PLAIN",
+                                    "from": "972500000001",
+                                    "type": "text",
+                                    "text": {"body": "hello"},
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        ]
+    }
+    event = adapter.parse(payload)
+    assert event is not None
+    assert event.reply_to_message_id is None
+
+
+def test_parse_malformed_context_is_ignored():
+    adapter = Dialog360EventAdapter()
+    payload = {
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "messages": [
+                                {
+                                    "id": "wamid.BADCTX",
+                                    "from": "972500000001",
+                                    "type": "button",
+                                    "button": {"payload": "guard:feedback:abc:yes"},
+                                    "context": "not-a-dict",
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        ]
+    }
+    event = adapter.parse(payload)
+    assert event is not None
+    assert event.reply_to_message_id is None
