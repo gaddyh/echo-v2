@@ -505,7 +505,7 @@ def _feedback_button_payload(
                                     "id": msg_id,
                                     "from": from_phone,
                                     "type": "button",
-                                    "button": {"text": "👍 כן", "payload": payload},
+                                    "button": {"text": "כן", "payload": payload},
                                     "timestamp": "1700000000",
                                     "context": {"id": "wamid.OUT1"},
                                 }

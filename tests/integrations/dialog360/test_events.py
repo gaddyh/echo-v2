@@ -976,7 +976,7 @@ def test_parse_button_reply_context_id():
                                     "from": "972500000001",
                                     "type": "button",
                                     "button": {
-                                        "text": "👍 כן",
+                                        "text": "כן",
                                         "payload": "guard:feedback:abc:yes",
                                     },
                                     "context": {
@@ -1017,7 +1017,7 @@ def test_parse_interactive_button_reply_context_id():
                                         "type": "button_reply",
                                         "button_reply": {
                                             "id": "guard:feedback:abc:no",
-                                            "title": "👎 לא",
+                                            "title": "לא",
                                         },
                                     },
                                     "context": {"id": "wamid.OUTBOUND2"},

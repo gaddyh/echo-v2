@@ -152,7 +152,7 @@ def button_event(
         event_id=message_id,
         user_phone=from_phone,
         type=BotEventType.BUTTON_REPLY,
-        text="👍 כן" if answer == "yes" else "👎 לא",
+        text="כן" if answer == "yes" else "לא",
         button_id=f"guard:feedback:{action.id}:{answer}",
         button_payload=f"guard:feedback:{action.id}:{answer}",
         timestamp=timestamp,
