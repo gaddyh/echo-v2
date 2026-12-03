@@ -1,0 +1,252 @@
+"""Deterministic contract tests for the canonical Guard Gold dataset."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from echo_v2.evals.canonical import (
+    CANONICAL_SCHEMA_VERSION,
+    UPLOAD_RESTRICTED_ORIGINS,
+    case_content_hash,
+    checkpoint_prefix,
+)
+from echo_v2.evals.examples import (
+    build_examples,
+    restricted_case_ids,
+)
+from tests.evaluation.guard.eval_support import GOLD_PATH, load_gold
+
+GUARD_DIR = Path(__file__).resolve().parent
+GOLD_DIR = GUARD_DIR / "gold"
+
+EXPECTED_CASE_COUNT = 35
+EXPECTED_SECURITY_CHECKPOINTS = 74
+EXPECTED_EXPOSURE_CHECKPOINTS = 21
+EXPECTED_CANDIDATES = 38
+
+
+def test_dataset_loads_and_is_valid() -> None:
+    dataset = load_gold()
+    assert dataset.schema_version == CANONICAL_SCHEMA_VERSION
+    assert len(dataset.cases) == EXPECTED_CASE_COUNT
+    case_ids = dataset.case_ids
+    assert len(case_ids) == len(set(case_ids))
+
+
+def test_label_semantics_are_explicit() -> None:
+    dataset = load_gold()
+    security = sum(
+        1
+        for case in dataset.cases
+        for checkpoint in case.checkpoints
+        if checkpoint.security is not None
+    )
+    exposure = sum(
+        1
+        for case in dataset.cases
+        for checkpoint in case.checkpoints
+        if checkpoint.exposure is not None
+    )
+    assert security == EXPECTED_SECURITY_CHECKPOINTS
+    assert exposure == EXPECTED_EXPOSURE_CHECKPOINTS
+    # Genuinely-uncertain labels exist and stay distinguishable from
+    # unlabeled checkpoints (expectation absent).
+    uncertain_security = [
+        checkpoint
+        for case in dataset.cases
+        for checkpoint in case.checkpoints
+        if checkpoint.security is not None
+        and None in checkpoint.security.accepted_parent_should_know
+    ]
+    assert uncertain_security
+    unlabeled_security = [
+        checkpoint
+        for case in dataset.cases
+        for checkpoint in case.checkpoints
+        if checkpoint.security is None and checkpoint.exposure is not None
+    ]
+    assert unlabeled_security
+    # The historical None-skip bug is fixed: an expected-null exposure
+    # label is a real expectation, not a skipped check.
+    critical_media = dataset.case("critical_media_missing").checkpoint("media-1")
+    assert critical_media.exposure is not None
+    assert critical_media.exposure.accepted_significant_exposure == (None,)
+
+
+def test_merged_conversations_exist_once_with_both_expectations() -> None:
+    dataset = load_gold()
+    merged = [
+        "behavior_coordinated_exclusion",
+        "behavior_repeated_humiliation",
+        "behavior_single_argument_negative",
+        "behavior_defensive_response_negative",
+    ]
+    for case_id in merged:
+        case = dataset.case(case_id)
+        assert any(
+            checkpoint.exposure is not None for checkpoint in case.checkpoints
+        ), case_id
+        assert any(
+            checkpoint.security is not None for checkpoint in case.checkpoints
+        ), case_id
+    ids = dataset.case_ids
+    for case_id in merged:
+        assert ids.count(case_id) == 1
+
+
+def test_checkpoints_are_chronological_with_no_future_leakage() -> None:
+    dataset = load_gold()
+    for case in dataset.cases:
+        positions = {message.id: index for index, message in enumerate(case.messages)}
+        previous = -1
+        for checkpoint in case.checkpoints:
+            position = positions[checkpoint.after_message_id]
+            assert position > previous, case.case_id
+            previous = position
+            prefix = checkpoint_prefix(case, checkpoint.after_message_id)
+            prefix_ids = {message.id for message in prefix}
+            for expectation in (checkpoint.security, checkpoint.exposure):
+                if expectation is None:
+                    continue
+                evidence = expectation.required_evidence_message_ids
+                assert set(evidence) <= prefix_ids, case.case_id
+
+
+def test_unique_message_ids_within_cases() -> None:
+    dataset = load_gold()
+    for case in dataset.cases:
+        ids = case.message_ids
+        assert len(ids) == len(set(ids)), case.case_id
+
+
+def test_exposure_only_on_group_chats() -> None:
+    dataset = load_gold()
+    for case in dataset.cases:
+        if any(c.exposure is not None for c in case.checkpoints):
+            assert case.chat_type == "group", case.case_id
+
+
+def test_privacy_restricted_cases_are_gated_by_default() -> None:
+    dataset = load_gold()
+    restricted = set(restricted_case_ids(dataset))
+    assert restricted == {
+        "ambiguity_benign_continuation",
+        "ambiguity_harmful_continuation",
+        "ambiguity_original_object_exchange",
+        "real_cherries_appearance_insults",
+    }
+    for case in dataset.cases:
+        if case.case_id in restricted:
+            assert case.origin in UPLOAD_RESTRICTED_ORIGINS
+    default_examples = build_examples(dataset, analyzer="security")
+    assert all(
+        (example.metadata or {}).get("case_id") not in restricted
+        for example in default_examples
+    )
+    including_real = build_examples(
+        dataset, analyzer="security", include_restricted=True
+    )
+    assert len(including_real) > len(default_examples)
+
+
+def test_content_hash_is_stable_and_content_sensitive() -> None:
+    dataset = load_gold()
+    case = dataset.case("simple_meetup_benign")
+    assert case_content_hash(case) == case_content_hash(case)
+    other = dataset.case("simple_mutual_teasing")
+    assert case_content_hash(case) != case_content_hash(other)
+
+
+def test_migration_map_covers_every_old_fixture() -> None:
+    mapping = json.loads((GOLD_DIR / "migration_map_v1.json").read_text())
+    summary = mapping["summary"]
+    assert summary["unique_conversations"] == EXPECTED_CASE_COUNT
+    assert summary["security_checkpoints"] == EXPECTED_SECURITY_CHECKPOINTS
+    assert summary["exposure_checkpoints"] == EXPECTED_EXPOSURE_CHECKPOINTS
+    assert summary["candidate_conversations"] == EXPECTED_CANDIDATES
+    dispositions = {}
+    for entry in mapping["mappings"]:
+        key = (entry["source_file"], entry["source_case_id"])
+        assert key not in dispositions, key
+        dispositions[key] = entry["disposition"]
+    # Every legacy taxonomy case became an unreviewed candidate.
+    for source_file, count in (
+        ("guard_cases.py", 3),
+        ("guard_mvp_eval_cases.py", 11),
+        ("guard_comprehensive_baseline.py", 24),
+    ):
+        legacy = [
+            entry
+            for entry in mapping["mappings"]
+            if entry["source_file"] == source_file
+        ]
+        assert len(legacy) == count, source_file
+        assert all(entry["disposition"] == "unreviewed_candidate" for entry in legacy)
+    # Every old Security/Exposure fixture case was migrated.
+    for source_file, count in (
+        ("guard_simple_cases.py", 18),
+        ("guard_exposure_cases.py", 9),
+        ("guard_peer_safety_gold_he.json", 12),
+    ):
+        migrated = [
+            entry
+            for entry in mapping["mappings"]
+            if entry["source_file"] == source_file
+        ]
+        assert len(migrated) == count, source_file
+    merged = [
+        entry
+        for entry in mapping["mappings"]
+        if entry["disposition"].startswith("merged_onto_security")
+    ]
+    assert len(merged) == 4
+
+
+def test_candidates_are_unlabeled_and_unique() -> None:
+    payload = json.loads((GOLD_DIR / "candidates_v1.json").read_text())
+    cases = payload["cases"]
+    assert len(cases) == EXPECTED_CANDIDATES
+    ids = [case["case_id"] for case in cases]
+    assert len(ids) == len(set(ids))
+    for case in cases:
+        assert "checkpoints" not in case
+        assert "security" not in case
+        assert "exposure" not in case
+        for message in case["messages"]:
+            assert set(message) == {"id", "sender", "text"}
+
+
+def test_pytest_markers_are_registered_and_excluded() -> None:
+    pyproject = (GUARD_DIR.parents[2] / "pyproject.toml").read_text()
+    for marker in (
+        "eval_guard",
+        "eval_security",
+        "eval_exposure",
+        "eval_security_judge",
+        "eval_exposure_judge",
+        "eval_incident_matcher",
+    ):
+        assert f'"{marker}:' in pyproject, marker
+    addopts = next(
+        line for line in pyproject.splitlines() if line.startswith("addopts")
+    )
+    for marker in (
+        "eval_guard",
+        "eval_security",
+        "eval_exposure",
+        "eval_security_judge",
+        "eval_exposure_judge",
+        "eval_incident_matcher",
+    ):
+        assert f"not {marker}" in addopts, marker
+
+
+def test_gold_path_exists() -> None:
+    assert GOLD_PATH.exists()
+    with pytest.raises(Exception):  # noqa: B017 - invalid schema must fail
+        from echo_v2.evals.canonical import load_canonical_gold
+
+        load_canonical_gold(GOLD_DIR / "does_not_exist.json")

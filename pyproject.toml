@@ -69,8 +69,13 @@ markers = [
     "eval_soc: SOC family evaluation harness — runs real LLM API calls, not part of normal suite",
     "eval_casual: casual-question evaluation harness — runs real LLM API calls, not part of normal suite",
     "eval_guard: Guard evaluation harness — runs real LLM API calls, not part of normal suite",
+    "eval_security: Guard Security analyzer evaluation — runs real LLM API calls, not part of normal suite",
+    "eval_exposure: Guard Exposure analyzer evaluation — runs real LLM API calls, not part of normal suite",
+    "eval_security_judge: Guard Security judge evaluation — runs real LLM API calls, not part of normal suite",
+    "eval_exposure_judge: Guard Exposure judge evaluation — runs real LLM API calls, not part of normal suite",
+    "eval_incident_matcher: Guard incident matcher/tracker evaluation — runs real LLM API calls, not part of normal suite",
 ]
-addopts = "-m 'not eval and not eval_soc and not eval_casual and not eval_guard'"
+addopts = "-m 'not eval and not eval_soc and not eval_casual and not eval_guard and not eval_security and not eval_exposure and not eval_security_judge and not eval_exposure_judge and not eval_incident_matcher'"
 
 [tool.coverage.run]
 branch = true

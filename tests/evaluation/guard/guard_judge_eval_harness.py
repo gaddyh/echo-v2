@@ -1,34 +1,19 @@
-"""Metrics, reporting, and LangSmith feedback for real Guard judge evaluations."""
+"""Aggregate metrics for Guard judge evaluations."""
 
 from __future__ import annotations
 
-import asyncio
-import json
-import logging
-import os
-import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
-from langsmith.utils import LangSmithError
-
-from echo_v2.domain.guard_judge_evaluation import GuardJudgeEvaluation
-from echo_v2.observability.tracing import tracing_client
 from echo_v2.services.guard_judge import (
     EXPOSURE_JUDGE_PROMPT_VERSION,
     SECURITY_JUDGE_PROMPT_VERSION,
-    GuardJudge,
 )
 from tests.evaluation.guard.guard_judge_eval_cases import (
     GENERATION_NOTES,
     JudgeEvalCase,
 )
-
-_logger = logging.getLogger("echo_v2.tests.guard_judge_eval")
-_RESULTS_DIR = Path(__file__).resolve().parent.parent / "results"
 
 
 @dataclass(frozen=True)
@@ -316,117 +301,3 @@ def summarize(
             if item.feedback_error
         ],
     }
-
-
-async def run_real_judge_evaluation(
-    cases: tuple[JudgeEvalCase, ...],
-    judge: GuardJudge,
-    *,
-    provider: str,
-    model: str,
-    reasoning_effort: str | None,
-    session_id: str | None = None,
-    generated_case_count: int | None = None,
-) -> dict[str, Any]:
-    concurrency = int(os.environ.get("GUARD_JUDGE_EVAL_CONCURRENCY", "4"))
-    if not 1 <= concurrency <= 16:
-        raise ValueError("GUARD_JUDGE_EVAL_CONCURRENCY must be between 1 and 16")
-    semaphore = asyncio.Semaphore(concurrency)
-    completed = 0
-
-    async def evaluate_one(case: JudgeEvalCase) -> JudgeEvalObservation:
-        nonlocal completed
-        async with semaphore:
-            result: GuardJudgeEvaluation | None = None
-            error: str | None = None
-            try:
-                result = await judge.evaluate(
-                    serialized_input=case.serialized_input,
-                    analyzer_output=case.analyzer_output,
-                    assessment_id=str(uuid4()),
-                    analyzer_model=str(case.analyzer_output["model"]),
-                    analyzer_prompt_version=case.analyzer_prompt_version,
-                    analyzer_version=case.analyzer_version,
-                    analyzer_policy=case.analyzer_policy,
-                    policy_version=case.analyzer_prompt_version,
-                    context_hash=case.context_hash,
-                    session_id=session_id,
-                )
-            except Exception as exc:
-                error = f"{type(exc).__name__}: {exc}"
-                _logger.exception(
-                    "real Guard judge eval call failed case=%s", case.case_key
-                )
-
-            feedback_error: str | None = None
-            if result is not None and result.run_id:
-                try:
-                    verdict_score = float(result.verdict.value == case.expected_verdict)
-                    await asyncio.to_thread(
-                        tracing_client.create_feedback,
-                        run_id=result.run_id,
-                        key=f"guard_{case.guard_type}_judge_eval_accuracy",
-                        score=verdict_score,
-                        comment=(
-                            f"case={case.case_id}; variant={case.variant}; "
-                            f"expected={case.expected_verdict}; actual={result.verdict.value}"
-                        ),
-                        session_id=session_id,
-                    )
-                except LangSmithError as exc:
-                    feedback_error = f"{type(exc).__name__}: {exc}"
-                    _logger.warning(
-                        "LangSmith evaluation feedback failed: %s", type(exc).__name__
-                    )
-
-            completed += 1
-            if completed % 10 == 0 or completed == len(cases):
-                print(
-                    f"Guard judge eval progress: {completed}/{len(cases)}", flush=True
-                )
-            return JudgeEvalObservation(
-                case=case,
-                actual_verdict=result.verdict.value if result else "error",
-                actual_failure_categories=(result.failure_categories if result else ()),
-                explanation=result.explanation if result else "",
-                prompt_tokens=result.prompt_tokens if result else None,
-                completion_tokens=result.completion_tokens if result else None,
-                total_tokens=result.total_tokens if result else None,
-                latency_ms=result.latency_ms if result else None,
-                estimated_cost_usd=result.estimated_cost_usd if result else None,
-                price_version=result.price_version if result else None,
-                run_id=result.run_id if result else None,
-                error=error,
-                feedback_error=feedback_error,
-            )
-
-    observations = list(await asyncio.gather(*(evaluate_one(case) for case in cases)))
-
-    report = summarize(
-        cases,
-        observations,
-        model=model,
-        provider=provider,
-        reasoning_effort=reasoning_effort,
-        generated_case_count=generated_case_count,
-    )
-    _write_report(report)
-    print(json.dumps(report, ensure_ascii=False, indent=2))
-    return report
-
-
-def _write_report(report: dict[str, Any]) -> Path:
-    _RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    guard = str(report.get("guard_type", "guard"))
-    model = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(report.get("model", "model")))
-    path = _RESULTS_DIR / f"guard_judge_{guard}_{model}_{stamp}.json"
-    path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    return path
-
-
-__all__ = [
-    "JudgeEvalObservation",
-    "run_real_judge_evaluation",
-    "summarize",
-]
