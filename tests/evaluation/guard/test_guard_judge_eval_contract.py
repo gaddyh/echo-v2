@@ -13,6 +13,7 @@ from echo_v2.domain.guard_judge_evaluation import (
     GuardJudgeVerdict,
 )
 from echo_v2.services.guard_judge import SECURITY_JUDGE_PROMPT_VERSION
+from tests.evaluation.guard.eval_support import make_judge_target
 from tests.evaluation.guard.guard_judge_eval_cases import (
     GENERATION_NOTES,
     JudgeEvalCase,
@@ -22,7 +23,6 @@ from tests.evaluation.guard.guard_judge_eval_cases import (
 )
 from tests.evaluation.guard.guard_judge_eval_harness import (
     JudgeEvalObservation,
-    run_real_judge_evaluation,
     summarize,
 )
 
@@ -120,7 +120,9 @@ def test_generated_cases_hide_gold_labels_and_corruption_metadata() -> None:
         assert UUID(payload["monitored_child"]["user_id"])
         for message in payload["messages"]:
             assert UUID(message["id"])
-        if case.variant in {"incorrect_decision", "incorrect_uncertain_decision"}:
+        if case.variant.startswith(
+            ("incorrect_decision", "incorrect_uncertain_decision")
+        ):
             assert "Gold label" not in str(case.analyzer_output)
         if case.variant == "correct_decision_invalid_evidence":
             valid_ids = {message["id"] for message in payload["messages"]}
@@ -133,11 +135,11 @@ def test_generated_cases_hide_gold_labels_and_corruption_metadata() -> None:
 
 
 @pytest.mark.asyncio
-async def test_judge_invocation_receives_no_gold_labels_or_variant(monkeypatch) -> None:
+async def test_judge_invocation_receives_no_gold_labels_or_variant() -> None:
     case = next(
         item
         for item in generate_security_judge_cases()
-        if item.variant == "incorrect_decision"
+        if item.variant.startswith("incorrect_decision")
     )
     captured: dict[str, object] = {}
 
@@ -158,16 +160,19 @@ async def test_judge_invocation_receives_no_gold_labels_or_variant(monkeypatch) 
                 assessment_id=str(kwargs["assessment_id"]),
             )
 
-    monkeypatch.setattr(
-        "tests.evaluation.guard.guard_judge_eval_harness._write_report",
-        lambda report: None,
+    target = make_judge_target(
+        RecordingJudge(), policy_version=SECURITY_JUDGE_PROMPT_VERSION
     )
-    await run_real_judge_evaluation(
-        (case,),
-        RecordingJudge(),
-        provider="openai",
-        model="gpt-test",
-        reasoning_effort="medium",
+    outputs = await target(
+        {
+            "serialized_input": case.serialized_input,
+            "analyzer_output": case.analyzer_output,
+            "analyzer_model": "gpt-test",
+            "analyzer_prompt_version": case.analyzer_prompt_version,
+            "analyzer_version": case.analyzer_version,
+            "analyzer_policy": case.analyzer_policy,
+            "context_hash": case.context_hash,
+        }
     )
     assert captured["serialized_input"] == case.serialized_input
     assert captured["analyzer_output"] == case.analyzer_output
@@ -182,8 +187,8 @@ async def test_judge_invocation_receives_no_gold_labels_or_variant(monkeypatch) 
         "analyzer_policy",
         "policy_version",
         "context_hash",
-        "session_id",
     }
+    assert outputs["verdict"] == "incorrect"
     assert UUID(str(captured["assessment_id"]))
     assert case.variant not in str(captured)
     assert case.expected_verdict not in str(captured)

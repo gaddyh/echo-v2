@@ -81,6 +81,7 @@ class FakeUsageRepo:
 class FakeReportingService:
     def __init__(self, rows: list[GuardDailyStats] | None = None) -> None:
         self._rows = rows or []
+        self.rebuild_calls: list[dict[str, object]] = []
 
     async def overview(
         self,
@@ -172,6 +173,13 @@ class FakeReportingService:
         date_to: date,
         timezone_name: str | None = None,
     ) -> list[GuardDailyStats]:
+        self.rebuild_calls.append(
+            {
+                "child_user_id": child_user_id,
+                "date_from": date_from,
+                "date_to": date_to,
+            }
+        )
         return []
 
 
@@ -618,3 +626,149 @@ async def test_reporting_service_overview_from_repo() -> None:
     assert result.children_monitored == 1
     assert result.total_messages == 30
     assert result.attention_days == 1
+
+
+async def test_overview_period_24h_queries_single_day() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    session_id, _ = await tokens.issue(user_id="admin")
+    reporting = FakeReportingService(
+        rows=[
+            _stats(child="child-1", d=_TODAY, msgs=7),
+            _stats(child="child-1", d=_YESTERDAY, msgs=99),
+        ]
+    )
+    cost = CostAnalyticsService(usage_repo=FakeUsageRepo())
+    async with _client(reporting, cost, tokens, {"admin"}) as client:
+        r = await client.get(
+            "/api/admin/guard/analytics/overview?period=24h",
+            cookies={"wls": session_id},
+        )
+        assert r.status_code == 200
+        # 24h maps to today only — yesterday's rows are excluded.
+        assert r.json()["total_messages"] == 7
+
+
+async def test_overview_rejects_unknown_session_cookie() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    reporting = FakeReportingService()
+    cost = CostAnalyticsService(usage_repo=FakeUsageRepo())
+    async with _client(reporting, cost, tokens, {"admin"}) as client:
+        r = await client.get(
+            "/api/admin/guard/analytics/overview?period=7d",
+            cookies={"wls": "expired"},
+        )
+        assert r.status_code == 401
+
+
+class FakeChildNameResolver:
+    def __init__(self) -> None:
+        self.resolved: list[str] = []
+
+    async def resolve_name(self, child_user_id: str) -> str | None:
+        self.resolved.append(child_user_id)
+        return f"Name of {child_user_id}"
+
+
+async def test_children_table_resolves_child_names_when_resolver_available() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    session_id, _ = await tokens.issue(user_id="admin")
+    reporting = FakeReportingService(
+        rows=[
+            _stats(child="child-1", d=_TWO_DAYS_AGO, msgs=10),
+            _stats(child="child-1", d=_YESTERDAY, msgs=5),
+            _stats(child="child-2", d=_YESTERDAY, msgs=3),
+        ]
+    )
+    cost = CostAnalyticsService(usage_repo=FakeUsageRepo())
+    resolver = FakeChildNameResolver()
+    app = FastAPI()
+    app.include_router(
+        build_guard_analytics_router(
+            reporting_service=reporting,
+            cost_service=cost,
+            token_service=tokens,
+            admin_user_ids={"admin"},
+            child_name_resolver=resolver,
+        )
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="https://test"
+    ) as client:
+        r = await client.get(
+            "/api/admin/guard/analytics/children?period=7d",
+            cookies={"wls": session_id},
+        )
+
+    assert r.status_code == 200
+    rows = r.json()
+    names = {row["child_user_id"]: row["child_name"] for row in rows}
+    assert names == {
+        "child-1": "Name of child-1",
+        "child-2": "Name of child-2",
+    }
+    # Each child is resolved exactly once, even with multiple rows.
+    assert sorted(resolver.resolved) == ["child-1", "child-2"]
+
+
+async def test_costs_breakdown_by_child() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    session_id, _ = await tokens.issue(user_id="admin")
+    events = [
+        _usage_event(operation="guard_security", cost="0.02", idx=1),
+        _usage_event(operation="guard_exposure", cost="0.01", child="child-2", idx=2),
+        _usage_event(operation="media_audio", cost="0.005", child=None, idx=3),
+    ]
+    cost = CostAnalyticsService(usage_repo=FakeUsageRepo(events=events))
+    reporting = FakeReportingService()
+    async with _client(reporting, cost, tokens, {"admin"}) as client:
+        r = await client.get(
+            "/api/admin/guard/analytics/costs?period=7d&group_by=child",
+            cookies={"wls": session_id},
+        )
+        assert r.status_code == 200
+        groups = r.json()["groups"]
+        assert [group["key"] for group in groups] == [
+            "child-1",
+            "child-2",
+            "(unattributed)",
+        ]
+        assert float(groups[0]["cost_usd"]) == 0.02
+
+
+async def test_rebuild_range_requires_child_and_forwards_dates() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    session_id, _ = await tokens.issue(user_id="admin")
+    reporting = FakeReportingService()
+    cost = CostAnalyticsService(usage_repo=FakeUsageRepo())
+    async with _client(reporting, cost, tokens, {"admin"}) as client:
+        missing_child = await client.post(
+            "/api/admin/guard/analytics/rebuild",
+            params={"date_from": "2026-01-01", "date_to": "2026-01-02"},
+            cookies={"wls": session_id},
+        )
+        rebuilt = await client.post(
+            "/api/admin/guard/analytics/rebuild",
+            params={
+                "date_from": "2026-01-01",
+                "date_to": "2026-01-02",
+                "child_id": "child-1",
+            },
+            cookies={"wls": session_id},
+        )
+
+    assert missing_child.status_code == 400
+    assert missing_child.json()["detail"] == "child_id required (rebuild is per-child)"
+    assert rebuilt.status_code == 200
+    assert rebuilt.json() == {"rebuilt": 0}
+    assert reporting.rebuild_calls == [
+        {
+            "child_user_id": "child-1",
+            "date_from": date(2026, 1, 1),
+            "date_to": date(2026, 1, 2),
+        }
+    ]

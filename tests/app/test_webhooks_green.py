@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+from datetime import datetime, timezone
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from echo_v2.app.webhooks.dedup import InMemoryWebhookDedupStore
 from echo_v2.app.webhooks.green import (
     ChatEventDispatcher,
     RecordingEventDispatcher,
@@ -20,6 +22,10 @@ from echo_v2.persistence.chat_repositories import (
     InMemoryChatStateRepository,
     InMemoryIngestionRepository,
     InMemoryMessageRepository,
+)
+from echo_v2.persistence.state_webhook import (
+    InMemoryStateWebhookRepository,
+    StateWebhookResult,
 )
 from echo_v2.persistence.whatsapp_connections import (
     InMemoryWhatsAppConnectionRepository,
@@ -594,3 +600,210 @@ def test_valid_webhook_token_constant_time_compare():
     h = hashlib.sha256(b"my-token").digest()
     assert _valid_webhook_token("my-token", h) is True
     assert _valid_webhook_token("wrong", h) is False
+
+
+def _make_state_repo_app(
+    *,
+    webhook_token: str = "webhook-tok",
+    instance_id: str = "123",
+    user_id: str = "u1",
+):
+    """App with the atomic state-webhook repository wired in."""
+    repo = InMemoryWhatsAppConnectionRepository()
+    token_hash = hashlib.sha256(webhook_token.encode()).digest()
+    conn = StoredConnection(
+        user_id=user_id,
+        ref=ConnectionRef("green", instance_id),
+        credentials=ProviderCredentials(b"api-tok"),
+        webhook_token_hash=token_hash,
+        status=ConnectionStatus.CONNECTED,
+    )
+    asyncio.run(repo.save(conn))
+
+    dispatcher = RecordingEventDispatcher(repo)
+    state_repo = InMemoryStateWebhookRepository(InMemoryWebhookDedupStore(), repo)
+    router = build_router(
+        connection_repo=repo,
+        dispatcher=dispatcher,
+        state_webhook_repo=state_repo,
+    )
+    app = FastAPI()
+    app.include_router(router)
+    return app, dispatcher, repo
+
+
+def test_state_event_with_state_repo_is_claimed_and_dispatched():
+    """The atomic state path claims, dispatches onboarding, and dedups."""
+    app, dispatcher, _ = _make_state_repo_app()
+    payload = _state_payload(state="authorized")
+    with TestClient(app) as client:
+        r1 = client.post(
+            "/webhooks/whatsapp/green",
+            json=payload,
+            headers=_bearer("webhook-tok"),
+        )
+        r2 = client.post(
+            "/webhooks/whatsapp/green",
+            json=payload,
+            headers=_bearer("webhook-tok"),
+        )
+    assert r1.json() == {"status": "received"}
+    assert r2.json() == {"status": "duplicate"}
+    # dispatch_state_changed ran exactly once (the claimed event only).
+    assert len(dispatcher.dispatched) == 1
+    event, user_id, connection_id = dispatcher.dispatched[0]
+    assert isinstance(event, ProviderConnectionStateChanged)
+    assert user_id == "u1"
+    assert connection_id  # the stored connection UUID
+
+
+class _NoIdRepo(InMemoryWhatsAppConnectionRepository):
+    """Returns a connection without a DB id (impossible in production)."""
+
+    async def get_by_provider_id(self, provider: str, provider_id: str):
+        return StoredConnection(
+            user_id="u1",
+            ref=ConnectionRef(provider, provider_id),
+            credentials=ProviderCredentials(b"api-tok"),
+            webhook_token_hash=hashlib.sha256(b"webhook-tok").digest(),
+            status=ConnectionStatus.CONNECTED,
+        )
+
+
+def test_connection_without_stored_id_returns_500():
+    """A connection lacking a DB UUID cannot be dispatched or deduped."""
+    repo = _NoIdRepo()
+    router = build_router(
+        connection_repo=repo,
+        dispatcher=RecordingEventDispatcher(repo),
+    )
+    app = FastAPI()
+    app.include_router(router)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        r = client.post(
+            "/webhooks/whatsapp/green",
+            json=_state_payload(state="authorized"),
+            headers=_bearer("webhook-tok"),
+        )
+    assert r.status_code == 500
+    assert r.json() == {"detail": "connection has no id"}
+
+
+class _FakeOnboarding:
+    def __init__(self) -> None:
+        self.established: list[str] = []
+        self.disconnects: list[str] = []
+
+    async def handle_connection_established_by_id(self, user_id: str) -> None:
+        self.established.append(user_id)
+
+    async def handle_disconnect_notification(self, user_id: str) -> None:
+        self.disconnects.append(user_id)
+
+
+def _state_event(
+    status: ConnectionStatus, ref: ConnectionRef
+) -> ProviderConnectionStateChanged:
+    return ProviderConnectionStateChanged(
+        event_id="evt-1",
+        connection=ref,
+        status=status,
+        provider_raw_status="authorized",
+        timestamp=datetime.now(timezone.utc),
+    )
+
+
+def test_chat_dispatcher_state_changed_runs_onboarding_on_connect():
+    repo = InMemoryWhatsAppConnectionRepository()
+    ref = ConnectionRef("green", "123")
+    asyncio.run(
+        repo.save(
+            StoredConnection(
+                user_id="u1",
+                ref=ref,
+                credentials=ProviderCredentials(b"api-tok"),
+                webhook_token_hash=b"0" * 32,
+                status=ConnectionStatus.PAIRING_REQUIRED,
+            )
+        )
+    )
+    onboarding = _FakeOnboarding()
+    dispatcher = ChatEventDispatcher(
+        ingestion_service=None,  # type: ignore[arg-type]
+        connection_repo=repo,
+        onboarding_service=onboarding,
+    )
+    asyncio.run(
+        dispatcher.dispatch_state_changed(
+            _state_event(ConnectionStatus.CONNECTED, ref),
+            user_id="u1",
+            connection_id="c1",
+            was_connected=False,
+        )
+    )
+    assert onboarding.established == ["u1"]
+    assert onboarding.disconnects == []
+
+
+def test_chat_dispatcher_state_changed_notifies_disconnect_after_reconnect():
+    onboarding = _FakeOnboarding()
+    dispatcher = ChatEventDispatcher(
+        ingestion_service=None,  # type: ignore[arg-type]
+        connection_repo=InMemoryWhatsAppConnectionRepository(),
+        onboarding_service=onboarding,
+    )
+    ref = ConnectionRef("green", "123")
+    asyncio.run(
+        dispatcher.dispatch_state_changed(
+            _state_event(ConnectionStatus.PAIRING_REQUIRED, ref),
+            user_id="u1",
+            connection_id="c1",
+            was_connected=True,
+        )
+    )
+    assert onboarding.disconnects == ["u1"]
+    assert onboarding.established == []
+
+
+def test_chat_dispatcher_state_changed_without_onboarding_is_noop():
+    dispatcher = ChatEventDispatcher(
+        ingestion_service=None,  # type: ignore[arg-type]
+        connection_repo=InMemoryWhatsAppConnectionRepository(),
+        onboarding_service=None,
+    )
+    ref = ConnectionRef("green", "123")
+    asyncio.run(  # no onboarding configured — returns immediately
+        dispatcher.dispatch_state_changed(
+            _state_event(ConnectionStatus.CONNECTED, ref),
+            user_id="u1",
+            connection_id="c1",
+            was_connected=False,
+        )
+    )
+
+
+def test_chat_dispatcher_state_changed_skips_onboarding_for_unknown_conn():
+    repo = InMemoryWhatsAppConnectionRepository()
+    onboarding = _FakeOnboarding()
+    dispatcher = ChatEventDispatcher(
+        ingestion_service=None,  # type: ignore[arg-type]
+        connection_repo=repo,
+        onboarding_service=onboarding,
+    )
+    ref = ConnectionRef("green", "never-saved")
+    asyncio.run(
+        dispatcher.dispatch_state_changed(
+            _state_event(ConnectionStatus.CONNECTED, ref),
+            user_id="u1",
+            connection_id="c1",
+            was_connected=False,
+        )
+    )
+    assert onboarding.established == []
+    assert onboarding.disconnects == []
+
+
+def test_state_repo_result_defaults():
+    result = StateWebhookResult(claimed=False)
+    assert result.claimed is False
+    assert result.was_connected is False

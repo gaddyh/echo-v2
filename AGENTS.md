@@ -418,3 +418,22 @@ execution layer (local WAHA REST API). Echo holds no WAHA credentials.
   `GET /guard/privacy/versions/{version}`.
 - Privacy data-flow/retention audit, launch-blocker implementation plans and
   the launch readiness checklist live in `docs/privacy-launch-readiness.md`.
+
+## Guard evaluation (LangSmith-canonical)
+
+- Canonical Gold lives in `tests/evaluation/guard/gold/canonical_v1.json`
+  (schema + validation in `src/echo_v2/evals/canonical.py`); legacy
+  conversations awaiting review live in `gold/candidates_v1.json` (never
+  scored). The old-to-new mapping is `gold/migration_map_v1.json`.
+- Runners: `pytest -m eval_security|eval_exposure|eval_security_judge|`
+  `eval_exposure_judge|eval_incident_matcher` (umbrella `-m eval_guard`),
+  all real-LLM and excluded from default runs. Filters via `GUARD_EVAL_*`
+  env vars (case IDs, family, split, limit, repetitions, concurrency,
+  report-only, dataset source/version).
+- LangSmith sync: `scripts/sync_guard_datasets.py` — dry-run by default,
+  `--apply` mutates remote datasets and requires approval; never deletes;
+  never overwrites `human_reviewed` examples; skips `real_pseudonymized`
+  conversations unless `--allow-real-conversations`.
+- `tests/evaluation/guard/guard_peer_safety_raw_he.json` contains
+  pseudonymized real minor conversations — keep it untracked and do not
+  upload it anywhere without explicit authorization.

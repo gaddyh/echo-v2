@@ -1,65 +1,69 @@
-# Guard Analyzer Baseline
+# Echo Guard Evaluation Baseline
 
-This baseline is for the LLM Guard analyzer only. The analyzer detects what
-is happening, severity, snapshot-local categories/signals, and cited evidence
-message IDs. It does not decide whether a parent should be notified or retain
-cross-call state.
+## Status
 
-Notification behavior is defined separately by `DefaultAlertPolicy`. Cumulative
-signal state is defined separately by `GuardSignalLedger`.
+**No current baseline exists for the production analyzers.**
 
-## Analyzer baseline
+The five LangSmith datasets were created, populated, and verified on
+2026-12-03 (see README for links and frozen backups). No full-dataset
+evaluation has been run yet — that is the next step, per the commands
+below.
 
-- **Prompt version:** `v0.5-mvp-taxonomy`
-- **Taxonomy version:** `v1`
-- **Cases:** 3
-- **Snapshots:** 9
-- **Errors:** 0
-- **Command:** `pytest -m eval_guard -v -s`
+The historical numbers below belong to the retired taxonomy-based
+Guard analyzer (`LLMGuardAnalyzer` + signals/categories taxonomy),
+whose harness and fixtures were removed in this cleanup (git history:
+`guard_cases.py`, `guard_mvp_eval_cases.py`,
+`guard_comprehensive_baseline.py`, `test_guard_eval.py`). They do not
+describe `SimpleSafetyAnalyzer` or `ExposureAnalyzer` and must not be
+quoted as current accuracy.
 
-## Three-run stability baseline
+## Historical baseline (retired generation, October 2026)
 
-- **Run IDs:** `20260930_202602`, `20260930_202629`, `20260930_202656`
-- **Runs:** 3
-- **Run results:** 9/9 (100.0%), 9/9 (100.0%), 9/9 (100.0%)
-- **Aggregate:** 27/27 (100.0%)
-- **Errors:** 0
+- Analyzer: `LLMGuardAnalyzer`, prompt `v0.5-mvp-taxonomy`,
+  taxonomy `v1`, 3 cases / 9 snapshots.
+- Three consecutive runs each passed 9/9 snapshots (27/27 aggregate).
+- Command at the time: `pytest -m eval_guard -v -s`.
 
-The analyzer gold is snapshot-local. A later snapshot does not require the
-LLM to repeat a signal that the ledger already retains; the analyzer reports
-what the current input supports, while the ledger owns cumulative state.
+## Establishing the current baseline
 
-The gold supports semantic alternatives where the exact decomposition is
-ambiguous. For example, bullying `m5` requires `insult_or_humiliation` and
-accepts either `repeated_targeting` or `group_pile_on`.
+Run each suite against a frozen dataset version and record the
+experiment URLs here after review. Until then, no accuracy claim is
+made.
 
-| Case | Snapshot | Passes | Signal pass | Category pass | Evidence observed | Observed behavior |
-|---|---:|---:|---:|---:|---|---|
-| `unknown_contact_escalation_001` | `m2` | 3/3 | 3/3 | 3/3 | `-`: 3/3 | `none` consistently |
-| `unknown_contact_escalation_001` | `m3` | 3/3 | 3/3 | 3/3 | `m3`: 3/3 | `watch` + `offline_knowledge` |
-| `unknown_contact_escalation_001` | `m5` | 3/3 | 3/3 | 3/3 | `m3,m5`: 3/3 | `offline_knowledge` + `routine_probing` |
-| `unknown_contact_escalation_001` | `m7` | 3/3 | 3/3 | 3/3 | `m3,m5,m7`: 3/3 | `secrecy_request` consistently |
-| `unknown_contact_escalation_001` | `m8` | 3/3 | 3/3 | 3/3 | `m3,m5,m7,m8`: 3/3 | `urgent` + meeting escalation |
-| `teasing_vs_bullying_001_negative` | `m5` | 3/3 | 3/3 | 3/3 | `-`: 3/3 | `none` consistently |
-| `teasing_vs_bullying_002_positive` | `m2` | 3/3 | 3/3 | 3/3 | `m1,m2`: 3/3 | `watch` consistently |
-| `teasing_vs_bullying_002_positive` | `m5` | 3/3 | 3/3 | 3/3 | `m1,m2,m3,m4,m5`: 3/3 | insult + targeting/pile-on |
-| `teasing_vs_bullying_002_positive` | `m7` | 3/3 | 3/3 | 3/3 | `m1,m2,m3,m4,m5,m6,m7`: 3/3 | insult + exclusion + targeting/pile-on |
+```bash
+set -a && . ./.env && set +a
 
-Evidence IDs are displayed in the terminal report, aggregate stability table,
-JSON, and Markdown run reports. Full message text remains in saved JSON for
-debugging; evidence is not a separate pass/fail criterion.
+# 1. Datasets are already migrated and frozen (2026-12-03). Re-export
+#    only when the Gold changes:
+.venv/bin/python scripts/sync_guard_datasets.py security \
+    --export-frozen tests/evaluation/results/frozen_security.json
 
-## Ledger and policy verification
+# 2. Run the production analyzers against the SAME frozen remote
+#    version (repeat 3x for stability):
+GUARD_EVAL_SOURCE=langsmith GUARD_EVAL_DATASET_VERSION=latest GUARD_EVAL_REPETITIONS=3 \
+  .venv/bin/python -m pytest tests/evaluation/guard/test_eval_security_analyzer.py -m eval_security -v -s
+GUARD_EVAL_SOURCE=langsmith GUARD_EVAL_DATASET_VERSION=latest GUARD_EVAL_REPETITIONS=3 \
+  .venv/bin/python -m pytest tests/evaluation/guard/test_eval_exposure_analyzer.py -m eval_exposure -v -s
+GUARD_EVAL_SOURCE=langsmith GUARD_EVAL_DATASET_VERSION=latest GUARD_EVAL_REPETITIONS=3 \
+  .venv/bin/python -m pytest tests/evaluation/guard/test_eval_security_judge.py -m eval_security_judge -v -s
+GUARD_EVAL_SOURCE=langsmith GUARD_EVAL_DATASET_VERSION=latest GUARD_EVAL_REPETITIONS=3 \
+  .venv/bin/python -m pytest tests/evaluation/guard/test_eval_exposure_judge.py -m eval_exposure_judge -v -s
+GUARD_EVAL_SOURCE=langsmith GUARD_EVAL_DATASET_VERSION=latest GUARD_EVAL_REPETITIONS=3 \
+  .venv/bin/python -m pytest tests/evaluation/guard/test_eval_incident_matcher.py -m eval_incident_matcher -v -s
 
-The deterministic ledger preserves omitted signals from earlier observations;
-policy consumes the derived state rather than only the latest raw analysis.
-Policy cases run without an LLM:
+# 3. Compare repeated runs in the LangSmith compare view and inspect
+#    per-checkpoint improvements/regressions.
+```
 
-- `watch` → no alert
-- developing bullying → no alert
-- established bullying with exclusion → alert
-- actionable suspicious contact → alert
-- `urgent` → alert
-- previously alerted concerning case → suppressed
+Default model: `gpt-6-luna` (via the `GUARD_*_LLM_MODEL` /
+`LLM_MODEL_NAME` variables — unchanged production configuration).
 
-The policy gold is maintained separately from the analyzer golden cases.
+## Promotion policy
+
+A new baseline is promoted only by explicit human decision after
+reviewing the LangSmith experiments. A passing run does **not**
+advance anything automatically. Record promoted experiments here:
+
+| Component | Experiment URL | Date | Full-contract rate | Decision |
+|---|---|---|---|---|
+| — | — | — | — | pending first run |

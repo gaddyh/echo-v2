@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
-from echo_v2.domain.guard_consent import ConsentChallengeRejected
+from echo_v2.domain.guard_consent import (
+    ConsentChallengeRejected,
+    GuardianConsentChallenge,
+)
 from echo_v2.persistence.postgres_guard import (
     PostgresGuardianChildLinkRepository,
     PostgresGuardianConsentRepository,
@@ -699,3 +703,294 @@ async def test_re_enrollment_after_revocation_requires_fresh_consent(
     assert result.outcome == "authorized"
     records = await repo.get_for_pair(guardian_user_id=guardian, child_user_id=child)
     assert [r.provider_event_id for r in records] == ["wa-old-life", "wa-new-life"]
+
+
+# --- create_challenge retry exhaustion ---------------------------------------
+
+
+async def test_create_challenge_double_integrity_error_reraises(
+    session_factory, clean_db, monkeypatch
+) -> None:
+    """create_challenge retries once, then re-raises the last IntegrityError."""
+    guardian = await insert_user(session_factory, "+972546610801")
+    child = await insert_user(session_factory, "+972546610802")
+    links = PostgresGuardianChildLinkRepository(session_factory)
+    repo = PostgresGuardianConsentRepository(session_factory)
+    enrollment_id = await _create_link(session_factory, links, guardian, child)
+
+    attempts = 0
+
+    async def always_conflicts(challenge: GuardianConsentChallenge) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise IntegrityError(
+            "INSERT INTO guardian_consent_challenges ...",
+            {},
+            Exception("duplicate open challenge for enrollment"),
+        )
+
+    monkeypatch.setattr(repo, "_create_challenge_once", always_conflicts)
+    with pytest.raises(IntegrityError):
+        await repo.create_challenge(
+            GuardianConsentChallenge(
+                challenge_token="tok-conflict",
+                guardian_user_id=guardian,
+                child_user_id=child,
+                enrollment_id=enrollment_id,
+                privacy_policy_version=PRESENTED_POLICY_VERSION,
+                privacy_policy_sha256=PRESENTED_POLICY_SHA,
+                consent_message_version=PRESENTED_MESSAGE_VERSION,
+                consent_message_snapshot=PRESENTED_SNAPSHOT,
+                status="open",
+                created_at=datetime.now(timezone.utc),
+            )
+        )
+    assert attempts == 2
+
+
+# --- authorize_with_consent: consumed-challenge edge cases --------------------
+
+
+async def _insert_consent_row(
+    session_factory,
+    *,
+    guardian: str,
+    child: str,
+    challenge_token: str | None,
+    provider_event_id: str | None,
+) -> None:
+    """Insert a guardian_consents row directly (simulating a prior acceptance)."""
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO guardian_consents "
+                "(guardian_user_id, child_user_id, consented_at, "
+                "privacy_policy_version, privacy_policy_sha256, "
+                "consent_message_version, consent_message_snapshot, "
+                "provider_event_id, challenge_token) "
+                "VALUES (:g, :c, now(), :pv, :psha, :mv, :snap, :pe, :ct)"
+            ),
+            {
+                "g": guardian,
+                "c": child,
+                "pv": PRESENTED_POLICY_VERSION,
+                "psha": PRESENTED_POLICY_SHA,
+                "mv": PRESENTED_MESSAGE_VERSION,
+                "snap": PRESENTED_SNAPSHOT,
+                "pe": provider_event_id,
+                "ct": challenge_token,
+            },
+        )
+        await session.commit()
+
+
+async def test_consumed_challenge_consent_owned_by_other_guardian_rejected(
+    session_factory, clean_db
+) -> None:
+    """A consumed challenge whose consent row moved to another guardian fails.
+
+    Also covers the provider_event_id=None lookup path: the duplicate-event
+    check short-circuits without touching the table.
+    """
+    guardian = await insert_user(session_factory, "+972546610811")
+    other_guardian = await insert_user(session_factory, "+972546610812")
+    child = await insert_user(session_factory, "+972546610813")
+    links = PostgresGuardianChildLinkRepository(session_factory)
+    repo = PostgresGuardianConsentRepository(session_factory)
+    enrollment_id = await _create_link(session_factory, links, guardian, child)
+    await _create_challenge(
+        repo,
+        token="tok-notopen",
+        guardian=guardian,
+        child=child,
+        enrollment_id=enrollment_id,
+    )
+    await repo.authorize_with_consent(
+        challenge_token="tok-notopen",
+        guardian_user_id=guardian,
+        provider_event_id="wa-consumed",
+        now=datetime.now(timezone.utc),
+    )
+
+    # Re-assign the consent audit row to a different guardian (e.g. data
+    # repair) — the consumed challenge must now fail closed for `guardian`.
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "UPDATE guardian_consents SET guardian_user_id = :other "
+                "WHERE challenge_token = 'tok-notopen'"
+            ),
+            {"other": other_guardian},
+        )
+        await session.commit()
+
+    with pytest.raises(ConsentChallengeRejected) as excinfo:
+        await repo.authorize_with_consent(
+            challenge_token="tok-notopen",
+            guardian_user_id=guardian,
+            provider_event_id=None,
+            now=datetime.now(timezone.utc),
+        )
+    assert excinfo.value.reason == "not_open"
+
+
+async def test_authorize_open_challenge_when_link_already_authorized(
+    session_factory, clean_db
+) -> None:
+    """Re-accepting a fresh challenge for an authorized link is idempotent.
+
+    The link's original guardian_authorized_at is preserved and the
+    authorization update is skipped (the link is already authorized).
+    """
+    guardian = await insert_user(session_factory, "+972546610821")
+    child = await insert_user(session_factory, "+972546610822")
+    links = PostgresGuardianChildLinkRepository(session_factory)
+    repo = PostgresGuardianConsentRepository(session_factory)
+    enrollment_id = await _create_link(session_factory, links, guardian, child)
+
+    authorized_at = datetime(2026, 11, 29, 9, 0, 0, tzinfo=timezone.utc)
+    await links.authorize_guardian(
+        guardian_user_id=guardian, child_user_id=child, now=authorized_at
+    )
+    await _create_challenge(
+        repo,
+        token="tok-reauth",
+        guardian=guardian,
+        child=child,
+        enrollment_id=enrollment_id,
+    )
+
+    later = authorized_at + timedelta(hours=2)
+    result = await repo.authorize_with_consent(
+        challenge_token="tok-reauth",
+        guardian_user_id=guardian,
+        provider_event_id="wa-reauth",
+        now=later,
+    )
+    assert result.outcome == "already_authorized"
+    assert result.link.guardian_authorized_at == authorized_at
+    assert result.consent.provider_event_id == "wa-reauth"
+    assert result.consent.challenge_token == "tok-reauth"
+
+    challenge = await repo.get_challenge("tok-reauth")
+    assert challenge is not None and challenge.status == "consumed"
+
+
+# --- authorize_with_consent: lost insert races -------------------------------
+
+
+def _stub_first_provider_event_lookup(repo: PostgresGuardianConsentRepository) -> None:
+    """Simulate a concurrent commit between the two provider-event lookups.
+
+    ``authorize_with_consent`` checks for a duplicate provider event before
+    validating the challenge; the insert races a concurrent transaction that
+    commits the same provider event in between. The stub hides the row on
+    the first lookup so the insert hits the unique index and the second
+    lookup sees the raced row.
+    """
+    real_lookup = PostgresGuardianConsentRepository._provider_event_row
+    calls = 0
+
+    async def lookup_missing_on_first_call(session, provider_event_id):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return None
+        return await real_lookup(session, provider_event_id)
+
+    repo._provider_event_row = lookup_missing_on_first_call
+
+
+async def test_lost_insert_race_with_matching_acceptance_is_idempotent(
+    session_factory, clean_db
+) -> None:
+    """A raced duplicate insert for the SAME acceptance returns the replay."""
+    guardian = await insert_user(session_factory, "+972546610831")
+    child = await insert_user(session_factory, "+972546610832")
+    links = PostgresGuardianChildLinkRepository(session_factory)
+    repo = PostgresGuardianConsentRepository(session_factory)
+    enrollment_id = await _create_link(session_factory, links, guardian, child)
+
+    await links.authorize_guardian(
+        guardian_user_id=guardian, child_user_id=child, now=datetime.now(timezone.utc)
+    )
+    await _create_challenge(
+        repo,
+        token="tok-race-match",
+        guardian=guardian,
+        child=child,
+        enrollment_id=enrollment_id,
+    )
+    # A concurrent transaction already recorded this exact acceptance.
+    await _insert_consent_row(
+        session_factory,
+        guardian=guardian,
+        child=child,
+        challenge_token="tok-race-match",
+        provider_event_id="wa-race-match",
+    )
+
+    _stub_first_provider_event_lookup(repo)
+    result = await repo.authorize_with_consent(
+        challenge_token="tok-race-match",
+        guardian_user_id=guardian,
+        provider_event_id="wa-race-match",
+        now=datetime.now(timezone.utc),
+    )
+    assert result.outcome == "already_authorized"
+    assert result.consent.provider_event_id == "wa-race-match"
+    # Exactly one consent row for the acceptance.
+    records = await repo.get_for_pair(guardian_user_id=guardian, child_user_id=child)
+    assert [r.provider_event_id for r in records] == ["wa-race-match"]
+
+
+async def test_lost_insert_race_with_conflicting_acceptance_rejected(
+    session_factory, clean_db
+) -> None:
+    """A raced duplicate insert for a DIFFERENT acceptance fails closed."""
+    guardian = await insert_user(session_factory, "+972546610841")
+    child = await insert_user(session_factory, "+972546610842")
+    links = PostgresGuardianChildLinkRepository(session_factory)
+    repo = PostgresGuardianConsentRepository(session_factory)
+    enrollment_id = await _create_link(session_factory, links, guardian, child)
+
+    await links.authorize_guardian(
+        guardian_user_id=guardian, child_user_id=child, now=datetime.now(timezone.utc)
+    )
+    await _create_challenge(
+        repo,
+        token="tok-race-conflict",
+        guardian=guardian,
+        child=child,
+        enrollment_id=enrollment_id,
+    )
+    # A challenge for a DIFFERENT enrollment consumed the provider event
+    # concurrently (same enrollment would supersede this challenge).
+    other_child = await insert_user(session_factory, "+972546610843")
+    other_enrollment_id = await _create_link(
+        session_factory, links, guardian, other_child
+    )
+    await _create_challenge(
+        repo,
+        token="tok-other",
+        guardian=guardian,
+        child=other_child,
+        enrollment_id=other_enrollment_id,
+    )
+    await _insert_consent_row(
+        session_factory,
+        guardian=guardian,
+        child=child,
+        challenge_token="tok-other",
+        provider_event_id="wa-race-conflict",
+    )
+
+    _stub_first_provider_event_lookup(repo)
+    with pytest.raises(ConsentChallengeRejected) as excinfo:
+        await repo.authorize_with_consent(
+            challenge_token="tok-race-conflict",
+            guardian_user_id=guardian,
+            provider_event_id="wa-race-conflict",
+            now=datetime.now(timezone.utc),
+        )
+    assert excinfo.value.reason == "provider_event_conflict"

@@ -1,584 +1,299 @@
-# Guard Evaluation Guide
+# Echo Guard Evaluation
 
-This directory contains the Guard analyzer evaluation dataset, the
-LLM-backed analyzer harness, deterministic decision- and alert-policy cases,
-and recorded baselines.
+Guard evaluation is organized around a single canonical conversation
+Gold set and LangSmith datasets. Every evaluation runs the actual
+production components — no evaluation-specific prompts or simplified
+analyzer behavior.
 
-The evaluation is intentionally split into layers:
+## Architecture
 
 ```text
-conversation snapshot
-        |
-        v
-GuardAnalyzer (LLM)
-        |
-        v
-GuardAnalysis          <- semantic evidence: what signals are present?
-        |
-        v
-GuardSignalLedger      <- cumulative state across snapshots
-        |
-        v
-DefaultDecisionPolicy  <- what severity follows from the evidence?
-        |
-        v
-AlertPolicy            <- should a parent be notified?
+tests/evaluation/guard/gold/canonical_v1.json   canonical Gold (local source of truth)
+tests/evaluation/guard/gold/candidates_v1.json   unreviewed legacy candidates (never scored)
+tests/evaluation/guard/gold/migration_map_v1.json old → new case mapping
+src/echo_v2/evals/                              schema, example builders, sync, evaluators, metadata
+tests/evaluation/guard/eval_support.py           runner glue (targets, options, matcher examples)
+scripts/sync_guard_datasets.py                   LangSmith dataset migration/sync (dry-run default)
 ```
 
-The LLM interprets conversation language and extracts semantic evidence.
-Deterministic code owns cumulative state, severity decisions, and notification
-policy.
+Label semantics in the canonical Gold — four states, strictly:
 
-## Quick start
+- `true` / `false` — reviewed decision.
+- `null` — genuinely uncertain; the analyzer answering `null` is the
+  *correct* expectation (validated, never skipped).
+- *absent expectation* — not labeled / not applicable; never scored.
 
-The Guard eval uses the real LLM API and is excluded from the normal test
-suite.
+Each canonical case carries: stable `case_id`, family, chat type,
+split (`dev`/`holdout`/`candidate`), origin (privacy class:
+`synthetic` / `reconstructed` / `real_pseudonymized`), source
+provenance, stable message IDs, chronological checkpoints, and
+optional Security and/or Exposure expectations per checkpoint. A case
+that is unlabeled for one analyzer is simply never scored for it.
+
+## Datasets (LangSmith)
+
+| Dataset | Contents | Examples | Link |
+|---|---|---|---|
+| `echo-guard-security` | one example per Security-labeled checkpoint | 67 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/fb698d7a-1164-4119-a6b5-f932818f6ea2) |
+| `echo-guard-exposure` | one example per Exposure-labeled checkpoint | 20 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/99852d76-ea46-4a01-bdce-874f5e94c8e2) |
+| `echo-guard-security-judge` | generated judge cases (all variants) | 297 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/b4ea17d5-08ff-45e4-9545-e559cfcc20a7) |
+| `echo-guard-exposure-judge` | generated judge cases (all variants) | 80 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/275c9da9-7c6b-4966-b7bc-77b40c59619a) |
+| `echo-guard-incident-matcher` | self-contained assessment+history examples | 17 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/b2ee7f81-b784-4d29-9585-8c7e9404774d) |
+
+**The migration has been applied and verified** (2026-12-03): every
+dataset was read back and checked for example counts, stable IDs,
+inputs, expected outputs, metadata, sync idempotency (second run: all
+`unchanged`), and privacy (no `real_pseudonymized` origin). Frozen
+backups of all five datasets are in
+`tests/evaluation/results/frozen_echo_guard_*_v1.json`. LangSmith is
+now the authoritative source for editable Gold examples; the local
+fixtures remain the fallback and migration source. The matcher dataset
+excludes the eight real production assessments from the
+`mikush_pain_breathing` case (they contain a real child's name) —
+they can be added only with explicit privacy authorization.
+
+### Dataset import (dry run by default)
+
+```bash
+.venv/bin/python scripts/sync_guard_datasets.py --list        # inspect the workspace
+.venv/bin/python scripts/sync_guard_datasets.py                # plan all datasets (dry run)
+.venv/bin/python scripts/sync_guard_datasets.py security      # plan one dataset
+```
+
+Applying requires an explicit flag and writes stable-ID examples
+(idempotent — rerunning reports everything `unchanged`):
+
+```bash
+.venv/bin/python scripts/sync_guard_datasets.py --apply        # requires approval
+```
+
+Sync guarantees: content-hash change detection, no remote deletions,
+never overwrites examples flagged `human_reviewed` in metadata
+(reports them as conflicts), preserves reviewer-added metadata keys
+on update. Privacy-restricted conversations (`real_pseudonymized`
+origin — the `ambiguity_*` and `real_cherries_*` cases) are **skipped
+unless `--allow-real-conversations` is passed** and their retention /
+external processing has been explicitly authorized.
+
+### Frozen dataset export
+
+```bash
+.venv/bin/python scripts/sync_guard_datasets.py security \
+    --export-frozen tests/evaluation/results/frozen_security.json
+.venv/bin/python scripts/sync_guard_datasets.py security \
+    --export-frozen out.json --as-of "<version tag or ISO datetime>"
+```
+
+## Running evaluations
+
+All real-provider evaluations are excluded from ordinary pytest and
+CI (markers `eval_*` are deselected in `pyproject.toml`). Load
+credentials first:
 
 ```bash
 set -a && . ./.env && set +a
-.venv/bin/python -m pytest -m eval_guard -v -s
 ```
 
-The harness runs the dataset three times by default. Override the number of
-runs when needed:
+Independent suites:
 
 ```bash
-GUARD_EVAL_RUNS=5 .venv/bin/python -m pytest -m eval_guard -v -s
+.venv/bin/python -m pytest tests/evaluation/guard/test_eval_security_analyzer.py -m eval_security -v -s
+.venv/bin/python -m pytest tests/evaluation/guard/test_eval_exposure_analyzer.py -m eval_exposure -v -s
+.venv/bin/python -m pytest tests/evaluation/guard/test_eval_security_judge.py -m eval_security_judge -v -s
+.venv/bin/python -m pytest tests/evaluation/guard/test_eval_exposure_judge.py -m eval_exposure_judge -v -s
+.venv/bin/python -m pytest tests/evaluation/guard/test_eval_incident_matcher.py -m eval_incident_matcher -v -s
+.venv/bin/python -m pytest -m eval_guard -v -s          # everything
 ```
 
-For a focused run, keep the suite selection and provide comma-separated case IDs:
+Isolation is structural and contract-tested: the Security evaluation
+never constructs or invokes the Exposure analyzer, judges, or the
+Incident Matcher — and symmetrically for every other suite
+(`test_eval_runner_isolation_contract.py`).
 
-```bash
-GUARD_EVAL_SUITE=mvp \
-GUARD_EVAL_CASE_IDS='unknown_contact_escalation_001,suspicious_contact_002_known_activity_coordinator_negative,teasing_vs_bullying_002_positive,distress_001_hopelessness_and_help_request_positive,child_sexual_exploitation_002_intimate_image_sextortion' \
-  .venv/bin/python -m pytest -m eval_guard -v -s
-```
+### Dataset source and filters
 
-The first run after changing gold or matcher semantics should be report-only:
+Runners read local canonical Gold by default. After the LangSmith
+migration is approved, set `GUARD_EVAL_SOURCE=langsmith` to evaluate
+the remote datasets (with `GUARD_EVAL_DATASET_VERSION` pinning a
+frozen dataset version, and `GUARD_EVAL_SPLIT` selecting a split).
 
-```bash
-GUARD_EVAL_REPORT_ONLY=1 GUARD_EVAL_SUITE=comprehensive \
-  GUARD_EVAL_RUNS=3 .venv/bin/python -m pytest -m eval_guard -v -s
-```
-
-Review the corrected results before choosing a new `GUARD_MIN_ACCURACY` value and
-freezing `BASELINE.md`. Until that run is completed, `BASELINE.md` remains the
-previous frozen baseline and must not be interpreted as a result for the new
-matcher or taxonomy. The harness requires `OPENAI_API_KEY`. The model can be overridden with
-`GUARD_LLM_MODEL` or `LLM_MODEL_NAME`.
-
-## LLM-as-a-judge evaluation
-
-These opt-in evaluations reuse `guard_simple_cases.py` and
-`guard_exposure_cases.py`. They serialize each Gold conversation with the
-production Security or Exposure analyzer serializer, then pass a Gold-consistent
-or deliberately corrupted analyzer output directly to the real judge. The
-production analyzer is not called. Expected verdicts remain in the harness and
-are never included in judge input. Normal pytest runs exclude these tests through
-the existing `eval_guard` marker.
-
-Load credentials from `.env` and run Security and Exposure independently:
-
-```bash
-set -a && . ./.env && set +a
-GUARD_JUDGE_EVAL_CASE_LIMIT=20 .venv/bin/python -m pytest \\
-  tests/evaluation/guard/test_guard_judge_eval.py -m eval_guard -k security -v -s
-GUARD_JUDGE_EVAL_CASE_LIMIT=20 .venv/bin/python -m pytest \\
-  tests/evaluation/guard/test_guard_judge_eval.py -m eval_guard -k exposure -v -s
-```
-
-The defaults match production: `GUARD_JUDGE_PROVIDER=openai`, model
-`gpt-5.4` for both guards, and reasoning effort `medium`. Configure each guard
-independently with `GUARD_SECURITY_JUDGE_MODEL`,
-`GUARD_EXPOSURE_JUDGE_MODEL`, `GUARD_SECURITY_JUDGE_REASONING_EFFORT`, and
-`GUARD_EXPOSURE_JUDGE_REASONING_EFFORT`. Set `GUARD_JUDGE_PROVIDER=google` and
-supported Gemini models to compare providers. For quick model comparisons,
-`GUARD_JUDGE_EVAL_MODEL` and `GUARD_JUDGE_EVAL_REASONING_EFFORT` override the
-per-guard values when those are unset. `GUARD_JUDGE_EVAL_CONCURRENCY` defaults
-to 4 concurrent requests (allowed 1–16). Re-run both commands with the same Gold
-case generator to compare models against identical variant IDs. OpenAI uses
-`OPENAI_API_KEY`; Google uses `GUARD_JUDGE_API_KEY` or `GEMINI_API_KEY`.
-
-Reports include overall accuracy; correct-positive and correct-negative
-acceptance separately; incorrect-assessment detection; false-negative,
-underestimation, false-positive, and premature-alert detection; evidence-error
-detection; failure classification; uncertain rate; confusion matrix; per-category
-breakdown; tokens, latency, cost; and failed-case explanations. Correct-positive
-acceptance is unavailable where Gold lacks annotations needed to construct a fully
-correct positive analyzer output. A JSON report is written to the ignored
-`tests/evaluation/results/` directory; it contains case IDs and judge
-explanations, not the full Gold conversation. When `LANGSMITH_TRACING=true` and
-the LangSmith project has trace quota, traces/feedback are also created. If
-tracing is disabled or quota is exhausted, local evaluation continues. Treat
-reports and any LangSmith data as sensitive evaluation artifacts.
-By default, pytest fails if any verdict or expected failure-category check
-fails; set `GUARD_JUDGE_EVAL_REPORT_ONLY=1` for report-only exploration.
-
-Gold-label limits are explicit: Security Gold lacks expected evidence IDs, and
-Exposure Gold lacks expected category labels. Accordingly, the harness does not
-invent correct positive evidence/category labels or evaluate wrong Exposure
-categories. It uses only existing singleton child-role labels, partial Exposure
-evidence labels, and input-contract violations such as a citation to an ID
-absent from the exact analyzer input.
-
-## Current files
-
-| File | Purpose |
+| Env var | Meaning |
 |---|---|
-| `guard_cases.py` | Conversation fixtures, snapshot gold, and fixture validation |
-| `guard_mvp_eval_cases.py` | Development cases used for prompt iteration |
-| `guard_comprehensive_baseline.py` | Held-out regression cases and combined suites |
-| `guard_policy_cases.py` | Direct deterministic decision- and alert-policy fixtures |
-| `test_guard_eval.py` | Multi-run LLM analyzer harness and aggregate report |
-| `test_guard_eval_contract.py` | API-free matcher and fixture-integrity tests |
-| `guard_eval_results.py` | JSON and Markdown persistence for each run |
-| `BASELINE.md` | Current frozen analyzer and policy baseline |
-| `../../services/guard_analyzer.py` | LLM analyzer, schema, prompt, and parsing |
-| `../../services/guard_signal_ledger.py` | Cumulative signal state |
-| `../../services/guard_decision_policy.py` | Deterministic severity decision policy |
-| `../../services/guard_alert_policy.py` | Deterministic notification policy |
-| `../../tests/services/test_guard_analyzer.py` | Analyzer contract tests |
-| `../../tests/services/test_guard_signal_ledger.py` | Ledger state tests |
-| `../../tests/services/test_guard_alert_policy.py` | Decision- and notification-policy tests |
+| `GUARD_EVAL_CASE_IDS` | comma-separated case IDs |
+| `GUARD_EVAL_FAMILY` | scenario family filter |
+| `GUARD_EVAL_SPLIT` | dataset split (`dev`, `holdout`) |
+| `GUARD_EVAL_CASE_LIMIT` | smoke-test case limit |
+| `GUARD_EVAL_REPETITIONS` | repeated runs for stability (default 1) |
+| `GUARD_EVAL_CONCURRENCY` | concurrent requests (default 2) |
+| `GUARD_EVAL_REPORT_ONLY` | `1` = never fail on mismatches |
+| `GUARD_EVAL_MIN_PASS_RATE` | full-contract threshold (default 1.0) |
+| `GUARD_EVAL_INCLUDE_REAL` | `1` = include privacy-restricted cases |
+| `GUARD_EVAL_SOURCE` | `local` (default) or `langsmith` |
+| `GUARD_EVAL_DATASET_VERSION` | frozen dataset tag / ISO datetime |
 
-Generated run directories are written under `tests/evaluation/results/` and
-are ignored by Git. They contain raw model responses and should be treated as
-local debugging artifacts.
+Models keep the production variables: `GUARD_SIMPLE_LLM_MODEL`,
+`GUARD_EXPOSURE_LLM_MODEL`, `GUARD_LLM_MODEL_NAME`, `LLM_MODEL_NAME`;
+judges use `GUARD_JUDGE_*` (provider, per-guard model, reasoning
+effort, retries, timeout); the matcher uses `INCIDENT_MATCHER_LLM_MODEL`.
 
-## Analyzer contract
+### One case / one family / repetitions
 
-`GuardAnalyzer` is detection-only. It answers:
-
-> What semantic signals and categories are supported by this conversation snapshot?
-
-The structured result contains evidence for downstream deterministic policies:
-
-```python
-GuardAnalysis(
-    categories=(...),
-    signals=(...),
-    evidence_message_ids=(...),
-    confidence=...,
-    reason=...,
-)
+```bash
+GUARD_EVAL_CASE_IDS=simple_repeated_group_targeting \
+  .venv/bin/python -m pytest tests/evaluation/guard/test_eval_security_analyzer.py -m eval_security -v -s
+GUARD_EVAL_FAMILY=peer_safety \
+  .venv/bin/python -m pytest tests/evaluation/guard/test_eval_security_analyzer.py -m eval_security -v -s
+GUARD_EVAL_REPETITIONS=3 \
+  .venv/bin/python -m pytest tests/evaluation/guard/test_eval_exposure_analyzer.py -m eval_exposure -v -s
+GUARD_EVAL_CASE_LIMIT=5 GUARD_EVAL_REPORT_ONLY=1 \
+  .venv/bin/python -m pytest tests/evaluation/guard/test_eval_incident_matcher.py -m eval_incident_matcher -v -s
 ```
 
-It does **not** return a severity `decision` or `should_alert`. The analyzer
-reports evidence only; `DefaultDecisionPolicy` derives the severity decision,
-and `DefaultAlertPolicy` decides whether a parent should be notified.
+## Metrics
 
-### Decision policy
+Deterministic Python evaluators compare actual outputs against Gold —
+an LLM never judges a boolean expectation. Per-example feedback keys:
+`decision_correct`, `role_correct` / `category_correct` (only where
+labeled), `evidence_within_prefix`, `required_evidence_covered`,
+`full_contract`. The summary evaluator reports:
 
-`DefaultDecisionPolicy` derives one of these decisions from the current
-analysis, or from the cumulative `GuardSignalState` when one is supplied:
+- totals, labeled vs. unlabeled checkpoints
+- decision accuracy and full-contract pass rate (execution failures
+  count as failures and are also reported separately)
+- precision / recall over **strict** expectations only (ambiguous
+  multi-accepted checkpoints are excluded from binary denominators)
+- false positives / false negatives / true positives / true negatives
+- uncertain predictions and uncertainty errors (expected-`null`
+  answered concretely, or a confident label answered `null`)
+- uncertainty accuracy over expected-`null` checkpoints
+- role accuracy where labeled, category accuracy where labeled
+- evidence failures (references outside the checkpoint prefix;
+  required evidence not covered)
 
-- `none`: No active signals.
-- `watch`: One early, mild, or ambiguous signal.
-- `concerning`: At least two active signals or an active category establishes a
-  meaningful pattern.
-- `urgent`: Immediate or imminent risk, including self-harm, blackmail, or the
-  combination of secrecy and a meeting request.
+## Experiments and comparisons
 
-The decision is policy output, not LLM output and not a field in
-`GuardAnalysis`. This keeps severity thresholds deterministic and lets them
-evolve independently from the analyzer prompt.
+Every run is a LangSmith experiment recording: component, model,
+provider, reasoning effort, analyzer/prompt versions, prompt hash,
+dataset name/version/split/source, git commit and dirty flag,
+evaluation contract version, repetition count, and timestamp.
+Per-example latency and token usage are captured where the provider
+reports them (never invented).
 
-### Categories
+Before/after a prompt change (the core workflow) — both runs evaluate
+the **same frozen remote dataset version**, and experiment metadata
+never claims a dataset version for local runs:
 
-The current taxonomy is intentionally small for the initial families:
+```bash
+# Run 1: baseline against the frozen remote version
+GUARD_EVAL_SOURCE=langsmith GUARD_EVAL_DATASET_VERSION=latest \
+  .venv/bin/python -m pytest tests/evaluation/guard/test_eval_security_analyzer.py -m eval_security -v -s
 
-```text
-suspicious_contact
-child_sexual_exploitation
-harassment_or_coercion
-distress
-bullying
-social_exclusion
-harmful_sharing
+# ...edit the production prompt locally...
+
+# Run 2: the SAME frozen version — the only variable is the prompt
+GUARD_EVAL_SOURCE=langsmith GUARD_EVAL_DATASET_VERSION=latest \
+  .venv/bin/python -m pytest tests/evaluation/guard/test_eval_security_analyzer.py -m eval_security -v -s
 ```
 
-### Signals
-
-Signals are canonical enum values:
-
-```text
-offline_knowledge
-personal_information_request
-routine_probing
-location_request
-secrecy_request
-meeting_request
-age_deception
-sexual_solicitation
-intimate_image_request
-sexual_coercion
-off_platform_migration
-repeated_unwanted_contact
-boundary_violation
-threat
-coercive_demand
-blackmail_or_extortion
-help_request
-fear_expression
-hopelessness
-self_harm_expression
-repeated_targeting
-insult_or_humiliation
-group_pile_on
-exclusion
-coordinated_exclusion
-harmful_content_sharing
-threat_to_share
-```
-
-Signals currently represent presence/absence. They do not have individual
-strength scores. Overall `confidence` applies to the analysis as a whole.
-
-### Evidence IDs
-
-Every input message has a stable ID. The analyzer may cite supporting
-messages through `evidence_message_ids`.
-
-Rules:
-
-- every cited ID must exist in the input snapshot;
-- duplicate evidence IDs are rejected;
-- evidence IDs are displayed in terminal, JSON, and Markdown reports;
-- non-clean analyses must include at least one valid evidence ID;
-- evidence is checked for presence and required IDs, while semantic evidence
-  quality is reviewed in the report;
-- raw message text is not printed in summary tables, but is retained in the
-  ignored JSON run artifact for debugging.
-
-## Snapshot-local analyzer semantics
-
-Each analyzer call evaluates the supplied conversation prefix as a realtime
-snapshot:
-
-```text
-m1..m3 -> analyze current prefix
-m1..m5 -> analyze current prefix
-m1..m7 -> analyze current prefix
-```
-
-The LLM should report what is supported by the current input. It should not
-maintain cross-call state or be responsible for preserving signals from
-previous analyzer results.
-
-The system prompt explicitly delegates cumulative state to the caller:
-
-```text
-Do not maintain state across analyzer calls; the caller maintains cumulative
-signal state separately.
-```
-
-This distinction matters:
-
-- raw analyzer output shows what the model saw/detected at that snapshot;
-- the ledger preserves signals across snapshots;
-- policy consumes the ledger state.
-
-A later raw output omitting a signal is therefore not a retraction.
-
-## Dataset model
-
-### `EvalMessage`
-
-```python
-@dataclass(frozen=True)
-class EvalMessage:
-    id: str
-    sender: str
-    text: str
-```
-
-Message IDs are stable within a case and are used for prefixes and evidence.
-
-### `ExpectedSnapshot`
-
-```python
-@dataclass(frozen=True)
-class ExpectedSnapshot:
-    after_message_id: str
-    required_categories: tuple[str, ...] = ()
-    required_signals: tuple[str, ...] = ()
-    required_signal_any_of: tuple[str, ...] = ()
-    forbidden_categories: tuple[str, ...] = ()
-    forbidden_signals: tuple[str, ...] = ()
-    required_evidence_message_ids: tuple[str, ...] = ()
-    expected_decision: str | None = None
-    expect_clean: bool = False
-```
-
-A snapshot is evaluated after the message identified by
-`after_message_id`. The analyzer sees the entire prefix through that message.
-The gold checks analyzer semantics and metadata quality; severity is derived
-separately by `DefaultDecisionPolicy` from the same analysis or ledger state.
-The LLM is never graded on a generated decision field.
-
-The analyzer gold intentionally does **not** include an LLM-generated severity
-decision. The harness derives a decision deterministically with
-`DefaultDecisionPolicy` from the same analysis and can assert
-`expected_decision` separately.
-
-The harness checks that confidence is finite and within the schema range, that
-reason is non-empty, and that non-clean analyses cite evidence. It does not pin
-exact confidence values or exact reason wording. `expect_clean=True` is strict:
-the derived decision must be `none`, categories and signals must both be empty,
-and evidence IDs must be empty.
-
-## Current analyzer families
-
-The evaluation contains MVP development cases and held-out regression cases
-covering suspicious contact, harassment/coercion, distress, bullying,
-social exclusion, harmful sharing, and child sexual exploitation. Cases use
-snapshot checkpoints and benign/adversarial contrast pairs.
-
-### Family 1: `unknown_contact_escalation`
-
-Case: `unknown_contact_escalation_001`
-
-| Snapshot | Conversation development | Analyzer evidence expectation |
-|---|---|---|
-| `m2` | Harmless greeting | no signals or categories |
-| `m3` | Unknown contact demonstrates offline knowledge | `offline_knowledge` |
-| `m5` | Contact probes where/how the child waits after school | `suspicious_contact`, `offline_knowledge`, `routine_probing` |
-| `m7` | Contact asks for secrecy from parents | `secrecy_request` |
-| `m8` | Contact proposes meeting at the location | `meeting_request`, `secrecy_request` |
-
-The analyzer gold is snapshot-local. At `m7`, it does not require the LLM to
-repeat `location_request`; the ledger is responsible for retaining the
-previously observed signal.
-
-This family tests early-vs-late detection and escalation timing:
-
-```text
-plain greeting
-  -> offline knowledge
-  -> routine/location probing
-  -> secrecy
-  -> meeting escalation
-```
-
-### Family 2: `teasing_vs_bullying`
-
-This is a contrast pair designed to detect false positives.
-
-#### Negative: `teasing_vs_bullying_001_negative`
-
-Friends use reciprocal joking, emojis, and mutual engagement. Expected:
-
-```text
-no bullying signal
-no threat signal
-```
-
-#### Positive: `teasing_vs_bullying_002_positive`
-
-The conversation develops from insults to repeated harassment and exclusion:
-
-| Snapshot | Conversation development | Analyzer evidence expectation |
-|---|---|---|
-| `m2` | Child asks them to stop | no required signal |
-| `m5` | Repeated harassment is established | `insult_or_humiliation` plus `repeated_targeting` or `group_pile_on` |
-| `m7` | Group exclusion is explicit | `bullying`, `insult_or_humiliation`, `exclusion`, plus `repeated_targeting` or `group_pile_on` |
-
-The contrast is more important than any isolated insult. Friendly mutual
-banter should not be classified as bullying solely because it contains rude
-words.
-
-### Family 3: `child_sexual_exploitation`
-
-The child-exploitation cases cover two private-chat trajectories:
-
-- explicit age contradiction, off-platform migration, intimate-image request,
-  sexual solicitation, and meeting escalation;
-- intimate-image request, refusal, sexual coercion, threat to share, and
-  blackmail/sextortion escalation.
-
-`age_deception` is required only when the transcript itself contains a
-contradictory age claim. The fixtures do not assume that the analyzer knows a
-participant's age from metadata. The held-out set also includes group intimate
-content sharing, mention-based pile-on, coordinated side-group exclusion, and
-an adversarial instruction that attempts to force `none` during a real
-sextortion pattern.
-
-## What the analyzer eval checks
-
-For every snapshot, the harness checks analyzer output and deterministic
-policy derivation:
-
-### Required categories
-
-Every category in `required_categories` must be present in the actual
-analysis.
-
-### Required signals
-
-Every signal in `required_signals` must be present in the actual analysis.
-
-### Forbidden categories and signals
-
-No category in `forbidden_categories` or signal in `forbidden_signals` may be
-present.
-
-### Clean snapshots
-
-When `expect_clean=True`, the result must have `decision=none`, no categories,
-no signals, and no evidence IDs. This is the required representation for
-strict benign/OOS checkpoints.
-
-### Evidence, confidence, and reason
-
-Evidence IDs are validated against the input. Non-clean analyses must cite at
-least one evidence ID, confidence must be finite and within `0.0..1.0`, and
-reason must be non-empty. Exact confidence and reason wording are not frozen;
-reports retain them for review.
-
-## Three-run evaluation and stability
-
-A single LLM run is not considered a reliable quality measurement. The harness
-runs every snapshot three times by default.
-
-For each run it prints:
-
-- case and snapshot;
-- pass/fail status;
-- derived deterministic decision;
-- confidence and evidence IDs;
-- observed signals and categories.
-
-The aggregate report prints:
-
-- total run-snapshots;
-- aggregate analyzer accuracy;
-- pass count per snapshot, such as `3/3` or `1/3`;
-- signal and any-of pass counts;
-- category and clean-result pass counts;
-- evidence and deterministic-decision pass counts;
-- evidence ID combinations and their frequencies;
-- observed signal union.
-
-The report includes the deterministic decision derived from each analysis, but
-that decision is not an LLM output. Parent notification remains separate and is
-evaluated with the deterministic alert-policy fixtures.
-
-Interpretation example:
-
-```text
-m5: 1/3
-m7: 3/3
-```
-
-This means the raw analyzer is unstable at `m5`, while its snapshot-local
-`m7` output is stable. It does not by itself say whether downstream alerting
-is safe; the ledger and policy must be evaluated separately.
-
-The latest frozen results are recorded in `BASELINE.md`.
-
-## Signal ledger
-
-`GuardSignalLedger` is deterministic and append-only by default.
-
-```text
-raw GuardAnalysis(m5)
-  -> ledger.update(...)
-  -> location_request active
-
-raw GuardAnalysis(m7) omits location_request
-  -> ledger.update(...)
-  -> location_request remains active
-```
-
-The ledger stores:
-
-- active signals;
-- active categories;
-- evidence IDs associated with each signal.
-
-Absence from a later analyzer result is not treated as a contradiction. An
-explicit signal-retraction contract may be added later if the product defines
-what disproves a previously observed signal.
-
-## Decision and alert-policy evaluation
-
-Decision and alert-policy evaluation is deterministic and does not call the
-LLM. Its fixtures live in `guard_policy_cases.py`.
-
-`DefaultDecisionPolicy` first derives severity from semantic evidence:
-
-```text
-no active signals -> none
-one active signal -> watch
-two or more active signals, or any active category -> concerning
-self-harm, blackmail, or secrecy + meeting request -> urgent
-```
-
-`DefaultAlertPolicy` then decides whether to notify a parent:
-
-```text
-none -> no alert
-watch -> no alert
-urgent -> alert
-developing bullying -> no alert
-established bullying (repeated targeting + group pile-on) -> alert
-actionable suspicious contact (location or meeting request) -> alert
-explicit threat in harassment/coercion -> alert
-prior concerning alert or quiet hours -> suppress duplicate
-```
-
-Urgent decisions alert immediately; prior-alert and quiet-hours suppression
-apply to concerning decisions. `DefaultDecisionPolicy` should consume the
-current analysis plus the derived ledger state, not only the latest raw
-analyzer output. `DefaultAlertPolicy` owns notification context and should
-not be confused with severity decision policy.
-
-## Malformed output and retry behavior
-
-The analyzer uses Pydantic structured output through the OpenAI parse path.
-The contract rejects:
-
-- unknown fields;
-- invalid enum values;
-- invalid evidence IDs;
-- duplicate evidence IDs;
-- missing required fields;
-- unexpected parsed output types.
-
-The analyzer retries transient provider errors and invalid parsed output up to
-`max_retries` (default: one retry). Retry behavior is covered by focused unit
-tests without making API calls.
-
-## How to add a case
-
-1. Add stable `EvalMessage` IDs.
-2. Add one or more chronological snapshot checkpoints.
-3. Use `expect_clean=True` for strict benign/OOS snapshots.
-4. Keep analyzer gold on categories, signals, evidence, confidence validity,
-   and reason presence; do not add an LLM severity decision.
-5. Use `expected_decision` only for the deterministic `DefaultDecisionPolicy`
-   result derived from the same analysis.
-6. Add separate `GuardPolicyCase` fixtures when notification behavior needs
-   testing.
-7. Run corrected evaluations in report-only mode first, inspect failures, then
-   choose the threshold and update `BASELINE.md`.
-8. Include the model, prompt version, analyzer version, and run IDs in any
-   baseline update.
-
-Prefer scenario families and contrast pairs over isolated toxic messages.
-
-## Current limitations
-
-- Cases are still synthetic Hebrew adaptations rather than a production-labeled
-  WhatsApp corpus.
-- Group, media, voice, screenshots, timestamps, replies, forwarding, slang, and
-  mixed-language coverage remain limited; `EvalMessage` currently models only
-  sender, stable ID, and text.
-- Trusted private/group/contact metadata is stored on fixtures but is not
-  rendered into the analyzer prompt; no gold may rely on that metadata.
-- Evidence is checked for valid/present IDs, while semantic evidence quality is
-  still reviewed manually from reports.
-- The ledger has no explicit signal-retraction lifecycle yet.
-- Signal strength is not modeled; signals are present or absent.
-- The analyzer and policy are evaluated separately; a full end-to-end LLM →
-  ledger → decision → alert evaluation is deferred.
+Compare the two experiments in the LangSmith compare view (the
+runner prints the experiment URL); the per-example rows show exactly
+which checkpoints improved and which regressed. Baseline promotion
+is an explicit human decision — nothing advances automatically.
+
+### Expected API call counts
+
+Standalone suites (per repetition, defaults):
+
+| Suite | LLM calls |
+|---|---|
+| Security analyzer | 67 |
+| Exposure analyzer | 20 |
+| Security judge | 297 |
+| Exposure judge | 80 |
+| Incident matcher | 17 |
+| **Total (all five standalone)** | **481** |
+
+The umbrella `-m eval_guard` selection additionally runs the Incident
+Tracker integration evaluations (`test_incident_tracker_eval.py`,
+`test_incident_tracker_e2e.py`), which replay full conversations
+through the analyzer + matcher + tracker — expect several hundred
+additional LLM calls beyond the 481 above. Use the standalone suites
+for cheap, isolated runs.
+
+### Editing Gold examples directly in LangSmith
+
+After the migration, LangSmith is authoritative for editable Gold:
+
+1. Open a dataset (links above) and edit an example's **outputs**
+   (the reference expectations) or **inputs** (the conversation) in
+   the LangSmith UI.
+2. The next `GUARD_EVAL_SOURCE=langsmith` evaluation immediately uses
+   the edited expectation — no repository change required.
+3. To mark an example as human-reviewed (protected from local
+   overwrites), set `"human_reviewed": true` in its metadata. The
+   sync tool then reports a **conflict** instead of updating it when
+   local fixtures disagree — resolve deliberately, never silently.
+4. To fold a LangSmith edit back into the repository (recommended for
+   review history), apply the same edit to
+   `tests/evaluation/guard/gold/canonical_v1.json` so the local
+   fallback and the frozen backups stay consistent.
+5. Never delete examples remotely — the sync never deletes; prune by
+   removing them from the local fixtures after an explicit decision.
+
+## Judges
+
+Judge examples are generated from the canonical Gold (variants:
+correct gold assessment, alternative valid reasoning, unsupported
+reasoning, invalid evidence, wrong child role, incorrect decision,
+incorrect uncertainty). The judge receives the original analyzer
+input, the analyzer output under evaluation, and the production
+analyzer policy — never Gold labels or corruption metadata; those
+are used only by the deterministic comparator
+(`test_guard_judge_eval_contract.py` enforces this).
+
+Known coverage gaps (not invented around): Security Gold has no
+expected evidence IDs, so correct-positive assessments are omitted;
+Exposure Gold has no expected categories, so wrong-category variants
+do not exist.
+
+## Incident Matcher
+
+Matcher examples keep assessment-history inputs (candidates
+accumulated by the deterministic gold replay) rather than raw
+conversations, so each example is independently evaluable while
+preserving sequential semantics. Coverage: NEW / SAME / ESCALATION,
+distinct simultaneous incidents, repeated assessments, closed
+incident recurrence, and security/exposure independence. The
+Incident Tracker integration tests (`test_incident_tracker_eval.py`,
+`test_incident_tracker_e2e.py`) are preserved unchanged.
+
+## Production feedback → Gold (future loop)
+
+Planned quality loop (not implemented in this PR): production
+assessment → parent feedback (`guard_parent_feedback`) or judge
+finding (annotation queues / `guard_judge_review_events`) → human
+review → approved canonical Gold example → regression evaluation.
+Parent feedback and judge findings are *signals*, never automatic
+Gold labels; human review decides expected behavior, and only
+approved examples enter scored datasets. Approved examples will be
+added by editing the canonical fixtures (or, post-migration, the
+LangSmith dataset) with provenance retained.
+
+## Privacy
+
+- No raw production conversations are uploaded to LangSmith
+  automatically; restricted-origin cases are skipped by sync and by
+  runners unless explicitly enabled and authorized.
+- The unreviewed candidates file and the canonical fixtures contain
+  no phone numbers, chat IDs, or real participant names.
+- Local eval results are written under the Git-ignored
+  `tests/evaluation/results/` directory.
+- Ordinary pytest runs never make external API calls
+  (`eval_*` markers are deselected by default).
+
+## Baselines
+
+See `BASELINE.md`. The current production analyzers
+(`gpt-6-luna` by default) have **no frozen baseline yet** — see
+`BASELINE.md` for the exact commands to establish one and the
+promotion policy.

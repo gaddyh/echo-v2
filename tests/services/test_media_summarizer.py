@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
+from echo_v2.domain.ai_usage_event import AiUsageStatus
+from echo_v2.services import media_summarizer
 from echo_v2.services.media_summarizer import (
     MediaSummary,
+    MediaSummaryError,
     OpenAIMediaSummarizer,
     _is_text_document,
     _strip_html,
+    _url_host,
     classify_video_url,
     download_media,
     extract_urls,
@@ -1051,3 +1057,274 @@ async def test_summarize_link_with_injected_http_client_does_not_close_it(
     injected_client.aclose.assert_not_called()
     # The module-level AsyncClient constructor should not be called.
     MockClient.assert_not_called()
+
+
+# --- classify_video_url malformed / degenerate URLs --------------------------
+
+
+def test_classify_video_url_unparseable_url_is_none():
+    """A URL urlparse rejects (e.g. broken IPv6 bracket) is safely None."""
+    assert classify_video_url("https://[invalid") is None
+
+
+def test_classify_video_url_youtu_be_without_video_id_is_none():
+    assert classify_video_url("https://youtu.be") is None
+    assert classify_video_url("https://youtu.be/") is None
+
+
+def test_url_host_invalid_url_returns_invalid_marker():
+    assert _url_host("https://[invalid") == "<invalid>"
+    assert _url_host("https://example.com/path") == "example.com"
+    assert _url_host("not a url") == "<none>"
+
+
+# --- is_video_link_message defensive guard -------------------------------------
+
+
+def test_is_video_link_message_without_extracted_url_is_false(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Defensive guard: if the link gate passes but no URL can be extracted
+    from the text, the message is never classified as a video link."""
+    monkeypatch.setattr(media_summarizer, "is_link_message", lambda text: True)
+
+    assert media_summarizer.is_video_link_message("no url in this text") is False
+
+
+# --- video delegation to the configured video summarizer ------------------------
+
+
+async def test_openai_media_summarizer_video_delegates_to_video_summarizer():
+    """When a video summarizer (e.g. Gemini) is configured, video messages are
+    delegated to it instead of falling back to the placeholder."""
+    client = MagicMock()
+    video_summarizer = MagicMock()
+    video_summarizer.summarize_media = AsyncMock(
+        return_value=MediaSummary(text="gemini video description", kind="video")
+    )
+    summarizer = OpenAIMediaSummarizer(client=client, video_summarizer=video_summarizer)
+
+    result = await summarizer.summarize_media(
+        download_url="https://example.com/clip.mp4",
+        mime_type="video/mp4",
+        file_name="clip.mp4",
+        message_type="video",
+        caption="funny clip",
+    )
+
+    assert result.text == "gemini video description"
+    assert result.kind == "video"
+    video_summarizer.summarize_media.assert_awaited_once_with(
+        download_url="https://example.com/clip.mp4",
+        mime_type="video/mp4",
+        file_name="clip.mp4",
+        message_type="video",
+        caption="funny clip",
+    )
+    # The OpenAI client is not used on the delegated video path.
+    client.chat.completions.create.assert_not_called()
+
+
+async def test_summarize_youtube_without_video_summarizer_raises():
+    summarizer = OpenAIMediaSummarizer(client=MagicMock())
+
+    with pytest.raises(RuntimeError, match="video summarizer is not configured"):
+        await summarizer.summarize_youtube("https://youtu.be/abc123")
+
+
+async def test_summarize_youtube_delegates_to_video_summarizer():
+    client = MagicMock()
+    video_summarizer = MagicMock()
+    video_summarizer.summarize_youtube = AsyncMock(
+        return_value=MediaSummary(text="a piano tutorial", kind="video_link")
+    )
+    summarizer = OpenAIMediaSummarizer(client=client, video_summarizer=video_summarizer)
+
+    result = await summarizer.summarize_youtube("https://youtu.be/abc123")
+
+    assert result.text == "a piano tutorial"
+    assert result.kind == "video_link"
+    video_summarizer.summarize_youtube.assert_awaited_once_with(
+        "https://youtu.be/abc123"
+    )
+
+
+# --- download_media: file:// local media handoff ---------------------------------
+
+
+async def test_download_media_file_url_reads_local_media(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("WAHA_MEDIA_CACHE_DIR", str(tmp_path))
+    media_file = tmp_path / "image.jpg"
+    media_file.write_bytes(b"local-media-bytes")
+
+    assert await download_media(media_file.as_uri()) == b"local-media-bytes"
+
+
+async def test_download_media_file_url_outside_root_raises(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("WAHA_MEDIA_CACHE_DIR", str(tmp_path))
+
+    with pytest.raises(MediaSummaryError, match="escapes the resolver cache"):
+        await download_media((tmp_path.parent / "outside.jpg").as_uri())
+
+
+async def test_download_media_file_url_missing_file_raises(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("WAHA_MEDIA_CACHE_DIR", str(tmp_path))
+
+    with pytest.raises(MediaSummaryError, match="local media file not found"):
+        await download_media((tmp_path / "missing.jpg").as_uri())
+
+
+async def test_download_media_file_url_rejects_oversized(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("WAHA_MEDIA_CACHE_DIR", str(tmp_path))
+    media_file = tmp_path / "big.jpg"
+    media_file.write_bytes(b"x" * (20 * 1024 * 1024 + 1))
+
+    with pytest.raises(MediaSummaryError, match="exceeded"):
+        await download_media(media_file.as_uri())
+
+
+# --- download_media: HTTP error classification ------------------------------------
+
+
+@patch("echo_v2.services.media_summarizer.httpx.AsyncClient")
+async def test_download_media_http_status_error_reports_status_only(
+    MockClient: MagicMock,
+):
+    """HTTPStatusError embeds the (signed) request URL — only the status code
+    may end up in the persisted error."""
+    mock_client = MagicMock()
+    request = httpx.Request("GET", "https://signed.example.com/media?sig=secret")
+    mock_response = MagicMock()
+    mock_response.raise_for_status = MagicMock(
+        side_effect=httpx.HTTPStatusError(
+            "not found",
+            request=request,
+            response=httpx.Response(404, request=request),
+        )
+    )
+    mock_client.get = AsyncMock(return_value=mock_response)
+    mock_client.aclose = AsyncMock()
+    MockClient.return_value = mock_client
+
+    with pytest.raises(MediaSummaryError, match="returned HTTP 404") as excinfo:
+        await download_media("https://signed.example.com/media?sig=secret")
+    assert "sig=secret" not in str(excinfo.value)
+
+
+@patch("echo_v2.services.media_summarizer.httpx.AsyncClient")
+async def test_download_media_transport_error_names_exception_type(
+    MockClient: MagicMock,
+):
+    mock_client = MagicMock()
+    mock_client.get = AsyncMock(side_effect=httpx.ConnectError("connection refused"))
+    mock_client.aclose = AsyncMock()
+    MockClient.return_value = mock_client
+
+    with pytest.raises(
+        MediaSummaryError, match=r"media download failed \(ConnectError\)"
+    ):
+        await download_media("https://example.com/img.jpeg")
+
+
+# --- summarize_link: HTTP status errors ----------------------------------------------
+
+
+@patch("echo_v2.services.media_summarizer.httpx.AsyncClient")
+async def test_summarize_link_http_status_error_raises_sanitized(
+    MockClient: MagicMock,
+):
+    """The link fetch failure must carry the HTTP status, never the URL."""
+    mock_client = MagicMock()
+    request = httpx.Request("GET", "https://signed.example.com/page?sig=secret")
+    mock_response = MagicMock()
+    mock_response.raise_for_status = MagicMock(
+        side_effect=httpx.HTTPStatusError(
+            "unavailable",
+            request=request,
+            response=httpx.Response(503, request=request),
+        )
+    )
+    mock_client.get = AsyncMock(return_value=mock_response)
+    mock_client.aclose = AsyncMock()
+    MockClient.return_value = mock_client
+
+    client = MagicMock()
+    with pytest.raises(
+        MediaSummaryError, match=r"link fetch failed \(HTTP 503\)"
+    ) as excinfo:
+        await summarize_link(
+            client=client, model="gpt-4.1", url="https://signed.example.com/page"
+        )
+    assert "sig=secret" not in str(excinfo.value)
+
+
+# --- AI usage recording ---------------------------------------------------------------
+
+
+async def test_summarize_image_bytes_records_usage_with_recorder():
+    fake_response = MagicMock()
+    fake_response.choices = [MagicMock(message=MagicMock(content="a red cat"))]
+    fake_response.usage = SimpleNamespace(
+        prompt_tokens=12, completion_tokens=6, total_tokens=18
+    )
+
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock(return_value=fake_response)
+    recorder = MagicMock()
+    recorder.record = AsyncMock()
+
+    result = await summarize_image_bytes(
+        client=client,
+        model="gpt-4o",
+        image_bytes=b"fake-image",
+        mime_type="image/jpeg",
+        caption=None,
+        recorder=recorder,
+        child_user_id="child-1",
+    )
+
+    assert result.kind == "image"
+    recorder.record.assert_awaited_once()
+    context, payload = recorder.record.await_args.args
+    assert context.operation == "media_image"
+    assert context.provider == "openai"
+    assert context.child_user_id == "child-1"
+    assert payload.status == AiUsageStatus.SUCCESS
+    assert payload.prompt_tokens == 12
+    assert payload.completion_tokens == 6
+    assert payload.total_tokens == 18
+    assert payload.error_type is None
+
+
+async def test_summarize_image_bytes_records_error_usage_without_tokens():
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock(side_effect=RuntimeError("api down"))
+    recorder = MagicMock()
+    recorder.record = AsyncMock()
+
+    result = await summarize_image_bytes(
+        client=client,
+        model="gpt-4o",
+        image_bytes=b"fake-image",
+        mime_type="image/jpeg",
+        caption=None,
+        recorder=recorder,
+        child_user_id="child-1",
+    )
+
+    assert result.kind == "image_vision_error"
+    recorder.record.assert_awaited_once()
+    _context, payload = recorder.record.await_args.args
+    assert payload.status == AiUsageStatus.ERROR
+    assert payload.error_type == "RuntimeError"
+    assert payload.prompt_tokens is None
+    assert payload.completion_tokens is None
+    assert payload.total_tokens is None

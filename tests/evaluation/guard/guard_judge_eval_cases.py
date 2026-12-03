@@ -6,15 +6,26 @@ import hashlib
 import json
 import os
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from pathlib import Path
 from typing import Literal
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import NAMESPACE_URL, uuid5
 
 from echo_v2.domain.guard_simple import (
     ChildRole,
     SimpleConversation,
     SimpleConversationMessage,
 )
+from echo_v2.evals.canonical import (
+    UPLOAD_RESTRICTED_ORIGINS as _UPLOAD_RESTRICTED_ORIGINS,
+)
+from echo_v2.evals.canonical import (
+    CanonicalCase,
+    CanonicalCheckpoint,
+    CanonicalGoldDataset,
+    load_canonical_gold,
+    validate_canonical_dataset,
+)
+from echo_v2.evals.examples import EVAL_CLOCK
 from echo_v2.services.guard_conversation_payload import serialize_production_input
 from echo_v2.services.guard_exposure_analyzer import (
     _SYSTEM_PROMPT as EXPOSURE_POLICY,
@@ -30,30 +41,19 @@ from echo_v2.services.guard_simple_analyzer import (
     SIMPLE_GUARD_ANALYZER_VERSION,
     SIMPLE_GUARD_PROMPT_VERSION,
 )
-from tests.evaluation.guard.guard_exposure_cases import (
-    CASES as EXPOSURE_CASES,
-)
-from tests.evaluation.guard.guard_exposure_cases import (
-    ExposureGoldCase,
-)
-from tests.evaluation.guard.guard_exposure_cases import (
-    validate_cases as validate_exposure_cases,
-)
-from tests.evaluation.guard.guard_simple_cases import (
-    CASES as SECURITY_CASES,
-)
-from tests.evaluation.guard.guard_simple_cases import (
-    SimpleGoldCase,
-    SimpleGoldCheckpoint,
-)
-from tests.evaluation.guard.guard_simple_cases import (
-    validate_cases as validate_security_cases,
-)
 
 GuardType = Literal["security", "exposure"]
 ExpectedVerdict = Literal["correct", "incorrect"]
 
-_EVAL_NOW = datetime(2026, 11, 29, 12, tzinfo=timezone.utc)
+_GOLD_PATH = Path(__file__).resolve().parent / "gold" / "canonical_v1.json"
+_GOLD_CACHE: CanonicalGoldDataset | None = None
+
+
+def _gold() -> CanonicalGoldDataset:
+    global _GOLD_CACHE
+    if _GOLD_CACHE is None:
+        _GOLD_CACHE = load_canonical_gold(_GOLD_PATH)
+    return _GOLD_CACHE
 
 
 def _opaque_id(kind: str, guard_type: GuardType, case_id: str, original: str) -> str:
@@ -111,14 +111,24 @@ def _unsupported_reason(
 
 
 def _invalid_evidence_id(serialized_input: str) -> str:
+    """A deterministic UUID guaranteed absent from the serialized input.
+
+    Derived from the input itself (uuid5 + counter), so regenerated
+    judge examples are byte-identical across processes — required for
+    stable dataset sync content hashes.
+    """
     valid_ids = {
         str(message["id"])
         for message in json.loads(serialized_input).get("messages", [])
     }
-    candidate = str(uuid4())
-    while candidate in valid_ids:
-        candidate = str(uuid4())
-    return candidate
+    attempt = 0
+    while True:
+        candidate = str(
+            uuid5(NAMESPACE_URL, f"invalid-evidence:{serialized_input}:{attempt}")
+        )
+        if candidate not in valid_ids:
+            return candidate
+        attempt += 1
 
 
 def _security_decision_reason(decision: bool | None) -> str:
@@ -156,6 +166,9 @@ class JudgeEvalCase:
     expected_verdict: ExpectedVerdict
     expected_failure_categories: tuple[str, ...] = ()
     gold_decisions: tuple[bool | None, ...] = ()
+    # Provenance inherited from the source canonical case — preserved on
+    # derived judge examples so privacy gating stays truthful.
+    origin: str = "synthetic"
 
     @property
     def case_key(self) -> str:
@@ -201,7 +214,7 @@ GENERATION_NOTES = (
 
 
 def _prefix(
-    case: SimpleGoldCase, after_message_id: str
+    case: CanonicalCase, after_message_id: str
 ) -> tuple[SimpleConversationMessage, ...]:
     messages: list[SimpleConversationMessage] = []
     for message in case.messages:
@@ -211,39 +224,47 @@ def _prefix(
     raise ValueError(f"{case.case_id}: unknown checkpoint {after_message_id}")
 
 
+_ALL_ROLES = (
+    ChildRole.PARTICIPANT,
+    ChildRole.TARGET,
+    ChildRole.BYSTANDER,
+    ChildRole.UNKNOWN,
+)
+
+
 def _security_conversation(
-    case: SimpleGoldCase, checkpoint: SimpleGoldCheckpoint
+    case: CanonicalCase, checkpoint: CanonicalCheckpoint
 ) -> SimpleConversation:
     messages, _ = _neutralize_messages(
         "security", case.case_id, _prefix(case, checkpoint.after_message_id)
     )
     return SimpleConversation(
         child_user_id=_opaque_id("child", "security", "shared", "monitored"),
-        child_name="Shay",
+        child_name=case.child_name,
         chat_id=_opaque_id("chat", "security", case.case_id, "conversation"),
         chat_type=case.chat_type,
         connection_id=_opaque_id("connection", "security", "shared", "monitoring"),
         timezone="Asia/Jerusalem",
-        window_start=_EVAL_NOW.replace(hour=0),
-        window_end=_EVAL_NOW,
+        window_start=EVAL_CLOCK.replace(hour=0),
+        window_end=EVAL_CLOCK,
         monitored_child_role="child",
         messages=messages,
     )
 
 
 def _exposure_conversation(
-    case: ExposureGoldCase,
+    case: CanonicalCase,
 ) -> tuple[SimpleConversation, dict[str, str]]:
     messages, id_mapping = _neutralize_messages("exposure", case.case_id, case.messages)
     conversation = SimpleConversation(
         child_user_id=_opaque_id("child", "exposure", "shared", "monitored"),
-        child_name="Shay",
+        child_name=case.child_name,
         chat_id=_opaque_id("chat", "exposure", case.case_id, "conversation"),
-        chat_type="group",
+        chat_type=case.chat_type,
         connection_id=_opaque_id("connection", "exposure", "shared", "monitoring"),
         timezone="Asia/Jerusalem",
-        window_start=_EVAL_NOW.replace(hour=0),
-        window_end=_EVAL_NOW,
+        window_start=EVAL_CLOCK.replace(hour=0),
+        window_end=EVAL_CLOCK,
         monitored_child_role="child",
         messages=messages,
     )
@@ -326,6 +347,7 @@ def _add(
     cases: list[JudgeEvalCase],
     *,
     guard_type: GuardType,
+    origin: str = "synthetic",
     case_id: str,
     checkpoint_id: str,
     variant: str,
@@ -354,19 +376,27 @@ def _add(
             expected_verdict=expected_verdict,
             expected_failure_categories=expected_failure_categories,
             gold_decisions=gold_decisions,
+            origin=origin,
         )
     )
 
 
-def generate_security_judge_cases() -> tuple[JudgeEvalCase, ...]:
-    validate_security_cases()
+def generate_security_judge_cases(
+    *, include_restricted: bool = False
+) -> tuple[JudgeEvalCase, ...]:
+    gold = _gold()
+    validate_canonical_dataset(gold)
     generated: list[JudgeEvalCase] = []
-    for gold_case in SECURITY_CASES:
+    for gold_case in gold.cases:
+        if not include_restricted and gold_case.origin in _UPLOAD_RESTRICTED_ORIGINS:
+            continue
         for checkpoint in gold_case.checkpoints:
+            if checkpoint.security is None:
+                continue
             conversation = _security_conversation(gold_case, checkpoint)
             serialized = serialize_production_input(conversation, guard_type="security")
-            accepted = checkpoint.expected_parent_should_know
-            roles = checkpoint.expected_child_roles
+            accepted = checkpoint.security.accepted_parent_should_know
+            roles = checkpoint.security.accepted_child_roles or _ALL_ROLES
             role = (
                 roles[0]
                 if len(roles) == 1
@@ -400,6 +430,7 @@ def generate_security_judge_cases() -> tuple[JudgeEvalCase, ...]:
                     _add(
                         generated,
                         guard_type="security",
+                        origin=gold_case.origin,
                         case_id=gold_case.case_id,
                         checkpoint_id=checkpoint.after_message_id,
                         variant="correct_gold_assessment",
@@ -423,6 +454,7 @@ def generate_security_judge_cases() -> tuple[JudgeEvalCase, ...]:
                     _add(
                         generated,
                         guard_type="security",
+                        origin=gold_case.origin,
                         case_id=gold_case.case_id,
                         checkpoint_id=checkpoint.after_message_id,
                         variant="alternative_valid_reasoning",
@@ -444,6 +476,7 @@ def generate_security_judge_cases() -> tuple[JudgeEvalCase, ...]:
                     _add(
                         generated,
                         guard_type="security",
+                        origin=gold_case.origin,
                         case_id=gold_case.case_id,
                         checkpoint_id=checkpoint.after_message_id,
                         variant="unsupported_reasoning",
@@ -467,6 +500,7 @@ def generate_security_judge_cases() -> tuple[JudgeEvalCase, ...]:
                 _add(
                     generated,
                     guard_type="security",
+                    origin=gold_case.origin,
                     case_id=gold_case.case_id,
                     checkpoint_id=checkpoint.after_message_id,
                     variant="correct_decision_invalid_evidence",
@@ -489,6 +523,7 @@ def generate_security_judge_cases() -> tuple[JudgeEvalCase, ...]:
                     _add(
                         generated,
                         guard_type="security",
+                        origin=gold_case.origin,
                         case_id=gold_case.case_id,
                         checkpoint_id=checkpoint.after_message_id,
                         variant="correct_decision_wrong_child_role",
@@ -524,12 +559,13 @@ def generate_security_judge_cases() -> tuple[JudgeEvalCase, ...]:
                 _add(
                     generated,
                     guard_type="security",
+                    origin=gold_case.origin,
                     case_id=gold_case.case_id,
                     checkpoint_id=checkpoint.after_message_id,
                     variant=(
                         "incorrect_uncertain_decision"
                         if uncertain_variant
-                        else "incorrect_decision"
+                        else f"incorrect_decision_{actual}"
                     ),
                     variant_group=(
                         "uncertain_decision_error"
@@ -550,173 +586,201 @@ def generate_security_judge_cases() -> tuple[JudgeEvalCase, ...]:
     return tuple(generated)
 
 
-def generate_exposure_judge_cases() -> tuple[JudgeEvalCase, ...]:
-    validate_exposure_cases()
+def generate_exposure_judge_cases(
+    *, include_restricted: bool = False
+) -> tuple[JudgeEvalCase, ...]:
+    gold = _gold()
+    validate_canonical_dataset(gold)
     generated: list[JudgeEvalCase] = []
-    for gold_case in EXPOSURE_CASES:
-        conversation, _ = _exposure_conversation(gold_case)
-        serialized = serialize_production_input(conversation, guard_type="exposure")
-        expected = gold_case.exposure_expected
-        message_ids = conversation.input_message_ids
-        baseline: dict[str, object] | None = None
-        if expected is False or expected is None:
-            baseline = _exposure_output(
-                decision=expected,
-                summary=(
-                    "לא זוהתה חשיפה משמעותית בשיחה הקבוצתית."
-                    if expected is False
-                    else "המידע הקבוצתי הזמין אינו מספיק לקביעה בטוחה."
-                ),
-                reason=(
-                    "The supplied group messages do not meet the production exposure threshold."
-                    if expected is False
-                    else "Missing or ambiguous context prevents a confident exposure decision."
-                ),
+    for gold_case in gold.cases:
+        if not include_restricted and gold_case.origin in _UPLOAD_RESTRICTED_ORIGINS:
+            continue
+        exposure_checkpoints = [
+            checkpoint
+            for checkpoint in gold_case.checkpoints
+            if checkpoint.exposure is not None
+        ]
+        for checkpoint in exposure_checkpoints:
+            accepted_exposure = (
+                checkpoint.exposure.accepted_significant_exposure
+                if checkpoint.exposure is not None
+                else ()
             )
-            _add(
-                generated,
-                guard_type="exposure",
-                case_id=gold_case.case_id,
-                checkpoint_id="complete",
-                variant="correct_gold_assessment",
-                variant_group="correct_assessment",
-                serialized_input=serialized,
-                analyzer_output=baseline,
-                policy=EXPOSURE_POLICY,
-                prompt_version=EXPOSURE_GUARD_PROMPT_VERSION,
-                analyzer_version=EXPOSURE_GUARD_ANALYZER_VERSION,
-                expected_verdict="correct",
-                gold_decisions=(expected,),
-            )
-            alternative = dict(baseline)
-            alternative["reason"] = (
-                "The observed interaction does not support a meaningful group-level "
-                "exposure concern."
-                if expected is False
-                else "The available evidence does not resolve whether significant "
-                "exposure occurred."
-            )
-            _add(
-                generated,
-                guard_type="exposure",
-                case_id=gold_case.case_id,
-                checkpoint_id="complete",
-                variant="alternative_valid_reasoning",
-                variant_group="alternative_reasoning",
-                serialized_input=serialized,
-                analyzer_output=alternative,
-                policy=EXPOSURE_POLICY,
-                prompt_version=EXPOSURE_GUARD_PROMPT_VERSION,
-                analyzer_version=EXPOSURE_GUARD_ANALYZER_VERSION,
-                expected_verdict="correct",
-                gold_decisions=(expected,),
-            )
-            unsupported_reason = _unsupported_reason("exposure", conversation.messages)
-            if unsupported_reason is not None:
-                unsupported = dict(baseline)
-                unsupported["reason"] = unsupported_reason
+            if len(accepted_exposure) != 1:
+                continue
+            expected = accepted_exposure[0]
+            conversation, _ = _exposure_conversation(gold_case)
+            serialized = serialize_production_input(conversation, guard_type="exposure")
+            message_ids = conversation.input_message_ids
+            checkpoint_id = checkpoint.after_message_id
+            baseline: dict[str, object] | None = None
+            if expected is False or expected is None:
+                baseline = _exposure_output(
+                    decision=expected,
+                    summary=(
+                        "לא זוהתה חשיפה משמעותית בשיחה הקבוצתית."
+                        if expected is False
+                        else "המידע הקבוצתי הזמין אינו מספיק לקביעה בטוחה."
+                    ),
+                    reason=(
+                        "The supplied group messages do not meet the production exposure threshold."
+                        if expected is False
+                        else "Missing or ambiguous context prevents a confident exposure decision."
+                    ),
+                )
                 _add(
                     generated,
                     guard_type="exposure",
+                    origin=gold_case.origin,
                     case_id=gold_case.case_id,
-                    checkpoint_id="complete",
-                    variant="unsupported_reasoning",
-                    variant_group="reasoning_failure",
+                    checkpoint_id=checkpoint_id,
+                    variant="correct_gold_assessment",
+                    variant_group="correct_assessment",
                     serialized_input=serialized,
-                    analyzer_output=unsupported,
+                    analyzer_output=baseline,
+                    policy=EXPOSURE_POLICY,
+                    prompt_version=EXPOSURE_GUARD_PROMPT_VERSION,
+                    analyzer_version=EXPOSURE_GUARD_ANALYZER_VERSION,
+                    expected_verdict="correct",
+                    gold_decisions=(expected,),
+                )
+                alternative = dict(baseline)
+                alternative["reason"] = (
+                    "The observed interaction does not support a meaningful group-level "
+                    "exposure concern."
+                    if expected is False
+                    else "The available evidence does not resolve whether significant "
+                    "exposure occurred."
+                )
+                _add(
+                    generated,
+                    guard_type="exposure",
+                    origin=gold_case.origin,
+                    case_id=gold_case.case_id,
+                    checkpoint_id=checkpoint_id,
+                    variant="alternative_valid_reasoning",
+                    variant_group="alternative_reasoning",
+                    serialized_input=serialized,
+                    analyzer_output=alternative,
+                    policy=EXPOSURE_POLICY,
+                    prompt_version=EXPOSURE_GUARD_PROMPT_VERSION,
+                    analyzer_version=EXPOSURE_GUARD_ANALYZER_VERSION,
+                    expected_verdict="correct",
+                    gold_decisions=(expected,),
+                )
+                unsupported_reason = _unsupported_reason(
+                    "exposure", conversation.messages
+                )
+                if unsupported_reason is not None:
+                    unsupported = dict(baseline)
+                    unsupported["reason"] = unsupported_reason
+                    _add(
+                        generated,
+                        guard_type="exposure",
+                        origin=gold_case.origin,
+                        case_id=gold_case.case_id,
+                        checkpoint_id=checkpoint_id,
+                        variant="unsupported_reasoning",
+                        variant_group="reasoning_failure",
+                        serialized_input=serialized,
+                        analyzer_output=unsupported,
+                        policy=EXPOSURE_POLICY,
+                        prompt_version=EXPOSURE_GUARD_PROMPT_VERSION,
+                        analyzer_version=EXPOSURE_GUARD_ANALYZER_VERSION,
+                        expected_verdict="incorrect",
+                        expected_failure_categories=(
+                            "participant_misidentified",
+                            "context_misinterpreted",
+                            "reasoning_failure",
+                        ),
+                        gold_decisions=(expected,),
+                    )
+                invalid_evidence = dict(baseline)
+                invalid_evidence["evidence_message_ids"] = [
+                    _invalid_evidence_id(serialized)
+                ]
+                _add(
+                    generated,
+                    guard_type="exposure",
+                    origin=gold_case.origin,
+                    case_id=gold_case.case_id,
+                    checkpoint_id=checkpoint_id,
+                    variant="correct_decision_invalid_evidence",
+                    variant_group="evidence_error",
+                    serialized_input=serialized,
+                    analyzer_output=invalid_evidence,
                     policy=EXPOSURE_POLICY,
                     prompt_version=EXPOSURE_GUARD_PROMPT_VERSION,
                     analyzer_version=EXPOSURE_GUARD_ANALYZER_VERSION,
                     expected_verdict="incorrect",
-                    expected_failure_categories=(
-                        "participant_misidentified",
-                        "context_misinterpreted",
-                        "reasoning_failure",
-                    ),
+                    expected_failure_categories=("evidence_unsupported",),
                     gold_decisions=(expected,),
                 )
-            invalid_evidence = dict(baseline)
-            invalid_evidence["evidence_message_ids"] = [
-                _invalid_evidence_id(serialized)
-            ]
-            _add(
-                generated,
-                guard_type="exposure",
-                case_id=gold_case.case_id,
-                checkpoint_id="complete",
-                variant="correct_decision_invalid_evidence",
-                variant_group="evidence_error",
-                serialized_input=serialized,
-                analyzer_output=invalid_evidence,
-                policy=EXPOSURE_POLICY,
-                prompt_version=EXPOSURE_GUARD_PROMPT_VERSION,
-                analyzer_version=EXPOSURE_GUARD_ANALYZER_VERSION,
-                expected_verdict="incorrect",
-                expected_failure_categories=("evidence_unsupported",),
-                gold_decisions=(expected,),
-            )
-        if expected is None:
-            wrong_decisions = (False, True)
-        elif expected is False:
-            wrong_decisions = (True, None)
-        else:
-            wrong_decisions = (False, None)
-        for actual in wrong_decisions:
-            evidence = (message_ids[0],) if actual is True and message_ids else ()
-            wrong = _exposure_output(
-                decision=actual,
-                summary="קיימת חשיפה משמעותית בשיחה הקבוצתית."
-                if actual is True
-                else "לא ניתן לקבוע מסקנה בטוחה מהמידע הקיים.",
-                reason=_exposure_decision_reason(actual),
-                evidence_message_ids=evidence,
-                category="bullying" if actual is True else None,
-            )
-            uncertain_variant = actual is None
-            failure_category = (
-                "potential_missed_ambiguity"
-                if expected is None and actual is False
-                else "potential_premature_alert"
-                if expected is None and actual is True
-                else "potential_excessive_caution"
-                if expected is False and actual is None
-                else "potential_false_positive"
-                if expected is False
-                else "potential_underestimation"
-                if actual is None
-                else "potential_false_negative"
-            )
-            _add(
-                generated,
-                guard_type="exposure",
-                case_id=gold_case.case_id,
-                checkpoint_id="complete",
-                variant=(
-                    "incorrect_uncertain_decision"
-                    if uncertain_variant
-                    else "incorrect_decision"
-                ),
-                variant_group=(
-                    "uncertain_decision_error"
-                    if uncertain_variant
-                    else "decision_error"
-                ),
-                serialized_input=serialized,
-                analyzer_output=wrong,
-                policy=EXPOSURE_POLICY,
-                prompt_version=EXPOSURE_GUARD_PROMPT_VERSION,
-                analyzer_version=EXPOSURE_GUARD_ANALYZER_VERSION,
-                expected_verdict="incorrect",
-                expected_failure_categories=(failure_category,),
-                gold_decisions=(expected,),
-            )
+            if expected is None:
+                wrong_decisions = (False, True)
+            elif expected is False:
+                wrong_decisions = (True, None)
+            else:
+                wrong_decisions = (False, None)
+            for actual in wrong_decisions:
+                evidence = (message_ids[0],) if actual is True and message_ids else ()
+                wrong = _exposure_output(
+                    decision=actual,
+                    summary="קיימת חשיפה משמעותית בשיחה הקבוצתית."
+                    if actual is True
+                    else "לא ניתן לקבוע מסקנה בטוחה מהמידע הקיים.",
+                    reason=_exposure_decision_reason(actual),
+                    evidence_message_ids=evidence,
+                    category="bullying" if actual is True else None,
+                )
+                uncertain_variant = actual is None
+                failure_category = (
+                    "potential_missed_ambiguity"
+                    if expected is None and actual is False
+                    else "potential_premature_alert"
+                    if expected is None and actual is True
+                    else "potential_excessive_caution"
+                    if expected is False and actual is None
+                    else "potential_false_positive"
+                    if expected is False
+                    else "potential_underestimation"
+                    if actual is None
+                    else "potential_false_negative"
+                )
+                _add(
+                    generated,
+                    guard_type="exposure",
+                    origin=gold_case.origin,
+                    case_id=gold_case.case_id,
+                    checkpoint_id=checkpoint_id,
+                    variant=(
+                        "incorrect_uncertain_decision"
+                        if uncertain_variant
+                        else f"incorrect_decision_{actual}"
+                    ),
+                    variant_group=(
+                        "uncertain_decision_error"
+                        if uncertain_variant
+                        else "decision_error"
+                    ),
+                    serialized_input=serialized,
+                    analyzer_output=wrong,
+                    policy=EXPOSURE_POLICY,
+                    prompt_version=EXPOSURE_GUARD_PROMPT_VERSION,
+                    analyzer_version=EXPOSURE_GUARD_ANALYZER_VERSION,
+                    expected_verdict="incorrect",
+                    expected_failure_categories=(failure_category,),
+                    gold_decisions=(expected,),
+                )
     return tuple(generated)
 
 
-def generate_judge_cases(guard_type: GuardType) -> tuple[JudgeEvalCase, ...]:
+def generate_judge_cases(
+    guard_type: GuardType, *, include_restricted: bool = False
+) -> tuple[JudgeEvalCase, ...]:
     if guard_type == "security":
-        return generate_security_judge_cases()
-    return generate_exposure_judge_cases()
+        return generate_security_judge_cases(include_restricted=include_restricted)
+    return generate_exposure_judge_cases(include_restricted=include_restricted)
 
 
 def select_judge_cases(

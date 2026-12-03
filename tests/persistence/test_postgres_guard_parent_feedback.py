@@ -303,7 +303,13 @@ async def test_retention_cleanup_purges_events_and_effective_rows(
         inbound_message_id="wamid.OLD",
         provider_timestamp=NOW - timedelta(days=30),
     )
-    deleted = await repo.delete_expired(cutoff=NOW + timedelta(days=1), limit=100)
+    # delete_expired compares against persisted_at/updated_at, which the
+    # database stamps with its own clock — derive the cutoff from the
+    # actual rows so the test never depends on wall-clock time.
+    events = await repo.list_events(action_id)
+    assert events
+    cutoff = max(event.persisted_at for event in events) + timedelta(days=1)
+    deleted = await repo.delete_expired(cutoff=cutoff, limit=100)
     assert deleted >= 2  # one event + one effective row
     assert (
         await repo.get(notification_action_id=action_id, guardian_user_id=guardian)
@@ -322,7 +328,7 @@ async def test_retention_cleanup_purges_events_and_effective_rows(
             inbound_message_id=f"wamid.OLD{i}",
             provider_timestamp=NOW,
         )
-    assert await repo.delete_expired(cutoff=NOW + timedelta(days=1), limit=2) == 2
+    assert await repo.delete_expired(cutoff=cutoff, limit=2) == 2
 
 
 async def test_account_deletion_cascades(session_factory, clean_db) -> None:

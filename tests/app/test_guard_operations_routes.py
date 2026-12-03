@@ -805,3 +805,234 @@ def test_admin_page_has_no_sensitive_fields() -> None:
         "last_qr_image",
     ):
         assert forbidden not in lowered
+
+
+class _MissingDataService(FakeOperationsService):
+    """Telemetry service where activity and analysis lookups find nothing."""
+
+    async def list_activity(self, **kwargs):
+        return None
+
+    async def get_analysis(self, **kwargs):
+        return None
+
+    async def get_context(self, **kwargs):
+        return None
+
+
+async def test_admin_snapshot_omits_health_when_rules_not_configured() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    app = FastAPI()
+    app.include_router(
+        build_guard_operations_router(
+            service=FakeOperationsService(),
+            token_service=tokens,
+            admin_user_ids={"admin"},
+            ops_center_service=FakeOpsSnapshot(),
+            ops_health_rules=None,
+        )
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="https://test"
+    ) as client:
+        response = await client.get(
+            "/api/debug/guard/admin", cookies={"wls": admin_session}
+        )
+
+    assert response.status_code == 200
+    assert "health" not in response.json()
+
+
+async def test_judge_evaluation_routes_report_missing_judges_service() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    evaluation_id = "00000000-0000-0000-0000-000000000001"
+    async with _client(
+        FakeOperationsService(), tokens, {"admin"}, FakeOpsSnapshot()
+    ) as client:
+        evaluations = await client.get(
+            "/api/debug/guard/admin/judge-evaluations", cookies={"wls": admin_session}
+        )
+        detail = await client.get(
+            f"/api/debug/guard/admin/judge-evaluations/{evaluation_id}",
+            cookies={"wls": admin_session},
+        )
+        review = await client.post(
+            f"/api/debug/guard/admin/judge-evaluations/{evaluation_id}/review",
+            json={"verdict": "judge_correct"},
+            cookies={"wls": admin_session},
+        )
+
+    assert evaluations.status_code == 503
+    assert detail.status_code == 503
+    assert review.status_code == 503
+
+
+async def test_admin_errors_report_missing_error_view() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    async with _client(
+        FakeOperationsService(), tokens, {"admin"}, FakeOpsSnapshot()
+    ) as client:
+        response = await client.get(
+            "/api/debug/guard/admin/errors", cookies={"wls": admin_session}
+        )
+
+    assert response.status_code == 503
+
+
+async def test_judge_routes_reject_invalid_filters() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    judges = FakeGuardJudgesService()
+    async with _client(
+        FakeOperationsService(), tokens, {"admin"}, FakeOpsSnapshot(), judges=judges
+    ) as client:
+        bad_judges_guard_type = await client.get(
+            "/api/debug/guard/admin/judges?guard_type=weird",
+            cookies={"wls": admin_session},
+        )
+        bad_judges_verdict = await client.get(
+            "/api/debug/guard/admin/judges?verdict=weird",
+            cookies={"wls": admin_session},
+        )
+        bad_period = await client.get(
+            "/api/debug/guard/admin/judge-evaluations?period=15m",
+            cookies={"wls": admin_session},
+        )
+        bad_guard_type = await client.get(
+            "/api/debug/guard/admin/judge-evaluations?guard_type=weird",
+            cookies={"wls": admin_session},
+        )
+        bad_verdict = await client.get(
+            "/api/debug/guard/admin/judge-evaluations?verdict=weird",
+            cookies={"wls": admin_session},
+        )
+        bad_category = await client.get(
+            "/api/debug/guard/admin/judge-evaluations?potential_category=weird",
+            cookies={"wls": admin_session},
+        )
+        bad_cursor = await client.get(
+            "/api/debug/guard/admin/judge-evaluations"
+            "?before_created_at=2026-11-01T00:00:00Z",
+            cookies={"wls": admin_session},
+        )
+
+    assert bad_judges_guard_type.status_code == 422
+    assert bad_judges_verdict.status_code == 422
+    assert bad_period.status_code == 422
+    assert bad_guard_type.status_code == 422
+    assert bad_verdict.status_code == 422
+    assert bad_category.status_code == 422
+    assert bad_cursor.status_code == 422
+    assert judges.calls == []
+
+
+async def test_judge_human_review_returns_404_for_expired_evaluation() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    judges = FakeGuardJudgesService()
+    judges.payload["deleted"] = True
+    evaluation_id = "00000000-0000-0000-0000-000000000001"
+    async with _client(
+        FakeOperationsService(), tokens, {"admin"}, FakeOpsSnapshot(), judges=judges
+    ) as client:
+        response = await client.post(
+            f"/api/debug/guard/admin/judge-evaluations/{evaluation_id}/review",
+            json={"verdict": "judge_correct"},
+            cookies={"wls": admin_session},
+        )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == (
+        "evaluation snapshot unavailable (expired or deleted)"
+    )
+
+
+async def test_ai_execution_history_rejects_invalid_period_status_and_cursor() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    ops = FakeOpsSnapshot()
+    async with _client(FakeOperationsService(), tokens, {"admin"}, ops) as client:
+        bad_period = await client.get(
+            "/api/debug/guard/admin/ai-executions?period=bogus",
+            cookies={"wls": admin_session},
+        )
+        bad_status = await client.get(
+            "/api/debug/guard/admin/ai-executions?status=weird",
+            cookies={"wls": admin_session},
+        )
+        bad_cursor = await client.get(
+            "/api/debug/guard/admin/ai-executions"
+            "?before_created_at=2026-11-01T00:00:00Z",
+            cookies={"wls": admin_session},
+        )
+
+    assert bad_period.status_code == 422
+    assert bad_status.status_code == 422
+    assert bad_cursor.status_code == 422
+    assert ops.calls == []
+
+
+async def test_operations_routes_reject_unknown_session_and_missing_analysis() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    session_id, _ = await tokens.issue(user_id="guardian")
+    service = _MissingDataService()
+    async with _client(service, tokens) as client:
+        expired_session = await client.get(
+            "/api/debug/guard/operations", cookies={"wls": "expired"}
+        )
+        expired_list = await client.get(
+            "/api/debug/guard/operations", cookies={"wls": session_id}
+        )
+        context_without_cookie = await client.get(
+            "/api/debug/guard/operations/assessment-1/context"
+        )
+        detail_without_cookie = await client.get(
+            "/api/debug/guard/operations/assessment-1"
+        )
+        missing_context = await client.get(
+            "/api/debug/guard/operations/assessment-1/context",
+            cookies={"wls": session_id},
+        )
+        missing_detail = await client.get(
+            "/api/debug/guard/operations/assessment-1",
+            cookies={"wls": session_id},
+        )
+
+    assert expired_session.status_code == 401
+    assert expired_session.json()["detail"] == "session expired"
+    assert expired_list.status_code == 401
+    assert expired_list.json()["detail"] == "session expired"
+    assert context_without_cookie.status_code == 401
+    assert context_without_cookie.json()["detail"] == "no session"
+    assert detail_without_cookie.status_code == 401
+    assert detail_without_cookie.json()["detail"] == "no session"
+    assert missing_context.status_code == 404
+    assert missing_context.json()["detail"] == "analysis not found"
+    assert missing_detail.status_code == 404
+    assert missing_detail.json()["detail"] == "analysis not found"
+
+
+async def test_operations_route_forwards_analyzer_filter() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    session_id, _ = await tokens.issue(user_id="guardian")
+    service = FakeOperationsService()
+    async with _client(service, tokens) as client:
+        response = await client.get(
+            "/api/debug/guard/operations",
+            params={"analyzer": "security"},
+            cookies={"wls": session_id},
+        )
+
+    assert response.status_code == 200
+    assert service.calls[0]["analyzer"] == "security"

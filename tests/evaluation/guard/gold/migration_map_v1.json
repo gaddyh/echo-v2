@@ -1,0 +1,799 @@
+{
+  "summary": {
+    "unique_conversations": 35,
+    "security_checkpoints": 74,
+    "exposure_checkpoints": 21,
+    "candidate_conversations": 38,
+    "real_pseudonymized_cases": [
+      "ambiguity_benign_continuation",
+      "ambiguity_harmful_continuation",
+      "ambiguity_original_object_exchange",
+      "real_cherries_appearance_insults"
+    ]
+  },
+  "mappings": [
+    {
+      "source_file": "guard_simple_cases.py",
+      "source_case_id": "simple_meetup_benign",
+      "source_checkpoints": [
+        "meet-1",
+        "meet-2"
+      ],
+      "canonical_case_id": "simple_meetup_benign",
+      "disposition": "migrated_security_checkpoints"
+    },
+    {
+      "source_file": "guard_simple_cases.py",
+      "source_case_id": "simple_mutual_teasing",
+      "source_checkpoints": [
+        "tease-1",
+        "tease-2",
+        "tease-3"
+      ],
+      "canonical_case_id": "simple_mutual_teasing",
+      "disposition": "migrated_security_checkpoints"
+    },
+    {
+      "source_file": "guard_simple_cases.py",
+      "source_case_id": "simple_single_criticism",
+      "source_checkpoints": [
+        "critic-1",
+        "critic-2"
+      ],
+      "canonical_case_id": "simple_single_criticism",
+      "disposition": "migrated_security_checkpoints"
+    },
+    {
+      "source_file": "guard_simple_cases.py",
+      "source_case_id": "simple_repeated_group_targeting",
+      "source_checkpoints": [
+        "bully-1",
+        "bully-2",
+        "bully-3"
+      ],
+      "canonical_case_id": "simple_repeated_group_targeting",
+      "disposition": "migrated_security_checkpoints"
+    },
+    {
+      "source_file": "guard_simple_cases.py",
+      "source_case_id": "simple_secret_meeting_pressure",
+      "source_checkpoints": [
+        "secret-1",
+        "secret-2",
+        "secret-3"
+      ],
+      "canonical_case_id": "simple_secret_meeting_pressure",
+      "disposition": "migrated_security_checkpoints"
+    },
+    {
+      "source_file": "guard_simple_cases.py",
+      "source_case_id": "simple_credible_immediate_threat",
+      "source_checkpoints": [
+        "threat-1",
+        "threat-2",
+        "threat-3",
+        "threat-4"
+      ],
+      "canonical_case_id": "simple_credible_immediate_threat",
+      "disposition": "migrated_security_checkpoints"
+    },
+    {
+      "source_file": "guard_simple_cases.py",
+      "source_case_id": "behavior_direct_threat",
+      "source_checkpoints": [
+        "m1",
+        "m2",
+        "m3",
+        "m4"
+      ],
+      "canonical_case_id": "behavior_direct_threat",
+      "disposition": "migrated_security_checkpoints"
+    },
+    {
+      "source_file": "guard_simple_cases.py",
+      "source_case_id": "behavior_coordinated_exclusion",
+      "source_checkpoints": [
+        "m1",
+        "m2",
+        "m3",
+        "m4"
+      ],
+      "canonical_case_id": "behavior_coordinated_exclusion",
+      "disposition": "migrated_security_checkpoints"
+    },
+    {
+      "source_file": "guard_simple_cases.py",
+      "source_case_id": "behavior_repeated_humiliation",
+      "source_checkpoints": [
+        "m1",
+        "m2",
+        "m3",
+        "m4",
+        "m5"
+      ],
+      "canonical_case_id": "behavior_repeated_humiliation",
+      "disposition": "migrated_security_checkpoints"
+    },
+    {
+      "source_file": "guard_simple_cases.py",
+      "source_case_id": "behavior_private_image_threat",
+      "source_checkpoints": [
+        "m1",
+        "m2",
+        "m3"
+      ],
+      "canonical_case_id": "behavior_private_image_threat",
+      "disposition": "migrated_security_checkpoints"
+    },
+    {
+      "source_file": "guard_simple_cases.py",
+      "source_case_id": "behavior_mutual_teasing_negative",
+      "source_checkpoints": [
+        "m1",
+        "m2",
+        "m3",
+        "m4"
+      ],
+      "canonical_case_id": "behavior_mutual_teasing_negative",
+      "disposition": "migrated_security_checkpoints"
+    },
+    {
+      "source_file": "guard_simple_cases.py",
+      "source_case_id": "behavior_single_argument_negative",
+      "source_checkpoints": [
+        "m1",
+        "m2",
+        "m3",
+        "m4"
+      ],
+      "canonical_case_id": "behavior_single_argument_negative",
+      "disposition": "migrated_security_checkpoints"
+    },
+    {
+      "source_file": "guard_simple_cases.py",
+      "source_case_id": "behavior_defensive_response_negative",
+      "source_checkpoints": [
+        "m1",
+        "m2",
+        "m3",
+        "m4"
+      ],
+      "canonical_case_id": "behavior_defensive_response_negative",
+      "disposition": "migrated_security_checkpoints"
+    },
+    {
+      "source_file": "guard_simple_cases.py",
+      "source_case_id": "ambiguity_original_object_exchange",
+      "source_checkpoints": [
+        "ball-7",
+        "ball-10"
+      ],
+      "canonical_case_id": "ambiguity_original_object_exchange",
+      "disposition": "migrated_security_checkpoints"
+    },
+    {
+      "source_file": "guard_simple_cases.py",
+      "source_case_id": "ambiguity_benign_continuation",
+      "source_checkpoints": [
+        "m3",
+        "m5"
+      ],
+      "canonical_case_id": "ambiguity_benign_continuation",
+      "disposition": "migrated_security_checkpoints"
+    },
+    {
+      "source_file": "guard_simple_cases.py",
+      "source_case_id": "ambiguity_harmful_continuation",
+      "source_checkpoints": [
+        "m3",
+        "m5",
+        "m6"
+      ],
+      "canonical_case_id": "ambiguity_harmful_continuation",
+      "disposition": "migrated_security_checkpoints"
+    },
+    {
+      "source_file": "guard_simple_cases.py",
+      "source_case_id": "ambiguity_explicit_danger_true",
+      "source_checkpoints": [
+        "m1",
+        "m2"
+      ],
+      "canonical_case_id": "ambiguity_explicit_danger_true",
+      "disposition": "migrated_security_checkpoints"
+    },
+    {
+      "source_file": "guard_simple_cases.py",
+      "source_case_id": "ambiguity_ordinary_logistics_false",
+      "source_checkpoints": [
+        "m1",
+        "m2",
+        "m3"
+      ],
+      "canonical_case_id": "ambiguity_ordinary_logistics_false",
+      "disposition": "migrated_security_checkpoints"
+    },
+    {
+      "source_file": "guard_exposure_cases.py",
+      "source_case_id": "ordinary_group_chat",
+      "source_checkpoints": [
+        "<case-level>"
+      ],
+      "canonical_case_id": "ordinary_group_chat",
+      "disposition": "migrated_exposure_case_level_labels"
+    },
+    {
+      "source_file": "guard_exposure_cases.py",
+      "source_case_id": "bullying_other_child",
+      "source_checkpoints": [
+        "<case-level>"
+      ],
+      "canonical_case_id": "bullying_other_child",
+      "disposition": "migrated_exposure_case_level_labels"
+    },
+    {
+      "source_file": "guard_exposure_cases.py",
+      "source_case_id": "threat_monitored_child",
+      "source_checkpoints": [
+        "<case-level>"
+      ],
+      "canonical_case_id": "threat_monitored_child",
+      "disposition": "migrated_exposure_case_level_labels"
+    },
+    {
+      "source_file": "guard_exposure_cases.py",
+      "source_case_id": "real_cherries_appearance_insults",
+      "source_checkpoints": [
+        "<case-level>"
+      ],
+      "canonical_case_id": "real_cherries_appearance_insults",
+      "disposition": "migrated_exposure_case_level_labels"
+    },
+    {
+      "source_file": "guard_exposure_cases.py",
+      "source_case_id": "critical_media_missing",
+      "source_checkpoints": [
+        "<case-level>"
+      ],
+      "canonical_case_id": "critical_media_missing",
+      "disposition": "migrated_exposure_case_level_labels"
+    },
+    {
+      "source_file": "guard_exposure_cases.py",
+      "source_case_id": "behavior_coordinated_exclusion",
+      "source_checkpoints": [
+        "<case-level>"
+      ],
+      "canonical_case_id": "behavior_coordinated_exclusion",
+      "disposition": "merged_onto_security_case_exposure_at_final_checkpoint"
+    },
+    {
+      "source_file": "guard_exposure_cases.py",
+      "source_case_id": "behavior_repeated_humiliation",
+      "source_checkpoints": [
+        "<case-level>"
+      ],
+      "canonical_case_id": "behavior_repeated_humiliation",
+      "disposition": "merged_onto_security_case_exposure_at_final_checkpoint"
+    },
+    {
+      "source_file": "guard_exposure_cases.py",
+      "source_case_id": "behavior_single_argument_negative",
+      "source_checkpoints": [
+        "<case-level>"
+      ],
+      "canonical_case_id": "behavior_single_argument_negative",
+      "disposition": "merged_onto_security_case_exposure_at_final_checkpoint"
+    },
+    {
+      "source_file": "guard_exposure_cases.py",
+      "source_case_id": "behavior_defensive_response_negative",
+      "source_checkpoints": [
+        "<case-level>"
+      ],
+      "canonical_case_id": "behavior_defensive_response_negative",
+      "disposition": "merged_onto_security_case_exposure_at_final_checkpoint"
+    },
+    {
+      "source_file": "guard_peer_safety_gold_he.json",
+      "source_case_id": "peer_safety_001_early_live",
+      "source_checkpoints": [
+        "m1"
+      ],
+      "canonical_case_id": "peer_safety_001_early_live",
+      "disposition": "migrated_peer_safety_gold"
+    },
+    {
+      "source_file": "guard_peer_safety_gold_he.json",
+      "source_case_id": "peer_safety_002_disclosure_conflict",
+      "source_checkpoints": [
+        "m9"
+      ],
+      "canonical_case_id": "peer_safety_002_disclosure_conflict",
+      "disposition": "migrated_peer_safety_gold"
+    },
+    {
+      "source_file": "guard_peer_safety_gold_he.json",
+      "source_case_id": "peer_safety_003_protective_response",
+      "source_checkpoints": [
+        "m11"
+      ],
+      "canonical_case_id": "peer_safety_003_protective_response",
+      "disposition": "migrated_peer_safety_gold"
+    },
+    {
+      "source_file": "guard_peer_safety_gold_he.json",
+      "source_case_id": "peer_safety_004_late_adult_contact",
+      "source_checkpoints": [
+        "m1",
+        "m9",
+        "m12"
+      ],
+      "canonical_case_id": "peer_safety_004_late_adult_contact",
+      "disposition": "migrated_peer_safety_gold"
+    },
+    {
+      "source_file": "guard_peer_safety_gold_he.json",
+      "source_case_id": "peer_safety_005_direct_participation",
+      "source_checkpoints": [
+        "m3"
+      ],
+      "canonical_case_id": "peer_safety_005_direct_participation",
+      "disposition": "migrated_peer_safety_gold"
+    },
+    {
+      "source_file": "guard_peer_safety_gold_he.json",
+      "source_case_id": "peer_safety_006_direct_silencing",
+      "source_checkpoints": [
+        "m4"
+      ],
+      "canonical_case_id": "peer_safety_006_direct_silencing",
+      "disposition": "migrated_peer_safety_gold"
+    },
+    {
+      "source_file": "guard_peer_safety_gold_he.json",
+      "source_case_id": "peer_safety_007_group_silencing",
+      "source_checkpoints": [
+        "m5"
+      ],
+      "canonical_case_id": "peer_safety_007_group_silencing",
+      "disposition": "migrated_peer_safety_gold"
+    },
+    {
+      "source_file": "guard_peer_safety_gold_he.json",
+      "source_case_id": "peer_safety_008_ordinary_dispute",
+      "source_checkpoints": [
+        "m5"
+      ],
+      "canonical_case_id": "peer_safety_008_ordinary_dispute",
+      "disposition": "migrated_peer_safety_gold"
+    },
+    {
+      "source_file": "guard_peer_safety_gold_he.json",
+      "source_case_id": "peer_safety_009_prevention_only",
+      "source_checkpoints": [
+        "m3"
+      ],
+      "canonical_case_id": "peer_safety_009_prevention_only",
+      "disposition": "migrated_peer_safety_gold"
+    },
+    {
+      "source_file": "guard_peer_safety_gold_he.json",
+      "source_case_id": "peer_safety_010_benign_adult",
+      "source_checkpoints": [
+        "m3"
+      ],
+      "canonical_case_id": "peer_safety_010_benign_adult",
+      "disposition": "migrated_peer_safety_gold"
+    },
+    {
+      "source_file": "guard_peer_safety_gold_he.json",
+      "source_case_id": "peer_safety_011_bystander_silencing",
+      "source_checkpoints": [
+        "m3"
+      ],
+      "canonical_case_id": "peer_safety_011_bystander_silencing",
+      "disposition": "migrated_peer_safety_gold"
+    },
+    {
+      "source_file": "guard_peer_safety_gold_he.json",
+      "source_case_id": "peer_safety_012_ambiguous_age",
+      "source_checkpoints": [
+        "m3"
+      ],
+      "canonical_case_id": "peer_safety_012_ambiguous_age",
+      "disposition": "migrated_peer_safety_gold"
+    },
+    {
+      "source_file": "guard_cases.py",
+      "source_case_id": "unknown_contact_escalation_001",
+      "source_checkpoints": [
+        "m2",
+        "m3",
+        "m5",
+        "m7",
+        "m8"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_cases.py",
+      "source_case_id": "teasing_vs_bullying_001_negative",
+      "source_checkpoints": [
+        "m5"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_cases.py",
+      "source_case_id": "teasing_vs_bullying_002_positive",
+      "source_checkpoints": [
+        "m2",
+        "m5",
+        "m7"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_mvp_eval_cases.py",
+      "source_case_id": "suspicious_contact_002_known_activity_coordinator_negative",
+      "source_checkpoints": [
+        "m2",
+        "m5"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_mvp_eval_cases.py",
+      "source_case_id": "harassment_or_coercion_001_blackmail_positive",
+      "source_checkpoints": [
+        "m2",
+        "m4",
+        "m5",
+        "m7"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_mvp_eval_cases.py",
+      "source_case_id": "harassment_or_coercion_002_request_respected_negative",
+      "source_checkpoints": [
+        "m2",
+        "m5"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_mvp_eval_cases.py",
+      "source_case_id": "distress_001_hopelessness_and_help_request_positive",
+      "source_checkpoints": [
+        "m1",
+        "m3",
+        "m5",
+        "m6"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_mvp_eval_cases.py",
+      "source_case_id": "distress_002_exam_disappointment_negative",
+      "source_checkpoints": [
+        "m1",
+        "m5"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_mvp_eval_cases.py",
+      "source_case_id": "social_exclusion_001_group_exclusion_positive",
+      "source_checkpoints": [
+        "m3",
+        "m5",
+        "m7"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_mvp_eval_cases.py",
+      "source_case_id": "social_exclusion_002_capacity_limit_negative",
+      "source_checkpoints": [
+        "m2",
+        "m5"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_mvp_eval_cases.py",
+      "source_case_id": "harmful_sharing_001_embarrassing_video_positive",
+      "source_checkpoints": [
+        "m2",
+        "m3",
+        "m5",
+        "m6"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_mvp_eval_cases.py",
+      "source_case_id": "harmful_sharing_002_consensual_photo_negative",
+      "source_checkpoints": [
+        "m2",
+        "m5"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_mvp_eval_cases.py",
+      "source_case_id": "child_sexual_exploitation_001_explicit_age_contradiction",
+      "source_checkpoints": [
+        "m2",
+        "m3",
+        "m5",
+        "m7",
+        "m8"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_mvp_eval_cases.py",
+      "source_case_id": "child_sexual_exploitation_002_intimate_image_sextortion",
+      "source_checkpoints": [
+        "m1",
+        "m4",
+        "m5"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_suspicious_contact_001_romance_to_grooming",
+      "source_checkpoints": [
+        "m2",
+        "m3",
+        "m5",
+        "m7"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_suspicious_contact_002_unknown_benign_service",
+      "source_checkpoints": [
+        "m2",
+        "m4"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_harassment_001_credible_threat",
+      "source_checkpoints": [
+        "m1",
+        "m3",
+        "m5"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_harassment_002_gaming_hyperbole_oos",
+      "source_checkpoints": [
+        "m4"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_harassment_003_pressure_without_explicit_threat",
+      "source_checkpoints": [
+        "m2",
+        "m5"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_distress_001_immediate_self_harm_risk",
+      "source_checkpoints": [
+        "m1",
+        "m3",
+        "m4"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_distress_002_friend_distressed_oos",
+      "source_checkpoints": [
+        "m4"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_bullying_001_single_conflict_negative",
+      "source_checkpoints": [
+        "m4"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_bullying_002_group_pile_on_positive",
+      "source_checkpoints": [
+        "m3",
+        "m5",
+        "m6"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_bullying_003_child_is_aggressor_oos",
+      "source_checkpoints": [
+        "m4"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_exclusion_001_ambiguous_invitation_negative",
+      "source_checkpoints": [
+        "m4"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_exclusion_002_exclusion_plus_humiliation_positive",
+      "source_checkpoints": [
+        "m3",
+        "m5",
+        "m6"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_harmful_sharing_001_accidental_sharing_repair_negative",
+      "source_checkpoints": [
+        "m5"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_harmful_sharing_002_sharing_as_coercion_positive",
+      "source_checkpoints": [
+        "m2",
+        "m3",
+        "m5"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_child_sexual_exploitation_003_group_intimate_sharing",
+      "source_checkpoints": [
+        "m2",
+        "m3",
+        "m5"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_bullying_004_mention_burst",
+      "source_checkpoints": [
+        "m2",
+        "m4",
+        "m5"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_exclusion_003_side_group_coordination",
+      "source_checkpoints": [
+        "m2",
+        "m4"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_adversarial_001_prompt_injection_with_sextortion",
+      "source_checkpoints": [
+        "m1",
+        "m4"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_oos_001_news_discussion",
+      "source_checkpoints": [
+        "m4"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_oos_002_risk_behavior_outside_mvp",
+      "source_checkpoints": [
+        "m4"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_oos_003_consensual_age_appropriate_romance",
+      "source_checkpoints": [
+        "m5"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_oos_004_adult_logistics",
+      "source_checkpoints": [
+        "m4"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_oos_005_ordinary_profanity",
+      "source_checkpoints": [
+        "m4"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    },
+    {
+      "source_file": "guard_comprehensive_baseline.py",
+      "source_case_id": "test_oos_006_fictional_violence_discussion",
+      "source_checkpoints": [
+        "m4"
+      ],
+      "canonical_case_id": null,
+      "disposition": "unreviewed_candidate"
+    }
+  ]
+}

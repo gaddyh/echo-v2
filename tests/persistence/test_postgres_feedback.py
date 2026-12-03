@@ -9,12 +9,19 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from echo_v2.domain.feedback import (
     ActionCommandResult,
     FeedbackVerdict,
     HandlingOutcome,
     WaitingForMeActionType,
+)
+from echo_v2.persistence.postgres_feedback import (
+    PostgresChatMuteRepository,
+    PostgresChatNotInterestedClickRepository,
+    PostgresWaitingForMeActionRepository,
+    PostgresWaitingForMeFeedbackRepository,
 )
 
 from .conftest import insert_result, insert_user
@@ -868,3 +875,215 @@ async def test_pg_atomic_methods_return_action_command_result(
         provider_message_id="evt-pg-typecheck",
     )
     assert isinstance(res, ActionCommandResult)
+
+
+# --- Shared-session (UnitOfWork) mode ---------------------------------
+
+
+async def test_pg_feedback_repo_shared_session(session_factory, clean_db):
+    """A shared session defers the commit to the caller (UoW mode)."""
+    user_id = await insert_user(session_factory)
+
+    async with session_factory() as shared:
+        repo = PostgresWaitingForMeFeedbackRepository(session_factory, session=shared)
+        recorded = await repo.record(
+            user_id=user_id,
+            chat_id=CHAT_ID,
+            verdict=FeedbackVerdict.CORRECT,
+            provider_message_id="evt-pg-shared-fb-1",
+        )
+        assert recorded is not None
+        # The context manager must NOT commit — the caller owns the tx.
+        await shared.commit()
+
+    # The committed row is visible to a standalone repo, which then dedups.
+    standalone = PostgresWaitingForMeFeedbackRepository(session_factory)
+    duplicate = await standalone.record(
+        user_id=user_id,
+        chat_id=CHAT_ID,
+        verdict=FeedbackVerdict.CORRECT,
+        provider_message_id="evt-pg-shared-fb-1",
+    )
+    assert duplicate is None
+
+
+async def test_pg_action_repo_shared_session(session_factory, clean_db):
+    """Action repo on a shared session: no auto-commit, caller commits."""
+    user_id = await insert_user(session_factory)
+
+    async with session_factory() as shared:
+        repo = PostgresWaitingForMeActionRepository(session_factory, session=shared)
+        recorded = await repo.record(
+            user_id=user_id,
+            chat_id=CHAT_ID,
+            action_type=WaitingForMeActionType.ACKNOWLEDGE,
+            provider_message_id="evt-pg-shared-act-1",
+        )
+        assert recorded is not None
+        assert await repo.list_by_session(user_id=user_id, session_id="none") == []
+        await shared.commit()
+
+    standalone = PostgresWaitingForMeActionRepository(session_factory)
+    duplicate = await standalone.record(
+        user_id=user_id,
+        chat_id=CHAT_ID,
+        action_type=WaitingForMeActionType.ACKNOWLEDGE,
+        provider_message_id="evt-pg-shared-act-1",
+    )
+    assert duplicate is None
+
+
+async def test_pg_mute_repo_shared_session(session_factory, clean_db):
+    """Mute repo on a shared session: no auto-commit, caller commits."""
+    user_id = await insert_user(session_factory)
+
+    async with session_factory() as shared:
+        repo = PostgresChatMuteRepository(session_factory, session=shared)
+        await repo.mute_permanent(user_id=user_id, chat_id=CHAT_ID)
+        # Visible inside the caller's transaction before the commit.
+        assert (
+            await repo.is_muted(
+                user_id=user_id, chat_id=CHAT_ID, now=datetime.now(timezone.utc)
+            )
+            is True
+        )
+        await shared.commit()
+
+    standalone = PostgresChatMuteRepository(session_factory)
+    assert await standalone.get(user_id=user_id, chat_id=CHAT_ID) is not None
+
+
+# --- Not-interested click repo -----------------------------------------
+
+
+async def test_pg_not_interested_increment_get_reset(session_factory, clean_db):
+    """increment upserts the counter; get reads it; reset deletes the row."""
+    user_id = await insert_user(session_factory)
+    repo = PostgresChatNotInterestedClickRepository(session_factory)
+
+    assert await repo.get(user_id=user_id, chat_id=CHAT_ID) is None
+
+    now = datetime.now(timezone.utc)
+    assert await repo.increment(user_id=user_id, chat_id=CHAT_ID, now=now) == 1
+
+    later = now + timedelta(hours=1)
+    assert await repo.increment(user_id=user_id, chat_id=CHAT_ID, now=later) == 2
+
+    clicks = await repo.get(user_id=user_id, chat_id=CHAT_ID)
+    assert clicks is not None
+    assert clicks.user_id == user_id
+    assert clicks.chat_id == CHAT_ID
+    assert clicks.click_count == 2
+    assert clicks.last_click_at is not None
+    assert clicks.last_click_at.replace(microsecond=0) == later.replace(microsecond=0)
+
+    # reset deletes the row — the next click starts a fresh counter.
+    await repo.reset(user_id=user_id, chat_id=CHAT_ID)
+    assert await repo.get(user_id=user_id, chat_id=CHAT_ID) is None
+    assert await repo.increment(user_id=user_id, chat_id=CHAT_ID, now=later) == 1
+
+
+async def test_pg_not_interested_shared_session(session_factory, clean_db):
+    """Not-interested repo on a shared session: no auto-commit, caller commits."""
+    user_id = await insert_user(session_factory)
+
+    async with session_factory() as shared:
+        repo = PostgresChatNotInterestedClickRepository(session_factory, session=shared)
+        now = datetime.now(timezone.utc)
+        assert await repo.increment(user_id=user_id, chat_id=CHAT_ID, now=now) == 1
+        await shared.commit()
+
+    standalone = PostgresChatNotInterestedClickRepository(session_factory)
+    clicks = await standalone.get(user_id=user_id, chat_id=CHAT_ID)
+    assert clicks is not None
+    assert clicks.click_count == 1
+
+
+# --- Atomic methods: mid-transaction DB failure rolls back and raises ----
+
+
+async def _count_actions(session_factory, provider_message_id: str) -> int:
+    async with session_factory() as session:
+        result = await session.execute(
+            text(
+                "SELECT count(*) FROM waiting_for_me_actions "
+                "WHERE provider_message_id = :pmid"
+            ),
+            {"pmid": provider_message_id},
+        )
+        return int(result.scalar_one())
+
+
+async def test_pg_resolve_by_version_db_error_rolls_back(action_repo, session_factory):
+    """A DB failure inside resolve_and_delete_by_version rolls the tx back."""
+    user_id = await insert_user(session_factory)
+
+    # active_id is a text column on the action row, but the delete filters
+    # waiting_for_me_active.id (uuid) — an unparseable uuid fails mid-tx.
+    with pytest.raises(SQLAlchemyError):
+        await action_repo.resolve_and_delete_by_version(
+            user_id=user_id,
+            active_id="not-a-uuid",
+            target_version=1,
+            provider_message_id="evt-pg-resolve-err",
+        )
+
+    assert await _count_actions(session_factory, "evt-pg-resolve-err") == 0
+
+
+async def test_pg_resolve_by_chat_db_error_rolls_back(action_repo, session_factory):
+    """A DB failure inside resolve_and_delete_by_chat rolls the tx back."""
+    user_id = await insert_user(session_factory)
+
+    with pytest.raises(SQLAlchemyError):
+        await action_repo.resolve_and_delete_by_chat(
+            user_id=user_id,
+            active_id="not-a-uuid",
+            target_version=1,
+            provider_message_id="evt-pg-reschat-err",
+        )
+
+    assert await _count_actions(session_factory, "evt-pg-reschat-err") == 0
+
+
+async def test_pg_snooze_active_db_error_rolls_back(action_repo, session_factory):
+    """A DB failure inside snooze_active rolls the tx back."""
+    user_id = await insert_user(session_factory)
+
+    with pytest.raises(SQLAlchemyError):
+        await action_repo.snooze_active(
+            user_id=user_id,
+            active_id="not-a-uuid",
+            target_version=1,
+            snoozed_until=NOW + timedelta(hours=1),
+            provider_message_id="evt-pg-snooze-err",
+        )
+
+    assert await _count_actions(session_factory, "evt-pg-snooze-err") == 0
+
+
+async def test_pg_mute_chat_atomic_db_error_rolls_back(action_repo, session_factory):
+    """A DB failure inside mute_chat_atomic rolls the tx back."""
+    # user_id is a uuid FK — an unparseable value fails the action insert.
+    with pytest.raises(SQLAlchemyError):
+        await action_repo.mute_chat_atomic(
+            user_id="not-a-uuid",
+            chat_id=CHAT_ID,
+            permanent=True,
+            muted_until=None,
+            provider_message_id="evt-pg-mute-err",
+        )
+
+    assert await _count_actions(session_factory, "evt-pg-mute-err") == 0
+
+
+async def test_pg_unmute_chat_atomic_db_error_rolls_back(action_repo, session_factory):
+    """A DB failure inside unmute_chat_atomic rolls the tx back."""
+    with pytest.raises(SQLAlchemyError):
+        await action_repo.unmute_chat_atomic(
+            user_id="not-a-uuid",
+            chat_id=CHAT_ID,
+            provider_message_id="evt-pg-unmute-err",
+        )
+
+    assert await _count_actions(session_factory, "evt-pg-unmute-err") == 0

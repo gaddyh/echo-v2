@@ -30,6 +30,7 @@ from echo_v2.services.incident_tracker import IncidentTracker
 
 pytestmark = [
     pytest.mark.eval_guard,
+    pytest.mark.eval_incident_matcher,
     pytest.mark.skipif(
         not os.environ.get("OPENAI_API_KEY"),
         reason="OPENAI_API_KEY not set — eval requires real API access",
