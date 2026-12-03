@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 
 import pytest
@@ -245,3 +246,179 @@ def test_demo_fixture_snapshots_are_ordered_and_policy_fields_are_separate() -> 
             total_snapshots += 1
 
     assert total_snapshots == 17
+
+
+def test_load_fixture_raises_runtime_error_when_unavailable(tmp_path) -> None:
+    from echo_v2.app.guard_demo_routes import _load_fixture
+
+    with pytest.raises(RuntimeError, match="Guard demo fixture is unavailable"):
+        _load_fixture(tmp_path / "missing.json")
+
+
+def test_load_fixture_rejects_invalid_shape(tmp_path) -> None:
+    from echo_v2.app.guard_demo_routes import _load_fixture
+
+    path = tmp_path / "invalid-shape.json"
+    path.write_text(json.dumps({"scenarios": "not-a-list"}), encoding="utf-8")
+
+    with pytest.raises(TypeError, match="Guard demo fixture has an invalid shape"):
+        _load_fixture(path)
+
+
+class _UnknownScenarioLiveCompare(FakeLiveCompare):
+    async def start(self, **kwargs):
+        raise KeyError(kwargs["scenario_id"])
+
+
+class _QuotaExceededLiveCompare(FakeLiveCompare):
+    def __init__(self) -> None:
+        super().__init__()
+        self.admission = GuardEvalAdmission(
+            run=None, allowed=False, reason="daily limit reached"
+        )
+
+    async def start(self, **kwargs):
+        return self.admission
+
+
+class _MissingRunLiveCompare(FakeLiveCompare):
+    async def get(self, run_id):
+        return None
+
+
+class _MissingJudgmentLiveCompare(FakeLiveCompare):
+    async def set_judgment(self, **kwargs):
+        return None
+
+
+class _RecordingLiveCompare(FakeLiveCompare):
+    def __init__(self) -> None:
+        super().__init__()
+        self.start_calls: list[dict[str, object]] = []
+
+    async def start(self, **kwargs):
+        self.start_calls.append(kwargs)
+        return GuardEvalAdmission(run=self.run, allowed=True)
+
+
+@pytest.mark.asyncio
+async def test_live_routes_return_503_when_live_compare_unavailable() -> None:
+    async with _client(_make_app()) as client:
+        start = await client.post(
+            "/api/demo/guard/live/runs",
+            json={"scenario_id": "scenario-1", "request_id": "request-1"},
+        )
+        runs = await client.get("/api/demo/guard/live/runs")
+        run = await client.get("/api/demo/guard/live/runs/run-1")
+        judgment = await client.post(
+            "/api/demo/guard/live/judgments",
+            json={"snapshot_id": "snapshot-1", "label": "real_failure"},
+        )
+
+    assert start.status_code == 503
+    assert runs.status_code == 503
+    assert run.status_code == 503
+    assert judgment.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_live_run_start_returns_404_for_unknown_scenario() -> None:
+    service = _UnknownScenarioLiveCompare()
+    async with _client(_make_app(live_compare=service)) as client:
+        response = await client.post(
+            "/api/demo/guard/live/runs",
+            json={"scenario_id": "missing-scenario", "request_id": "request-1"},
+        )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "unknown scenario"
+
+
+@pytest.mark.asyncio
+async def test_live_run_start_reports_quota_exceeded() -> None:
+    service = _QuotaExceededLiveCompare()
+    async with _client(_make_app(live_compare=service)) as client:
+        with_reason = await client.post(
+            "/api/demo/guard/live/runs",
+            json={"scenario_id": service.run.scenario_id, "request_id": "request-1"},
+        )
+        service.admission = GuardEvalAdmission(run=None, allowed=False)
+        without_reason = await client.post(
+            "/api/demo/guard/live/runs",
+            json={"scenario_id": service.run.scenario_id, "request_id": "request-2"},
+        )
+
+    assert with_reason.status_code == 429
+    assert with_reason.json()["detail"] == "daily limit reached"
+    assert with_reason.headers["retry-after"] == "60"
+    assert without_reason.status_code == 429
+    assert without_reason.json()["detail"] == "run quota exceeded"
+
+
+@pytest.mark.asyncio
+async def test_live_run_detail_returns_404_for_unknown_run() -> None:
+    service = _MissingRunLiveCompare()
+    async with _client(_make_app(live_compare=service)) as client:
+        response = await client.get("/api/demo/guard/live/runs/missing-run")
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "run not found"
+
+
+@pytest.mark.asyncio
+async def test_live_judgment_returns_404_for_unknown_snapshot() -> None:
+    service = _MissingJudgmentLiveCompare()
+    async with _client(_make_app(live_compare=service)) as client:
+        response = await client.post(
+            "/api/demo/guard/live/judgments",
+            json={"snapshot_id": "missing-snapshot", "label": "real_failure"},
+        )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "snapshot not found"
+
+
+@pytest.mark.asyncio
+async def test_live_judgment_reuses_existing_reviewer_cookie() -> None:
+    service = FakeLiveCompare()
+    async with _client(_make_app(live_compare=service)) as client:
+        response = await client.post(
+            "/api/demo/guard/live/judgments",
+            json={"snapshot_id": "snapshot-1", "label": "real_failure"},
+            cookies={"guard_eval_reviewer": "existing-reviewer"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["snapshot_id"] == "snapshot-1"
+    assert "set-cookie" not in response.headers
+    assert service.judgment is not None
+    assert service.judgment.reviewer_key == "existing-reviewer"
+
+
+@pytest.mark.asyncio
+async def test_live_run_start_keys_requester_by_forwarded_client() -> None:
+    service = _RecordingLiveCompare()
+    async with _client(_make_app(live_compare=service)) as client:
+        without_header = await client.post(
+            "/api/demo/guard/live/runs",
+            json={"scenario_id": service.run.scenario_id, "request_id": "request-1"},
+        )
+        forwarded = await client.post(
+            "/api/demo/guard/live/runs",
+            json={"scenario_id": service.run.scenario_id, "request_id": "request-2"},
+            headers={"x-forwarded-for": "203.0.113.9, 198.51.100.7"},
+        )
+        blank_first_hop = await client.post(
+            "/api/demo/guard/live/runs",
+            json={"scenario_id": service.run.scenario_id, "request_id": "request-3"},
+            headers={"x-forwarded-for": ", 198.51.100.7"},
+        )
+
+    assert without_header.status_code == 202
+    assert forwarded.status_code == 202
+    assert blank_first_hop.status_code == 202
+    keys = [call["requester_key"] for call in service.start_calls]
+    # An empty first forwarded hop falls back to the socket host; a
+    # populated first hop replaces it.
+    assert keys[0] == keys[2]
+    assert keys[1] != keys[0]

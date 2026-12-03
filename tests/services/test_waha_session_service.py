@@ -33,6 +33,7 @@ from echo_v2.services.waha_session_service import (
     WahaCallbackRetryError,
     WahaSessionService,
     event_datetime,
+    extract_account_phone,
 )
 
 USER = "11111111-1111-1111-1111-111111111111"
@@ -1245,3 +1246,422 @@ async def test_unknown_pending_effect_is_cleared_safely() -> None:
     assert outcome == "ok"
     row = await repo.get(assignment.session_name)
     assert row is not None and row.pending_effect is None
+
+
+# --- race / defensive-path fakes -------------------------------------------------
+
+
+class RowVanishedRepo(FakeRepo):
+    """apply_lifecycle() reports the row vanished between session resolution
+    and the fenced write (concurrent deletion race)."""
+
+    async def apply_lifecycle(
+        self, *args: Any, **kwargs: Any
+    ) -> WahaTransitionOutcome | None:
+        return None
+
+
+class DeletedAfterApplyRepo(FakeRepo):
+    """The session row is deleted after the fenced apply — the QR delivery
+    re-check then finds no current session."""
+
+    async def apply_lifecycle(
+        self,
+        session_name: str,
+        *,
+        raw_status: str,
+        mapped_status: str,
+        event_at: datetime,
+        account_phone: str | None = None,
+    ) -> WahaTransitionOutcome | None:
+        outcome = await super().apply_lifecycle(
+            session_name,
+            raw_status=raw_status,
+            mapped_status=mapped_status,
+            event_at=event_at,
+            account_phone=account_phone,
+        )
+        self.rows.pop(session_name, None)
+        return outcome
+
+
+class RecordSupersededRepo(FakeRepo):
+    """record_qr() loses the fence race — a newer event won between the
+    delivery re-check and the record."""
+
+    async def record_qr(self, *args: Any, **kwargs: Any) -> bool:
+        return False
+
+
+class EffectWithoutTimestampRepo(FakeRepo):
+    """apply_lifecycle() reports a pending effect without a timestamp — the
+    defensive no-op branch in the effect executor."""
+
+    async def apply_lifecycle(
+        self, session_name: str, **kwargs: Any
+    ) -> WahaTransitionOutcome | None:
+        outcome = await super().apply_lifecycle(session_name, **kwargs)
+        if outcome is not None and outcome.pending_effect is not None:
+            return replace(outcome, pending_effect_at=None)
+        return outcome
+
+
+# --- command claiming: empty queue -----------------------------------------------
+
+
+async def test_claim_commands_with_no_commands_returns_empty() -> None:
+    repo = FakeRepo()
+    service = _service(repo)
+    assert await service.claim_commands(WORKER) == []
+
+
+# --- event payload validation -----------------------------------------------------
+
+
+async def test_event_payload_must_be_an_object() -> None:
+    repo = FakeRepo()
+    service = _service(repo)
+    with pytest.raises(WahaCallbackBadRequestError, match="must be an object"):
+        await service.handle_agent_event(["not", "an", "object"], worker_id=WORKER)
+
+
+async def test_command_result_rejects_invalid_error_field() -> None:
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    service = _service(repo)
+    command = (await repo.active_commands(assignment.session_name))[0]
+    base = {
+        "event_id": str(uuid.uuid4()),
+        "worker_id": WORKER,
+        "session": assignment.session_name,
+        "type": "command_result",
+        "command_id": command.command_id,
+        "success": True,
+    }
+    with pytest.raises(WahaCallbackBadRequestError, match="invalid error"):
+        await _send(service, {**base, "error": 42})
+    with pytest.raises(WahaCallbackBadRequestError, match="invalid error"):
+        await _send(service, {**base, "error": "x" * 501})
+
+
+async def test_command_result_rejects_invalid_session() -> None:
+    repo = FakeRepo()
+    service = _service(repo)
+    with pytest.raises(WahaCallbackBadRequestError, match="invalid session"):
+        await _send(
+            service,
+            {
+                "event_id": str(uuid.uuid4()),
+                "worker_id": WORKER,
+                "session": "",
+                "type": "command_result",
+                "command_id": str(uuid.uuid4()),
+                "success": True,
+            },
+        )
+
+
+async def test_command_result_success_without_payload_returns_ok() -> None:
+    """A successful result carrying neither a QR image nor an observed status
+    completes the command with no follow-up processing."""
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    service = _service(repo)
+    command = (await repo.active_commands(assignment.session_name))[0]
+
+    outcome = await _send(
+        service,
+        {
+            "event_id": str(uuid.uuid4()),
+            "worker_id": WORKER,
+            "session": assignment.session_name,
+            "type": "command_result",
+            "command_id": command.command_id,
+            "success": True,
+        },
+    )
+
+    assert outcome == "ok"
+    assert repo.commands[command.command_id].status == "completed"
+
+
+# --- qr_ready validation and edge paths ------------------------------------------------
+
+
+async def test_qr_ready_rejects_invalid_session() -> None:
+    repo = FakeRepo()
+    service = _service(repo)
+    with pytest.raises(WahaCallbackBadRequestError, match="invalid session"):
+        await _send(
+            service,
+            {
+                "event_id": str(uuid.uuid4()),
+                "worker_id": WORKER,
+                "session": "",
+                "type": "qr_ready",
+                "qr": {"mimetype": "image/png", "data": "cXItMQ=="},
+                "timestamp": _EPOCH,
+            },
+        )
+
+
+async def test_qr_ready_rejects_empty_qr_payload() -> None:
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    service = _service(repo)
+    with pytest.raises(WahaCallbackBadRequestError, match="empty qr payload"):
+        await _send(
+            service,
+            _event(
+                "qr_ready",
+                assignment.session_name,
+                timestamp=_EPOCH,
+                extra={"qr": {"mimetype": "image/png", "data": ""}},
+            ),
+        )
+
+
+async def test_qr_ready_unknown_session_is_ignored() -> None:
+    repo = FakeRepo()
+    service = _service(repo)
+    assert (
+        await _send(
+            service,
+            _event(
+                "qr_ready",
+                "echo-unknown",
+                timestamp=_EPOCH,
+                extra={"qr": {"mimetype": "image/png", "data": "cXItMQ=="}},
+            ),
+        )
+        == "unknown_session"
+    )
+
+
+async def test_qr_ready_invalid_status_defaults_to_scan_qr() -> None:
+    """A missing, empty, or non-string status in a qr_ready event falls back
+    to SCAN_QR_CODE — the QR image is the authoritative signal."""
+    for status_value in ("", 123):
+        repo = FakeRepo()
+        assignment = await _assigned(repo)
+        hooks = HooksRecorder()
+        service = _service(repo, hooks)
+        payload = _event(
+            "qr_ready",
+            assignment.session_name,
+            timestamp=_EPOCH,
+            extra={"qr": {"mimetype": "image/png", "data": "cXItMQ=="}},
+        )
+        payload["status"] = status_value
+        assert await _send(service, payload) == "ok"
+        assert hooks.qrs == [(USER, "cXItMQ==")]
+        row = await repo.get(assignment.session_name)
+        assert row is not None and row.status == "pairing_required"
+
+    # A payload with no status key at all also defaults to SCAN_QR_CODE.
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    hooks = HooksRecorder()
+    service = _service(repo, hooks)
+    payload = _event(
+        "qr_ready",
+        assignment.session_name,
+        timestamp=_EPOCH,
+        extra={"qr": {"mimetype": "image/png", "data": "cXItMQ=="}},
+    )
+    assert "status" not in payload
+    assert await _send(service, payload) == "ok"
+    assert hooks.qrs == [(USER, "cXItMQ==")]
+
+
+async def test_qr_ready_unknown_status_is_ignored() -> None:
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    hooks = HooksRecorder()
+    service = _service(repo, hooks)
+    outcome = await _send(
+        service,
+        _event(
+            "qr_ready",
+            assignment.session_name,
+            status="SOME_FUTURE_STATUS",
+            timestamp=_EPOCH,
+            extra={"qr": {"mimetype": "image/png", "data": "cXItMQ=="}},
+        ),
+    )
+    assert outcome == "unknown_status"
+    assert hooks.qrs == []
+    row = await repo.get(assignment.session_name)
+    assert row is not None and row.status == "provisioning"
+
+
+async def test_qr_ready_row_vanished_during_apply_is_ignored() -> None:
+    repo = RowVanishedRepo()
+    assignment = await _assigned(repo)
+    service = _service(repo, HooksRecorder())
+    assert (
+        await _send(
+            service,
+            _event(
+                "qr_ready",
+                assignment.session_name,
+                timestamp=_EPOCH,
+                extra={"qr": {"mimetype": "image/png", "data": "cXItMQ=="}},
+            ),
+        )
+        == "unknown_session"
+    )
+
+
+async def test_qr_delivered_without_hooks_is_still_recorded() -> None:
+    """No onboarding hooks wired (worker-only deployment): the QR image is
+    recorded for later re-send, but nothing user-facing is delivered."""
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    service = _service(repo, hooks=None)
+    outcome = await _send(
+        service,
+        _event(
+            "qr_ready",
+            assignment.session_name,
+            timestamp=_EPOCH,
+            extra={"qr": {"mimetype": "image/png", "data": "cXItMQ=="}},
+        ),
+    )
+    assert outcome == "ok"
+    row = await repo.get(assignment.session_name)
+    assert row is not None
+    assert row.last_qr_hash == hashlib.sha256(b"cXItMQ==").hexdigest()
+    assert row.last_qr_image == "cXItMQ=="
+    assert row.pending_effect is None
+
+
+async def test_qr_record_superseded_after_delivery_is_harmless() -> None:
+    repo = RecordSupersededRepo()
+    assignment = await _assigned(repo)
+    hooks = HooksRecorder()
+    service = _service(repo, hooks)
+    outcome = await _send(
+        service,
+        _event(
+            "qr_ready",
+            assignment.session_name,
+            timestamp=_EPOCH,
+            extra={"qr": {"mimetype": "image/png", "data": "cXItMQ=="}},
+        ),
+    )
+    assert outcome == "ok"
+    # The image was delivered; only the recording lost the race.
+    assert hooks.qrs == [(USER, "cXItMQ==")]
+
+
+async def test_session_deleted_before_qr_delivery_is_ignored() -> None:
+    repo = DeletedAfterApplyRepo()
+    assignment = await _assigned(repo)
+    service = _service(repo, HooksRecorder())
+    assert (
+        await _send(
+            service,
+            _event(
+                "qr_ready",
+                assignment.session_name,
+                timestamp=_EPOCH,
+                extra={"qr": {"mimetype": "image/png", "data": "cXItMQ=="}},
+            ),
+        )
+        == "unknown_session"
+    )
+
+
+# --- session_status: row-vanished race ---------------------------------------------------
+
+
+async def test_session_status_row_vanished_during_apply_is_ignored() -> None:
+    repo = RowVanishedRepo()
+    assignment = await _assigned(repo)
+    service = _service(repo, HooksRecorder())
+    assert (
+        await _send(
+            service,
+            _event(
+                "session_status",
+                assignment.session_name,
+                status="WORKING",
+                timestamp=_EPOCH,
+            ),
+        )
+        == "unknown_session"
+    )
+
+
+# --- pending effect defensive paths ------------------------------------------------------
+
+
+async def test_pending_effect_without_timestamp_is_ignored() -> None:
+    repo = EffectWithoutTimestampRepo()
+    assignment = await _assigned(repo)
+    hooks = HooksRecorder()
+    service = _service(repo, hooks)
+    outcome = await _send(
+        service,
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="WORKING",
+            timestamp=_EPOCH,
+        ),
+    )
+    assert outcome == "ok"
+    assert hooks.established == []
+
+
+# --- late hook binding --------------------------------------------------------------------
+
+
+async def test_bind_onboarding_hooks_enables_effects_after_construction() -> None:
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    hooks = HooksRecorder()
+    service = _service(repo, hooks=None)
+    service.bind_onboarding_hooks(hooks)
+
+    outcome = await _send(
+        service,
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="WORKING",
+            timestamp=_EPOCH,
+        ),
+    )
+    assert outcome == "ok"
+    assert hooks.established == [USER]
+
+
+# --- helper edge cases ---------------------------------------------------------------------
+
+
+def test_event_datetime_out_of_range_falls_back_to_now() -> None:
+    assert event_datetime(1e300) is not None
+    assert event_datetime(-1e300) is not None
+    # Booleans are not treated as numeric timestamps.
+    assert event_datetime(True) is not None
+
+
+def test_extract_account_phone_accepts_only_phone_jids() -> None:
+    assert extract_account_phone({}) is None
+    assert extract_account_phone({"me": "not-a-dict"}) is None
+    assert extract_account_phone({"me": {}}) is None
+    assert extract_account_phone({"me": {"id": "972501234567@c.us"}}) == "972501234567"
+    assert (
+        extract_account_phone({"me": {"jid": "972501234567:7@s.whatsapp.net"}})
+        == "972501234567"
+    )
+    # An opaque LID is never treated as a phone number.
+    assert extract_account_phone({"me": {"lid": "1234567:2@lid"}}) is None
+    # Non-phone user parts, wrong domains, and malformed values are rejected.
+    assert extract_account_phone({"me": {"id": "abc@c.us"}}) is None
+    assert extract_account_phone({"me": {"id": "972501234567@g.us"}}) is None
+    assert extract_account_phone({"me": {"id": "bare-user"}}) is None
+    assert extract_account_phone({"me": {"id": ""}}) is None
+    assert extract_account_phone({"me": {"id": 123}}) is None

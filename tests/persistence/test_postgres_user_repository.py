@@ -180,3 +180,53 @@ async def test_get_phone_by_id_returns_none_for_nonexistent(user_repo):
     """get_phone_by_id returns None when no user matches the id."""
     phone = await user_repo.get_phone_by_id("00000000-0000-0000-0000-000000000000")
     assert phone is None
+
+
+# ---------------------------------------------------------------------------
+# get_timezone_by_id
+# ---------------------------------------------------------------------------
+
+
+async def test_get_timezone_by_id_returns_timezone(user_repo):
+    """get_timezone_by_id returns the stored timezone for a user."""
+    user_id = await user_repo.create_user(PHONE, timezone="Asia/Tokyo")
+    assert await user_repo.get_timezone_by_id(user_id) == "Asia/Tokyo"
+
+
+async def test_get_timezone_by_id_returns_default_timezone(user_repo):
+    """get_timezone_by_id returns the default when none was given."""
+    user_id = await user_repo.create_user(PHONE)
+    assert await user_repo.get_timezone_by_id(user_id) == "Asia/Jerusalem"
+
+
+async def test_get_timezone_by_id_returns_none_for_nonexistent(user_repo):
+    """get_timezone_by_id returns None when no user matches the id."""
+    missing = "00000000-0000-0000-0000-000000000000"
+    assert await user_repo.get_timezone_by_id(missing) is None
+
+
+# ---------------------------------------------------------------------------
+# get_user_info_by_id
+# ---------------------------------------------------------------------------
+
+
+async def test_get_user_info_by_id_returns_phone_and_first_name(user_repo):
+    """get_user_info_by_id returns (phone_number, first_name)."""
+    user_id = await user_repo.create_user(PHONE, first_name="Dana")
+    info = await user_repo.get_user_info_by_id(user_id)
+    assert info is not None
+    assert info == (PHONE_E164, "Dana")
+
+
+async def test_get_user_info_by_id_returns_none_for_first_name(user_repo):
+    """get_user_info_by_id keeps a NULL first_name as None."""
+    user_id = await user_repo.create_user(PHONE)
+    info = await user_repo.get_user_info_by_id(user_id)
+    assert info is not None
+    assert info == (PHONE_E164, None)
+
+
+async def test_get_user_info_by_id_returns_none_for_nonexistent(user_repo):
+    """get_user_info_by_id returns None when no user matches the id."""
+    missing = "00000000-0000-0000-0000-000000000000"
+    assert await user_repo.get_user_info_by_id(missing) is None

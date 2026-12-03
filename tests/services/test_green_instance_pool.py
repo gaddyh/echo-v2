@@ -9,18 +9,28 @@ Covers:
 - Refill after claim.
 - ``authorized`` during warmup → NOT marked available.
 - Ready timeout → no ``mark_available``.
+- Base ``GreenInstancePoolRepository`` contract methods raise
+  ``NotImplementedError``.
+- In-memory repository no-op branches (unknown rows, incomplete claims).
+- ``PostgresGreenInstancePoolRepository`` against a faked async session:
+  every SQL method, the encryption boundary, and row→domain mapping.
 """
 
 from __future__ import annotations
 
 import asyncio
 import uuid
+from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.dialects import postgresql
+from typing_extensions import Self
 
 from echo_v2.persistence.green_instance_pool import (
+    GreenInstancePoolRepository,
     InMemoryGreenInstancePoolRepository,
     PoolRow,
+    PostgresGreenInstancePoolRepository,
 )
 from echo_v2.ports.whatsapp import (
     ConnectionRef,
@@ -853,3 +863,414 @@ async def test_pool_claim_returns_pooled_instance(pool_setup):
     assert result is not None
     assert result.pool_row_id == row_id
     assert result.ref.provider_connection_id == "inst-1"
+
+
+# --- Base repository contract -------------------------------------------------
+
+
+async def test_base_repo_get_by_state_raises_not_implemented():
+    repo = GreenInstancePoolRepository()
+    with pytest.raises(NotImplementedError):
+        await repo.get_by_state("available")
+
+
+async def test_base_repo_get_creating_with_credentials_raises_not_implemented():
+    repo = GreenInstancePoolRepository()
+    with pytest.raises(NotImplementedError):
+        await repo.get_creating_with_credentials()
+
+
+async def test_base_repo_get_creating_without_credentials_raises_not_implemented():
+    repo = GreenInstancePoolRepository()
+    with pytest.raises(NotImplementedError):
+        await repo.get_creating_without_credentials()
+
+
+async def test_base_repo_get_failed_with_provider_id_raises_not_implemented():
+    repo = GreenInstancePoolRepository()
+    with pytest.raises(NotImplementedError):
+        await repo.get_failed_with_provider_id()
+
+
+# --- In-memory repository no-op branches ---------------------------------------
+
+
+async def test_mark_created_unknown_row_is_noop():
+    repo = InMemoryGreenInstancePoolRepository()
+    await repo.mark_created(
+        "missing-row",
+        ConnectionRef(provider="green", provider_connection_id="inst-1"),
+        ProviderCredentials(data=b"token-1"),
+        b"hash-1",
+    )
+    assert repo._rows == {}
+    assert repo._credentials == {}
+
+
+async def test_mark_available_unknown_row_is_noop():
+    repo = InMemoryGreenInstancePoolRepository()
+    await repo.mark_available("missing-row")
+    assert repo._rows == {}
+
+
+async def test_mark_failed_unknown_row_is_noop():
+    repo = InMemoryGreenInstancePoolRepository()
+    await repo.mark_failed("missing-row")
+    assert repo._rows == {}
+
+
+async def test_claim_skips_available_row_without_credentials():
+    """An available row missing provider id/credentials is skipped, not claimed."""
+    repo = InMemoryGreenInstancePoolRepository()
+    row_id = await repo.reserve_creation_slot(1)
+    # Defensive path: reach "available" without ever persisting credentials.
+    await repo.mark_available(row_id)
+
+    assert await repo.claim("user-1") is None
+
+    # The incomplete row is left untouched.
+    available = await repo.get_by_state("available")
+    assert [r.id for r in available] == [row_id]
+    assert available[0].provider_connection_id is None
+
+
+async def test_release_claim_unknown_row_is_noop():
+    repo = InMemoryGreenInstancePoolRepository()
+    await repo.release_claim("missing-row")
+    assert repo._rows == {}
+
+
+async def test_release_claim_available_row_is_noop():
+    """Releasing a row that is not claimed leaves it available."""
+    repo = InMemoryGreenInstancePoolRepository()
+    row_id = await repo.reserve_creation_slot(1)
+    await repo.mark_created(
+        row_id,
+        ConnectionRef(provider="green", provider_connection_id="inst-1"),
+        ProviderCredentials(data=b"token-1"),
+        b"hash-1",
+    )
+    await repo.mark_available(row_id)
+
+    await repo.release_claim(row_id)
+
+    available = await repo.get_by_state("available")
+    assert len(available) == 1
+    assert available[0].id == row_id
+
+
+# --- Postgres repository (faked async session) ---------------------------------
+
+
+class FakePgResult:
+    """Result double exposing the SQLAlchemy result methods the repo uses."""
+
+    def __init__(self, *, scalar=None, row=None, rows=None) -> None:
+        self._scalar = scalar
+        self._row = row
+        self._rows = rows
+
+    def scalar_one(self):
+        return self._scalar
+
+    def scalar_one_or_none(self):
+        return self._row
+
+    def scalars(self):
+        return self
+
+    def all(self):
+        return self._rows or []
+
+
+class FakePgSession:
+    """Async session double: records statements, pops canned results."""
+
+    def __init__(self, results: list[FakePgResult]) -> None:
+        self.results = results
+        self.statements: list[object] = []
+        self.commits = 0
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        return None
+
+    async def execute(self, statement):
+        self.statements.append(statement)
+        return self.results.pop(0)
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+
+class FakePgSessionFactory:
+    def __init__(self, session: FakePgSession) -> None:
+        self.session = session
+
+    def __call__(self) -> FakePgSession:
+        return self.session
+
+
+class ReverseCipher:
+    """Cipher double: byte reversal stands in for real encryption."""
+
+    def encrypt(self, plaintext: bytes) -> bytes:
+        return plaintext[::-1]
+
+    def decrypt(self, ciphertext: bytes) -> bytes:
+        return ciphertext[::-1]
+
+
+def pg_pool_row(**overrides) -> SimpleNamespace:
+    """A ``GreenInstancePoolRow``-shaped object for result doubles."""
+    fields: dict[str, object] = {
+        "id": uuid.uuid4(),
+        "state": "available",
+        "provider_connection_id": "inst-1",
+        "api_token": b"token-1",
+        "webhook_token_hash": b"hash-1",
+        "claimed_by_user_id": None,
+    }
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def make_pg_repo(session: FakePgSession, cipher=None):
+    return PostgresGreenInstancePoolRepository(FakePgSessionFactory(session), cipher)
+
+
+def stmt_params(statement) -> dict:
+    return dict(statement.compile().params)
+
+
+async def test_pg_reserve_creation_slot_inserts_creating_row():
+    session = FakePgSession(
+        [
+            FakePgResult(),  # advisory lock
+            FakePgResult(scalar=0),  # active count below target
+            FakePgResult(),  # insert
+        ]
+    )
+    repo = make_pg_repo(session)
+
+    row_id = await repo.reserve_creation_slot(target_size=2)
+
+    assert row_id is not None
+    uuid.UUID(row_id)  # a fresh row id
+    assert [s.__visit_name__ for s in session.statements] == [
+        "select",
+        "select",
+        "insert",
+    ]
+    params = stmt_params(session.statements[2])
+    assert params["id"] == row_id
+    assert params["state"] == "creating"
+    assert session.commits == 1
+
+
+async def test_pg_reserve_creation_slot_returns_none_when_at_target():
+    session = FakePgSession(
+        [
+            FakePgResult(),  # advisory lock
+            FakePgResult(scalar=2),  # active count == target
+        ]
+    )
+    repo = make_pg_repo(session)
+
+    assert await repo.reserve_creation_slot(target_size=2) is None
+
+    assert [s.__visit_name__ for s in session.statements] == ["select", "select"]
+    assert session.commits == 0
+
+
+async def test_pg_mark_created_encrypts_and_persists_credentials():
+    session = FakePgSession([FakePgResult()])
+    repo = make_pg_repo(session, cipher=ReverseCipher())
+
+    await repo.mark_created(
+        "row-1",
+        ConnectionRef(provider="green", provider_connection_id="inst-9"),
+        ProviderCredentials(data=b"token-9"),
+        b"hash-9",
+    )
+
+    stmt = session.statements[0]
+    assert stmt.__visit_name__ == "update"
+    params = stmt_params(stmt)
+    assert params["provider_connection_id"] == "inst-9"
+    assert params["api_token"] == b"9-nekot"  # encrypted on write
+    assert params["webhook_token_hash"] == b"hash-9"
+    assert session.commits == 1
+
+
+async def test_pg_mark_available_updates_state():
+    session = FakePgSession([FakePgResult()])
+    repo = make_pg_repo(session)
+
+    await repo.mark_available("row-1")
+
+    stmt = session.statements[0]
+    assert stmt.__visit_name__ == "update"
+    assert stmt_params(stmt)["state"] == "available"
+    assert session.commits == 1
+
+
+async def test_pg_mark_failed_updates_state():
+    session = FakePgSession([FakePgResult()])
+    repo = make_pg_repo(session)
+
+    await repo.mark_failed("row-1")
+
+    stmt = session.statements[0]
+    assert stmt.__visit_name__ == "update"
+    assert stmt_params(stmt)["state"] == "failed"
+    assert session.commits == 1
+
+
+async def test_pg_claim_returns_pooled_instance_and_decrypts_token():
+    row = pg_pool_row(api_token=b"1-nekot")  # ReverseCipher ciphertext
+    session = FakePgSession(
+        [
+            FakePgResult(row=row),  # FOR UPDATE SKIP LOCKED select
+            FakePgResult(),  # update to claimed
+        ]
+    )
+    repo = make_pg_repo(session, cipher=ReverseCipher())
+
+    claimed = await repo.claim("user-1")
+
+    assert claimed is not None
+    assert claimed.pool_row_id == str(row.id)
+    assert claimed.ref.provider == "green"
+    assert claimed.ref.provider_connection_id == "inst-1"
+    assert claimed.credentials.data == b"token-1"  # decrypted on read
+    assert claimed.webhook_token_hash == b"hash-1"
+    select_stmt, update_stmt = session.statements
+    assert select_stmt.__visit_name__ == "select"
+    assert "FOR UPDATE SKIP LOCKED" in str(
+        select_stmt.compile(dialect=postgresql.dialect())
+    )
+    assert update_stmt.__visit_name__ == "update"
+    params = stmt_params(update_stmt)
+    assert params["state"] == "claimed"
+    assert params["claimed_by_user_id"] == "user-1"
+    assert session.commits == 1
+
+
+async def test_pg_claim_returns_none_when_no_available_rows():
+    session = FakePgSession([FakePgResult(row=None)])
+    repo = make_pg_repo(session)
+
+    assert await repo.claim("user-1") is None
+
+    assert len(session.statements) == 1
+    assert session.commits == 1
+
+
+async def test_pg_finalize_claim_deletes_row():
+    session = FakePgSession([FakePgResult()])
+    repo = make_pg_repo(session)
+
+    await repo.finalize_claim("row-1")
+
+    stmt = session.statements[0]
+    assert stmt.__visit_name__ == "delete"
+    assert stmt_params(stmt)["id_1"] == "row-1"
+    assert session.commits == 1
+
+
+async def test_pg_release_claim_returns_row_to_available():
+    session = FakePgSession([FakePgResult()])
+    repo = make_pg_repo(session)
+
+    await repo.release_claim("row-1")
+
+    stmt = session.statements[0]
+    assert stmt.__visit_name__ == "update"
+    params = stmt_params(stmt)
+    assert params["state"] == "available"
+    assert params["claimed_by_user_id"] is None
+    assert params["claimed_at"] is None
+    assert session.commits == 1
+
+
+async def test_pg_delete_row_deletes_row():
+    session = FakePgSession([FakePgResult()])
+    repo = make_pg_repo(session)
+
+    await repo.delete_row("row-1")
+
+    stmt = session.statements[0]
+    assert stmt.__visit_name__ == "delete"
+    assert stmt_params(stmt)["id_1"] == "row-1"
+    assert session.commits == 1
+
+
+async def test_pg_get_by_state_maps_rows_to_domain():
+    with_token = pg_pool_row(state="available")
+    without_token = pg_pool_row(
+        state="available",
+        provider_connection_id=None,
+        api_token=None,
+        webhook_token_hash=None,
+        claimed_by_user_id="user-9",
+    )
+    session = FakePgSession([FakePgResult(rows=[with_token, without_token])])
+    repo = make_pg_repo(session)
+
+    rows = await repo.get_by_state("available")
+
+    assert len(rows) == 2
+    first, second = rows
+    assert first.id == str(with_token.id)
+    assert first.state == "available"
+    assert first.provider_connection_id == "inst-1"
+    assert first.credentials is not None
+    assert first.credentials.data == b"token-1"
+    assert first.webhook_token_hash == b"hash-1"
+    assert first.claimed_by_user_id is None
+    # Rows without an api_token map to credentials=None.
+    assert second.credentials is None
+    assert second.claimed_by_user_id == "user-9"
+    # Read-only method: no commit was issued.
+    assert session.commits == 0
+
+
+async def test_pg_get_creating_with_credentials_maps_rows():
+    row = pg_pool_row(state="creating", provider_connection_id="inst-7")
+    session = FakePgSession([FakePgResult(rows=[row])])
+    repo = make_pg_repo(session)
+
+    rows = await repo.get_creating_with_credentials()
+
+    assert [r.id for r in rows] == [str(row.id)]
+    assert rows[0].state == "creating"
+    assert rows[0].provider_connection_id == "inst-7"
+    assert rows[0].credentials is not None
+
+
+async def test_pg_get_creating_without_credentials_maps_rows():
+    row = pg_pool_row(state="creating", provider_connection_id=None, api_token=None)
+    session = FakePgSession([FakePgResult(rows=[row])])
+    repo = make_pg_repo(session)
+
+    rows = await repo.get_creating_without_credentials()
+
+    assert [r.id for r in rows] == [str(row.id)]
+    assert rows[0].provider_connection_id is None
+    assert rows[0].credentials is None
+
+
+async def test_pg_get_failed_with_provider_id_maps_rows():
+    row = pg_pool_row(state="failed")
+    session = FakePgSession([FakePgResult(rows=[row])])
+    repo = make_pg_repo(session)
+
+    rows = await repo.get_failed_with_provider_id()
+
+    assert [r.id for r in rows] == [str(row.id)]
+    assert rows[0].state == "failed"
+    assert rows[0].provider_connection_id == "inst-1"
+    assert rows[0].credentials is not None

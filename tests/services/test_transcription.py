@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
+from echo_v2.services.local_media import LocalMediaError
 from echo_v2.services.transcription import (
     SUPPORTED_TRANSCRIPTION_EXTS,
     MediaUnavailableError,
@@ -146,6 +147,38 @@ async def test_download_file_transport_error_sanitized(
     with pytest.raises(TranscriptionError, match="ConnectError") as excinfo:
         await download_file("https://signed.url/x", tmp_path / "a.ogg")
     assert "signed.url" not in str(excinfo.value)
+
+
+async def test_download_file_local_file_url_writes_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resolver-issued file:// URL is read from the local cache, no HTTP."""
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv("WAHA_MEDIA_CACHE_DIR", str(cache))
+    media = cache / "audio-abc.ogg"
+    media.write_bytes(b"local audio payload")
+
+    target = tmp_path / "downloaded.ogg"
+    await download_file(media.as_uri(), target)
+    assert target.read_bytes() == b"local audio payload"
+
+
+async def test_download_file_local_file_url_error_wrapped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A confined-read failure surfaces as TranscriptionError, not LocalMediaError."""
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv("WAHA_MEDIA_CACHE_DIR", str(cache))
+
+    target = tmp_path / "downloaded.ogg"
+    with pytest.raises(TranscriptionError, match="not found") as excinfo:
+        await download_file((cache / "gone.ogg").as_uri(), target)
+
+    assert not isinstance(excinfo.value, MediaUnavailableError)
+    assert isinstance(excinfo.value.__cause__, LocalMediaError)
+    assert not target.exists()
 
 
 # --- ensure_transcribable_audio ---

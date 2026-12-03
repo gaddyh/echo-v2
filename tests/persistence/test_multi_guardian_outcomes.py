@@ -7,13 +7,17 @@ separate alert evaluations and delivery outcomes per guardian, keyed by
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from echo_v2.domain.guard_alert import (
+    GuardAlert,
     GuardAlertEvaluation,
     GuardAlertEvaluationOutcome,
+    GuardAlertKind,
+    GuardAlertStatus,
 )
 from echo_v2.domain.parent_attention import (
     ParentAttentionDeliveryOutcome,
@@ -122,3 +126,63 @@ async def test_two_guardians_get_independent_delivery_outcomes_for_one_assessmen
     assert len(listed) == 2
     guardian_ids = {item.guardian_user_id for item in listed}
     assert guardian_ids == {"guardian-a", "guardian-b"}
+
+
+# --- InMemoryGuardAlertRepository alert edge cases ---------------------------
+
+
+def _alert(logical_event_key: str) -> GuardAlert:
+    return GuardAlert(
+        id=f"alert-{logical_event_key}",
+        analysis_result_id="result-1",
+        guardian_user_id="guardian-a",
+        child_user_id="child",
+        chat_id="chat@c.us",
+        kind=GuardAlertKind.NOTIFY,
+        categories=("suspicious_contact",),
+        summary="A potentially concerning pattern was detected.",
+        policy_reason="threshold",
+        policy_version="2026-10-20.multi-guardian",
+        status=GuardAlertStatus.SCHEDULED,
+        scheduled_action_id="action-1",
+        logical_event_key=logical_event_key,
+        threshold_family="suspicious_contact",
+        episode_start_version=1,
+        detected_at=NOW,
+        expires_at=NOW + timedelta(hours=1),
+        created_at=NOW,
+        metadata={"session_id": "session-x"},
+    )
+
+
+async def test_in_memory_save_alert_duplicate_event_key_returns_false() -> None:
+    """A second alert with the same logical_event_key is rejected."""
+    repo = InMemoryGuardAlertRepository()
+    first = _alert("guard:mem:event-1")
+
+    assert await repo.save_alert(first) is True
+    # Same logical event under a different id is still a duplicate.
+    duplicate = _alert("guard:mem:event-1")
+    duplicate = replace(duplicate, id="alert-other")
+    assert await repo.save_alert(duplicate) is False
+    assert (await repo.get_by_event_key("guard:mem:event-1")).id == first.id
+
+    # A different logical event is stored independently.
+    assert await repo.save_alert(_alert("guard:mem:event-2")) is True
+
+
+async def test_in_memory_update_alert_status_unknown_id_is_noop() -> None:
+    """Updating an unknown alert id silently does nothing."""
+    repo = InMemoryGuardAlertRepository()
+
+    # Unknown id on an empty store — no error.
+    await repo.update_alert_status("missing-alert", GuardAlertStatus.SUPPRESSED.value)
+
+    alert = _alert("guard:mem:event-3")
+    assert await repo.save_alert(alert) is True
+
+    # Unknown id with data present — the stored alert is untouched.
+    await repo.update_alert_status("missing-alert", GuardAlertStatus.SUPPRESSED.value)
+    stored = await repo.get_by_event_key("guard:mem:event-3")
+    assert stored is not None
+    assert stored.status is GuardAlertStatus.SCHEDULED

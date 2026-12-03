@@ -165,6 +165,7 @@ async def clean_db(engine) -> AsyncIterator[None]:
             "waiting_for_me_feedback, "
             "waiting_for_me_actions, "
             "chat_mutes, "
+            "chat_not_interested_clicks, "
             "waiting_for_me_active, "
             "waiting_for_me_results, "
             "message_enrichments, "

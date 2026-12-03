@@ -246,3 +246,101 @@ async def test_list_digests_returns_history() -> None:
             params={"period": "bogus"},
         )
         assert r.status_code == 400
+
+
+def test_parse_timestamp_normalizes_datetime_objects() -> None:
+    from echo_v2.app.ops_alert_routes import _parse_timestamp
+
+    aware = datetime(2026, 11, 19, 21, 0, 0, tzinfo=timezone.utc)
+    assert _parse_timestamp(aware) is aware
+    naive = datetime(2026, 11, 19, 21, 0, 0)
+    assert _parse_timestamp(naive) == aware
+
+
+async def test_ingest_accepts_naive_timestamps() -> None:
+    repo = FakeOpsDigestRepository()
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    payload = _digest_payload()
+    payload["timestamp"] = "2026-11-19T21:00:00"
+    payload["window"] = {
+        "from": "2026-11-19T20:00:00",
+        "to": "2026-11-19T21:00:00",
+    }
+    async with _client(repo, tokens) as client:
+        r = await client.post("/internal/ops-alerts", json=payload, headers=_auth())
+        assert r.status_code == 204
+    # Naive timestamps are interpreted as UTC.
+    assert repo.recorded[0].received_at == NOW
+    assert repo.recorded[0].window_from == NOW - timedelta(hours=1)
+    assert repo.recorded[0].window_to == NOW
+    assert repo.recorded[0].digest_key == f"worker-a:{NOW.isoformat()}"
+
+
+async def test_ingest_rejects_non_string_timestamp() -> None:
+    repo = FakeOpsDigestRepository()
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    payload = _digest_payload()
+    payload["timestamp"] = 1732047600
+    async with _client(repo, tokens) as client:
+        r = await client.post("/internal/ops-alerts", json=payload, headers=_auth())
+        assert r.status_code == 400
+        assert r.json()["detail"] == "invalid timestamp"
+    assert repo.recorded == []
+
+
+async def test_list_digests_rejects_unknown_session_and_non_admin() -> None:
+    repo = FakeOpsDigestRepository()
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    guardian_session, _ = await tokens.issue(user_id="guardian")
+    async with _client(repo, tokens, admin_user_ids={"admin"}) as client:
+        expired = await client.get(
+            "/api/admin/guard/ops/digests", cookies={"wls": "expired"}
+        )
+        non_admin = await client.get(
+            "/api/admin/guard/ops/digests", cookies={"wls": guardian_session}
+        )
+    assert expired.status_code == 401
+    assert non_admin.status_code == 401
+
+
+async def test_ingest_rejects_oversized_payload() -> None:
+    repo = FakeOpsDigestRepository()
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    async with _client(repo, tokens) as client:
+        r = await client.post(
+            "/internal/ops-alerts",
+            content=b"x" * (256 * 1024 + 1),
+            headers={**_auth(), "content-type": "application/json"},
+        )
+        assert r.status_code == 413
+    assert repo.recorded == []
+
+
+async def test_ingest_rejects_non_object_payload() -> None:
+    repo = FakeOpsDigestRepository()
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    async with _client(repo, tokens) as client:
+        r = await client.post(
+            "/internal/ops-alerts", json=["not", "an", "object"], headers=_auth()
+        )
+        assert r.status_code == 400
+        assert r.json()["detail"] == "payload must be an object"
+    assert repo.recorded == []
+
+
+async def test_ingest_rejects_non_object_metrics() -> None:
+    repo = FakeOpsDigestRepository()
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    payload = _digest_payload()
+    payload["metrics"] = "not-an-object"
+    async with _client(repo, tokens) as client:
+        r = await client.post("/internal/ops-alerts", json=payload, headers=_auth())
+        assert r.status_code == 400
+        assert r.json()["detail"] == "metrics must be an object"
+    assert repo.recorded == []

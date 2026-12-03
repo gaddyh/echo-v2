@@ -6,6 +6,9 @@ Verifies that:
 - Scheduling sanitizer strips the ScheduledAction payload (chat_id, message).
 - HTTP boundary sanitizers strip URLs, headers, payloads, connection_id.
 - Webhook sanitizers strip request, authorization header, payload.
+- Baileys connection-state sanitizer keeps status/raw state, hashes connection_id.
+- Guard analyzer sanitizer keeps dimensions, hashes child_user_id.
+- Green ingest sanitizer dispatches on event shape (message/status/state/unknown).
 - No phone numbers, chat IDs, message text, or API keys leak.
 - Action-to-reminder correlation: snooze action and reminder share the
   same hashed active_id, enabling trace correlation without PII.
@@ -14,6 +17,8 @@ Verifies that:
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -24,9 +29,12 @@ from echo_v2.domain.scheduling import (
     ScheduledActionStatus,
     ScheduledActionType,
 )
+from echo_v2.observability.privacy import correlation_id
 from echo_v2.observability.sanitizers import (
     safe_action_inputs,
     safe_action_output,
+    safe_baileys_connection_inputs,
+    safe_baileys_connection_output,
     safe_bot_send_inputs,
     safe_bot_send_output,
     safe_dialog360_http_inputs,
@@ -35,10 +43,23 @@ from echo_v2.observability.sanitizers import (
     safe_feedback_handle_output,
     safe_green_http_inputs,
     safe_green_http_output,
+    safe_guard_analysis_inputs,
+    safe_guard_analysis_output,
+    safe_ingest_green_inputs,
+    safe_ingest_green_output,
     safe_scheduling_execute_inputs,
     safe_scheduling_execute_output,
     safe_webhook_inputs,
     safe_webhook_output,
+)
+from echo_v2.ports.whatsapp import (
+    ConnectionRef,
+    ConnectionStatus,
+    MessageDirection,
+    MessageKind,
+    MessageSource,
+    ProviderMessageEvent,
+    ProviderMessageStatusEvent,
 )
 
 
@@ -223,6 +244,28 @@ def test_safe_bot_send_inputs_no_action():
     assert sanitized == {}
 
 
+def test_safe_bot_send_inputs_payload_without_kind():
+    """A payload without a ``kind`` key omits the kind field entirely."""
+    action = ScheduledAction(
+        id="action-uuid",
+        user_id="user-123",
+        type=ScheduledActionType.SEND_BOT_MESSAGE,
+        execute_at_utc=datetime.now(timezone.utc) + timedelta(hours=1),
+        timezone="UTC",
+        status=ScheduledActionStatus.PENDING,
+        payload={
+            "chat_id": "972501234567",
+            "message": "secret reminder text",
+        },
+    )
+    sanitized = safe_bot_send_inputs({"action": action})
+
+    assert "kind" not in sanitized
+    assert "action_id_hash" in sanitized
+    assert "user_id_hash" in sanitized
+    assert "secret reminder text" not in str(sanitized)
+
+
 def test_safe_bot_send_output():
     assert safe_bot_send_output("bot_sent") == {"result": "bot_sent"}
 
@@ -385,3 +428,245 @@ def test_no_message_text_in_any_sanitizer():
         "operation": "send",
     }
     assert secret not in str(safe_dialog360_http_inputs(http_inputs))
+
+
+# --- safe_baileys_connection_inputs ------------------------------------------
+
+
+def test_safe_baileys_connection_inputs_no_event():
+    sanitized = safe_baileys_connection_inputs({})
+    assert sanitized == {}
+
+
+def test_safe_baileys_connection_inputs_full_event():
+    event = SimpleNamespace(
+        status=ConnectionStatus.DEGRADED,
+        provider_raw_status="qr render loop",
+        runtime_state="processing",
+        connection_id="baileys-conn-9",
+    )
+    sanitized = safe_baileys_connection_inputs({"event": event})
+
+    assert sanitized == {
+        "status": "degraded",
+        "provider_raw_status": "qr render loop",
+        "runtime_state": "processing",
+        "connection_id_hash": correlation_id("baileys-conn-9"),
+    }
+    assert "baileys-conn-9" not in str(sanitized)
+
+
+def test_safe_baileys_connection_inputs_missing_optional_fields():
+    """Missing connection_id hashes to None; absent fields stay None."""
+    event = SimpleNamespace(status=ConnectionStatus.CONNECTED)
+    sanitized = safe_baileys_connection_inputs({"event": event})
+
+    assert sanitized == {
+        "status": "connected",
+        "provider_raw_status": None,
+        "runtime_state": None,
+        "connection_id_hash": None,
+    }
+
+
+def test_safe_baileys_connection_output():
+    output = {
+        "status": "connected",
+        "provider_raw_status": "starting",
+        "runtime_state": "processing",
+        "processed": True,
+    }
+    assert safe_baileys_connection_output(output) == output
+
+
+def test_safe_baileys_connection_output_missing_fields():
+    assert safe_baileys_connection_output({}) == {
+        "status": None,
+        "provider_raw_status": None,
+        "runtime_state": None,
+        "processed": False,
+    }
+
+
+# --- safe_guard_analysis_inputs -----------------------------------------------
+
+
+def test_safe_guard_analysis_inputs_no_conversation():
+    sanitized = safe_guard_analysis_inputs({})
+    assert sanitized == {}
+
+
+def test_safe_guard_analysis_inputs_hashes_child_and_counts_messages():
+    conversation = SimpleNamespace(
+        child_user_id="user-77",
+        chat_type="group",
+        messages=("m1", "m2", "m3"),
+    )
+    sanitized = safe_guard_analysis_inputs({"conversation": conversation})
+
+    assert sanitized == {
+        "child_user_id_hash": correlation_id("user-77"),
+        "chat_type": "group",
+        "message_count": 3,
+    }
+    assert "user-77" not in str(sanitized)
+
+
+def test_safe_guard_analysis_inputs_missing_child_user_id():
+    conversation = SimpleNamespace(chat_type="dm", messages=())
+    sanitized = safe_guard_analysis_inputs({"conversation": conversation})
+
+    assert sanitized == {
+        "child_user_id_hash": None,
+        "chat_type": "dm",
+        "message_count": 0,
+    }
+
+
+def test_safe_guard_analysis_output_with_assessment():
+    assessment = SimpleNamespace(parent_should_know=True, significant_exposure=False)
+    output = SimpleNamespace(assessment=assessment)
+
+    assert safe_guard_analysis_output(output) == {
+        "parent_should_know": "true",
+        "significant_exposure": "false",
+    }
+
+
+def test_safe_guard_analysis_output_unknown_decisions():
+    assessment = SimpleNamespace(parent_should_know=None, significant_exposure=None)
+
+    assert safe_guard_analysis_output(assessment) == {
+        "parent_should_know": "unknown",
+        "significant_exposure": "unknown",
+    }
+
+
+# --- safe_ingest_green_inputs / safe_ingest_green_output ---------------------
+
+
+def _message_event(**overrides: Any) -> ProviderMessageEvent:
+    defaults: dict[str, Any] = {
+        "event_id": "incomingMessage:green-123:wamid.abc",
+        "connection": ConnectionRef(
+            provider="green", provider_connection_id="green-123"
+        ),
+        "chat_id": "972501234567@c.us",
+        "provider_message_id": "wamid.abc",
+        "direction": MessageDirection.INBOUND,
+        "source": MessageSource.USER,
+        "timestamp": datetime.now(timezone.utc),
+        "kind": MessageKind.TEXT,
+        "text": "מחכה לאישור",
+    }
+    defaults.update(overrides)
+    return ProviderMessageEvent(**defaults)
+
+
+def test_safe_ingest_green_inputs_message_event_with_sender_and_media():
+    event = _message_event(
+        kind=MessageKind.AUDIO,
+        sender_id="972501111111@c.us",
+        sender_name="אמא של נועם",
+        media_download_url="https://media.green-api.com/audio.ogg",
+        media_mime_type="audio/ogg",
+    )
+    sanitized = safe_ingest_green_inputs({"event": event, "user_id": "user-5"})
+
+    assert sanitized["event_type"] == "message"
+    assert sanitized["direction"] == "inbound"
+    assert sanitized["kind"] == "audio"
+    assert sanitized["text"] == "מחכה לאישור"
+    assert sanitized["chat_id"] == "972501234567@c.us"
+    assert sanitized["sender_id"] == "972501111111@c.us"
+    assert sanitized["sender_name"] == "אמא של נועם"
+    assert sanitized["has_media"] is True
+    assert sanitized["media_mime_type"] == "audio/ogg"
+    assert sanitized["user_id_hash"] == correlation_id("user-5")
+    assert "user-5" not in str(sanitized)
+
+
+def test_safe_ingest_green_inputs_message_event_defaults():
+    """No user_id / sender / media: those keys are omitted entirely."""
+    event = _message_event()
+    sanitized = safe_ingest_green_inputs({"event": event})
+
+    assert sanitized == {
+        "event_type": "message",
+        "direction": "inbound",
+        "kind": "text",
+        "text": "מחכה לאישור",
+        "chat_id": "972501234567@c.us",
+    }
+    assert "user_id_hash" not in sanitized
+    assert "sender_id" not in sanitized
+    assert "sender_name" not in sanitized
+    assert "has_media" not in sanitized
+    assert "media_mime_type" not in sanitized
+
+
+def test_safe_ingest_green_inputs_message_event_plain_string_direction():
+    """Plain-string direction/kind (no enum ``.value``) fall back to str()."""
+    event = SimpleNamespace(
+        direction="inbound",
+        kind="text",
+        text="הודעת טקסט",
+        chat_id="972501234567@c.us",
+        sender_id=None,
+        sender_name=None,
+        media_download_url=None,
+        media_mime_type="audio/ogg",
+    )
+    sanitized = safe_ingest_green_inputs({"event": event})
+
+    assert sanitized["direction"] == "inbound"
+    assert sanitized["kind"] == "text"
+
+
+def test_safe_ingest_green_inputs_status_event():
+    event = ProviderMessageStatusEvent(
+        event_id="outgoingMessageStatus:green-123:wamid.abc:delivered",
+        connection=ConnectionRef(provider="green", provider_connection_id="green-123"),
+        provider_message_id="wamid.abc",
+        status="delivered",
+        timestamp=datetime.now(timezone.utc),
+    )
+    sanitized = safe_ingest_green_inputs({"event": event, "user_id": "user-5"})
+
+    assert sanitized == {
+        "event_type": "status",
+        "status": "delivered",
+        "user_id_hash": correlation_id("user-5"),
+    }
+
+
+def test_safe_ingest_green_inputs_connection_state_event():
+    event = SimpleNamespace(provider_raw_status="starting")
+    sanitized = safe_ingest_green_inputs({"event": event})
+
+    assert sanitized == {"event_type": "connection_state"}
+
+
+def test_safe_ingest_green_inputs_unknown_event_fallback():
+    event = SimpleNamespace(unexpected="poll")
+    sanitized = safe_ingest_green_inputs({"event": event})
+
+    assert sanitized == {"event_type": "SimpleNamespace"}
+
+
+def test_safe_ingest_green_inputs_event_none():
+    sanitized = safe_ingest_green_inputs({"user_id": "user-5"})
+
+    assert sanitized == {
+        "event_type": "unknown",
+        "user_id_hash": correlation_id("user-5"),
+    }
+
+
+def test_safe_ingest_green_inputs_empty():
+    sanitized = safe_ingest_green_inputs({})
+    assert sanitized == {"event_type": "unknown"}
+
+
+def test_safe_ingest_green_output():
+    assert safe_ingest_green_output({"ingested": "wamid.abc"}) == {"dispatched": True}
