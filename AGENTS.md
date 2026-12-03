@@ -468,11 +468,19 @@ execution layer (local WAHA REST API). Echo holds no WAHA credentials.
   with an operational reason. Jobs expire at the feedback retention
   window; terminal rows are deleted after
   `GUARD_PARENT_FEEDBACK_REVIEW_RETENTION_DAYS` (default 90).
-- SDK limitation (langsmith 0.13.0): no per-run deletion API. Queue-item
-  removal via `scripts/remove_guard_feedback_review_run.py`; full data
-  removal requires deleting the review project or a workspace retention
-  policy. Feedback-config keys are `guard_feedback_*`-prefixed (no
-  conflicts with WaitingForMe/Judge keys).
+- SDK limitation (langsmith 0.16.7): no per-run deletion API. Queue-item
+  removal via `scripts/remove_guard_feedback_review_run.py` (items API,
+  by item ID); full data removal requires deleting the review project or
+  a workspace retention policy. Feedback-config keys are
+  `guard_feedback_*`-prefixed (no conflicts with WaitingForMe/Judge keys).
+- LangSmith SmithDB migration (Dec 2026): the worker and export use
+  `client.runs.retrieve` + `client.annotation_queues.items.*` (async,
+  project-UUID-addressed, new `langsmith.NotFoundError`); queue-item
+  removal resolves items by run across review statuses. The legacy
+  `read_run` / annotation-queue run endpoints are deprecated (removal
+  Jan 31, 2027). Completed reviews map to the items API's `archived`
+  status; items carry only lookup keys, so the export retrieves each
+  run in full (the actual enriched conversation messages).
 - Gold promotion: `scripts/export_guard_feedback_candidates.py` (dry-run
   by default) retrieves completed annotations, validates completeness
   (decision, rationale, evidence ⊆ snapshot, `exact`/`verified`

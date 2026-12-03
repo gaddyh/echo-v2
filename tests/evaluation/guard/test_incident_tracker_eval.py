@@ -46,30 +46,17 @@ class FakeUsers:
 
 
 class CapturingScheduling:
-    """Captures scheduled actions without sending."""
+    """Captures scheduled actions without sending.
+
+    Implements the ``ScheduledActionRepository`` interface the Incident
+    Tracker calls (``create_once(action)`` — the repository form, not the
+    ``SchedulingService`` keyword form).
+    """
 
     def __init__(self) -> None:
         self.created: list[ScheduledAction] = []
 
-    async def create_once(
-        self,
-        *,
-        request_id: str,
-        user_id: str,
-        type: ScheduledActionType,
-        execute_at_utc: datetime,
-        timezone_name: str,
-        payload: dict[str, object],
-    ) -> tuple[ScheduledAction, bool]:
-        action = ScheduledAction(
-            id=request_id,
-            user_id=user_id,
-            type=type,
-            execute_at_utc=execute_at_utc,
-            timezone=timezone_name,
-            status=ScheduledActionStatus.PENDING,
-            payload=payload,
-        )
+    async def create_once(self, action: ScheduledAction) -> tuple[ScheduledAction, bool]:
         self.created.append(action)
         return action, True
 

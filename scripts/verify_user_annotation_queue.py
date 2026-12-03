@@ -244,7 +244,7 @@ async def main() -> None:
                 {
                     "item_type": "RUN",
                     "run_id": run_id,
-                    "session_id": session_id,
+                    "project_id": session_id,
                     "start_time": run_start_time,
                 }
             ],
@@ -257,13 +257,18 @@ async def main() -> None:
     # List recent runs to confirm the trace exists and inputs were persisted.
     print("Recent wfm.user_false_positive runs in project:")
     try:
-        # Use the deprecated list_runs API which we know works and returns
-        # runs with .name and .inputs attributes.
-        runs = list(client.list_runs(
-            project_name=os.environ.get("LANGSMITH_PROJECT", ""),
-            limit=10,
-        ))
-        for run in runs:
+        # SmithDB-backed runs query (the legacy list_runs endpoint is
+        # deprecated). Awaits the first page; the project must be
+        # addressed by UUID, not name.
+        project_id = os.environ.get("LANGSMITH_PROJECT_ID", "")
+        if not project_id:
+            raise RuntimeError("LANGSMITH_PROJECT_ID not set")
+        page = await client.runs.query(
+            project_ids=[project_id],
+            page_size=10,
+            selects=["NAME", "INPUTS"],
+        )
+        for run in page.items:
             if "user_false_positive" not in (run.name or ""):
                 continue
             inputs = run.inputs if hasattr(run, "inputs") else {}

@@ -1930,7 +1930,7 @@ def _patch_annotation_infra(
                 {
                     "item_type": "RUN",
                     "run_id": run_id,
-                    "session_id": session_id,
+                    "project_id": session_id,
                     "start_time": run_start_time,
                 }
             ],
@@ -2201,7 +2201,7 @@ async def test_enqueue_polls_until_run_queryable(monkeypatch):
                 {
                     "item_type": "RUN",
                     "run_id": run_id,
-                    "session_id": session_id,
+                    "project_id": session_id,
                     "start_time": run_start_time,
                 }
             ],

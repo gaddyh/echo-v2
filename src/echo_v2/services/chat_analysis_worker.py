@@ -759,7 +759,7 @@ class ChatAnalysisWorker:
                             {
                                 "item_type": "RUN",
                                 "run_id": judge_result.run_id,
-                                "session_id": session_id,
+                                "project_id": session_id,
                                 "start_time": judge_result.run_start_time or "",
                             }
                         ],

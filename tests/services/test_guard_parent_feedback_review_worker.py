@@ -13,6 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from langsmith import NotFoundError
 from langsmith.utils import LangSmithNotFoundError
 
 from echo_v2.domain.chat import Message
@@ -72,26 +73,98 @@ WINDOW_START = datetime(2026, 12, 2, 6, 0, tzinfo=timezone.utc)
 WINDOW_END = datetime(2026, 12, 2, 11, 59, tzinfo=timezone.utc)
 
 
+class _FakeRunsResource:
+    """SmithDB-backed run retrieval fake (async, new NotFoundError)."""
+
+    def __init__(self, client: FakeLangSmithClient) -> None:
+        self._client = client
+
+    async def retrieve(
+        self,
+        run_id: str,
+        *,
+        project_id: str,
+        selects: Any = None,
+        start_time: Any = None,
+    ) -> Any:
+        self._client.retrieve_calls.append(str(run_id))
+        if str(run_id) in self._client.runs_store:
+            return self._client.runs_store[str(run_id)]
+        import httpx
+
+        request = httpx.Request("GET", "https://api.test/runs/fake")
+        response = httpx.Response(404, request=request)
+        raise NotFoundError(f"run {run_id} not found", response=response, body=None)
+
+
+class _FakeItemsResource:
+    """Annotation-queue items API fake (create/list/delete_all)."""
+
+    def __init__(self, client: FakeLangSmithClient) -> None:
+        self._client = client
+
+    async def create(
+        self, queue_id: str, *, items: list[dict[str, Any]], **kwargs: Any
+    ) -> Any:
+        if self._client.fail_queue:
+            raise ConnectionError("annotation queue unavailable")
+        self._client.items_created.append((queue_id, [dict(item) for item in items]))
+
+    async def delete_all(self, queue_id: str, *, item_ids: list[str]) -> Any:
+        doomed = set(item_ids)
+        self._client.deleted_item_ids.extend(item_ids)
+        self._client.queue_items[:] = [
+            item for item in self._client.queue_items if item["id"] not in doomed
+        ]
+
+    def list(
+        self,
+        queue_id: str,
+        *,
+        status: str,
+        item_type: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        client = self._client
+
+        async def _iterate() -> Any:
+            for item in list(client.queue_items):
+                if item["status"] != status:
+                    continue
+                if item_type is not None and item["item_type"] != item_type:
+                    continue
+                yield SimpleNamespace(**item)
+
+        return _iterate()
+
+
 class FakeLangSmithClient:
     def __init__(
         self,
         *,
         fail_create: bool = False,
         fail_queue: bool = False,
+        project_missing: bool = False,
     ) -> None:
         self.fail_create = fail_create
         self.fail_queue = fail_queue
-        self.runs: dict[str, Any] = {}
+        # First-run behavior: the review project does not exist until the
+        # first create_run implicitly creates it.
+        self.project_missing = project_missing
+        self.runs_store: dict[str, Any] = {}
         self.created: list[dict[str, Any]] = []
-        self.queue_insertions: list[Any] = []
-        self.read_run_calls: list[str] = []
-        self.deleted_from_queue: list[str] = []
+        self.items_created: list[tuple[str, list[dict[str, Any]]]] = []
+        self.retrieve_calls: list[str] = []
+        self.deleted_item_ids: list[str] = []
+        # Queue items as flat dicts: id, item_type, run_id, project_id, status.
+        self.queue_items: list[dict[str, Any]] = []
+        self.runs_resource = _FakeRunsResource(self)
+        self.items_resource = _FakeItemsResource(self)
+        self.annotation_queues = SimpleNamespace(items=self.items_resource)
 
-    def read_run(self, run_id: str, load_child_runs: bool = False) -> Any:
-        self.read_run_calls.append(str(run_id))
-        if str(run_id) in self.runs:
-            return self.runs[str(run_id)]
-        raise LangSmithNotFoundError(f"run {run_id} not found")
+    @property
+    def runs(self) -> _FakeRunsResource:
+        return self.runs_resource
 
     def create_run(
         self, name: str, inputs: dict[str, Any], run_type: str, **kwargs: Any
@@ -106,26 +179,13 @@ class FakeLangSmithClient:
             outputs=kwargs.get("outputs"),
             extra=kwargs.get("extra"),
         )
-        self.runs[str(kwargs["id"])] = run
+        self.runs_store[str(kwargs["id"])] = run
         self.created.append({"run": run, "kwargs": kwargs})
 
     def read_project(self, project_name: str) -> Any:
+        if self.project_missing and not self.created:
+            raise LangSmithNotFoundError("project not found")
         return SimpleNamespace(id="proj-1", name=project_name)
-
-    def add_runs_to_annotation_queue(
-        self,
-        queue_id: str,
-        *,
-        runs: list[dict[str, Any]] | None = None,
-        run_ids: list[str] | None = None,
-        **kwargs: Any,
-    ) -> None:
-        if self.fail_queue:
-            raise ConnectionError("annotation queue unavailable")
-        self.queue_insertions.append((queue_id, runs, run_ids))
-
-    def delete_run_from_annotation_queue(self, queue_id: str, *, run_id: str) -> None:
-        self.deleted_from_queue.append((queue_id, run_id))
 
 
 class FakeEnrichmentReader:
@@ -372,12 +432,13 @@ async def test_successful_delivery_creates_run_and_queue_entry() -> None:
     assert len(world.client.created) == 1
     run = world.client.created[0]["run"]
     assert run.name == "guard-parent-feedback-review"
-    assert len(world.client.queue_insertions) == 1
-    queue_id, runs, run_ids = world.client.queue_insertions[0]
+    assert len(world.client.items_created) == 1
+    queue_id, items = world.client.items_created[0]
     assert queue_id == QUEUE_ID
-    assert run_ids is None
-    assert runs and runs[0]["run_id"] == review_run_id(job_id)
-    assert runs[0]["session_id"] == "proj-1"
+    assert items[0]["item_type"] == "RUN"
+    assert items[0]["run_id"] == review_run_id(job_id)
+    assert items[0]["project_id"] == "proj-1"
+    assert items[0]["start_time"]
 
 
 async def test_review_payload_is_sanitized_and_complete() -> None:
@@ -492,7 +553,7 @@ async def test_partial_success_persists_run_and_recovers_queue_stage() -> None:
     job = world.jobs._jobs[job_id]
     assert job.status == "completed"
     assert len(world.client.created) == 1  # no duplicate run
-    assert len(world.client.queue_insertions) == 1
+    assert len(world.client.items_created) == 1
 
 
 async def test_crash_after_run_creation_does_not_duplicate() -> None:
@@ -823,10 +884,62 @@ async def test_expired_jobs_are_not_delivered() -> None:
     assert not world.client.created
 
 
-async def test_remove_review_from_queue_uses_sdk() -> None:
+async def test_remove_review_from_queue_uses_items_api() -> None:
+    """Removal resolves the run's items across review statuses, then deletes."""
     client = FakeLangSmithClient()
-    remove_review_from_queue(client, queue_id=QUEUE_ID, run_id="run-1")
-    assert client.deleted_from_queue == [(QUEUE_ID, "run-1")]
+    client.queue_items.extend(
+        [
+            {
+                "id": "item-1",
+                "item_type": "RUN",
+                "run_id": "run-1",
+                "project_id": "p",
+                "status": "needs_my_review",
+            },
+            {
+                "id": "item-2",
+                "item_type": "RUN",
+                "run_id": "run-2",
+                "project_id": "p",
+                "status": "needs_my_review",
+            },
+            {
+                "id": "item-3",
+                "item_type": "RUN",
+                "run_id": "run-1",
+                "project_id": "p",
+                "status": "archived",
+            },
+            {
+                "id": "item-4",
+                "item_type": "THREAD",
+                "run_id": "run-1",
+                "project_id": "p",
+                "status": "archived",
+            },
+        ]
+    )
+    removed = await remove_review_from_queue(client, queue_id=QUEUE_ID, run_id="run-1")
+    assert removed == 2
+    assert sorted(client.deleted_item_ids) == ["item-1", "item-3"]
+    assert [item["id"] for item in client.queue_items] == ["item-2", "item-4"]
+
+
+async def test_remove_review_from_queue_no_match_is_noop() -> None:
+    client = FakeLangSmithClient()
+    client.queue_items.append(
+        {
+            "id": "item-9",
+            "item_type": "RUN",
+            "run_id": "run-9",
+            "project_id": "p",
+            "status": "needs_my_review",
+        }
+    )
+    removed = await remove_review_from_queue(client, queue_id=QUEUE_ID, run_id="run-1")
+    assert removed == 0
+    assert not client.deleted_item_ids
+    assert len(client.queue_items) == 1
 
 
 async def test_handler_never_calls_langsmith() -> None:
@@ -836,10 +949,78 @@ async def test_handler_never_calls_langsmith() -> None:
     await world.record_negative_feedback()
     await world.enqueue_review_job()
     assert not world.client.created
-    assert not world.client.queue_insertions
-    assert not world.client.read_run_calls
+    assert not world.client.items_created
+    assert not world.client.retrieve_calls
 
 
 async def test_review_run_id_is_stable_per_job() -> None:
     assert review_run_id("job-1") == review_run_id("job-1")
     assert review_run_id("job-1") != review_run_id("job-2")
+
+
+async def test_first_run_with_missing_project_creates_and_delivers() -> None:
+    """First review ever: the project does not exist yet — delivery works.
+
+    The eager project resolution returns None (not an error), the run
+    existence check is skipped (no project → no prior run), create_run
+    implicitly creates the project, and the queue item is addressed once
+    the project becomes resolvable.
+    """
+    world = World(
+        assessment=security_assessment(input_content_hash=expected_hash()),
+        client=FakeLangSmithClient(project_missing=True),
+    )
+    await world.actions.save(world.action)
+    await world.record_negative_feedback()
+    job_id = await world.enqueue_review_job()
+
+    assert await world.worker().run_once() is True
+    job = world.jobs._jobs[job_id]
+    assert job.status == "completed"
+    assert job.langsmith_run_id == review_run_id(job_id)
+    assert len(world.client.created) == 1
+    # No project → no prior run → the existence check was skipped.
+    assert world.client.retrieve_calls == []
+    queue_id, items = world.client.items_created[0]
+    assert queue_id == QUEUE_ID
+    assert items[0]["project_id"] == "proj-1"
+    assert items[0]["run_id"] == review_run_id(job_id)
+
+
+async def test_queue_insertion_retries_when_project_unresolvable() -> None:
+    """Run created but the project UUID stays unresolvable — retry recovers.
+
+    The queue item API addresses runs by project UUID; while resolution
+    fails after run creation, the job sits in queue_pending with the run
+    ID persisted, and the next attempt completes the insertion.
+    """
+    world = World(assessment=security_assessment())
+
+    def _missing(project_name: str) -> Any:
+        raise LangSmithNotFoundError("project not found")
+
+    world.client.read_project = _missing  # type: ignore[method-assign]
+    await world.actions.save(world.action)
+    await world.record_negative_feedback()
+    job_id = await world.enqueue_review_job()
+    worker = world.worker()
+
+    await worker.run_once()
+    job = world.jobs._jobs[job_id]
+    assert job.status == "queue_pending"
+    assert job.langsmith_run_id == review_run_id(job_id)
+    assert not world.client.items_created
+
+    # The project becomes resolvable — the retry finishes the insertion.
+    world.client.read_project = (  # type: ignore[method-assign]
+        lambda project_name: SimpleNamespace(id="proj-1", name=project_name)
+    )
+    world.jobs._jobs[job_id] = replace(job, next_attempt_at=NOW)
+    await worker.run_once()
+    job = world.jobs._jobs[job_id]
+    assert job.status == "completed"
+    assert len(world.client.items_created) == 1
+    _, items = world.client.items_created[0]
+    assert items[0]["project_id"] == "proj-1"
+    # No duplicate run was created across the two attempts.
+    assert len(world.client.created) == 1

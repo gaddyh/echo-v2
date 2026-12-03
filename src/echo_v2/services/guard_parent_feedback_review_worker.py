@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol, cast
 
@@ -60,10 +60,56 @@ _BACKOFF_SECONDS = 30
 _RETENTION_SWEEP_INTERVAL_SECONDS = 3600.0
 
 
-class ReviewLangSmithClient(Protocol):
-    """The narrow LangSmith client surface the review worker needs."""
+class _RunsResource(Protocol):
+    """The SmithDB-backed run retrieval surface (async)."""
 
-    def read_run(self, run_id: str, load_child_runs: bool = False) -> Any: ...
+    async def retrieve(
+        self,
+        run_id: str,
+        *,
+        project_id: str,
+        selects: Any = None,
+        start_time: Any = None,
+    ) -> Any: ...
+
+
+class _AnnotationQueueItemsResource(Protocol):
+    """The annotation-queue items API surface (SmithDB-backed).
+
+    ``list`` is declared last: a method named ``list`` shadows the
+    builtin in the class-body annotations that follow it.
+    """
+
+    async def create(
+        self, queue_id: str, *, items: list[dict[str, Any]], **kwargs: Any
+    ) -> Any: ...
+
+    async def delete_all(self, queue_id: str, *, item_ids: list[str]) -> Any: ...
+
+    def list(
+        self,
+        queue_id: str,
+        *,
+        status: str,
+        item_type: str | None = None,
+        **kwargs: Any,
+    ) -> Any: ...
+
+
+class _AnnotationQueuesResource(Protocol):
+    @property
+    def items(self) -> _AnnotationQueueItemsResource: ...
+
+
+class ReviewLangSmithClient(Protocol):
+    """The narrow LangSmith client surface the review worker needs.
+
+    Run retrieval and queue insertion use the SmithDB-backed APIs
+    (``client.runs.retrieve``, ``client.annotation_queues.items.*``) —
+    the legacy ``read_run`` / annotation-queue run endpoints are
+    deprecated. ``create_run`` and ``read_project`` remain sync direct
+    ``Client`` methods (not deprecated).
+    """
 
     def create_run(
         self, name: str, inputs: dict[str, Any], run_type: str, **kwargs: Any
@@ -71,30 +117,36 @@ class ReviewLangSmithClient(Protocol):
 
     def read_project(self, project_name: str) -> Any: ...
 
-    def add_runs_to_annotation_queue(
-        self,
-        queue_id: str,
-        *,
-        runs: Sequence[dict[str, Any]] | None = None,
-        **kwargs: Any,
-    ) -> None: ...
+    @property
+    def runs(self) -> _RunsResource: ...
 
-    def delete_run_from_annotation_queue(
-        self, queue_id: str, *, run_id: str
-    ) -> None: ...
+    @property
+    def annotation_queues(self) -> _AnnotationQueuesResource: ...
 
 
-def remove_review_from_queue(
+async def remove_review_from_queue(
     client: ReviewLangSmithClient, *, queue_id: str, run_id: str
-) -> None:
-    """Authorized deletion path: remove one review run from the queue.
+) -> int:
+    """Authorized deletion path: remove the queue items for one review run.
 
-    The installed LangSmith SDK (0.13.0) has no per-run deletion API —
-    runs are removed from annotation queues here; full removal of the
-    review data additionally requires deleting the review project
-    (``client.delete_project``) or a workspace retention policy.
+    The items API deletes by item ID, so the items referencing the run are
+    resolved first (across every review status) and then removed. This
+    removes the run from reviewer workflows ONLY — it does NOT delete the
+    underlying run or its sensitive data; full removal still requires
+    deleting the review project or a workspace retention policy.
+
+    Returns the number of removed queue items.
     """
-    client.delete_run_from_annotation_queue(queue_id, run_id=run_id)
+    item_ids: list[str] = []
+    for status in ("needs_my_review", "needs_others_review", "archived"):
+        async for item in client.annotation_queues.items.list(
+            queue_id, status=status, item_type="RUN"
+        ):
+            if str(getattr(item, "run_id", "") or "") == run_id:
+                item_ids.append(str(item.id))
+    if item_ids:
+        await client.annotation_queues.items.delete_all(queue_id, item_ids=item_ids)
+    return len(item_ids)
 
 
 class GuardParentFeedbackReviewRetentionSweeper:
@@ -298,10 +350,16 @@ class GuardParentFeedbackReviewWorker:
         client = self._client_factory()
         run_exists = job.langsmith_run_id is not None
         try:
+            # Resolve the review project eagerly — the SmithDB-backed
+            # retrieve and queue-item APIs address runs by project UUID.
+            # On the very first review the project does not exist yet;
+            # resolution returns None and the run creation below creates
+            # the project implicitly.
+            project_id = await self._resolve_project_id(client)
             # 4. Create (or recover) the review run — idempotent.
             if job.langsmith_run_id is None:
                 run_id, start_time = await self._ensure_run(
-                    client, job=job, payload=payload
+                    client, job=job, payload=payload, project_id=project_id
                 )
                 created = await self._jobs.mark_run_created(
                     job.id,
@@ -368,18 +426,25 @@ class GuardParentFeedbackReviewWorker:
         *,
         job: GuardParentFeedbackReviewJob,
         payload: dict[str, dict[str, Any]],
+        project_id: str | None,
     ) -> tuple[str, datetime]:
         """Create the explicit review run with a stable identity.
 
         Returns ``(run_id, start_time)``. The run ID is deterministic per
         job, so a crash between run creation and the queue insertion (or
         a duplicate delivery attempt) can never produce a second run.
+        When the project is not resolvable yet (the very first review),
+        no prior run can exist and the existence check is skipped —
+        ``create_run`` creates the project implicitly.
         """
         run_id = review_run_id(job.id)
-        existing = await asyncio.to_thread(_read_run_quietly, client, run_id)
-        if existing is not None:
-            start = getattr(existing, "start_time", None) or self._clock()
-            return run_id, _as_utc(start)
+        if project_id is not None:
+            existing = await _retrieve_run_quietly(
+                client, run_id=run_id, project_id=project_id
+            )
+            if existing is not None:
+                start = getattr(existing, "start_time", None) or self._clock()
+                return run_id, _as_utc(start)
         start_time = self._clock()
         await asyncio.to_thread(
             client.create_run,
@@ -402,42 +467,68 @@ class GuardParentFeedbackReviewWorker:
         run_id: str,
         start_time: datetime | None,
     ) -> None:
-        session_id = await self._resolve_project_id(client)
+        project_id = await self._resolve_project_id(client)
+        if project_id is None:
+            # The review run exists only inside its project; the items
+            # API addresses it by project UUID. Retryable — the project
+            # becomes resolvable once the run creation is indexed.
+            raise RuntimeError("review project uuid not resolvable")
         if start_time is None:
-            run = await asyncio.to_thread(client.read_run, run_id)
+            run = await client.runs.retrieve(
+                run_id,
+                project_id=project_id,
+                selects=["ID", "START_TIME"],
+            )
             start_time = _as_utc(getattr(run, "start_time", None) or self._clock())
-        await asyncio.to_thread(
-            client.add_runs_to_annotation_queue,
+        await client.annotation_queues.items.create(
             self._queue_id,
-            runs=[
+            items=[
                 {
+                    "item_type": "RUN",
                     "run_id": run_id,
-                    "session_id": session_id,
-                    "start_time": start_time,
+                    "project_id": project_id,
+                    "start_time": _iso(start_time),
                 }
             ],
         )
 
-    async def _resolve_project_id(self, client: ReviewLangSmithClient) -> str:
+    async def _resolve_project_id(self, client: ReviewLangSmithClient) -> str | None:
+        """Resolve the review project UUID, or ``None`` when it does not exist.
+
+        ``read_project`` is a direct ``Client`` method and keeps raising
+        the legacy not-found exception; a missing project (the very
+        first review) is not an error — ``create_run`` creates it. Only
+        successful resolutions are cached.
+        """
         if self._project_id is None:
-            project = await asyncio.to_thread(
-                client.read_project, project_name=self._project_name
-            )
+            from langsmith.utils import LangSmithNotFoundError
+
+            try:
+                project = await asyncio.to_thread(
+                    client.read_project, project_name=self._project_name
+                )
+            except LangSmithNotFoundError:
+                return None
             self._project_id = str(project.id)
         return self._project_id
 
 
-def _read_run_quietly(client: ReviewLangSmithClient, run_id: str) -> Any:
-    """Read a run; ``None`` only when it does not exist (yet).
+async def _retrieve_run_quietly(
+    client: ReviewLangSmithClient, *, run_id: str, project_id: str
+) -> Any:
+    """Retrieve a run; ``None`` only when it does not exist (yet).
 
+    The SmithDB-backed methods raise the new ``langsmith.NotFoundError``.
     Anything else (outage, auth failure) propagates so the job retries
     with backoff instead of blindly re-creating the run.
     """
-    from langsmith.utils import LangSmithNotFoundError
+    from langsmith import NotFoundError
 
     try:
-        return client.read_run(run_id)
-    except LangSmithNotFoundError:
+        return await client.runs.retrieve(
+            run_id, project_id=project_id, selects=["ID", "START_TIME"]
+        )
+    except NotFoundError:
         return None
 
 
@@ -445,3 +536,8 @@ def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value
+
+
+def _iso(value: datetime) -> str:
+    """RFC3339 form for the queue-item lookup keys."""
+    return _as_utc(value).isoformat()

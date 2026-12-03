@@ -1361,7 +1361,7 @@ async def test_run_judge_adds_to_annotation_queue_on_low_score():
     assert create_kwargs["queue_id"] == "queue-123"
     items = create_kwargs["items"]
     assert items[0]["run_id"] == "judge-run-2"
-    assert items[0]["session_id"] == "proj-123"
+    assert items[0]["project_id"] == "proj-123"
 
 
 async def test_run_judge_annotation_queue_failure_logged():

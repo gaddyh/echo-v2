@@ -687,7 +687,7 @@ class GuardSimpleAnalysisWorker:
                     {
                         "item_type": "RUN",
                         "run_id": job.judge_run_id,
-                        "session_id": self._langsmith_project_id,
+                        "project_id": self._langsmith_project_id,
                         "start_time": job.judge_run_start_time,
                     }
                 ],
