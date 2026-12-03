@@ -1,11 +1,10 @@
 """Incident Matcher evaluation — real LLM, fully isolated.
 
-Replays the gold assessment sequences. Every example carries the
-candidate state production replay would have accumulated before that
-assessment, so examples can run independently while preserving the
-sequential semantics. Never invokes analyzers or judges. Excluded from
-ordinary pytest/CI runs via the ``eval_incident_matcher`` and
-``eval_guard`` markers.
+Every example carries the candidate state production replay would have
+accumulated before that assessment, so examples can run independently
+while preserving the sequential semantics. Never invokes analyzers or
+judges. With ``GUARD_EVAL_SOURCE=langsmith`` the examples (including
+reference outputs) come from the remote dataset.
 """
 
 from __future__ import annotations
@@ -20,9 +19,13 @@ from echo_v2.evals.evaluators import incident_matcher_evaluator
 from echo_v2.evals.experiment_metadata import collect_experiment_metadata
 from echo_v2.services.incident_matcher import IncidentMatcher
 from tests.evaluation.guard.eval_support import (
+    assert_full_contract,
+    dataset_version_for_metadata,
+    full_contract_rate,
+    load_matcher_examples,
     make_matcher_target,
-    matcher_examples,
     options_from_env,
+    upload_results_for,
 )
 
 pytestmark = [
@@ -38,17 +41,7 @@ pytestmark = [
 async def test_incident_matcher_gold() -> None:
     options = options_from_env()
     client = Client() if options.source == "langsmith" else None
-    examples = matcher_examples()
-    if options.case_ids:
-        examples = [
-            example
-            for example in examples
-            if (example.metadata or {}).get("case_id") in options.case_ids
-        ]
-    if options.limit:
-        examples = examples[: options.limit]
-    if not examples:
-        pytest.fail("no incident matcher examples matched the filter")
+    examples = load_matcher_examples(options, client=client)
     model = os.environ.get(
         "INCIDENT_MATCHER_LLM_MODEL",
         os.environ.get("GUARD_LLM_MODEL_NAME", "gpt-4.1"),
@@ -63,7 +56,7 @@ async def test_incident_matcher_gold() -> None:
             component="incident-matcher",
             model=model,
             dataset_name="echo-guard-incident-matcher",
-            dataset_version=options.dataset_version,
+            dataset_version=dataset_version_for_metadata(options),
             dataset_split=options.split,
             prompt_version="incident-matcher-v1",
             repetitions=options.repetitions,
@@ -73,22 +66,11 @@ async def test_incident_matcher_gold() -> None:
         num_repetitions=options.repetitions,
         max_concurrency=options.concurrency,
         client=client,
+        upload_results=upload_results_for(options),
         error_handling="log",
     )
     print(f"experiment: {results.url or results.experiment_name}")
-    total = passed = 0
-    async for row in results:
-        for result in row.evaluation_results.get("results", []):
-            if result.key == "full_contract":
-                total += 1
-                if result.score is True or result.score == 1:
-                    passed += 1
-    rate = passed / total if total else None
+    rate = await full_contract_rate(results)
     print(f"full_contract pass rate: {rate}")
     await openai_client.close()
-    threshold = float(os.environ.get("GUARD_EVAL_MIN_PASS_RATE", "1.0"))
-    if not options.report_only and rate is not None and rate < threshold:
-        pytest.fail(
-            f"incident-matcher full-contract pass rate {rate:.3f} < "
-            f"{threshold} (set GUARD_EVAL_REPORT_ONLY=1 to explore without failing)"
-        )
+    assert_full_contract(rate, options, "incident-matcher")

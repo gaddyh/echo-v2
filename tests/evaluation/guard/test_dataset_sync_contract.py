@@ -32,6 +32,7 @@ def _example(
         "content_hash": content_hash,
         "case_id": key.split(":")[1],
         "split": "dev",
+        "origin": "synthetic",
     }
     if human_reviewed:
         metadata["human_reviewed"] = True

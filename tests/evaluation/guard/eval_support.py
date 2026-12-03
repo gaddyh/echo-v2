@@ -37,12 +37,16 @@ __all__ = [
     "conversation_from_payload",
     "load_examples",
     "load_gold",
+    "load_judge_examples",
+    "load_matcher_examples",
     "make_exposure_target",
     "make_judge_target",
     "make_matcher_target",
     "make_security_target",
+    "matcher_case_origin",
     "matcher_examples",
     "options_from_env",
+    "remote_examples",
 ]
 
 GOLD_PATH = Path(__file__).resolve().parent / "gold" / "canonical_v1.json"
@@ -192,6 +196,104 @@ class EvalOptions:
         )
 
 
+def remote_examples(
+    dataset_name: str,
+    options: EvalOptions,
+    client: Any,
+) -> list[schemas.Example]:
+    """Read examples from a (possibly frozen) LangSmith dataset.
+
+    Reference outputs come from the remote dataset, so editing an
+    expected output in LangSmith changes the next evaluation without a
+    repository change.
+    """
+    if client is None:
+        raise ValueError("langsmith source requires a client")
+    kwargs: dict[str, Any] = {"dataset_name": dataset_name}
+    if options.dataset_version:
+        kwargs["as_of"] = options.dataset_version
+    if options.split:
+        kwargs["splits"] = [options.split]
+    examples = list(client.list_examples(**kwargs))
+    if options.case_ids:
+        examples = [
+            example
+            for example in examples
+            if (example.metadata or {}).get("case_id") in options.case_ids
+        ]
+    if options.family:
+        examples = [
+            example
+            for example in examples
+            if (example.metadata or {}).get("family") == options.family
+        ]
+    if not examples:
+        raise ValueError(f"no remote examples matched the filter for {dataset_name}")
+    return examples[: options.limit] if options.limit else examples
+
+
+def dataset_version_for_metadata(options: EvalOptions) -> str | None:
+    """Never claim a remote dataset version when evaluating local examples."""
+    return options.dataset_version if options.source == "langsmith" else None
+
+
+def upload_results_for(options: EvalOptions) -> bool:
+    """Restrict uploads so restricted content cannot reach experiment traces.
+
+    Local runs that include privacy-restricted conversations are kept
+    offline (results are computed but not uploaded). Remote datasets
+    already went through the sync's privacy gate.
+    """
+    if options.source == "local" and options.include_real:
+        print(
+            "GUARD_EVAL_INCLUDE_REAL with local examples: "
+            "upload_results disabled to keep restricted content out of "
+            "LangSmith experiment traces"
+        )
+        return False
+    return True
+
+
+async def full_contract_rate(results: Any) -> float | None:
+    """Aggregate the full_contract feedback over all result rows."""
+    total = passed = 0
+    async for row in results:
+        feedback = (row.get("evaluation_results") or {}).get("results", [])
+        for result in feedback:
+            if result.key == "full_contract":
+                total += 1
+                if result.score is True or result.score == 1:
+                    passed += 1
+    return passed / total if total else None
+
+
+def assert_full_contract(
+    rate: float | None,
+    options: EvalOptions,
+    component: str,
+) -> None:
+    """Fail on a sub-threshold rate AND on missing evaluator scores.
+
+    A run that produced no full_contract feedback at all must never
+    silently pass.
+    """
+    import pytest
+
+    threshold = float(os.environ.get("GUARD_EVAL_MIN_PASS_RATE", "1.0"))
+    if rate is None:
+        if not options.report_only:
+            pytest.fail(
+                f"{component}: no full_contract feedback scores were produced "
+                "— refusing to pass a run without evaluator results"
+            )
+        return
+    if not options.report_only and rate < threshold:
+        pytest.fail(
+            f"{component} full-contract pass rate {rate:.3f} < {threshold} "
+            "(set GUARD_EVAL_REPORT_ONLY=1 to explore without failing)"
+        )
+
+
 def load_examples(
     analyzer: str,
     options: EvalOptions,
@@ -200,29 +302,7 @@ def load_examples(
 ) -> list[schemas.Example]:
     """Load examples locally or from the frozen LangSmith dataset."""
     if options.source == "langsmith":
-        if client is None:
-            raise ValueError("langsmith source requires a client")
-        kwargs: dict[str, Any] = {"dataset_name": f"echo-guard-{analyzer}"}
-        if options.dataset_version:
-            kwargs["as_of"] = options.dataset_version
-        if options.split:
-            kwargs["splits"] = [options.split]
-        examples = list(client.list_examples(**kwargs))
-        if options.case_ids:
-            examples = [
-                example
-                for example in examples
-                if (example.metadata or {}).get("case_id") in options.case_ids
-            ]
-        if options.family:
-            examples = [
-                example
-                for example in examples
-                if (example.metadata or {}).get("family") == options.family
-            ]
-        if not examples:
-            raise ValueError("no remote examples matched the filter")
-        return examples[: options.limit] if options.limit else examples
+        return remote_examples(f"echo-guard-{analyzer}", options, client)
     return build_examples(
         load_gold(),
         analyzer=analyzer,
@@ -232,6 +312,136 @@ def load_examples(
         include_restricted=options.include_real,
         limit=options.limit,
     )
+
+
+def load_judge_examples(
+    guard_type: str,
+    options: EvalOptions,
+    *,
+    client: Any = None,
+) -> list[schemas.Example]:
+    """Load judge examples locally or from the LangSmith judge dataset."""
+    if options.source == "langsmith":
+        return remote_examples(f"echo-guard-{guard_type}-judge", options, client)
+    from tests.evaluation.guard.guard_judge_eval_cases import (
+        generate_judge_cases,
+        select_judge_cases,
+    )
+
+    cases = generate_judge_cases(guard_type, include_restricted=options.include_real)
+    if options.limit:
+        cases = select_judge_cases(cases, options.limit)
+    if options.case_ids:
+        cases = tuple(case for case in cases if case.case_id in options.case_ids)
+    return [judge_example(guard_type, case) for case in cases]
+
+
+def judge_example(guard_type: str, case: Any) -> schemas.Example:
+    """Convert a generated JudgeEvalCase into a sync-compatible Example."""
+    from echo_v2.evals.examples import with_content_hash
+
+    example_key = f"judge:{case.case_key}"
+    return with_content_hash(
+        schemas.Example(
+            id=uuid5(
+                NAMESPACE_URL,
+                f"echo-guard:echo-guard-{guard_type}-judge:{example_key}",
+            ),
+            inputs={
+                "serialized_input": case.serialized_input,
+                "analyzer_output": case.analyzer_output,
+                "analyzer_model": _analyzer_model(guard_type),
+                "analyzer_prompt_version": case.analyzer_prompt_version,
+                "analyzer_version": case.analyzer_version,
+                "analyzer_policy": case.analyzer_policy,
+                "context_hash": case.context_hash,
+            },
+            outputs={
+                "expected_verdict": case.expected_verdict,
+                "expected_failure_categories": list(case.expected_failure_categories),
+            },
+            metadata={
+                "schema_version": "guard-canonical-v1",
+                "example_key": example_key,
+                "guard_type": guard_type,
+                "case_id": case.case_id,
+                "checkpoint_id": case.checkpoint_id,
+                "variant": case.variant,
+                "variant_group": case.variant_group,
+                "family": "judge",
+                "split": "dev",
+                "source": f"generated from canonical {guard_type} gold",
+                "origin": case.origin,
+            },
+        )
+    )
+
+
+def _analyzer_model(guard_type: str) -> str:
+    shared = (
+        os.environ.get("GUARD_SIMPLE_LLM_MODEL")
+        or os.environ.get("GUARD_LLM_MODEL_NAME")
+        or os.environ.get("LLM_MODEL_NAME")
+        or "gpt-4.1"
+    )
+    specific = (
+        "GUARD_SIMPLE_LLM_MODEL"
+        if guard_type == "security"
+        else "GUARD_EXPOSURE_LLM_MODEL"
+    )
+    return os.environ.get(specific) or shared
+
+
+def judge_case_from_example(example: schemas.Example) -> Any:
+    """Reconstruct the JudgeEvalCase view of a (remote or local) example.
+
+    The judge summary metrics use the example's reference outputs, so
+    an expectation edited in LangSmith changes the next evaluation.
+    """
+    from tests.evaluation.guard.guard_judge_eval_cases import JudgeEvalCase
+
+    metadata = example.metadata or {}
+    outputs = example.outputs or {}
+    inputs = example.inputs or {}
+    guard_type = str(metadata.get("guard_type", "security"))
+    return JudgeEvalCase(
+        guard_type=guard_type,  # type: ignore[arg-type]
+        case_id=str(metadata.get("case_id", "")),
+        checkpoint_id=str(metadata.get("checkpoint_id", "")),
+        variant=str(metadata.get("variant", "")),
+        variant_group=str(metadata.get("variant_group", "")),
+        serialized_input=str(inputs.get("serialized_input", "")),
+        analyzer_output=dict(inputs.get("analyzer_output") or {}),
+        analyzer_policy=str(inputs.get("analyzer_policy", "")),
+        analyzer_prompt_version=str(inputs.get("analyzer_prompt_version", "")),
+        analyzer_version=str(inputs.get("analyzer_version", "")),
+        expected_verdict=outputs.get("expected_verdict") or "correct",  # type: ignore[arg-type]
+        expected_failure_categories=tuple(
+            outputs.get("expected_failure_categories") or []
+        ),
+    )
+
+
+def load_matcher_examples(
+    options: EvalOptions,
+    *,
+    client: Any = None,
+) -> list[schemas.Example]:
+    """Load matcher examples locally or from the LangSmith dataset."""
+    if options.source == "langsmith":
+        return remote_examples("echo-guard-incident-matcher", options, client)
+    examples = matcher_examples(include_restricted=options.include_real)
+    if options.case_ids:
+        examples = [
+            example
+            for example in examples
+            if (example.metadata or {}).get("case_id") in options.case_ids
+        ]
+    if options.limit:
+        examples = examples[: options.limit]
+    if not examples:
+        raise ValueError("no incident matcher examples matched the filter")
+    return examples
 
 
 def conversation_from_payload(payload: dict[str, Any]) -> SimpleConversation:
@@ -417,16 +627,35 @@ def _parse_dt(value: str) -> Any:
 # ---------------------------------------------------------------------------
 
 
-def matcher_examples() -> list[schemas.Example]:
+# Provenance audit of the matcher gold cases:
+# - "mikush_pain_breathing" replays eight REAL production assessment
+#   summaries (they contain the monitored child's name) — classified
+#   real_pseudonymized and gated from upload/evaluation by default.
+# - Every other case is an authored fixture (the standard synthetic
+#   "Shay" scenarios) — synthetic.
+MATCHER_CASE_ORIGINS: dict[str, str] = {
+    "mikush_pain_breathing": "real_pseudonymized",
+}
+
+
+def matcher_case_origin(case_id: str) -> str:
+    return MATCHER_CASE_ORIGINS.get(case_id, "synthetic")
+
+
+def matcher_examples(*, include_restricted: bool = False) -> list[schemas.Example]:
     """Build self-contained matcher examples from the gold sequences.
 
     Each example carries the candidate state that production replay
     would have accumulated *before* that assessment, so every example
     can be evaluated independently. The accumulation is deterministic
-    because it follows the gold decisions.
+    because it follows the gold decisions. Privacy-restricted cases
+    (real production assessments) are excluded unless explicitly
+    authorized via ``include_restricted``.
     """
     from dataclasses import replace
 
+    from echo_v2.evals.canonical import UPLOAD_RESTRICTED_ORIGINS
+    from echo_v2.evals.examples import with_content_hash
     from echo_v2.services.incident_matcher import (
         IncidentCandidate,
         IncidentMatchDecision,
@@ -435,56 +664,59 @@ def matcher_examples() -> list[schemas.Example]:
 
     examples: list[schemas.Example] = []
     for case in CASES:
+        origin = matcher_case_origin(case.case_id)
+        if not include_restricted and origin in UPLOAD_RESTRICTED_ORIGINS:
+            continue
         incidents: list[IncidentCandidate] = []
         for spec in case.assessments:
             example_key = f"matcher:{case.case_id}:{spec.assessment_id}"
             examples.append(
-                schemas.Example(
-                    id=uuid5(
-                        NAMESPACE_URL,
-                        f"echo-guard:echo-guard-incident-matcher:{example_key}",
-                    ),
-                    inputs={
-                        "alert_type": spec.alert_type or case.alert_type,
-                        "assessment": {
-                            "summary": spec.summary,
-                            "reason": spec.reason,
-                            "evidence_message_ids": list(spec.evidence_message_ids),
-                            "created_at": spec.created_at.isoformat(),
-                        },
-                        "candidates": [
-                            {
-                                "id": incident.id,
-                                "alert_type": incident.alert_type,
-                                "issue_summary": incident.issue_summary,
-                                "severity_summary": incident.severity_summary,
-                                "first_seen_at": incident.first_seen_at.isoformat(),
-                                "last_seen_at": incident.last_seen_at.isoformat(),
-                                "evidence_message_ids": list(
-                                    incident.evidence_message_ids
-                                ),
-                            }
-                            for incident in incidents
-                        ],
-                        "case_title": case.title,
-                    },
-                    outputs={
-                        "expected_decision": spec.expected_decision.value,
-                        "expected_incident_id": spec.expected_incident_id,
-                    },
-                    metadata={
-                        "schema_version": "guard-canonical-v1",
-                        "example_key": example_key,
-                        "case_id": case.case_id,
-                        "assessment_id": spec.assessment_id,
-                        "family": "incident_matcher",
-                        "split": "dev",
-                        "source": "tests/evaluation/guard/incident_matcher_cases.py",
-                        "origin": "synthetic",
-                        "content_hash": _matcher_content_hash(
-                            case.case_id, spec.assessment_id
+                with_content_hash(
+                    schemas.Example(
+                        id=uuid5(
+                            NAMESPACE_URL,
+                            f"echo-guard:echo-guard-incident-matcher:{example_key}",
                         ),
-                    },
+                        inputs={
+                            "alert_type": spec.alert_type or case.alert_type,
+                            "assessment": {
+                                "summary": spec.summary,
+                                "reason": spec.reason,
+                                "evidence_message_ids": list(spec.evidence_message_ids),
+                                "created_at": spec.created_at.isoformat(),
+                            },
+                            "candidates": [
+                                {
+                                    "id": incident.id,
+                                    "alert_type": incident.alert_type,
+                                    "issue_summary": incident.issue_summary,
+                                    "severity_summary": incident.severity_summary,
+                                    "first_seen_at": incident.first_seen_at.isoformat(),
+                                    "last_seen_at": incident.last_seen_at.isoformat(),
+                                    "evidence_message_ids": list(
+                                        incident.evidence_message_ids
+                                    ),
+                                }
+                                for incident in incidents
+                            ],
+                            "case_title": case.title,
+                        },
+                        outputs={
+                            "expected_decision": spec.expected_decision.value,
+                            "expected_incident_id": spec.expected_incident_id,
+                        },
+                        metadata={
+                            "schema_version": "guard-canonical-v1",
+                            "example_key": example_key,
+                            "case_id": case.case_id,
+                            "checkpoint_id": spec.assessment_id,
+                            "assessment_id": spec.assessment_id,
+                            "family": "incident_matcher",
+                            "split": "dev",
+                            "source": "tests/evaluation/guard/incident_matcher_cases.py",
+                            "origin": origin,
+                        },
+                    )
                 )
             )
             if spec.expected_decision is IncidentMatchDecision.NEW_INCIDENT:
@@ -521,15 +753,13 @@ def matcher_examples() -> list[schemas.Example]:
                             spec.summary if escalated else existing.severity_summary
                         ),
                         last_seen_at=spec.created_at,
+                        # Sorted so the replay is byte-deterministic across
+                        # processes (set order is not stable).
                         evidence_message_ids=tuple(
-                            set(existing.evidence_message_ids)
-                            | set(spec.evidence_message_ids)
+                            sorted(
+                                set(existing.evidence_message_ids)
+                                | set(spec.evidence_message_ids)
+                            )
                         ),
                     )
     return examples
-
-
-def _matcher_content_hash(case_id: str, assessment_id: str) -> str:
-    import hashlib
-
-    return hashlib.sha256(f"matcher:{case_id}:{assessment_id}".encode()).hexdigest()

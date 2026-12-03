@@ -30,9 +30,13 @@ from echo_v2.services.guard_exposure_analyzer import (
     ExposureAnalyzer,
 )
 from tests.evaluation.guard.eval_support import (
+    assert_full_contract,
+    dataset_version_for_metadata,
+    full_contract_rate,
     load_examples,
     make_exposure_target,
     options_from_env,
+    upload_results_for,
 )
 
 pytestmark = [
@@ -57,17 +61,6 @@ def _model() -> str:
     )
 
 
-async def _full_contract_rate(results: object) -> float | None:
-    total = passed = 0
-    async for row in results:  # type: ignore[union-attr]
-        for result in row.evaluation_results.get("results", []):
-            if result.key == "full_contract":
-                total += 1
-                if result.score is True or result.score == 1:
-                    passed += 1
-    return passed / total if total else None
-
-
 async def test_exposure_analyzer_gold() -> None:
     options = options_from_env()
     client = Client() if options.source == "langsmith" else None
@@ -84,7 +77,7 @@ async def test_exposure_analyzer_gold() -> None:
             component="exposure-analyzer",
             model=model,
             dataset_name="echo-guard-exposure",
-            dataset_version=options.dataset_version,
+            dataset_version=dataset_version_for_metadata(options),
             dataset_split=options.split,
             analyzer_version=EXPOSURE_GUARD_ANALYZER_VERSION,
             prompt_version=EXPOSURE_GUARD_PROMPT_VERSION,
@@ -96,15 +89,11 @@ async def test_exposure_analyzer_gold() -> None:
         num_repetitions=options.repetitions,
         max_concurrency=options.concurrency,
         client=client,
+        upload_results=upload_results_for(options),
         error_handling="log",
     )
     print(f"experiment: {results.url or results.experiment_name}")
-    rate = await _full_contract_rate(results)
+    rate = await full_contract_rate(results)
     print(f"full_contract pass rate: {rate}")
     await openai_client.close()
-    threshold = float(os.environ.get("GUARD_EVAL_MIN_PASS_RATE", "1.0"))
-    if not options.report_only and rate is not None and rate < threshold:
-        pytest.fail(
-            f"exposure full-contract pass rate {rate:.3f} < {threshold} "
-            "(set GUARD_EVAL_REPORT_ONLY=1 to explore without failing)"
-        )
+    assert_full_contract(rate, options, "exposure")

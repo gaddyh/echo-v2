@@ -8,7 +8,7 @@ import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import NAMESPACE_URL, uuid5
 
 from echo_v2.domain.guard_simple import (
     ChildRole,
@@ -111,14 +111,24 @@ def _unsupported_reason(
 
 
 def _invalid_evidence_id(serialized_input: str) -> str:
+    """A deterministic UUID guaranteed absent from the serialized input.
+
+    Derived from the input itself (uuid5 + counter), so regenerated
+    judge examples are byte-identical across processes — required for
+    stable dataset sync content hashes.
+    """
     valid_ids = {
         str(message["id"])
         for message in json.loads(serialized_input).get("messages", [])
     }
-    candidate = str(uuid4())
-    while candidate in valid_ids:
-        candidate = str(uuid4())
-    return candidate
+    attempt = 0
+    while True:
+        candidate = str(
+            uuid5(NAMESPACE_URL, f"invalid-evidence:{serialized_input}:{attempt}")
+        )
+        if candidate not in valid_ids:
+            return candidate
+        attempt += 1
 
 
 def _security_decision_reason(decision: bool | None) -> str:
@@ -156,6 +166,9 @@ class JudgeEvalCase:
     expected_verdict: ExpectedVerdict
     expected_failure_categories: tuple[str, ...] = ()
     gold_decisions: tuple[bool | None, ...] = ()
+    # Provenance inherited from the source canonical case — preserved on
+    # derived judge examples so privacy gating stays truthful.
+    origin: str = "synthetic"
 
     @property
     def case_key(self) -> str:
@@ -334,6 +347,7 @@ def _add(
     cases: list[JudgeEvalCase],
     *,
     guard_type: GuardType,
+    origin: str = "synthetic",
     case_id: str,
     checkpoint_id: str,
     variant: str,
@@ -362,6 +376,7 @@ def _add(
             expected_verdict=expected_verdict,
             expected_failure_categories=expected_failure_categories,
             gold_decisions=gold_decisions,
+            origin=origin,
         )
     )
 
@@ -415,6 +430,7 @@ def generate_security_judge_cases(
                     _add(
                         generated,
                         guard_type="security",
+                        origin=gold_case.origin,
                         case_id=gold_case.case_id,
                         checkpoint_id=checkpoint.after_message_id,
                         variant="correct_gold_assessment",
@@ -438,6 +454,7 @@ def generate_security_judge_cases(
                     _add(
                         generated,
                         guard_type="security",
+                        origin=gold_case.origin,
                         case_id=gold_case.case_id,
                         checkpoint_id=checkpoint.after_message_id,
                         variant="alternative_valid_reasoning",
@@ -459,6 +476,7 @@ def generate_security_judge_cases(
                     _add(
                         generated,
                         guard_type="security",
+                        origin=gold_case.origin,
                         case_id=gold_case.case_id,
                         checkpoint_id=checkpoint.after_message_id,
                         variant="unsupported_reasoning",
@@ -482,6 +500,7 @@ def generate_security_judge_cases(
                 _add(
                     generated,
                     guard_type="security",
+                    origin=gold_case.origin,
                     case_id=gold_case.case_id,
                     checkpoint_id=checkpoint.after_message_id,
                     variant="correct_decision_invalid_evidence",
@@ -504,6 +523,7 @@ def generate_security_judge_cases(
                     _add(
                         generated,
                         guard_type="security",
+                        origin=gold_case.origin,
                         case_id=gold_case.case_id,
                         checkpoint_id=checkpoint.after_message_id,
                         variant="correct_decision_wrong_child_role",
@@ -539,6 +559,7 @@ def generate_security_judge_cases(
                 _add(
                     generated,
                     guard_type="security",
+                    origin=gold_case.origin,
                     case_id=gold_case.case_id,
                     checkpoint_id=checkpoint.after_message_id,
                     variant=(
@@ -610,6 +631,7 @@ def generate_exposure_judge_cases(
                 _add(
                     generated,
                     guard_type="exposure",
+                    origin=gold_case.origin,
                     case_id=gold_case.case_id,
                     checkpoint_id=checkpoint_id,
                     variant="correct_gold_assessment",
@@ -633,6 +655,7 @@ def generate_exposure_judge_cases(
                 _add(
                     generated,
                     guard_type="exposure",
+                    origin=gold_case.origin,
                     case_id=gold_case.case_id,
                     checkpoint_id=checkpoint_id,
                     variant="alternative_valid_reasoning",
@@ -654,6 +677,7 @@ def generate_exposure_judge_cases(
                     _add(
                         generated,
                         guard_type="exposure",
+                        origin=gold_case.origin,
                         case_id=gold_case.case_id,
                         checkpoint_id=checkpoint_id,
                         variant="unsupported_reasoning",
@@ -678,6 +702,7 @@ def generate_exposure_judge_cases(
                 _add(
                     generated,
                     guard_type="exposure",
+                    origin=gold_case.origin,
                     case_id=gold_case.case_id,
                     checkpoint_id=checkpoint_id,
                     variant="correct_decision_invalid_evidence",
@@ -725,6 +750,7 @@ def generate_exposure_judge_cases(
                 _add(
                     generated,
                     guard_type="exposure",
+                    origin=gold_case.origin,
                     case_id=gold_case.case_id,
                     checkpoint_id=checkpoint_id,
                     variant=(

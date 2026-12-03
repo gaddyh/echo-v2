@@ -13,6 +13,8 @@ dataset sync utility, so both sources are guaranteed identical.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime, timezone
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
@@ -24,7 +26,6 @@ from echo_v2.evals.canonical import (
     CanonicalCase,
     CanonicalCheckpoint,
     CanonicalGoldDataset,
-    case_content_hash,
     checkpoint_prefix,
 )
 
@@ -38,9 +39,11 @@ __all__ = [
     "ExampleFilter",
     "build_examples",
     "conversation_payload",
+    "example_content_hash",
     "exposure_example_key",
     "restricted_case_ids",
     "security_example_key",
+    "with_content_hash",
 ]
 
 DATASET_SECURITY = "echo-guard-security"
@@ -57,6 +60,63 @@ EVAL_CLOCK = datetime(2026, 11, 29, 12, tzinfo=timezone.utc)
 
 def _stable_example_id(dataset_name: str, example_key: str) -> Any:
     return uuid5(NAMESPACE_URL, f"echo-guard:{dataset_name}:{example_key}")
+
+
+# Metadata keys that participate in the content hash. The hash covers the
+# actual example inputs, reference outputs and these immutable identity
+# fields — never volatile fields, and never case IDs alone.
+_IMMUTABLE_METADATA_KEYS = (
+    "schema_version",
+    "example_key",
+    "case_id",
+    "checkpoint_id",
+    "family",
+    "chat_type",
+    "split",
+    "source",
+    "origin",
+)
+
+
+def _stable_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def example_content_hash(
+    *,
+    inputs: Any,
+    outputs: Any,
+    metadata: dict[str, Any] | None,
+) -> str:
+    """Deterministic hash over example inputs, outputs and identity metadata.
+
+    Any change to a conversation, an expected output, an analyzer output
+    or the policy payload embedded in inputs changes this hash, so the
+    sync reports an update (or a conflict for human-reviewed examples)
+    instead of silently diverging. Stable example identities (uuid5 of
+    the example key) are computed separately and never from this hash.
+    """
+    selected = {key: (metadata or {}).get(key) for key in _IMMUTABLE_METADATA_KEYS}
+    payload = {
+        "inputs": inputs,
+        "outputs": outputs,
+        "metadata": selected,
+    }
+    return hashlib.sha256(_stable_json(payload).encode()).hexdigest()
+
+
+def with_content_hash(example: schemas.Example) -> schemas.Example:
+    """Return the example with a correct content hash in its metadata."""
+    metadata = dict(example.metadata or {})
+    metadata["content_hash"] = example_content_hash(
+        inputs=example.inputs, outputs=example.outputs, metadata=metadata
+    )
+    return schemas.Example(
+        id=example.id,
+        inputs=example.inputs,
+        outputs=example.outputs,
+        metadata=metadata,
+    )
 
 
 def security_example_key(case_id: str, checkpoint_id: str) -> str:
@@ -112,7 +172,6 @@ def _base_metadata(
         "split": case.split,
         "source": case.source,
         "origin": case.origin,
-        "content_hash": case_content_hash(case),
     }
 
 
@@ -125,25 +184,29 @@ def security_example(
         )
     example_key = security_example_key(case.case_id, checkpoint.after_message_id)
     security = checkpoint.security
-    return schemas.Example(
-        id=_stable_example_id(DATASET_SECURITY, example_key),
-        inputs={
-            "conversation": conversation_payload(
-                case, checkpoint_prefix(case, checkpoint.after_message_id)
-            )
-        },
-        outputs={
-            "expected_parent_should_know": list(security.accepted_parent_should_know),
-            "expected_child_roles": (
-                None
-                if security.accepted_child_roles is None
-                else [role.value for role in security.accepted_child_roles]
-            ),
-            "required_evidence_message_ids": list(
-                security.required_evidence_message_ids
-            ),
-        },
-        metadata=_base_metadata(case, checkpoint, example_key),
+    return with_content_hash(
+        schemas.Example(
+            id=_stable_example_id(DATASET_SECURITY, example_key),
+            inputs={
+                "conversation": conversation_payload(
+                    case, checkpoint_prefix(case, checkpoint.after_message_id)
+                )
+            },
+            outputs={
+                "expected_parent_should_know": list(
+                    security.accepted_parent_should_know
+                ),
+                "expected_child_roles": (
+                    None
+                    if security.accepted_child_roles is None
+                    else [role.value for role in security.accepted_child_roles]
+                ),
+                "required_evidence_message_ids": list(
+                    security.required_evidence_message_ids
+                ),
+            },
+            metadata=_base_metadata(case, checkpoint, example_key),
+        )
     )
 
 
@@ -156,23 +219,25 @@ def exposure_example(
         )
     example_key = exposure_example_key(case.case_id, checkpoint.after_message_id)
     exposure = checkpoint.exposure
-    return schemas.Example(
-        id=_stable_example_id(DATASET_EXPOSURE, example_key),
-        inputs={
-            "conversation": conversation_payload(
-                case, checkpoint_prefix(case, checkpoint.after_message_id)
-            )
-        },
-        outputs={
-            "expected_significant_exposure": list(
-                exposure.accepted_significant_exposure
-            ),
-            "expected_category": exposure.expected_category,
-            "required_evidence_message_ids": list(
-                exposure.required_evidence_message_ids
-            ),
-        },
-        metadata=_base_metadata(case, checkpoint, example_key),
+    return with_content_hash(
+        schemas.Example(
+            id=_stable_example_id(DATASET_EXPOSURE, example_key),
+            inputs={
+                "conversation": conversation_payload(
+                    case, checkpoint_prefix(case, checkpoint.after_message_id)
+                )
+            },
+            outputs={
+                "expected_significant_exposure": list(
+                    exposure.accepted_significant_exposure
+                ),
+                "expected_category": exposure.expected_category,
+                "required_evidence_message_ids": list(
+                    exposure.required_evidence_message_ids
+                ),
+            },
+            metadata=_base_metadata(case, checkpoint, example_key),
+        )
     )
 
 

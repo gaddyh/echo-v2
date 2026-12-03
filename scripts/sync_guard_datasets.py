@@ -44,6 +44,7 @@ from echo_v2.evals.examples import (
     build_examples,
 )
 from tests.evaluation.guard.eval_support import (
+    judge_example,
     load_gold,
     matcher_examples,
     options_from_env,
@@ -70,81 +71,24 @@ def _analyzer_examples(name: str, include_real: bool) -> list[schemas.Example]:
     )
 
 
-def _judge_examples(guard_type: str) -> list[schemas.Example]:
-    from uuid import NAMESPACE_URL, uuid5
-
+def _judge_examples(guard_type: str, allow_real: bool) -> list[schemas.Example]:
     from tests.evaluation.guard.guard_judge_eval_cases import (
         generate_judge_cases,
     )
 
-    examples: list[schemas.Example] = []
-    for case in generate_judge_cases(guard_type):  # type: ignore[arg-type]
-        example_key = f"judge:{case.case_key}"
-        examples.append(
-            schemas.Example(
-                id=uuid5(
-                    NAMESPACE_URL,
-                    f"echo-guard:{DATASETS[guard_type + '-judge']}:{example_key}",
-                ),
-                inputs={
-                    "serialized_input": case.serialized_input,
-                    "analyzer_output": case.analyzer_output,
-                    "analyzer_model": _analyzer_model(guard_type),
-                    "analyzer_prompt_version": case.analyzer_prompt_version,
-                    "analyzer_version": case.analyzer_version,
-                    "analyzer_policy": case.analyzer_policy,
-                    "context_hash": case.context_hash,
-                },
-                outputs={
-                    "expected_verdict": case.expected_verdict,
-                    "expected_failure_categories": list(
-                        case.expected_failure_categories
-                    ),
-                },
-                metadata={
-                    "schema_version": "guard-canonical-v1",
-                    "example_key": example_key,
-                    "guard_type": guard_type,
-                    "case_id": case.case_id,
-                    "checkpoint_id": case.checkpoint_id,
-                    "variant": case.variant,
-                    "variant_group": case.variant_group,
-                    "family": "judge",
-                    "split": "dev",
-                    "source": "generated from echo-guard-"
-                    + guard_type
-                    + " canonical gold",
-                    "origin": "synthetic",
-                    "content_hash": case.context_hash,
-                },
-            )
-        )
-    return examples
-
-
-def _analyzer_model(guard_type: str) -> str:
-    import os
-
-    shared = (
-        os.environ.get("GUARD_SIMPLE_LLM_MODEL")
-        or os.environ.get("GUARD_LLM_MODEL_NAME")
-        or os.environ.get("LLM_MODEL_NAME")
-        or "gpt-4.1"
+    cases = generate_judge_cases(
+        guard_type,  # type: ignore[arg-type]
+        include_restricted=allow_real,
     )
-    specific = (
-        "GUARD_SIMPLE_LLM_MODEL"
-        if guard_type == "security"
-        else "GUARD_EXPOSURE_LLM_MODEL"
-    )
-    return os.environ.get(specific) or shared
+    return [judge_example(guard_type, case) for case in cases]
 
 
 def _local_examples(name: str, allow_real: bool) -> list[schemas.Example]:
     if name in ("security", "exposure"):
         return _analyzer_examples(name, allow_real)
     if name in ("security-judge", "exposure-judge"):
-        return _judge_examples(name.removesuffix("-judge"))
-    return matcher_examples()
+        return _judge_examples(name.removesuffix("-judge"), allow_real)
+    return matcher_examples(include_restricted=allow_real)
 
 
 def main() -> int:

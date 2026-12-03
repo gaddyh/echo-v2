@@ -32,17 +32,25 @@ that is unlabeled for one analyzer is simply never scored for it.
 
 ## Datasets (LangSmith)
 
-| Dataset | Contents | Current local count |
-|---|---|---|
-| `echo-guard-security` | one example per Security-labeled checkpoint | 67 |
-| `echo-guard-exposure` | one example per Exposure-labeled checkpoint | 20 |
-| `echo-guard-security-judge` | generated judge cases (all variants) | 297 |
-| `echo-guard-exposure-judge` | generated judge cases (all variants) | 80 |
-| `echo-guard-incident-matcher` | self-contained assessment+history examples | 25 |
+| Dataset | Contents | Examples | Link |
+|---|---|---|---|
+| `echo-guard-security` | one example per Security-labeled checkpoint | 67 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/fb698d7a-1164-4119-a6b5-f932818f6ea2) |
+| `echo-guard-exposure` | one example per Exposure-labeled checkpoint | 20 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/99852d76-ea46-4a01-bdce-874f5e94c8e2) |
+| `echo-guard-security-judge` | generated judge cases (all variants) | 297 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/b4ea17d5-08ff-45e4-9545-e559cfcc20a7) |
+| `echo-guard-exposure-judge` | generated judge cases (all variants) | 80 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/275c9da9-7c6b-4966-b7bc-77b40c59619a) |
+| `echo-guard-incident-matcher` | self-contained assessment+history examples | 17 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/b2ee7f81-b784-4d29-9585-8c7e9404774d) |
 
-The workspace currently contains no `echo-guard-*` datasets (verified
-with `--list`). Until the migration below is applied and verified, the
-local canonical fixtures are the source of truth.
+**The migration has been applied and verified** (2026-12-03): every
+dataset was read back and checked for example counts, stable IDs,
+inputs, expected outputs, metadata, sync idempotency (second run: all
+`unchanged`), and privacy (no `real_pseudonymized` origin). Frozen
+backups of all five datasets are in
+`tests/evaluation/results/frozen_echo_guard_*_v1.json`. LangSmith is
+now the authoritative source for editable Gold examples; the local
+fixtures remain the fallback and migration source. The matcher dataset
+excludes the eight real production assessments from the
+`mikush_pain_breathing` case (they contain a real child's name) —
+they can be added only with explicit privacy authorization.
 
 ### Dataset import (dry run by default)
 
@@ -171,17 +179,66 @@ evaluation contract version, repetition count, and timestamp.
 Per-example latency and token usage are captured where the provider
 reports them (never invented).
 
-Before/after a prompt change (the core workflow):
+Before/after a prompt change (the core workflow) — both runs evaluate
+the **same frozen remote dataset version**, and experiment metadata
+never claims a dataset version for local runs:
 
 ```bash
-GUARD_EVAL_DATASET_VERSION=<frozen-tag> \
+# Run 1: baseline against the frozen remote version
+GUARD_EVAL_SOURCE=langsmith GUARD_EVAL_DATASET_VERSION=latest \
   .venv/bin/python -m pytest tests/evaluation/guard/test_eval_security_analyzer.py -m eval_security -v -s
-# edit the prompt, then repeat against the same frozen version
+
+# ...edit the production prompt locally...
+
+# Run 2: the SAME frozen version — the only variable is the prompt
+GUARD_EVAL_SOURCE=langsmith GUARD_EVAL_DATASET_VERSION=latest \
+  .venv/bin/python -m pytest tests/evaluation/guard/test_eval_security_analyzer.py -m eval_security -v -s
 ```
 
 Compare the two experiments in the LangSmith compare view (the
-runner prints the experiment URL). Baseline promotion is an explicit
-human decision — nothing advances automatically.
+runner prints the experiment URL); the per-example rows show exactly
+which checkpoints improved and which regressed. Baseline promotion
+is an explicit human decision — nothing advances automatically.
+
+### Expected API call counts
+
+Standalone suites (per repetition, defaults):
+
+| Suite | LLM calls |
+|---|---|
+| Security analyzer | 67 |
+| Exposure analyzer | 20 |
+| Security judge | 297 |
+| Exposure judge | 80 |
+| Incident matcher | 17 |
+| **Total (all five standalone)** | **481** |
+
+The umbrella `-m eval_guard` selection additionally runs the Incident
+Tracker integration evaluations (`test_incident_tracker_eval.py`,
+`test_incident_tracker_e2e.py`), which replay full conversations
+through the analyzer + matcher + tracker — expect several hundred
+additional LLM calls beyond the 481 above. Use the standalone suites
+for cheap, isolated runs.
+
+### Editing Gold examples directly in LangSmith
+
+After the migration, LangSmith is authoritative for editable Gold:
+
+1. Open a dataset (links above) and edit an example's **outputs**
+   (the reference expectations) or **inputs** (the conversation) in
+   the LangSmith UI.
+2. The next `GUARD_EVAL_SOURCE=langsmith` evaluation immediately uses
+   the edited expectation — no repository change required.
+3. To mark an example as human-reviewed (protected from local
+   overwrites), set `"human_reviewed": true` in its metadata. The
+   sync tool then reports a **conflict** instead of updating it when
+   local fixtures disagree — resolve deliberately, never silently.
+4. To fold a LangSmith edit back into the repository (recommended for
+   review history), apply the same edit to
+   `tests/evaluation/guard/gold/canonical_v1.json` so the local
+   fallback and the frozen backups stay consistent.
+5. Never delete examples remotely — the sync never deletes; prune by
+   removing them from the local fixtures after an explicit decision.
 
 ## Judges
 

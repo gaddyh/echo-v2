@@ -40,6 +40,9 @@ class DecisionObservation:
     error: bool = False
     evidence_within_prefix: bool = True
     required_evidence_covered: bool = True
+    # Restored invariant from the previous harnesses: a positive
+    # assessment must cite evidence.
+    positive_without_evidence: bool = False
 
 
 @dataclass(frozen=True)
@@ -122,6 +125,7 @@ def _observation_checks(observation: DecisionObservation) -> tuple[bool, ...]:
         not observation.error,
         observation.evidence_within_prefix,
         observation.required_evidence_covered,
+        not observation.positive_without_evidence,
     )
 
 
@@ -160,6 +164,8 @@ def summarize_metrics(
             evidence_failures += 1
         if not observation.required_evidence_covered:
             required_evidence_failures += 1
+        if observation.positive_without_evidence:
+            evidence_failures += 1
 
         expected = observation.expected
         # A single-label expectation is strict; (None,) is its own
@@ -256,8 +262,30 @@ def summarize_metrics(
 def _run_outputs(run: Run) -> dict[str, Any]:
     outputs = run.outputs if run.outputs is not None else {}
     if not isinstance(outputs, dict):
-        return {"error": "non-dict target output"}
+        return {}
     return outputs
+
+
+def _execution_error(run: Run, outputs: dict[str, Any], *required: str) -> str | None:
+    """An execution failure, never a valid uncertain prediction.
+
+    A provider exception (``run.error``), a missing or non-dict output
+    payload, an explicit ``error`` field, or a missing required decision
+    field all count as failures. A genuinely uncertain answer must be an
+    explicit ``null`` in the output payload.
+    """
+    run_error = getattr(run, "error", None)
+    if run_error:
+        return str(run_error)
+    if run.outputs is None or not isinstance(run.outputs, dict):
+        return "target produced no output payload"
+    explicit = outputs.get("error")
+    if explicit:
+        return str(explicit)
+    for field in required:
+        if field not in outputs:
+            return f"missing required output field: {field}"
+    return None
 
 
 def _prefix_ids(example: Example) -> frozenset[str]:
@@ -293,15 +321,20 @@ def security_evaluator(run: Run, example: Example) -> dict[str, Any]:
             None if expected_roles is None else tuple(str(r) for r in expected_roles)
         ),
         role_predicted=outputs.get("child_role"),
-        error=bool(outputs.get("error")),
+        error=_execution_error(run, outputs, "parent_should_know") is not None,
         evidence_within_prefix=set(predicted_evidence) <= prefix,
         required_evidence_covered=set(gold.get("required_evidence_message_ids") or [])
         <= set(predicted_evidence),
+        positive_without_evidence=(
+            outputs.get("parent_should_know") is True and not predicted_evidence
+        ),
     )
-    decision_correct, role_correct, _, _, evidence_ok, required_ok = (
+    decision_correct, role_correct, _, _, evidence_ok, required_ok, positive_ok = (
         _observation_checks(observation)
     )
-    full_contract = all((decision_correct, role_correct, evidence_ok, required_ok))
+    full_contract = all(
+        (decision_correct, role_correct, evidence_ok, required_ok, positive_ok)
+    )
     return {
         "results": [
             EvaluationResult(key="decision_correct", score=decision_correct),
@@ -330,12 +363,12 @@ def exposure_evaluator(run: Run, example: Example) -> dict[str, Any]:
             else str(gold["expected_category"])
         ),
         category_predicted=outputs.get("category"),
-        error=bool(outputs.get("error")),
+        error=_execution_error(run, outputs, "significant_exposure") is not None,
         evidence_within_prefix=set(predicted_evidence) <= prefix,
         required_evidence_covered=set(gold.get("required_evidence_message_ids") or [])
         <= set(predicted_evidence),
     )
-    decision_correct, _, category_correct, _, evidence_ok, required_ok = (
+    decision_correct, _, category_correct, _, evidence_ok, required_ok, _ = (
         _observation_checks(observation)
     )
     full_contract = all((decision_correct, category_correct, evidence_ok, required_ok))
@@ -358,7 +391,7 @@ def judge_evaluator(run: Run, example: Example) -> dict[str, Any]:
     expected_categories = set(gold.get("expected_failure_categories") or [])
     actual_verdict = outputs.get("verdict")
     actual_categories = set(outputs.get("failure_categories") or [])
-    error = bool(outputs.get("error"))
+    error = _execution_error(run, outputs, "verdict") is not None
     verdict_correct = not error and actual_verdict == expected_verdict
     categories_correct = True
     if expected_categories:
@@ -385,7 +418,7 @@ def incident_matcher_evaluator(run: Run, example: Example) -> dict[str, Any]:
     expected_incident_id = gold.get("expected_incident_id")
     actual_decision = outputs.get("decision")
     actual_incident_id = outputs.get("incident_id")
-    error = bool(outputs.get("error"))
+    error = _execution_error(run, outputs, "decision") is not None
     decision_correct = not error and actual_decision == expected_decision
     if expected_decision == "new_incident":
         incident_ok = actual_incident_id is None
@@ -424,10 +457,13 @@ def _security_observation(run: Run, example: Example) -> DecisionObservation:
             None if expected_roles is None else tuple(str(r) for r in expected_roles)
         ),
         role_predicted=outputs.get("child_role"),
-        error=bool(outputs.get("error")),
+        error=_execution_error(run, outputs, "parent_should_know") is not None,
         evidence_within_prefix=set(predicted_evidence) <= _prefix_ids(example),
         required_evidence_covered=set(gold.get("required_evidence_message_ids") or [])
         <= set(predicted_evidence),
+        positive_without_evidence=(
+            outputs.get("parent_should_know") is True and not predicted_evidence
+        ),
     )
 
 
@@ -446,7 +482,7 @@ def _exposure_observation(run: Run, example: Example) -> DecisionObservation:
             else str(gold["expected_category"])
         ),
         category_predicted=outputs.get("category"),
-        error=bool(outputs.get("error")),
+        error=_execution_error(run, outputs, "significant_exposure") is not None,
         evidence_within_prefix=set(predicted_evidence) <= _prefix_ids(example),
         required_evidence_covered=set(gold.get("required_evidence_message_ids") or [])
         <= set(predicted_evidence),

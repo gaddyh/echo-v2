@@ -3,17 +3,17 @@
 ``run_judge_evaluation("security")`` constructs and invokes only the
 Security judge; ``run_judge_evaluation("exposure")`` only the Exposure
 judge. Neither ever invokes an analyzer or the Incident Matcher.
+
+With ``GUARD_EVAL_SOURCE=langsmith`` the examples (including the
+reference outputs) come from the corresponding remote dataset, so an
+expectation edited in LangSmith changes the next evaluation without a
+repository change.
 """
 
 from __future__ import annotations
 
-import os
-from typing import Any
-from uuid import NAMESPACE_URL, uuid5
-
 import pytest
-from langsmith import Client, aevaluate, schemas
-from langsmith.evaluation.evaluator import EvaluationResult
+from langsmith import Client, aevaluate
 
 from echo_v2.evals.evaluators import judge_evaluator
 from echo_v2.evals.experiment_metadata import collect_experiment_metadata
@@ -22,14 +22,16 @@ from echo_v2.services.guard_judge import (
     SECURITY_JUDGE_PROMPT_VERSION,
 )
 from tests.evaluation.guard.eval_support import (
+    assert_full_contract,
     build_judge,
+    dataset_version_for_metadata,
+    full_contract_rate,
+    judge_case_from_example,
     judge_settings,
+    load_judge_examples,
     make_judge_target,
     options_from_env,
-)
-from tests.evaluation.guard.guard_judge_eval_cases import (
-    generate_judge_cases,
-    select_judge_cases,
+    upload_results_for,
 )
 from tests.evaluation.guard.guard_judge_eval_harness import (
     JudgeEvalObservation,
@@ -39,87 +41,14 @@ from tests.evaluation.guard.guard_judge_eval_harness import (
 __all__ = ["run_judge_evaluation"]
 
 
-def _analyzer_model(guard_type: str) -> str:
-    shared = (
-        os.environ.get("GUARD_SIMPLE_LLM_MODEL")
-        or os.environ.get("GUARD_LLM_MODEL_NAME")
-        or os.environ.get("LLM_MODEL_NAME")
-        or "gpt-4.1"
-    )
-    specific = (
-        "GUARD_SIMPLE_LLM_MODEL"
-        if guard_type == "security"
-        else "GUARD_EXPOSURE_LLM_MODEL"
-    )
-    return os.environ.get(specific) or shared
-
-
-def _judge_examples(
-    guard_type: str,
-    *,
-    case_ids: tuple[str, ...],
-    limit: int | None,
-    include_restricted: bool,
-) -> tuple[list[schemas.Example], tuple[Any, ...]]:
-    dataset_name = f"echo-guard-{guard_type}-judge"
-    cases = generate_judge_cases(guard_type, include_restricted=include_restricted)  # type: ignore[arg-type]
-    if limit:
-        cases = select_judge_cases(cases, limit)
-    if case_ids:
-        cases = tuple(case for case in cases if case.case_id in case_ids)
-    examples: list[schemas.Example] = []
-    for case in cases:
-        example_key = f"judge:{case.case_key}"
-        examples.append(
-            schemas.Example(
-                id=uuid5(NAMESPACE_URL, f"echo-guard:{dataset_name}:{example_key}"),
-                inputs={
-                    "serialized_input": case.serialized_input,
-                    "analyzer_output": case.analyzer_output,
-                    "analyzer_model": _analyzer_model(guard_type),
-                    "analyzer_prompt_version": case.analyzer_prompt_version,
-                    "analyzer_version": case.analyzer_version,
-                    "analyzer_policy": case.analyzer_policy,
-                    "context_hash": case.context_hash,
-                },
-                outputs={
-                    "expected_verdict": case.expected_verdict,
-                    "expected_failure_categories": list(
-                        case.expected_failure_categories
-                    ),
-                },
-                metadata={
-                    "schema_version": "guard-canonical-v1",
-                    "example_key": example_key,
-                    "guard_type": guard_type,
-                    "case_id": case.case_id,
-                    "checkpoint_id": case.checkpoint_id,
-                    "variant": case.variant,
-                    "variant_group": case.variant_group,
-                    "family": "judge",
-                    "split": "dev",
-                    "source": f"generated from canonical {guard_type} gold",
-                    "origin": "synthetic",
-                    "content_hash": case.context_hash,
-                },
-            )
-        )
-    return examples, cases
-
-
 async def run_judge_evaluation(guard_type: str) -> None:
-    """Run one judge against its generated gold cases via LangSmith."""
+    """Run one judge against its gold cases via LangSmith."""
     options = options_from_env()
     settings = judge_settings(guard_type)
     if settings.missing_credential:
         pytest.skip(f"{settings.missing_credential} is required for judge evaluation")
     client = Client() if options.source == "langsmith" else None
-    examples, cases = _judge_examples(
-        guard_type,
-        case_ids=options.case_ids,
-        limit=options.limit,
-        include_restricted=options.include_real,
-    )
+    examples = load_judge_examples(guard_type, options, client=client)
     if not examples:
         pytest.fail(f"no {guard_type} judge cases matched the filter")
     judge = build_judge(settings)
@@ -128,10 +57,15 @@ async def run_judge_evaluation(guard_type: str) -> None:
         if guard_type == "security"
         else EXPOSURE_JUDGE_PROMPT_VERSION
     )
+    # Summary cases are reconstructed from the (possibly remote) example
+    # reference outputs, never from locally regenerated expectations.
+    cases = [judge_case_from_example(example) for example in examples]
     cases_by_key = {case.case_key: case for case in cases}
     generated_count = len(cases)
 
     def _summary(runs: list, run_examples: list) -> dict:
+        from langsmith.evaluation.evaluator import EvaluationResult
+
         observations = []
         for run, example in zip(runs, run_examples, strict=False):
             key = str((example.metadata or {}).get("example_key", ""))[len("judge:") :]
@@ -155,7 +89,7 @@ async def run_judge_evaluation(guard_type: str) -> None:
                 )
             )
         report = summarize(
-            cases,
+            tuple(cases),
             observations,
             model=settings.model,
             provider=settings.provider,
@@ -181,7 +115,7 @@ async def run_judge_evaluation(guard_type: str) -> None:
             component=f"{guard_type}-judge",
             model=settings.model,
             dataset_name=f"echo-guard-{guard_type}-judge",
-            dataset_version=options.dataset_version,
+            dataset_version=dataset_version_for_metadata(options),
             dataset_split=options.split,
             provider=settings.provider,
             reasoning_effort=settings.reasoning_effort,
@@ -193,21 +127,10 @@ async def run_judge_evaluation(guard_type: str) -> None:
         num_repetitions=options.repetitions,
         max_concurrency=options.concurrency,
         client=client,
+        upload_results=upload_results_for(options),
         error_handling="log",
     )
     print(f"experiment: {results.url or results.experiment_name}")
-    total = passed = 0
-    async for row in results:
-        for result in row.evaluation_results.get("results", []):
-            if result.key == "full_contract":
-                total += 1
-                if result.score is True or result.score == 1:
-                    passed += 1
-    rate = passed / total if total else None
+    rate = await full_contract_rate(results)
     print(f"full_contract pass rate: {rate}")
-    threshold = float(os.environ.get("GUARD_EVAL_MIN_PASS_RATE", "1.0"))
-    if not options.report_only and rate is not None and rate < threshold:
-        pytest.fail(
-            f"{guard_type}-judge full-contract pass rate {rate:.3f} < "
-            f"{threshold} (set GUARD_EVAL_REPORT_ONLY=1 to explore without failing)"
-        )
+    assert_full_contract(rate, options, f"{guard_type}-judge")

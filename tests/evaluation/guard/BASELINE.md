@@ -4,6 +4,11 @@
 
 **No current baseline exists for the production analyzers.**
 
+The five LangSmith datasets were created, populated, and verified on
+2026-12-03 (see README for links and frozen backups). No full-dataset
+evaluation has been run yet — that is the next step, per the commands
+below.
+
 The historical numbers below belong to the retired taxonomy-based
 Guard analyzer (`LLMGuardAnalyzer` + signals/categories taxonomy),
 whose harness and fixtures were removed in this cleanup (git history:
@@ -28,21 +33,22 @@ made.
 ```bash
 set -a && . ./.env && set +a
 
-# 1. Apply the dataset migration (after approval) and freeze a version:
-.venv/bin/python scripts/sync_guard_datasets.py --apply
+# 1. Datasets are already migrated and frozen (2026-12-03). Re-export
+#    only when the Gold changes:
 .venv/bin/python scripts/sync_guard_datasets.py security \
     --export-frozen tests/evaluation/results/frozen_security.json
 
-# 2. Run the production analyzers (repeat 3x for stability):
-GUARD_EVAL_REPETITIONS=3 \
+# 2. Run the production analyzers against the SAME frozen remote
+#    version (repeat 3x for stability):
+GUARD_EVAL_SOURCE=langsmith GUARD_EVAL_DATASET_VERSION=latest GUARD_EVAL_REPETITIONS=3 \
   .venv/bin/python -m pytest tests/evaluation/guard/test_eval_security_analyzer.py -m eval_security -v -s
-GUARD_EVAL_REPETITIONS=3 \
+GUARD_EVAL_SOURCE=langsmith GUARD_EVAL_DATASET_VERSION=latest GUARD_EVAL_REPETITIONS=3 \
   .venv/bin/python -m pytest tests/evaluation/guard/test_eval_exposure_analyzer.py -m eval_exposure -v -s
-GUARD_EVAL_REPETITIONS=3 \
+GUARD_EVAL_SOURCE=langsmith GUARD_EVAL_DATASET_VERSION=latest GUARD_EVAL_REPETITIONS=3 \
   .venv/bin/python -m pytest tests/evaluation/guard/test_eval_security_judge.py -m eval_security_judge -v -s
-GUARD_EVAL_REPETITIONS=3 \
+GUARD_EVAL_SOURCE=langsmith GUARD_EVAL_DATASET_VERSION=latest GUARD_EVAL_REPETITIONS=3 \
   .venv/bin/python -m pytest tests/evaluation/guard/test_eval_exposure_judge.py -m eval_exposure_judge -v -s
-GUARD_EVAL_REPETITIONS=3 \
+GUARD_EVAL_SOURCE=langsmith GUARD_EVAL_DATASET_VERSION=latest GUARD_EVAL_REPETITIONS=3 \
   .venv/bin/python -m pytest tests/evaluation/guard/test_eval_incident_matcher.py -m eval_incident_matcher -v -s
 
 # 3. Compare repeated runs in the LangSmith compare view and inspect

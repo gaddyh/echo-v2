@@ -204,6 +204,7 @@ def test_apply_sync_creates_missing_dataset() -> None:
             "content_hash": "h1",
             "case_id": "case_a",
             "split": "dev",
+            "origin": "synthetic",
         },
     )
     writer = Writer()

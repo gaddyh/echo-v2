@@ -21,6 +21,7 @@ from langsmith import schemas
 
 from echo_v2.evals.canonical import (
     UPLOAD_RESTRICTED_ORIGINS,
+    VALID_ORIGINS,
 )
 
 __all__ = [
@@ -142,6 +143,17 @@ def plan_sync(
                     example_key=key,
                     example_id=example.id,
                     detail="privacy-restricted origin (real conversation)",
+                )
+            )
+            continue
+        if origin not in VALID_ORIGINS:
+            # Fail closed: unknown provenance is never uploaded.
+            actions.append(
+                SyncAction(
+                    action="skipped",
+                    example_key=key,
+                    example_id=example.id,
+                    detail=f"unknown origin {origin!r} — refusing to upload",
                 )
             )
             continue
