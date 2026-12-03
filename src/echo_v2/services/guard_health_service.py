@@ -21,6 +21,8 @@ from echo_v2.persistence.orm import (
     GuardDailyStatsRow,
     GuardExposureAssessmentRow,
     GuardParentAttentionDeliveryOutcomeRow,
+    GuardParentFeedbackEventRow,
+    GuardParentFeedbackReviewJobRow,
     GuardSimpleAssessmentRow,
     MessageEnrichmentRow,
     MessageRow,
@@ -61,6 +63,8 @@ class HealthSnapshot:
     daily_stats_rows: int
     daily_stats_last_updated: datetime | None
     connector_events_24h: dict[str, int]
+    # Parent-feedback negative review loop (counts only — never content).
+    parent_feedback_review: dict[str, Any]
 
 
 class GuardHealthService:
@@ -70,8 +74,10 @@ class GuardHealthService:
         self,
         *,
         session_factory: async_sessionmaker[AsyncSession],
+        feedback_review_queue_url: str | None = None,
     ) -> None:
         self._session_factory = session_factory
+        self._feedback_review_queue_url = feedback_review_queue_url
 
     async def snapshot(self) -> HealthSnapshot:
         now = datetime.now(timezone.utc)
@@ -97,6 +103,7 @@ class GuardHealthService:
             delivery = await self._delivery_outcomes(session, day_ago)
             stats_rows, stats_updated = await self._daily_stats_info(session)
             connector = await self._connector_events(session, day_ago)
+            feedback_review = await self._parent_feedback_review(session)
 
         return HealthSnapshot(
             generated_at=now,
@@ -125,6 +132,7 @@ class GuardHealthService:
             daily_stats_rows=stats_rows,
             daily_stats_last_updated=stats_updated,
             connector_events_24h=connector,
+            parent_feedback_review=feedback_review,
         )
 
     async def _query_connections(self, session: AsyncSession) -> list[dict[str, Any]]:
@@ -354,3 +362,43 @@ class GuardHealthService:
             .group_by(BaileysConnectorEventProcessingRow.status)
         )
         return {row[0]: row[1] for row in result}
+
+    async def _parent_feedback_review(self, session: AsyncSession) -> dict[str, int]:
+        """Operational counters for the parent-feedback review loop.
+
+        Counts only — status/skip-reason aggregates plus the total
+        negative feedback events. No conversation content, no
+        identifiers.
+        """
+        negative = (
+            await session.execute(
+                select(func.count(GuardParentFeedbackEventRow.id)).where(
+                    GuardParentFeedbackEventRow.rating == "not_helpful"
+                )
+            )
+        ).scalar() or 0
+        by_status = (
+            await session.execute(
+                select(
+                    GuardParentFeedbackReviewJobRow.status,
+                    GuardParentFeedbackReviewJobRow.skip_reason,
+                    func.count(GuardParentFeedbackReviewJobRow.id),
+                ).group_by(
+                    GuardParentFeedbackReviewJobRow.status,
+                    GuardParentFeedbackReviewJobRow.skip_reason,
+                )
+            )
+        ).all()
+        counters: dict[str, int] = {"negative_feedback_events": int(negative)}
+        pending = 0
+        for status, skip_reason, count in by_status:
+            counters[f"jobs_{status}"] = counters.get(f"jobs_{status}", 0) + count
+            if status in ("pending", "running", "queue_pending"):
+                pending += count
+            if status == "skipped" and skip_reason:
+                key = f"skipped_{skip_reason}"
+                counters[key] = counters.get(key, 0) + count
+        counters["jobs_pending_total"] = pending
+        summary: dict[str, Any] = dict(counters)
+        summary["annotation_queue_url"] = self._feedback_review_queue_url
+        return summary

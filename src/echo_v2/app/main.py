@@ -496,6 +496,50 @@ def create_app() -> FastAPI:
     guard_feedback_exposure_template_name = os.environ.get(
         "GUARD_EXPOSURE_FEEDBACK_ALERT_TEMPLATE_NAME", "guard_exposure_alert_he_v2"
     )
+    # --- Guard parent feedback review loop (LangSmith annotation queue) ---
+    # Disabled by default until the queue, privacy requirements and the
+    # delivery path have been verified. Fail-closed: enabling review with
+    # a missing queue ID, LangSmith API key, or observability hash key
+    # (needed for opaque correlation IDs) disables the review loop for
+    # this process with an operational error — feedback collection,
+    # thank-you messages and Guard monitoring continue unaffected.
+    guard_feedback_review_requested = os.environ.get(
+        "GUARD_PARENT_FEEDBACK_REVIEW_ENABLED", "false"
+    ).lower() in ("1", "true", "yes")
+    guard_feedback_review_queue_id = os.environ.get(
+        "GUARD_PARENT_FEEDBACK_ANNOTATION_QUEUE_ID", ""
+    )
+    guard_feedback_review_project = os.environ.get(
+        "GUARD_PARENT_FEEDBACK_REVIEW_PROJECT", "echo-guard-parent-feedback-review"
+    )
+    guard_feedback_review_retention_days: int | None = None
+    try:
+        parsed_review_retention = int(
+            os.environ.get("GUARD_PARENT_FEEDBACK_REVIEW_RETENTION_DAYS", "90")
+        )
+        if parsed_review_retention > 0:
+            guard_feedback_review_retention_days = parsed_review_retention
+    except ValueError:
+        guard_feedback_review_retention_days = None
+    guard_feedback_review_poll_seconds = float(
+        os.environ.get("GUARD_PARENT_FEEDBACK_REVIEW_POLL_SECONDS", "30")
+    )
+    guard_feedback_review_enabled = (
+        guard_feedback_review_requested
+        and guard_parent_feedback_enabled
+        and bool(guard_feedback_review_queue_id)
+        and bool(os.environ.get("LANGSMITH_API_KEY"))
+        and bool(os.environ.get("OBSERVABILITY_HASH_KEY"))
+        and guard_feedback_review_retention_days is not None
+    )
+    if guard_feedback_review_requested and not guard_feedback_review_enabled:
+        _logger.error(
+            "GUARD_PARENT_FEEDBACK_REVIEW_ENABLED=true but the review loop is "
+            "not fully configured (queue id, LANGSMITH_API_KEY, "
+            "OBSERVABILITY_HASH_KEY, retention) or parent feedback is disabled "
+            "— disabling the review loop for this process; feedback "
+            "collection and Guard monitoring continue unaffected."
+        )
     _logger.info(
         "guard parent feedback: handler=%s templates=%s retention_days=%s",
         guard_parent_feedback_enabled,
@@ -1122,6 +1166,9 @@ def create_app() -> FastAPI:
     from echo_v2.services.guard_parent_feedback_handler import (
         GuardParentFeedbackHandler,
     )
+    from echo_v2.services.guard_parent_feedback_review_worker import (
+        GuardParentFeedbackReviewWorker,
+    )
 
     # The handler is always wired so the entire guard:feedback namespace is
     # consumed consistently; its enabled flag controls processing.
@@ -1136,7 +1183,48 @@ def create_app() -> FastAPI:
         },
         retention_days=guard_feedback_retention_days or 0,
         enabled=guard_parent_feedback_enabled,
+        review_enabled=guard_feedback_review_enabled,
     )
+
+    # --- Guard parent feedback review worker ---------------------------------
+    # Delivers accepted negative feedback to the dedicated LangSmith
+    # annotation queue. Fully asynchronous — a LangSmith outage never
+    # touches the webhook path. Works with LANGSMITH_TRACING=false (runs
+    # are created explicitly, not via production tracing).
+    guard_parent_feedback_review_worker: GuardParentFeedbackReviewWorker | None = None
+    if guard_feedback_review_enabled:
+        from echo_v2.services.guard_parent_feedback_review_payload import (
+            GuardFeedbackReviewContextResolver,
+            PostgresLatestEnrichmentReader,
+        )
+
+        def _review_langsmith_client() -> Any:
+            from langsmith import Client
+
+            return Client(
+                api_key=os.environ.get("LANGSMITH_API_KEY", ""),
+                hide_inputs=False,
+                hide_outputs=False,
+            )
+
+        guard_parent_feedback_review_worker = GuardParentFeedbackReviewWorker(
+            jobs=repos.guard_parent_feedback_reviews,
+            actions=repos.scheduled_actions,
+            feedback=repos.guard_parent_feedback,
+            context_resolver=GuardFeedbackReviewContextResolver(
+                security_assessments=repos.guard_simple_assessments,
+                exposure_assessments=repos.guard_exposure_assessments,
+                judge_evaluations=repos.guard_judge_evaluations,
+                messages=repos.messages,
+                enrichment_reader=PostgresLatestEnrichmentReader(repos.session_factory),
+            ),
+            langsmith_client_factory=_review_langsmith_client,
+            queue_id=guard_feedback_review_queue_id,
+            project_name=guard_feedback_review_project,
+            feedback_retention_days=guard_feedback_retention_days or 0,
+            review_retention_days=guard_feedback_review_retention_days or 90,
+            poll_interval_seconds=guard_feedback_review_poll_seconds,
+        )
 
     # Shared name resolver — used by the query service (for current_views)
     # and by the action service (for contact creation fallback).
@@ -1545,7 +1633,17 @@ def create_app() -> FastAPI:
     from echo_v2.app.guard_health_routes import build_guard_health_router
     from echo_v2.services.guard_health_service import GuardHealthService
 
-    guard_health_service = GuardHealthService(session_factory=repos.session_factory)
+    guard_feedback_review_queue_url = (
+        "https://smith.langchain.com/o/"
+        f"{os.environ.get('LANGSMITH_WORKSPACE_ID', 'default')}"
+        f"/annotation-queues/{guard_feedback_review_queue_id}"
+        if guard_feedback_review_queue_id
+        else None
+    )
+    guard_health_service = GuardHealthService(
+        session_factory=repos.session_factory,
+        feedback_review_queue_url=guard_feedback_review_queue_url,
+    )
     guard_health_router = build_guard_health_router(
         health_service=guard_health_service,
         token_service=token_service,
@@ -1607,6 +1705,8 @@ def create_app() -> FastAPI:
     guard_simple_worker_task: asyncio.Task[None] | None = None
     guard_judge_retention_task: asyncio.Task[None] | None = None
     guard_feedback_retention_task: asyncio.Task[None] | None = None
+    guard_feedback_review_worker_task: asyncio.Task[None] | None = None
+    guard_feedback_review_retention_task: asyncio.Task[None] | None = None
     digest_worker_task: asyncio.Task[None] | None = None
     daily_stats_worker_task: asyncio.Task[None] | None = None
     snooze_worker_task: asyncio.Task[None] | None = None
@@ -1664,6 +1764,8 @@ def create_app() -> FastAPI:
             guard_simple_worker_task, \
             guard_judge_retention_task, \
             guard_feedback_retention_task, \
+            guard_feedback_review_worker_task, \
+            guard_feedback_review_retention_task, \
             digest_worker_task
         nonlocal daily_stats_worker_task
         nonlocal snooze_worker_task, alert_checker_task
@@ -1728,6 +1830,30 @@ def create_app() -> FastAPI:
                 guard_parent_feedback_handler.run_feedback_retention_loop()
             )
             _logger.info("Guard parent feedback retention loop started")
+
+        # Guard parent feedback review delivery: one dedicated worker loop.
+        # Retention (expiry + terminal cleanup) runs independently of the
+        # delivery flag so stale review jobs are always expired/deleted on
+        # schedule — a privacy requirement, not an operational nicety.
+        if guard_parent_feedback_review_worker is not None:
+            guard_feedback_review_worker_task = asyncio.create_task(
+                guard_parent_feedback_review_worker.run_loop()
+            )
+            _logger.info("Guard parent feedback review worker loop started")
+        if guard_feedback_review_retention_days is not None:
+            from echo_v2.services.guard_parent_feedback_review_worker import (
+                GuardParentFeedbackReviewRetentionSweeper,
+            )
+
+            review_retention_sweeper = GuardParentFeedbackReviewRetentionSweeper(
+                jobs=repos.guard_parent_feedback_reviews,
+                feedback_retention_days=guard_feedback_retention_days or 0,
+                review_retention_days=guard_feedback_review_retention_days or 90,
+            )
+            guard_feedback_review_retention_task = asyncio.create_task(
+                review_retention_sweeper.run_loop()
+            )
+            _logger.info("Guard parent feedback review retention loop started")
 
         # Start chat analysis worker only if explicitly enabled.
         if chat_analysis_enabled:
@@ -1839,6 +1965,20 @@ def create_app() -> FastAPI:
             except asyncio.CancelledError:
                 pass
             _logger.info("Guard parent feedback retention loop stopped")
+        if guard_feedback_review_worker_task is not None:
+            guard_feedback_review_worker_task.cancel()
+            try:
+                await guard_feedback_review_worker_task
+            except asyncio.CancelledError:
+                pass
+            _logger.info("Guard parent feedback review worker loop stopped")
+        if guard_feedback_review_retention_task is not None:
+            guard_feedback_review_retention_task.cancel()
+            try:
+                await guard_feedback_review_retention_task
+            except asyncio.CancelledError:
+                pass
+            _logger.info("Guard parent feedback review retention loop stopped")
         if guard_worker_task is not None:
             guard_worker_task.cancel()
             try:

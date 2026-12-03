@@ -227,6 +227,19 @@ Setup:
 # Add to .env: USER_ANNOTATION_QUEUE_ID=<id from script output>
 ```
 
+### Guard parent-feedback review loop
+
+When a parent taps **לא** ("didn't help") on a Guard alert, that is a product-usefulness signal — not automatically an analyzer error. Every distinct accepted negative click creates a durable review job (enqueued atomically with the feedback event) that a background worker delivers to the dedicated `echo-guard-parent-feedback-negative` LangSmith annotation queue for human review. Unlike the older fire-and-forget paths above, this delivery is durable (outbox claim/lease/retry), works with `LANGSMITH_TRACING=false` (runs are created explicitly), and recovers the original assessment-time conversation snapshot (judge snapshot, or hash-verified reconstruction) so reviewers see exactly what the analyzer saw — never later messages.
+
+Approved human annotations become canonical Gold candidates via `scripts/export_guard_feedback_candidates.py` (dry-run by default; candidates are `real_pseudonymized`, restricted from upload like all real data). Setup:
+
+```bash
+.venv/bin/python scripts/setup_guard_parent_feedback_queue.py   # creates queue, prints ID
+# Add to .env: GUARD_PARENT_FEEDBACK_ANNOTATION_QUEUE_ID=<id>, set
+# GUARD_PARENT_FEEDBACK_REVIEW_ENABLED=true (requires LANGSMITH_API_KEY and
+# OBSERVABILITY_HASH_KEY; disabled by default)
+```
+
 ### Logging
 
 - No phone numbers, message text, user names, or raw LLM reasons are logged.
@@ -478,6 +491,11 @@ pytest -m eval -k judge -v -s      # Judge eval harness (real API calls)
 | `GUARD_JUDGE_RANDOM_AUDIT_QUEUE_ID` | No | — | LangSmith queue for random audits, including model agreement |
 | `JUDGE_ANNOTATION_QUEUE_ID` | No | — | LangSmith annotation queue ID for judge disagreements (score 0.0/0.5). Create with `scripts/setup_annotation_queue.py` |
 | `USER_ANNOTATION_QUEUE_ID` | No | — | LangSmith annotation queue ID for user-reported false positives ("לא מחכים לי" / detected_incorrectly). Create with `scripts/setup_user_annotation_queue.py` |
+| `GUARD_PARENT_FEEDBACK_REVIEW_ENABLED` | No | `false` | Deliver accepted negative Guard parent feedback to the dedicated LangSmith annotation queue for human review (durable outbox; requires queue ID, `LANGSMITH_API_KEY`, `OBSERVABILITY_HASH_KEY`) |
+| `GUARD_PARENT_FEEDBACK_ANNOTATION_QUEUE_ID` | No | — | LangSmith annotation queue ID for negative Guard parent feedback. Create with `scripts/setup_guard_parent_feedback_queue.py` |
+| `GUARD_PARENT_FEEDBACK_REVIEW_PROJECT` | No | `echo-guard-parent-feedback-review` | LangSmith project for explicit review runs (works with `LANGSMITH_TRACING=false`) |
+| `GUARD_PARENT_FEEDBACK_REVIEW_RETENTION_DAYS` | No | `90` | Terminal review-job rows are deleted after this many days; older non-terminal jobs are expired (privacy fail-closed) |
+| `GUARD_PARENT_FEEDBACK_REVIEW_POLL_SECONDS` | No | `30` | Review delivery worker poll interval (seconds) |
 | `ECHO_OWNER_PHONE` | No | — | Phone number for WhatsApp alert summaries |
 | `ALERT_CHECKER_ENABLED` | No | `false` | Start the alert checker background task |
 | `ALERT_CHECKER_POLL_INTERVAL` | No | `300` | Alert checker poll interval (seconds) |

@@ -1692,6 +1692,87 @@ class GuardParentFeedbackEventRow(Base):
     )
 
 
+class GuardParentFeedbackReviewJobRow(Base):
+    """Durable delivery job for one negative parent feedback review.
+
+    One row per distinct accepted ``not_helpful`` click — the unique
+    ``inbound_message_id`` is the same idempotency boundary as
+    ``guard_parent_feedback_events``, so a repeated webhook delivery can
+    never create a second review item while distinct negative clicks are
+    each tracked individually. Enqueued atomically in the same unit-of-work
+    transaction as the feedback event; claimed by the review worker under
+    a lease with bounded retries (modeled on ``guard_judge_evaluations``).
+
+    The row carries NO conversation content — the original assessment
+    context is recovered by the worker from existing persistence and only
+    a sanitized projection is sent to LangSmith. ``assessment_id`` is a
+    nullable raw UUID correlation (no FK) so analysis cleanup is never
+    blocked; guardian/child FKs cascade on account deletion.
+    """
+
+    __tablename__ = "guard_parent_feedback_review_jobs"
+
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    inbound_message_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    notification_action_id: Mapped[str] = mapped_column(Uuid, nullable=False)
+    guardian_user_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    child_user_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    guard_type: Mapped[str] = mapped_column(Text, nullable=False)
+    assessment_id: Mapped[str | None] = mapped_column(Uuid, nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    queue_attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    lease_token: Mapped[str | None] = mapped_column(Uuid, nullable=True)
+    langsmith_run_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    queue_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    skip_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "guard_type IN ('security', 'exposure')",
+            name="guard_parent_feedback_review_jobs_guard_type_check",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'running', 'queue_pending', 'completed', "
+            "'failed', 'skipped', 'expired')",
+            name="guard_parent_feedback_review_jobs_status_check",
+        ),
+        Index(
+            "ix_guard_parent_feedback_review_jobs_due",
+            "status",
+            "next_attempt_at",
+        ),
+        Index(
+            "ix_guard_parent_feedback_review_jobs_created",
+            "status",
+            "created_at",
+        ),
+    )
+
+
 class GuardAlertEvaluationRow(Base):
     """Durable marker that a committed Guard result reached alert policy."""
 

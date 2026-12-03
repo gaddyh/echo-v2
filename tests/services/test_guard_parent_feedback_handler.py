@@ -23,6 +23,9 @@ from echo_v2.domain.scheduling import (
 from echo_v2.persistence.guard_parent_feedback_repositories import (
     InMemoryGuardParentFeedbackRepository,
 )
+from echo_v2.persistence.guard_parent_feedback_review_repositories import (
+    InMemoryGuardParentFeedbackReviewJobRepository,
+)
 from echo_v2.persistence.scheduled_actions import InMemoryScheduledActionRepository
 from echo_v2.ports.bot import BotEvent, BotEventType
 from echo_v2.runtime.idempotency import (
@@ -59,9 +62,10 @@ class FakeUsers:
 class _FakeUow:
     """In-memory unit of work satisfying the handler's narrow protocol."""
 
-    def __init__(self, feedback: Any, actions: Any) -> None:
+    def __init__(self, feedback: Any, actions: Any, reviews: Any) -> None:
         self._feedback = feedback
         self._actions = actions
+        self._reviews = reviews
 
     @property
     def guard_parent_feedback(self) -> Any:
@@ -71,11 +75,16 @@ class _FakeUow:
     def scheduled_actions(self) -> Any:
         return self._actions
 
+    @property
+    def guard_parent_feedback_reviews(self) -> Any:
+        return self._reviews
+
 
 class _UowFactory:
-    def __init__(self, feedback: Any, actions: Any) -> None:
+    def __init__(self, feedback: Any, actions: Any, reviews: Any) -> None:
         self._feedback = feedback
         self._actions = actions
+        self._reviews = reviews
         self.entered = 0
 
     def __call__(self) -> AbstractAsyncContextManager[_FakeUow]:
@@ -84,7 +93,7 @@ class _UowFactory:
         class _Ctx(AbstractAsyncContextManager[_FakeUow]):
             async def __aenter__(self) -> _FakeUow:
                 outer.entered += 1
-                return _FakeUow(outer._feedback, outer._actions)
+                return _FakeUow(outer._feedback, outer._actions, outer._reviews)
 
             async def __aexit__(self, *args: object) -> None:
                 return None
@@ -164,38 +173,43 @@ def handler(
     *,
     actions: InMemoryScheduledActionRepository | None = None,
     feedback: InMemoryGuardParentFeedbackRepository | None = None,
+    reviews: InMemoryGuardParentFeedbackReviewJobRepository | None = None,
     idempotency: InMemoryIdempotencyStore | None = None,
     users: FakeUsers | None = None,
     enabled: bool = True,
     retention_days: int = 90,
     now: datetime = NOW,
     wait_seconds: float = 0.4,
+    review_enabled: bool = False,
 ) -> tuple[
     GuardParentFeedbackHandler,
     InMemoryScheduledActionRepository,
     InMemoryGuardParentFeedbackRepository,
     InMemoryIdempotencyStore,
+    InMemoryGuardParentFeedbackReviewJobRepository,
 ]:
     actions_repo = actions or InMemoryScheduledActionRepository()
     feedback_repo = feedback or InMemoryGuardParentFeedbackRepository()
+    review_repo = reviews or InMemoryGuardParentFeedbackReviewJobRepository()
     idem = idempotency or InMemoryIdempotencyStore()
     result = GuardParentFeedbackHandler(
         user_resolver=users or FakeUsers(),
         actions=actions_repo,
         idempotency=idem,
-        uow_factory=_UowFactory(feedback_repo, actions_repo),
+        uow_factory=_UowFactory(feedback_repo, actions_repo, review_repo),
         feedback_template_names={SECURITY_V2, EXPOSURE_V2},
         retention_days=retention_days,
         enabled=enabled,
+        review_enabled=review_enabled,
         in_progress_wait_seconds=wait_seconds,
         clock=lambda: now,
     )
-    return result, actions_repo, feedback_repo, idem
+    return result, actions_repo, feedback_repo, idem, review_repo
 
 
 async def test_yes_and_no_feedback() -> None:
     for answer, expected in [("yes", True), ("no", False)]:
-        h, actions, feedback, _ = handler()
+        h, actions, feedback, _, _reviews = handler()
         action = feedback_action()
         await actions.save(action)
         consumed = await h.handle(button_event(action=action, answer=answer))
@@ -223,7 +237,7 @@ async def test_yes_and_no_feedback() -> None:
 
 
 async def test_malformed_payload_is_consumed_without_persistence() -> None:
-    h, _actions, feedback, _ = handler()
+    h, _actions, feedback, _, _reviews = handler()
     event = BotEvent(
         event_id="wamid.BAD",
         user_phone=GUARDIAN_PHONE,
@@ -240,7 +254,7 @@ async def test_malformed_payload_is_consumed_without_persistence() -> None:
 
 
 async def test_non_guard_event_not_consumed() -> None:
-    h, _, _, _ = handler()
+    h, _, _, _, _reviews = handler()
     event = BotEvent(
         event_id="wamid.T1",
         user_phone=GUARDIAN_PHONE,
@@ -253,7 +267,7 @@ async def test_non_guard_event_not_consumed() -> None:
 
 
 async def test_unknown_action_rejected() -> None:
-    h, _actions, feedback, _ = handler()
+    h, _actions, feedback, _, _reviews = handler()
     action = feedback_action()
     # Not saved to the repo.
     consumed = await h.handle(button_event(action=action))
@@ -262,7 +276,7 @@ async def test_unknown_action_rejected() -> None:
 
 
 async def test_unrelated_action_rejected() -> None:
-    h, actions, feedback, _ = handler()
+    h, actions, feedback, _, _reviews = handler()
     action = feedback_action(kind="waiting_for_me_reminder", feedback_enabled=False)
     await actions.save(action)
     assert await h.handle(button_event(action=action)) is True
@@ -270,7 +284,7 @@ async def test_unrelated_action_rejected() -> None:
 
 
 async def test_old_template_action_rejected() -> None:
-    h, actions, feedback, _ = handler()
+    h, actions, feedback, _, _reviews = handler()
     action = feedback_action(feedback_enabled=False)
     await actions.save(action)
     assert await h.handle(button_event(action=action)) is True
@@ -278,7 +292,7 @@ async def test_old_template_action_rejected() -> None:
 
 
 async def test_fallback_template_send_rejected() -> None:
-    h, actions, feedback, _ = handler()
+    h, actions, feedback, _, _reviews = handler()
     action = feedback_action(selected_template="guard_security_alert_he")
     await actions.save(action)
     assert await h.handle(button_event(action=action)) is True
@@ -286,7 +300,7 @@ async def test_fallback_template_send_rejected() -> None:
 
 
 async def test_unsent_pending_action_rejected() -> None:
-    h, actions, feedback, _ = handler()
+    h, actions, feedback, _, _reviews = handler()
     action = feedback_action(
         status=ScheduledActionStatus.PENDING,
         executed_at=None,
@@ -299,7 +313,7 @@ async def test_unsent_pending_action_rejected() -> None:
 
 async def test_cancelled_and_failed_actions_rejected() -> None:
     for status in (ScheduledActionStatus.CANCELLED, ScheduledActionStatus.FAILED):
-        h, actions, feedback, _ = handler()
+        h, actions, feedback, _, _reviews = handler()
         action = feedback_action(status=status)
         await actions.save(action)
         assert await h.handle(button_event(action=action)) is True
@@ -307,7 +321,7 @@ async def test_cancelled_and_failed_actions_rejected() -> None:
 
 
 async def test_unknown_sender_rejected() -> None:
-    h, actions, feedback, _ = handler(users=FakeUsers(known={}))
+    h, actions, feedback, _, _reviews = handler(users=FakeUsers(known={}))
     action = feedback_action()
     await actions.save(action)
     assert (
@@ -318,7 +332,7 @@ async def test_unknown_sender_rejected() -> None:
 
 async def test_sibling_guardian_rejected() -> None:
     """A guardian cannot rate another guardian's notification."""
-    h, actions, feedback, _ = handler(
+    h, actions, feedback, _, _reviews = handler(
         users=FakeUsers(
             known={GUARDIAN_PHONE: GUARDIAN_ID, "972509999999": GUARDIAN_ID_2}
         )
@@ -332,7 +346,7 @@ async def test_sibling_guardian_rejected() -> None:
 
 async def test_cross_user_action_rejected() -> None:
     """A user resolving to a different ID than the action's recipient."""
-    h, actions, feedback, _ = handler()
+    h, actions, feedback, _, _reviews = handler()
     action = feedback_action(user_id=GUARDIAN_ID_2, guardian_user_id=GUARDIAN_ID_2)
     await actions.save(action)
     assert await h.handle(button_event(action=action)) is True
@@ -340,7 +354,7 @@ async def test_cross_user_action_rejected() -> None:
 
 
 async def test_recipient_phone_mismatch_rejected() -> None:
-    h, actions, feedback, _ = handler()
+    h, actions, feedback, _, _reviews = handler()
     action = feedback_action(chat_id="+972 50-999-9999")
     await actions.save(action)
     # Same user, but the notification was addressed to a different phone.
@@ -349,7 +363,7 @@ async def test_recipient_phone_mismatch_rejected() -> None:
 
 
 async def test_context_mismatch_rejected() -> None:
-    h, actions, feedback, _ = handler()
+    h, actions, feedback, _, _reviews = handler()
     action = feedback_action()
     await actions.save(action)
     event = button_event(action=action, reply_to="wamid.DIFFERENT")
@@ -358,7 +372,7 @@ async def test_context_mismatch_rejected() -> None:
 
 
 async def test_context_match_accepted() -> None:
-    h, actions, feedback, _ = handler()
+    h, actions, feedback, _, _reviews = handler()
     action = feedback_action()
     await actions.save(action)
     assert await h.handle(button_event(action=action, reply_to="wamid.OUT1")) is True
@@ -369,7 +383,7 @@ async def test_context_match_accepted() -> None:
 
 
 async def test_in_progress_fast_callback_waits_for_idempotency() -> None:
-    h, actions, feedback, idem = handler()
+    h, actions, feedback, idem, _reviews = handler()
     action = feedback_action(
         status=ScheduledActionStatus.IN_PROGRESS,
         executed_at=None,
@@ -388,7 +402,7 @@ async def test_in_progress_fast_callback_waits_for_idempotency() -> None:
 
 
 async def test_in_progress_unresolved_raises_for_retry() -> None:
-    h, actions, _, _ = handler(wait_seconds=0.05)
+    h, actions, _, _, _reviews = handler(wait_seconds=0.05)
     action = feedback_action(
         status=ScheduledActionStatus.IN_PROGRESS,
         executed_at=None,
@@ -401,7 +415,7 @@ async def test_in_progress_unresolved_raises_for_retry() -> None:
 
 
 async def test_indeterminate_send_rejected_as_unverifiable() -> None:
-    h, actions, feedback, idem = handler()
+    h, actions, feedback, idem, _reviews = handler()
     action = feedback_action(
         status=ScheduledActionStatus.INDETERMINATE,
         executed_at=None,
@@ -417,7 +431,7 @@ async def test_indeterminate_send_rejected_as_unverifiable() -> None:
 
 async def test_retention_window_expired_rejects_delayed_callback() -> None:
     """Purged feedback cannot be recreated by a delayed callback."""
-    h, actions, feedback, _ = handler(retention_days=7, now=NOW)
+    h, actions, feedback, _, _reviews = handler(retention_days=7, now=NOW)
     action = feedback_action(executed_at=NOW - timedelta(days=8))
     await actions.save(action)
     assert await h.handle(button_event(action=action, timestamp=NOW)) is True
@@ -425,7 +439,7 @@ async def test_retention_window_expired_rejects_delayed_callback() -> None:
 
 
 async def test_retention_window_boundary_accepted() -> None:
-    h, actions, feedback, _ = handler(retention_days=7, now=NOW)
+    h, actions, feedback, _, _reviews = handler(retention_days=7, now=NOW)
     action = feedback_action(executed_at=NOW - timedelta(days=6))
     await actions.save(action)
     assert await h.handle(button_event(action=action, timestamp=NOW)) is True
@@ -436,7 +450,7 @@ async def test_retention_window_boundary_accepted() -> None:
 
 
 async def test_event_older_than_action_rejected() -> None:
-    h, actions, feedback, _ = handler()
+    h, actions, feedback, _, _reviews = handler()
     action = feedback_action(created_at=NOW)
     await actions.save(action)
     event = button_event(action=action, timestamp=NOW - timedelta(hours=2))
@@ -445,7 +459,7 @@ async def test_event_older_than_action_rejected() -> None:
 
 
 async def test_duplicate_inbound_message_id_is_idempotent() -> None:
-    h, actions, feedback, _ = handler()
+    h, actions, feedback, _, _reviews = handler()
     action = feedback_action()
     await actions.save(action)
     event = button_event(action=action, message_id="wamid.SAME")
@@ -460,7 +474,7 @@ async def test_duplicate_inbound_message_id_is_idempotent() -> None:
 
 
 async def test_changed_answer_updates_rating_single_thank_you() -> None:
-    h, actions, feedback, _ = handler()
+    h, actions, feedback, _, _reviews = handler()
     action = feedback_action()
     await actions.save(action)
     assert (
@@ -483,7 +497,7 @@ async def test_changed_answer_updates_rating_single_thank_you() -> None:
 
 
 async def test_out_of_order_events_latest_timestamp_wins() -> None:
-    h, actions, feedback, _ = handler()
+    h, actions, feedback, _, _reviews = handler()
     action = feedback_action()
     await actions.save(action)
     later = NOW + timedelta(minutes=5)
@@ -510,7 +524,7 @@ async def test_out_of_order_events_latest_timestamp_wins() -> None:
 
 
 async def test_equal_timestamps_greater_message_id_wins() -> None:
-    h, actions, feedback, _ = handler()
+    h, actions, feedback, _, _reviews = handler()
     action = feedback_action()
     await actions.save(action)
     assert (
@@ -540,7 +554,7 @@ async def test_multiple_guardians_and_multiple_alerts() -> None:
             "972509999999": GUARDIAN_ID_2,
         }
     )
-    h, actions, feedback, _ = handler(users=users)
+    h, actions, feedback, _, _reviews = handler(users=users)
     action_1 = feedback_action()
     action_2 = feedback_action()
     action_2_guardian = feedback_action(
@@ -575,7 +589,7 @@ async def test_multiple_guardians_and_multiple_alerts() -> None:
 
 
 async def test_disabled_handler_consumes_without_persisting() -> None:
-    h, actions, feedback, _ = handler(enabled=False)
+    h, actions, feedback, _, _reviews = handler(enabled=False)
     action = feedback_action()
     await actions.save(action)
     assert await h.handle(button_event(action=action)) is True
@@ -583,7 +597,7 @@ async def test_disabled_handler_consumes_without_persisting() -> None:
 
 
 async def test_exposure_action_uses_exposure_fields() -> None:
-    h, actions, feedback, _ = handler()
+    h, actions, feedback, _, _reviews = handler()
     action = feedback_action(
         kind="guard_exposure_alert",
         assessment_id="",
@@ -604,7 +618,7 @@ async def test_exposure_action_uses_exposure_fields() -> None:
 
 
 async def test_concurrent_duplicate_calls_single_thank_you() -> None:
-    h, actions, _feedback, _ = handler()
+    h, actions, _feedback, _, _reviews = handler()
     action = feedback_action()
     await actions.save(action)
     # Two distinct inbound clicks racing (e.g. double tap + webhook retry).
@@ -625,7 +639,7 @@ async def test_duplicate_message_id_with_conflicting_payload_cannot_flip_rating(
     """A re-delivered message ID carrying a tampered payload (different
     answer) cannot flip the effective rating — the stored event identity
     is immutable."""
-    h, actions, feedback, _ = handler()
+    h, actions, feedback, _, _reviews = handler()
     action = feedback_action()
     await actions.save(action)
     # Original delivery: "no".
@@ -655,7 +669,7 @@ async def test_duplicate_message_id_with_conflicting_payload_cannot_flip_rating(
 async def test_duplicate_message_id_with_conflicting_timestamp_cannot_win() -> None:
     """A re-delivered message ID with a later timestamp cannot outrank a
     newer stored answer via the ordering rule."""
-    h, actions, feedback, _ = handler()
+    h, actions, feedback, _, _reviews = handler()
     action = feedback_action()
     await actions.save(action)
     later = NOW + timedelta(minutes=5)
@@ -697,7 +711,7 @@ async def test_duplicate_message_id_with_conflicting_timestamp_cannot_win() -> N
 async def test_failed_action_with_result_rejected_regardless() -> None:
     """FAILED status is rejected even if a provider message ID is present
     in the result (inconsistent status/result combination)."""
-    h, actions, feedback, _ = handler()
+    h, actions, feedback, _, _reviews = handler()
     action = feedback_action(status=ScheduledActionStatus.FAILED)
     action.result = {"sent": False, "provider_message_id": "wamid.OUT1"}
     await actions.save(action)
@@ -706,7 +720,7 @@ async def test_failed_action_with_result_rejected_regardless() -> None:
 
 
 async def test_cancelled_action_with_result_rejected_regardless() -> None:
-    h, actions, feedback, _ = handler()
+    h, actions, feedback, _, _reviews = handler()
     action = feedback_action(status=ScheduledActionStatus.CANCELLED)
     action.result = {"provider_message_id": "wamid.OUT1"}
     await actions.save(action)
@@ -716,7 +730,7 @@ async def test_cancelled_action_with_result_rejected_regardless() -> None:
 
 async def test_failed_action_with_idempotency_success_rejected() -> None:
     """A FAILED action with a stale success outcome is still rejected."""
-    h, actions, feedback, idem = handler()
+    h, actions, feedback, idem, _reviews = handler()
     action = feedback_action(status=ScheduledActionStatus.FAILED)
     idem.seed_outcome(IDEMPOTENCY_KEY, SuccessOutcome("wamid.OUT1", 1, 5.0))
     await actions.save(action)
@@ -727,7 +741,7 @@ async def test_failed_action_with_idempotency_success_rejected() -> None:
 async def test_indeterminate_with_success_but_no_context_rejected() -> None:
     """INDETERMINATE + independent success record WITHOUT a matching reply
     context is unverifiable — rejected."""
-    h, actions, feedback, idem = handler()
+    h, actions, feedback, idem, _reviews = handler()
     action = feedback_action(
         status=ScheduledActionStatus.INDETERMINATE,
         executed_at=None,
@@ -743,7 +757,7 @@ async def test_indeterminate_with_success_but_no_context_rejected() -> None:
 async def test_indeterminate_with_success_and_matching_context_accepted() -> None:
     """INDETERMINATE + independent success record WITH a matching reply
     context is the agreed stronger proof — accepted."""
-    h, actions, feedback, idem = handler()
+    h, actions, feedback, idem, _reviews = handler()
     action = feedback_action(
         status=ScheduledActionStatus.INDETERMINATE,
         executed_at=None,
@@ -760,7 +774,7 @@ async def test_indeterminate_with_success_and_matching_context_accepted() -> Non
 
 
 async def test_indeterminate_with_success_and_mismatched_context_rejected() -> None:
-    h, actions, feedback, idem = handler()
+    h, actions, feedback, idem, _reviews = handler()
     action = feedback_action(
         status=ScheduledActionStatus.INDETERMINATE,
         executed_at=None,
@@ -776,7 +790,7 @@ async def test_indeterminate_with_success_and_mismatched_context_rejected() -> N
 async def test_succeeded_without_result_uses_idempotency_lookup() -> None:
     """A SUCCEEDED action whose terminal result was lost can still prove
     the send via the idempotency success outcome."""
-    h, actions, feedback, idem = handler()
+    h, actions, feedback, idem, _reviews = handler()
     action = feedback_action(
         status=ScheduledActionStatus.SUCCEEDED, provider_message_id=None
     )
@@ -792,7 +806,7 @@ async def test_succeeded_without_result_uses_idempotency_lookup() -> None:
 async def test_retention_cleanup_runs_with_valid_retention_config() -> None:
     """cleanup_expired_feedback purges via the repository with the correct
     cutoff (clock - retention_days), bounded."""
-    h, _actions, feedback, _ = handler(retention_days=7, now=NOW)
+    h, _actions, feedback, _, _reviews = handler(retention_days=7, now=NOW)
     action_id = str(uuid4())
     # Seed a row whose persisted/updated times predate the cutoff (a real
     # record becomes this old by waiting; the handler itself cannot accept
@@ -832,7 +846,7 @@ async def test_retention_cleanup_runs_with_valid_retention_config() -> None:
 
 
 async def test_retention_cleanup_noop_without_retention_config() -> None:
-    h, _actions, feedback, _ = handler(retention_days=0, now=NOW)
+    h, _actions, feedback, _, _reviews = handler(retention_days=0, now=NOW)
     # Seed a row directly: with retention_days=0 there is no sweep and no
     # eligibility window, so stored rows remain untouched.
     action_id = str(uuid4())
@@ -868,7 +882,9 @@ async def test_retention_cleanup_continues_when_processing_disabled() -> None:
     """Cleanup is gated on the retention configuration, NOT the processing
     flag: it keeps purging after feedback processing (or template rollout)
     is disabled, so records do not linger past their retention window."""
-    h, _actions, feedback, _ = handler(retention_days=7, now=NOW, enabled=False)
+    h, _actions, feedback, _, _reviews = handler(
+        retention_days=7, now=NOW, enabled=False
+    )
     # Seed rows directly (processing is disabled, so no callbacks persist).
     feedback._events["wamid.DIS1"] = GuardParentFeedbackEvent(
         id="wamid.DIS1",
@@ -904,7 +920,7 @@ async def test_retention_cleanup_never_purges_eligible_callbacks() -> None:
     is still eligible (notification within send-time + retention) is never
     purged — records are persisted at or after the send time, so
     persisted_at + retention >= send_time + retention."""
-    h, actions, feedback, _ = handler(retention_days=7, now=NOW)
+    h, actions, feedback, _, _reviews = handler(retention_days=7, now=NOW)
     action = feedback_action(executed_at=NOW)
     await actions.save(action)
     assert await h.handle(button_event(action=action)) is True
@@ -917,3 +933,154 @@ async def test_retention_cleanup_never_purges_eligible_callbacks() -> None:
         )
         is not None
     )
+
+
+# --- negative-feedback review integration ---------------------------------
+
+
+async def test_negative_click_creates_exactly_one_review_job() -> None:
+    h, actions, _feedback, _, reviews = handler(review_enabled=True)
+    action = feedback_action()
+    await actions.save(action)
+    assert await h.handle(button_event(action=action, answer="no")) is True
+    jobs = [job for job in reviews._jobs.values()]
+    assert len(jobs) == 1
+    job = jobs[0]
+    assert job.inbound_message_id == "wamid.IN1"
+    assert job.notification_action_id == action.id
+    assert job.guardian_user_id == GUARDIAN_ID
+    assert job.child_user_id == CHILD_ID
+    assert job.guard_type == "security"
+    assert job.assessment_id == ASSESSMENT_ID
+    assert job.status == "pending"
+
+
+async def test_positive_click_creates_no_review_job() -> None:
+    h, actions, _, _, reviews = handler(review_enabled=True)
+    action = feedback_action()
+    await actions.save(action)
+    assert await h.handle(button_event(action=action, answer="yes")) is True
+    assert not reviews._jobs
+
+
+async def test_duplicate_webhook_delivery_creates_no_duplicate_review() -> None:
+    h, actions, _, _, reviews = handler(review_enabled=True)
+    action = feedback_action()
+    await actions.save(action)
+    event = button_event(action=action, answer="no", message_id="wamid.DUP")
+    assert await h.handle(event) is True
+    assert await h.handle(event) is True
+    assert len(reviews._jobs) == 1
+
+
+async def test_distinct_negative_clicks_are_preserved_individually() -> None:
+    h, actions, _, _, reviews = handler(review_enabled=True)
+    action = feedback_action()
+    await actions.save(action)
+    first = button_event(action=action, answer="no", message_id="wamid.N1")
+    second = button_event(action=action, answer="no", message_id="wamid.N2")
+    assert await h.handle(first) is True
+    assert await h.handle(second) is True
+    assert len(reviews._jobs) == 2
+    assert {job.inbound_message_id for job in reviews._jobs.values()} == {
+        "wamid.N1",
+        "wamid.N2",
+    }
+    # Both reference the same assessment — one review item per click.
+    assert {job.assessment_id for job in reviews._jobs.values()} == {ASSESSMENT_ID}
+
+
+async def test_unauthorized_sender_creates_no_review_job() -> None:
+    h, actions, _, _, reviews = handler(review_enabled=True)
+    action = feedback_action()
+    await actions.save(action)
+    event = button_event(action=action, answer="no", from_phone="972999999999")
+    assert await h.handle(event) is True
+    assert not reviews._jobs
+
+
+async def test_wrong_recipient_creates_no_review_job() -> None:
+    h, actions, _, _, reviews = handler(
+        review_enabled=True,
+        users=FakeUsers(
+            known={GUARDIAN_PHONE: GUARDIAN_ID, "972509999999": GUARDIAN_ID_2}
+        ),
+    )
+    action = feedback_action()
+    await actions.save(action)
+    event = button_event(action=action, answer="no", from_phone="972509999999")
+    assert await h.handle(event) is True
+    assert not reviews._jobs
+
+
+async def test_rating_change_to_helpful_preserves_review_job() -> None:
+    h, actions, feedback, _, reviews = handler(review_enabled=True)
+    action = feedback_action()
+    await actions.save(action)
+    assert await h.handle(button_event(action=action, answer="no")) is True
+    assert len(reviews._jobs) == 1
+    # The parent later changes their answer to helpful.
+    changed = button_event(
+        action=action,
+        answer="yes",
+        message_id="wamid.CHANGED",
+        timestamp=NOW + timedelta(minutes=1),
+    )
+    assert await h.handle(changed) is True
+    # The original negative-feedback review item is preserved...
+    assert len(reviews._jobs) == 1
+    assert next(iter(reviews._jobs.values())).inbound_message_id == "wamid.IN1"
+    # ...and the effective rating semantics are unchanged.
+    effective = await feedback.get(
+        notification_action_id=action.id, guardian_user_id=GUARDIAN_ID
+    )
+    assert effective is not None
+    assert effective.rating is GuardFeedbackRating.HELPFUL
+
+
+async def test_review_disabled_preserves_existing_feedback_behavior() -> None:
+    h, actions, feedback, _, reviews = handler(review_enabled=False)
+    action = feedback_action()
+    await actions.save(action)
+    assert await h.handle(button_event(action=action, answer="no")) is True
+    assert not reviews._jobs
+    effective = await feedback.get(
+        notification_action_id=action.id, guardian_user_id=GUARDIAN_ID
+    )
+    assert effective is not None
+    assert effective.rating is GuardFeedbackRating.NOT_HELPFUL
+    assert effective.thank_you_scheduled is True
+
+
+async def test_review_enqueue_failure_fails_the_transaction() -> None:
+    """Review intent must commit atomically with the feedback event.
+
+    An enqueue failure inside the unit of work raises out of the handler
+    so the webhook fails and the provider retry re-enters — a partial
+    write (feedback without review intent) must not survive.
+    """
+    reviews = InMemoryGuardParentFeedbackReviewJobRepository()
+
+    class _ExplodingReviews:
+        async def enqueue_negative_review(self, **kwargs: object) -> None:
+            raise RuntimeError("review enqueue failed")
+
+    actions_repo = InMemoryScheduledActionRepository()
+    feedback_repo = InMemoryGuardParentFeedbackRepository()
+    handler_ = GuardParentFeedbackHandler(
+        user_resolver=FakeUsers(),
+        actions=actions_repo,
+        idempotency=InMemoryIdempotencyStore(),
+        uow_factory=_UowFactory(feedback_repo, actions_repo, _ExplodingReviews()),
+        feedback_template_names={SECURITY_V2, EXPOSURE_V2},
+        retention_days=90,
+        enabled=True,
+        review_enabled=True,
+        in_progress_wait_seconds=0.05,
+        clock=lambda: NOW,
+    )
+    action = feedback_action()
+    await actions_repo.save(action)
+    with pytest.raises(RuntimeError, match="review enqueue failed"):
+        await handler_.handle(button_event(action=action, answer="no"))
+    assert not reviews._jobs

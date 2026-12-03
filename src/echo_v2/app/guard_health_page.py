@@ -46,6 +46,7 @@ td{padding:6px 8px;border-bottom:1px solid#21262d}
 <div class="section"><h2>Pipeline Events (1h)</h2><div id="pipeline"></div></div>
 <div class="section"><h2>Delivery Outcomes (24h)</h2><div id="delivery"></div></div>
 <div class="section"><h2>Connector Events (24h)</h2><div id="connector"></div></div>
+<div class="section"><h2>Parent Feedback Review</h2><div id="feedback-review"></div></div>
 <div class="section"><h2>Ops Digests (24h)</h2><div id="ops-digests"></div></div>
 
 </main><script>
@@ -73,6 +74,7 @@ const cards=[
 {label:'Guard Alerts (24h)',value:d.guard_alerts_24h,sub:d.guard_alerts_24h===0?'none':'attention needed',cls:d.guard_alerts_24h===0?'ok':'warn'},
 {label:'PSK None (24h)',value:d.psk_none_last_24h,sub:'PSK True: '+d.psk_true_last_24h,cls:d.psk_none_last_24h===0?'ok':'warn'},
 {label:'Stuck Enrichments',value:d.stuck_enrichments.length,sub:d.stuck_enrichments.length===0?'none':'needs reset',cls:d.stuck_enrichments.length===0?'ok':'err'},
+{label:'Feedback Reviews',value:d.parent_feedback_review.jobs_pending_total||0,sub:'completed: '+(d.parent_feedback_review.jobs_completed||0)+' · negative events: '+(d.parent_feedback_review.negative_feedback_events||0),cls:(d.parent_feedback_review.jobs_failed||0)>0?'warn':'ok'},
 {label:'Failed (24h)',value:d.failed_enrichments_24h,sub:'will retry',cls:d.failed_enrichments_24h<5?'ok':'warn'},
 {label:'Daily Stats Rows',value:d.daily_stats_rows,sub:'updated '+ago(d.daily_stats_last_updated),cls:'ok'}
 ];
@@ -124,6 +126,20 @@ if(Object.keys(d.connector_events_24h).length===0){html+='<tr><td colspan=2 clas
 Object.entries(d.connector_events_24h).forEach(([k,v])=>{html+='<tr><td>'+esc(k)+'</td><td>'+v+'</td></tr>'});
 html+='</table>';
 document.getElementById('connector').innerHTML=html;
+
+// Parent feedback review (counts only — never content)
+const fbr=d.parent_feedback_review||{};
+html='<table><tr><th>Metric</th><th>Count</th></tr>';
+html+='<tr><td>Negative feedback events</td><td>'+(fbr.negative_feedback_events||0)+'</td></tr>';
+html+='<tr><td>Pending review jobs</td><td>'+(fbr.jobs_pending_total||0)+'</td></tr>';
+['completed','failed','skipped','expired'].forEach(s=>{html+='<tr><td>Jobs '+s+'</td><td>'+(fbr['jobs_'+s]||0)+'</td></tr>'});
+['context_unavailable','assessment_missing','feedback_purged','retention_expired','notification_missing'].forEach(r=>{html+='<tr><td class=muted>Skipped: '+r+'</td><td>'+(fbr['skipped_'+r]||0)+'</td></tr>'});
+html+='</table>';
+const queueLink=document.createElement('p');
+queueLink.className='muted';
+if(fbr.annotation_queue_url){const a=document.createElement('a');a.href=esc(fbr.annotation_queue_url);a.target='_blank';a.rel='noopener';a.textContent='Open the LangSmith annotation queue';queueLink.appendChild(a);}else{queueLink.textContent='Review queue: not configured (GUARD_PARENT_FEEDBACK_ANNOTATION_QUEUE_ID).';}
+document.getElementById('feedback-review').innerHTML=html;
+document.getElementById('feedback-review').appendChild(queueLink);
 }
 
 function toggleOps(i){const e=document.getElementById('opsd-'+i);if(e)e.style.display=e.style.display==='none'?'':'none'}

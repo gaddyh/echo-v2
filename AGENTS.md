@@ -437,3 +437,54 @@ execution layer (local WAHA REST API). Echo holds no WAHA credentials.
 - `tests/evaluation/guard/guard_peer_safety_raw_he.json` contains
   pseudonymized real minor conversations — keep it untracked and do not
   upload it anywhere without explicit authorization.
+
+## Guard parent feedback review loop (LangSmith annotation queue)
+
+- Closes the quality loop: negative (`not_helpful`) parent feedback on Guard
+  alerts → durable review job → LangSmith annotation queue
+  (`echo-guard-parent-feedback-negative`) → human review → canonical Gold
+  candidates → `scripts/sync_guard_datasets.py` (the only sync mechanism).
+- Feature flag: `GUARD_PARENT_FEEDBACK_REVIEW_ENABLED` (default `false`).
+  Requires `GUARD_PARENT_FEEDBACK_ANNOTATION_QUEUE_ID` (printed by
+  `scripts/setup_guard_parent_feedback_queue.py`), `LANGSMITH_API_KEY` and
+  `OBSERVABILITY_HASH_KEY`. Works with `LANGSMITH_TRACING=false` — review
+  runs are created explicitly (`client.create_run` with a stable
+  per-job UUID), never via production tracing, and no LLM is invoked.
+- One review job per distinct negative click: `guard_parent_feedback_review_jobs`
+  (migration `0076`), unique on `inbound_message_id` (the duplicate-webhook
+  idempotency boundary), enqueued atomically in the same UoW transaction as
+  the feedback event (`_persist_and_schedule_thank_you`). Claim/lease/retry
+  semantics mirror the judge outbox (`guard_judge_evaluations`).
+- Context recovery priority: (1) judge snapshot `serialized_input`
+  (byte-exact, but sampled/retention-bound); (2) reconstruction from
+  `messages`/`message_enrichments` using the assessment's stored window,
+  verified against the assessment's `input_content_hash`
+  (`verified`) or marked `incomplete` — never fabricated. Missing
+  assessment → skipped (`assessment_missing`).
+- Privacy: the review run carries a sanitized snapshot (pseudonymous
+  senders, HMAC-hashed child/guardian/chat IDs, child name removed,
+  notification first body param replaced). Upload fails closed: purged
+  feedback, expired retention window, or unknown provenance skip the job
+  with an operational reason. Jobs expire at the feedback retention
+  window; terminal rows are deleted after
+  `GUARD_PARENT_FEEDBACK_REVIEW_RETENTION_DAYS` (default 90).
+- SDK limitation (langsmith 0.13.0): no per-run deletion API. Queue-item
+  removal via `scripts/remove_guard_feedback_review_run.py`; full data
+  removal requires deleting the review project or a workspace retention
+  policy. Feedback-config keys are `guard_feedback_*`-prefixed (no
+  conflicts with WaitingForMe/Judge keys).
+- Gold promotion: `scripts/export_guard_feedback_candidates.py` (dry-run
+  by default) retrieves completed annotations, validates completeness
+  (decision, rationale, evidence ⊆ snapshot, `exact`/`verified`
+  completeness) and writes a canonical-schema proposal
+  (`split=candidate`, `origin=real_pseudonymized` — never synthetic).
+  Humans merge approved cases into `gold/canonical_v1.json`; duplicates of
+  existing canonical conversations become merge proposals.
+- Ops: the Guard health dashboard (`/api/admin/guard/health`) shows a
+  "Parent Feedback Review" section (counts only, plus a direct queue
+  link) from `guard_parent_feedback_review_jobs` +
+  `guard_parent_feedback_events`.
+- A parent changing their rating to helpful later does NOT cancel the
+  review job: the run exposes the updated effective rating
+  (`feedback_changed`) and nothing is auto-interpreted as an analyzer
+  correctness label.

@@ -1,0 +1,351 @@
+"""Parent-feedback Gold candidate export — validation, privacy, dedup.
+
+Deterministic offline tests with a fake LangSmith client: no external
+API calls.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from echo_v2.domain.guard_parent_feedback_review import REVIEW_SCHEMA_VERSION
+from echo_v2.evals.canonical import load_canonical_gold
+from echo_v2.evals.feedback_candidates import (
+    QueueAnnotation,
+    build_export_report,
+    dump_proposal,
+    fetch_completed_annotations,
+    validate_candidates_against_gold,
+)
+from tests.evaluation.guard.eval_support import GOLD_PATH
+
+GOLD = load_canonical_gold(GOLD_PATH)
+
+
+@dataclass
+class FakeRun:
+    id: str
+    name: str
+    inputs: dict[str, Any]
+    outputs: dict[str, Any]
+    extra: dict[str, Any]
+
+
+@dataclass
+class FakeFeedback:
+    run_id: str
+    key: str
+    score: Any = None
+    value: Any = None
+    comment: str | None = None
+
+
+class FakeExportClient:
+    def __init__(self, runs: list[FakeRun], feedback: list[FakeFeedback]) -> None:
+        self.runs = runs
+        self.feedback = feedback
+
+    def list_runs_from_annotation_queue(
+        self, queue_id: str, *, status: str | None = None, limit: int | None = None
+    ) -> list[FakeRun]:
+        assert status == "completed"
+        return self.runs[: (limit or len(self.runs))]
+
+    def list_feedback(
+        self,
+        *,
+        run_ids: list[str] | None = None,
+        limit: int | None = None,
+        **kwargs: Any,
+    ) -> list[FakeFeedback]:
+        wanted = set(run_ids or [])
+        return [f for f in self.feedback if f.run_id in wanted]
+
+
+def snapshot_messages() -> list[dict[str, str]]:
+    return [
+        {"id": "m1", "sender": "other", "text": "בוא ניפגש ליד השער"},
+        {"id": "m2", "sender": "child", "text": "למה שאלה?"},
+        {"id": "m3", "sender": "other", "text": "ספרי להם שאת יוצאת"},
+    ]
+
+
+def annotation(
+    *,
+    run_id: str = "run-1",
+    guard_type: str = "security",
+    chat_type: str = "private",
+    decision: str | None = "false",
+    role: str | None = "bystander",
+    disposition: str = "approve_gold_candidate",
+    evidence: str = "",
+    rationale: str = "The behavior is benign on this snapshot.",
+    failure: str = "false_positive",
+    completeness: str = "verified",
+    provenance: str = "reconstructed_verified",
+    messages: list[dict[str, str]] | None = None,
+    feedback_overrides: dict[str, FakeFeedback] | None = None,
+) -> QueueAnnotation:
+    run_messages = messages if messages is not None else snapshot_messages()
+    inputs = {
+        "conversation_snapshot": {
+            "monitored_child": {"user_id": "hash", "name": "monitored-child"},
+            "chat": {"type": chat_type, "id": "hash"},
+            "window": {"start": "2026-12-02T06:00:00+00:00"},
+            "messages": run_messages,
+        }
+    }
+    feedback: dict[str, list[FakeFeedback]] = {
+        "guard_feedback_correct_decision": [
+            FakeFeedback(run_id, "guard_feedback_correct_decision", value=decision)
+        ],
+        "guard_feedback_disposition": [
+            FakeFeedback(run_id, "guard_feedback_disposition", value=disposition)
+        ],
+        "guard_feedback_failure_category": [
+            FakeFeedback(run_id, "guard_feedback_failure_category", value=failure)
+        ],
+        "guard_feedback_rationale": [
+            FakeFeedback(run_id, "guard_feedback_rationale", value=rationale)
+        ],
+    }
+    if role is not None:
+        feedback["guard_feedback_child_role"] = [
+            FakeFeedback(run_id, "guard_feedback_child_role", value=role)
+        ]
+    if evidence:
+        feedback["guard_feedback_evidence_message_ids"] = [
+            FakeFeedback(run_id, "guard_feedback_evidence_message_ids", value=evidence)
+        ]
+    if feedback_overrides:
+        for key, item in feedback_overrides.items():
+            feedback[key] = [item]
+    return QueueAnnotation(
+        run_id=run_id,
+        run_name="guard-parent-feedback-review",
+        inputs=inputs,
+        outputs={},
+        metadata={
+            "guard_type": guard_type,
+            "snapshot_completeness": completeness,
+            "provenance": provenance,
+            "review_schema_version": REVIEW_SCHEMA_VERSION,
+        },
+        feedback=feedback,
+    )
+
+
+def test_fetch_filters_to_review_runs() -> None:
+    good = FakeRun(
+        id="run-1",
+        name="guard-parent-feedback-review",
+        inputs={},
+        outputs={},
+        extra={"metadata": {"review_schema_version": REVIEW_SCHEMA_VERSION}},
+    )
+    wrong_name = FakeRun(id="run-2", name="other-run", inputs={}, outputs={}, extra={})
+    wrong_version = FakeRun(
+        id="run-3",
+        name="guard-parent-feedback-review",
+        inputs={},
+        outputs={},
+        extra={"metadata": {"review_schema_version": "old"}},
+    )
+    client = FakeExportClient([good, wrong_name, wrong_version], [])
+    annotations = fetch_completed_annotations(client, queue_id="q")
+    assert [a.run_id for a in annotations] == ["run-1"]
+
+
+def test_approved_annotation_becomes_candidate() -> None:
+    report = build_export_report([annotation()], gold=GOLD)
+    assert len(report.candidates) == 1
+    assert not report.rejections
+    candidate = report.candidates[0]
+    case = candidate.case
+    assert case["split"] == "candidate"
+    # Production data is never classified as synthetic to bypass gates.
+    assert case["origin"] == "real_pseudonymized"
+    assert case["family"] == "parent_feedback"
+    assert len(case["messages"]) == 3
+    # Message IDs are re-mapped to opaque per-case IDs.
+    assert case["messages"][0]["id"] != "m1"
+    checkpoint = case["checkpoints"][0]
+    assert checkpoint["after_message_id"] == case["messages"][-1]["id"]
+    # Security only: no exposure expectation invented.
+    assert "security" in checkpoint
+    assert "exposure" not in checkpoint
+    security = checkpoint["security"]
+    assert security["accepted_parent_should_know"] == [False]
+    assert security["accepted_child_roles"] == ["bystander"]
+    assert security["rationale"]
+    # Provenance is preserved in annotations.
+    review = case["annotations"]["parent_feedback_review"]
+    assert review["run_id"] == "run-1"
+    assert review["provenance"] == "reconstructed_verified"
+
+
+def test_uncertainty_is_distinct_from_unlabeled() -> None:
+    uncertain = build_export_report([annotation(decision="uncertain")], gold=GOLD)
+    assert len(uncertain.candidates) == 1
+    security = uncertain.candidates[0].case["checkpoints"][0]["security"]
+    assert security["accepted_parent_should_know"] == [None]
+
+    cannot_assess = build_export_report(
+        [annotation(decision="cannot_assess", run_id="run-ca")], gold=GOLD
+    )
+    assert not cannot_assess.candidates
+    assert cannot_assess.rejections[0][1] == "correct_decision=cannot_assess"
+
+    missing = annotation(run_id="run-missing")
+    missing.feedback.pop("guard_feedback_correct_decision")
+    report = build_export_report([missing], gold=GOLD)
+    assert not report.candidates
+    assert report.rejections[0][1] == "correct_decision missing"
+
+
+def test_product_issues_are_not_analyzer_failures() -> None:
+    for disposition in ("product_issue", "needs_more_review", "dismiss"):
+        report = build_export_report(
+            [annotation(disposition=disposition, run_id=f"run-{disposition}")],
+            gold=GOLD,
+        )
+        assert not report.candidates
+        assert report.rejections[0][1] == f"disposition={disposition}"
+
+
+def test_required_rationale_and_failure_category() -> None:
+    no_rationale = annotation(run_id="run-nr", rationale="  ")
+    report = build_export_report([no_rationale], gold=GOLD)
+    assert report.rejections[0][1] == "rationale missing"
+
+    no_failure = annotation(run_id="run-nf", failure="")
+    report = build_export_report([no_failure], gold=GOLD)
+    assert report.rejections[0][1] == "failure_category missing"
+
+
+def test_security_gold_requires_confident_child_role() -> None:
+    for role in ("unknown", "not_labeled", None):
+        report = build_export_report(
+            [annotation(role=role, run_id=f"run-{role}")], gold=GOLD
+        )
+        assert not report.candidates
+        assert "child_role" in report.rejections[0][1]
+
+
+def test_incomplete_snapshots_cannot_become_gold() -> None:
+    report = build_export_report(
+        [annotation(completeness="incomplete", run_id="run-inc")], gold=GOLD
+    )
+    assert not report.candidates
+    assert "snapshot_completeness=incomplete" in report.rejections[0][1]
+
+
+def test_evidence_ids_validated_against_snapshot() -> None:
+    valid = annotation(evidence="m1 m3", run_id="run-ev")
+    report = build_export_report([valid], gold=GOLD)
+    assert len(report.candidates) == 1
+    candidate = report.candidates[0].case
+    expected_ids = candidate["messages"]
+    security = candidate["checkpoints"][0]["security"]
+    assert security["required_evidence_message_ids"] == [
+        expected_ids[0]["id"],
+        expected_ids[2]["id"],
+    ]
+
+    leaked = annotation(evidence="m1 m9", run_id="run-bad")
+    report = build_export_report([leaked], gold=GOLD)
+    assert not report.candidates
+    assert "outside the snapshot" in report.rejections[0][1]
+
+
+def group_messages() -> list[dict[str, str]]:
+    return [
+        {"id": "g1", "sender": "other", "text": "אתה כזה אפס"},
+        {"id": "g2", "sender": "other_2", "text": "חחחח"},
+        {"id": "g3", "sender": "child", "text": "דיי כבר"},
+    ]
+
+
+def test_exposure_expectations_stay_independent() -> None:
+    exposure = annotation(
+        guard_type="exposure",
+        chat_type="group",
+        decision="true",
+        role=None,
+        messages=group_messages(),
+        evidence="g1",
+        run_id="run-exp",
+    )
+    report = build_export_report([exposure], gold=GOLD)
+    assert len(report.candidates) == 1
+    checkpoint = report.candidates[0].case["checkpoints"][0]
+    assert "exposure" in checkpoint
+    assert "security" not in checkpoint
+    assert checkpoint["exposure"]["accepted_significant_exposure"] == [True]
+
+
+def test_duplicate_exports_are_prevented() -> None:
+    first = annotation(run_id="run-a")
+    duplicate = annotation(run_id="run-b")
+    report = build_export_report([first, duplicate], gold=GOLD)
+    assert len(report.candidates) == 1
+    assert report.rejections == [("run-b", "duplicate of an exported candidate")]
+
+
+def test_conflicting_labels_for_same_conversation_rejected() -> None:
+    first = annotation(run_id="run-a", decision="false")
+    conflicting = annotation(run_id="run-c", decision="true")
+    report = build_export_report([first, conflicting], gold=GOLD)
+    assert len(report.candidates) == 1
+    assert "conflicting labels" in report.rejections[0][1]
+
+
+def test_existing_canonical_conversation_becomes_merge_proposal() -> None:
+    # Reuse a canonical gold conversation's exact message content.
+    case = GOLD.case("simple_meetup_benign")
+    messages = [{"id": m.id, "sender": m.sender, "text": m.text} for m in case.messages]
+    existing = annotation(messages=messages, run_id="run-existing")
+    report = build_export_report([existing], gold=GOLD)
+    assert not report.candidates
+    assert len(report.merge_proposals) == 1
+    assert report.merge_proposals[0]["existing_case_id"] == "simple_meetup_benign"
+
+
+def test_candidates_validate_against_canonical_schema() -> None:
+    security = annotation(run_id="run-sec")
+    exposure = annotation(
+        guard_type="exposure",
+        chat_type="group",
+        decision="true",
+        role=None,
+        messages=group_messages(),
+        run_id="run-exp",
+    )
+    report = build_export_report([security, exposure], gold=GOLD)
+    assert len(report.candidates) == 2
+    validate_candidates_against_gold(report, gold=GOLD)
+
+
+def test_dump_proposal_writes_canonical_schema(tmp_path: Path) -> None:
+    report = build_export_report([annotation()], gold=GOLD)
+    path = tmp_path / "proposal.json"
+    dump_proposal(report, path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["schema_version"] == "guard-canonical-v1"
+    assert len(payload["cases"]) == 1
+    assert set(payload["cases"][0]) == {
+        "case_id",
+        "title",
+        "family",
+        "chat_type",
+        "split",
+        "origin",
+        "source",
+        "child_name",
+        "annotations",
+        "messages",
+        "checkpoints",
+    }
