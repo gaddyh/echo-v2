@@ -68,6 +68,18 @@ class GuardJudgeEvaluationRepository(Protocol):
 
     async def skip(self, job: GuardJudgeOutboxJob, *, reason: str) -> bool: ...
 
+    async def latest_snapshot_for_assessment(
+        self, *, guard_type: str, assessment_id: str
+    ) -> GuardJudgeOutboxJob | None:
+        """Return the most recent judge job snapshot for an assessment.
+
+        Read-only recovery source for the parent-feedback review worker:
+        ``serialized_input`` is the byte-exact analyzer input captured at
+        assessment time. Judge snapshots are sampled and retention-bound —
+        this is a best-effort source, never a dependency.
+        """
+        ...
+
     async def cleanup_terminal_before(
         self, *, cutoff: datetime, limit: int = 500
     ) -> int: ...
@@ -365,6 +377,25 @@ class PostgresGuardJudgeEvaluationRepository:
             await session.commit()
             return True
 
+    async def latest_snapshot_for_assessment(
+        self, *, guard_type: str, assessment_id: str
+    ) -> GuardJudgeOutboxJob | None:
+        async with self._session_factory() as session:
+            row = (
+                await session.execute(
+                    select(GuardJudgeEvaluationRow)
+                    .where(
+                        GuardJudgeEvaluationRow.guard_type == guard_type,
+                        GuardJudgeEvaluationRow.assessment_id == UUID(assessment_id),
+                    )
+                    .order_by(GuardJudgeEvaluationRow.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                return None
+            return _to_job(row)
+
     async def cleanup_terminal_before(
         self, *, cutoff: datetime, limit: int = 500
     ) -> int:
@@ -510,6 +541,21 @@ class InMemoryGuardJudgeEvaluationRepository:
             if len(claimed) >= limit:
                 break
         return claimed
+
+    async def latest_snapshot_for_assessment(
+        self, *, guard_type: str, assessment_id: str
+    ) -> GuardJudgeOutboxJob | None:
+        matches = [
+            job
+            for job in self.jobs
+            if job.guard_type == guard_type and job.assessment_id == assessment_id
+        ]
+        if not matches:
+            return None
+        return max(
+            matches,
+            key=lambda job: job.created_at or datetime.min.replace(tzinfo=timezone.utc),
+        )
 
     async def reserve_daily_budget(
         self,

@@ -58,6 +58,9 @@ from echo_v2.persistence.postgres_guard_alert import PostgresGuardAlertRepositor
 from echo_v2.persistence.postgres_guard_parent_feedback import (
     PostgresGuardParentFeedbackRepository,
 )
+from echo_v2.persistence.postgres_guard_parent_feedback_review import (
+    PostgresGuardParentFeedbackReviewJobRepository,
+)
 from echo_v2.persistence.postgres_idempotency import PostgresIdempotencyStore
 from echo_v2.persistence.postgres_scheduled_actions import (
     PostgresScheduledActionRepository,
@@ -94,6 +97,7 @@ class UnitOfWorkRepos:
     guard_alerts: PostgresGuardAlertRepository
     alerted_incidents: PostgresAlertedIncidentRepository
     guard_parent_feedback: PostgresGuardParentFeedbackRepository
+    guard_parent_feedback_reviews: PostgresGuardParentFeedbackReviewJobRepository
 
 
 class PostgresUnitOfWork:
@@ -186,6 +190,12 @@ class PostgresUnitOfWork:
             guard_parent_feedback=PostgresGuardParentFeedbackRepository(
                 self._session_factory,
                 session=self._session,
+            ),
+            guard_parent_feedback_reviews=(
+                PostgresGuardParentFeedbackReviewJobRepository(
+                    self._session_factory,
+                    session=self._session,
+                )
             ),
         )
         return self
@@ -282,3 +292,10 @@ class PostgresUnitOfWork:
     def guard_parent_feedback(self) -> PostgresGuardParentFeedbackRepository:
         assert self.repos is not None, "UnitOfWork not entered"
         return self.repos.guard_parent_feedback
+
+    @property
+    def guard_parent_feedback_reviews(
+        self,
+    ) -> PostgresGuardParentFeedbackReviewJobRepository:
+        assert self.repos is not None, "UnitOfWork not entered"
+        return self.repos.guard_parent_feedback_reviews

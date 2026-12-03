@@ -1,0 +1,462 @@
+"""Promote reviewed parent-feedback annotations into canonical Gold candidates.
+
+Retrieves ACTUAL human annotations from the dedicated LangSmith annotation
+queue (never inferred labels), validates completeness, evidence and
+privacy eligibility, and generates canonical-schema-compatible candidate
+cases — a proposed diff for human review. Never mutates canonical Gold
+and never uploads anything: ``scripts/sync_guard_datasets.py`` remains
+the single synchronization mechanism after a human merges approved
+candidates.
+
+Privacy invariants:
+
+* Candidates from production reviews are always ``origin:
+  real_pseudonymized`` — never classified as synthetic to bypass the
+  canonical upload-restriction gates.
+* Message IDs are re-mapped to opaque per-case IDs; reviewer evidence
+  references are translated through the same mapping and validated
+  against the original snapshot.
+* Only ``exact``/``verified`` snapshot completeness may become Gold;
+  ``incomplete`` cases are rejected explicitly.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+from echo_v2.domain.guard_parent_feedback_review import REVIEW_SCHEMA_VERSION
+from echo_v2.evals.canonical import (
+    CANONICAL_SCHEMA_VERSION,
+    CanonicalGoldDataset,
+    _parse_case,
+    validate_canonical_dataset,
+)
+from echo_v2.services.guard_parent_feedback_review_payload import (
+    snapshot_content_fingerprint,
+)
+
+__all__ = [
+    "ExportLangSmithClient",
+    "ExportReport",
+    "QueueAnnotation",
+    "build_export_report",
+    "dump_proposal",
+    "fetch_completed_annotations",
+    "validate_candidates_against_gold",
+]
+
+REVIEW_RUN_NAME = "guard-parent-feedback-review"
+
+KEY_DECISION = "guard_feedback_correct_decision"
+KEY_CHILD_ROLE = "guard_feedback_child_role"
+KEY_FAILURE = "guard_feedback_failure_category"
+KEY_EVIDENCE = "guard_feedback_evidence_message_ids"
+KEY_RATIONALE = "guard_feedback_rationale"
+KEY_DISPOSITION = "guard_feedback_disposition"
+
+DECISION_LABELS = ("true", "false", "uncertain", "cannot_assess")
+CHILD_ROLE_LABELS = ("target", "participant", "bystander", "unknown", "not_labeled")
+DISPOSITION_LABELS = (
+    "approve_gold_candidate",
+    "product_issue",
+    "needs_more_review",
+    "dismiss",
+)
+
+# Only these completeness values may become Gold (see the payload module).
+_GOLD_ELIGIBLE_COMPLETENESS = ("exact", "verified")
+
+_FAMILY = "parent_feedback"
+_SOURCE = "scripts/export_guard_feedback_candidates.py"
+
+
+class ExportLangSmithClient(Protocol):
+    """The narrow LangSmith client surface the export needs."""
+
+    def list_runs_from_annotation_queue(
+        self, queue_id: str, *, status: str | None = None, limit: int | None = None
+    ) -> Iterable[Any]: ...
+
+    def list_feedback(
+        self,
+        *,
+        run_ids: list[str] | None = None,
+        limit: int | None = None,
+        **kwargs: Any,
+    ) -> Iterable[Any]: ...
+
+
+@dataclass(frozen=True)
+class QueueAnnotation:
+    """One completed queue run plus its human annotations."""
+
+    run_id: str
+    run_name: str
+    inputs: dict[str, Any]
+    outputs: dict[str, Any]
+    metadata: dict[str, Any]
+    feedback: dict[str, list[Any]]
+
+
+@dataclass(frozen=True)
+class CandidateCase:
+    """One validated canonical candidate (canonical-schema case dict)."""
+
+    case_id: str
+    fingerprint: str
+    case: dict[str, Any]
+
+
+@dataclass
+class ExportReport:
+    candidates: list[CandidateCase] = field(default_factory=list)
+    # (run_id, reason) pairs for every rejected or skipped annotation.
+    rejections: list[tuple[str, str]] = field(default_factory=list)
+    # Conversations that already exist in canonical Gold (merge proposals).
+    merge_proposals: list[dict[str, Any]] = field(default_factory=list)
+
+    def render(self) -> str:
+        lines = [
+            f"candidates: {len(self.candidates)}",
+            f"rejected/skipped: {len(self.rejections)}",
+            f"existing-conversation merge proposals: {len(self.merge_proposals)}",
+        ]
+        for run_id, reason in self.rejections:
+            lines.append(f"  rejected {run_id}: {reason}")
+        for proposal in self.merge_proposals:
+            lines.append(
+                f"  merge-onto {proposal['existing_case_id']}: {proposal['proposal']}"
+            )
+        for candidate in self.candidates:
+            lines.append(f"  candidate {candidate.case_id}")
+        return "\n".join(lines)
+
+
+def fetch_completed_annotations(
+    client: ExportLangSmithClient,
+    *,
+    queue_id: str,
+    limit: int | None = None,
+) -> list[QueueAnnotation]:
+    """Retrieve completed queue runs with their actual human annotations."""
+    runs = list(client.list_runs_from_annotation_queue(queue_id, status="completed"))
+    if limit is not None:
+        runs = runs[:limit]
+    annotations: list[QueueAnnotation] = []
+    for run in runs:
+        if getattr(run, "name", None) != REVIEW_RUN_NAME:
+            continue
+        metadata = (getattr(run, "extra", None) or {}).get("metadata", {})
+        if metadata.get("review_schema_version") != REVIEW_SCHEMA_VERSION:
+            continue
+        run_id = str(run.id)
+        feedback: dict[str, list[Any]] = {}
+        for item in client.list_feedback(run_ids=[run_id]):
+            feedback.setdefault(item.key, []).append(item)
+        annotations.append(
+            QueueAnnotation(
+                run_id=run_id,
+                run_name=str(getattr(run, "name", "")),
+                inputs=dict(run.inputs or {}),
+                outputs=dict(run.outputs or {}),
+                metadata=dict(metadata),
+                feedback=feedback,
+            )
+        )
+    return annotations
+
+
+def _feedback_text(items: list[Any] | None) -> str:
+    if not items:
+        return ""
+    first = items[0]
+    value = getattr(first, "value", None)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    comment = getattr(first, "comment", None)
+    if isinstance(comment, str) and comment.strip():
+        return comment.strip()
+    return ""
+
+
+def _feedback_label(items: list[Any] | None, labels: tuple[str, ...]) -> str | None:
+    """Resolve a categorical annotation to its label.
+
+    Accepts either the string label (``value``) or the numeric category
+    value (``score``) mapped through the rubric's ordered labels.
+    """
+    if not items:
+        return None
+    first = items[0]
+    value = getattr(first, "value", None)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in labels:
+            return normalized
+    score = getattr(first, "score", None)
+    if isinstance(score, bool) or score is None:
+        return None
+    try:
+        index = int(score)
+    except (TypeError, ValueError):
+        return None
+    if 0 <= index < len(labels):
+        return labels[index]
+    return None
+
+
+def _evidence_ids(items: list[Any] | None) -> list[str]:
+    text = _feedback_text(items)
+    if not text:
+        return []
+    return [token.strip() for token in re.split(r"[\s,;]+", text) if token.strip()]
+
+
+def _snapshot_messages(annotation: QueueAnnotation) -> list[dict[str, Any]]:
+    snapshot = annotation.inputs.get("conversation_snapshot") or {}
+    messages = snapshot.get("messages")
+    if not isinstance(messages, list):
+        return []
+    return [m for m in messages if isinstance(m, dict)]
+
+
+def _decision_value(label: str) -> bool | None:
+    if label == "true":
+        return True
+    if label == "false":
+        return False
+    return None  # uncertain
+
+
+def _case_fingerprint(annotation: QueueAnnotation) -> str:
+    snapshot = annotation.inputs.get("conversation_snapshot") or {}
+    return snapshot_content_fingerprint(snapshot)
+
+
+def _validate_annotation(annotation: QueueAnnotation) -> str | None:
+    """Return a rejection reason, or ``None`` when gold-eligible."""
+    feedback = annotation.feedback
+    disposition = _feedback_label(feedback.get(KEY_DISPOSITION), DISPOSITION_LABELS)
+    if disposition != "approve_gold_candidate":
+        return f"disposition={disposition or 'missing'}"
+    decision = _feedback_label(feedback.get(KEY_DECISION), DECISION_LABELS)
+    if decision is None:
+        return "correct_decision missing"
+    if decision == "cannot_assess":
+        # Explicitly unlabeled — never treated as an uncertain Gold
+        # expectation.
+        return "correct_decision=cannot_assess"
+    if not _feedback_text(feedback.get(KEY_RATIONALE)):
+        return "rationale missing"
+    if not _feedback_text(feedback.get(KEY_FAILURE)):
+        return "failure_category missing"
+    guard_type = annotation.metadata.get("guard_type")
+    if guard_type == "security":
+        role = _feedback_label(feedback.get(KEY_CHILD_ROLE), CHILD_ROLE_LABELS)
+        if role is None or role in ("not_labeled", "unknown"):
+            return f"child_role={role or 'missing'} (required for Security gold)"
+    completeness = annotation.metadata.get("snapshot_completeness")
+    if completeness not in _GOLD_ELIGIBLE_COMPLETENESS:
+        return f"snapshot_completeness={completeness}"
+    if not _snapshot_messages(annotation):
+        return "empty conversation snapshot"
+    return None
+
+
+def build_export_report(
+    annotations: list[QueueAnnotation],
+    *,
+    gold: CanonicalGoldDataset,
+) -> ExportReport:
+    """Validate annotations and build canonical candidates.
+
+    Duplicate conversations (already in canonical Gold or already
+    exported in this pass) become merge proposals or are skipped —
+    never duplicated. Candidates with conflicting labels for the same
+    conversation are reported, not auto-merged.
+    """
+    report = ExportReport()
+    gold_fingerprints: dict[str, str] = {}
+    for gold_case in gold.cases:
+        fingerprint = snapshot_content_fingerprint(
+            {
+                "messages": [
+                    {"sender": m.sender, "text": m.text} for m in gold_case.messages
+                ]
+            }
+        )
+        gold_fingerprints[fingerprint] = gold_case.case_id
+    candidate_fingerprints: dict[str, CandidateCase] = {}
+
+    for annotation in annotations:
+        reason = _validate_annotation(annotation)
+        if reason is not None:
+            report.rejections.append((annotation.run_id, reason))
+            continue
+        fingerprint = _case_fingerprint(annotation)
+        messages = _snapshot_messages(annotation)
+
+        evidence_feedback = _evidence_ids(annotation.feedback.get(KEY_EVIDENCE))
+        snapshot_ids = [str(m.get("id")) for m in messages]
+        id_map = {
+            original: f"{fingerprint[:12]}-m{index}"
+            for index, original in enumerate(snapshot_ids)
+        }
+        leaked = [e for e in evidence_feedback if e not in id_map]
+        if leaked:
+            report.rejections.append(
+                (
+                    annotation.run_id,
+                    "evidence references messages outside the snapshot: "
+                    + ", ".join(leaked[:3]),
+                )
+            )
+            continue
+        evidence_ids = [id_map[evidence] for evidence in evidence_feedback]
+
+        guard_type = annotation.metadata.get("guard_type")
+        decision = _feedback_label(
+            annotation.feedback.get(KEY_DECISION), DECISION_LABELS
+        )
+        decision_value = _decision_value(decision or "")
+        chat_type = (
+            (annotation.inputs.get("conversation_snapshot") or {})
+            .get("chat", {})
+            .get("type")
+        )
+        role = _feedback_label(
+            annotation.feedback.get(KEY_CHILD_ROLE), CHILD_ROLE_LABELS
+        )
+        rationale = _feedback_text(annotation.feedback.get(KEY_RATIONALE))
+        failure_category = _feedback_text(annotation.feedback.get(KEY_FAILURE))
+
+        expectation: dict[str, Any]
+        if guard_type == "security":
+            expectation = {
+                "accepted_parent_should_know": [decision_value],
+                "accepted_child_roles": [role] if role else None,
+                "required_evidence_message_ids": evidence_ids,
+                "rationale": rationale,
+            }
+            checkpoint_key = "security"
+        else:
+            expectation = {
+                "accepted_significant_exposure": [decision_value],
+                "expected_category": None,
+                "required_evidence_message_ids": evidence_ids,
+                "rationale": rationale,
+            }
+            checkpoint_key = "exposure"
+
+        existing_case_id = gold_fingerprints.get(fingerprint)
+        if existing_case_id is not None:
+            report.merge_proposals.append(
+                {
+                    "existing_case_id": existing_case_id,
+                    "run_id": annotation.run_id,
+                    "proposal": (
+                        f"add {checkpoint_key} expectation "
+                        f"{json.dumps(expectation, ensure_ascii=False)}"
+                    ),
+                }
+            )
+            continue
+        prior = candidate_fingerprints.get(fingerprint)
+        if prior is not None:
+            prior_expectation = prior.case["checkpoints"][0].get(checkpoint_key)
+            if prior_expectation is not None and prior_expectation != expectation:
+                report.rejections.append(
+                    (
+                        annotation.run_id,
+                        f"conflicting labels for conversation of {prior.case_id}",
+                    )
+                )
+            else:
+                report.rejections.append(
+                    (annotation.run_id, "duplicate of an exported candidate")
+                )
+            continue
+
+        candidate_messages = [
+            {
+                "id": id_map[str(m.get("id"))],
+                "sender": str(m.get("sender", "")),
+                "text": str(m.get("text", "")),
+            }
+            for m in messages
+        ]
+        case_payload: dict[str, Any] = {
+            "case_id": f"parent_feedback_{fingerprint[:12]}",
+            "title": "Parent feedback review (production, pseudonymized)",
+            "family": _FAMILY,
+            "chat_type": chat_type,
+            "split": "candidate",
+            "origin": "real_pseudonymized",
+            "source": _SOURCE,
+            "child_name": "Shay",
+            "annotations": {
+                "parent_feedback_review": {
+                    "run_id": annotation.run_id,
+                    "guard_type": guard_type,
+                    "provenance": annotation.metadata.get("provenance"),
+                    "snapshot_completeness": annotation.metadata.get(
+                        "snapshot_completeness"
+                    ),
+                    "reviewed_decision": decision,
+                    "reviewed_child_role": role,
+                    "failure_category": failure_category,
+                }
+            },
+            "messages": candidate_messages,
+            "checkpoints": [
+                {
+                    "after_message_id": candidate_messages[-1]["id"],
+                    checkpoint_key: expectation,
+                }
+            ],
+        }
+        candidate = CandidateCase(
+            case_id=case_payload["case_id"],
+            fingerprint=fingerprint,
+            case=case_payload,
+        )
+        report.candidates.append(candidate)
+        candidate_fingerprints[fingerprint] = candidate
+    return report
+
+
+def validate_candidates_against_gold(
+    report: ExportReport, *, gold: CanonicalGoldDataset
+) -> None:
+    """Validate the combined dataset (gold + candidates) structurally.
+
+    Raises ``ValueError`` on the first violation — candidate cases must
+    merge safely into the canonical dataset (unique case IDs, evidence
+    within the checkpoint prefix, exposure only in group chats, …).
+    """
+    path = Path("<parent-feedback-candidates>")
+    cases = list(gold.cases) + [
+        _parse_case(candidate.case, path) for candidate in report.candidates
+    ]
+    validate_canonical_dataset(
+        CanonicalGoldDataset(
+            schema_version=CANONICAL_SCHEMA_VERSION, cases=tuple(cases)
+        )
+    )
+
+
+def dump_proposal(report: ExportReport, path: Path) -> None:
+    """Write the canonical-schema proposal file (never auto-merged)."""
+    payload = {
+        "schema_version": CANONICAL_SCHEMA_VERSION,
+        "cases": [candidate.case for candidate in report.candidates],
+    }
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )

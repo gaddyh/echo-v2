@@ -62,6 +62,14 @@ def _snapshot() -> HealthSnapshot:
         daily_stats_rows=45,
         daily_stats_last_updated=now,
         connector_events_24h={"processed": 1050},
+        parent_feedback_review={
+            "negative_feedback_events": 7,
+            "jobs_pending_total": 2,
+            "jobs_completed": 4,
+            "jobs_skipped": 1,
+            "skipped_feedback_purged": 1,
+            "annotation_queue_url": None,
+        },
     )
 
 
@@ -192,6 +200,9 @@ class _MockResult:
     def one(self):
         return self._one
 
+    def all(self):
+        return self._rows or []
+
 
 class _MockSession:
     def __init__(self, results: list):
@@ -300,6 +311,16 @@ async def test_health_service_snapshot_from_mock_session() -> None:
         _MockResult(one=(45, now)),
         # 19. connector events
         _MockResult(rows=[("processed", 1050)]),
+        # 20. parent feedback review: negative events count
+        _MockResult(scalar=7),
+        # 21. parent feedback review jobs by status
+        _MockResult(
+            rows=[
+                ("pending", None, 2),
+                ("completed", None, 4),
+                ("skipped", "feedback_purged", 1),
+            ]
+        ),
     ]
 
     session = _MockSession(results)

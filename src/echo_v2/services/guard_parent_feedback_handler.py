@@ -93,7 +93,8 @@ class _FeedbackUow(Protocol):
 
     ``PostgresUnitOfWork`` satisfies this structurally; tests use an
     in-memory equivalent. The shared session means the feedback row lock,
-    the rating upsert, and the thank-you ``create_once`` commit atomically.
+    the rating upsert, the negative-review job enqueue, and the thank-you
+    ``create_once`` commit atomically.
     """
 
     @property
@@ -101,6 +102,9 @@ class _FeedbackUow(Protocol):
 
     @property
     def scheduled_actions(self) -> ScheduledActionRepository: ...
+
+    @property
+    def guard_parent_feedback_reviews(self) -> Any: ...
 
 
 class GuardParentFeedbackHandler:
@@ -120,6 +124,7 @@ class GuardParentFeedbackHandler:
         thank_you_window_hours: int = 24,
         in_progress_wait_seconds: float = _IN_PROGRESS_WAIT_SECONDS,
         retention_sweep_interval_seconds: float = _RETENTION_SWEEP_INTERVAL_SECONDS,
+        review_enabled: bool = False,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._user_resolver = user_resolver
@@ -132,6 +137,7 @@ class GuardParentFeedbackHandler:
         self._thank_you_text = thank_you_text
         self._thank_you_window_hours = thank_you_window_hours
         self._in_progress_wait_seconds = in_progress_wait_seconds
+        self._review_enabled = review_enabled
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._retention_sweep_interval_seconds = retention_sweep_interval_seconds
 
@@ -421,6 +427,20 @@ class GuardParentFeedbackHandler:
                 inbound_message_id=event.event_id,
                 provider_timestamp=event.timestamp,
             )
+            if self._review_enabled and rating is GuardFeedbackRating.NOT_HELPFUL:
+                # Durable review intent for every distinct negative click.
+                # Idempotent on the inbound message ID — a repeated webhook
+                # delivery enqueues nothing, and distinct clicks are each
+                # tracked. Jobs survive a later rating change: the worker
+                # exposes the updated feedback state on the review run.
+                await uow.guard_parent_feedback_reviews.enqueue_negative_review(
+                    inbound_message_id=event.event_id,
+                    notification_action_id=notification_action_id,
+                    guardian_user_id=guardian_user_id,
+                    child_user_id=child_user_id,
+                    guard_type=guard_type,
+                    assessment_id=assessment_id,
+                )
             if not effective.thank_you_scheduled:
                 request_id = (
                     f"guard-parent-feedback-thankyou:{notification_action_id}"

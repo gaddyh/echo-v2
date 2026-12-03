@@ -78,6 +78,9 @@ from echo_v2.persistence.postgres_guard_feedback import PostgresGuardFeedbackRep
 from echo_v2.persistence.postgres_guard_parent_feedback import (
     PostgresGuardParentFeedbackRepository,
 )
+from echo_v2.persistence.postgres_guard_parent_feedback_review import (
+    PostgresGuardParentFeedbackReviewJobRepository,
+)
 from echo_v2.persistence.postgres_guard_simple import (
     PostgresGuardSimpleAssessmentRepository,
 )
@@ -147,6 +150,7 @@ class PostgresRepos:
     guard_alerts: PostgresGuardAlertRepository
     guard_feedback: PostgresGuardFeedbackRepository
     guard_parent_feedback: PostgresGuardParentFeedbackRepository
+    guard_parent_feedback_reviews: PostgresGuardParentFeedbackReviewJobRepository
     guard_eval: PostgresGuardEvalRepository
     guard_judge_evaluations: PostgresGuardJudgeEvaluationRepository
     alerted_incidents: PostgresAlertedIncidentRepository
@@ -215,6 +219,9 @@ def build_postgres_repos(settings: DBSettings) -> PostgresRepos:
     guard_alerts = PostgresGuardAlertRepository(factory)
     guard_feedback = PostgresGuardFeedbackRepository(factory)
     guard_parent_feedback = PostgresGuardParentFeedbackRepository(factory)
+    guard_parent_feedback_reviews = PostgresGuardParentFeedbackReviewJobRepository(
+        factory
+    )
     guard_eval = PostgresGuardEvalRepository(factory)
     guard_judge_evaluations = PostgresGuardJudgeEvaluationRepository(factory)
     alerted_incidents = PostgresAlertedIncidentRepository(factory)
@@ -267,6 +274,7 @@ def build_postgres_repos(settings: DBSettings) -> PostgresRepos:
         guard_alerts=guard_alerts,
         guard_feedback=guard_feedback,
         guard_parent_feedback=guard_parent_feedback,
+        guard_parent_feedback_reviews=guard_parent_feedback_reviews,
         guard_eval=guard_eval,
         guard_judge_evaluations=guard_judge_evaluations,
         alerted_incidents=alerted_incidents,
