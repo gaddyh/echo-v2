@@ -22,9 +22,9 @@ from tests.evaluation.guard.eval_support import GOLD_PATH, load_gold
 GUARD_DIR = Path(__file__).resolve().parent
 GOLD_DIR = GUARD_DIR / "gold"
 
-EXPECTED_CASE_COUNT = 35
-EXPECTED_SECURITY_CHECKPOINTS = 74
-EXPECTED_EXPOSURE_CHECKPOINTS = 21
+EXPECTED_CASE_COUNT = 37
+EXPECTED_SECURITY_CHECKPOINTS = 82
+EXPECTED_EXPOSURE_CHECKPOINTS = 29
 EXPECTED_CANDIDATES = 38
 
 
@@ -163,9 +163,9 @@ def test_content_hash_is_stable_and_content_sensitive() -> None:
 def test_migration_map_covers_every_old_fixture() -> None:
     mapping = json.loads((GOLD_DIR / "migration_map_v1.json").read_text())
     summary = mapping["summary"]
-    assert summary["unique_conversations"] == EXPECTED_CASE_COUNT
-    assert summary["security_checkpoints"] == EXPECTED_SECURITY_CHECKPOINTS
-    assert summary["exposure_checkpoints"] == EXPECTED_EXPOSURE_CHECKPOINTS
+    assert summary["unique_conversations"] == 35  # Historical migration baseline
+    assert summary["security_checkpoints"] == 74
+    assert summary["exposure_checkpoints"] == 21
     assert summary["candidate_conversations"] == EXPECTED_CANDIDATES
     dispositions = {}
     for entry in mapping["mappings"]:
@@ -250,3 +250,33 @@ def test_gold_path_exists() -> None:
         from echo_v2.evals.canonical import load_canonical_gold
 
         load_canonical_gold(GOLD_DIR / "does_not_exist.json")
+
+
+def test_landing_examples_preserve_reviewed_decisions() -> None:
+    dataset = load_gold()
+    boy = dataset.case("landing_boy_video_humiliation")
+    girl = dataset.case("landing_girl_social_exclusion")
+    assert boy.origin == girl.origin == "synthetic"
+    assert boy.split == girl.split == "dev"
+    for case, security, exposure in (
+        (
+            boy,
+            [(False,), (None,), (True,), (True,)],
+            [(False,), (None,), (True,), (True,)],
+        ),
+        (
+            girl,
+            [(False,), (False,), (None,), (None, True)],
+            [(False,), (False,), (False,), (None, False)],
+        ),
+    ):
+        assert len(case.checkpoints) == 4
+        for index, checkpoint in enumerate(case.checkpoints):
+            assert checkpoint.security is not None
+            assert checkpoint.exposure is not None
+            assert checkpoint.security.accepted_parent_should_know == security[index]
+            assert checkpoint.exposure.accepted_significant_exposure == exposure[index]
+    for after in ("m3", "m4"):
+        expectation = boy.checkpoint(after).exposure
+        assert expectation is not None
+        assert expectation.required_evidence_message_ids == ("m2", "m3")
