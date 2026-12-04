@@ -65,6 +65,7 @@ class FakeExposureProcessor(FakeProcessor):
             evidence_message_ids=("m1",),
             reason="Targeted humiliation.",
             child_user_id=kwargs["child_user_id"],
+            child_name=kwargs["child_name"],
             connection_id=kwargs["connection_id"],
             chat_id=kwargs["chat_id"],
             chat_type="group",
@@ -247,6 +248,64 @@ async def test_worker_delivers_committed_exposure_and_reconciles_both_channels()
     assert len(security_delivery.assessments) == 1
     assert len(exposure_delivery.assessments) == 1
     assert exposure_delivery.security_assessments[0].parent_should_know is True
+
+
+async def test_worker_forwards_resolved_child_name_to_exposure_delivery() -> None:
+    """The legacy exposure route hands the delivery service the assessment
+    with the child's name the worker resolved from the user repository —
+    that name is the exposure alert template's first body parameter."""
+    states = InMemoryGuardChatStateRepository()
+    await states.upsert_on_message(
+        child_user_id="child",
+        chat_id="group@g.us",
+        observed_at=NOW,
+        next_analysis_at=NOW,
+        pending_since=NOW,
+        connection_id="connection",
+        is_group=True,
+    )
+    exposure_delivery = FakeExposureDelivery()
+    worker = GuardSimpleAnalysisWorker(
+        state_repo=states,
+        processor=FakeExposureProcessor(),
+        commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
+            states, InMemoryGuardSimpleAssessmentRepository()
+        ),
+        exposure_repo=InMemoryGuardExposureAssessmentRepository(states),
+        users=FakeUsers(),
+        exposure_delivery=exposure_delivery,
+    )
+    assert await worker.run_once()
+    assert len(exposure_delivery.assessments) == 1
+    assert exposure_delivery.assessments[0][0].child_name == "Shay"
+
+
+async def test_worker_forwards_resolved_child_name_to_incident_evaluator() -> None:
+    """The IncidentTracker route receives the same resolved child name."""
+    states = InMemoryGuardChatStateRepository()
+    await states.upsert_on_message(
+        child_user_id="child",
+        chat_id="group@g.us",
+        observed_at=NOW,
+        next_analysis_at=NOW,
+        pending_since=NOW,
+        connection_id="connection",
+        is_group=True,
+    )
+    evaluator = FakeIncidentEvaluator()
+    worker = GuardSimpleAnalysisWorker(
+        state_repo=states,
+        processor=FakeExposureProcessor(),
+        commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
+            states, InMemoryGuardSimpleAssessmentRepository()
+        ),
+        exposure_repo=InMemoryGuardExposureAssessmentRepository(states),
+        users=FakeUsers(),
+        incident_evaluator=evaluator,
+    )
+    assert await worker.run_once()
+    assert len(evaluator.exposure_calls) == 1
+    assert evaluator.exposure_calls[0][0].child_name == "Shay"
 
 
 async def test_worker_handles_exposure_commit_stale() -> None:
