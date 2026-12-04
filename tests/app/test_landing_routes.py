@@ -330,6 +330,17 @@ async def test_guard_v2_landing_page_serves_marketing_page():
     assert "מה קורה לילד, ומה קורה סביבו" in html
     assert "כשהילד עצמו מעורב" in html
     assert "כשמשהו חמור קורה בקבוצה" in html
+    # Parent stories precede the product details.
+    assert html.index('id="stories"') < html.index('id="signals"')
+    assert "״איך היה היום?״" in html
+    assert "״בסדר, אמא.״" in html
+    assert "נו די תמחקו כבר" in html
+    assert "אבל אמרתן לי שאתן לא יכולות היום" in html
+    assert "זוהו סימנים אפשריים לדחייה חברתית" in html
+    assert "התרחישים וההתרעות הם דוגמאות פיקטיביות" in html
+    assert "היעדר התרעה אינו מעיד בהכרח על היעדר סכנה." in html
+    assert 'src="/guard-story-boy.png"' in html
+    assert 'src="/guard-story-girl.png"' in html
     # WhatsApp onboarding steps.
     assert "שולחים הודעה לאקו" in html
     assert "מקשרים את הוואטסאפ של הילד" in html
@@ -780,3 +791,13 @@ async def _get_privacy_body(app) -> str:
         resp = await client.get("/guard/privacy")
     assert resp.status_code == 200
     return resp.text
+
+
+@pytest.mark.parametrize("name", ["boy", "girl"])
+async def test_guard_story_image_endpoint_serves_png(name):
+    app, _ = _make_app()
+    async with _client(app) as client:
+        resp = await client.get(f"/guard-story-{name}.png")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/png"
+    assert resp.content[:8] == b"\x89PNG\r\n\x1a\n"
