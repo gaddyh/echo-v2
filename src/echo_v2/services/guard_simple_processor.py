@@ -412,7 +412,7 @@ class GuardSimpleProcessor:
         return replace(
             current,
             child_user_id=child_user_id,
-            child_name="",
+            child_name=child_name,
             connection_id=connection_id,
             chat_id=conversation.chat_id,
             chat_type=conversation.chat_type,

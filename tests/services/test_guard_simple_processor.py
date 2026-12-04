@@ -229,6 +229,58 @@ async def test_exposure_uses_same_conversation_without_prior_concern() -> None:
     assert exposure.conversations[0] is not None
 
 
+async def test_exposure_assessment_carries_child_and_chat_names() -> None:
+    """The exposure alert template's first body parameter is the child's
+    name (PR #162 contract). The processor is the only production source of
+    that name — it must propagate the resolved name into the assessment."""
+    messages = InMemoryMessageRepository()
+    await messages.save(
+        replace(message("m1", BASE, sender_id="classmate"), chat_name="הכיתה שלנו")
+    )
+    processor = GuardSimpleProcessor(
+        message_repo=messages,
+        analyzer=FakeAnalyzer(False),
+        exposure_analyzer=FakeExposureAnalyzer(),
+        assessment_repo=InMemoryGuardSimpleAssessmentRepository(),
+    )
+
+    _child, exposure_result = await processor.process_with_exposure(
+        child_user_id="child",
+        child_name="שי",
+        connection_id="connection",
+        chat_id="group@g.us",
+        as_of=BASE,
+    )
+
+    assert exposure_result is not None
+    assert exposure_result.child_name == "שי"
+    assert exposure_result.chat_name == "הכיתה שלנו"
+
+
+async def test_exposure_assessment_carries_child_name_via_judge_context() -> None:
+    """process_with_context (the judge path) shares the same propagation."""
+    messages = InMemoryMessageRepository()
+    await messages.save(message("m1", BASE, sender_id="classmate"))
+    processor = GuardSimpleProcessor(
+        message_repo=messages,
+        analyzer=FakeAnalyzer(False),
+        exposure_analyzer=FakeExposureAnalyzer(),
+        assessment_repo=InMemoryGuardSimpleAssessmentRepository(),
+    )
+
+    prepared = await processor.process_with_context(
+        child_user_id="child",
+        child_name="שי",
+        connection_id="connection",
+        chat_id="group@g.us",
+        include_exposure=True,
+        as_of=BASE,
+    )
+
+    assert prepared.exposure_assessment is not None
+    assert prepared.exposure_assessment.child_name == "שי"
+
+
 async def test_exposure_failure_becomes_unknown_without_affecting_child() -> None:
     messages = InMemoryMessageRepository()
     await messages.save(message("m1", BASE, sender_id="classmate"))

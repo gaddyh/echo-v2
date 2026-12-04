@@ -890,6 +890,66 @@ async def test_feedback_template_falls_back_when_unset():
     assert _bot.template_sends[0][6] is None
 
 
+def _exposure_feedback_bot_action() -> ScheduledAction:
+    return _feedback_bot_action(
+        kind="guard_exposure_alert",
+        extra_payload={
+            "template": {
+                "name": "guard_exposure_alert_he_v2",
+                "language": "he",
+                "body_params": ["שי", "הכיתה שלנו: זוהתה השפלה חוזרת"],
+                "quick_reply_payloads": [
+                    "guard:feedback:bot-act-1:yes",
+                    "guard:feedback:bot-act-1:no",
+                ],
+            },
+            "feedback_fallback_template": {
+                "name": "guard_exposure_alert_he",
+                "language": "he",
+                "body_params": ["שי", "הכיתה שלנו: זוהתה השפלה חוזרת"],
+            },
+        },
+    )
+
+
+async def test_exposure_feedback_template_sent_when_active():
+    """The exposure v2 template relays the child's name as the first body
+    parameter together with the quick-reply payloads."""
+    service, bot = _make_bot_service()
+    service.set_guard_feedback_template_active(lambda: True)
+    action = _exposure_feedback_bot_action()
+    await service._action_repo.save(action)
+    await service.execute(action)
+
+    assert len(bot.template_sends) == 1
+    _phone, name, _lang, params, _url, _qr, payloads = bot.template_sends[0]
+    assert name == "guard_exposure_alert_he_v2"
+    assert params == ["שי", "הכיתה שלנו: זוהתה השפלה חוזרת"]
+    assert payloads == ["guard:feedback:bot-act-1:yes", "guard:feedback:bot-act-1:no"]
+    fetched = await service._action_repo.get("bot-act-1")
+    assert fetched is not None
+    assert fetched.payload["selected_template"] == "guard_exposure_alert_he_v2"
+
+
+async def test_exposure_feedback_template_falls_back_when_inactive():
+    """Queued exposure v2 actions send the old template (child name still
+    first) when feedback handling is disabled."""
+    service, bot = _make_bot_service()
+    service.set_guard_feedback_template_active(lambda: False)
+    action = _exposure_feedback_bot_action()
+    await service._action_repo.save(action)
+    await service.execute(action)
+
+    assert len(bot.template_sends) == 1
+    _phone, name, _lang, params, _url, _qr, payloads = bot.template_sends[0]
+    assert name == "guard_exposure_alert_he"
+    assert params == ["שי", "הכיתה שלנו: זוהתה השפלה חוזרת"]
+    assert payloads is None
+    fetched = await service._action_repo.get("bot-act-1")
+    assert fetched is not None
+    assert fetched.payload["selected_template"] == "guard_exposure_alert_he"
+
+
 async def test_selected_template_persistence_respects_claim_ownership():
     """A stale worker after lease recovery writes nothing; the new owner wins."""
     service, _bot = _make_bot_service()

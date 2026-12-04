@@ -1468,4 +1468,13 @@ async def test_incident_exposure_feedback_payload_trims_period() -> None:
     )
     payload = scheduling.created[0].payload
     assert payload["template"]["name"] == "guard_exposure_alert_he_v2"
-    assert payload["template"]["body_params"][1] == ("הכיתה שלנו: זוהתה השפלה חוזרת")
+    # PR #162 contract: the child's name is body parameter 1, the
+    # chat-prefixed (period-trimmed) summary is parameter 2.
+    assert payload["template"]["body_params"] == [
+        "שי",
+        "הכיתה שלנו: זוהתה השפלה חוזרת",
+    ]
+    assert payload["feedback_fallback_template"]["body_params"] == [
+        "שי",
+        "הכיתה שלנו: זוהתה השפלה חוזרת",
+    ]
