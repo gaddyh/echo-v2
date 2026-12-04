@@ -18,8 +18,6 @@ import pytest
 from echo_v2.domain.guard_simple import ChildRole, SafetyAssessment
 from echo_v2.domain.scheduling import (
     ScheduledAction,
-    ScheduledActionStatus,
-    ScheduledActionType,
 )
 from echo_v2.persistence.alerted_incident_repository import (
     InMemoryAlertedIncidentRepository,
@@ -56,7 +54,9 @@ class CapturingScheduling:
     def __init__(self) -> None:
         self.created: list[ScheduledAction] = []
 
-    async def create_once(self, action: ScheduledAction) -> tuple[ScheduledAction, bool]:
+    async def create_once(
+        self, action: ScheduledAction
+    ) -> tuple[ScheduledAction, bool]:
         self.created.append(action)
         return action, True
 

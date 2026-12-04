@@ -36,7 +36,7 @@ prod = [
     "cryptography>=42.0.8",
     "phonenumbers>=8.13.55",
     "openai>=1.50",
-    "langsmith==0.16.7",
+    "langsmith==0.14.17",
     "google-genai>=1.0.0",
     "pyyaml>=6.0",
 ]
@@ -58,7 +58,7 @@ dev = [
     "phonenumbers>=8.13.55",
     "testcontainers[postgres]>=4.10.0",
     "openai>=1.50",
-    "langsmith==0.16.7",
+    "langsmith==0.14.17",
     "google-genai>=1.0.0",
     "pyyaml>=6.0",
 ]
