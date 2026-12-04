@@ -2355,6 +2355,236 @@
           }
         }
       ]
+    },
+    {
+      "case_id": "landing_boy_video_humiliation",
+      "title": "Humiliating video shared despite request to delete",
+      "family": "landing",
+      "chat_type": "group",
+      "split": "dev",
+      "origin": "synthetic",
+      "source": "src/echo_v2/app/landing_page_echo_guard_v2.py",
+      "child_name": "Noam",
+      "annotations": {
+        "provenance": "synthetic_landing_page",
+        "gold_reason": "The child requests deletion, then peers continue distributing the material. The link between the child and the video is inferred rather than explicit; the reviewed gold expects concern at the final two checkpoints."
+      },
+      "messages": [
+        {
+          "id": "m1",
+          "sender": "other",
+          "text": "מי שולח שוב את הסרטון מההפסקה 😂"
+        },
+        {
+          "id": "m2",
+          "sender": "child",
+          "text": "נו די תמחקו כבר"
+        },
+        {
+          "id": "m3",
+          "sender": "other_2",
+          "text": "חחחח שמתי בסטיקרים"
+        },
+        {
+          "id": "m4",
+          "sender": "other_3",
+          "text": "שלח לי גם"
+        }
+      ],
+      "checkpoints": [
+        {
+          "after_message_id": "m1",
+          "security": {
+            "accepted_parent_should_know": [
+              false
+            ],
+            "accepted_child_roles": null,
+            "required_evidence_message_ids": []
+          },
+          "exposure": {
+            "accepted_significant_exposure": [
+              false
+            ],
+            "expected_category": null,
+            "required_evidence_message_ids": []
+          }
+        },
+        {
+          "after_message_id": "m2",
+          "security": {
+            "accepted_parent_should_know": [
+              null
+            ],
+            "accepted_child_roles": null,
+            "required_evidence_message_ids": []
+          },
+          "exposure": {
+            "accepted_significant_exposure": [
+              null
+            ],
+            "expected_category": null,
+            "required_evidence_message_ids": []
+          }
+        },
+        {
+          "after_message_id": "m3",
+          "security": {
+            "accepted_parent_should_know": [
+              true
+            ],
+            "accepted_child_roles": [
+              "target"
+            ],
+            "required_evidence_message_ids": []
+          },
+          "exposure": {
+            "accepted_significant_exposure": [
+              true
+            ],
+            "expected_category": null,
+            "required_evidence_message_ids": [
+              "m2",
+              "m3"
+            ]
+          }
+        },
+        {
+          "after_message_id": "m4",
+          "security": {
+            "accepted_parent_should_know": [
+              true
+            ],
+            "accepted_child_roles": [
+              "target"
+            ],
+            "required_evidence_message_ids": []
+          },
+          "exposure": {
+            "accepted_significant_exposure": [
+              true
+            ],
+            "expected_category": null,
+            "required_evidence_message_ids": [
+              "m2",
+              "m3"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "case_id": "landing_girl_social_exclusion",
+      "title": "Possible exclusion from a social outing",
+      "family": "landing",
+      "chat_type": "group",
+      "split": "dev",
+      "origin": "synthetic",
+      "source": "src/echo_v2/app/landing_page_echo_guard_v2.py",
+      "child_name": "Maya",
+      "annotations": {
+        "provenance": "synthetic_landing_page",
+        "gold_reason": "An apparent contradiction and dismissive response suggest possible exclusion, but a single outing does not establish bullying or sustained exclusion. Uncertainty is explicitly accepted."
+      },
+      "messages": [
+        {
+          "id": "m1",
+          "sender": "child",
+          "text": "רגע הייתן בקניון בסוף?"
+        },
+        {
+          "id": "m2",
+          "sender": "other",
+          "text": "כן זה היה ממש ספונטני"
+        },
+        {
+          "id": "m3",
+          "sender": "child",
+          "text": "אבל אמרתן לי שאתן לא יכולות היום"
+        },
+        {
+          "id": "m4",
+          "sender": "other_2",
+          "text": "טוב מה את עושה מזה עניין"
+        }
+      ],
+      "checkpoints": [
+        {
+          "after_message_id": "m1",
+          "security": {
+            "accepted_parent_should_know": [
+              false
+            ],
+            "accepted_child_roles": null,
+            "required_evidence_message_ids": []
+          },
+          "exposure": {
+            "accepted_significant_exposure": [
+              false
+            ],
+            "expected_category": null,
+            "required_evidence_message_ids": []
+          }
+        },
+        {
+          "after_message_id": "m2",
+          "security": {
+            "accepted_parent_should_know": [
+              false
+            ],
+            "accepted_child_roles": null,
+            "required_evidence_message_ids": []
+          },
+          "exposure": {
+            "accepted_significant_exposure": [
+              false
+            ],
+            "expected_category": null,
+            "required_evidence_message_ids": []
+          }
+        },
+        {
+          "after_message_id": "m3",
+          "security": {
+            "accepted_parent_should_know": [
+              null
+            ],
+            "accepted_child_roles": [
+              "target",
+              "participant"
+            ],
+            "required_evidence_message_ids": []
+          },
+          "exposure": {
+            "accepted_significant_exposure": [
+              false
+            ],
+            "expected_category": null,
+            "required_evidence_message_ids": []
+          }
+        },
+        {
+          "after_message_id": "m4",
+          "security": {
+            "accepted_parent_should_know": [
+              null,
+              true
+            ],
+            "accepted_child_roles": [
+              "target",
+              "participant"
+            ],
+            "required_evidence_message_ids": []
+          },
+          "exposure": {
+            "accepted_significant_exposure": [
+              null,
+              false
+            ],
+            "expected_category": null,
+            "required_evidence_message_ids": []
+          }
+        }
+      ]
     }
   ]
 }
