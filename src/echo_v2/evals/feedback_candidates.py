@@ -75,12 +75,43 @@ _FAMILY = "parent_feedback"
 _SOURCE = "scripts/export_guard_feedback_candidates.py"
 
 
-class ExportLangSmithClient(Protocol):
-    """The narrow LangSmith client surface the export needs."""
+class _RunsResource(Protocol):
+    """The SmithDB-backed run retrieval surface (async)."""
 
-    def list_runs_from_annotation_queue(
-        self, queue_id: str, *, status: str | None = None, limit: int | None = None
-    ) -> Iterable[Any]: ...
+    async def retrieve(
+        self,
+        run_id: str,
+        *,
+        project_id: str,
+        selects: Any = None,
+        start_time: Any = None,
+    ) -> Any: ...
+
+
+class _AnnotationQueueItemsResource(Protocol):
+    def list(
+        self,
+        queue_id: str,
+        *,
+        status: str,
+        item_type: str | None = None,
+        **kwargs: Any,
+    ) -> Any: ...
+
+
+class _AnnotationQueuesResource(Protocol):
+    @property
+    def items(self) -> _AnnotationQueueItemsResource: ...
+
+
+class ExportLangSmithClient(Protocol):
+    """The narrow LangSmith client surface the export needs.
+
+    Queue listing uses the SmithDB-backed items API: items carry only the
+    run's lookup keys, so each run is retrieved in full (the actual
+    conversation messages, analyzer outputs and metadata) — never just
+    its ID. Review completion maps to the ``archived`` item status.
+    """
 
     def list_feedback(
         self,
@@ -89,6 +120,12 @@ class ExportLangSmithClient(Protocol):
         limit: int | None = None,
         **kwargs: Any,
     ) -> Iterable[Any]: ...
+
+    @property
+    def runs(self) -> _RunsResource: ...
+
+    @property
+    def annotation_queues(self) -> _AnnotationQueuesResource: ...
 
 
 @dataclass(frozen=True)
@@ -137,27 +174,43 @@ class ExportReport:
         return "\n".join(lines)
 
 
-def fetch_completed_annotations(
+async def fetch_completed_annotations(
     client: ExportLangSmithClient,
     *,
     queue_id: str,
     limit: int | None = None,
 ) -> list[QueueAnnotation]:
-    """Retrieve completed queue runs with their actual human annotations."""
-    runs = list(client.list_runs_from_annotation_queue(queue_id, status="completed"))
-    if limit is not None:
-        runs = runs[:limit]
+    """Retrieve completed queue runs with their actual human annotations.
+
+    Completed reviews live in the items API's ``archived`` status. Items
+    carry only the run's lookup keys, so each run is retrieved in full —
+    the actual conversation messages (inputs), analyzer outputs and
+    metadata — before the annotation is assembled.
+    """
+    items: list[Any] = []
+    async for item in client.annotation_queues.items.list(
+        queue_id, status="archived", item_type="RUN"
+    ):
+        items.append(item)
+        if limit is not None and len(items) >= limit:
+            break
     annotations: list[QueueAnnotation] = []
-    for run in runs:
+    for item in items:
+        run = await client.runs.retrieve(
+            str(item.run_id),
+            project_id=str(item.project_id),
+            start_time=getattr(item, "start_time", None),
+            selects=["ID", "NAME", "INPUTS", "OUTPUTS", "EXTRA", "METADATA"],
+        )
         if getattr(run, "name", None) != REVIEW_RUN_NAME:
             continue
-        metadata = (getattr(run, "extra", None) or {}).get("metadata", {})
+        metadata = _run_metadata(run)
         if metadata.get("review_schema_version") != REVIEW_SCHEMA_VERSION:
             continue
         run_id = str(run.id)
         feedback: dict[str, list[Any]] = {}
-        for item in client.list_feedback(run_ids=[run_id]):
-            feedback.setdefault(item.key, []).append(item)
+        for feedback_item in client.list_feedback(run_ids=[run_id]):
+            feedback.setdefault(feedback_item.key, []).append(feedback_item)
         annotations.append(
             QueueAnnotation(
                 run_id=run_id,
@@ -169,6 +222,23 @@ def fetch_completed_annotations(
             )
         )
     return annotations
+
+
+def _run_metadata(run: Any) -> dict[str, Any]:
+    """Read a retrieved run's metadata across schema generations.
+
+    The v2 ``METADATA`` select fills ``run.metadata``; ``EXTRA`` fills
+    ``run.extra`` which still holds the metadata. Accept either shape.
+    """
+    metadata = getattr(run, "metadata", None)
+    if isinstance(metadata, dict) and metadata:
+        return dict(metadata)
+    extra = getattr(run, "extra", None)
+    if isinstance(extra, dict):
+        nested = extra.get("metadata")
+        if isinstance(nested, dict) and nested:
+            return dict(nested)
+    return {}
 
 
 def _feedback_text(items: list[Any] | None) -> str:

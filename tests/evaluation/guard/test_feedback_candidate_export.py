@@ -9,7 +9,10 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+
+from langsmith import NotFoundError
 
 from echo_v2.domain.guard_parent_feedback_review import REVIEW_SCHEMA_VERSION
 from echo_v2.evals.canonical import load_canonical_gold
@@ -32,6 +35,10 @@ class FakeRun:
     inputs: dict[str, Any]
     outputs: dict[str, Any]
     extra: dict[str, Any]
+    # v2 METADATA select fills run.metadata directly (EXTRA fills
+    # run.extra, which still holds the metadata) — the reader accepts
+    # either shape.
+    metadata: dict[str, Any] | None = None
 
 
 @dataclass
@@ -43,16 +50,81 @@ class FakeFeedback:
     comment: str | None = None
 
 
+class _FakeRunsResource:
+    """SmithDB-backed run retrieval fake — returns the full run."""
+
+    def __init__(self, client: FakeExportClient) -> None:
+        self._client = client
+
+    async def retrieve(
+        self,
+        run_id: str,
+        *,
+        project_id: str,
+        selects: Any = None,
+        start_time: Any = None,
+    ) -> FakeRun:
+        self._client.retrieve_calls.append(str(run_id))
+        for run in self._client.run_objects:
+            if run.id == str(run_id):
+                return run
+        import httpx
+
+        request = httpx.Request("GET", "https://api.test/runs/fake")
+        response = httpx.Response(404, request=request)
+        raise NotFoundError(f"run {run_id} not found", response=response, body=None)
+
+
+class _FakeItemsResource:
+    """Annotation-queue items fake — archived RUN items with lookup keys."""
+
+    def __init__(self, client: FakeExportClient) -> None:
+        self._client = client
+
+    def list(
+        self,
+        queue_id: str,
+        *,
+        status: str,
+        item_type: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        client = self._client
+
+        async def _iterate() -> Any:
+            for item in list(client.items):
+                if item["status"] != status:
+                    continue
+                if item_type is not None and item["item_type"] != item_type:
+                    continue
+                yield SimpleNamespace(**item)
+
+        return _iterate()
+
+
 class FakeExportClient:
     def __init__(self, runs: list[FakeRun], feedback: list[FakeFeedback]) -> None:
-        self.runs = runs
+        self.run_objects = runs
         self.feedback = feedback
+        # One archived RUN item per run, carrying only lookup keys.
+        self.items = [
+            {
+                "id": f"item-{index}",
+                "item_type": "RUN",
+                "run_id": run.id,
+                "project_id": "proj-1",
+                "start_time": "2026-12-02T12:00:00+00:00",
+                "status": "archived",
+            }
+            for index, run in enumerate(runs)
+        ]
+        self.retrieve_calls: list[str] = []
+        self._runs_resource = _FakeRunsResource(self)
+        self.annotation_queues = SimpleNamespace(items=_FakeItemsResource(self))
 
-    def list_runs_from_annotation_queue(
-        self, queue_id: str, *, status: str | None = None, limit: int | None = None
-    ) -> list[FakeRun]:
-        assert status == "completed"
-        return self.runs[: (limit or len(self.runs))]
+    @property
+    def runs(self) -> _FakeRunsResource:
+        return self._runs_resource
 
     def list_feedback(
         self,
@@ -138,7 +210,7 @@ def annotation(
     )
 
 
-def test_fetch_filters_to_review_runs() -> None:
+async def test_fetch_filters_to_review_runs() -> None:
     good = FakeRun(
         id="run-1",
         name="guard-parent-feedback-review",
@@ -154,9 +226,38 @@ def test_fetch_filters_to_review_runs() -> None:
         outputs={},
         extra={"metadata": {"review_schema_version": "old"}},
     )
-    client = FakeExportClient([good, wrong_name, wrong_version], [])
-    annotations = fetch_completed_annotations(client, queue_id="q")
-    assert [a.run_id for a in annotations] == ["run-1"]
+    # v2 metadata shape: run.metadata filled directly (METADATA select).
+    good_v2_metadata = FakeRun(
+        id="run-4",
+        name="guard-parent-feedback-review",
+        inputs={},
+        outputs={},
+        extra={},
+        metadata={"review_schema_version": REVIEW_SCHEMA_VERSION},
+    )
+    client = FakeExportClient([good, wrong_name, wrong_version, good_v2_metadata], [])
+    annotations = await fetch_completed_annotations(client, queue_id="q")
+    assert [a.run_id for a in annotations] == ["run-1", "run-4"]
+    # Every archived item was retrieved in full (the actual messages,
+    # not just the run IDs) before filtering.
+    assert client.retrieve_calls == ["run-1", "run-2", "run-3", "run-4"]
+
+
+async def test_fetch_respects_limit() -> None:
+    runs = [
+        FakeRun(
+            id=f"run-{i}",
+            name="guard-parent-feedback-review",
+            inputs={},
+            outputs={},
+            extra={"metadata": {"review_schema_version": REVIEW_SCHEMA_VERSION}},
+        )
+        for i in range(3)
+    ]
+    client = FakeExportClient(runs, [])
+    annotations = await fetch_completed_annotations(client, queue_id="q", limit=2)
+    assert [a.run_id for a in annotations] == ["run-0", "run-1"]
+    assert client.retrieve_calls == ["run-0", "run-1"]
 
 
 def test_approved_annotation_becomes_candidate() -> None:

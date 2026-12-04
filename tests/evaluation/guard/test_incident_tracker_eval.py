@@ -18,8 +18,6 @@ import pytest
 from echo_v2.domain.guard_simple import ChildRole, SafetyAssessment
 from echo_v2.domain.scheduling import (
     ScheduledAction,
-    ScheduledActionStatus,
-    ScheduledActionType,
 )
 from echo_v2.persistence.alerted_incident_repository import (
     InMemoryAlertedIncidentRepository,
@@ -46,30 +44,19 @@ class FakeUsers:
 
 
 class CapturingScheduling:
-    """Captures scheduled actions without sending."""
+    """Captures scheduled actions without sending.
+
+    Implements the ``ScheduledActionRepository`` interface the Incident
+    Tracker calls (``create_once(action)`` — the repository form, not the
+    ``SchedulingService`` keyword form).
+    """
 
     def __init__(self) -> None:
         self.created: list[ScheduledAction] = []
 
     async def create_once(
-        self,
-        *,
-        request_id: str,
-        user_id: str,
-        type: ScheduledActionType,
-        execute_at_utc: datetime,
-        timezone_name: str,
-        payload: dict[str, object],
+        self, action: ScheduledAction
     ) -> tuple[ScheduledAction, bool]:
-        action = ScheduledAction(
-            id=request_id,
-            user_id=user_id,
-            type=type,
-            execute_at_utc=execute_at_utc,
-            timezone=timezone_name,
-            status=ScheduledActionStatus.PENDING,
-            payload=payload,
-        )
         self.created.append(action)
         return action, True
 

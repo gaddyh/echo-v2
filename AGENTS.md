@@ -17,7 +17,7 @@
 - Guard review/persistence changes: include `tests/services/test_guard_review_service.py`, `tests/persistence/test_postgres_guard.py`, and `tests/persistence/test_postgres_guard_review.py`; the persistence tests start a Postgres Testcontainer and run migrations.
 - Real media E2E tests in `tests/services/test_media_e2e.py` call OpenAI, Modal, or external HTTP services when credentials and fixtures are present. Exclude them from routine local runs with: `.venv/bin/python -m pytest --ignore=tests/services/test_media_e2e.py -q`
 - Run `.venv/bin/python -m pytest --durations=30` when investigating slow tests.
-- Run the full suite before a PR or for broad changes. CI also runs the full suite on Python 3.10 and 3.13.
+- Run the full suite before a PR or for broad changes. CI runs the full suite on Python 3.13.
 
 ## Git workflow
 
@@ -27,7 +27,7 @@
   `git switch main && git pull --ff-only origin main && git switch -c feature/<short-name>`.
 - Push the feature branch and open a pull request targeting `main`.
 - Enable GitHub auto-merge with squash: `gh pr merge --auto --squash <PR_NUMBER>`.
-- `main` requires the CI checks `Test (Python 3.10)` and `Test (Python 3.13)`; merge happens automatically after both pass.
+- `main` requires the CI check `Test (Python 3.13)`; merge happens automatically after it passes. (Python 3.10 CI was dropped in Dec 2026 — production runs on Render with Python 3.13, and `langsmith>=0.16` requires Python >=3.11, so 3.10 installs fail at dependency resolution. `requires-python` stays `>=3.10`; raising it activates py311 ruff rules code-wide — do that as its own modernization PR.)
 - The repository is configured for solo development, so no manual PR approval is required.
 
 ## Architecture notes
@@ -468,11 +468,19 @@ execution layer (local WAHA REST API). Echo holds no WAHA credentials.
   with an operational reason. Jobs expire at the feedback retention
   window; terminal rows are deleted after
   `GUARD_PARENT_FEEDBACK_REVIEW_RETENTION_DAYS` (default 90).
-- SDK limitation (langsmith 0.13.0): no per-run deletion API. Queue-item
-  removal via `scripts/remove_guard_feedback_review_run.py`; full data
-  removal requires deleting the review project or a workspace retention
-  policy. Feedback-config keys are `guard_feedback_*`-prefixed (no
-  conflicts with WaitingForMe/Judge keys).
+- SDK limitation (langsmith 0.16.7): no per-run deletion API. Queue-item
+  removal via `scripts/remove_guard_feedback_review_run.py` (items API,
+  by item ID); full data removal requires deleting the review project or
+  a workspace retention policy. Feedback-config keys are
+  `guard_feedback_*`-prefixed (no conflicts with WaitingForMe/Judge keys).
+- LangSmith SmithDB migration (Dec 2026): the worker and export use
+  `client.runs.retrieve` + `client.annotation_queues.items.*` (async,
+  project-UUID-addressed, new `langsmith.NotFoundError`); queue-item
+  removal resolves items by run across review statuses. The legacy
+  `read_run` / annotation-queue run endpoints are deprecated (removal
+  Jan 31, 2027). Completed reviews map to the items API's `archived`
+  status; items carry only lookup keys, so the export retrieves each
+  run in full (the actual enriched conversation messages).
 - Gold promotion: `scripts/export_guard_feedback_candidates.py` (dry-run
   by default) retrieves completed annotations, validates completeness
   (decision, rationale, evidence ⊆ snapshot, `exact`/`verified`

@@ -20,6 +20,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import os
 import sys
 from pathlib import Path
@@ -71,8 +72,10 @@ def main() -> None:
         sys.exit(1)
 
     client = Client(api_key=os.environ.get("LANGSMITH_API_KEY", ""))
-    annotations = fetch_completed_annotations(
-        client, queue_id=args.queue_id, limit=args.limit
+    annotations = asyncio.run(
+        fetch_completed_annotations(
+            client, queue_id=args.queue_id, limit=args.limit
+        )
     )
     gold = load_canonical_gold(GOLD_PATH)
     report = build_export_report(annotations, gold=gold)
