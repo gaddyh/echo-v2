@@ -218,9 +218,10 @@ def create_app() -> FastAPI:
     from echo_v2.services.reporting.ai_usage_recorder import AiUsageRecorder
     from echo_v2.services.reporting.pricing_service import PricingService
 
+    pricing_service = PricingService()
     ai_usage_recorder = AiUsageRecorder(
         repo=repos.ai_usage_events,
-        pricing=PricingService(),
+        pricing=pricing_service,
     )
     _logger.info("ai usage recorder built")
 
@@ -1507,6 +1508,7 @@ def create_app() -> FastAPI:
     ops_center_service = OpsCenterService(
         session_factory=repos.session_factory,
         settings=ops_center_settings,
+        pricing=pricing_service,
         ai_runtime_config={
             "security": {
                 "enabled": guard_simple_enabled,

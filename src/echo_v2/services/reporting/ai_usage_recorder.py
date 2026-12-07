@@ -36,7 +36,13 @@ from echo_v2.domain.ai_usage_event import (
 from echo_v2.persistence.ai_usage_events import AiUsageEventRepository
 from echo_v2.services.reporting.pricing_service import PricingService
 
-__all__ = ["AiUsageRecorder", "UsageContext", "UsagePayload"]
+__all__ = [
+    "AiUsageRecorder",
+    "UsageContext",
+    "UsagePayload",
+    "extract_cache_usage",
+    "extract_cached_tokens",
+]
 
 _logger = logging.getLogger("echo_v2.services.reporting.ai_usage_recorder")
 
@@ -57,6 +63,10 @@ class UsageContext:
             unattributed operations.
         logical_ref: Optional grouping key for debugging (e.g.
             ``guard_security:{child_id}:{chat_id}:{target_version}``).
+        cache_group: Optional chat-scoped grouping key used only by the
+            Operations Center prompt-cache elapsed-time metrics. Call sites
+            whose ``logical_ref`` is not chat-scoped (e.g. judges keyed by
+            assessment id) set this instead; ``logical_ref`` is unchanged.
         pipeline_event_id: Optional link to ``pipeline_events.id``.
     """
 
@@ -65,6 +75,7 @@ class UsageContext:
     model: str
     child_user_id: str | None = None
     logical_ref: str | None = None
+    cache_group: str | None = None
     pipeline_event_id: str | None = None
 
 
@@ -101,6 +112,77 @@ class UsagePayload:
     error_type: str | None = None
     invocation_id: UUID | None = None
     duration_ms: float | None = None
+
+
+def _usage_attr(obj: Any, name: str) -> Any:
+    """Read ``name`` from a provider usage object (attribute or mapping)."""
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(name)
+    return getattr(obj, name, None)
+
+
+def _usage_int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def extract_cached_tokens(usage: Any) -> int | None:
+    """Best-effort cached input-token count across providers.
+
+    OpenAI Chat Completions reports ``usage.prompt_tokens_details.cached_tokens``;
+    Gemini reports ``usage_metadata.cached_content_token_count``; Anthropic-style
+    payloads report ``cache_read_input_tokens``. A normalized carrier may also
+    expose a top-level ``cached_tokens`` attribute. Returns ``None`` when the
+    provider did not report cache telemetry — distinct from a reported ``0``.
+    """
+    if usage is None:
+        return None
+    details = _usage_attr(usage, "prompt_tokens_details")
+    for value in (
+        _usage_attr(details, "cached_tokens"),
+        _usage_attr(usage, "cached_content_token_count"),
+        _usage_attr(usage, "cache_read_input_tokens"),
+        _usage_attr(usage, "cached_tokens"),
+    ):
+        parsed = _usage_int(value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def extract_cache_write_tokens(usage: Any) -> int | None:
+    """Cache-write (cache creation) input tokens where the provider reports them.
+
+    OpenAI exposes ``usage.prompt_tokens_details.cache_write_tokens`` on models
+    with explicit prompt caching; Anthropic-style payloads report
+    ``cache_creation_input_tokens``. Gemini context caching has no separate
+    write-token field. Returns ``None`` when unsupported or unreported.
+    """
+    if usage is None:
+        return None
+    details = _usage_attr(usage, "prompt_tokens_details")
+    for value in (
+        _usage_attr(details, "cache_write_tokens"),
+        _usage_attr(usage, "cache_creation_input_tokens"),
+    ):
+        parsed = _usage_int(value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def extract_cache_usage(usage: Any) -> tuple[int | None, dict[str, Any]]:
+    """Return ``(cached_tokens, usage_details)`` for a provider usage object.
+
+    ``usage_details`` carries ``cache_write_tokens`` only when the provider
+    reports it, so the recorder's pricing path can apply the cache-write rate
+    without a schema change.
+    """
+    cached = extract_cached_tokens(usage)
+    writes = extract_cache_write_tokens(usage)
+    details = {"cache_write_tokens": writes} if writes is not None else {}
+    return cached, details
 
 
 class AiUsageRecorder:
@@ -144,6 +226,7 @@ class AiUsageRecorder:
             cost_source=cost_source,
             status=payload.status,
             logical_ref=context.logical_ref,
+            cache_group=context.cache_group,
             child_user_id=context.child_user_id,
             prompt_tokens=payload.prompt_tokens,
             completion_tokens=payload.completion_tokens,

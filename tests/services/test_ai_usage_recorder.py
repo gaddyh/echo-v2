@@ -298,3 +298,29 @@ async def test_logical_ref_and_pipeline_event_id_passed_through() -> None:
     event = repo.record.call_args[0][0]
     assert event.logical_ref == "guard_security:child-1:chat-1:v3"
     assert event.pipeline_event_id == "evt-123"
+
+
+async def test_cache_group_passed_through_to_event() -> None:
+    """cache_group is persisted on the event without touching logical_ref."""
+    repo = AsyncMock()
+    recorder = _make_recorder(repo)
+    ctx = UsageContext(
+        operation="guard_security_judge",
+        provider="openai",
+        model="gpt-5.6-luna",
+        child_user_id="child-1",
+        logical_ref="security:assessment-1",
+        cache_group="guard_security_judge:child-1:chat@c.us",
+    )
+    payload = UsagePayload(
+        usage_type=AiUsageType.TOKENS,
+        status=AiUsageStatus.SUCCESS,
+        prompt_tokens=100,
+        completion_tokens=10,
+        invocation_id=uuid4(),
+    )
+    await recorder.record(ctx, payload)
+    event = repo.record.call_args[0][0]
+    assert event.cache_group == "guard_security_judge:child-1:chat@c.us"
+    assert event.logical_ref == "security:assessment-1"
+    assert event.child_user_id == "child-1"

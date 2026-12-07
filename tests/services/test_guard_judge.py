@@ -466,3 +466,94 @@ async def test_judge_records_provider_usage() -> None:
     usage_context = recorder.record.await_args.args[0]
     assert usage_context.operation == "guard_security_judge"
     assert usage_context.model == "gpt-test"
+
+
+@pytest.mark.asyncio
+async def test_judge_records_chat_scoped_cache_group() -> None:
+    """Judge usage rows carry child/chat scope for cache bucketing while
+    logical_ref stays assessment-level."""
+    client = MagicMock()
+    client.chat.completions.parse = AsyncMock(return_value=response(security_result()))
+    recorder = MagicMock()
+    recorder.record = AsyncMock()
+    judge = GuardJudge(
+        guard_type="security",
+        client=client,
+        model="gpt-test",
+        recorder=recorder,
+        max_retries=0,
+    )
+
+    await judge.evaluate(
+        serialized_input=security_input(conversation()),
+        analyzer_output={"parent_should_know": False},
+        assessment_id="assessment-9",
+        analyzer_model="guard-model",
+        analyzer_prompt_version="prompt-v1",
+        analyzer_version="analyzer-v1",
+        analyzer_policy="policy",
+        policy_version="policy-v1",
+        context_hash="hash",
+    )
+
+    usage_context = recorder.record.await_args.args[0]
+    assert usage_context.operation == "guard_security_judge"
+    assert usage_context.child_user_id == "child-1"
+    assert usage_context.cache_group == "guard_security_judge:child-1:chat@c.us"
+    # Assessment-level reference and invocation identity are unchanged.
+    assert usage_context.logical_ref == "security:assessment-9"
+
+
+@pytest.mark.asyncio
+async def test_exposure_judge_records_own_cache_group() -> None:
+    client = MagicMock()
+    client.chat.completions.parse = AsyncMock(
+        return_value=response(
+            ExposureJudgeOutput(
+                verdict="correct",
+                score=1.0,
+                failure_categories=[],
+                explanation="ok",
+                expected_correction=None,
+                evidence_message_ids=["m1"],
+            )
+        )
+    )
+    recorder = MagicMock()
+    recorder.record = AsyncMock()
+    judge = GuardJudge(
+        guard_type="exposure",
+        client=client,
+        model="gpt-test",
+        recorder=recorder,
+        max_retries=0,
+    )
+
+    await judge.evaluate(
+        serialized_input=exposure_input(conversation(chat_type="group")),
+        analyzer_output={"significant_exposure": None},
+        assessment_id="assessment-10",
+        analyzer_model="guard-model",
+        analyzer_prompt_version="prompt-v1",
+        analyzer_version="analyzer-v1",
+        analyzer_policy="policy",
+        policy_version="policy-v1",
+        context_hash="hash",
+    )
+
+    usage_context = recorder.record.await_args.args[0]
+    assert usage_context.operation == "guard_exposure_judge"
+    assert usage_context.cache_group == "guard_exposure_judge:child-1:chat@g.us"
+    assert usage_context.logical_ref == "exposure:assessment-10"
+
+
+def test_chat_scope_handles_malformed_and_missing_fields() -> None:
+    from echo_v2.services.guard_judge import _chat_scope
+
+    assert _chat_scope("not json") == (None, None)
+    assert _chat_scope("{}") == (None, None)
+    assert _chat_scope('{"monitored_child": {"user_id": "c1"}}') == ("c1", None)
+    assert _chat_scope('{"chat": {"id": "ch1"}}') == (None, "ch1")
+    assert _chat_scope(
+        '{"monitored_child": {"user_id": "c1"}, "chat": {"id": "ch1"}}'
+    ) == ("c1", "ch1")

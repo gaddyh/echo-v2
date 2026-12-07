@@ -39,6 +39,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from echo_v2.services.reporting.pricing_service import PricingService
+
 __all__ = [
     "PERIOD_SECONDS",
     "OpsCenterService",
@@ -59,6 +61,54 @@ DEFAULT_PERIOD = "24h"
 # Sync/catch-up label threshold: a WhatsApp message received more than this
 # long after its device timestamp is historical sync, not live delivery.
 _SYNC_LAG_SECONDS = 600
+
+# Cache-telemetry SQL fragments shared by the ai_costs cache queries.
+# ``_CACHE_WRITE_N_SQL`` extracts provider-reported cache-write tokens from
+# usage_details (0 when absent); ``_HAS_CACHE_TELEMETRY_SQL`` is true when
+# the provider reported cache usage at all (cached reads OR cache writes) —
+# ``cached_tokens IS NOT NULL`` alone means cache-read telemetry was
+# reported, where a reported 0 is a miss rather than missing data;
+# ``_CACHE_ELIGIBLE_SQL`` selects events eligible for the cost comparison:
+# cache telemetry present AND a measured-usage price (fallback estimates and
+# unknown-cost events are excluded from both sides of the savings math).
+_CACHE_WRITE_N_SQL = """
+    CASE WHEN usage_details->>'cache_write_tokens' ~ '^[0-9]+$'
+         THEN (usage_details->>'cache_write_tokens')::bigint
+         ELSE 0 END
+"""
+_HAS_CACHE_TELEMETRY_SQL = """
+    (cached_tokens IS NOT NULL
+     OR usage_details->>'cache_write_tokens' ~ '^[0-9]+$')
+"""
+_CACHE_ELIGIBLE_SQL = """
+    has_cache_telemetry AND cost_source = 'measured_usage_priced'
+"""
+
+_CACHE_ELAPSED_BUCKET_ORDER = [
+    "under_1m",
+    "1m_5m",
+    "5m_15m",
+    "15m_30m",
+    "30m_60m",
+    "over_60m",
+]
+
+
+def _new_elapsed_bucket() -> dict[str, Any]:
+    return {
+        "calls": 0,
+        "telemetry_calls": 0,
+        "cache_hit_calls": 0,
+        "prompt_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "uncached_input_tokens": 0,
+        "read_telemetry_prompt_tokens": 0,
+        "read_telemetry_cached_tokens": 0,
+        "_no_cache_usd": 0.0,
+        "_actual_usd": 0.0,
+        "_cost_rows": 0,
+    }
 
 
 @dataclass(frozen=True)
@@ -90,11 +140,13 @@ class OpsCenterService:
         settings: OpsCenterSettings | None = None,
         clock: Callable[[], datetime] | None = None,
         ai_runtime_config: dict[str, dict[str, Any]] | None = None,
+        pricing: PricingService | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._settings = settings or OpsCenterSettings()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._ai_runtime_config = ai_runtime_config or {}
+        self._pricing = pricing if pricing is not None else PricingService()
         self._cache: dict[str, dict[str, Any]] = {}
         self._cache_at: dict[str, datetime] = {}
         self._cache_lock = asyncio.Lock()
@@ -2257,6 +2309,10 @@ class OpsCenterService:
             """,
             {"since": since},
         )
+        cache_metrics = await self._cache_metrics(session, since)
+        cache_components, cache_elapsed = await self._cache_elapsed_metrics(
+            session, since
+        )
         by_child = await self._rows(
             session,
             """
@@ -2334,6 +2390,9 @@ class OpsCenterService:
             "by_operation": by_operation,
             "by_model": by_model,
             "by_cost_source": by_cost_source,
+            "cache_metrics": cache_metrics,
+            "cache_elapsed_buckets": cache_elapsed,
+            "cache_elapsed_components": cache_components,
             "by_child": by_child,
             "daily": daily,
             "monitored_users": int(monitored),
@@ -2380,9 +2439,406 @@ class OpsCenterService:
                 "approximated by calls - logical_operations (logical_ref "
                 "groups related attempts; best-effort). Model latency "
                 "requires call sites passing duration_ms; older rows have "
-                "no sample (N/A). Cost per monitored user uses current connection count; active AI users are distinct attributed child IDs in-window, while total cost includes unattributed operations. Infrastructure/VM costs are not in Echo."
+                "no sample (N/A). Cost per monitored user uses current connection count; active AI users are distinct attributed child IDs in-window, while total cost includes unattributed operations. Infrastructure/VM costs are not in Echo. "
+                "cache_metrics covers token-usage calls in the selected "
+                "period grouped by component/provider/model/price_version. "
+                "cached_tokens/cache_write_tokens are provider-reported; "
+                "rows without cache telemetry have NULL cached_tokens and "
+                "are excluded from telemetry denominators (not counted as "
+                "misses). token_cache_hit_rate uses only calls that "
+                "reported cache-read telemetry; request_cache_hit_rate uses "
+                "calls that reported any cache telemetry; "
+                "telemetry_coverage is the share of calls with telemetry. "
+                "Cost comparisons (cost_without_caching_usd vs "
+                "actual_cost_usd -> cache_savings_*) cover exactly the same "
+                "eligible events — cache telemetry present AND "
+                "cost_source='measured_usage_priced' (fallback estimates and "
+                "unknown-cost events excluded) — and only when the group's "
+                "price_version matches the active pricing config, so "
+                "savings never mix pricing eras (mismatched versions show "
+                "N/A). All costs are list-price ESTIMATES from pricing.yaml "
+                "— NOT provider-invoiced amounts (see the incentivized-tier "
+                "note in AGENTS.md). cache_elapsed_buckets buckets calls by "
+                "elapsed time since the previous invocation sharing "
+                "child_user_id + coalesce(cache_group, logical_ref) + "
+                "operation + provider + model — cache_group is the dedicated "
+                "chat-scoped key for call sites whose logical_ref is not "
+                "chat-scoped (e.g. judges keyed by assessment_id); "
+                "logical_ref is the fallback. Rows with neither are "
+                "excluded, as are first calls per partition. "
+                "cache_elapsed_components preserves the same metrics per "
+                "elapsed_bucket × component × provider × model × "
+                "price_version (with latency); cache_elapsed_buckets is the "
+                "token-weighted aggregate per bucket. Cost fields cover "
+                "current-price-version eligible events only."
             ),
         }
+
+    async def _cache_metrics(
+        self, session: AsyncSession, since: datetime
+    ) -> list[dict[str, Any]]:
+        """Prompt-cache efficiency per AI component, provider, model, price version.
+
+        Hit rates are computed only over calls with cache telemetry;
+        ``telemetry_coverage`` reports what share of calls had telemetry at
+        all. Cost comparisons use only cache-eligible events
+        (``_CACHE_ELIGIBLE_SQL``) recorded under the current price version —
+        see :meth:`_cache_cost_fields`. See the ``ai_costs`` notes.
+        """
+        rows = await self._rows(
+            session,
+            f"""
+            WITH scoped AS (
+                SELECT operation, provider, model, price_version, status,
+                       prompt_tokens, completion_tokens, cached_tokens,
+                       estimated_cost_usd, cost_source, duration_ms,
+                       {_CACHE_WRITE_N_SQL} AS cache_write_n,
+                       {_HAS_CACHE_TELEMETRY_SQL} AS has_cache_telemetry
+                  FROM ai_usage_events
+                 WHERE created_at >= :since
+                   AND usage_type = 'tokens'
+            )
+            SELECT operation, provider, model, price_version,
+                   count(*) AS calls,
+                   count(*) FILTER (WHERE status = 'success')
+                       AS successful_calls,
+                   count(*) FILTER (WHERE status = 'error') AS failed_calls,
+                   coalesce(sum(prompt_tokens), 0) AS prompt_tokens,
+                   coalesce(sum(completion_tokens), 0) AS completion_tokens,
+                   coalesce(sum(cached_tokens), 0) AS cached_tokens,
+                   coalesce(sum(cache_write_n), 0) AS cache_write_tokens,
+                   coalesce(sum(
+                       CASE WHEN prompt_tokens IS NULL THEN 0
+                            ELSE greatest(
+                                prompt_tokens
+                                - coalesce(cached_tokens, 0)
+                                - cache_write_n, 0)
+                       END), 0) AS uncached_input_tokens,
+                   count(*) FILTER (WHERE has_cache_telemetry)
+                       AS telemetry_calls,
+                   count(*) FILTER (WHERE cached_tokens > 0)
+                       AS cache_hit_calls,
+                   coalesce(sum(prompt_tokens)
+                            FILTER (WHERE cached_tokens IS NOT NULL), 0)
+                       AS read_telemetry_prompt_tokens,
+                   coalesce(sum(cached_tokens)
+                            FILTER (WHERE cached_tokens IS NOT NULL), 0)
+                       AS read_telemetry_cached_tokens,
+                   count(*) FILTER (WHERE {_CACHE_ELIGIBLE_SQL})
+                       AS eligible_calls,
+                   coalesce(sum(prompt_tokens)
+                            FILTER (WHERE {_CACHE_ELIGIBLE_SQL}), 0)
+                       AS eligible_prompt_tokens,
+                   coalesce(sum(completion_tokens)
+                            FILTER (WHERE {_CACHE_ELIGIBLE_SQL}), 0)
+                       AS eligible_completion_tokens,
+                   coalesce(sum(cached_tokens)
+                            FILTER (WHERE {_CACHE_ELIGIBLE_SQL}), 0)
+                       AS eligible_cached_tokens,
+                   coalesce(sum(cache_write_n)
+                            FILTER (WHERE {_CACHE_ELIGIBLE_SQL}), 0)
+                       AS eligible_cache_write_tokens,
+                   sum(estimated_cost_usd)
+                       FILTER (WHERE {_CACHE_ELIGIBLE_SQL})
+                       AS eligible_cost_usd,
+                   avg(duration_ms) AS latency_avg_ms,
+                   percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms)
+                       AS latency_p50_ms,
+                   percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)
+                       AS latency_p95_ms
+              FROM scoped
+             GROUP BY operation, provider, model, price_version
+             ORDER BY eligible_cost_usd DESC NULLS LAST, calls DESC
+            """,
+            {"since": since},
+        )
+        metrics: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            self._cache_rate_fields(item)
+            item.update(self._cache_cost_fields(**self._eligible_cost_args(item)))
+            metrics.append(item)
+        return metrics
+
+    @staticmethod
+    def _cache_rate_fields(item: dict[str, Any]) -> None:
+        """Token/request hit rates + telemetry coverage from summed columns.
+
+        ``token_cache_hit_rate`` is cached reads over input tokens summed
+        only over calls that reported cache-read telemetry (token-weighted,
+        never an average of per-call rates). ``request_cache_hit_rate`` is
+        calls with cached tokens over calls with any cache telemetry.
+        ``telemetry_coverage`` is the share of calls reporting telemetry.
+        """
+        calls = int(item.get("calls") or 0)
+        telemetry_calls = int(item.get("telemetry_calls") or 0)
+        cache_hit_calls = int(item.get("cache_hit_calls") or 0)
+        read_prompt = int(item.get("read_telemetry_prompt_tokens") or 0)
+        read_cached = int(item.get("read_telemetry_cached_tokens") or 0)
+        item["token_cache_hit_rate"] = (
+            round(read_cached / read_prompt, 6) if read_prompt > 0 else None
+        )
+        item["request_cache_hit_rate"] = (
+            round(cache_hit_calls / telemetry_calls, 6) if telemetry_calls > 0 else None
+        )
+        item["telemetry_coverage"] = (
+            round(telemetry_calls / calls, 6) if calls > 0 else None
+        )
+
+    @staticmethod
+    def _eligible_cost_args(item: dict[str, Any]) -> dict[str, Any]:
+        """Map a grouped cache-metrics row to :meth:`_cache_cost_fields` args."""
+        return {
+            "provider": item["provider"],
+            "model": item["model"],
+            "price_version": item["price_version"],
+            "prompt_tokens": int(item["eligible_prompt_tokens"] or 0),
+            "completion_tokens": int(item["eligible_completion_tokens"] or 0),
+            "cached_tokens": int(item["eligible_cached_tokens"] or 0),
+            "cache_write_tokens": int(item["eligible_cache_write_tokens"] or 0),
+            "cost_usd": item["eligible_cost_usd"],
+        }
+
+    async def _cache_elapsed_metrics(
+        self, session: AsyncSession, since: datetime
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Cache efficiency by elapsed time since the previous invocation.
+
+        Returns ``(components, overview)``. ``components`` preserves the
+        ``elapsed_bucket × operation × provider × model × price_version``
+        grouping so each analyzer/judge can be compared independently;
+        ``overview`` aggregates each bucket across components (token-weighted
+        hit rates, summed savings).
+
+        "Previous" means the prior ``ai_usage_events`` row sharing
+        ``(child_user_id, coalesce(cache_group, logical_ref), operation,
+        provider, model)`` — ``cache_group`` is the dedicated chat-scoped key
+        (set by call sites whose ``logical_ref`` is not chat-scoped, e.g.
+        judges); otherwise ``logical_ref`` is used. Rows with neither are
+        excluded, as are first calls per partition. See the ``ai_costs``
+        notes for cost-field semantics.
+        """
+        rows = await self._rows(
+            session,
+            f"""
+            WITH ordered AS (
+                SELECT child_user_id,
+                       coalesce(cache_group, logical_ref) AS cache_partition,
+                       operation, provider, model, price_version,
+                       prompt_tokens, completion_tokens,
+                       cached_tokens, estimated_cost_usd, cost_source,
+                       duration_ms, created_at, invocation_id,
+                       lag(created_at) OVER (
+                           PARTITION BY child_user_id,
+                                        coalesce(cache_group, logical_ref),
+                                        operation, provider, model
+                           ORDER BY created_at, invocation_id
+                       ) AS prev_created_at,
+                       {_CACHE_WRITE_N_SQL} AS cache_write_n,
+                       {_HAS_CACHE_TELEMETRY_SQL} AS has_cache_telemetry
+                  FROM ai_usage_events
+                 WHERE created_at >= :since
+                   AND usage_type = 'tokens'
+                   AND (cache_group IS NOT NULL OR logical_ref IS NOT NULL)
+            ), bucketed AS (
+                SELECT *,
+                       CASE
+                           WHEN prev_created_at IS NULL THEN NULL
+                           WHEN extract(epoch FROM
+                                        created_at - prev_created_at) < 60
+                               THEN 'under_1m'
+                           WHEN extract(epoch FROM
+                                        created_at - prev_created_at) < 300
+                               THEN '1m_5m'
+                           WHEN extract(epoch FROM
+                                        created_at - prev_created_at) < 900
+                               THEN '5m_15m'
+                           WHEN extract(epoch FROM
+                                        created_at - prev_created_at) < 1800
+                               THEN '15m_30m'
+                           WHEN extract(epoch FROM
+                                        created_at - prev_created_at) < 3600
+                               THEN '30m_60m'
+                           ELSE 'over_60m'
+                       END AS elapsed_bucket
+                  FROM ordered
+            )
+            SELECT elapsed_bucket, operation, provider, model, price_version,
+                   count(*) AS calls,
+                   count(*) FILTER (WHERE has_cache_telemetry)
+                       AS telemetry_calls,
+                   count(*) FILTER (WHERE cached_tokens > 0)
+                       AS cache_hit_calls,
+                   coalesce(sum(prompt_tokens), 0) AS prompt_tokens,
+                   coalesce(sum(cached_tokens), 0) AS cached_tokens,
+                   coalesce(sum(cache_write_n), 0) AS cache_write_tokens,
+                   coalesce(sum(
+                       CASE WHEN prompt_tokens IS NULL THEN 0
+                            ELSE greatest(
+                                prompt_tokens
+                                - coalesce(cached_tokens, 0)
+                                - cache_write_n, 0)
+                       END), 0) AS uncached_input_tokens,
+                   coalesce(sum(prompt_tokens)
+                            FILTER (WHERE cached_tokens IS NOT NULL), 0)
+                       AS read_telemetry_prompt_tokens,
+                   coalesce(sum(cached_tokens)
+                            FILTER (WHERE cached_tokens IS NOT NULL), 0)
+                       AS read_telemetry_cached_tokens,
+                   count(*) FILTER (WHERE {_CACHE_ELIGIBLE_SQL})
+                       AS eligible_calls,
+                   coalesce(sum(prompt_tokens)
+                            FILTER (WHERE {_CACHE_ELIGIBLE_SQL}), 0)
+                       AS eligible_prompt_tokens,
+                   coalesce(sum(completion_tokens)
+                            FILTER (WHERE {_CACHE_ELIGIBLE_SQL}), 0)
+                       AS eligible_completion_tokens,
+                   coalesce(sum(cached_tokens)
+                            FILTER (WHERE {_CACHE_ELIGIBLE_SQL}), 0)
+                       AS eligible_cached_tokens,
+                   coalesce(sum(cache_write_n)
+                            FILTER (WHERE {_CACHE_ELIGIBLE_SQL}), 0)
+                       AS eligible_cache_write_tokens,
+                   sum(estimated_cost_usd)
+                       FILTER (WHERE {_CACHE_ELIGIBLE_SQL})
+                       AS eligible_cost_usd,
+                   avg(duration_ms) AS latency_avg_ms,
+                   percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms)
+                       AS latency_p50_ms,
+                   percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)
+                       AS latency_p95_ms
+              FROM bucketed
+             WHERE elapsed_bucket IS NOT NULL
+             GROUP BY elapsed_bucket, operation, provider, model, price_version
+             ORDER BY calls DESC
+            """,
+            {"since": since},
+        )
+        components: list[dict[str, Any]] = []
+        buckets: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            item = dict(row)
+            self._cache_rate_fields(item)
+            item.update(self._cache_cost_fields(**self._eligible_cost_args(item)))
+            components.append(item)
+            # Overview accumulates the same token sums (token-weighted hit
+            # rates) and only cost fields from rows whose price_version
+            # matched the active rate card — identical eligible events on
+            # both sides of the savings comparison.
+            agg = buckets.setdefault(item["elapsed_bucket"], _new_elapsed_bucket())
+            for key in (
+                "calls",
+                "telemetry_calls",
+                "cache_hit_calls",
+                "prompt_tokens",
+                "cached_tokens",
+                "cache_write_tokens",
+                "uncached_input_tokens",
+                "read_telemetry_prompt_tokens",
+                "read_telemetry_cached_tokens",
+            ):
+                agg[key] += int(item[key] or 0)
+            if item["cost_without_caching_usd"] is not None:
+                agg["_no_cache_usd"] += item["cost_without_caching_usd"]
+                agg["_actual_usd"] += item["actual_cost_usd"] or 0.0
+                agg["_cost_rows"] += 1
+        overview: list[dict[str, Any]] = []
+        for name in _CACHE_ELAPSED_BUCKET_ORDER:
+            bucket = buckets.get(name)
+            if bucket is None:
+                continue
+            agg = bucket
+            item = {
+                "elapsed_bucket": name,
+                "calls": agg["calls"],
+                "telemetry_calls": agg["telemetry_calls"],
+                "cache_hit_calls": agg["cache_hit_calls"],
+                "prompt_tokens": agg["prompt_tokens"],
+                "cached_tokens": agg["cached_tokens"],
+                "cache_write_tokens": agg["cache_write_tokens"],
+                "uncached_input_tokens": agg["uncached_input_tokens"],
+                "read_telemetry_prompt_tokens": agg["read_telemetry_prompt_tokens"],
+                "read_telemetry_cached_tokens": agg["read_telemetry_cached_tokens"],
+            }
+            self._cache_rate_fields(item)
+            if agg["_cost_rows"]:
+                no_cache = agg["_no_cache_usd"]
+                actual = agg["_actual_usd"]
+                item["cost_without_caching_usd"] = no_cache
+                item["actual_cost_usd"] = actual
+                item["cache_savings_usd"] = no_cache - actual
+                item["cache_savings_pct"] = (
+                    round((no_cache - actual) / no_cache * 100, 4)
+                    if no_cache > 0
+                    else None
+                )
+            else:
+                item["cost_without_caching_usd"] = None
+                item["actual_cost_usd"] = None
+                item["cache_savings_usd"] = None
+                item["cache_savings_pct"] = None
+            overview.append(item)
+        # Stable component ordering: bucket order, then calls desc.
+        bucket_rank = {name: i for i, name in enumerate(_CACHE_ELAPSED_BUCKET_ORDER)}
+        components.sort(
+            key=lambda x: (bucket_rank.get(x["elapsed_bucket"], 99), -x["calls"])
+        )
+        return components, overview
+
+    def _cache_cost_fields(
+        self,
+        *,
+        provider: Any,
+        model: Any,
+        price_version: Any,
+        prompt_tokens: int,
+        completion_tokens: int,
+        cached_tokens: int,
+        cache_write_tokens: int,
+        cost_usd: Any,
+    ) -> dict[str, Any]:
+        """Cost comparison over the eligible subset at one price version.
+
+        ``cost_without_caching_usd`` re-prices the eligible token totals at
+        the ordinary input rate (cached reads and cache-write premiums
+        removed). ``actual_cost_usd`` is the stored measured cost of the same
+        eligible events. Both sides cover exactly the same events and — when
+        ``price_version`` matches the active pricing config — the same rate
+        card, so savings never mix pricing eras. Events recorded under a
+        different (or missing) ``price_version`` yield ``None`` for the
+        no-cache side and savings rather than silently comparing rates.
+        """
+        actual = float(cost_usd) if cost_usd is not None else None
+        fields: dict[str, Any] = {
+            "cost_without_caching_usd": None,
+            "actual_cost_usd": actual,
+            "cache_savings_usd": None,
+            "cache_savings_pct": None,
+        }
+        if (
+            price_version is None
+            or price_version != self._pricing.version()
+            or prompt_tokens + completion_tokens + cached_tokens + cache_write_tokens
+            <= 0
+        ):
+            return fields
+        no_cache_cost, _ = self._pricing.estimate_token_cost(
+            provider=str(provider),
+            model=str(model),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cached_tokens=0,
+            cache_write_tokens=0,
+        )
+        if no_cache_cost is None or actual is None:
+            return fields
+        no_cache = float(no_cache_cost)
+        fields["cost_without_caching_usd"] = no_cache
+        fields["cache_savings_usd"] = no_cache - actual
+        fields["cache_savings_pct"] = (
+            round((no_cache - actual) / no_cache * 100, 4) if no_cache > 0 else None
+        )
+        return fields
 
     # -- user drill-down helpers ---------------------------------------------------------------------
 
