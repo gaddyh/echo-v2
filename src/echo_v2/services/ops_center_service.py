@@ -2310,7 +2310,9 @@ class OpsCenterService:
             {"since": since},
         )
         cache_metrics = await self._cache_metrics(session, since)
-        cache_elapsed_buckets = await self._cache_elapsed_buckets(session, since)
+        cache_components, cache_elapsed = await self._cache_elapsed_metrics(
+            session, since
+        )
         by_child = await self._rows(
             session,
             """
@@ -2389,7 +2391,8 @@ class OpsCenterService:
             "by_model": by_model,
             "by_cost_source": by_cost_source,
             "cache_metrics": cache_metrics,
-            "cache_elapsed_buckets": cache_elapsed_buckets,
+            "cache_elapsed_buckets": cache_elapsed,
+            "cache_elapsed_components": cache_components,
             "by_child": by_child,
             "daily": daily,
             "monitored_users": int(monitored),
@@ -2457,11 +2460,17 @@ class OpsCenterService:
                 "— NOT provider-invoiced amounts (see the incentivized-tier "
                 "note in AGENTS.md). cache_elapsed_buckets buckets calls by "
                 "elapsed time since the previous invocation sharing "
-                "child_user_id + logical_ref + operation + provider + model "
-                "(logical_ref is the chat-scoped grouping key; rows without "
-                "it are excluded, as are first calls per partition). Its "
-                "cost fields cover current-price-version eligible events "
-                "only."
+                "child_user_id + coalesce(cache_group, logical_ref) + "
+                "operation + provider + model — cache_group is the dedicated "
+                "chat-scoped key for call sites whose logical_ref is not "
+                "chat-scoped (e.g. judges keyed by assessment_id); "
+                "logical_ref is the fallback. Rows with neither are "
+                "excluded, as are first calls per partition. "
+                "cache_elapsed_components preserves the same metrics per "
+                "elapsed_bucket × component × provider × model × "
+                "price_version (with latency); cache_elapsed_buckets is the "
+                "token-weighted aggregate per bucket. Cost fields cover "
+                "current-price-version eligible events only."
             ),
         }
 
@@ -2546,60 +2555,82 @@ class OpsCenterService:
         metrics: list[dict[str, Any]] = []
         for row in rows:
             item = dict(row)
-            calls = int(item["calls"] or 0)
-            telemetry_calls = int(item["telemetry_calls"] or 0)
-            cache_hit_calls = int(item["cache_hit_calls"] or 0)
-            read_prompt = int(item["read_telemetry_prompt_tokens"] or 0)
-            read_cached = int(item["read_telemetry_cached_tokens"] or 0)
-
-            item["token_cache_hit_rate"] = (
-                round(read_cached / read_prompt, 6) if read_prompt > 0 else None
-            )
-            item["request_cache_hit_rate"] = (
-                round(cache_hit_calls / telemetry_calls, 6)
-                if telemetry_calls > 0
-                else None
-            )
-            item["telemetry_coverage"] = (
-                round(telemetry_calls / calls, 6) if calls > 0 else None
-            )
-
-            eligible = {
-                "provider": item["provider"],
-                "model": item["model"],
-                "price_version": item["price_version"],
-                "prompt_tokens": int(item["eligible_prompt_tokens"] or 0),
-                "completion_tokens": int(item["eligible_completion_tokens"] or 0),
-                "cached_tokens": int(item["eligible_cached_tokens"] or 0),
-                "cache_write_tokens": int(item["eligible_cache_write_tokens"] or 0),
-                "cost_usd": item["eligible_cost_usd"],
-            }
-            item.update(self._cache_cost_fields(**eligible))
+            self._cache_rate_fields(item)
+            item.update(self._cache_cost_fields(**self._eligible_cost_args(item)))
             metrics.append(item)
         return metrics
 
-    async def _cache_elapsed_buckets(
+    @staticmethod
+    def _cache_rate_fields(item: dict[str, Any]) -> None:
+        """Token/request hit rates + telemetry coverage from summed columns.
+
+        ``token_cache_hit_rate`` is cached reads over input tokens summed
+        only over calls that reported cache-read telemetry (token-weighted,
+        never an average of per-call rates). ``request_cache_hit_rate`` is
+        calls with cached tokens over calls with any cache telemetry.
+        ``telemetry_coverage`` is the share of calls reporting telemetry.
+        """
+        calls = int(item.get("calls") or 0)
+        telemetry_calls = int(item.get("telemetry_calls") or 0)
+        cache_hit_calls = int(item.get("cache_hit_calls") or 0)
+        read_prompt = int(item.get("read_telemetry_prompt_tokens") or 0)
+        read_cached = int(item.get("read_telemetry_cached_tokens") or 0)
+        item["token_cache_hit_rate"] = (
+            round(read_cached / read_prompt, 6) if read_prompt > 0 else None
+        )
+        item["request_cache_hit_rate"] = (
+            round(cache_hit_calls / telemetry_calls, 6) if telemetry_calls > 0 else None
+        )
+        item["telemetry_coverage"] = (
+            round(telemetry_calls / calls, 6) if calls > 0 else None
+        )
+
+    @staticmethod
+    def _eligible_cost_args(item: dict[str, Any]) -> dict[str, Any]:
+        """Map a grouped cache-metrics row to :meth:`_cache_cost_fields` args."""
+        return {
+            "provider": item["provider"],
+            "model": item["model"],
+            "price_version": item["price_version"],
+            "prompt_tokens": int(item["eligible_prompt_tokens"] or 0),
+            "completion_tokens": int(item["eligible_completion_tokens"] or 0),
+            "cached_tokens": int(item["eligible_cached_tokens"] or 0),
+            "cache_write_tokens": int(item["eligible_cache_write_tokens"] or 0),
+            "cost_usd": item["eligible_cost_usd"],
+        }
+
+    async def _cache_elapsed_metrics(
         self, session: AsyncSession, since: datetime
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Cache efficiency by elapsed time since the previous invocation.
 
+        Returns ``(components, overview)``. ``components`` preserves the
+        ``elapsed_bucket × operation × provider × model × price_version``
+        grouping so each analyzer/judge can be compared independently;
+        ``overview`` aggregates each bucket across components (token-weighted
+        hit rates, summed savings).
+
         "Previous" means the prior ``ai_usage_events`` row sharing
-        ``(child_user_id, logical_ref, operation, provider, model)`` —
-        ``logical_ref`` is the chat-scoped grouping key where call sites
-        provide one; rows without it cannot be attributed to a chat and are
-        excluded. First calls in each partition have no elapsed time and are
-        excluded. See the ``ai_costs`` notes for cost-field semantics.
+        ``(child_user_id, coalesce(cache_group, logical_ref), operation,
+        provider, model)`` — ``cache_group`` is the dedicated chat-scoped key
+        (set by call sites whose ``logical_ref`` is not chat-scoped, e.g.
+        judges); otherwise ``logical_ref`` is used. Rows with neither are
+        excluded, as are first calls per partition. See the ``ai_costs``
+        notes for cost-field semantics.
         """
         rows = await self._rows(
             session,
             f"""
             WITH ordered AS (
-                SELECT child_user_id, logical_ref, operation, provider, model,
-                       price_version, prompt_tokens, completion_tokens,
+                SELECT child_user_id,
+                       coalesce(cache_group, logical_ref) AS cache_partition,
+                       operation, provider, model, price_version,
+                       prompt_tokens, completion_tokens,
                        cached_tokens, estimated_cost_usd, cost_source,
-                       created_at, invocation_id,
+                       duration_ms, created_at, invocation_id,
                        lag(created_at) OVER (
-                           PARTITION BY child_user_id, logical_ref,
+                           PARTITION BY child_user_id,
+                                        coalesce(cache_group, logical_ref),
                                         operation, provider, model
                            ORDER BY created_at, invocation_id
                        ) AS prev_created_at,
@@ -2608,7 +2639,7 @@ class OpsCenterService:
                   FROM ai_usage_events
                  WHERE created_at >= :since
                    AND usage_type = 'tokens'
-                   AND logical_ref IS NOT NULL
+                   AND (cache_group IS NOT NULL OR logical_ref IS NOT NULL)
             ), bucketed AS (
                 SELECT *,
                        CASE
@@ -2670,17 +2701,31 @@ class OpsCenterService:
                        AS eligible_cache_write_tokens,
                    sum(estimated_cost_usd)
                        FILTER (WHERE {_CACHE_ELIGIBLE_SQL})
-                       AS eligible_cost_usd
+                       AS eligible_cost_usd,
+                   avg(duration_ms) AS latency_avg_ms,
+                   percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms)
+                       AS latency_p50_ms,
+                   percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)
+                       AS latency_p95_ms
               FROM bucketed
              WHERE elapsed_bucket IS NOT NULL
              GROUP BY elapsed_bucket, operation, provider, model, price_version
+             ORDER BY calls DESC
             """,
             {"since": since},
         )
-        current_version = self._pricing.version()
+        components: list[dict[str, Any]] = []
         buckets: dict[str, dict[str, Any]] = {}
         for row in rows:
-            bucket = buckets.setdefault(row["elapsed_bucket"], _new_elapsed_bucket())
+            item = dict(row)
+            self._cache_rate_fields(item)
+            item.update(self._cache_cost_fields(**self._eligible_cost_args(item)))
+            components.append(item)
+            # Overview accumulates the same token sums (token-weighted hit
+            # rates) and only cost fields from rows whose price_version
+            # matched the active rate card — identical eligible events on
+            # both sides of the savings comparison.
+            agg = buckets.setdefault(item["elapsed_bucket"], _new_elapsed_bucket())
             for key in (
                 "calls",
                 "telemetry_calls",
@@ -2692,59 +2737,33 @@ class OpsCenterService:
                 "read_telemetry_prompt_tokens",
                 "read_telemetry_cached_tokens",
             ):
-                bucket[key] += int(row[key] or 0)
-            # Cost fields accumulate only over eligible events recorded under
-            # the current price version, so both sides of the savings
-            # comparison always share one rate card.
-            if row["price_version"] == current_version:
-                fields = self._cache_cost_fields(
-                    provider=row["provider"],
-                    model=row["model"],
-                    price_version=row["price_version"],
-                    prompt_tokens=int(row["eligible_prompt_tokens"] or 0),
-                    completion_tokens=int(row["eligible_completion_tokens"] or 0),
-                    cached_tokens=int(row["eligible_cached_tokens"] or 0),
-                    cache_write_tokens=int(row["eligible_cache_write_tokens"] or 0),
-                    cost_usd=row["eligible_cost_usd"],
-                )
-                if fields["cost_without_caching_usd"] is not None:
-                    bucket["_no_cache_usd"] += fields["cost_without_caching_usd"]
-                    bucket["_actual_usd"] += fields["actual_cost_usd"] or 0.0
-                    bucket["_cost_rows"] += 1
-        result: list[dict[str, Any]] = []
+                agg[key] += int(item[key] or 0)
+            if item["cost_without_caching_usd"] is not None:
+                agg["_no_cache_usd"] += item["cost_without_caching_usd"]
+                agg["_actual_usd"] += item["actual_cost_usd"] or 0.0
+                agg["_cost_rows"] += 1
+        overview: list[dict[str, Any]] = []
         for name in _CACHE_ELAPSED_BUCKET_ORDER:
-            agg = buckets.get(name)
-            if agg is None:
+            bucket = buckets.get(name)
+            if bucket is None:
                 continue
-            bucket = agg
-            calls = bucket["calls"]
-            telemetry_calls = bucket["telemetry_calls"]
-            read_prompt = bucket["read_telemetry_prompt_tokens"]
-            read_cached = bucket["read_telemetry_cached_tokens"]
+            agg = bucket
             item = {
                 "elapsed_bucket": name,
-                "calls": calls,
-                "telemetry_calls": telemetry_calls,
-                "cache_hit_calls": bucket["cache_hit_calls"],
-                "prompt_tokens": bucket["prompt_tokens"],
-                "cached_tokens": bucket["cached_tokens"],
-                "cache_write_tokens": bucket["cache_write_tokens"],
-                "uncached_input_tokens": bucket["uncached_input_tokens"],
-                "token_cache_hit_rate": (
-                    round(read_cached / read_prompt, 6) if read_prompt > 0 else None
-                ),
-                "request_cache_hit_rate": (
-                    round(bucket["cache_hit_calls"] / telemetry_calls, 6)
-                    if telemetry_calls > 0
-                    else None
-                ),
-                "telemetry_coverage": (
-                    round(telemetry_calls / calls, 6) if calls > 0 else None
-                ),
+                "calls": agg["calls"],
+                "telemetry_calls": agg["telemetry_calls"],
+                "cache_hit_calls": agg["cache_hit_calls"],
+                "prompt_tokens": agg["prompt_tokens"],
+                "cached_tokens": agg["cached_tokens"],
+                "cache_write_tokens": agg["cache_write_tokens"],
+                "uncached_input_tokens": agg["uncached_input_tokens"],
+                "read_telemetry_prompt_tokens": agg["read_telemetry_prompt_tokens"],
+                "read_telemetry_cached_tokens": agg["read_telemetry_cached_tokens"],
             }
-            if bucket["_cost_rows"]:
-                no_cache = bucket["_no_cache_usd"]
-                actual = bucket["_actual_usd"]
+            self._cache_rate_fields(item)
+            if agg["_cost_rows"]:
+                no_cache = agg["_no_cache_usd"]
+                actual = agg["_actual_usd"]
                 item["cost_without_caching_usd"] = no_cache
                 item["actual_cost_usd"] = actual
                 item["cache_savings_usd"] = no_cache - actual
@@ -2758,8 +2777,13 @@ class OpsCenterService:
                 item["actual_cost_usd"] = None
                 item["cache_savings_usd"] = None
                 item["cache_savings_pct"] = None
-            result.append(item)
-        return result
+            overview.append(item)
+        # Stable component ordering: bucket order, then calls desc.
+        bucket_rank = {name: i for i, name in enumerate(_CACHE_ELAPSED_BUCKET_ORDER)}
+        components.sort(
+            key=lambda x: (bucket_rank.get(x["elapsed_bucket"], 99), -x["calls"])
+        )
+        return components, overview
 
     def _cache_cost_fields(
         self,

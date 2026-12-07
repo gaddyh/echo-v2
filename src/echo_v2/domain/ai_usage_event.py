@@ -82,6 +82,11 @@ class AiUsageEvent:
         logical_ref: Optional grouping key for debugging (e.g.
             ``guard_security:{child_id}:{chat_id}:{target_version}``). Not
             unique.
+        cache_group: Optional chat-scoped grouping key used only by the
+            Operations Center prompt-cache elapsed-time metrics (e.g.
+            ``guard_security_judge:{child_id}:{chat_id}``). Call sites whose
+            ``logical_ref`` is not chat-scoped (judges key by assessment id)
+            set this instead; ``logical_ref`` semantics are unchanged.
         child_user_id: The monitored child, or ``None`` for shared /
             unattributed operations. The global cost total must not exclude
             unattributed rows.
@@ -111,6 +116,7 @@ class AiUsageEvent:
     cost_source: str
     status: str
     logical_ref: str | None = None
+    cache_group: str | None = None
     child_user_id: str | None = None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None

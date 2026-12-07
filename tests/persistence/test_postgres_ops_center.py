@@ -1377,3 +1377,340 @@ async def test_ai_costs_cache_metrics(session_factory, clean_db) -> None:
     assert recent["actual_cost_usd"] == pytest.approx(0.00085)
     assert recent["cache_savings_usd"] == pytest.approx(0.00025)
     assert recent["cache_savings_pct"] == pytest.approx(22.7273)
+
+
+async def test_ai_costs_elapsed_component_granularity(
+    session_factory, clean_db
+) -> None:
+    """Elapsed buckets keep component/model/price-version granularity and
+    group judge calls by cache_group (chat scope), not assessment ref."""
+    from echo_v2.services.reporting.pricing_service import PricingService
+
+    pv = PricingService().version()
+    child_a = await insert_user(session_factory, "+972500000881")
+    child_b = await insert_user(session_factory, "+972500000882")
+
+    rows_sql: list[str] = []
+    params: dict = {}
+
+    def add(
+        i: int,
+        *,
+        offset: timedelta,
+        operation: str,
+        model: str,
+        prompt: int | None,
+        completion: int | None,
+        cached: int | None,
+        cost: float | None,
+        cost_source: str = "measured_usage_priced",
+        status: str = "success",
+        duration: float | None = 100.0,
+        child: str | None = None,
+        logical_ref: str | None = None,
+        cache_group: str | None = None,
+        price_version: str | None = None,
+        provider: str = "openai",
+    ) -> None:
+        rows_sql.append(
+            "(gen_random_uuid(),"
+            f" :prov{i}, :op{i}, :model{i}, 'tokens',"
+            f" :p{i}, :c{i}, :ca{i}, :t{i}, '{{}}'::jsonb, :cost{i},"
+            f" '{cost_source}', '{status}', :dur{i}, :at{i},"
+            f" :child{i}, :lr{i}, :cg{i}, :pv{i})"
+        )
+        params.update(
+            {
+                f"prov{i}": provider,
+                f"op{i}": operation,
+                f"model{i}": model,
+                f"p{i}": prompt,
+                f"c{i}": completion,
+                f"ca{i}": cached,
+                f"t{i}": (prompt or 0) + (completion or 0)
+                if prompt is not None
+                else None,
+                f"cost{i}": cost,
+                f"dur{i}": duration,
+                f"at{i}": NOW - offset,
+                f"child{i}": child,
+                f"lr{i}": logical_ref,
+                f"cg{i}": cache_group,
+                f"pv{i}": price_version if price_version is not None else pv,
+            }
+        )
+
+    i = 0
+    # Security judge partition: same chat via cache_group, different
+    # assessment-level logical_refs — must bucket together.
+    add(
+        i,
+        offset=timedelta(minutes=50),
+        operation="guard_security_judge",
+        model="gpt-5.6-luna",
+        prompt=1000,
+        completion=100,
+        cached=800,
+        cost=0.0002,
+        child=child_a,
+        logical_ref="security:asm-1",
+        cache_group="guard_security_judge:child-a:chat-x",
+    )
+    i += 1
+    add(
+        i,
+        offset=timedelta(minutes=40),
+        operation="guard_security_judge",
+        model="gpt-5.6-luna",
+        prompt=1000,
+        completion=100,
+        cached=600,
+        cost=0.00025,
+        child=child_a,
+        logical_ref="security:asm-2",
+        cache_group="guard_security_judge:child-a:chat-x",
+    )
+    i += 1
+    add(
+        i,
+        offset=timedelta(minutes=35),
+        operation="guard_security_judge",
+        model="gpt-5.6-luna",
+        prompt=2000,
+        completion=200,
+        cached=1000,
+        cost=0.0005,
+        child=child_a,
+        logical_ref="security:asm-3",
+        cache_group="guard_security_judge:child-a:chat-x",
+        price_version="2020-01-01.legacy",
+    )
+    i += 1
+    # Exposure judge, same child+chat: separate component partition.
+    add(
+        i,
+        offset=timedelta(minutes=50),
+        operation="guard_exposure_judge",
+        model="gpt-5.6-luna",
+        prompt=1000,
+        completion=100,
+        cached=700,
+        cost=0.0002,
+        child=child_a,
+        logical_ref="exposure:asm-1",
+        cache_group="guard_exposure_judge:child-a:chat-x",
+    )
+    i += 1
+    add(
+        i,
+        offset=timedelta(minutes=45),
+        operation="guard_exposure_judge",
+        model="gpt-5.6-luna",
+        prompt=1000,
+        completion=100,
+        cached=800,
+        cost=0.0002,
+        child=child_a,
+        logical_ref="exposure:asm-2",
+        cache_group="guard_exposure_judge:child-a:chat-x",
+    )
+    i += 1
+    # Analyzer partition (cache_group NULL → logical_ref fallback),
+    # including a reported cache miss (cached=0) and missing telemetry.
+    add(
+        i,
+        offset=timedelta(minutes=50),
+        operation="guard_security",
+        model="gpt-5.6-luna",
+        prompt=5000,
+        completion=500,
+        cached=4500,
+        cost=0.001,
+        child=child_a,
+        logical_ref="gs:a:x",
+    )
+    i += 1
+    add(
+        i,
+        offset=timedelta(minutes=40),
+        operation="guard_security",
+        model="gpt-5.6-luna",
+        prompt=5000,
+        completion=500,
+        cached=0,
+        cost=0.0011,
+        child=child_a,
+        logical_ref="gs:a:x",
+    )
+    i += 1
+    add(
+        i,
+        offset=timedelta(minutes=39),
+        operation="guard_security",
+        model="gpt-5.6-luna",
+        prompt=1000,
+        completion=100,
+        cached=None,
+        cost=0.0002,
+        child=child_a,
+        logical_ref="gs:a:x",
+    )
+    i += 1
+    # Same operation + logical_ref but a different model → separate rows.
+    add(
+        i,
+        offset=timedelta(minutes=30),
+        operation="guard_security",
+        model="gpt-6-luna",
+        prompt=5000,
+        completion=500,
+        cached=4000,
+        cost=0.0012,
+        child=child_a,
+        logical_ref="gs:a:x",
+    )
+    i += 1
+    add(
+        i,
+        offset=timedelta(minutes=20),
+        operation="guard_security",
+        model="gpt-6-luna",
+        prompt=5000,
+        completion=500,
+        cached=3000,
+        cost=0.0013,
+        child=child_a,
+        logical_ref="gs:a:x",
+    )
+    i += 1
+    # Different chat (same child) and different child → first calls only,
+    # so they must NOT appear in any elapsed bucket.
+    add(
+        i,
+        offset=timedelta(minutes=40),
+        operation="guard_security_judge",
+        model="gpt-5.6-luna",
+        prompt=1000,
+        completion=100,
+        cached=500,
+        cost=0.0002,
+        child=child_a,
+        logical_ref="security:asm-9",
+        cache_group="guard_security_judge:child-a:chat-y",
+    )
+    i += 1
+    add(
+        i,
+        offset=timedelta(minutes=40),
+        operation="guard_security_judge",
+        model="gpt-5.6-luna",
+        prompt=1000,
+        completion=100,
+        cached=500,
+        cost=0.0002,
+        child=child_b,
+        logical_ref="security:asm-9",
+        cache_group="guard_security_judge:child-b:chat-x",
+    )
+    i += 1
+
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO ai_usage_events (invocation_id, provider, operation, model,
+            usage_type, prompt_tokens, completion_tokens, cached_tokens,
+            total_tokens, usage_details, estimated_cost_usd, cost_source,
+            status, duration_ms, created_at, child_user_id, logical_ref,
+            cache_group, price_version)
+        VALUES """
+        + ",\n".join(rows_sql),
+        params,
+    )
+
+    costs = (await _service(session_factory).snapshot(period="24h"))["sections"][
+        "ai_costs"
+    ]
+    comps = {
+        (c["elapsed_bucket"], c["operation"], c["model"], c["price_version"]): c
+        for c in costs["cache_elapsed_components"]
+    }
+    assert set(comps) == {
+        ("5m_15m", "guard_security_judge", "gpt-5.6-luna", pv),
+        ("5m_15m", "guard_security_judge", "gpt-5.6-luna", "2020-01-01.legacy"),
+        ("5m_15m", "guard_exposure_judge", "gpt-5.6-luna", pv),
+        ("5m_15m", "guard_security", "gpt-5.6-luna", pv),
+        ("5m_15m", "guard_security", "gpt-6-luna", pv),
+        ("1m_5m", "guard_security", "gpt-5.6-luna", pv),
+    }
+
+    # Judge rows bucketed by elapsed time despite distinct assessment refs.
+    j2 = comps[("5m_15m", "guard_security_judge", "gpt-5.6-luna", pv)]
+    assert j2["calls"] == 1
+    assert j2["token_cache_hit_rate"] == pytest.approx(0.6)
+    assert j2["request_cache_hit_rate"] == pytest.approx(1.0)
+    assert j2["telemetry_coverage"] == pytest.approx(1.0)
+    assert j2["latency_avg_ms"] == pytest.approx(100.0)
+    # (1000*0.10 + 100*0.50)/1e6 = 0.00015 vs actual 0.00025
+    assert j2["cost_without_caching_usd"] == pytest.approx(0.00015)
+    assert j2["actual_cost_usd"] == pytest.approx(0.00025)
+    assert j2["cache_savings_usd"] == pytest.approx(-0.0001)
+
+    # Historical price_version: token metrics shown, cost comparison N/A.
+    j3 = comps[("5m_15m", "guard_security_judge", "gpt-5.6-luna", "2020-01-01.legacy")]
+    assert j3["calls"] == 1
+    assert j3["token_cache_hit_rate"] == pytest.approx(0.5)
+    assert j3["actual_cost_usd"] == pytest.approx(0.0005)
+    assert j3["cost_without_caching_usd"] is None
+    assert j3["cache_savings_usd"] is None
+
+    # Reported cache miss (cached=0) counts as telemetry but not a hit.
+    s2 = comps[("5m_15m", "guard_security", "gpt-5.6-luna", pv)]
+    assert s2["calls"] == 1
+    assert s2["telemetry_calls"] == 1
+    assert s2["cache_hit_calls"] == 0
+    assert s2["token_cache_hit_rate"] == pytest.approx(0.0)
+    assert s2["request_cache_hit_rate"] == pytest.approx(0.0)
+
+    # Missing telemetry (cached NULL) → N/A rates, excluded from coverage.
+    s3 = comps[("1m_5m", "guard_security", "gpt-5.6-luna", pv)]
+    assert s3["calls"] == 1
+    assert s3["telemetry_calls"] == 0
+    assert s3["telemetry_coverage"] == pytest.approx(0.0)
+    assert s3["token_cache_hit_rate"] is None
+    assert s3["request_cache_hit_rate"] is None
+    assert s3["cost_without_caching_usd"] is None
+
+    # Different model, same component+chat → separate component row.
+    m2 = comps[("5m_15m", "guard_security", "gpt-6-luna", pv)]
+    assert m2["calls"] == 1
+    assert m2["token_cache_hit_rate"] == pytest.approx(0.6)
+
+    # Exposure judge attributed to its own component.
+    e2 = comps[("5m_15m", "guard_exposure_judge", "gpt-5.6-luna", pv)]
+    assert e2["calls"] == 1
+    assert e2["token_cache_hit_rate"] == pytest.approx(0.8)
+
+    # Overview: token-weighted aggregation across components — hit rates
+    # must be summed-token ratios, not averages of per-component rates.
+    overview = {b["elapsed_bucket"]: b for b in costs["cache_elapsed_buckets"]}
+    assert set(overview) == {"5m_15m", "1m_5m"}
+    mid = overview["5m_15m"]
+    assert mid["calls"] == 5
+    assert mid["telemetry_calls"] == 5
+    assert mid["cache_hit_calls"] == 4
+    assert mid["request_cache_hit_rate"] == pytest.approx(0.8)
+    # (600+1000+0+3000+800) / (1000+2000+5000+5000+1000) = 5400/14000
+    assert mid["token_cache_hit_rate"] == pytest.approx(5400 / 14000)
+    # Cost side covers only current-price-version eligible rows:
+    # j2 + s2 + m2 + e2 (j3 legacy excluded).
+    # no-cache: 0.00015 + 0.00075 + 0.00075 + 0.00015 = 0.0018
+    assert mid["cost_without_caching_usd"] == pytest.approx(0.0018)
+    assert mid["actual_cost_usd"] == pytest.approx(0.00285)
+    assert mid["cache_savings_usd"] == pytest.approx(-0.00105)
+    assert mid["cache_savings_pct"] == pytest.approx(-58.3333)
+
+    recent = overview["1m_5m"]
+    assert recent["calls"] == 1
+    assert recent["telemetry_coverage"] == pytest.approx(0.0)
+    assert recent["token_cache_hit_rate"] is None
+    assert recent["cost_without_caching_usd"] is None

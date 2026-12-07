@@ -63,6 +63,10 @@ class UsageContext:
             unattributed operations.
         logical_ref: Optional grouping key for debugging (e.g.
             ``guard_security:{child_id}:{chat_id}:{target_version}``).
+        cache_group: Optional chat-scoped grouping key used only by the
+            Operations Center prompt-cache elapsed-time metrics. Call sites
+            whose ``logical_ref`` is not chat-scoped (e.g. judges keyed by
+            assessment id) set this instead; ``logical_ref`` is unchanged.
         pipeline_event_id: Optional link to ``pipeline_events.id``.
     """
 
@@ -71,6 +75,7 @@ class UsageContext:
     model: str
     child_user_id: str | None = None
     logical_ref: str | None = None
+    cache_group: str | None = None
     pipeline_event_id: str | None = None
 
 
@@ -221,6 +226,7 @@ class AiUsageRecorder:
             cost_source=cost_source,
             status=payload.status,
             logical_ref=context.logical_ref,
+            cache_group=context.cache_group,
             child_user_id=context.child_user_id,
             prompt_tokens=payload.prompt_tokens,
             completion_tokens=payload.completion_tokens,

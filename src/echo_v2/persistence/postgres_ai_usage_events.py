@@ -31,6 +31,7 @@ class PostgresAiUsageEventRepository:
                 .values(
                     invocation_id=str(event.invocation_id),
                     logical_ref=event.logical_ref,
+                    cache_group=event.cache_group,
                     child_user_id=event.child_user_id,
                     provider=event.provider,
                     operation=event.operation,
@@ -92,6 +93,7 @@ def _to_domain(row: AiUsageEventRow) -> AiUsageEvent:
         cost_source=row.cost_source,
         status=row.status,
         logical_ref=row.logical_ref,
+        cache_group=row.cache_group,
         child_user_id=str(row.child_user_id) if row.child_user_id is not None else None,
         prompt_tokens=row.prompt_tokens,
         completion_tokens=row.completion_tokens,

@@ -147,14 +147,22 @@
   (per operation/provider/model/price_version over the selected period —
   default 24h): token/request cache hit rates over telemetry-reported calls
   only, `telemetry_coverage`, uncached input tokens, cost without caching,
-  estimated savings, and latency. `cache_elapsed_buckets` breaks the same
-  metrics down by elapsed time since the previous invocation sharing
-  child + `logical_ref` (chat scope) + component/provider/model. Savings
-  compare only cache-eligible events (`measured_usage_priced` + cache
-  telemetry) recorded under the current `price_version` — historical rate
-  cards show N/A rather than mixing eras. All costs are list-price
-  estimates, not provider invoices. Rendered as "Prompt cache efficiency"
-  in the Guard admin dashboard.
+  estimated savings, and latency. `cache_elapsed_components` preserves the
+  same metrics per elapsed-time bucket × component × provider × model ×
+  price_version (with latency); `cache_elapsed_buckets` is the
+  token-weighted aggregate per bucket (<1m, 1–5m, 5–15m, 15–30m, 30–60m,
+  >60m since the previous invocation). The elapsed partition key is
+  `child_user_id + coalesce(cache_group, logical_ref) + operation +
+  provider + model`: `cache_group` (migration `0077_ai_usage_cache_group`)
+  is the dedicated chat-scoped key for call sites whose `logical_ref` is
+  not chat-scoped — Guard judges set it from the serialized analyzer
+  input (`guard_{type}_judge:{child}:{chat}`) while keeping the
+  assessment-level `logical_ref`; analyzers/matcher/WFM use their
+  chat-scoped `logical_ref`. Savings compare only cache-eligible events
+  (`measured_usage_priced` + cache telemetry) recorded under the current
+  `price_version` — historical rate cards show N/A rather than mixing
+  eras. All costs are list-price estimates, not provider invoices.
+  Rendered as "Prompt cache efficiency" in the Guard admin dashboard.
 
 ### Modal cost model
 

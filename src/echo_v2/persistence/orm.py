@@ -2681,6 +2681,7 @@ class AiUsageEventRow(Base):
     )
     invocation_id: Mapped[str] = mapped_column(Uuid, nullable=False, unique=True)
     logical_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cache_group: Mapped[str | None] = mapped_column(Text, nullable=True)
     child_user_id: Mapped[str | None] = mapped_column(
         Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=True
     )

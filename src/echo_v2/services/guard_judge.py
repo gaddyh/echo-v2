@@ -357,6 +357,12 @@ class GuardJudge:
         run_start_time = (
             run_tree.start_time.isoformat() if run_tree is not None else None
         )
+        child_user_id, chat_id = _chat_scope(serialized_input)
+        cache_group = (
+            f"guard_{self.guard_type}_judge:{child_user_id}:{chat_id}"
+            if child_user_id and chat_id
+            else None
+        )
         started = time.perf_counter()
         for attempt in range(self._max_retries + 1):
             invocation_id = uuid4()
@@ -373,6 +379,8 @@ class GuardJudge:
                     error_type=type(exc).__name__,
                     duration_ms=(time.perf_counter() - started) * 1000,
                     assessment_id=assessment_id,
+                    child_user_id=child_user_id,
+                    cache_group=cache_group,
                 )
                 if attempt < self._max_retries:
                     _logger.warning(
@@ -391,6 +399,8 @@ class GuardJudge:
                 usage=usage,
                 duration_ms=latency_ms,
                 assessment_id=assessment_id,
+                child_user_id=child_user_id,
+                cache_group=cache_group,
             )
             prompt_tokens = _usage_value(usage, "prompt_tokens")
             completion_tokens = _usage_value(usage, "completion_tokens")
@@ -519,6 +529,8 @@ class GuardJudge:
         error_type: str | None = None,
         duration_ms: float | None = None,
         assessment_id: str,
+        child_user_id: str | None = None,
+        cache_group: str | None = None,
     ) -> None:
         if self._recorder is None:
             return
@@ -528,7 +540,9 @@ class GuardJudge:
                 operation=f"guard_{self.guard_type}_judge",
                 provider=self._provider,
                 model=self._model,
+                child_user_id=child_user_id,
                 logical_ref=f"{self.guard_type}:{assessment_id}",
+                cache_group=cache_group,
             ),
             UsagePayload(
                 usage_type=AiUsageType.TOKENS,
@@ -569,6 +583,30 @@ def _validate_evidence(output: _JudgeOutput, serialized_input: str) -> None:
             raise ValueError("Guard judge returned duplicate evidence IDs")
         if not set(evidence_ids) <= allowed_ids:
             raise ValueError("Guard judge cited IDs outside the analyzer input")
+
+
+def _chat_scope(serialized_input: str) -> tuple[str | None, str | None]:
+    """Extract ``(child_user_id, chat_id)`` from the serialized analyzer input.
+
+    Both Guard analyzers serialize ``monitored_child.user_id`` and
+    ``chat.id`` into the judge input. Used only for usage-ledger grouping —
+    never for prompts or evaluation semantics. Returns ``(None, None)`` when
+    the payload is missing or malformed.
+    """
+    try:
+        payload = json.loads(serialized_input)
+    except (json.JSONDecodeError, TypeError):
+        return None, None
+    if not isinstance(payload, dict):
+        return None, None
+    child = payload.get("monitored_child")
+    chat = payload.get("chat")
+    child_id = child.get("user_id") if isinstance(child, dict) else None
+    chat_id = chat.get("id") if isinstance(chat, dict) else None
+    return (
+        child_id if isinstance(child_id, str) and child_id else None,
+        chat_id if isinstance(chat_id, str) and chat_id else None,
+    )
 
 
 def _usage_value(usage: Any, field: str) -> int | None:
