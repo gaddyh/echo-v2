@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from echo_v2.services.ops_center_service import (
     PERIOD_SECONDS,
     OpsCenterService,
@@ -246,3 +248,86 @@ def test_snapshot_cache_returns_same_object_within_ttl() -> None:
         assert len(built) == 3
 
     asyncio.run(run())
+
+
+def test_cache_cost_fields_current_price_version() -> None:
+    """Savings compare no-cache vs actual over the same eligible events."""
+    service = _service()
+    fields = service._cache_cost_fields(
+        provider="openai",
+        model="gpt-5.6-luna",
+        price_version=service._pricing.version(),
+        prompt_tokens=10_000,
+        completion_tokens=500,
+        cached_tokens=8_000,
+        cache_write_tokens=0,
+        cost_usd=0.0012,
+    )
+    # no-cache: (10000*0.10 + 500*0.50)/1e6 = 0.00125
+    assert fields["cost_without_caching_usd"] == pytest.approx(0.00125)
+    assert fields["actual_cost_usd"] == pytest.approx(0.0012)
+    assert fields["cache_savings_usd"] == pytest.approx(0.00005)
+    assert fields["cache_savings_pct"] == pytest.approx(4.0)
+
+
+def test_cache_cost_fields_historical_price_version_is_na() -> None:
+    """Events under a different price_version never mix rate cards."""
+    service = _service()
+    fields = service._cache_cost_fields(
+        provider="openai",
+        model="gpt-5.6-luna",
+        price_version="2020-01-01.legacy",
+        prompt_tokens=10_000,
+        completion_tokens=500,
+        cached_tokens=8_000,
+        cache_write_tokens=0,
+        cost_usd=0.0012,
+    )
+    assert fields["cost_without_caching_usd"] is None
+    assert fields["cache_savings_usd"] is None
+    assert fields["cache_savings_pct"] is None
+    # The measured actual is still factual and shown.
+    assert fields["actual_cost_usd"] == pytest.approx(0.0012)
+
+
+def test_cache_cost_fields_missing_version_or_empty_usage() -> None:
+    service = _service()
+    for kwargs in (
+        {"price_version": None},
+        {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+        },
+    ):
+        base = {
+            "provider": "openai",
+            "model": "gpt-5.6-luna",
+            "price_version": service._pricing.version(),
+            "prompt_tokens": 10,
+            "completion_tokens": 1,
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "cost_usd": 0.0001,
+        }
+        base.update(kwargs)
+        fields = service._cache_cost_fields(**base)
+        assert fields["cost_without_caching_usd"] is None
+        assert fields["cache_savings_usd"] is None
+
+
+def test_cache_cost_fields_unknown_model() -> None:
+    service = _service()
+    fields = service._cache_cost_fields(
+        provider="openai",
+        model="not-a-real-model",
+        price_version=service._pricing.version(),
+        prompt_tokens=100,
+        completion_tokens=10,
+        cached_tokens=0,
+        cache_write_tokens=0,
+        cost_usd=None,
+    )
+    assert fields["cost_without_caching_usd"] is None
+    assert fields["actual_cost_usd"] is None

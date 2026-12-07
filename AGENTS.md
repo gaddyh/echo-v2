@@ -144,11 +144,17 @@
   from a reported 0. Pricing already applies `cached_input_per_million` /
   `cache_write_per_million` from `pricing.yaml`.
 - Operations Center: the `ai_costs` snapshot section exposes `cache_metrics`
-  (per operation/provider/model over the selected period — default 24h):
-  token/request cache hit rates, uncached input tokens, cost without
-  caching, estimated savings, and latency. Rendered as "Prompt cache
-  efficiency" in the Guard admin dashboard. Rows without cache telemetry
-  are excluded from the request hit-rate denominator, not counted as misses.
+  (per operation/provider/model/price_version over the selected period —
+  default 24h): token/request cache hit rates over telemetry-reported calls
+  only, `telemetry_coverage`, uncached input tokens, cost without caching,
+  estimated savings, and latency. `cache_elapsed_buckets` breaks the same
+  metrics down by elapsed time since the previous invocation sharing
+  child + `logical_ref` (chat scope) + component/provider/model. Savings
+  compare only cache-eligible events (`measured_usage_priced` + cache
+  telemetry) recorded under the current `price_version` — historical rate
+  cards show N/A rather than mixing eras. All costs are list-price
+  estimates, not provider invoices. Rendered as "Prompt cache efficiency"
+  in the Guard admin dashboard.
 
 ### Modal cost model
 

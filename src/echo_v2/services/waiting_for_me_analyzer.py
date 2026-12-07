@@ -344,6 +344,11 @@ class LLMWaitingForMeAnalyzer:
             provider="openai",
             model=self._model,
             child_user_id=conversation.user_id or None,
+            logical_ref=(
+                f"wfm_analyzer:{conversation.user_id}:{conversation.chat_id}"
+                if conversation.user_id
+                else None
+            ),
         )
         payload = UsagePayload(
             usage_type=AiUsageType.TOKENS,

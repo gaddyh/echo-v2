@@ -315,6 +315,11 @@ class IncidentMatcher:
             provider="openai",
             model=self._model,
             child_user_id=assessment.child_user_id or None,
+            logical_ref=(
+                f"guard_incident_match:{assessment.child_user_id}:{assessment.chat_id}"
+                if assessment.child_user_id
+                else None
+            ),
         )
         payload = UsagePayload(
             usage_type=AiUsageType.TOKENS,
