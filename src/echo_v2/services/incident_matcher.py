@@ -302,12 +302,14 @@ class IncidentMatcher:
         from echo_v2.services.reporting.ai_usage_recorder import (
             UsageContext,
             UsagePayload,
+            extract_cache_usage,
         )
 
         def _uv(field: str) -> int | None:
             value = getattr(usage, field, None) if usage is not None else None
             return value if isinstance(value, int) else None
 
+        cached_tokens, cache_details = extract_cache_usage(usage)
         context = UsageContext(
             operation="guard_incident_match",
             provider="openai",
@@ -319,7 +321,9 @@ class IncidentMatcher:
             status=status,
             prompt_tokens=_uv("prompt_tokens"),
             completion_tokens=_uv("completion_tokens"),
+            cached_tokens=cached_tokens,
             total_tokens=_uv("total_tokens"),
+            usage_details=cache_details,
             invocation_id=invocation_id,
             error_type=error_type if status == AiUsageStatus.ERROR else None,
         )

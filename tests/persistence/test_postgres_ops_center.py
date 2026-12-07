@@ -1043,3 +1043,94 @@ async def test_error_view_survives_missing_connector_schema(
     assert result["available"] is True
     # The Baileys source is unavailable but the rest of the view still loads.
     assert isinstance(result["errors"], list)
+
+
+async def test_ai_costs_cache_metrics(session_factory, clean_db) -> None:
+    """Prompt-cache efficiency rows: hits, misses, missing telemetry, writes."""
+    at = NOW - timedelta(hours=1)
+    old = NOW - timedelta(hours=60)
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO ai_usage_events (invocation_id, provider, operation, model,
+            usage_type, prompt_tokens, completion_tokens, cached_tokens,
+            total_tokens, usage_details, estimated_cost_usd, cost_source,
+            status, duration_ms, created_at)
+        VALUES
+            -- guard_security: partial cache hits + one cache-write + one fallback row
+            (gen_random_uuid(), 'openai', 'guard_security', 'gpt-5.6-luna',
+             'tokens', 10000, 500, 9000, 10500,
+             '{"cache_write_tokens": 200}'::jsonb, 0.001,
+             'measured_usage_priced', 'success', 100.0, :at),
+            (gen_random_uuid(), 'openai', 'guard_security', 'gpt-5.6-luna',
+             'tokens', 10000, 500, 8000, 10500, '{}'::jsonb, 0.0012,
+             'measured_usage_priced', 'success', 300.0, :at),
+            -- fallback estimate: no provider usage → excluded from measured cost
+            (gen_random_uuid(), 'openai', 'guard_security', 'gpt-5.6-luna',
+             'tokens', NULL, NULL, NULL, NULL, '{}'::jsonb, 0.0100,
+             'fallback_estimate', 'error', 50.0, :at),
+            -- media_video: no cache telemetry at all (cached_tokens NULL)
+            (gen_random_uuid(), 'google', 'media_video', 'gemini-3.5-flash-lite',
+             'tokens', 500, 100, NULL, 600, '{}'::jsonb, 0.00005,
+             'measured_usage_priced', 'success', NULL, :at),
+            -- outside the 24h window: must not appear
+            (gen_random_uuid(), 'openai', 'guard_security', 'gpt-5.6-luna',
+             'tokens', 999999, 1, 999999, 1000000, '{}'::jsonb, 9.0,
+             'measured_usage_priced', 'success', 1.0, :old),
+            -- non-token usage: excluded from cache metrics entirely
+            (gen_random_uuid(), 'modal', 'media_audio', 'whisper-large-v3',
+             'audio_seconds', NULL, NULL, NULL, NULL,
+             '{"audio_duration_seconds": 60}'::jsonb, 0.006,
+             'fallback_estimate', 'success', NULL, :at)
+        """,
+        {"at": at, "old": old},
+    )
+
+    costs = (await _service(session_factory).snapshot(period="24h"))["sections"][
+        "ai_costs"
+    ]
+    rows = {
+        (r["operation"], r["provider"], r["model"]): r for r in costs["cache_metrics"]
+    }
+    assert set(rows) == {
+        ("guard_security", "openai", "gpt-5.6-luna"),
+        ("media_video", "google", "gemini-3.5-flash-lite"),
+    }
+
+    sec = rows[("guard_security", "openai", "gpt-5.6-luna")]
+    assert sec["calls"] == 3
+    assert sec["successful_calls"] == 2
+    assert sec["failed_calls"] == 1
+    assert sec["prompt_tokens"] == 20000
+    assert sec["completion_tokens"] == 1000
+    assert sec["cached_tokens"] == 17000
+    assert sec["cache_write_tokens"] == 200
+    # (10000-9000-200) + (10000-8000-0) = 2800
+    assert sec["uncached_input_tokens"] == 2800
+    # Fallback row has no cache telemetry → excluded from the denominator.
+    assert sec["telemetry_calls"] == 2
+    assert sec["cache_hit_calls"] == 2
+    assert sec["token_cache_hit_rate"] == pytest.approx(0.85)
+    assert sec["request_cache_hit_rate"] == pytest.approx(1.0)
+    # gpt-5.6-luna no-cache price: (20000*0.10 + 1000*0.50)/1e6 = 0.0025
+    assert sec["cost_without_caching_usd"] == pytest.approx(0.0025)
+    # measured rows only: 0.001 + 0.0012 (fallback 0.01 excluded)
+    assert sec["actual_cost_usd"] == pytest.approx(0.0022)
+    assert sec["cache_savings_usd"] == pytest.approx(0.0003)
+    assert sec["cache_savings_pct"] == pytest.approx(12.0)
+    assert sec["latency_avg_ms"] == pytest.approx(150.0)
+    assert sec["latency_p50_ms"] is not None
+
+    vid = rows[("media_video", "google", "gemini-3.5-flash-lite")]
+    assert vid["calls"] == 1
+    assert vid["cached_tokens"] == 0
+    assert vid["cache_write_tokens"] == 0
+    assert vid["uncached_input_tokens"] == 500
+    # Missing telemetry → N/A, not a zero hit rate.
+    assert vid["telemetry_calls"] == 0
+    assert vid["request_cache_hit_rate"] is None
+    assert vid["token_cache_hit_rate"] == pytest.approx(0.0)
+    # gemini-3.5-flash-lite no-cache: (500*0.10 + 100*0.40)/1e6 = 0.00009
+    assert vid["cost_without_caching_usd"] == pytest.approx(0.00009)
+    assert vid["actual_cost_usd"] == pytest.approx(0.00005)
+    assert vid["cache_savings_usd"] == pytest.approx(0.00004)

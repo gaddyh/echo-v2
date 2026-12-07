@@ -34,10 +34,13 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from echo_v2.services.reporting.pricing_service import PricingService
 
 __all__ = [
     "PERIOD_SECONDS",
@@ -90,11 +93,13 @@ class OpsCenterService:
         settings: OpsCenterSettings | None = None,
         clock: Callable[[], datetime] | None = None,
         ai_runtime_config: dict[str, dict[str, Any]] | None = None,
+        pricing: PricingService | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._settings = settings or OpsCenterSettings()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._ai_runtime_config = ai_runtime_config or {}
+        self._pricing = pricing if pricing is not None else PricingService()
         self._cache: dict[str, dict[str, Any]] = {}
         self._cache_at: dict[str, datetime] = {}
         self._cache_lock = asyncio.Lock()
@@ -2257,6 +2262,7 @@ class OpsCenterService:
             """,
             {"since": since},
         )
+        cache_metrics = await self._cache_metrics(session, since)
         by_child = await self._rows(
             session,
             """
@@ -2334,6 +2340,7 @@ class OpsCenterService:
             "by_operation": by_operation,
             "by_model": by_model,
             "by_cost_source": by_cost_source,
+            "cache_metrics": cache_metrics,
             "by_child": by_child,
             "daily": daily,
             "monitored_users": int(monitored),
@@ -2380,9 +2387,137 @@ class OpsCenterService:
                 "approximated by calls - logical_operations (logical_ref "
                 "groups related attempts; best-effort). Model latency "
                 "requires call sites passing duration_ms; older rows have "
-                "no sample (N/A). Cost per monitored user uses current connection count; active AI users are distinct attributed child IDs in-window, while total cost includes unattributed operations. Infrastructure/VM costs are not in Echo."
+                "no sample (N/A). Cost per monitored user uses current connection count; active AI users are distinct attributed child IDs in-window, while total cost includes unattributed operations. Infrastructure/VM costs are not in Echo. "
+                "cache_metrics covers token-usage calls in the selected "
+                "period: cached_tokens/cache_write_tokens are "
+                "provider-reported; rows without cache telemetry have NULL "
+                "cached_tokens and are excluded from the request hit-rate "
+                "denominator (not counted as misses); "
+                "token_cache_hit_rate treats unreported cache as uncached, "
+                "matching per-event pricing. cost_without_caching "
+                "re-prices the same token totals at the ordinary input rate "
+                "using the current price version; savings compare it to the "
+                "measured-cost sum over usage-reported rows only, so "
+                "fallback estimates for missing usage are excluded from "
+                "both sides."
             ),
         }
+
+    async def _cache_metrics(
+        self, session: AsyncSession, since: datetime
+    ) -> list[dict[str, Any]]:
+        """Prompt-cache efficiency per AI component and model.
+
+        One row per ``(operation, provider, model)`` over token-usage calls
+        in the window. See the ``ai_costs`` notes for metric semantics.
+        """
+        rows = await self._rows(
+            session,
+            """
+            SELECT operation, provider, model,
+                   count(*) AS calls,
+                   count(*) FILTER (WHERE status = 'success')
+                       AS successful_calls,
+                   count(*) FILTER (WHERE status = 'error') AS failed_calls,
+                   coalesce(sum(prompt_tokens), 0) AS prompt_tokens,
+                   coalesce(sum(completion_tokens), 0) AS completion_tokens,
+                   coalesce(sum(cached_tokens), 0) AS cached_tokens,
+                   coalesce(sum(
+                       CASE WHEN usage_details->>'cache_write_tokens'
+                                ~ '^[0-9]+$'
+                            THEN (usage_details->>'cache_write_tokens')::bigint
+                            ELSE 0 END), 0) AS cache_write_tokens,
+                   coalesce(sum(
+                       CASE WHEN prompt_tokens IS NULL THEN 0
+                            ELSE greatest(
+                                prompt_tokens
+                                - coalesce(cached_tokens, 0)
+                                - coalesce(
+                                    CASE WHEN usage_details->>'cache_write_tokens'
+                                             ~ '^[0-9]+$'
+                                         THEN (usage_details->>'cache_write_tokens')::bigint
+                                    END, 0),
+                                0)
+                       END), 0) AS uncached_input_tokens,
+                   count(*) FILTER (
+                       WHERE cached_tokens IS NOT NULL
+                          OR usage_details->>'cache_write_tokens' ~ '^[0-9]+$'
+                   ) AS telemetry_calls,
+                   count(*) FILTER (WHERE cached_tokens > 0) AS cache_hit_calls,
+                   count(*) FILTER (
+                       WHERE prompt_tokens IS NOT NULL
+                          OR completion_tokens IS NOT NULL
+                          OR total_tokens IS NOT NULL
+                          OR cached_tokens IS NOT NULL
+                   ) AS measured_calls,
+                   sum(estimated_cost_usd) FILTER (
+                       WHERE prompt_tokens IS NOT NULL
+                          OR completion_tokens IS NOT NULL
+                          OR total_tokens IS NOT NULL
+                          OR cached_tokens IS NOT NULL
+                   ) AS measured_cost_usd,
+                   avg(duration_ms) AS latency_avg_ms,
+                   percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms)
+                       AS latency_p50_ms,
+                   percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)
+                       AS latency_p95_ms
+              FROM ai_usage_events
+             WHERE created_at >= :since
+               AND usage_type = 'tokens'
+             GROUP BY operation, provider, model
+             ORDER BY measured_cost_usd DESC NULLS LAST, calls DESC
+            """,
+            {"since": since},
+        )
+        metrics: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            prompt_tokens = int(item["prompt_tokens"] or 0)
+            completion_tokens = int(item["completion_tokens"] or 0)
+            cached_tokens = int(item["cached_tokens"] or 0)
+            cache_write_tokens = int(item["cache_write_tokens"] or 0)
+            telemetry_calls = int(item["telemetry_calls"] or 0)
+            cache_hit_calls = int(item["cache_hit_calls"] or 0)
+
+            item["token_cache_hit_rate"] = (
+                round(cached_tokens / prompt_tokens, 6) if prompt_tokens > 0 else None
+            )
+            item["request_cache_hit_rate"] = (
+                round(cache_hit_calls / telemetry_calls, 6)
+                if telemetry_calls > 0
+                else None
+            )
+
+            no_cache_cost: Decimal | None = None
+            if (
+                prompt_tokens + completion_tokens + cached_tokens + cache_write_tokens
+                > 0
+            ):
+                no_cache_cost, _ = self._pricing.estimate_token_cost(
+                    provider=str(item["provider"]),
+                    model=str(item["model"]),
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    cached_tokens=0,
+                    cache_write_tokens=0,
+                )
+            actual_cost = item.pop("measured_cost_usd")
+            no_cache = float(no_cache_cost) if no_cache_cost is not None else None
+            actual = float(actual_cost) if actual_cost is not None else None
+            item["cost_without_caching_usd"] = no_cache
+            item["actual_cost_usd"] = actual
+            item["cache_savings_usd"] = (
+                no_cache - actual
+                if no_cache is not None and actual is not None
+                else None
+            )
+            item["cache_savings_pct"] = (
+                round((no_cache - actual) / no_cache * 100, 4)
+                if no_cache is not None and actual is not None and no_cache > 0
+                else None
+            )
+            metrics.append(item)
+        return metrics
 
     # -- user drill-down helpers ---------------------------------------------------------------------
 

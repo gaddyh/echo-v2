@@ -31,6 +31,9 @@ from echo_v2.services.reporting.ai_usage_recorder import (
     AiUsageRecorder,
     UsageContext,
     UsagePayload,
+    extract_cache_usage,
+    extract_cache_write_tokens,
+    extract_cached_tokens,
 )
 from echo_v2.services.reporting.pricing_service import PricingService
 
@@ -396,6 +399,8 @@ class GuardJudge:
                 model=self._model,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
+                cached_tokens=extract_cached_tokens(usage),
+                cache_write_tokens=extract_cache_write_tokens(usage),
             )
             return GuardJudgeEvaluation(
                 guard_type=self.guard_type,
@@ -501,6 +506,7 @@ class GuardJudge:
                 prompt_tokens=_usage_value(usage, "prompt_token_count"),
                 completion_tokens=_usage_value(usage, "candidates_token_count"),
                 total_tokens=_usage_value(usage, "total_token_count"),
+                cached_tokens=_usage_value(usage, "cached_content_token_count"),
             )
         return parsed, usage
 
@@ -516,6 +522,7 @@ class GuardJudge:
     ) -> None:
         if self._recorder is None:
             return
+        cached_tokens, cache_details = extract_cache_usage(usage)
         await self._recorder.record(
             UsageContext(
                 operation=f"guard_{self.guard_type}_judge",
@@ -528,7 +535,9 @@ class GuardJudge:
                 status=status,
                 prompt_tokens=_usage_value(usage, "prompt_tokens"),
                 completion_tokens=_usage_value(usage, "completion_tokens"),
+                cached_tokens=cached_tokens,
                 total_tokens=_usage_value(usage, "total_tokens"),
+                usage_details=cache_details,
                 invocation_id=invocation_id,
                 error_type=error_type if status == AiUsageStatus.ERROR else None,
                 duration_ms=duration_ms,
@@ -541,6 +550,7 @@ class _NormalizedUsage:
     prompt_tokens: int | None
     completion_tokens: int | None
     total_tokens: int | None
+    cached_tokens: int | None = None
 
 
 def _validate_evidence(output: _JudgeOutput, serialized_input: str) -> None:

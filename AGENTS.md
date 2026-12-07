@@ -133,6 +133,22 @@
   and manual reanalysis get new invocation IDs (separate rows).
 - Usage persistence failure does NOT fail the AI analysis; it is logged and
   surfaced via the recorder's error path.
+- Prompt-cache telemetry (Dec 2026): every token call site extracts
+  provider-reported cache usage via `extract_cache_usage`
+  (`services/reporting/ai_usage_recorder.py`) — OpenAI
+  `prompt_tokens_details.cached_tokens`/`cache_write_tokens`, Gemini
+  `cached_content_token_count`, Anthropic-style `cache_read_input_tokens`/
+  `cache_creation_input_tokens`. Cached reads land in the `cached_tokens`
+  column; cache writes in `usage_details.cache_write_tokens`. NULL
+  `cached_tokens` means the provider reported no cache telemetry — distinct
+  from a reported 0. Pricing already applies `cached_input_per_million` /
+  `cache_write_per_million` from `pricing.yaml`.
+- Operations Center: the `ai_costs` snapshot section exposes `cache_metrics`
+  (per operation/provider/model over the selected period — default 24h):
+  token/request cache hit rates, uncached input tokens, cost without
+  caching, estimated savings, and latency. Rendered as "Prompt cache
+  efficiency" in the Guard admin dashboard. Rows without cache telemetry
+  are excluded from the request hit-rate denominator, not counted as misses.
 
 ### Modal cost model
 
