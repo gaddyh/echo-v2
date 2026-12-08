@@ -132,6 +132,21 @@ prompt/metadata prefix being the main reusable portion, but telemetry cannot
 separate system-prefix tokens from history tokens. Treat provider cache
 telemetry as decisive.
 
+### Implementation evaluation (2026-12-08)
+
+The frozen remote datasets could not be read in this environment (LangSmith
+returned 403/404), so the analyzer suites were run against the local canonical
+Gold with uploads disabled. Exposure completed three repetitions over 28
+examples: pooled full-contract 55/84 (0.655), compared with the recorded
+single-repetition baseline 19/28 (0.679). Security's three-repetition local
+run did not complete: it remained waiting on provider requests for over 19
+minutes and was stopped without a score. The existing baseline records only
+full-contract rates, not precision/recall/FP/FN; these metrics cannot be
+compared to that historical run from the data currently available. Do not
+interpret the Exposure difference as a regression without same-source
+repetitions and decision-level metrics. Rerun Security and obtain decision
+metrics before promoting this change.
+
 ### 24-hour post-deployment comparison plan
 
 Do not deploy automatically. Once deployed, compare a complete 24-hour UTC
