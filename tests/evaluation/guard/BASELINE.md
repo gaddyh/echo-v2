@@ -147,10 +147,13 @@ Gold with uploads disabled. Exposure completed three repetitions over 28
 examples: pooled full-contract 55/84 (0.655), compared with the recorded
 single-repetition baseline 19/28 (0.679). Security's three-repetition local
 run did not complete: it remained waiting on provider requests for over 19
-minutes and was stopped without a score. A follow-up one-case smoke using
-the documented Security eval command also failed before returning an
-experiment: LangSmith's `/sessions` endpoint returned 404 (`Reference dataset
-not found`), so it produced no model score. The existing baseline records only
+minutes and was stopped without a score. The Security runner now supports
+`GUARD_EVAL_UPLOAD_RESULTS=0` for local offline runs without a LangSmith
+session. A one-case smoke on `simple_meetup_benign` completed with the updated
+serializer: 2 checkpoints, 1 repetition, full-contract rate 2/2 (1.0). The
+previous documented invocation without offline mode hit LangSmith `/sessions`
+404 (`Reference dataset not found`) before producing a score. The existing
+baseline records only
 full-contract rates, not precision/recall/FP/FN; these metrics cannot be
 compared to that historical run from the data currently available. Do not
 interpret the Exposure difference as a regression without same-source
