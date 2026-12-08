@@ -79,8 +79,20 @@ def test_schema_and_prompt_define_independent_exposure_contract() -> None:
 @pytest.mark.asyncio
 async def test_analyzer_returns_category_and_evidence() -> None:
     client = MagicMock()
-    client.chat.completions.parse = AsyncMock(return_value=response(output()))
-    result = await ExposureAnalyzer(client=client).analyze(conversation())
+    provider_response = response(output())
+    provider_response.usage.prompt_tokens_details = SimpleNamespace(
+        cached_tokens=0, cache_write_tokens=5
+    )
+    client.chat.completions.parse = AsyncMock(return_value=provider_response)
+    recorder = MagicMock()
+    recorder.record = AsyncMock()
+    result = await ExposureAnalyzer(client=client, recorder=recorder).analyze(
+        conversation()
+    )
+    assert recorder.record.await_args.args[1].usage_details == {
+        "cache_write_tokens": 5,
+        "input_message_count": 3,
+    }
     assert result.significant_exposure is True
     assert result.category is ExposureCategory.BULLYING
     assert result.evidence_message_ids == ("m17", "m21", "m24")

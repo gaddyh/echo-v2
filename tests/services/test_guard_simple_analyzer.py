@@ -139,11 +139,21 @@ def test_prompt_calibrates_urgent_non_physical_risk_and_current_context() -> Non
 @pytest.mark.asyncio
 async def test_analyzer_returns_structured_assessment_and_usage() -> None:
     client = MagicMock()
-    client.chat.completions.parse = AsyncMock(return_value=response(output()))
-    analyzer = SimpleSafetyAnalyzer(client=client, model="gpt-test")
+    provider_response = response(output())
+    provider_response.usage.prompt_tokens_details = SimpleNamespace(
+        cached_tokens=0, cache_write_tokens=5
+    )
+    client.chat.completions.parse = AsyncMock(return_value=provider_response)
+    recorder = MagicMock()
+    recorder.record = AsyncMock()
+    analyzer = SimpleSafetyAnalyzer(client=client, model="gpt-test", recorder=recorder)
 
     result = await analyzer.analyze_with_raw(conversation())
 
+    assert recorder.record.await_args.args[1].usage_details == {
+        "cache_write_tokens": 5,
+        "input_message_count": 2,
+    }
     assert result.assessment.parent_should_know is True
     assert result.assessment.child_role is ChildRole.TARGET
     assert result.assessment.evidence_message_ids == ("m1", "m2")

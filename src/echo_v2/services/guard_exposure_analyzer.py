@@ -254,7 +254,10 @@ class ExposureAnalyzer:
             completion_tokens=_usage_value(usage, "completion_tokens"),
             cached_tokens=cached_tokens,
             total_tokens=_usage_value(usage, "total_tokens"),
-            usage_details=cache_details,
+            usage_details={
+                **cache_details,
+                "input_message_count": len(conversation.messages),
+            },
             invocation_id=invocation_id,
             error_type=error_type if status == AiUsageStatus.ERROR else None,
         )
@@ -265,14 +268,7 @@ def _build_user_message(conversation: SimpleConversation) -> str:
     payload: dict[str, object] = {
         "monitored_child": {"user_id": conversation.child_user_id, "role": "child"},
         "chat": {"type": conversation.chat_type, "id": conversation.chat_id},
-        "window": {
-            "timezone": conversation.timezone,
-            "start": conversation.window_start.isoformat(),
-            "end": conversation.window_end.isoformat(),
-            "truncated": conversation.truncated,
-            "omitted_message_count": conversation.omitted_message_count,
-            "incomplete_media_evidence": conversation.incomplete_media_evidence,
-        },
+        "timezone": conversation.timezone,
         "messages": [
             {
                 "id": message.id,
@@ -282,6 +278,13 @@ def _build_user_message(conversation: SimpleConversation) -> str:
             }
             for message in conversation.messages
         ],
+        "window": {
+            "start": conversation.window_start.isoformat(),
+            "end": conversation.window_end.isoformat(),
+            "truncated": conversation.truncated,
+            "omitted_message_count": conversation.omitted_message_count,
+            "incomplete_media_evidence": conversation.incomplete_media_evidence,
+        },
     }
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
