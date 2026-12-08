@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -177,10 +178,17 @@ def test_day_rollover_keeps_full_day_window_and_does_not_retain_old_messages(
     builder: Builder,
 ) -> None:
     next_day = NOW + timedelta(days=1)
-    before = builder(conversation())
+    zone = ZoneInfo("Asia/Jerusalem")
+    day_start = datetime.combine(
+        NOW.astimezone(zone).date(), time.min, tzinfo=zone
+    ).astimezone(timezone.utc)
+    next_day_start = datetime.combine(
+        next_day.astimezone(zone).date(), time.min, tzinfo=zone
+    ).astimezone(timezone.utc)
+    before = builder(conversation(window_start=day_start))
     after = builder(
         conversation(
-            window_start=NOW.replace(hour=0) + timedelta(days=1),
+            window_start=next_day_start,
             window_end=next_day,
             messages=(SimpleConversationMessage("m3", "other", "Next day"),),
         )
@@ -196,9 +204,6 @@ def test_day_rollover_keeps_full_day_window_and_does_not_retain_old_messages(
         }
     ]
     assert "m1" not in after
-    assert (
-        after_payload["window"]["start"]
-        == (NOW.replace(hour=0) + timedelta(days=1)).isoformat()
-    )
+    assert after_payload["window"]["start"] == next_day_start.isoformat()
     assert after_payload["window"]["end"] == next_day.isoformat()
     assert common_prefix_length(before, after) < before.index('"window"')
