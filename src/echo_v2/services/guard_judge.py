@@ -233,6 +233,23 @@ def _trace_outputs(output: GuardJudgeEvaluation) -> dict[str, Any]:
     }
 
 
+def _serialize_judge_request(
+    *,
+    serialized_input: str,
+    analyzer_output: dict[str, Any],
+    analyzer_policy: str,
+) -> str:
+    return json.dumps(
+        {
+            "production_analyzer_policy": analyzer_policy,
+            "production_analyzer_input": serialized_input,
+            "production_analyzer_output": analyzer_output,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
 class GuardJudge:
     def __init__(
         self,
@@ -309,15 +326,10 @@ class GuardJudge:
         analyzer_output: dict[str, Any],
         analyzer_policy: str,
     ) -> float:
-        request = json.dumps(
-            {
-                "production_analyzer_input": serialized_input,
-                "production_analyzer_output": analyzer_output,
-                "production_analyzer_policy": analyzer_policy,
-            },
-            ensure_ascii=False,
-            separators=(",", ":"),
-            default=str,
+        request = _serialize_judge_request(
+            serialized_input=serialized_input,
+            analyzer_output=analyzer_output,
+            analyzer_policy=analyzer_policy,
         )
         estimated_prompt_tokens = (
             len(request) + len(self._system_prompt) + 1
@@ -462,14 +474,10 @@ class GuardJudge:
         analyzer_output: dict[str, Any],
         analyzer_policy: str,
     ) -> tuple[SecurityJudgeOutput | ExposureJudgeOutput, Any]:
-        request = json.dumps(
-            {
-                "production_analyzer_input": serialized_input,
-                "production_analyzer_output": analyzer_output,
-                "production_analyzer_policy": analyzer_policy,
-            },
-            ensure_ascii=False,
-            separators=(",", ":"),
+        request = _serialize_judge_request(
+            serialized_input=serialized_input,
+            analyzer_output=analyzer_output,
+            analyzer_policy=analyzer_policy,
         )
         if self._provider == "openai":
             kwargs: dict[str, Any] = {

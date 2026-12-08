@@ -23,6 +23,7 @@ from echo_v2.services.guard_judge import (
     ExposureJudgeOutput,
     GuardJudge,
     SecurityJudgeOutput,
+    _serialize_judge_request,
     _validate_evidence,
 )
 from echo_v2.services.guard_simple_analyzer import _build_user_message as security_input
@@ -222,7 +223,18 @@ async def test_security_judge_receives_exact_input_and_complete_analyzer_output(
     )
 
     call = client.chat.completions.parse.await_args.kwargs
-    sent = json.loads(call["messages"][1]["content"])
+    request_text = call["messages"][1]["content"]
+    sent = json.loads(request_text)
+    assert list(sent) == [
+        "production_analyzer_policy",
+        "production_analyzer_input",
+        "production_analyzer_output",
+    ]
+    assert request_text == _serialize_judge_request(
+        serialized_input=actual_input,
+        analyzer_output=analyzer_output,
+        analyzer_policy="production security policy",
+    )
     assert call["model"] == "gpt-test"
     assert call["reasoning_effort"] == "high"
     assert call["max_completion_tokens"] == 4096
@@ -276,8 +288,19 @@ async def test_exposure_judge_receives_exact_exposure_input_and_output() -> None
         context_hash="exposure-hash",
     )
 
-    sent = json.loads(
-        client.chat.completions.parse.await_args.kwargs["messages"][1]["content"]
+    request_text = client.chat.completions.parse.await_args.kwargs["messages"][1][
+        "content"
+    ]
+    sent = json.loads(request_text)
+    assert list(sent) == [
+        "production_analyzer_policy",
+        "production_analyzer_input",
+        "production_analyzer_output",
+    ]
+    assert request_text == _serialize_judge_request(
+        serialized_input=actual_input,
+        analyzer_output=analyzer_output,
+        analyzer_policy="production exposure policy",
     )
     assert sent["production_analyzer_input"] == actual_input
     assert sent["production_analyzer_output"] == analyzer_output
@@ -295,6 +318,44 @@ def test_guard_judge_estimates_reserved_call_cost() -> None:
         analyzer_policy="production policy",
     )
     assert estimated > 0
+
+
+def test_guard_judge_cost_estimate_uses_the_request_serializer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    judge = GuardJudge(guard_type="security", client=MagicMock(), model="gpt-test")
+    observed: dict[str, object] = {}
+
+    def estimate_token_cost(**kwargs: object) -> tuple[float, str]:
+        observed.update(kwargs)
+        return 0.2, "measured_usage_priced"
+
+    monkeypatch.setattr(judge._pricing, "estimate_token_cost", estimate_token_cost)
+    serialized_input = '{"messages":[{"id":"m1","text":"hello"}]}'
+    analyzer_output = {
+        "parent_should_know": False,
+        "summary": "unchanged output",
+        "evidence_message_ids": [],
+    }
+    analyzer_policy = "unchanged policy"
+
+    assert (
+        judge.estimate_max_call_cost(
+            serialized_input=serialized_input,
+            analyzer_output=analyzer_output,
+            analyzer_policy=analyzer_policy,
+        )
+        == 0.25
+    )
+    expected_request = _serialize_judge_request(
+        serialized_input=serialized_input,
+        analyzer_output=analyzer_output,
+        analyzer_policy=analyzer_policy,
+    )
+    assert (
+        observed["prompt_tokens"]
+        == (len(expected_request) + len(judge._system_prompt) + 1) // 2 + 250
+    )
 
 
 @pytest.mark.asyncio

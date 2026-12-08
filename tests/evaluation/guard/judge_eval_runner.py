@@ -12,6 +12,9 @@ repository change.
 
 from __future__ import annotations
 
+import json
+import os
+
 import pytest
 from langsmith import Client, aevaluate
 
@@ -31,6 +34,8 @@ from tests.evaluation.guard.eval_support import (
     load_judge_examples,
     make_judge_target,
     options_from_env,
+    override_judge_payload_order,
+    summary_metrics_for,
     upload_results_for,
 )
 from tests.evaluation.guard.guard_judge_eval_harness import (
@@ -58,6 +63,8 @@ async def run_judge_evaluation(guard_type: str) -> None:
         if guard_type == "security"
         else EXPOSURE_JUDGE_PROMPT_VERSION
     )
+    payload_order = os.environ.get("GUARD_EVAL_INPUT_ORDER", "optimized")
+    serializer_patch = override_judge_payload_order(payload_order)
     # Summary cases are reconstructed from the (possibly remote) example
     # reference outputs, never from locally regenerated expectations.
     cases = [judge_case_from_example(example) for example in examples]
@@ -107,34 +114,65 @@ async def run_judge_evaluation(guard_type: str) -> None:
             ]
         }
 
-    results = await aevaluate(
-        make_judge_target(judge, policy_version=policy_version),
-        data=examples,
-        evaluators=[judge_evaluator],
-        summary_evaluators=[_summary],
-        metadata=collect_experiment_metadata(
-            component=f"{guard_type}-judge",
-            model=settings.model,
-            dataset_name=f"echo-guard-{guard_type}-judge",
-            dataset_version=dataset_version_for_metadata(options),
-            dataset_split=options.split,
-            provider=settings.provider,
-            reasoning_effort=settings.reasoning_effort,
-            prompt_version=policy_version,
-            repetitions=options.repetitions,
-            dataset_source=options.source,
-        ),
-        experiment_prefix=f"guard-{guard_type}-judge",
-        num_repetitions=options.repetitions,
-        max_concurrency=options.concurrency,
-        client=client,
-        upload_results=upload_results,
-        error_handling="log",
-    )
+    with serializer_patch:
+        results = await aevaluate(
+            make_judge_target(judge, policy_version=policy_version),
+            data=examples,
+            evaluators=[judge_evaluator],
+            summary_evaluators=[_summary],
+            metadata={
+                **collect_experiment_metadata(
+                    component=f"{guard_type}-judge",
+                    model=settings.model,
+                    dataset_name=f"echo-guard-{guard_type}-judge",
+                    dataset_version=dataset_version_for_metadata(options),
+                    dataset_split=options.split,
+                    provider=settings.provider,
+                    reasoning_effort=settings.reasoning_effort,
+                    prompt_version=policy_version,
+                    repetitions=options.repetitions,
+                    dataset_source=options.source,
+                ),
+                "payload_order": payload_order,
+            },
+            experiment_prefix=f"guard-{guard_type}-judge",
+            num_repetitions=options.repetitions,
+            max_concurrency=options.concurrency,
+            client=client,
+            upload_results=upload_results,
+            disable_evaluator_tracing=True,
+            error_handling="log",
+        )
     if upload_results:
         print(f"experiment: {results.url or results.experiment_name}")
     else:
         print(f"local evaluation: {results.experiment_name}")
     rate = await full_contract_rate(results)
     print(f"full_contract pass rate: {rate}")
+    metrics = summary_metrics_for(results, key="judge_metrics")
+    if metrics is not None:
+        failed_cases = metrics.get("failed_cases", [])
+        display_metrics = {
+            key: value
+            for key, value in metrics.items()
+            if key not in {"failed_cases", "langsmith_feedback_errors"}
+        }
+        display_metrics["failed_case_count"] = len(failed_cases)
+        display_metrics["failed_case_keys"] = [
+            {
+                key: case.get(key)
+                for key in (
+                    "case_id",
+                    "checkpoint_id",
+                    "variant",
+                    "expected_verdict",
+                    "actual_verdict",
+                    "expected_failure_categories",
+                    "actual_failure_categories",
+                    "error",
+                )
+            }
+            for case in failed_cases
+        ]
+        print(f"judge metrics: {json.dumps(display_metrics, sort_keys=True)}")
     assert_full_contract(rate, options, f"{guard_type}-judge")

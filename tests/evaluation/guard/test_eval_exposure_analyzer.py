@@ -97,7 +97,7 @@ async def test_exposure_analyzer_gold(monkeypatch: pytest.MonkeyPatch) -> None:
         max_concurrency=options.concurrency,
         client=client,
         upload_results=upload_results,
-        disable_evaluator_tracing=not upload_results,
+        disable_evaluator_tracing=True,
         error_handling="log",
     )
     if upload_results:

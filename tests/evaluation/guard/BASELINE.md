@@ -168,6 +168,60 @@ shows no aggregate negative-class regression in this comparison. The
 2026-12-04 one-repetition candidate baselines remain Security 68/75 (0.907)
 and Exposure 19/28 (0.679); they are not the control arm above.
 
+The judge request payload ordering has unit coverage but no controlled judge
+quality A/B result: the legacy Security judge evaluation was stopped at the
+user's request, and neither judge's three-repetition quality comparison was
+completed. No production judge flag was enabled. The request serializer is
+shared by `_call()` and `estimate_max_call_cost()`
+(`guard_judge.py:236-249`, `329-335`, `477-483`). The only consumers that parse
+analyzer JSON read named fields (`guard_judge.py:578-609`); no downstream
+consumer parses the outer judge request or depends on its key order.
+
+### Incremental cache benchmark (2026-12-08)
+
+The dedicated benchmark used the production analyzer/judge request builders,
+`gpt-6-luna`, the default provider cache behavior, a single shared provider
+organization, and identical three-stage conversations (3/18/44 messages) per
+variant. Each stage appends messages and advances `window.end`; the long
+Exposure request measured 3,476 input tokens. Security/Exposure judge calls
+used the same optimized serialized analyzer input and output for both judge
+payload orders. No cache key, TTL, model, provider, or invocation sleep was
+changed. `LANGSMITH_TRACING=false`; the benchmark emitted only local aggregate
+JSON and no LangSmith traces.
+
+| Component | Order | Prompt tokens | Request hits | Token hit | Read tokens | Write tokens | Net list-price estimate | Latency median / P95 ms | Max provider-cached prefix tokens | Max shared payload chars |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Security | Legacy | 7,863 | 3/3 | 45.6% | 3,585 | 4,269 | +$0.000216 | 11,946.53 / 12,195.51 | 1,195 | 269 |
+| Security | Optimized | 7,863 | 3/3 | 60.9% | 4,788 | 3,066 | +$0.000354 | 9,888.69 / 11,421.22 | 2,398 | 4,883 |
+| Exposure | Legacy | 6,073 | 0/2 eligible | 0% | 0 | 5,256 | -$0.000131 | 1,928.74 / 2,124.26 | 0 | 244 |
+| Exposure | Optimized | 6,073 | 0/2 eligible | 0% | 0 | 5,256 | -$0.000131 | 1,738.86 / 1,963.90 | 0 | 5,308 |
+| Security judge | Legacy | 10,059 | 0/3 | 0% | 0 | 10,050 | -$0.000251 | 2,874.70 / 3,456.81 | 0 | 5,159 |
+| Security judge | Optimized | 10,059 | 0/3 | 0% | 0 | 10,050 | -$0.000251 | 3,286.25 / 3,860.83 | 0 | 10,835 |
+| Exposure judge | Legacy | 8,097 | 0/3 | 0% | 0 | 8,088 | -$0.000202 | 3,040.71 / 3,292.85 | 0 | 5,616 |
+| Exposure judge | Optimized | 8,097 | 0/3 | 0% | 0 | 8,088 | -$0.000202 | 2,805.63 / 3,215.74 | 0 | 7,384 |
+
+Cache rates use provider-reported cache telemetry on eligible requests (1,024+
+input tokens); Exposure's short stage (811 tokens) is excluded. Net savings are
+`uncached list-price estimate - measured cache-aware list-price estimate` at
+pricing version `2026-11-18.1`, not billed dollars. Write-only workloads show
+negative estimated savings because the cache-write rate is a premium. Provider
+`cached_tokens` is the reliable token count of the prefix actually read; the
+GPT-6 Luna tokenizer is not public, so serialized prefix lengths above are
+characters, not token counts.
+
+Isolation caveat: one provider organization/cache namespace was used because no
+separate OpenAI project/org was configured. Unique synthetic IDs avoid previous
+conversation-content matches, and the legacy/optimized analyzer payloads diverge
+before message history; judge payloads diverge before analyzer input. Thus the
+shared system/static prefix can still be warm across arms, but conversation
+history cannot cross the differing prefix boundary. Security's first eligible
+probe read 1,195 cached tokens in both arms, so it was **not a fully cold
+provider request**; that read is reported separately rather than treated as a
+cold miss. No new Exposure or judge cache reads were observed. This benchmark
+therefore shows a Security cache-token increase in this sample but no cache-read
+improvement for Exposure or either judge; it is not evidence of production
+savings.
+
 LangSmith evaluation comparisons:
 
 - Security legacy: https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/fb698d7a-1164-4119-a6b5-f932818f6ea2/compare?selectedSessions=39285a5b-ad85-4d5a-aa14-0803ad3cbc2e
@@ -175,10 +229,27 @@ LangSmith evaluation comparisons:
 - Exposure legacy: https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/99852d76-ea46-4a01-bdce-874f5e94c8e2/compare?selectedSessions=e2a9c8bf-69a2-4663-a3a5-eaa2c8c358a3
 - Exposure optimized: https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/99852d76-ea46-4a01-bdce-874f5e94c8e2/compare?selectedSessions=5e22b8c7-f1f6-48fc-9e05-e8865782c60f
 
+Controlled three-repetition judge-quality evaluations are **not complete**. A
+legacy Security judge run was started but canceled at the user's request; no
+judge verdict metrics were captured. Both Security and Exposure judge A/B
+quality results remain a merge/promotion prerequisite, and production judge
+flags remain unchanged.
+
 The former local smoke remains a separate 2-checkpoint run (2/2 full
 contract); it is not used in the controlled comparison. Full baseline and
-optimized results above were completed using the remote datasets now visible
-to the configured LangSmith credentials.
+optimized analyzer results above were completed using the remote datasets now
+visible to the configured LangSmith credentials. Judge-quality A/B evaluation
+is not complete: the legacy Security judge run was started but stopped at the
+user's request before a score; optimized Security and both Exposure judge
+quality variants remain unrun. Production judges remain disabled.
+
+Benchmark `2fba00c75d60` used a single incremental sequence per order and
+component. Exposure input sizes were 811/1,786/3,476 tokens for short/medium/long;
+only its short stage was below the 1,024-token threshold. Judge input sizes were
+all eligible. P50/P95 are end-to-end call latencies. Cache-aware cost values are
+list-price estimates at pricing version `2026-11-18.1`, not provider invoices.
+Serialized-prefix columns are exact characters; GPT-6 Luna token boundaries are
+not available offline.
 
 ### 24-hour post-deployment comparison plan
 

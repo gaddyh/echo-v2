@@ -11,9 +11,11 @@ from __future__ import annotations
 import json
 import math
 import os
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 from uuid import NAMESPACE_URL, uuid5
 
 from langsmith import schemas
@@ -39,6 +41,7 @@ __all__ = [
     "build_openai_eval_client",
     "conversation_from_payload",
     "eval_request_timeout_seconds",
+    "legacy_judge_request",
     "legacy_user_message",
     "load_examples",
     "load_gold",
@@ -51,6 +54,7 @@ __all__ = [
     "matcher_case_origin",
     "matcher_examples",
     "options_from_env",
+    "override_judge_payload_order",
     "override_payload_order",
     "remote_examples",
     "summary_metrics_for",
@@ -131,7 +135,7 @@ def build_openai_eval_client(*, api_key: str | None = None) -> Any:
     )
 
 
-def build_judge(settings: JudgeSettings) -> Any:
+def build_judge(settings: JudgeSettings, *, recorder: Any = None) -> Any:
     """Construct the production GuardJudge with its provider client."""
     from echo_v2.services.guard_judge import GuardJudge
 
@@ -154,6 +158,7 @@ def build_judge(settings: JudgeSettings) -> Any:
         provider=settings.provider,
         model=settings.model,
         reasoning_effort=settings.reasoning_effort,
+        recorder=recorder,
         max_retries=settings.max_retries,
         timeout_seconds=settings.timeout_seconds,
     )
@@ -278,19 +283,21 @@ def upload_results_for(options: EvalOptions) -> bool:
     return True
 
 
-def summary_metrics_for(results: Any) -> dict[str, Any] | None:
+def summary_metrics_for(results: Any, *, key: str = "metrics") -> dict[str, Any] | None:
     """Read decision-level metrics produced by the summary evaluator."""
     summary = getattr(results, "_summary_results", None)
     if not isinstance(summary, dict):
         return None
     for item in summary.get("results", []):
-        key = item.get("key") if isinstance(item, dict) else getattr(item, "key", None)
+        item_key = (
+            item.get("key") if isinstance(item, dict) else getattr(item, "key", None)
+        )
         value = (
             item.get("value")
             if isinstance(item, dict)
             else getattr(item, "value", None)
         )
-        if key == "metrics" and isinstance(value, dict):
+        if item_key == key and isinstance(value, dict):
             return value
     return None
 
@@ -358,6 +365,31 @@ def legacy_user_message(conversation: SimpleConversation, guard_type: str) -> st
     else:
         raise ValueError(f"unsupported Guard type: {guard_type}")
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def legacy_judge_request(
+    *, serialized_input: str, analyzer_output: dict[str, Any], analyzer_policy: str
+) -> str:
+    return json.dumps(
+        {
+            "production_analyzer_input": serialized_input,
+            "production_analyzer_output": analyzer_output,
+            "production_analyzer_policy": analyzer_policy,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def override_judge_payload_order(order: str) -> Any:
+    if order not in {"optimized", "legacy"}:
+        raise ValueError("GUARD_EVAL_INPUT_ORDER must be 'optimized' or 'legacy'")
+    if order == "optimized":
+        return nullcontext()
+    return patch(
+        "echo_v2.services.guard_judge._serialize_judge_request",
+        legacy_judge_request,
+    )
 
 
 def override_payload_order(monkeypatch: Any, guard_type: str) -> str:
