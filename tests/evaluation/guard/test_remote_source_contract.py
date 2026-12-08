@@ -239,6 +239,23 @@ def test_upload_results_disabled_for_restricted_local_runs() -> None:
     assert upload_results_for(remote) is True
 
 
+def test_upload_results_can_be_disabled_for_offline_local_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    local = EvalOptions(source="local")
+    monkeypatch.setenv("GUARD_EVAL_UPLOAD_RESULTS", "0")
+    assert upload_results_for(local) is False
+    monkeypatch.setenv("GUARD_EVAL_UPLOAD_RESULTS", "1")
+    assert upload_results_for(local) is True
+
+
+def test_offline_override_cannot_enable_restricted_local_uploads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GUARD_EVAL_UPLOAD_RESULTS", "1")
+    assert upload_results_for(EvalOptions(source="local", include_real=True)) is False
+
+
 def test_matcher_examples_gate_real_production_assessments() -> None:
     default = matcher_examples()
     assert all(

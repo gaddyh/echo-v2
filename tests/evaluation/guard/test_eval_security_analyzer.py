@@ -66,6 +66,7 @@ def _model() -> str:
 async def test_security_analyzer_gold() -> None:
     options = options_from_env()
     client = Client() if options.source == "langsmith" else None
+    upload_results = upload_results_for(options)
     examples = load_examples("security", options, client=client)
     model = _model()
     openai_client = AsyncOpenAI()
@@ -91,10 +92,13 @@ async def test_security_analyzer_gold() -> None:
         num_repetitions=options.repetitions,
         max_concurrency=options.concurrency,
         client=client,
-        upload_results=upload_results_for(options),
+        upload_results=upload_results,
         error_handling="log",
     )
-    print(f"experiment: {results.url or results.experiment_name}")
+    if upload_results:
+        print(f"experiment: {results.url or results.experiment_name}")
+    else:
+        print(f"local evaluation: {results.experiment_name}")
     rate = await full_contract_rate(results)
     print(f"full_contract pass rate: {rate}")
     await openai_client.close()

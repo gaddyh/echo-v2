@@ -41,6 +41,7 @@ pytestmark = [
 async def test_incident_matcher_gold() -> None:
     options = options_from_env()
     client = Client() if options.source == "langsmith" else None
+    upload_results = upload_results_for(options)
     examples = load_matcher_examples(options, client=client)
     model = os.environ.get(
         "INCIDENT_MATCHER_LLM_MODEL",
@@ -66,10 +67,13 @@ async def test_incident_matcher_gold() -> None:
         num_repetitions=options.repetitions,
         max_concurrency=options.concurrency,
         client=client,
-        upload_results=upload_results_for(options),
+        upload_results=upload_results,
         error_handling="log",
     )
-    print(f"experiment: {results.url or results.experiment_name}")
+    if upload_results:
+        print(f"experiment: {results.url or results.experiment_name}")
+    else:
+        print(f"local evaluation: {results.experiment_name}")
     rate = await full_contract_rate(results)
     print(f"full_contract pass rate: {rate}")
     await openai_client.close()

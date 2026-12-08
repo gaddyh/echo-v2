@@ -238,12 +238,7 @@ def dataset_version_for_metadata(options: EvalOptions) -> str | None:
 
 
 def upload_results_for(options: EvalOptions) -> bool:
-    """Restrict uploads so restricted content cannot reach experiment traces.
-
-    Local runs that include privacy-restricted conversations are kept
-    offline (results are computed but not uploaded). Remote datasets
-    already went through the sync's privacy gate.
-    """
+    """Restrict uploads so local evaluations can run without LangSmith sessions."""
     if options.source == "local" and options.include_real:
         print(
             "GUARD_EVAL_INCLUDE_REAL with local examples: "
@@ -251,6 +246,8 @@ def upload_results_for(options: EvalOptions) -> bool:
             "LangSmith experiment traces"
         )
         return False
+    if "GUARD_EVAL_UPLOAD_RESULTS" in os.environ:
+        return _flag("GUARD_EVAL_UPLOAD_RESULTS")
     return True
 
 
