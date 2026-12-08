@@ -152,6 +152,13 @@ for ORDER in legacy optimized; do
 done
 ```
 
+Judge payload-order comparisons use the pinned `echo-guard-security-judge` and
+`echo-guard-exposure-judge` datasets with the same `GUARD_EVAL_INPUT_ORDER` flag
+and `GUARD_EVAL_REPETITIONS=3`; run `test_eval_security_judge.py -m
+eval_security_judge` and `test_eval_exposure_judge.py -m eval_exposure_judge` for
+the two isolated judge suites. Set `GUARD_JUDGE_EVAL_MODEL` and
+`GUARD_JUDGE_EVAL_REASONING_EFFORT` to the same values for both orders.
+
 After the LangSmith migration is approved, set `GUARD_EVAL_SOURCE=langsmith` to evaluate
 the remote datasets (with `GUARD_EVAL_DATASET_VERSION` pinning a
 frozen dataset version, and `GUARD_EVAL_SPLIT` selecting a split).
@@ -172,6 +179,23 @@ frozen dataset version, and `GUARD_EVAL_SPLIT` selecting a split).
 | `GUARD_EVAL_INPUT_ORDER` | `optimized` (default) or `legacy` (pre-change user-payload ordering; comparison only) |
 | `GUARD_EVAL_REQUEST_TIMEOUT_SECONDS` | bounded provider request timeout; default 60, allowed 1–300 |
 | `GUARD_EVAL_DATASET_VERSION` | frozen dataset tag / ISO datetime |
+
+Run the incremental cache benchmark (synthetic conversation bodies, production
+serializers and model settings; no LangSmith traces or uploads):
+
+```bash
+set -a && . ./.env && set +a
+GUARD_SIMPLE_LLM_MODEL=gpt-6-luna GUARD_EXPOSURE_LLM_MODEL=gpt-6-luna \
+GUARD_JUDGE_PROVIDER=openai GUARD_JUDGE_EVAL_MODEL=gpt-6-luna \
+GUARD_JUDGE_EVAL_REASONING_EFFORT=medium LANGSMITH_TRACING=false \
+  .venv/bin/python scripts/benchmark_guard_prompt_cache.py
+```
+
+The benchmark reports provider cache reads/writes by short/medium/long
+incremental steps, cold probes versus follow-ups, list-price savings estimates,
+median/P95 latency, and structural prefix/isolation checks. Cache reads are
+provider-reported prefix tokens; exact GPT-6 Luna tokenizer counts are not
+available offline.
 
 Models keep the production variables: `GUARD_SIMPLE_LLM_MODEL`,
 `GUARD_EXPOSURE_LLM_MODEL`, `GUARD_LLM_MODEL_NAME`, `LLM_MODEL_NAME`;

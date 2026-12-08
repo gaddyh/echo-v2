@@ -26,10 +26,12 @@ from tests.evaluation.guard.eval_support import (
     dataset_version_for_metadata,
     eval_request_timeout_seconds,
     judge_case_from_example,
+    legacy_judge_request,
     load_examples,
     load_judge_examples,
     load_matcher_examples,
     matcher_examples,
+    override_judge_payload_order,
     override_payload_order,
     summary_metrics_for,
     upload_results_for,
@@ -304,6 +306,60 @@ def test_legacy_payload_order_matches_the_pre_change_shape(
     assert list(payload)[2] == "window"
     assert payload["window"]["timezone"] == "Asia/Jerusalem"
     assert list(payload)[3] == "messages"
+
+
+def test_judge_request_order_override_uses_legacy_and_optimized_shapes() -> None:
+    serialized_input = '{"chat":{"id":"c1"},"messages":[]}'
+    analyzer_output = {"verdict": "correct", "details": {"full": True}}
+    analyzer_policy = "complete static analyzer policy"
+    legacy = legacy_judge_request(
+        serialized_input=serialized_input,
+        analyzer_output=analyzer_output,
+        analyzer_policy=analyzer_policy,
+    )
+    optimized = json.dumps(
+        {
+            "production_analyzer_policy": analyzer_policy,
+            "production_analyzer_input": serialized_input,
+            "production_analyzer_output": analyzer_output,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+    assert list(json.loads(legacy)) == [
+        "production_analyzer_input",
+        "production_analyzer_output",
+        "production_analyzer_policy",
+    ]
+    assert list(json.loads(optimized)) == [
+        "production_analyzer_policy",
+        "production_analyzer_input",
+        "production_analyzer_output",
+    ]
+    assert json.loads(legacy) == json.loads(optimized)
+    with override_judge_payload_order("legacy"):
+        from echo_v2.services.guard_judge import _serialize_judge_request
+
+        assert (
+            _serialize_judge_request(
+                serialized_input=serialized_input,
+                analyzer_output=analyzer_output,
+                analyzer_policy=analyzer_policy,
+            )
+            == legacy
+        )
+    with override_judge_payload_order("optimized"):
+        from echo_v2.services.guard_judge import _serialize_judge_request
+
+        assert (
+            _serialize_judge_request(
+                serialized_input=serialized_input,
+                analyzer_output=analyzer_output,
+                analyzer_policy=analyzer_policy,
+            )
+            == optimized
+        )
 
 
 def test_summary_metrics_are_read_from_offline_evaluation_results() -> None:
