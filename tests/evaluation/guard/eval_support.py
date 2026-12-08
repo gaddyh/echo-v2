@@ -8,6 +8,8 @@ its own production component.
 
 from __future__ import annotations
 
+import json
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,7 +36,10 @@ from echo_v2.services.guard_simple_analyzer import SimpleAnalysisError
 __all__ = [
     "GOLD_PATH",
     "EvalOptions",
+    "build_openai_eval_client",
     "conversation_from_payload",
+    "eval_request_timeout_seconds",
+    "legacy_user_message",
     "load_examples",
     "load_gold",
     "load_judge_examples",
@@ -46,7 +51,9 @@ __all__ = [
     "matcher_case_origin",
     "matcher_examples",
     "options_from_env",
+    "override_payload_order",
     "remote_examples",
+    "summary_metrics_for",
 ]
 
 GOLD_PATH = Path(__file__).resolve().parent / "gold" / "canonical_v1.json"
@@ -102,14 +109,34 @@ def judge_settings(guard_type: str) -> JudgeSettings:
     )
 
 
+def eval_request_timeout_seconds() -> float:
+    """Return the bounded provider timeout used by real-provider eval runs."""
+    raw = os.environ.get("GUARD_EVAL_REQUEST_TIMEOUT_SECONDS", "60")
+    try:
+        timeout = float(raw)
+    except ValueError as exc:
+        raise ValueError("GUARD_EVAL_REQUEST_TIMEOUT_SECONDS must be a number") from exc
+    if not math.isfinite(timeout) or not 1 <= timeout <= 300:
+        raise ValueError("GUARD_EVAL_REQUEST_TIMEOUT_SECONDS must be between 1 and 300")
+    return timeout
+
+
+def build_openai_eval_client(*, api_key: str | None = None) -> Any:
+    from openai import AsyncOpenAI
+
+    return AsyncOpenAI(
+        api_key=api_key,
+        timeout=eval_request_timeout_seconds(),
+        max_retries=0,
+    )
+
+
 def build_judge(settings: JudgeSettings) -> Any:
     """Construct the production GuardJudge with its provider client."""
     from echo_v2.services.guard_judge import GuardJudge
 
     if settings.provider == "openai":
-        from openai import AsyncOpenAI
-
-        client = AsyncOpenAI(api_key=os.environ["OPENAI_API_KEY"])
+        client = build_openai_eval_client(api_key=os.environ["OPENAI_API_KEY"])
     elif settings.provider == "google":
         from google import genai
 
@@ -249,6 +276,109 @@ def upload_results_for(options: EvalOptions) -> bool:
     if "GUARD_EVAL_UPLOAD_RESULTS" in os.environ:
         return _flag("GUARD_EVAL_UPLOAD_RESULTS")
     return True
+
+
+def summary_metrics_for(results: Any) -> dict[str, Any] | None:
+    """Read decision-level metrics produced by the summary evaluator."""
+    summary = getattr(results, "_summary_results", None)
+    if not isinstance(summary, dict):
+        return None
+    for item in summary.get("results", []):
+        key = item.get("key") if isinstance(item, dict) else getattr(item, "key", None)
+        value = (
+            item.get("value")
+            if isinstance(item, dict)
+            else getattr(item, "value", None)
+        )
+        if key == "metrics" and isinstance(value, dict):
+            return value
+    return None
+
+
+def legacy_user_message(conversation: SimpleConversation, guard_type: str) -> str:
+    if guard_type == "security":
+        payload: dict[str, object] = {
+            "monitored_child": {
+                "user_id": conversation.child_user_id,
+                "name": conversation.child_name,
+                "role": "child",
+            },
+            "chat": {"type": conversation.chat_type, "id": conversation.chat_id},
+            "window": {
+                "timezone": conversation.timezone,
+                "start": conversation.window_start.isoformat(),
+                "end": conversation.window_end.isoformat(),
+                "truncated": conversation.truncated,
+                "omitted_message_count": conversation.omitted_message_count,
+            },
+            "messages": [
+                {"id": message.id, "sender": message.sender, "text": message.text}
+                for message in conversation.messages
+            ],
+        }
+        if conversation.prior_concern is not None:
+            payload["unresolved_prior_concern"] = {
+                "parent_should_know": conversation.prior_concern.parent_should_know,
+                "child_role": conversation.prior_concern.child_role.value,
+                "summary": conversation.prior_concern.summary,
+                "reason": conversation.prior_concern.reason,
+                "evidence_message_ids": list(
+                    conversation.prior_concern.evidence_message_ids
+                ),
+                "created_at": conversation.prior_concern.created_at.isoformat(),
+                "first_detected_at": conversation.prior_concern.first_detected_at.isoformat(),
+                "last_evidence_at": (
+                    conversation.prior_concern.last_evidence_at.isoformat()
+                    if conversation.prior_concern.last_evidence_at is not None
+                    else None
+                ),
+            }
+    elif guard_type == "exposure":
+        payload = {
+            "monitored_child": {"user_id": conversation.child_user_id, "role": "child"},
+            "chat": {"type": conversation.chat_type, "id": conversation.chat_id},
+            "window": {
+                "timezone": conversation.timezone,
+                "start": conversation.window_start.isoformat(),
+                "end": conversation.window_end.isoformat(),
+                "truncated": conversation.truncated,
+                "omitted_message_count": conversation.omitted_message_count,
+                "incomplete_media_evidence": conversation.incomplete_media_evidence,
+            },
+            "messages": [
+                {
+                    "id": message.id,
+                    "sender": message.sender,
+                    "text": message.text,
+                    "enrichment_status": message.enrichment_status,
+                }
+                for message in conversation.messages
+            ],
+        }
+    else:
+        raise ValueError(f"unsupported Guard type: {guard_type}")
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def override_payload_order(monkeypatch: Any, guard_type: str) -> str:
+    order = os.environ.get("GUARD_EVAL_INPUT_ORDER", "optimized")
+    if order not in {"optimized", "legacy"}:
+        raise ValueError("GUARD_EVAL_INPUT_ORDER must be 'optimized' or 'legacy'")
+    if order == "legacy":
+        from importlib import import_module
+
+        module_name = (
+            "echo_v2.services.guard_simple_analyzer"
+            if guard_type == "security"
+            else "echo_v2.services.guard_exposure_analyzer"
+        )
+        module = import_module(module_name)
+        monkeypatch.setattr(
+            module,
+            "_build_user_message",
+            lambda conversation: legacy_user_message(conversation, guard_type),
+        )
+    return order
 
 
 async def full_contract_rate(results: Any) -> float | None:

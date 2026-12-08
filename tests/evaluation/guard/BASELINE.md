@@ -123,42 +123,62 @@ and the public `tiktoken` mapping does not cover GPT-6 Luna.
 ### Exposure cache eligibility caveat
 
 The 2026-12-04 Exposure evaluation reported 19,895 prompt tokens over 28
-examples (about 711 tokens/request). OpenAI documents a minimum cacheable
-prompt length of 1,024 tokens for GPT-5.6 and later, excluding hidden
-provider system content. The baseline average is below that threshold, so
-short-request eligibility is a plausible explanation for Exposure's zero
-request hits independent of prefix stability. The aggregate baseline does
-not include a per-request token distribution or production request bodies;
-it does **not** establish that all Exposure calls are ineligible or prove the
-production root cause. The Security average is about 1,369 prompt tokens
-(102,666/75), above the threshold, which is consistent with—but does not
-prove—its higher cache-hit rate. Because `window.end` preceded Security
-history, a changing end time prevented reuse of the accumulated message
-history; its reported 44.8% token hit rate is consistent with a stable system
-prompt/metadata prefix being the main reusable portion, but telemetry cannot
-separate system-prefix tokens from history tokens. Treat provider cache
-telemetry as decisive.
+examples (about 711 tokens/request); that offline Gold set is shorter than
+current production traffic. OpenAI documents a minimum cacheable prompt
+length of 1,024 tokens for GPT-5.6 and later, excluding hidden provider system
+content. Separately, the production telemetry supplied for this investigation
+reports about 3,000 cache-write tokens per Exposure request. That is evidence
+that production prompts reach the provider's cache-write path; the short
+offline-example average does not explain production's zero cache reads.
 
-### Implementation evaluation (2026-12-08)
+The old payload's changing `window.end` appeared before the Exposure message
+history and changed the request prefix between analyses. Together with
+production cache writes but no reads, prefix instability is the leading
+explanation to test, not a proven sole cause: elapsed-time expiry, cache
+partitioning, and other provider cache-key conditions still need to be ruled
+out against per-request production metrics. Security's offline average was
+about 1,369 prompt tokens (102,666/75). Its `window.end` also preceded history,
+so existing cache reads could reuse the stable system/metadata prefix without
+reusing accumulated messages; the 44.8% token hit rate cannot separate those
+parts. Treat provider telemetry by component and elapsed time as decisive.
 
-The frozen remote datasets could not be read in this environment (LangSmith
-returned 403/404), so the analyzer suites were run against the local canonical
-Gold with uploads disabled. Exposure completed three repetitions over 28
-examples: pooled full-contract 55/84 (0.655), compared with the recorded
-single-repetition baseline 19/28 (0.679). Security's three-repetition local
-run did not complete: it remained waiting on provider requests for over 19
-minutes and was stopped without a score. The Security runner now supports
-`GUARD_EVAL_UPLOAD_RESULTS=0` for local offline runs without a LangSmith
-session. A one-case smoke on `simple_meetup_benign` completed with the updated
-serializer: 2 checkpoints, 1 repetition, full-contract rate 2/2 (1.0). The
-previous documented invocation without offline mode hit LangSmith `/sessions`
-404 (`Reference dataset not found`) before producing a score. The existing
-baseline records only
-full-contract rates, not precision/recall/FP/FN; these metrics cannot be
-compared to that historical run from the data currently available. Do not
-interpret the Exposure difference as a regression without same-source
-repetitions and decision-level metrics. Rerun Security and obtain decision
-metrics before promoting this change.
+### Controlled payload-order evaluation (2026-12-08)
+
+Security and Exposure were evaluated against the same pinned remote LangSmith
+Gold version (`2026-12-08T17:52:58+00:00`), model `gpt-6-luna`, three
+repetitions, concurrency 2, report-only. `LANGSMITH_TRACING=false` remained
+set; `GUARD_EVAL_UPLOAD_RESULTS=1` uploaded evaluation runs/feedback to the
+experiments without enabling application traces. The legacy arm uses the
+pre-change JSON order; the optimized arm uses the new order. The deterministic
+evaluators count confusion metrics only for strict true/false expectations;
+ambiguous and uncertain labels are excluded from TP/FP/FN/TN.
+
+| Guard | Payload order | Predictions | TP | FP | FN | TN | Precision | Recall | Decision accuracy | Full contract |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Security | Legacy | 225 | 42 | 0 | 0 | 130 | 1.000 | 1.000 | 0.9156 | 0.9022 |
+| Security | Optimized | 225 | 42 | 0 | 0 | 134 | 1.000 | 1.000 | 0.9333 | 0.9156 |
+| Exposure | Legacy | 84 | 25 | 0 | 11 | 22 | 1.000 | 0.6944 | 0.6667 | 0.6667 |
+| Exposure | Optimized | 84 | 25 | 0 | 11 | 25 | 1.000 | 0.6944 | 0.7024 | 0.7024 |
+
+Pooled across three repetitions, neither analyzer gained false negatives:
+Security remained at 0/42; Exposure remained at 11/36. These are aggregate
+counts, not a claim that every stochastic per-case prediction was identical.
+Exposure's unchanged FN count with three more TNs and no execution failures
+shows no aggregate negative-class regression in this comparison. The
+2026-12-04 one-repetition candidate baselines remain Security 68/75 (0.907)
+and Exposure 19/28 (0.679); they are not the control arm above.
+
+LangSmith evaluation comparisons:
+
+- Security legacy: https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/fb698d7a-1164-4119-a6b5-f932818f6ea2/compare?selectedSessions=39285a5b-ad85-4d5a-aa14-0803ad3cbc2e
+- Security optimized: https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/fb698d7a-1164-4119-a6b5-f932818f6ea2/compare?selectedSessions=5828e593-92cb-4048-b67f-96d912d9620c
+- Exposure legacy: https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/99852d76-ea46-4a01-bdce-874f5e94c8e2/compare?selectedSessions=e2a9c8bf-69a2-4663-a3a5-eaa2c8c358a3
+- Exposure optimized: https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/99852d76-ea46-4a01-bdce-874f5e94c8e2/compare?selectedSessions=5e22b8c7-f1f6-48fc-9e05-e8865782c60f
+
+The former local smoke remains a separate 2-checkpoint run (2/2 full
+contract); it is not used in the controlled comparison. Full baseline and
+optimized results above were completed using the remote datasets now visible
+to the configured LangSmith credentials.
 
 ### 24-hour post-deployment comparison plan
 
