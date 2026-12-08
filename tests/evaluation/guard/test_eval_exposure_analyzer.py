@@ -11,7 +11,6 @@ import os
 
 import pytest
 from langsmith import Client, aevaluate
-from openai import AsyncOpenAI
 
 from echo_v2.evals.evaluators import (
     exposure_evaluator,
@@ -31,11 +30,14 @@ from echo_v2.services.guard_exposure_analyzer import (
 )
 from tests.evaluation.guard.eval_support import (
     assert_full_contract,
+    build_openai_eval_client,
     dataset_version_for_metadata,
     full_contract_rate,
     load_examples,
     make_exposure_target,
     options_from_env,
+    override_payload_order,
+    summary_metrics_for,
     upload_results_for,
 )
 
@@ -61,39 +63,49 @@ def _model() -> str:
     )
 
 
-async def test_exposure_analyzer_gold() -> None:
+async def test_exposure_analyzer_gold(monkeypatch: pytest.MonkeyPatch) -> None:
     options = options_from_env()
+    payload_order = override_payload_order(monkeypatch, "exposure")
     client = Client() if options.source == "langsmith" else None
+    upload_results = upload_results_for(options)
     examples = load_examples("exposure", options, client=client)
     model = _model()
-    openai_client = AsyncOpenAI()
+    openai_client = build_openai_eval_client()
     analyzer = ExposureAnalyzer(client=openai_client, model=model)
     results = await aevaluate(
         make_exposure_target(analyzer),
         data=examples,
         evaluators=[exposure_evaluator],
         summary_evaluators=[exposure_summary_evaluator],
-        metadata=collect_experiment_metadata(
-            component="exposure-analyzer",
-            model=model,
-            dataset_name="echo-guard-exposure",
-            dataset_version=dataset_version_for_metadata(options),
-            dataset_split=options.split,
-            analyzer_version=EXPOSURE_GUARD_ANALYZER_VERSION,
-            prompt_version=EXPOSURE_GUARD_PROMPT_VERSION,
-            prompt_hash_value=prompt_hash(EXPOSURE_POLICY),
-            repetitions=options.repetitions,
-            dataset_source=options.source,
-        ),
+        metadata={
+            **collect_experiment_metadata(
+                component="exposure-analyzer",
+                model=model,
+                dataset_name="echo-guard-exposure",
+                dataset_version=dataset_version_for_metadata(options),
+                dataset_split=options.split,
+                analyzer_version=EXPOSURE_GUARD_ANALYZER_VERSION,
+                prompt_version=EXPOSURE_GUARD_PROMPT_VERSION,
+                prompt_hash_value=prompt_hash(EXPOSURE_POLICY),
+                repetitions=options.repetitions,
+                dataset_source=options.source,
+            ),
+            "payload_order": payload_order,
+        },
         experiment_prefix="guard-exposure-analyzer",
         num_repetitions=options.repetitions,
         max_concurrency=options.concurrency,
         client=client,
-        upload_results=upload_results_for(options),
+        upload_results=upload_results,
+        disable_evaluator_tracing=not upload_results,
         error_handling="log",
     )
-    print(f"experiment: {results.url or results.experiment_name}")
+    if upload_results:
+        print(f"experiment: {results.url or results.experiment_name}")
+    else:
+        print(f"local evaluation: {results.experiment_name}")
     rate = await full_contract_rate(results)
     print(f"full_contract pass rate: {rate}")
+    print(f"decision metrics: {summary_metrics_for(results)}")
     await openai_client.close()
     assert_full_contract(rate, options, "exposure")

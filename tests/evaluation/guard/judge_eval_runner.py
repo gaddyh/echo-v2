@@ -48,6 +48,7 @@ async def run_judge_evaluation(guard_type: str) -> None:
     if settings.missing_credential:
         pytest.skip(f"{settings.missing_credential} is required for judge evaluation")
     client = Client() if options.source == "langsmith" else None
+    upload_results = upload_results_for(options)
     examples = load_judge_examples(guard_type, options, client=client)
     if not examples:
         pytest.fail(f"no {guard_type} judge cases matched the filter")
@@ -127,10 +128,13 @@ async def run_judge_evaluation(guard_type: str) -> None:
         num_repetitions=options.repetitions,
         max_concurrency=options.concurrency,
         client=client,
-        upload_results=upload_results_for(options),
+        upload_results=upload_results,
         error_handling="log",
     )
-    print(f"experiment: {results.url or results.experiment_name}")
+    if upload_results:
+        print(f"experiment: {results.url or results.experiment_name}")
+    else:
+        print(f"local evaluation: {results.experiment_name}")
     rate = await full_contract_rate(results)
     print(f"full_contract pass rate: {rate}")
     assert_full_contract(rate, options, f"{guard_type}-judge")

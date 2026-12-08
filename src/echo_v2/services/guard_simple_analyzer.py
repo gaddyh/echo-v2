@@ -322,7 +322,10 @@ class SimpleSafetyAnalyzer:
             completion_tokens=_usage_value(usage, "completion_tokens"),
             cached_tokens=cached_tokens,
             total_tokens=_usage_value(usage, "total_tokens"),
-            usage_details=cache_details,
+            usage_details={
+                **cache_details,
+                "input_message_count": len(conversation.messages),
+            },
             invocation_id=invocation_id,
             error_type=error_type if status == AiUsageStatus.ERROR else None,
         )
@@ -337,17 +340,17 @@ def _build_user_message(conversation: SimpleConversation) -> str:
             "role": "child",
         },
         "chat": {"type": conversation.chat_type, "id": conversation.chat_id},
+        "timezone": conversation.timezone,
+        "messages": [
+            {"id": message.id, "sender": message.sender, "text": message.text}
+            for message in conversation.messages
+        ],
         "window": {
-            "timezone": conversation.timezone,
             "start": conversation.window_start.isoformat(),
             "end": conversation.window_end.isoformat(),
             "truncated": conversation.truncated,
             "omitted_message_count": conversation.omitted_message_count,
         },
-        "messages": [
-            {"id": message.id, "sender": message.sender, "text": message.text}
-            for message in conversation.messages
-        ],
     }
     if conversation.prior_concern is not None:
         payload["unresolved_prior_concern"] = {

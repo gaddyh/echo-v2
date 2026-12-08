@@ -112,8 +112,47 @@ Incident Matcher — and symmetrically for every other suite
 
 ### Dataset source and filters
 
-Runners read local canonical Gold by default. After the LangSmith
-migration is approved, set `GUARD_EVAL_SOURCE=langsmith` to evaluate
+Runners read local canonical Gold by default. To run locally without creating
+or uploading a LangSmith experiment, set `GUARD_EVAL_UPLOAD_RESULTS=0` and
+`LANGSMITH_TRACING=false`; the runner still calls the real model and computes
+all local evaluators, but prints only the local experiment name. Example:
+
+```bash
+GUARD_EVAL_SOURCE=local GUARD_EVAL_UPLOAD_RESULTS=0 \
+GUARD_EVAL_CASE_IDS=simple_meetup_benign GUARD_EVAL_REPETITIONS=1 \
+GUARD_EVAL_REPORT_ONLY=1 LANGSMITH_TRACING=false \
+  .venv/bin/python -m pytest tests/evaluation/guard/test_eval_security_analyzer.py -m eval_security -v -s
+```
+
+The privacy guard remains stronger than this override: local runs with
+`GUARD_EVAL_INCLUDE_REAL=1` never upload, even if uploads are explicitly
+requested.
+
+For a controlled payload-order comparison, pin one remote dataset version
+and run each analyzer with `GUARD_EVAL_INPUT_ORDER=legacy` and
+`GUARD_EVAL_INPUT_ORDER=optimized`. Keep `LANGSMITH_TRACING=false` to disable
+application traces; set `GUARD_EVAL_UPLOAD_RESULTS=1` when you want the
+LangSmith evaluation experiments/feedback stored. Each analyzer's summary
+prints precision, recall, TP, FP, FN, and TN.
+
+```bash
+set -a && . ./.env && set +a
+VERSION=2026-12-08T17:52:58+00:00
+for ORDER in legacy optimized; do
+  GUARD_EVAL_SOURCE=langsmith GUARD_EVAL_DATASET_VERSION="$VERSION" \
+  GUARD_EVAL_INPUT_ORDER="$ORDER" GUARD_EVAL_REPETITIONS=3 \
+  GUARD_EVAL_REPORT_ONLY=1 GUARD_EVAL_UPLOAD_RESULTS=1 \
+  GUARD_SIMPLE_LLM_MODEL=gpt-6-luna LANGSMITH_TRACING=false \
+    .venv/bin/python -m pytest tests/evaluation/guard/test_eval_security_analyzer.py -m eval_security -v -s
+  GUARD_EVAL_SOURCE=langsmith GUARD_EVAL_DATASET_VERSION="$VERSION" \
+  GUARD_EVAL_INPUT_ORDER="$ORDER" GUARD_EVAL_REPETITIONS=3 \
+  GUARD_EVAL_REPORT_ONLY=1 GUARD_EVAL_UPLOAD_RESULTS=1 \
+  GUARD_EXPOSURE_LLM_MODEL=gpt-6-luna LANGSMITH_TRACING=false \
+    .venv/bin/python -m pytest tests/evaluation/guard/test_eval_exposure_analyzer.py -m eval_exposure -v -s
+done
+```
+
+After the LangSmith migration is approved, set `GUARD_EVAL_SOURCE=langsmith` to evaluate
 the remote datasets (with `GUARD_EVAL_DATASET_VERSION` pinning a
 frozen dataset version, and `GUARD_EVAL_SPLIT` selecting a split).
 
@@ -129,6 +168,9 @@ frozen dataset version, and `GUARD_EVAL_SPLIT` selecting a split).
 | `GUARD_EVAL_MIN_PASS_RATE` | full-contract threshold (default 1.0) |
 | `GUARD_EVAL_INCLUDE_REAL` | `1` = include privacy-restricted cases |
 | `GUARD_EVAL_SOURCE` | `local` (default) or `langsmith` |
+| `GUARD_EVAL_UPLOAD_RESULTS` | `0` = no evaluation experiment upload; `1` = upload evaluation runs/feedback; restricted local inputs always remain offline |
+| `GUARD_EVAL_INPUT_ORDER` | `optimized` (default) or `legacy` (pre-change user-payload ordering; comparison only) |
+| `GUARD_EVAL_REQUEST_TIMEOUT_SECONDS` | bounded provider request timeout; default 60, allowed 1–300 |
 | `GUARD_EVAL_DATASET_VERSION` | frozen dataset tag / ISO datetime |
 
 Models keep the production variables: `GUARD_SIMPLE_LLM_MODEL`,

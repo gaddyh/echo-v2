@@ -64,6 +64,154 @@ Known observations from this run:
 - Single repetition: the commands below recommend 3× repetition for
   stability; this run is 1×. Repeat before promoting.
 
+## Prompt-cache prefix audit (2026-12-08)
+
+### Verified request construction
+
+Production Security is `SimpleSafetyAnalyzer`, not the retired
+`LLMGuardAnalyzer`. Both analyzers send a static system message followed by
+one user message (`guard_simple_analyzer.py:194-200`,
+`guard_exposure_analyzer.py:126-132`). The old serialized user JSON put
+`window` before `messages`, so the changing `window.end` (the current
+`as_of` time) diverged before any history on repeat analyses of the same
+chat/day. Exposure also put `incomplete_media_evidence` there; it can change
+when enrichment status changes. Security's unresolved-prior-concern object
+was already appended after the messages. The production builder and exact
+field order are at `guard_simple_analyzer.py:335-367` and
+`guard_exposure_analyzer.py:267-289`.
+
+JSON is compactly emitted with insertion-order keys (`ensure_ascii=False`,
+`separators=(",", ":")`) and no key sorting. Message `timestamp` and
+enrichment version/error/retry metadata are not serialized. Message sender
+identity is represented by canonical roles (not raw participant IDs/names);
+Security also includes the child's configured name in stable metadata, while
+chat name is not serialized. Each message has its ID, sender role, and
+effective text in both analyzers; Exposure additionally includes per-message
+`enrichment_status`. `GuardConversationBuilder` uses sorted participant IDs
+to assign roles and attaches enrichment text to each message
+(`guard_conversation.py:183-237`); the repository returns messages
+chronologically (`postgres_chat.py:373-386`). Adding a sender may legitimately
+reassign canonical participant roles for earlier messages, and an
+edit/enrichment changes the affected message in place. Those changes must
+invalidate the suffix rather than reuse stale input. The local-time current-day
+window is built at `guard_conversation.py:148-158` and intentionally remains
+unchanged; rollover replaces the prior-day message list.
+
+The builders now order input as stable child/chat/timezone metadata, the
+chronological messages, then changing window fields and Security's prior
+concern. This keeps the longest unchanged history prefix when only the window
+end changes or new messages append, while preserving current message content,
+participant roles, media status and full-day semantics. On the deterministic
+two-message fixture, changing only `window.end` increased the common
+serialized prefix from 208 to 326 characters for Security and from 194 to 362
+for Exposure. Appending a third message preserves 256 / 292 characters
+respectively, through the previous final message and up to the array's `]` →
+`,` transition. These are exact JSON-character counts, not token counts.
+Regression tests cover dynamic windows, appends, participant-role changes,
+edits, enrichment and day rollover. The downstream consumer audit found no
+production lookup of `window.timezone`: `_chat_scope` reads only child/chat
+IDs (`guard_judge.py:588-609`), evidence validation reads `messages`
+(`guard_judge.py:570-585`), and the feedback-review path copies the snapshot
+while extracting only window boundaries/counts
+(`guard_parent_feedback_review_payload.py:438-538`). The only nested-timezone
+occurrence was a test's synthetic judge snapshot; it now uses the production
+shape. A regression test confirms that review preserves timezone at the top
+level. Exact GPT-6 Luna token-prefix counts for historic production
+request pairs are not available: raw prompts are intentionally not retained
+and the public `tiktoken` mapping does not cover GPT-6 Luna.
+
+### Exposure cache eligibility caveat
+
+The 2026-12-04 Exposure evaluation reported 19,895 prompt tokens over 28
+examples (about 711 tokens/request); that offline Gold set is shorter than
+current production traffic. OpenAI documents a minimum cacheable prompt
+length of 1,024 tokens for GPT-5.6 and later, excluding hidden provider system
+content. Separately, the production telemetry supplied for this investigation
+reports about 3,000 cache-write tokens per Exposure request. That is evidence
+that production prompts reach the provider's cache-write path; the short
+offline-example average does not explain production's zero cache reads.
+
+The old payload's changing `window.end` appeared before the Exposure message
+history and changed the request prefix between analyses. Together with
+production cache writes but no reads, prefix instability is the leading
+explanation to test, not a proven sole cause: elapsed-time expiry, cache
+partitioning, and other provider cache-key conditions still need to be ruled
+out against per-request production metrics. Security's offline average was
+about 1,369 prompt tokens (102,666/75). Its `window.end` also preceded history,
+so existing cache reads could reuse the stable system/metadata prefix without
+reusing accumulated messages; the 44.8% token hit rate cannot separate those
+parts. Treat provider telemetry by component and elapsed time as decisive.
+
+### Controlled payload-order evaluation (2026-12-08)
+
+Security and Exposure were evaluated against the same pinned remote LangSmith
+Gold version (`2026-12-08T17:52:58+00:00`), model `gpt-6-luna`, three
+repetitions, concurrency 2, report-only. `LANGSMITH_TRACING=false` remained
+set; `GUARD_EVAL_UPLOAD_RESULTS=1` uploaded evaluation runs/feedback to the
+experiments without enabling application traces. The legacy arm uses the
+pre-change JSON order; the optimized arm uses the new order. The deterministic
+evaluators count confusion metrics only for strict true/false expectations;
+ambiguous and uncertain labels are excluded from TP/FP/FN/TN.
+
+| Guard | Payload order | Predictions | TP | FP | FN | TN | Precision | Recall | Decision accuracy | Full contract |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Security | Legacy | 225 | 42 | 0 | 0 | 130 | 1.000 | 1.000 | 0.9156 | 0.9022 |
+| Security | Optimized | 225 | 42 | 0 | 0 | 134 | 1.000 | 1.000 | 0.9333 | 0.9156 |
+| Exposure | Legacy | 84 | 25 | 0 | 11 | 22 | 1.000 | 0.6944 | 0.6667 | 0.6667 |
+| Exposure | Optimized | 84 | 25 | 0 | 11 | 25 | 1.000 | 0.6944 | 0.7024 | 0.7024 |
+
+Pooled across three repetitions, neither analyzer gained false negatives:
+Security remained at 0/42; Exposure remained at 11/36. These are aggregate
+counts, not a claim that every stochastic per-case prediction was identical.
+Exposure's unchanged FN count with three more TNs and no execution failures
+shows no aggregate negative-class regression in this comparison. The
+2026-12-04 one-repetition candidate baselines remain Security 68/75 (0.907)
+and Exposure 19/28 (0.679); they are not the control arm above.
+
+LangSmith evaluation comparisons:
+
+- Security legacy: https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/fb698d7a-1164-4119-a6b5-f932818f6ea2/compare?selectedSessions=39285a5b-ad85-4d5a-aa14-0803ad3cbc2e
+- Security optimized: https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/fb698d7a-1164-4119-a6b5-f932818f6ea2/compare?selectedSessions=5828e593-92cb-4048-b67f-96d912d9620c
+- Exposure legacy: https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/99852d76-ea46-4a01-bdce-874f5e94c8e2/compare?selectedSessions=e2a9c8bf-69a2-4663-a3a5-eaa2c8c358a3
+- Exposure optimized: https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/99852d76-ea46-4a01-bdce-874f5e94c8e2/compare?selectedSessions=5e22b8c7-f1f6-48fc-9e05-e8865782c60f
+
+The former local smoke remains a separate 2-checkpoint run (2/2 full
+contract); it is not used in the controlled comparison. Full baseline and
+optimized results above were completed using the remote datasets now visible
+to the configured LangSmith credentials.
+
+### 24-hour post-deployment comparison plan
+
+Do not deploy automatically. Once deployed, compare a complete 24-hour UTC
+window against the supplied production baseline, separately for
+`guard_security` and `guard_exposure`, with model, provider, price version,
+status filters and telemetry coverage recorded. The user-provided baseline
+is Security 99.4% request / 44.8% token hits / 17.7% net estimated savings;
+Exposure 0% / 0% / -18.1%. These are observations from the prior period, not
+promises about the new period.
+
+For each component report:
+
+- requests, telemetry coverage, request hit rate, and token hit rate (NULL
+  cache telemetry stays outside hit-rate denominators, not a zero hit);
+- provider-reported cache-read and cache-write input tokens;
+- estimated input and total cost savings from the active rate card, separately
+  from provider invoices/billed amounts;
+- cache efficiency by elapsed-time bucket from Ops Center's existing
+  `cache_elapsed_components` / `cache_elapsed_buckets` metrics;
+- cache efficiency by input message-count bucket using
+  `ai_usage_events.usage_details.input_message_count` (added by this change),
+  with prompt-token volume and cache-telemetry coverage shown for each bucket;
+- static system-prefix reuse versus conversation-history reuse only as an
+  explicitly labeled estimate based on provider cached-token counts and a
+  model-compatible tokenizer. If the GPT-6 Luna token boundary cannot be
+  measured reliably, report the split as unavailable rather than infer it.
+
+Compare the 24-hour figures with the baseline table above and the same
+production filters. Keep measured read/write volumes distinct from list-price
+savings estimates; make no savings claim until post-deployment telemetry is
+available.
+
 ## Historical baseline (retired generation, October 2026)
 
 - Analyzer: `LLMGuardAnalyzer`, prompt `v0.5-mvp-taxonomy`,

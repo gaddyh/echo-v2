@@ -779,8 +779,9 @@ async def test_judge_snapshot_provides_exact_context() -> None:
         serialized_input=(
             '{"monitored_child":{"user_id":"child","name":"X","role":"child"},'
             '"chat":{"type":"private","id":"chat"},'
-            '"window":{"timezone":"Asia/Jerusalem"},'
-            '"messages":[{"id":"m1","sender":"other","text":"judged text"}]}'
+            '"timezone":"Asia/Jerusalem",'
+            '"messages":[{"id":"m1","sender":"other","text":"judged text"}],'
+            '"window":{}}'
         ),
         analyzer_output={},
         analyzer_model="m",
@@ -803,7 +804,10 @@ async def test_judge_snapshot_provides_exact_context() -> None:
     metadata = run.extra["metadata"]
     assert metadata["provenance"] == "judge_snapshot"
     assert metadata["snapshot_completeness"] == "exact"
-    assert run.inputs["conversation_snapshot"]["messages"][0]["text"] == "judged text"
+    snapshot = run.inputs["conversation_snapshot"]
+    assert snapshot["messages"][0]["text"] == "judged text"
+    assert snapshot["timezone"] == "Asia/Jerusalem"
+    assert "timezone" not in snapshot["window"]
 
 
 async def test_missing_messages_marked_incomplete_not_fabricated() -> None:

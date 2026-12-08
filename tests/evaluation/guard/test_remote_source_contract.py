@@ -10,6 +10,8 @@ examples.
 
 from __future__ import annotations
 
+import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
@@ -17,15 +19,19 @@ from uuid import uuid4
 import pytest
 from langsmith import schemas
 
+from echo_v2.domain.guard_simple import SimpleConversation, SimpleConversationMessage
 from echo_v2.evals.evaluators import security_evaluator
 from tests.evaluation.guard.eval_support import (
     EvalOptions,
     dataset_version_for_metadata,
+    eval_request_timeout_seconds,
     judge_case_from_example,
     load_examples,
     load_judge_examples,
     load_matcher_examples,
     matcher_examples,
+    override_payload_order,
+    summary_metrics_for,
     upload_results_for,
 )
 
@@ -237,6 +243,84 @@ def test_upload_results_disabled_for_restricted_local_runs() -> None:
     assert upload_results_for(normal_local) is True
     remote = EvalOptions(source="langsmith", include_real=True)
     assert upload_results_for(remote) is True
+
+
+def test_upload_results_can_be_disabled_for_offline_local_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    local = EvalOptions(source="local")
+    monkeypatch.setenv("GUARD_EVAL_UPLOAD_RESULTS", "0")
+    assert upload_results_for(local) is False
+    monkeypatch.setenv("GUARD_EVAL_UPLOAD_RESULTS", "1")
+    assert upload_results_for(local) is True
+
+
+def test_offline_override_cannot_enable_restricted_local_uploads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GUARD_EVAL_UPLOAD_RESULTS", "1")
+    assert upload_results_for(EvalOptions(source="local", include_real=True)) is False
+
+
+def test_eval_request_timeout_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GUARD_EVAL_REQUEST_TIMEOUT_SECONDS", raising=False)
+    assert eval_request_timeout_seconds() == 60
+    monkeypatch.setenv("GUARD_EVAL_REQUEST_TIMEOUT_SECONDS", "30")
+    assert eval_request_timeout_seconds() == 30
+    monkeypatch.setenv("GUARD_EVAL_REQUEST_TIMEOUT_SECONDS", "301")
+    with pytest.raises(ValueError, match="between 1 and 300"):
+        eval_request_timeout_seconds()
+
+
+@pytest.mark.parametrize("guard_type", ["security", "exposure"])
+def test_legacy_payload_order_matches_the_pre_change_shape(
+    monkeypatch: pytest.MonkeyPatch, guard_type: str
+) -> None:
+    from importlib import import_module
+
+    monkeypatch.setenv("GUARD_EVAL_INPUT_ORDER", "legacy")
+    payload_order = override_payload_order(monkeypatch, guard_type)
+    module_name = (
+        "echo_v2.services.guard_simple_analyzer"
+        if guard_type == "security"
+        else "echo_v2.services.guard_exposure_analyzer"
+    )
+    module = import_module(module_name)
+    conversation = SimpleConversation(
+        child_user_id="child",
+        child_name="Shay",
+        chat_id="chat@g.us",
+        chat_type="group",
+        connection_id="connection",
+        timezone="Asia/Jerusalem",
+        window_start=datetime(2026, 12, 8, tzinfo=timezone.utc),
+        window_end=datetime(2026, 12, 8, 1, tzinfo=timezone.utc),
+        monitored_child_role="child",
+        messages=(SimpleConversationMessage("m1", "other", "hello"),),
+    )
+    payload = json.loads(module._build_user_message(conversation))
+
+    assert payload_order == "legacy"
+    assert list(payload)[2] == "window"
+    assert payload["window"]["timezone"] == "Asia/Jerusalem"
+    assert list(payload)[3] == "messages"
+
+
+def test_summary_metrics_are_read_from_offline_evaluation_results() -> None:
+    result = SimpleNamespace(
+        _summary_results={
+            "results": [
+                SimpleNamespace(
+                    key="metrics",
+                    value={"true_positives": 2, "false_negatives": 1},
+                )
+            ]
+        }
+    )
+    assert summary_metrics_for(result) == {
+        "true_positives": 2,
+        "false_negatives": 1,
+    }
 
 
 def test_matcher_examples_gate_real_production_assessments() -> None:
