@@ -108,10 +108,17 @@ for Exposure. Appending a third message preserves 256 / 292 characters
 respectively, through the previous final message and up to the array's `]` →
 `,` transition. These are exact JSON-character counts, not token counts.
 Regression tests cover dynamic windows, appends, participant-role changes,
-edits, enrichment and day rollover. Exact GPT-6 Luna token-prefix counts for
-historic production request pairs are not available: raw prompts are
-intentionally not retained and the public `tiktoken` mapping does not cover
-GPT-6 Luna.
+edits, enrichment and day rollover. The downstream consumer audit found no
+production lookup of `window.timezone`: `_chat_scope` reads only child/chat
+IDs (`guard_judge.py:588-609`), evidence validation reads `messages`
+(`guard_judge.py:570-585`), and the feedback-review path copies the snapshot
+while extracting only window boundaries/counts
+(`guard_parent_feedback_review_payload.py:438-538`). The only nested-timezone
+occurrence was a test's synthetic judge snapshot; it now uses the production
+shape. A regression test confirms that review preserves timezone at the top
+level. Exact GPT-6 Luna token-prefix counts for historic production
+request pairs are not available: raw prompts are intentionally not retained
+and the public `tiktoken` mapping does not cover GPT-6 Luna.
 
 ### Exposure cache eligibility caveat
 

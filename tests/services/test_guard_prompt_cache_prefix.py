@@ -62,6 +62,7 @@ def test_dynamic_window_metadata_follows_the_complete_message_history(
         "messages",
     ]
     assert list(before_payload)[4] == "window"
+    assert before_payload["timezone"] == conversation().timezone
     assert before_payload["messages"] == after_payload["messages"]
     assert common_prefix_length(before, after) > before.index('"window"')
     assert after_payload["window"]["end"] != before_payload["window"]["end"]
