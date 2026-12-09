@@ -148,6 +148,16 @@ class FakeGuardJudgesService:
         self.calls.append(kwargs)
         return self.payload
 
+    async def agreement_matrix(self, **kwargs):
+        self.calls.append({"method": "agreement_matrix", **kwargs})
+        return {
+            "period": kwargs["period"],
+            "matrices": {
+                "security": {"total": 1, "cells": []},
+                "exposure": {"total": 0, "cells": []},
+            },
+        }
+
     async def evaluations(self, **kwargs):
         self.calls.append({"method": "evaluations", **kwargs})
         return {
@@ -292,12 +302,13 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
     assert executable_script != script
     harness = """
     const elements = new Map();
+    const listeners = {};
     globalThis.document = {
       getElementById(id) {
         if (!elements.has(id)) elements.set(id, {value: '', options: []});
         return elements.get(id);
       },
-      addEventListener() {},
+      addEventListener(type, callback) {listeners[type] = callback;},
     };
     globalThis.setInterval = () => 0;
     globalThis.setTimeout = () => 0;
@@ -362,6 +373,22 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
         !detail.includes('2026-11-30T00:00:00Z')) {
       throw new Error('persisted investigation comparison/context did not render');
     }
+    renderJudgeAgreement({matrices: {
+      security: {total: 2, unpaired_uncertain: 1, cells: [
+        {analyzer_decision: 'true', judge_decision: 'true', count: 1, percent: 50},
+        {analyzer_decision: 'true', judge_decision: 'null', count: 1, percent: 50}
+      ]},
+      exposure: {total: 0, cells: []}
+    }});
+    const agreement = elements.get('judge-agreement').innerHTML;
+    if (!agreement.includes('data-agreement-cell') ||
+        !agreement.includes('class="agreement-cell agreement"') ||
+        !agreement.includes('class="agreement-cell disagreement"') ||
+        !agreement.includes('data-judge-decision="null"') ||
+        !agreement.includes('Unpaired uncertain (no explicit correction): 1') ||
+        !agreement.includes('Analyzer ↓ / Judge →')) {
+      throw new Error('agreement matrix cells, null labels, or styling did not render');
+    }
     let requested = '';
     let scrolled = false;
     document.getElementById('judge-evaluation-browser').scrollIntoView = () => {scrolled = true};
@@ -374,6 +401,20 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
       if (!requested.includes('verdict=incorrect') || !scrolled ||
           elements.get('judge-evaluation-browser').hidden) {
         throw new Error('filtered evaluation results did not open or scroll into view');
+      }
+      elements.get('judge-verdict-filter').value = 'incorrect';
+      elements.get('judge-category-filter').value = 'potential_false_negative';
+      listeners.click({target: {closest(selector) {
+        return selector === '[data-agreement-cell]' ? {dataset: {
+          guardType: 'security', analyzerDecision: 'null', judgeDecision: 'false'
+        }} : null;
+      }}});
+      await new Promise(resolve => setImmediate(resolve));
+      if (!requested.includes('analyzer_decision=null') ||
+          !requested.includes('judge_decision=false') ||
+          !requested.includes('verdict=incorrect') ||
+          !requested.includes('failure_category=potential_false_negative')) {
+        throw new Error('agreement cell did not drill into its filtered evaluation examples');
       }
     })().catch(error => {console.error(error); process.exitCode = 1});
     """
@@ -710,6 +751,56 @@ async def test_guard_judges_route_is_admin_only_and_forwards_filters() -> None:
             "failure_category": "potential_false_negative",
         }
     ]
+    assert invalid.status_code == 422
+
+
+async def test_judge_agreement_and_cell_routes_forward_filters_and_preserve_null() -> (
+    None
+):
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    judges = FakeGuardJudgesService()
+    async with _client(
+        FakeOperationsService(), tokens, {"admin"}, FakeOpsSnapshot(), judges=judges
+    ) as client:
+        agreement = await client.get(
+            "/api/debug/guard/admin/judge-agreement",
+            params={
+                "period": "7d",
+                "guard_type": "exposure",
+                "verdict": "incorrect",
+                "failure_category": "evidence_incomplete",
+            },
+            cookies={"wls": admin_session},
+        )
+        cell = await client.get(
+            "/api/debug/guard/admin/judge-evaluations",
+            params={
+                "period": "7d",
+                "guard_type": "security",
+                "analyzer_decision": "null",
+                "judge_decision": "false",
+            },
+            cookies={"wls": admin_session},
+        )
+        invalid = await client.get(
+            "/api/debug/guard/admin/judge-evaluations?analyzer_decision=unknown",
+            cookies={"wls": admin_session},
+        )
+
+    assert agreement.status_code == 200
+    assert agreement.json()["matrices"]["security"]["total"] == 1
+    assert cell.status_code == 200
+    assert judges.calls[-2] == {
+        "method": "agreement_matrix",
+        "period": "7d",
+        "guard_type": "exposure",
+        "verdict": "incorrect",
+        "failure_category": "evidence_incomplete",
+    }
+    assert judges.calls[-1]["analyzer_decision"] == "null"
+    assert judges.calls[-1]["judge_decision"] == "false"
     assert invalid.status_code == 422
 
 

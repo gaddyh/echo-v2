@@ -35,8 +35,10 @@ class _Session:
         sql = str(statement)
         self.queries.append(sql)
         self.params.append(params)
-        if "l.judge_result->>'verdict' AS verdict" in sql:
+        if "SELECT l.id::text AS evaluation_id" in sql:
             key = "evaluation_list"
+        elif "GROUP BY guard_type, analyzer_decision, judge_decision" in sql:
+            key = "agreement_matrix"
         elif "UNION ALL" in sql:
             key = "eligible"
         elif "evaluated_count" in sql:
@@ -269,6 +271,99 @@ async def test_evaluation_list_filters_without_loading_sensitive_snapshots() -> 
     assert params["guard_type"] == "security"
     assert params["verdict"] == "incorrect"
     assert params["potential_category"] == "potential_false_negative"
+
+
+async def test_agreement_matrix_aggregates_all_cells_and_preserves_semantic_null() -> (
+    None
+):
+    service = _service(
+        {
+            "agreement_matrix": [
+                {
+                    "guard_type": "security",
+                    "analyzer_decision": "true",
+                    "judge_decision": "true",
+                    "count": 1,
+                },
+                {
+                    "guard_type": "security",
+                    "analyzer_decision": "true",
+                    "judge_decision": "null",
+                    "count": 1,
+                },
+                {
+                    "guard_type": "security",
+                    "analyzer_decision": "null",
+                    "judge_decision": "false",
+                    "count": 1,
+                },
+                {
+                    "guard_type": "security",
+                    "analyzer_decision": "false",
+                    "judge_decision": None,
+                    "count": 0,
+                    "unpaired_count": 1,
+                },
+            ]
+        }
+    )
+
+    result = await service.agreement_matrix(
+        period="7d",
+        guard_type="security",
+        verdict="incorrect",
+        failure_category="evidence_incomplete",
+        now=datetime(2026, 11, 30, tzinfo=timezone.utc),
+    )
+
+    security = result["matrices"]["security"]
+    assert security["total"] == 3
+    assert security["unpaired_uncertain"] == 1
+    assert len(security["cells"]) == 9
+    by_pair = {
+        (cell["analyzer_decision"], cell["judge_decision"]): cell
+        for cell in security["cells"]
+    }
+    assert by_pair[("true", "true")] == {
+        "analyzer_decision": "true",
+        "judge_decision": "true",
+        "count": 1,
+        "percent": 33.33,
+    }
+    assert by_pair[("true", "null")]["count"] == 1
+    assert by_pair[("null", "false")]["percent"] == 33.33
+    assert by_pair[("false", "null")]["count"] == 0
+    assert result["matrices"]["exposure"]["total"] == 0
+    params = service._session_factory.session.params[0]
+    assert params["require_paired"] is True
+    assert params["guard_type"] == "security"
+    assert params["verdict"] == "incorrect"
+    assert params["failure_category"] == "evidence_incomplete"
+    query = service._session_factory.session.queries[0]
+    assert "j.status = 'completed'" in query
+    assert "WHEN verdict = 'correct' THEN analyzer_decision" in query
+    assert "expected_correction ? 'decision'" in query
+    assert "is_unpaired_uncertain" in query
+
+
+async def test_cell_evaluations_bind_decision_filters_including_null() -> None:
+    service = _service({"evaluation_list": []})
+    await service.evaluations(
+        period="24h",
+        guard_type="security",
+        analyzer_decision="null",
+        judge_decision="false",
+        now=datetime(2026, 11, 30, tzinfo=timezone.utc),
+    )
+
+    params = service._session_factory.session.params[0]
+    query = service._session_factory.session.queries[0]
+    assert params["require_paired"] is True
+    assert params["analyzer_decision"] == "null"
+    assert params["judge_decision"] == "false"
+    assert "l.analyzer_decision = :analyzer_decision" in query
+    assert "l.judge_decision = :judge_decision" in query
+    assert "l.is_paired" in query
 
 
 def test_langsmith_trace_link_is_only_present_with_workspace_and_project_configured() -> (

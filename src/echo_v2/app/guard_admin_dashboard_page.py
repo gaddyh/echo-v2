@@ -130,6 +130,7 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 .judge-category{font:inherit;font-size:.75rem;cursor:pointer;margin:3px;padding:4px 8px}
 .judge-message{border:1px solid #dfe6ec;border-radius:8px;padding:8px;margin:6px 0;white-space:pre-wrap;overflow-wrap:anywhere}
 .judge-message.analyzer-only{border-left:5px solid #2e75b6}.judge-message.judge-only{border-left:5px solid #d38b20;background:#fffaf0}.judge-message.both{border-left:5px solid #6c4bb8;background:#f8f4ff}
+.agreement-matrices{display:flex;gap:18px;flex-wrap:wrap;margin-top:10px}.agreement-matrix{flex:1 1 360px;min-width:0}.agreement-matrix table{width:100%;border-collapse:separate;border-spacing:4px;table-layout:fixed}.agreement-matrix th{font-size:.72rem;color:#5d6b76;text-align:center;padding:4px}.agreement-matrix td{padding:0}.agreement-cell{width:100%;min-height:58px;border:1px solid #dce4e9;border-radius:8px;background:#fff;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#17202a}.agreement-cell strong{font-size:1rem}.agreement-cell span{font-size:.72rem;color:#5d6b76}.agreement-cell.agreement{background:#e8f6ee;border-color:#b8dfc8}.agreement-cell.disagreement{background:#fff4e5;border-color:#f0d3a7}.agreement-cell:hover{filter:brightness(.97);box-shadow:0 0 0 2px #2a78d055}.agreement-cell:focus-visible{outline:2px solid #2a78d0;outline-offset:1px}
 .judge-compare{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px}.judge-diff{border:1px solid #dfe6ec;border-radius:8px;padding:10px}.judge-diff.changed{border-color:#d38b20;background:#fffaf0}.judge-raw{max-height:420px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#f6f8fa;padding:10px;border-radius:8px}.judge-actions{display:flex;gap:8px;flex-wrap:wrap}.judge-actions button,.judge-copy{font:inherit;border:1px solid #cbd5dc;border-radius:8px;padding:6px 10px;background:#fff;cursor:pointer}
 </style></head><body>
 <aside id="drawer" class="drawer" aria-hidden="true"><div class="drawer-head"><h3 id="drawer-title">User detail</h3><button class="btn" id="drawer-close">Close</button></div><div id="drawer-body" class="drawer-body"></div></aside>
@@ -187,7 +188,7 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 <section class="panel" id="guard-judges"><h2>Judges and analysis quality · Guard Judges</h2><p class="muted">Production judge evaluations are independent judge-assessed signals, not analyzer accuracy. Human-confirmed correctness is unavailable here; offline gold evaluation is a separate test metric and is not shown as production quality. Aggregate views never load conversation content. Sensitive snapshots load only after an authorized operator opens an evaluation; those accesses and human validations are audited and retained with the evaluation.</p>
 <div class="toolbar"><label class="tiny" for="judge-period">Time range</label><select id="judge-period"><option value="today">Today (UTC)</option><option value="24h" selected>Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option></select><label class="tiny" for="judge-guard-filter">Guard</label><select id="judge-guard-filter"><option value="">Both guards</option><option value="security">Security</option><option value="exposure">Exposure</option></select><label class="tiny" for="judge-verdict-filter">Verdict</label><select id="judge-verdict-filter"><option value="">Incorrect and uncertain</option><option value="incorrect">Incorrect</option><option value="uncertain">Uncertain</option></select><label class="tiny" for="judge-category-filter">Failure category</label><select id="judge-category-filter"><option value="">All categories</option></select><button id="judge-refresh">Refresh judges</button></div>
 <div id="judge-budget" class="grid"></div><div class="row"><div><h3>Security Judge</h3><div id="judge-security"></div></div><div><h3>Exposure Judge</h3><div id="judge-exposure"></div></div></div>
-<h3 style="margin-top:14px">Verdict trends by day and version</h3><div id="judge-verdict-trends"></div><h3 style="margin-top:14px">Recent disagreements</h3><div id="judge-disagreements"></div><h3 style="margin-top:14px">Waiting For Me Judge</h3><div id="wfm-judge-status"></div><section id="judge-evaluation-browser" class="panel" hidden><div class="panel-head"><h3 id="judge-evaluation-title">Filtered evaluations</h3><button type="button" class="btn" id="judge-evaluation-close">Close</button></div><div id="judge-evaluation-list"></div><button type="button" class="more" id="judge-evaluation-more" hidden>Load more</button></section><section id="judge-investigation" class="panel" hidden><div id="judge-investigation-body"></div></section></section>
+<h3 style="margin-top:14px">Analyzer–Judge Agreement</h3><p class="muted">Persisted analyzer decisions by judge-proposed decisions. Counts and percentages use eligible paired evaluations in the selected range and filters; green marks agreement and amber marks disagreement. This is not ground-truth accuracy. Select any cell to inspect examples.</p><div id="judge-agreement"></div><h3 style="margin-top:14px">Verdict trends by day and version</h3><div id="judge-verdict-trends"></div><h3 style="margin-top:14px">Recent disagreements</h3><div id="judge-disagreements"></div><h3 style="margin-top:14px">Waiting For Me Judge</h3><div id="wfm-judge-status"></div><section id="judge-evaluation-browser" class="panel" hidden><div class="panel-head"><h3 id="judge-evaluation-title">Filtered evaluations</h3><button type="button" class="btn" id="judge-evaluation-close">Close</button></div><div id="judge-evaluation-list"></div><button type="button" class="more" id="judge-evaluation-more" hidden>Load more</button></section><section id="judge-investigation" class="panel" hidden><div id="judge-investigation-body"></div></section></section>
 
 <section class="panel"><h2>Parent notification delivery</h2><p class="muted">"Sent" = provider API acceptance. No device delivery receipts exist anywhere in Echo — do not read it as delivered-to-device.</p><div id="notifications"></div></section>
 
@@ -232,17 +233,43 @@ async function loadSnapshot(){
   if(!r.ok){$('sub').textContent=r.status===401?'Admin access denied':'Snapshot failed ('+r.status+')';return}
   const d=await r.json();render(d);
 }
-async function loadJudges(){
+function judgeFilterParams(){
   const q=new URLSearchParams({period:$('judge-period').value});
   if($('judge-guard-filter').value)q.set('guard_type',$('judge-guard-filter').value);
   if($('judge-verdict-filter').value)q.set('verdict',$('judge-verdict-filter').value);
   if($('judge-category-filter').value)q.set('failure_category',$('judge-category-filter').value);
+  return q;
+}
+async function loadJudges(){
+  const q=judgeFilterParams();
   const r=await fetch('/api/debug/guard/admin/judges?'+q);
-  if(!r.ok){$('judge-security').innerHTML=unavailable('Guard judge reporting');$('judge-exposure').innerHTML='';$('judge-disagreements').innerHTML='';return}
+  if(!r.ok){$('judge-security').innerHTML=unavailable('Guard judge reporting');$('judge-exposure').innerHTML='';$('judge-disagreements').innerHTML='';$('judge-agreement').innerHTML=unavailable('Analyzer–Judge Agreement');return}
   state.judgeSnapshot=await r.json();
   renderJudges(state.judgeSnapshot);
+  await loadJudgeAgreement();
   const analysis=document.querySelector('#ai-analyzers #guard');
   if(analysis)renderGuard(state.guardSnapshot||{},state.aiRuntimeConfig||{},state.notificationsSnapshot||{});
+}
+async function loadJudgeAgreement(){
+  const response=await fetch('/api/debug/guard/admin/judge-agreement?'+judgeFilterParams());
+  if(!response.ok){$('judge-agreement').innerHTML=unavailable('Analyzer–Judge Agreement');return}
+  renderJudgeAgreement(await response.json());
+}
+function renderJudgeAgreement(data){
+  const selected=$('judge-guard-filter').value;
+  const guards=['security','exposure'].filter(name=>!selected||name===selected);
+  const decisions=['true','false','null'];
+  $('judge-agreement').innerHTML=`<div class="agreement-matrices">${guards.map(guard=>{
+    const matrix=data.matrices?.[guard]||{total:0,cells:[]};
+    const counts=new Map((matrix.cells||[]).map(cell=>[cell.analyzer_decision+'|'+cell.judge_decision,cell]));
+    const body=decisions.map(analyzer=>`<tr><th scope="row">${analyzer}</th>${decisions.map(judge=>{
+      const cell=counts.get(analyzer+'|'+judge)||{count:0,percent:null};
+      const percent=cell.percent===null||cell.percent===undefined?'—':Number(cell.percent).toFixed(1)+'%';
+      const agreement=analyzer===judge;
+      return `<td><button type="button" class="agreement-cell ${agreement?'agreement':'disagreement'}" data-agreement-cell data-guard-type="${guard}" data-analyzer-decision="${analyzer}" data-judge-decision="${judge}" aria-label="${esc(guard)}: analyzer ${analyzer}, judge ${judge}, ${num(cell.count)} evaluations, ${percent}"><strong>${num(cell.count)}</strong><span>${percent}</span></button></td>`;
+    }).join('')}</tr>`).join('');
+    return `<div class="agreement-matrix"><h3>${guard==='security'?'Security':'Exposure'} · ${num(matrix.total)} eligible paired evaluations</h3><p class="tiny">Unpaired uncertain (no explicit correction): ${num(matrix.unpaired_uncertain||0)}</p><table><thead><tr><th scope="col">Analyzer ↓ / Judge →</th>${decisions.map(value=>`<th scope="col">${value}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
+  }).join('')}</div>`;
 }
 
 async function loadJudgeEvaluations(filters,append=false){
@@ -261,9 +288,10 @@ async function loadJudgeEvaluations(filters,append=false){
 }
 function renderJudgeEvaluationList(data){
   const filters=state.judgeEvaluationFilters||{};
-  $('judge-evaluation-title').textContent=`${filters.guard_type||'Guard'} evaluations${filters.verdict?' · '+filters.verdict:''}${filters.failure_category?' · '+filters.failure_category:''}${filters.potential_category?' · '+filters.potential_category:''}`;
+  const decisionFilter=filters.analyzer_decision!==undefined||filters.judge_decision!==undefined;
+  $('judge-evaluation-title').textContent=`${filters.guard_type||'Guard'} evaluations${decisionFilter?` · Analyzer ${filters.analyzer_decision} / Judge ${filters.judge_decision}`:''}${filters.verdict?' · '+filters.verdict:''}${filters.failure_category?' · '+filters.failure_category:''}${filters.potential_category?' · '+filters.potential_category:''}`;
   const rows=state.judgeEvaluationItems||[];
-  $('judge-evaluation-list').innerHTML=rows.length?table(['Timestamp','Guard','Assessment','Analyzer decision','Judge verdict','Failure categories','Analyzer / judge model','Status'],rows.map(x=>`<tr class="clickable" data-judge-evaluation-id="${esc(x.evaluation_id)}"><td>${fmt(x.created_at)}</td><td>${esc(x.guard_type)}</td><td class="mono">${esc(x.assessment_id)}</td><td>${esc(x.analyzer_decision||'N/A')}</td><td>${pill(x.verdict)}</td><td>${(x.failure_categories||[]).map(esc).join(', ')||'—'}</td><td class="mono">${esc(x.analyzer_model||'N/A')} / ${esc(x.judge_model||'N/A')}</td><td>${pill(x.status)}</td></tr>`),{tall:true}):'<p class="empty">No persisted judge evaluations match these filters.</p>';
+  $('judge-evaluation-list').innerHTML=rows.length?table(['Timestamp','Guard','Assessment','Analyzer decision','Judge decision','Judge verdict','Failure categories','Analyzer / judge model','Status'],rows.map(x=>`<tr class="clickable" data-judge-evaluation-id="${esc(x.evaluation_id)}"><td>${fmt(x.created_at)}</td><td>${esc(x.guard_type)}</td><td class="mono">${esc(x.assessment_id)}</td><td>${esc(x.analyzer_decision??'N/A')}</td><td>${esc(x.judge_decision??'N/A')}</td><td>${pill(x.verdict)}</td><td>${(x.failure_categories||[]).map(esc).join(', ')||'—'}</td><td class="mono">${esc(x.analyzer_model||'N/A')} / ${esc(x.judge_model||'N/A')}</td><td>${pill(x.status)}</td></tr>`),{tall:true}):'<p class="empty">No persisted judge evaluations match these filters.</p>';
   $('judge-evaluation-more').hidden=!state.judgeEvaluationCursor;
 }
 async function openJudgeInvestigation(evaluationId){
@@ -733,6 +761,10 @@ function renderErrors(d){
 
 // -- interactions ------------------------------------------------------------
 document.addEventListener('click',e=>{
+  const agreementCell=e.target.closest('[data-agreement-cell]');
+  if(agreementCell){
+    loadJudgeEvaluations({guard_type:agreementCell.dataset.guardType,analyzer_decision:agreementCell.dataset.analyzerDecision,judge_decision:agreementCell.dataset.judgeDecision,verdict:$('judge-verdict-filter').value,failure_category:$('judge-category-filter').value});return
+  }
   const judgeFilter=e.target.closest('[data-judge-filter]');
   if(judgeFilter){loadJudgeEvaluations(JSON.parse(decodeURIComponent(judgeFilter.dataset.judgeFilter)));return}
   const moreEvaluations=e.target.closest('#judge-evaluation-more');
