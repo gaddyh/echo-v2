@@ -152,6 +152,31 @@ def build_guard_operations_router(
         )
         return JSONResponse(content=jsonable_encoder(snapshot), headers=_headers())
 
+    @router.get("/api/debug/guard/admin/judge-agreement")
+    async def admin_judge_agreement(
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+        period: str = Query(default="24h"),
+        guard_type: str | None = Query(default=None),
+        verdict: str | None = Query(default=None),
+        failure_category: str | None = Query(default=None, max_length=80),
+    ) -> JSONResponse:
+        await _require_admin(wls)
+        if guard_judges_service is None:
+            raise HTTPException(status_code=503, detail="Guard judges unavailable")
+        if period not in GUARD_JUDGE_PERIODS:
+            raise HTTPException(status_code=422, detail="invalid time range")
+        if guard_type not in (None, "security", "exposure"):
+            raise HTTPException(status_code=422, detail="invalid guard type")
+        if verdict not in (None, "correct", "incorrect", "uncertain"):
+            raise HTTPException(status_code=422, detail="invalid judge verdict")
+        result = await guard_judges_service.agreement_matrix(
+            period=period,
+            guard_type=guard_type,
+            verdict=verdict,
+            failure_category=failure_category,
+        )
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
+
     @router.get("/api/debug/guard/admin/judge-evaluations")
     async def admin_judge_evaluations(
         wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
@@ -160,6 +185,8 @@ def build_guard_operations_router(
         verdict: str | None = Query(default=None),
         failure_category: str | None = Query(default=None, max_length=80),
         potential_category: str | None = Query(default=None),
+        analyzer_decision: str | None = Query(default=None),
+        judge_decision: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=100),
         before_created_at: datetime | None = None,
         before_id: UUID | None = None,
@@ -179,6 +206,10 @@ def build_guard_operations_router(
             "potential_false_positive",
         ):
             raise HTTPException(status_code=422, detail="invalid potential category")
+        if analyzer_decision not in (None, "true", "false", "null"):
+            raise HTTPException(status_code=422, detail="invalid analyzer decision")
+        if judge_decision not in (None, "true", "false", "null"):
+            raise HTTPException(status_code=422, detail="invalid judge decision")
         if (before_created_at is None) != (before_id is None):
             raise HTTPException(status_code=422, detail="invalid evaluation cursor")
         result = await guard_judges_service.evaluations(
@@ -187,6 +218,8 @@ def build_guard_operations_router(
             verdict=verdict,
             failure_category=failure_category,
             potential_category=potential_category,
+            analyzer_decision=analyzer_decision,
+            judge_decision=judge_decision,
             limit=limit,
             before_created_at=before_created_at,
             before_id=str(before_id) if before_id is not None else None,
