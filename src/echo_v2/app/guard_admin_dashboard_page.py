@@ -268,7 +268,7 @@ function renderJudgeAgreement(data){
       const agreement=analyzer===judge;
       return `<td><button type="button" class="agreement-cell ${agreement?'agreement':'disagreement'}" data-agreement-cell data-guard-type="${guard}" data-analyzer-decision="${analyzer}" data-judge-decision="${judge}" aria-label="${esc(guard)}: analyzer ${analyzer}, judge ${judge}, ${num(cell.count)} evaluations, ${percent}"><strong>${num(cell.count)}</strong><span>${percent}</span></button></td>`;
     }).join('')}</tr>`).join('');
-    return `<div class="agreement-matrix"><h3>${guard==='security'?'Security':'Exposure'} · ${num(matrix.total)} eligible paired evaluations</h3><table><thead><tr><th scope="col">Analyzer ↓ / Judge →</th>${decisions.map(value=>`<th scope="col">${value}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
+    return `<div class="agreement-matrix"><h3>${guard==='security'?'Security':'Exposure'} · ${num(matrix.total)} eligible paired evaluations</h3><p class="tiny">Unpaired uncertain (no explicit correction): ${num(matrix.unpaired_uncertain||0)}</p><table><thead><tr><th scope="col">Analyzer ↓ / Judge →</th>${decisions.map(value=>`<th scope="col">${value}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
   }).join('')}</div>`;
 }
 

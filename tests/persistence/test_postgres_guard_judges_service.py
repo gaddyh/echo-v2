@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
+from typing import Any
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import text
 
+from echo_v2.services.guard_judge import ExposureJudgeOutput, SecurityJudgeOutput
 from echo_v2.services.guard_judges_service import (
     GuardJudgeRuntimeConfig,
     GuardJudgesService,
@@ -74,6 +76,39 @@ async def _insert_production_judge_evaluation(session_factory, *, created_at=Non
     return evaluation_id, assessment_id, child_id, reviewer_id
 
 
+def _valid_judge_result(
+    verdict: str,
+    *,
+    correction_decision: bool | None = None,
+    has_correction: bool = True,
+    guard_type: str = "security",
+) -> dict[str, Any]:
+    result = {
+        "verdict": verdict,
+        "score": {"correct": 1.0, "incorrect": 0.0, "uncertain": 0.5}[verdict],
+        "failure_categories": ["potential_false_negative"]
+        if verdict == "incorrect"
+        else [],
+        "explanation": "Persisted test evaluation.",
+        "expected_correction": (
+            {
+                "decision": correction_decision,
+                "category": None,
+                "child_role": None,
+                "evidence_message_ids": [],
+            }
+            if has_correction and verdict != "correct"
+            else None
+        ),
+        "evidence_message_ids": [],
+    }
+    output_type = (
+        SecurityJudgeOutput if guard_type == "security" else ExposureJudgeOutput
+    )
+    validated = output_type.model_validate(result).model_dump(mode="json")
+    return {"guard_type": guard_type, **validated}
+
+
 async def _insert_paired_evaluation(
     session_factory,
     *,
@@ -81,7 +116,7 @@ async def _insert_paired_evaluation(
     connection_id: str,
     guard_type: str,
     analyzer_decision: bool | None,
-    judge_result: dict | None,
+    judge_result: dict[str, Any] | None,
     created_at: datetime,
     status: str = "completed",
     assessment_id: str | None = None,
@@ -204,10 +239,7 @@ async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_p
         connection_id=connection_id,
         guard_type="security",
         analyzer_decision=True,
-        judge_result={
-            "verdict": "incorrect",
-            "expected_correction": {"decision": False},
-        },
+        judge_result=_valid_judge_result("incorrect", correction_decision=False),
         created_at=now - timedelta(hours=2),
         assessment_id=duplicate_assessment,
         judge_prompt_version="judge-v0",
@@ -218,7 +250,7 @@ async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_p
         connection_id=connection_id,
         guard_type="security",
         analyzer_decision=True,
-        judge_result={"verdict": "correct", "expected_correction": {"decision": True}},
+        judge_result=_valid_judge_result("correct"),
         created_at=now - timedelta(hours=1),
         assessment_id=duplicate_assessment,
     )
@@ -228,10 +260,7 @@ async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_p
         connection_id=connection_id,
         guard_type="security",
         analyzer_decision=True,
-        judge_result={
-            "verdict": "incorrect",
-            "expected_correction": {"decision": None},
-        },
+        judge_result=_valid_judge_result("incorrect", correction_decision=None),
         created_at=now - timedelta(minutes=50),
     )
     await _insert_paired_evaluation(
@@ -240,10 +269,7 @@ async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_p
         connection_id=connection_id,
         guard_type="security",
         analyzer_decision=None,
-        judge_result={
-            "verdict": "uncertain",
-            "expected_correction": {"decision": False},
-        },
+        judge_result=_valid_judge_result("uncertain", correction_decision=False),
         created_at=now - timedelta(minutes=40),
     )
     await _insert_paired_evaluation(
@@ -252,10 +278,7 @@ async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_p
         connection_id=connection_id,
         guard_type="security",
         analyzer_decision=False,
-        judge_result={
-            "verdict": "incorrect",
-            "expected_correction": {"decision": True},
-        },
+        judge_result=_valid_judge_result("incorrect", correction_decision=True),
         created_at=now - timedelta(minutes=30),
         status="failed",
     )
@@ -265,8 +288,26 @@ async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_p
         connection_id=connection_id,
         guard_type="security",
         analyzer_decision=False,
-        judge_result={"verdict": "correct", "expected_correction": {}},
+        judge_result=_valid_judge_result("uncertain", has_correction=False),
         created_at=now - timedelta(minutes=20),
+    )
+    false_correct_id = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="security",
+        analyzer_decision=False,
+        judge_result=_valid_judge_result("correct"),
+        created_at=now - timedelta(minutes=15),
+    )
+    null_correct_id = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="security",
+        analyzer_decision=None,
+        judge_result=_valid_judge_result("correct"),
+        created_at=now - timedelta(minutes=12),
     )
     exposure_id = await _insert_paired_evaluation(
         session_factory,
@@ -274,7 +315,7 @@ async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_p
         connection_id=connection_id,
         guard_type="exposure",
         analyzer_decision=False,
-        judge_result={"verdict": "correct", "expected_correction": {"decision": False}},
+        judge_result=_valid_judge_result("correct", guard_type="exposure"),
         created_at=now - timedelta(minutes=10),
     )
     service = GuardJudgesService(
@@ -285,7 +326,8 @@ async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_p
     )
 
     matrix = await service.agreement_matrix(period="24h", now=now)
-    assert matrix["matrices"]["security"]["total"] == 3
+    assert matrix["matrices"]["security"]["total"] == 5
+    assert matrix["matrices"]["security"]["unpaired_uncertain"] == 1
     assert matrix["matrices"]["exposure"]["total"] == 1
     assert len(matrix["matrices"]["security"]["cells"]) == 9
     security_cells = {
@@ -293,6 +335,8 @@ async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_p
         for cell in matrix["matrices"]["security"]["cells"]
     }
     assert security_cells[("true", "true")] == 1
+    assert security_cells[("false", "false")] == 1
+    assert security_cells[("null", "null")] == 1
     assert security_cells[("true", "null")] == 1
     assert security_cells[("null", "false")] == 1
     assert sum(security_cells.values()) == matrix["matrices"]["security"]["total"]
@@ -305,6 +349,26 @@ async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_p
         now=now,
     )
     assert [item["evaluation_id"] for item in examples["items"]] == [latest_id]
+    false_correct = await service.evaluations(
+        period="24h",
+        guard_type="security",
+        analyzer_decision="false",
+        judge_decision="false",
+        now=now,
+    )
+    assert [item["evaluation_id"] for item in false_correct["items"]] == [
+        false_correct_id
+    ]
+    null_correct = await service.evaluations(
+        period="24h",
+        guard_type="security",
+        analyzer_decision="null",
+        judge_decision="null",
+        now=now,
+    )
+    assert [item["evaluation_id"] for item in null_correct["items"]] == [
+        null_correct_id
+    ]
     null_examples = await service.evaluations(
         period="24h",
         guard_type="security",
@@ -313,6 +377,14 @@ async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_p
         now=now,
     )
     assert null_examples["items"][0]["judge_decision"] == "null"
+    unpaired_examples = await service.evaluations(
+        period="24h",
+        guard_type="security",
+        analyzer_decision="false",
+        judge_decision="null",
+        now=now,
+    )
+    assert unpaired_examples["items"] == []
     exposure_examples = await service.evaluations(
         period="24h",
         guard_type="exposure",

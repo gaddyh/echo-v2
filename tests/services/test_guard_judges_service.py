@@ -297,6 +297,13 @@ async def test_agreement_matrix_aggregates_all_cells_and_preserves_semantic_null
                     "judge_decision": "false",
                     "count": 1,
                 },
+                {
+                    "guard_type": "security",
+                    "analyzer_decision": "false",
+                    "judge_decision": None,
+                    "count": 0,
+                    "unpaired_count": 1,
+                },
             ]
         }
     )
@@ -311,6 +318,7 @@ async def test_agreement_matrix_aggregates_all_cells_and_preserves_semantic_null
 
     security = result["matrices"]["security"]
     assert security["total"] == 3
+    assert security["unpaired_uncertain"] == 1
     assert len(security["cells"]) == 9
     by_pair = {
         (cell["analyzer_decision"], cell["judge_decision"]): cell
@@ -333,7 +341,9 @@ async def test_agreement_matrix_aggregates_all_cells_and_preserves_semantic_null
     assert params["failure_category"] == "evidence_incomplete"
     query = service._session_factory.session.queries[0]
     assert "j.status = 'completed'" in query
-    assert "(j.judge_result->'expected_correction') ? 'decision'" in query
+    assert "WHEN verdict = 'correct' THEN analyzer_decision" in query
+    assert "expected_correction ? 'decision'" in query
+    assert "is_unpaired_uncertain" in query
 
 
 async def test_cell_evaluations_bind_decision_filters_including_null() -> None:
@@ -353,6 +363,7 @@ async def test_cell_evaluations_bind_decision_filters_including_null() -> None:
     assert params["judge_decision"] == "false"
     assert "l.analyzer_decision = :analyzer_decision" in query
     assert "l.judge_decision = :judge_decision" in query
+    assert "l.is_paired" in query
 
 
 def test_langsmith_trace_link_is_only_present_with_workspace_and_project_configured() -> (

@@ -374,7 +374,7 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
       throw new Error('persisted investigation comparison/context did not render');
     }
     renderJudgeAgreement({matrices: {
-      security: {total: 2, cells: [
+      security: {total: 2, unpaired_uncertain: 1, cells: [
         {analyzer_decision: 'true', judge_decision: 'true', count: 1, percent: 50},
         {analyzer_decision: 'true', judge_decision: 'null', count: 1, percent: 50}
       ]},
@@ -385,6 +385,7 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
         !agreement.includes('class="agreement-cell agreement"') ||
         !agreement.includes('class="agreement-cell disagreement"') ||
         !agreement.includes('data-judge-decision="null"') ||
+        !agreement.includes('Unpaired uncertain (no explicit correction): 1') ||
         !agreement.includes('Analyzer ↓ / Judge →')) {
       throw new Error('agreement matrix cells, null labels, or styling did not render');
     }

@@ -19,23 +19,20 @@ from echo_v2.persistence.orm import (
 GUARD_JUDGE_PERIODS = {"today", "24h", "7d", "30d"}
 _DECISIONS = ("true", "false", "null")
 _PAIRED_EVALUATIONS_CTE = """
-WITH latest AS (
+WITH candidates AS (
     SELECT DISTINCT ON (j.guard_type, j.assessment_id)
         j.id, j.assessment_id, j.guard_type, j.created_at, j.updated_at,
         j.status, j.analyzer_model, j.analyzer_prompt_version,
         j.analyzer_version, j.judge_model, j.judge_result,
+        j.judge_result->>'verdict' AS verdict,
+        j.judge_result->'expected_correction' AS expected_correction,
+        (a.id IS NOT NULL OR e.id IS NOT NULL) AS has_assessment,
         CASE WHEN j.guard_type = 'security' THEN
             CASE a.parent_should_know WHEN true THEN 'true'
                 WHEN false THEN 'false' ELSE 'null' END
             ELSE CASE e.significant_exposure WHEN true THEN 'true'
                 WHEN false THEN 'false' ELSE 'null' END
-        END AS analyzer_decision,
-        CASE WHEN jsonb_typeof(
-            j.judge_result->'expected_correction'->'decision'
-        ) = 'boolean' THEN
-            j.judge_result->'expected_correction'->>'decision'
-            ELSE 'null'
-        END AS judge_decision
+        END AS analyzer_decision
     FROM guard_judge_evaluations AS j
     LEFT JOIN guard_simple_assessments AS a
         ON j.guard_type = 'security' AND j.assessment_id = a.id
@@ -44,13 +41,28 @@ WITH latest AS (
     WHERE j.created_at >= CASE j.guard_type
         WHEN 'security' THEN :security_since ELSE :exposure_since END
       AND j.judge_result IS NOT NULL
-      AND (NOT :require_paired OR (
-          j.status = 'completed'
-          AND (j.judge_result->'expected_correction') ? 'decision'
-          AND (a.id IS NOT NULL OR e.id IS NOT NULL)
-      ))
+      AND (NOT :require_paired OR j.status = 'completed')
     ORDER BY j.guard_type, j.assessment_id, j.created_at DESC,
              j.updated_at DESC, j.id DESC
+), latest AS (
+    SELECT candidates.*,
+        CASE WHEN verdict = 'correct' THEN analyzer_decision
+             WHEN expected_correction ? 'decision' THEN
+                 CASE WHEN jsonb_typeof(expected_correction->'decision') = 'boolean'
+                      THEN expected_correction->>'decision' ELSE 'null' END
+             ELSE NULL
+        END AS judge_decision,
+        has_assessment AND (
+            verdict = 'correct' OR
+            (verdict IN ('incorrect', 'uncertain') AND
+             expected_correction ? 'decision')
+        ) AS is_paired,
+        has_assessment AND verdict = 'uncertain' AND (
+            expected_correction IS NULL OR
+            jsonb_typeof(expected_correction) = 'null' OR
+            NOT (expected_correction ? 'decision')
+        ) AS is_unpaired_uncertain
+    FROM candidates
 )
 """
 
@@ -333,9 +345,11 @@ class GuardJudgesService:
                 _PAIRED_EVALUATIONS_CTE
                 + """
                 SELECT guard_type, analyzer_decision, judge_decision,
-                       count(*) AS count
+                       count(*) FILTER (WHERE is_paired) AS count,
+                       count(*) FILTER (WHERE is_unpaired_uncertain) AS unpaired_count
                 FROM latest
-                WHERE (CAST(:guard_type AS text) IS NULL OR guard_type = :guard_type)
+                WHERE (is_paired OR is_unpaired_uncertain)
+                  AND (CAST(:guard_type AS text) IS NULL OR guard_type = :guard_type)
                   AND (CAST(:verdict AS text) IS NULL OR
                        judge_result->>'verdict' = :verdict)
                   AND (CAST(:failure_category AS text) IS NULL OR
@@ -353,8 +367,14 @@ class GuardJudgesService:
                 if row["guard_type"] == name
             }
             total = sum(counts.values())
+            unpaired_uncertain = sum(
+                int(row.get("unpaired_count") or 0)
+                for row in rows
+                if row["guard_type"] == name
+            )
             matrices[name] = {
                 "total": total,
+                "unpaired_uncertain": unpaired_uncertain,
                 "cells": [
                     {
                         "analyzer_decision": analyzer,
@@ -420,6 +440,7 @@ class GuardJudgesService:
                        l.analyzer_decision = :analyzer_decision)
                   AND (CAST(:judge_decision AS text) IS NULL OR
                        l.judge_decision = :judge_decision)
+                  AND (NOT :require_paired OR l.is_paired)
                   AND (CAST(:before_created_at AS timestamptz) IS NULL OR
                        (l.created_at, l.id) <
                        (:before_created_at, CAST(:before_id AS uuid)))
