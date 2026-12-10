@@ -29,7 +29,7 @@ from echo_v2.evals.experiment_metadata import (
     git_dirty,
     prompt_hash,
 )
-from tests.evaluation.guard.eval_support import load_gold
+from tests.evaluation.guard.eval_support import dump_results_json, load_gold
 
 
 def _case(
@@ -413,3 +413,130 @@ def test_collect_experiment_metadata_records_all_fields() -> None:
     assert isinstance(metadata["git_dirty"], bool)
     assert metadata["evaluation_contract_version"]
     assert metadata["custom"] == "value"
+
+
+class _FakeResults:
+    """Minimal async-iterable experiment-results stand-in."""
+
+    def __init__(self, rows: list[dict[str, object]]) -> None:
+        self._rows = rows
+
+    def __aiter__(self) -> _FakeResults:
+        return self
+
+    async def __anext__(self) -> dict[str, object]:
+        if not self._rows:
+            raise StopAsyncIteration
+        return self._rows.pop(0)
+
+
+def _result_row(
+    *,
+    case_id: str,
+    decision: object,
+    summary: str = "conversation-derived text",
+) -> dict[str, object]:
+    return {
+        "example": {
+            "metadata": {
+                "example_key": f"security:{case_id}:m1",
+                "case_id": case_id,
+                "checkpoint_id": "m1",
+                "origin": "synthetic",
+            },
+            "outputs": {"expected_parent_should_know": [decision]},
+        },
+        "run": {
+            "outputs": {
+                "parent_should_know": decision,
+                "evidence_message_ids": ["m1"],
+                "summary": summary,
+                "reason": summary,
+                "error": None,
+            }
+        },
+        "evaluation_results": {"results": [{"key": "full_contract", "score": 1}]},
+    }
+
+
+@pytest.mark.asyncio
+async def test_dump_results_json_records_rows_without_free_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "results.json"
+    monkeypatch.setenv("GUARD_EVAL_RESULTS_JSON", str(target))
+    results = _FakeResults(
+        [_result_row(case_id="case_a", decision=True, summary="name quotes")]
+    )
+
+    await dump_results_json(results, component="security")
+
+    payload = json.loads(target.read_text(encoding="utf-8"))
+    row = payload["security"][0]
+    assert row["case_id"] == "case_a"
+    assert row["checkpoint_id"] == "m1"
+    assert row["origin"] == "synthetic"
+    assert row["gold"] == {"expected_parent_should_know": [True]}
+    assert row["output"]["parent_should_know"] is True
+    assert row["output"]["evidence_message_ids"] == ["m1"]
+    assert "summary" not in row["output"]
+    assert "reason" not in row["output"]
+    assert "summary" not in str(row)
+    assert row["scores"] == {"full_contract": 1}
+
+
+@pytest.mark.asyncio
+async def test_dump_results_json_replaces_component_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "results.json"
+    monkeypatch.setenv("GUARD_EVAL_RESULTS_JSON", str(target))
+    await dump_results_json(
+        _FakeResults([_result_row(case_id="case_a", decision=True)]),
+        component="security",
+    )
+    await dump_results_json(
+        _FakeResults([_result_row(case_id="case_b", decision=False)]),
+        component="exposure",
+    )
+
+    payload = json.loads(target.read_text(encoding="utf-8"))
+    assert [row["case_id"] for row in payload["security"]] == ["case_a"]
+    assert [row["case_id"] for row in payload["exposure"]] == ["case_b"]
+
+    await dump_results_json(
+        _FakeResults([_result_row(case_id="case_c", decision=False)]),
+        component="security",
+    )
+    payload = json.loads(target.read_text(encoding="utf-8"))
+    assert [row["case_id"] for row in payload["security"]] == ["case_c"]
+    assert [row["case_id"] for row in payload["exposure"]] == ["case_b"]
+
+
+@pytest.mark.asyncio
+async def test_dump_results_json_is_noop_without_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GUARD_EVAL_RESULTS_JSON", raising=False)
+    results = _FakeResults([_result_row(case_id="case_a", decision=True)])
+
+    await dump_results_json(results, component="security")
+
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_dump_results_json_survives_corrupt_existing_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "results.json"
+    target.write_text("not json", encoding="utf-8")
+    monkeypatch.setenv("GUARD_EVAL_RESULTS_JSON", str(target))
+
+    await dump_results_json(
+        _FakeResults([_result_row(case_id="case_a", decision=True)]),
+        component="security",
+    )
+
+    payload = json.loads(target.read_text(encoding="utf-8"))
+    assert [row["case_id"] for row in payload["security"]] == ["case_a"]

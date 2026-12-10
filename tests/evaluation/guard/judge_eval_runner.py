@@ -28,6 +28,7 @@ from tests.evaluation.guard.eval_support import (
     assert_full_contract,
     build_judge,
     dataset_version_for_metadata,
+    dump_results_json,
     full_contract_rate,
     judge_case_from_example,
     judge_settings,
@@ -147,6 +148,7 @@ async def run_judge_evaluation(guard_type: str) -> None:
         print(f"experiment: {results.url or results.experiment_name}")
     else:
         print(f"local evaluation: {results.experiment_name}")
+    await dump_results_json(results, component=f"{guard_type}_judge")
     rate = await full_contract_rate(results)
     print(f"full_contract pass rate: {rate}")
     metrics = summary_metrics_for(results, key="judge_metrics")
