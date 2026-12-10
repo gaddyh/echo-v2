@@ -21,6 +21,7 @@ _MATRIX_DECISIONS = ("true", "false")
 _BINARY_ANALYZER_VERSION = "2026-12-10.1"
 _EXCLUSION_REASONS = (
     "execution_failure",
+    "judgment_skipped",
     "judgment_pending",
     "judgment_not_completed",
     "missing_assessment",
@@ -30,6 +31,7 @@ _EXCLUSION_REASONS = (
     "judge_uncertain_no_correction",
     "judge_incorrect_no_correction",
 )
+_POPULATION_BASIS = "latest_judge_evaluation_per_assessment"
 _PAIRED_EVALUATIONS_CTE = """
 WITH candidates AS (
     SELECT DISTINCT ON (j.guard_type, j.assessment_id)
@@ -62,8 +64,6 @@ WITH candidates AS (
         ON j.guard_type = 'exposure' AND j.assessment_id = e.id
     WHERE j.created_at >= CASE j.guard_type
         WHEN 'security' THEN :security_since ELSE :exposure_since END
-      AND (NOT :require_judgment OR j.judge_result IS NOT NULL)
-      AND (NOT :require_paired OR j.status = 'completed')
     ORDER BY j.guard_type, j.assessment_id, j.created_at DESC,
              j.updated_at DESC, j.id DESC
 ), classified AS (
@@ -80,7 +80,8 @@ WITH candidates AS (
               OR analyzer_identity_unverified
               OR binary_analyzer_contract
             THEN 'operational'
-            WHEN guard_type = 'exposure'
+            WHEN (guard_type = 'exposure'
+                  AND jsonb_typeof(analyzer_diagnostics) = 'object')
               OR (analyzer_diagnostics->>'semantic_uncertainty') = 'true'
             THEN 'semantic'
             ELSE 'unclassified'
@@ -111,6 +112,7 @@ WITH candidates AS (
         CASE
             WHEN judge_result IS NULL AND status = 'failed'
                 THEN 'execution_failure'
+            WHEN status = 'skipped' THEN 'judgment_skipped'
             WHEN judge_result IS NULL THEN 'judgment_pending'
             WHEN status <> 'completed' THEN 'judgment_not_completed'
             WHEN NOT has_assessment THEN 'missing_assessment'
@@ -397,8 +399,6 @@ class GuardJudgesService:
                 since,
                 now - timedelta(days=self._config["exposure"].snapshot_retention_days),
             ),
-            "require_judgment": False,
-            "require_paired": False,
             "binary_analyzer_version": _BINARY_ANALYZER_VERSION,
             "guard_type": guard_type,
             "verdict": verdict,
@@ -448,6 +448,7 @@ class GuardJudgesService:
                     excluded[reason] = excluded.get(reason, 0) + int(row["count"])
             matrices[name] = {
                 "population": population,
+                "population_basis": _POPULATION_BASIS,
                 "total": total,
                 "reconciled_semantic_null": reconciled_semantic_null,
                 "cells": [
@@ -510,7 +511,9 @@ class GuardJudgesService:
                        l.reconciled_analyzer_decision AS analyzer_decision,
                        l.judge_decision, l.analyzer_null_kind
                 FROM latest AS l
-                WHERE (CAST(:guard_type AS text) IS NULL OR l.guard_type = :guard_type)
+                WHERE l.judge_result IS NOT NULL
+                  AND (NOT :require_paired OR l.status = 'completed')
+                  AND (CAST(:guard_type AS text) IS NULL OR l.guard_type = :guard_type)
                   AND (CAST(:verdict AS text) IS NULL OR
                        l.judge_result->>'verdict' = :verdict)
                   AND (CAST(:failure_category AS text) IS NULL OR
@@ -531,7 +534,6 @@ class GuardJudgesService:
                 {
                     "security_since": security_since,
                     "exposure_since": exposure_since,
-                    "require_judgment": True,
                     "require_paired": (
                         analyzer_decision is not None or judge_decision is not None
                     ),

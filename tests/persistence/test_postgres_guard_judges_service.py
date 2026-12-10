@@ -498,6 +498,7 @@ async def test_postgres_agreement_matrix_is_binary_and_reconciles_population(
     matrix = await service.agreement_matrix(period="24h", now=now)
     security = matrix["matrices"]["security"]
     assert security["population"] == 15
+    assert security["population_basis"] == "latest_judge_evaluation_per_assessment"
     assert security["total"] == 5
     assert security["reconciled_semantic_null"] == 2
     security_cells = {
@@ -603,6 +604,169 @@ async def test_postgres_agreement_matrix_is_binary_and_reconciles_population(
         {"reason": "judge_incorrect_no_correction", "count": 1},
     ]
     assert filtered["matrices"]["exposure"]["population"] == 0
+
+
+async def test_postgres_agreement_matrix_selects_latest_evaluation_before_eligibility(
+    session_factory, clean_db
+) -> None:
+    child_id = str(uuid4())
+    connection_id = str(uuid4())
+    now = datetime.now(timezone.utc)
+    async with session_factory() as session:
+        await session.execute(
+            text("INSERT INTO users (id, phone_number) VALUES (:id, '+10000000002')"),
+            {"id": child_id},
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO whatsapp_connections (
+                    id, user_id, provider, provider_connection_id, credentials,
+                    webhook_token_hash, connection_status
+                ) VALUES (:id, :user, 'waha', 'latest-eval-test', 'x', 'y', 'connected')
+                """
+            ),
+            {"id": connection_id, "user": child_id},
+        )
+        await session.commit()
+
+    superseded_true = str(uuid4())
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="security",
+        analyzer_decision=True,
+        judge_result=_valid_judge_result("correct"),
+        created_at=now - timedelta(hours=3),
+        assessment_id=superseded_true,
+        judge_prompt_version="judge-v0",
+    )
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="security",
+        analyzer_decision=True,
+        judge_result=None,
+        created_at=now - timedelta(hours=1),
+        assessment_id=superseded_true,
+        status="failed",
+    )
+    superseded_false = str(uuid4())
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="security",
+        analyzer_decision=False,
+        judge_result=_valid_judge_result("correct"),
+        created_at=now - timedelta(hours=3),
+        assessment_id=superseded_false,
+        judge_prompt_version="judge-v0",
+    )
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="security",
+        analyzer_decision=False,
+        judge_result=None,
+        created_at=now - timedelta(hours=1),
+        assessment_id=superseded_false,
+        status="pending",
+    )
+    skipped_assessment = str(uuid4())
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="security",
+        analyzer_decision=True,
+        judge_result=_valid_judge_result("correct"),
+        created_at=now - timedelta(hours=3),
+        assessment_id=skipped_assessment,
+        judge_prompt_version="judge-v0",
+    )
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="security",
+        analyzer_decision=True,
+        judge_result=None,
+        created_at=now - timedelta(minutes=30),
+        assessment_id=skipped_assessment,
+        status="skipped",
+    )
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="exposure",
+        analyzer_decision=None,
+        judge_result=_valid_judge_result("correct", guard_type="exposure"),
+        created_at=now - timedelta(minutes=25),
+        analyzer_prompt_version="exposure-shadow-v2-hebrew-summary",
+        analyzer_version="2026-10-21.1",
+    )
+    service = GuardJudgesService(
+        session_factory=session_factory,
+        security=_runtime(enabled=True),
+        exposure=_runtime(enabled=True),
+        daily_cost_limit_usd=10,
+    )
+
+    matrix = await service.agreement_matrix(period="24h", now=now)
+    security = matrix["matrices"]["security"]
+    assert security["population_basis"] == "latest_judge_evaluation_per_assessment"
+    assert security["population"] == 3
+    assert security["total"] == 0
+    assert security["reconciled_semantic_null"] == 0
+    security_cells = {
+        (cell["analyzer_decision"], cell["judge_decision"]): cell["count"]
+        for cell in security["cells"]
+    }
+    assert security_cells[("true", "true")] == 0
+    assert security_cells[("false", "false")] == 0
+    assert security["excluded"] == [
+        {"reason": "execution_failure", "count": 1},
+        {"reason": "judgment_skipped", "count": 1},
+        {"reason": "judgment_pending", "count": 1},
+    ]
+    assert (
+        security["total"] + sum(entry["count"] for entry in security["excluded"])
+        == security["population"]
+    )
+    exposure = matrix["matrices"]["exposure"]
+    assert exposure["population"] == 1
+    assert exposure["total"] == 0
+    assert exposure["reconciled_semantic_null"] == 0
+    assert exposure["excluded"] == [
+        {"reason": "analyzer_unclassified_null", "count": 1}
+    ]
+    assert (
+        exposure["total"] + sum(entry["count"] for entry in exposure["excluded"])
+        == exposure["population"]
+    )
+
+    for analyzer, judge in (("true", "true"), ("false", "false")):
+        drill_through = await service.evaluations(
+            period="24h",
+            guard_type="security",
+            analyzer_decision=analyzer,
+            judge_decision=judge,
+            now=now,
+        )
+        assert drill_through["items"] == []
+    exposure_null = await service.evaluations(
+        period="24h",
+        guard_type="exposure",
+        analyzer_decision="null",
+        now=now,
+    )
+    assert len(exposure_null["items"]) == 1
+    assert exposure_null["items"][0]["analyzer_null_kind"] == "unclassified"
 
 
 async def test_postgres_investigation_returns_exact_snapshot_and_audits_access(

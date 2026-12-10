@@ -353,6 +353,14 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                     "guard_type": "security",
                     "analyzer_decision": None,
                     "judge_decision": None,
+                    "exclusion_reason": "judgment_skipped",
+                    "semantic_count": 0,
+                    "count": 1,
+                },
+                {
+                    "guard_type": "security",
+                    "analyzer_decision": None,
+                    "judge_decision": None,
                     "exclusion_reason": "judgment_pending",
                     "semantic_count": 0,
                     "count": 2,
@@ -386,7 +394,8 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
     )
 
     security = result["matrices"]["security"]
-    assert security["population"] == 22
+    assert security["population"] == 23
+    assert security["population_basis"] == "latest_judge_evaluation_per_assessment"
     assert security["total"] == 6
     assert security["reconciled_semantic_null"] == 1
     assert len(security["cells"]) == 4
@@ -409,6 +418,7 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
     assert by_pair[("true", "false")]["percent"] == 0.0
     assert security["excluded"] == [
         {"reason": "execution_failure", "count": 1},
+        {"reason": "judgment_skipped", "count": 1},
         {"reason": "judgment_pending", "count": 2},
         {"reason": "judgment_not_completed", "count": 1},
         {"reason": "missing_assessment", "count": 1},
@@ -424,18 +434,20 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
     )
     exposure = result["matrices"]["exposure"]
     assert exposure["population"] == 0
+    assert exposure["population_basis"] == "latest_judge_evaluation_per_assessment"
     assert exposure["total"] == 0
     assert exposure["cells"][0]["count"] == 0
     assert exposure["excluded"] == []
     params = service._session_factory.session.params[0]
-    assert params["require_judgment"] is False
-    assert params["require_paired"] is False
+    assert "require_judgment" not in params
+    assert "require_paired" not in params
     assert params["binary_analyzer_version"] == "2026-12-10.1"
     assert params["guard_type"] == "security"
     assert params["verdict"] == "incorrect"
     assert params["failure_category"] == "evidence_incomplete"
     query = service._session_factory.session.queries[0]
-    assert "NOT :require_judgment OR j.judge_result IS NOT NULL" in query
+    assert "j.judge_result IS NOT NULL" not in query
+    assert "j.status = 'completed'" not in query
     assert "analyzer_null_kind" in query
     assert "semantic_uncertainty" in query
     assert "exclusion_reason" in query
@@ -455,11 +467,13 @@ async def test_cell_evaluations_bind_decision_filters_including_null() -> None:
 
     params = service._session_factory.session.params[0]
     query = service._session_factory.session.queries[0]
-    assert params["require_judgment"] is True
+    assert "require_judgment" not in params
     assert params["require_paired"] is True
     assert params["binary_analyzer_version"] == "2026-12-10.1"
     assert params["analyzer_decision"] == "null"
     assert params["judge_decision"] == "false"
+    assert "l.judge_result IS NOT NULL" in query
+    assert "(NOT :require_paired OR l.status = 'completed')" in query
     assert "l.reconciled_analyzer_decision = :analyzer_decision" in query
     assert "l.judge_decision = :judge_decision" in query
     assert "l.is_paired" in query

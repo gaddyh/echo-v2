@@ -269,7 +269,7 @@ function renderJudgeAgreement(data){
       return `<td><button type="button" class="agreement-cell ${agreement?'agreement':'disagreement'}" data-agreement-cell data-guard-type="${guard}" data-analyzer-decision="${analyzer}" data-judge-decision="${judge}" aria-label="${esc(guard)}: analyzer ${analyzer}, judge ${judge}, ${num(cell.count)} evaluations, ${percent}"><strong>${num(cell.count)}</strong><span>${percent}</span></button></td>`;
     }).join('')}</tr>`).join('');
     const excluded=(matrix.excluded||[]).map(entry=>`${num(entry.count)} ${entry.reason}`).join(', ')||'none';
-    return `<div class="agreement-matrix"><h3>${guard==='security'?'Security':'Exposure'} · ${num(matrix.total)} paired binary evaluations of ${num(matrix.population)} in population</h3><p class="tiny">Historical semantic-null decisions counted as false (reporting layer only): ${num(matrix.reconciled_semantic_null||0)}</p><p class="tiny">Excluded, never counted as false: ${excluded}</p><table><thead><tr><th scope="col">Analyzer ↓ / Judge →</th>${decisions.map(value=>`<th scope="col">${value}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
+    return `<div class="agreement-matrix"><h3>${guard==='security'?'Security':'Exposure'} · ${num(matrix.total)} paired binary evaluations · population: ${num(matrix.population)} latest judge evaluations</h3><p class="tiny">Historical semantic-null decisions counted as false (reporting layer only): ${num(matrix.reconciled_semantic_null||0)}</p><p class="tiny">Excluded, never counted as false: ${excluded}</p><table><thead><tr><th scope="col">Analyzer ↓ / Judge →</th>${decisions.map(value=>`<th scope="col">${value}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
   }).join('')}</div>`;
 }
 

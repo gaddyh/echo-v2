@@ -155,6 +155,7 @@ class FakeGuardJudgesService:
             "matrices": {
                 "security": {
                     "population": 2,
+                    "population_basis": "latest_judge_evaluation_per_assessment",
                     "total": 1,
                     "reconciled_semantic_null": 1,
                     "cells": [
@@ -169,6 +170,7 @@ class FakeGuardJudgesService:
                 },
                 "exposure": {
                     "population": 0,
+                    "population_basis": "latest_judge_evaluation_per_assessment",
                     "total": 0,
                     "reconciled_semantic_null": 0,
                     "cells": [],
@@ -393,7 +395,7 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
       throw new Error('persisted investigation comparison/context did not render');
     }
     renderJudgeAgreement({matrices: {
-      security: {population: 4, total: 2, reconciled_semantic_null: 1, cells: [
+      security: {population: 4, population_basis: 'latest_judge_evaluation_per_assessment', total: 2, reconciled_semantic_null: 1, cells: [
         {analyzer_decision: 'true', judge_decision: 'true', count: 1, percent: 50},
         {analyzer_decision: 'false', judge_decision: 'false', count: 1, percent: 50}
       ], excluded: [
@@ -407,7 +409,7 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
         !agreement.includes('class="agreement-cell agreement"') ||
         !agreement.includes('class="agreement-cell disagreement"') ||
         agreement.includes('data-judge-decision="null"') ||
-        !agreement.includes('paired binary evaluations of 4 in population') ||
+        !agreement.includes('paired binary evaluations · population: 4 latest judge evaluations') ||
         !agreement.includes('Historical semantic-null decisions counted as false (reporting layer only): 1') ||
         !agreement.includes('Excluded, never counted as false: 1 analyzer_operational_null, 1 judge_uncertain_no_correction') ||
         !agreement.includes('Analyzer ↓ / Judge →')) {
@@ -824,6 +826,10 @@ async def test_judge_agreement_and_cell_routes_forward_filters_and_preserve_null
 
     assert agreement.status_code == 200
     assert agreement.json()["matrices"]["security"]["total"] == 1
+    assert (
+        agreement.json()["matrices"]["exposure"]["population_basis"]
+        == "latest_judge_evaluation_per_assessment"
+    )
     assert cell.status_code == 200
     assert judges.calls[-2] == {
         "method": "agreement_matrix",
