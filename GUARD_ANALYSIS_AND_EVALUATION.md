@@ -1,5 +1,12 @@
 # Guard Analysis and Evaluation Model
 
+> **Status note (Dec 2026):** this remains the Guard product/model
+> spec. Naming has drifted in code: `AlertPolicy` is implemented as
+> `GuardAlertPolicy` (`services/guard_decision_policy.py`), and the
+> shipped system adds a separate Exposure analyzer
+> (`services/guard_exposure_analyzer.py`) beyond the analyzer contract
+> described here. The trailing essay is historical context.
+
 ## Purpose
 
 Echo Guard is a safety layer for a child's WhatsApp conversations. Its job is not to judge every awkward message, argument, or joke. Its job is to recognize when a conversation develops into a pattern that may require attention.

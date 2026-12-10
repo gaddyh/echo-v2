@@ -2,6 +2,12 @@
 
 > Echo remembers what needs to happen next in your WhatsApp conversations.
 
+> **Engineering docs**: `AGENTS.md` is the authoritative operating manual
+> (procedures, verification commands, and the document map). This README
+> describes the original product scope; sections written before the
+> Guard and WAHA subsystems were added may not cover them. For current
+> subsystem design see `docs/architecture/` and `ARCHITECTURE.md`.
+
 Echo is a WhatsApp memory and follow-up layer that tracks who's waiting for a reply, sends a morning digest of pending conversations, and lets you schedule messages to be sent later from your own WhatsApp number.
 
 **Main goal:** surface every conversation where someone is waiting for you, so nothing falls through the cracks. The morning digest is the primary touchpoint; the waiting-list mini web app lets you act on items without leaving the browser.
@@ -285,7 +291,8 @@ src/echo_v2/
 │   ├── time_parser.py                # LLM + regex time expression parser
 │   ├── time_parser_regex.py          # Hebrew regex time parser (fallback/primary)
 │   ├── waiting_list_query.py         # Query active items for the web app
-│   ├── waiting_list_service.py       # Snooze/dismiss/resolve actions
+│   ├── waiting_for_me_view.py        # WaitingForMeView rows + ContactNameResolver
+│   ├── waiting_list_action_service.py # Snooze/dismiss/resolve session actions
 │   └── waiting_list_token_service.py # Issue/validate web session tokens
 ├── integrations/
 │   ├── green/
@@ -345,7 +352,9 @@ src/echo_v2/
 
 ## Database
 
-PostgreSQL with 24 Alembic migrations:
+PostgreSQL with Alembic migrations (78 files, numbered 0001–0077; see
+`src/echo_v2/persistence/alembic/versions/`). The early migrations
+shaping the core schema:
 
 | Migration | Description |
 |-----------|-------------|

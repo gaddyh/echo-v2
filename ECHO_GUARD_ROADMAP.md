@@ -1,6 +1,14 @@
 # Echo Guard — Implementation Roadmap
 
-> **Status:** target implementation plan  
+> **Status:** HISTORICAL / SUPERSEDED — original planning document,
+> preserved for context. Most phases have since been implemented
+> (differently in places); unchecked boxes do NOT mean work is
+> outstanding. The roadmap's draft taxonomy also differs from the
+> shipped one. For current subsystem design see
+> `docs/architecture/guard.md`; for the shipped product taxonomy see
+> `GUARD_ANALYSIS_AND_EVALUATION.md`; for procedures see `AGENTS.md`.
+>
+> **Original status:** target implementation plan  
 > **Strategy:** Echo Guard first, Echo Kids second. Expand Echo v2; do not rewrite or fork the backend.
 
 ## 0. Product definition

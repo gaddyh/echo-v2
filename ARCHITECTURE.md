@@ -2,6 +2,29 @@
 
 This document describes the internal architecture of Echo v2: the subsystems, their boundaries, the data flows between them, and the design decisions that shape them. It is intended for contributors who need to understand how the pieces fit together before changing them.
 
+> **Status notice**: this document accurately covers the original
+> product core (onboarding, ingestion, WFM analysis pipeline, digest,
+> runtime layer, persistence). Subsystems added later are documented
+> separately: Guard (`docs/architecture/guard.md`), WhatsApp
+> ingestion paths incl. WAHA (`docs/architecture/whatsapp-ingestion.md`),
+> media enrichment (`docs/architecture/media-enrichment.md`), AI usage
+> and costs (`docs/operations/ai-costs.md`), Operations Center
+> (`docs/operations/ops-center.md`). `AGENTS.md` is the entry point.
+
+## Addendum — waiting-list read model (current)
+
+The former `WaitingListService` god service has been removed. The read
+path is `WaitingListQueryService.current_views()`
+(`services/waiting_list_query.py`), returning canonical
+`WaitingForMeView` rows consumed by every surface (mini-app, digest,
+WhatsApp bot cards). Name/phone resolution lives once in
+`ContactNameResolver` (`services/waiting_for_me_view.py`); mutation and
+session orchestration live in `WaitingListActionService`
+(`services/waiting_list_action_service.py`). `BotChannel.send_template`
+accepts an optional `url_suffix` keyword (used by the digest worker to
+embed a waiting-list session token) plus optional quick-reply payloads
+(`quick_reply_payload` / `quick_reply_payloads`).
+
 For onboarding, configuration, environment variables, and operations, see [README.md](README.md).
 
 ## Table of contents
