@@ -121,60 +121,90 @@ async def _insert_paired_evaluation(
     status: str = "completed",
     assessment_id: str | None = None,
     judge_prompt_version: str = "judge-v1",
+    assessment_diagnostics: dict[str, Any] | None = None,
+    assessment_reason: str = "reason",
+    assessment_identity_verified: bool = True,
+    analyzer_prompt_version: str = "analyzer-v1",
+    analyzer_version: str = "analyzer-v1",
+    insert_assessment: bool = True,
 ) -> str:
     assessment_id = assessment_id or str(uuid4())
     evaluation_id = str(uuid4())
     async with session_factory() as session:
-        if guard_type == "security":
-            await session.execute(
-                text(
-                    """
+        if insert_assessment:
+            if guard_type == "security":
+                await session.execute(
+                    text(
+                        """
                     INSERT INTO guard_simple_assessments (
                         id, child_user_id, connection_id, chat_id, chat_type,
                         timezone, window_start, window_end, parent_should_know,
                         child_role, summary, reason, evidence_message_ids,
-                        input_message_ids, model, prompt_version, analyzer_version,
+                        input_message_ids, model, prompt_version,
+                        analyzer_version, identity_verified, diagnostics,
                         created_at
                     ) VALUES (
                         :id, :child, :connection, 'chat', 'private', 'UTC',
-                        :created, :created, :decision, 'target', 'summary', 'reason',
-                        '[]', '[]', 'analyzer', 'analyzer-v1', 'analyzer-v1', :created
+                        :created, :created, :decision, 'target', 'summary',
+                        :reason, '[]', '[]', 'analyzer', :prompt_version,
+                        :analyzer_version, :identity_verified,
+                        CAST(:diagnostics AS jsonb), :created
                     ) ON CONFLICT (id) DO NOTHING
                     """
-                ),
-                {
-                    "id": assessment_id,
-                    "child": child_id,
-                    "connection": connection_id,
-                    "created": created_at,
-                    "decision": analyzer_decision,
-                },
-            )
-        else:
-            await session.execute(
-                text(
-                    """
+                    ),
+                    {
+                        "id": assessment_id,
+                        "child": child_id,
+                        "connection": connection_id,
+                        "created": created_at,
+                        "decision": analyzer_decision,
+                        "reason": assessment_reason,
+                        "identity_verified": assessment_identity_verified,
+                        "prompt_version": analyzer_prompt_version,
+                        "analyzer_version": analyzer_version,
+                        "diagnostics": (
+                            json.dumps(assessment_diagnostics)
+                            if assessment_diagnostics is not None
+                            else None
+                        ),
+                    },
+                )
+            else:
+                await session.execute(
+                    text(
+                        """
                     INSERT INTO guard_exposure_assessments (
                         id, child_user_id, connection_id, chat_id, chat_type,
                         timezone, window_start, window_end, target_version,
-                        significant_exposure, summary, reason, evidence_message_ids,
-                        input_message_ids, model, prompt_version, analyzer_version,
+                        significant_exposure, summary, reason,
+                        evidence_message_ids, input_message_ids, model,
+                        prompt_version, analyzer_version, diagnostics,
                         created_at
                     ) VALUES (
                         :id, :child, :connection, 'chat', 'group', 'UTC',
-                        :created, :created, 1, :decision, 'summary', 'reason',
-                        '[]', '[]', 'analyzer', 'analyzer-v1', 'analyzer-v1', :created
+                        :created, :created, 1, :decision, 'summary', :reason,
+                        '[]', '[]', 'analyzer', :prompt_version,
+                        :analyzer_version, CAST(:diagnostics AS jsonb),
+                        :created
                     ) ON CONFLICT (id) DO NOTHING
                     """
-                ),
-                {
-                    "id": assessment_id,
-                    "child": child_id,
-                    "connection": connection_id,
-                    "created": created_at,
-                    "decision": analyzer_decision,
-                },
-            )
+                    ),
+                    {
+                        "id": assessment_id,
+                        "child": child_id,
+                        "connection": connection_id,
+                        "created": created_at,
+                        "decision": analyzer_decision,
+                        "reason": assessment_reason,
+                        "prompt_version": analyzer_prompt_version,
+                        "analyzer_version": analyzer_version,
+                        "diagnostics": (
+                            json.dumps(assessment_diagnostics)
+                            if assessment_diagnostics is not None
+                            else None
+                        ),
+                    },
+                )
         await session.execute(
             text(
                 """
@@ -187,9 +217,10 @@ async def _insert_paired_evaluation(
                     judge_provider, created_at, updated_at
                 ) VALUES (
                     :id, :child, :guard_type, :assessment_id, '{}', '{}',
-                    'analyzer', 'analyzer-v1', 'analyzer-v1', 'policy', 'hash',
-                    :judge_prompt_version, 'judge', 'openai', :status,
-                    CAST(:judge_result AS jsonb), 'judge', 'openai', :created, :created
+                    'analyzer', :analyzer_prompt_version, :analyzer_version,
+                    'policy', 'hash', :judge_prompt_version, 'judge', 'openai',
+                    :status, CAST(:judge_result AS jsonb), 'judge', 'openai',
+                    :created, :created
                 )
                 """
             ),
@@ -199,6 +230,8 @@ async def _insert_paired_evaluation(
                 "guard_type": guard_type,
                 "assessment_id": assessment_id,
                 "judge_prompt_version": judge_prompt_version,
+                "analyzer_prompt_version": analyzer_prompt_version,
+                "analyzer_version": analyzer_version,
                 "status": status,
                 "judge_result": json.dumps(judge_result) if judge_result else None,
                 "created": created_at,
@@ -208,7 +241,7 @@ async def _insert_paired_evaluation(
     return evaluation_id
 
 
-async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_pairs(
+async def test_postgres_agreement_matrix_is_binary_and_reconciles_population(
     session_factory, clean_db
 ) -> None:
     child_id = str(uuid4())
@@ -231,6 +264,21 @@ async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_p
             {"id": connection_id, "user": child_id},
         )
         await session.commit()
+
+    tri_state_security = {
+        "analyzer_prompt_version": "baseline-b-v5-tri-state-ambiguity",
+        "analyzer_version": "2026-11-28.1",
+    }
+    tri_state_exposure = {
+        "analyzer_prompt_version": "exposure-shadow-v2-hebrew-summary",
+        "analyzer_version": "2026-10-21.1",
+    }
+    semantic_diagnostics = {
+        "truncated": False,
+        "omitted_message_count": 0,
+        "incomplete_media_evidence": False,
+        "semantic_uncertainty": True,
+    }
 
     duplicate_assessment = str(uuid4())
     await _insert_paired_evaluation(
@@ -263,24 +311,62 @@ async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_p
         judge_result=_valid_judge_result("incorrect", correction_decision=None),
         created_at=now - timedelta(minutes=50),
     )
-    await _insert_paired_evaluation(
+    semantic_correct_id = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="security",
+        analyzer_decision=None,
+        judge_result=_valid_judge_result("correct"),
+        created_at=now - timedelta(minutes=45),
+        assessment_diagnostics=dict(semantic_diagnostics),
+        **tri_state_security,
+    )
+    semantic_corrected_id = await _insert_paired_evaluation(
         session_factory,
         child_id=child_id,
         connection_id=connection_id,
         guard_type="security",
         analyzer_decision=None,
         judge_result=_valid_judge_result("uncertain", correction_decision=False),
-        created_at=now - timedelta(minutes=40),
+        created_at=now - timedelta(minutes=42),
+        assessment_diagnostics=dict(semantic_diagnostics),
+        **tri_state_security,
     )
     await _insert_paired_evaluation(
         session_factory,
         child_id=child_id,
         connection_id=connection_id,
         guard_type="security",
-        analyzer_decision=False,
-        judge_result=_valid_judge_result("incorrect", correction_decision=True),
-        created_at=now - timedelta(minutes=30),
-        status="failed",
+        analyzer_decision=None,
+        judge_result=_valid_judge_result("correct"),
+        created_at=now - timedelta(minutes=40),
+        assessment_diagnostics={"empty_context": True},
+        assessment_reason="The current-day context is empty.",
+        **tri_state_security,
+    )
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="security",
+        analyzer_decision=None,
+        judge_result=_valid_judge_result("correct"),
+        created_at=now - timedelta(minutes=38),
+        assessment_diagnostics={"truncated": False},
+        **tri_state_security,
+    )
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="security",
+        analyzer_decision=None,
+        judge_result=_valid_judge_result("correct"),
+        created_at=now - timedelta(minutes=36),
+        assessment_diagnostics={"truncated": False},
+        analyzer_prompt_version="baseline-b-v6-binary",
+        analyzer_version="2026-12-10.1",
     )
     await _insert_paired_evaluation(
         session_factory,
@@ -291,6 +377,32 @@ async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_p
         judge_result=_valid_judge_result("uncertain", has_correction=False),
         created_at=now - timedelta(minutes=20),
     )
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="security",
+        analyzer_decision=False,
+        judge_result={
+            "guard_type": "security",
+            "verdict": "incorrect",
+            "score": 0.0,
+            "failure_categories": ["potential_false_negative"],
+            "explanation": "Legacy judge output without a correction.",
+            "expected_correction": None,
+            "evidence_message_ids": [],
+        },
+        created_at=now - timedelta(minutes=18),
+    )
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="security",
+        analyzer_decision=False,
+        judge_result=_valid_judge_result("incorrect", correction_decision=True),
+        created_at=now - timedelta(minutes=16),
+    )
     false_correct_id = await _insert_paired_evaluation(
         session_factory,
         child_id=child_id,
@@ -300,14 +412,45 @@ async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_p
         judge_result=_valid_judge_result("correct"),
         created_at=now - timedelta(minutes=15),
     )
-    null_correct_id = await _insert_paired_evaluation(
+    await _insert_paired_evaluation(
         session_factory,
         child_id=child_id,
         connection_id=connection_id,
         guard_type="security",
-        analyzer_decision=None,
+        analyzer_decision=False,
+        judge_result=None,
+        created_at=now - timedelta(minutes=14),
+        status="failed",
+    )
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="security",
+        analyzer_decision=False,
+        judge_result=None,
+        created_at=now - timedelta(minutes=13),
+        status="pending",
+    )
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="security",
+        analyzer_decision=False,
         judge_result=_valid_judge_result("correct"),
         created_at=now - timedelta(minutes=12),
+        status="queue_pending",
+    )
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="security",
+        analyzer_decision=False,
+        judge_result=_valid_judge_result("correct"),
+        created_at=now - timedelta(minutes=11),
+        insert_assessment=False,
     )
     exposure_id = await _insert_paired_evaluation(
         session_factory,
@@ -318,6 +461,33 @@ async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_p
         judge_result=_valid_judge_result("correct", guard_type="exposure"),
         created_at=now - timedelta(minutes=10),
     )
+    exposure_semantic_id = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="exposure",
+        analyzer_decision=None,
+        judge_result=_valid_judge_result("correct", guard_type="exposure"),
+        created_at=now - timedelta(minutes=8),
+        assessment_diagnostics={
+            "truncated": False,
+            "omitted_message_count": 0,
+            "incomplete_media_evidence": False,
+        },
+        **tri_state_exposure,
+    )
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="exposure",
+        analyzer_decision=None,
+        judge_result=_valid_judge_result("correct", guard_type="exposure"),
+        created_at=now - timedelta(minutes=6),
+        assessment_diagnostics={"incomplete_media_evidence": True},
+        assessment_reason="incomplete_media_evidence_could_change_negative",
+        **tri_state_exposure,
+    )
     service = GuardJudgesService(
         session_factory=session_factory,
         security=_runtime(enabled=True),
@@ -326,20 +496,54 @@ async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_p
     )
 
     matrix = await service.agreement_matrix(period="24h", now=now)
-    assert matrix["matrices"]["security"]["total"] == 5
-    assert matrix["matrices"]["security"]["unpaired_uncertain"] == 1
-    assert matrix["matrices"]["exposure"]["total"] == 1
-    assert len(matrix["matrices"]["security"]["cells"]) == 9
+    security = matrix["matrices"]["security"]
+    assert security["population"] == 15
+    assert security["total"] == 5
+    assert security["reconciled_semantic_null"] == 2
     security_cells = {
         (cell["analyzer_decision"], cell["judge_decision"]): cell["count"]
-        for cell in matrix["matrices"]["security"]["cells"]
+        for cell in security["cells"]
+    }
+    assert set(security_cells) == {
+        ("true", "true"),
+        ("true", "false"),
+        ("false", "true"),
+        ("false", "false"),
     }
     assert security_cells[("true", "true")] == 1
-    assert security_cells[("false", "false")] == 1
-    assert security_cells[("null", "null")] == 1
-    assert security_cells[("true", "null")] == 1
-    assert security_cells[("null", "false")] == 1
-    assert sum(security_cells.values()) == matrix["matrices"]["security"]["total"]
+    assert security_cells[("true", "false")] == 0
+    assert security_cells[("false", "true")] == 1
+    assert security_cells[("false", "false")] == 3
+    assert security["excluded"] == [
+        {"reason": "execution_failure", "count": 1},
+        {"reason": "judgment_pending", "count": 1},
+        {"reason": "judgment_not_completed", "count": 1},
+        {"reason": "missing_assessment", "count": 1},
+        {"reason": "analyzer_operational_null", "count": 2},
+        {"reason": "analyzer_unclassified_null", "count": 1},
+        {"reason": "judge_null_correction", "count": 1},
+        {"reason": "judge_uncertain_no_correction", "count": 1},
+        {"reason": "judge_incorrect_no_correction", "count": 1},
+    ]
+    assert (
+        security["total"] + sum(entry["count"] for entry in security["excluded"])
+        == security["population"]
+    )
+    exposure = matrix["matrices"]["exposure"]
+    assert exposure["population"] == 3
+    assert exposure["total"] == 2
+    assert exposure["reconciled_semantic_null"] == 1
+    exposure_cells = {
+        (cell["analyzer_decision"], cell["judge_decision"]): cell["count"]
+        for cell in exposure["cells"]
+    }
+    assert exposure_cells[("false", "false")] == 2
+    assert exposure_cells[("true", "true")] == 0
+    assert exposure["excluded"] == [{"reason": "analyzer_operational_null", "count": 1}]
+    assert (
+        exposure["total"] + sum(entry["count"] for entry in exposure["excluded"])
+        == exposure["population"]
+    )
 
     examples = await service.evaluations(
         period="24h",
@@ -357,34 +561,26 @@ async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_p
         now=now,
     )
     assert [item["evaluation_id"] for item in false_correct["items"]] == [
-        false_correct_id
+        false_correct_id,
+        semantic_corrected_id,
+        semantic_correct_id,
     ]
-    null_correct = await service.evaluations(
-        period="24h",
-        guard_type="security",
-        analyzer_decision="null",
-        judge_decision="null",
-        now=now,
+    semantic_item = next(
+        item
+        for item in false_correct["items"]
+        if item["evaluation_id"] == semantic_correct_id
     )
-    assert [item["evaluation_id"] for item in null_correct["items"]] == [
-        null_correct_id
-    ]
+    assert semantic_item["analyzer_null_kind"] == "semantic"
     null_examples = await service.evaluations(
         period="24h",
         guard_type="security",
-        analyzer_decision="true",
-        judge_decision="null",
+        analyzer_decision="null",
         now=now,
     )
-    assert null_examples["items"][0]["judge_decision"] == "null"
-    unpaired_examples = await service.evaluations(
-        period="24h",
-        guard_type="security",
-        analyzer_decision="false",
-        judge_decision="null",
-        now=now,
+    assert len(null_examples["items"]) == 3
+    assert all(
+        item["analyzer_null_kind"] != "semantic" for item in null_examples["items"]
     )
-    assert unpaired_examples["items"] == []
     exposure_examples = await service.evaluations(
         period="24h",
         guard_type="exposure",
@@ -392,12 +588,21 @@ async def test_postgres_agreement_matrix_and_cell_examples_use_eligible_latest_p
         judge_decision="false",
         now=now,
     )
-    assert exposure_examples["items"][0]["evaluation_id"] == exposure_id
+    assert [item["evaluation_id"] for item in exposure_examples["items"]] == [
+        exposure_semantic_id,
+        exposure_id,
+    ]
     filtered = await service.agreement_matrix(
         period="24h", guard_type="security", verdict="incorrect", now=now
     )
-    assert filtered["matrices"]["security"]["total"] == 1
-    assert filtered["matrices"]["exposure"]["total"] == 0
+    filtered_security = filtered["matrices"]["security"]
+    assert filtered_security["population"] == 3
+    assert filtered_security["total"] == 1
+    assert filtered_security["excluded"] == [
+        {"reason": "judge_null_correction", "count": 1},
+        {"reason": "judge_incorrect_no_correction", "count": 1},
+    ]
+    assert filtered["matrices"]["exposure"]["population"] == 0
 
 
 async def test_postgres_investigation_returns_exact_snapshot_and_audits_access(

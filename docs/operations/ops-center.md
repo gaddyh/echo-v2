@@ -43,6 +43,35 @@ surfaces. For AI-cost metric semantics, see
   agreement matrices), `/judge-evaluations`,
   `/judge-evaluations/{id}`, `POST /judge-evaluations/{id}/review`,
   `/ai-executions`, `/users/{user_id}`, `/errors`.
+- `/judge-agreement` renders binary 2×2 matrices (Security and
+  Exposure) per guard type with per-cell counts/percentages. The
+  population is every latest judge evaluation per assessment in the
+  selected window and filters (any status); each row lands in exactly
+  one matrix cell or one exclusion bucket, so
+  `total + sum(excluded) == population` always holds. Reconciliation
+  policy: historical semantic-null analyzer decisions (tri-state
+  contract era; security identified by the persisted
+  `diagnostics.semantic_uncertainty` flag, exposure by exclusion of
+  operational markers under a tri-state version) are counted as
+  `false` at the reporting layer only — persisted records are never
+  rewritten. Operational nulls (`empty_context`, `llm_skipped`,
+  `error` diagnostics, security `identity_verified = false`, the
+  media-downgrade reason sentinels, or any null under a binary
+  analyzer version), missing judgments, execution failures, non-
+  completed judgments, missing assessments, judge-proposed null
+  corrections and unpaired verdicts are never counted as false; they
+  are reported as `excluded` entries with fixed reasons
+  (`execution_failure`, `judgment_pending`,
+  `judgment_not_completed`, `missing_assessment`,
+  `analyzer_operational_null`, `analyzer_unclassified_null`,
+  `judge_null_correction`, `judge_uncertain_no_correction`,
+  `judge_incorrect_no_correction`). Nulls that cannot be reliably
+  classified (`analyzer_unclassified_null`) are reported separately
+  and excluded. The matrix is analyzer–judge agreement, not
+  human-ground-truth accuracy. The evaluations browser and cell
+  drill-down use the same reconciled decision
+  (`analyzer_decision`) plus `analyzer_null_kind`, with semantic-null
+  rows marked in the list.
 - Parent-facing Guard activity: `GET /debug/guard/operations` and
   `/api/debug/guard/operations/{assessment_id}` (+ `/context`).
 - `scripts/preview_ops_center.py` serves the real admin routes on a

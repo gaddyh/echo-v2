@@ -17,7 +17,19 @@ from echo_v2.persistence.orm import (
 )
 
 GUARD_JUDGE_PERIODS = {"today", "24h", "7d", "30d"}
-_DECISIONS = ("true", "false", "null")
+_MATRIX_DECISIONS = ("true", "false")
+_BINARY_ANALYZER_VERSION = "2026-12-10.1"
+_EXCLUSION_REASONS = (
+    "execution_failure",
+    "judgment_pending",
+    "judgment_not_completed",
+    "missing_assessment",
+    "analyzer_operational_null",
+    "analyzer_unclassified_null",
+    "judge_null_correction",
+    "judge_uncertain_no_correction",
+    "judge_incorrect_no_correction",
+)
 _PAIRED_EVALUATIONS_CTE = """
 WITH candidates AS (
     SELECT DISTINCT ON (j.guard_type, j.assessment_id)
@@ -32,7 +44,17 @@ WITH candidates AS (
                 WHEN false THEN 'false' ELSE 'null' END
             ELSE CASE e.significant_exposure WHEN true THEN 'true'
                 WHEN false THEN 'false' ELSE 'null' END
-        END AS analyzer_decision
+        END AS analyzer_decision,
+        CASE WHEN j.guard_type = 'security' THEN a.diagnostics
+            ELSE e.diagnostics END AS analyzer_diagnostics,
+        CASE WHEN j.guard_type = 'security' THEN a.reason
+            ELSE e.reason END AS analyzer_reason,
+        (j.guard_type = 'security' AND a.identity_verified = false)
+            AS analyzer_identity_unverified,
+        (j.analyzer_prompt_version LIKE '%-binary'
+            OR (j.analyzer_version ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
+                AND j.analyzer_version >= :binary_analyzer_version))
+            AS binary_analyzer_contract
     FROM guard_judge_evaluations AS j
     LEFT JOIN guard_simple_assessments AS a
         ON j.guard_type = 'security' AND j.assessment_id = a.id
@@ -40,13 +62,39 @@ WITH candidates AS (
         ON j.guard_type = 'exposure' AND j.assessment_id = e.id
     WHERE j.created_at >= CASE j.guard_type
         WHEN 'security' THEN :security_since ELSE :exposure_since END
-      AND j.judge_result IS NOT NULL
+      AND (NOT :require_judgment OR j.judge_result IS NOT NULL)
       AND (NOT :require_paired OR j.status = 'completed')
     ORDER BY j.guard_type, j.assessment_id, j.created_at DESC,
              j.updated_at DESC, j.id DESC
-), latest AS (
+), classified AS (
     SELECT candidates.*,
-        CASE WHEN verdict = 'correct' THEN analyzer_decision
+        CASE
+            WHEN analyzer_decision <> 'null' THEN NULL
+            WHEN (analyzer_diagnostics->>'empty_context') = 'true'
+              OR (analyzer_diagnostics->>'llm_skipped') = 'true'
+              OR analyzer_diagnostics ? 'error'
+              OR analyzer_reason IN (
+                    'incomplete_media_evidence',
+                    'incomplete_media_evidence_could_change_negative',
+                    'exposure_analyzer_failed')
+              OR analyzer_identity_unverified
+              OR binary_analyzer_contract
+            THEN 'operational'
+            WHEN guard_type = 'exposure'
+              OR (analyzer_diagnostics->>'semantic_uncertainty') = 'true'
+            THEN 'semantic'
+            ELSE 'unclassified'
+        END AS analyzer_null_kind
+    FROM candidates
+), reconciled AS (
+    SELECT classified.*,
+        CASE WHEN analyzer_null_kind = 'semantic'
+            THEN 'false' ELSE analyzer_decision END
+            AS reconciled_analyzer_decision
+    FROM classified
+), judged AS (
+    SELECT reconciled.*,
+        CASE WHEN verdict = 'correct' THEN reconciled_analyzer_decision
              WHEN expected_correction ? 'decision' THEN
                  CASE WHEN jsonb_typeof(expected_correction->'decision') = 'boolean'
                       THEN expected_correction->>'decision' ELSE 'null' END
@@ -56,13 +104,28 @@ WITH candidates AS (
             verdict = 'correct' OR
             (verdict IN ('incorrect', 'uncertain') AND
              expected_correction ? 'decision')
-        ) AS is_paired,
-        has_assessment AND verdict = 'uncertain' AND (
-            expected_correction IS NULL OR
-            jsonb_typeof(expected_correction) = 'null' OR
-            NOT (expected_correction ? 'decision')
-        ) AS is_unpaired_uncertain
-    FROM candidates
+        ) AS is_paired
+    FROM reconciled
+), latest AS (
+    SELECT judged.*,
+        CASE
+            WHEN judge_result IS NULL AND status = 'failed'
+                THEN 'execution_failure'
+            WHEN judge_result IS NULL THEN 'judgment_pending'
+            WHEN status <> 'completed' THEN 'judgment_not_completed'
+            WHEN NOT has_assessment THEN 'missing_assessment'
+            WHEN analyzer_null_kind = 'operational'
+                THEN 'analyzer_operational_null'
+            WHEN analyzer_null_kind = 'unclassified'
+                THEN 'analyzer_unclassified_null'
+            WHEN judge_decision IS NULL THEN
+                CASE WHEN verdict = 'uncertain'
+                    THEN 'judge_uncertain_no_correction'
+                    ELSE 'judge_incorrect_no_correction' END
+            WHEN judge_decision = 'null' THEN 'judge_null_correction'
+            ELSE NULL
+        END AS exclusion_reason
+    FROM judged
 )
 """
 
@@ -334,7 +397,9 @@ class GuardJudgesService:
                 since,
                 now - timedelta(days=self._config["exposure"].snapshot_retention_days),
             ),
-            "require_paired": True,
+            "require_judgment": False,
+            "require_paired": False,
+            "binary_analyzer_version": _BINARY_ANALYZER_VERSION,
             "guard_type": guard_type,
             "verdict": verdict,
             "failure_category": failure_category,
@@ -344,37 +409,47 @@ class GuardJudgesService:
                 session,
                 _PAIRED_EVALUATIONS_CTE
                 + """
-                SELECT guard_type, analyzer_decision, judge_decision,
-                       count(*) FILTER (WHERE is_paired) AS count,
-                       count(*) FILTER (WHERE is_unpaired_uncertain) AS unpaired_count
+                SELECT guard_type, reconciled_analyzer_decision AS analyzer_decision,
+                       judge_decision, exclusion_reason,
+                       count(*) FILTER (WHERE analyzer_null_kind = 'semantic')
+                           AS semantic_count,
+                       count(*) AS count
                 FROM latest
-                WHERE (is_paired OR is_unpaired_uncertain)
-                  AND (CAST(:guard_type AS text) IS NULL OR guard_type = :guard_type)
+                WHERE (CAST(:guard_type AS text) IS NULL OR guard_type = :guard_type)
                   AND (CAST(:verdict AS text) IS NULL OR
                        judge_result->>'verdict' = :verdict)
                   AND (CAST(:failure_category AS text) IS NULL OR
                        judge_result->'failure_categories' ? :failure_category)
-                GROUP BY guard_type, analyzer_decision, judge_decision
+                GROUP BY guard_type, reconciled_analyzer_decision, judge_decision,
+                         exclusion_reason
                 """,
                 params,
             )
 
         matrices: dict[str, dict[str, Any]] = {}
         for name in ("security", "exposure"):
+            guard_rows = [row for row in rows if row["guard_type"] == name]
             counts = {
                 (row["analyzer_decision"], row["judge_decision"]): int(row["count"])
-                for row in rows
-                if row["guard_type"] == name
+                for row in guard_rows
+                if row["exclusion_reason"] is None
             }
             total = sum(counts.values())
-            unpaired_uncertain = sum(
-                int(row.get("unpaired_count") or 0)
-                for row in rows
-                if row["guard_type"] == name
+            population = sum(int(row["count"]) for row in guard_rows)
+            reconciled_semantic_null = sum(
+                int(row["semantic_count"] or 0)
+                for row in guard_rows
+                if row["exclusion_reason"] is None
             )
+            excluded: dict[str, int] = {}
+            for row in guard_rows:
+                reason = row["exclusion_reason"]
+                if reason is not None:
+                    excluded[reason] = excluded.get(reason, 0) + int(row["count"])
             matrices[name] = {
+                "population": population,
                 "total": total,
-                "unpaired_uncertain": unpaired_uncertain,
+                "reconciled_semantic_null": reconciled_semantic_null,
                 "cells": [
                     {
                         "analyzer_decision": analyzer,
@@ -382,9 +457,14 @@ class GuardJudgesService:
                         "count": count,
                         "percent": self._percent(count, total),
                     }
-                    for analyzer in _DECISIONS
-                    for judge in _DECISIONS
+                    for analyzer in _MATRIX_DECISIONS
+                    for judge in _MATRIX_DECISIONS
                     for count in [counts.get((analyzer, judge), 0)]
+                ],
+                "excluded": [
+                    {"reason": reason, "count": excluded[reason]}
+                    for reason in _EXCLUSION_REASONS
+                    if reason in excluded
                 ],
             }
         return {"period": period, "matrices": matrices}
@@ -427,7 +507,8 @@ class GuardJudgesService:
                        l.analyzer_version, l.judge_model,
                        l.judge_result->>'verdict' AS verdict,
                        l.judge_result->'failure_categories' AS failure_categories,
-                       l.analyzer_decision, l.judge_decision
+                       l.reconciled_analyzer_decision AS analyzer_decision,
+                       l.judge_decision, l.analyzer_null_kind
                 FROM latest AS l
                 WHERE (CAST(:guard_type AS text) IS NULL OR l.guard_type = :guard_type)
                   AND (CAST(:verdict AS text) IS NULL OR
@@ -437,7 +518,7 @@ class GuardJudgesService:
                   AND (CAST(:potential_category AS text) IS NULL OR
                        l.judge_result->'failure_categories' ? :potential_category)
                   AND (CAST(:analyzer_decision AS text) IS NULL OR
-                       l.analyzer_decision = :analyzer_decision)
+                       l.reconciled_analyzer_decision = :analyzer_decision)
                   AND (CAST(:judge_decision AS text) IS NULL OR
                        l.judge_decision = :judge_decision)
                   AND (NOT :require_paired OR l.is_paired)
@@ -450,9 +531,11 @@ class GuardJudgesService:
                 {
                     "security_since": security_since,
                     "exposure_since": exposure_since,
+                    "require_judgment": True,
                     "require_paired": (
                         analyzer_decision is not None or judge_decision is not None
                     ),
+                    "binary_analyzer_version": _BINARY_ANALYZER_VERSION,
                     "guard_type": guard_type,
                     "verdict": verdict,
                     "failure_category": failure_category,
