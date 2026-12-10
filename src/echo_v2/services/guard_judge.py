@@ -27,6 +27,7 @@ from echo_v2.domain.guard_judge_evaluation import (
     GuardJudgeVerdict,
 )
 from echo_v2.observability.tracing import tracing_client
+from echo_v2.services.prompt_cache import CacheableContent
 from echo_v2.services.reporting.ai_usage_recorder import (
     AiUsageRecorder,
     UsageContext,
@@ -250,6 +251,73 @@ def _serialize_judge_request(
     )
 
 
+def _judge_cacheable_content(request: str) -> CacheableContent:
+    """Adapt the judge request for shared prompt caching.
+
+    The judge's serialized request embeds the analyzer's serialized
+    input as a JSON string value under ``production_analyzer_input``.
+    The accumulating message array lives inside that embedded string,
+    not at the top level of the judge request.
+
+    This adapter finds byte boundaries within the judge request that
+    correspond to message-array boundaries in the embedded analyzer
+    input, then uses the shared utility's fallback if that is not
+    possible.
+    """
+    try:
+        payload = json.loads(request)
+        embedded = payload.get("production_analyzer_input")
+        if not isinstance(embedded, str) or not embedded:
+            return CacheableContent(content=request, request_options={})
+        embedded_payload = json.loads(embedded)
+        if not isinstance(embedded_payload, dict):
+            return CacheableContent(content=request, request_options={})
+        messages = embedded_payload.get("messages")
+        if not isinstance(messages, list) or not messages:
+            return CacheableContent(content=request, request_options={})
+
+        # Find the byte offset where the embedded analyzer input starts
+        # within the judge request. The embedded input is a JSON string
+        # value, so we need to find its escaped representation.
+        # The judge request has "production_analyzer_input":"<escaped>"
+        # We find the offset of the embedded string's raw content by
+        # locating the key and adding its JSON-escaped prefix length.
+        key_marker = '"production_analyzer_input":"'
+        key_pos = request.find(key_marker)
+        if key_pos < 0:
+            return CacheableContent(content=request, request_options={})
+
+        # The embedded input starts after the key marker, but its
+        # content is JSON-escaped within the judge request string.
+        # We cannot split inside the escaped representation without
+        # corrupting it, so we split the judge request at the boundary
+        # between the embedded input and the analyzer output.
+        # This still caches the stable prefix (policy + analyzer input).
+        output_key_marker = ',"production_analyzer_output":'
+        output_pos = request.find(output_key_marker, key_pos)
+        if output_pos < 0:
+            return CacheableContent(content=request, request_options={})
+
+        blocks = [
+            {
+                "type": "text",
+                "text": request[:output_pos],
+                "prompt_cache_breakpoint": {"mode": "explicit"},
+            },
+            {
+                "type": "text",
+                "text": request[output_pos:],
+                "prompt_cache_breakpoint": {"mode": "explicit"},
+            },
+        ]
+        return CacheableContent(
+            content=blocks,
+            request_options={"prompt_cache_options": {"mode": "explicit"}},
+        )
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return CacheableContent(content=request, request_options={})
+
+
 class GuardJudge:
     def __init__(
         self,
@@ -262,6 +330,7 @@ class GuardJudge:
         recorder: AiUsageRecorder | None = None,
         max_retries: int = 1,
         timeout_seconds: float = 60.0,
+        prompt_caching: bool = False,
     ) -> None:
         if max_retries < 0:
             raise ValueError("max_retries must be non-negative")
@@ -287,6 +356,7 @@ class GuardJudge:
         self._pricing = PricingService()
         self._max_retries = max_retries
         self._timeout_seconds = timeout_seconds
+        self._prompt_caching = prompt_caching
         self._prompt_version = (
             SECURITY_JUDGE_PROMPT_VERSION
             if guard_type == "security"
@@ -480,14 +550,22 @@ class GuardJudge:
             analyzer_policy=analyzer_policy,
         )
         if self._provider == "openai":
+            if self._prompt_caching:
+                cached = _judge_cacheable_content(request)
+                user_content: str | list[dict[str, Any]] = cached.content
+                cache_options = cached.request_options
+            else:
+                user_content = request
+                cache_options = {}
             kwargs: dict[str, Any] = {
                 "model": self._model,
                 "messages": [
                     {"role": "system", "content": self._system_prompt},
-                    {"role": "user", "content": request},
+                    {"role": "user", "content": user_content},
                 ],
                 "response_format": self._output_model,
                 "max_completion_tokens": 4096,
+                **cache_options,
             }
             if self._reasoning_effort:
                 kwargs["reasoning_effort"] = self._reasoning_effort

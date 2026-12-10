@@ -809,6 +809,7 @@ def create_app() -> FastAPI:
 
     security_judge_enabled = _guard_judge_flag("GUARD_SECURITY_JUDGE_ENABLED")
     exposure_judge_enabled = _guard_judge_flag("GUARD_EXPOSURE_JUDGE_ENABLED")
+    guard_prompt_caching = _guard_judge_flag("GUARD_PROMPT_CACHING_ENABLED")
     security_judge: Any | None = None
     exposure_judge: Any | None = None
     google_judge_client: Any | None = None
@@ -897,6 +898,7 @@ def create_app() -> FastAPI:
                         recorder=ai_usage_recorder,
                         max_retries=judge_retries,
                         timeout_seconds=judge_timeout,
+                        prompt_caching=guard_prompt_caching,
                     )
                 except ValueError:
                     _logger.exception(
@@ -917,11 +919,13 @@ def create_app() -> FastAPI:
             client=openai_client,
             model=security_model,
             recorder=ai_usage_recorder,
+            prompt_caching=guard_prompt_caching,
         ),
         exposure_analyzer=ExposureAnalyzer(
             client=openai_client,
             model=exposure_model,
             recorder=ai_usage_recorder,
+            prompt_caching=guard_prompt_caching,
         ),
         assessment_repo=repos.guard_simple_assessments,
         timezone_resolver=_ChildTimezoneResolver(),
