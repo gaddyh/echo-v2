@@ -21,6 +21,7 @@ from echo_v2.services.incident_matcher import IncidentMatcher
 from tests.evaluation.guard.eval_support import (
     assert_full_contract,
     dataset_version_for_metadata,
+    dump_results_json,
     full_contract_rate,
     load_matcher_examples,
     make_matcher_target,
@@ -74,6 +75,7 @@ async def test_incident_matcher_gold() -> None:
         print(f"experiment: {results.url or results.experiment_name}")
     else:
         print(f"local evaluation: {results.experiment_name}")
+    await dump_results_json(results, component="incident_matcher")
     rate = await full_contract_rate(results)
     print(f"full_contract pass rate: {rate}")
     await openai_client.close()

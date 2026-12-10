@@ -19,8 +19,11 @@ scripts/sync_guard_datasets.py                   LangSmith dataset migration/syn
 Label semantics in the canonical Gold — four states, strictly:
 
 - `true` / `false` — reviewed decision.
-- `null` — genuinely uncertain; the analyzer answering `null` is the
-  *correct* expectation (validated, never skipped).
+- `null` — an **operational-null expectation** (the analyzer correctly
+  produces no valid assessment, e.g. missing media defers the conclusion);
+  validated, never skipped. Semantic-null (model-uncertainty) expectations
+  were removed with the binary analyzer contract — the model returns
+  only `true`/`false`, and a model-returned `null` is a validation failure.
 - *absent expectation* — not labeled / not applicable; never scored.
 
 Each canonical case carries: stable `case_id`, family, chat type,
@@ -34,11 +37,21 @@ that is unlabeled for one analyzer is simply never scored for it.
 
 | Dataset | Contents | Examples | Link |
 |---|---|---|---|
-| `echo-guard-security` | one example per Security-labeled checkpoint | 67 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/fb698d7a-1164-4119-a6b5-f932818f6ea2) |
-| `echo-guard-exposure` | one example per Exposure-labeled checkpoint | 20 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/99852d76-ea46-4a01-bdce-874f5e94c8e2) |
-| `echo-guard-security-judge` | generated judge cases (all variants) | 297 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/b4ea17d5-08ff-45e4-9545-e559cfcc20a7) |
-| `echo-guard-exposure-judge` | generated judge cases (all variants) | 80 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/275c9da9-7c6b-4966-b7bc-77b40c59619a) |
+| `echo-guard-security` | one example per Security-labeled checkpoint | 75 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/fb698d7a-1164-4119-a6b5-f932818f6ea2) |
+| `echo-guard-exposure` | one example per Exposure-labeled checkpoint | 28 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/99852d76-ea46-4a01-bdce-874f5e94c8e2) |
+| `echo-guard-security-judge` | generated judge cases (all variants) | 322 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/b4ea17d5-08ff-45e4-9545-e559cfcc20a7) |
+| `echo-guard-exposure-judge` | generated judge cases (all variants) | 114 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/275c9da9-7c6b-4966-b7bc-77b40c59619a) |
 | `echo-guard-incident-matcher` | self-contained assessment+history examples | 17 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/b2ee7f81-b784-4d29-9585-8c7e9404774d) |
+
+Example counts are the non-restricted (uploadable) projection of the
+local canonical Gold: 82 Security-labeled and 29 Exposure-labeled
+checkpoints, of which 7 Security and 1 Exposure are restricted-origin
+(`real_pseudonymized`) and run only locally with
+`GUARD_EVAL_INCLUDE_REAL=1` (uploads are then disabled by the runner).
+The counts above reflect the local Gold as of the binary-contract
+re-labeling; the remote datasets carry whatever was last synchronized
+— always verify counts against `canonical_v1.json` when the local
+file changes.
 
 **The migration has been applied and verified** (2026-12-03): every
 dataset was read back and checked for example counts, stable IDs,
@@ -179,6 +192,18 @@ frozen dataset version, and `GUARD_EVAL_SPLIT` selecting a split).
 | `GUARD_EVAL_INPUT_ORDER` | `optimized` (default) or `legacy` (pre-change user-payload ordering; comparison only) |
 | `GUARD_EVAL_REQUEST_TIMEOUT_SECONDS` | bounded provider request timeout; default 60, allowed 1–300 |
 | `GUARD_EVAL_DATASET_VERSION` | frozen dataset tag / ISO datetime |
+| `GUARD_EVAL_RESULTS_JSON` | local path for the per-example results dump used by offline rescoring (privacy-minimal: identity metadata, Gold expectations, decision-level outputs and feedback scores — never conversation inputs or free-text summary/reason/explanation fields; keep it under the git-ignored `tests/evaluation/results/`) |
+
+The results dump enables offline rescoring
+(`scripts/rescore_guard_recorded_runs.py`): recorded outputs are scored
+against any Gold file without new LLM calls, with abstention-aware
+metrics — conditional precision/recall (definitive predictions only)
+next to the effective positive detection rate (abstentions count as
+non-detections), decision coverage, and legacy-null counts by Gold
+class. `--cell-e-gold` restricts scoring to checkpoints whose
+expectation is identical in both Gold files (the unchanged
+strict-label comparison population); `--compare-results` produces
+per-checkpoint decision transitions between two dump sets.
 
 Run the incremental cache benchmark (synthetic conversation bodies, production
 serializers and model settings; no LangSmith traces or uploads):
@@ -230,11 +255,25 @@ labeled), `evidence_within_prefix`, `required_evidence_covered`,
   multi-accepted checkpoints are excluded from binary denominators)
 - false positives / false negatives / true positives / true negatives
 - uncertain predictions and uncertainty errors (expected-`null`
-  answered concretely, or a confident label answered `null`)
+  answered concretely, or a confident label answered `null`) —
+  **`uncertainty_errors` is a diagnostic metric, not a count of
+  incorrect decisions**: it includes abstentions that are
+  Gold-accepted on multi-accepted expectations. Report it alongside
+  decision accuracy, never as a failure count on its own.
 - uncertainty accuracy over expected-`null` checkpoints
 - role accuracy where labeled, category accuracy where labeled
 - evidence failures (references outside the checkpoint prefix;
   required evidence not covered)
+
+For abstention-aware comparisons (binary-contract evaluations), use
+the offline rescoring utility
+(`scripts/rescore_guard_recorded_runs.py`), which additionally reports
+conditional precision/recall among definitive predictions, the
+effective positive detection rate (abstentions count as
+non-detections), decision coverage, legacy-null counts by Gold class,
+per-repetition mean/std/min–max, and per-checkpoint decision stability
+— always distinguishing repeated observations from distinct
+checkpoints.
 
 ## Experiments and comparisons
 
@@ -268,16 +307,16 @@ is an explicit human decision — nothing advances automatically.
 
 ### Expected API call counts
 
-Standalone suites (per repetition, defaults):
+Standalone suites (per repetition, defaults, non-restricted local Gold):
 
 | Suite | LLM calls |
 |---|---|
-| Security analyzer | 67 |
-| Exposure analyzer | 20 |
-| Security judge | 297 |
-| Exposure judge | 80 |
+| Security analyzer | 75 |
+| Exposure analyzer | 28 |
+| Security judge | 322 |
+| Exposure judge | 114 |
 | Incident matcher | 17 |
-| **Total (all five standalone)** | **481** |
+| **Total (all five standalone)** | **556** |
 
 The umbrella `-m eval_guard` selection additionally runs the Incident
 Tracker integration evaluations (`test_incident_tracker_eval.py`,

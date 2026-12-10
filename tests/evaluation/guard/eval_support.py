@@ -40,6 +40,7 @@ __all__ = [
     "EvalOptions",
     "build_openai_eval_client",
     "conversation_from_payload",
+    "dump_results_json",
     "eval_request_timeout_seconds",
     "legacy_judge_request",
     "legacy_user_message",
@@ -63,6 +64,92 @@ __all__ = [
 GOLD_PATH = Path(__file__).resolve().parent / "gold" / "canonical_v1.json"
 
 _GOLD_CACHE: CanonicalGoldDataset | None = None
+
+# Free-text fields excluded from results dumps: they can quote or
+# paraphrase conversation content, and restricted-origin rows must stay
+# privacy-minimal in local artifacts.
+_DUMP_TEXT_KEYS = frozenset({"summary", "reason", "explanation"})
+
+
+def _dump_score(item: Any) -> Any:
+    if isinstance(item, dict):
+        return item.get("score")
+    return getattr(item, "score", None)
+
+
+def _dump_key(item: Any) -> Any:
+    if isinstance(item, dict):
+        return item.get("key")
+    return getattr(item, "key", None)
+
+
+def _dump_get(obj: Any, key: str) -> Any:
+    """Read a field from a dict-like row or a pydantic model."""
+    if isinstance(obj, dict):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
+async def dump_results_json(results: Any, *, component: str) -> None:
+    """Record per-example evaluation outputs for offline rescoring.
+
+    Enabled by ``GUARD_EVAL_RESULTS_JSON=<path>`` (no-op when unset). The
+    dump carries identity metadata, Gold expectations, decision-level run
+    outputs and feedback scores — never conversation inputs and never the
+    free-text summary/reason/explanation fields. The path is expected
+    under the git-ignored ``tests/evaluation/results/`` directory so
+    restricted-origin rows (decisions and message IDs only) never leave
+    the local machine. Rows for a repeated component are replaced on
+    re-run, so the file accumulates one entry per suite.
+    """
+    path = os.environ.get("GUARD_EVAL_RESULTS_JSON")
+    if not path:
+        return
+    rows: list[dict[str, Any]] = []
+    async for row in results:
+        example = _dump_get(row, "example") or {}
+        run = _dump_get(row, "run") or {}
+        metadata = dict(_dump_get(example, "metadata") or {})
+        outputs = {
+            key: value
+            for key, value in dict(_dump_get(run, "outputs") or {}).items()
+            if key not in _DUMP_TEXT_KEYS
+        }
+        feedback = _dump_get(_dump_get(row, "evaluation_results"), "results") or []
+        scores = {_dump_key(item): _dump_score(item) for item in feedback}
+        rows.append(
+            {
+                "example_key": metadata.get("example_key"),
+                "case_id": metadata.get("case_id"),
+                "checkpoint_id": metadata.get("checkpoint_id"),
+                "variant": metadata.get("variant"),
+                "variant_group": metadata.get("variant_group"),
+                "origin": metadata.get("origin"),
+                "split": metadata.get("split"),
+                "family": metadata.get("family"),
+                "gold": _dump_get(example, "outputs"),
+                "output": outputs,
+                "scores": scores,
+            }
+        )
+    payload: dict[str, Any] = {}
+    target = Path(path)
+    if target.exists():
+        try:
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                payload = loaded
+        except (json.JSONDecodeError, OSError):
+            payload = {}
+    payload[component] = rows
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    tmp.replace(target)
+    print(f"results dump: {target} ({component}: {len(rows)} rows)")
 
 
 @dataclass(frozen=True)
@@ -714,6 +801,26 @@ def make_judge_target(judge: Any, *, policy_version: str) -> Any:
         return {
             "verdict": evaluation.verdict.value,
             "failure_categories": list(evaluation.failure_categories),
+            "expected_correction_decision": (
+                evaluation.expected_correction.decision
+                if evaluation.expected_correction is not None
+                else None
+            ),
+            "expected_correction_category": (
+                evaluation.expected_correction.category
+                if evaluation.expected_correction is not None
+                else None
+            ),
+            "expected_correction_child_role": (
+                evaluation.expected_correction.child_role
+                if evaluation.expected_correction is not None
+                else None
+            ),
+            "expected_correction_evidence_message_ids": (
+                list(evaluation.expected_correction.evidence_message_ids)
+                if evaluation.expected_correction is not None
+                else []
+            ),
             "explanation": evaluation.explanation,
             "prompt_tokens": evaluation.prompt_tokens,
             "completion_tokens": evaluation.completion_tokens,

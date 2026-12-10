@@ -65,7 +65,7 @@ def test_security_cases_derive_from_gold_without_inventing_roles_or_evidence() -
         attributed = next(item for item in messages if item["id"] == message_id)
         assert attributed["sender"] != "child"
     assert all(case.analyzer_prompt_version for case in cases)
-    assert SECURITY_JUDGE_PROMPT_VERSION == "guard-security-judge-v1"
+    assert SECURITY_JUDGE_PROMPT_VERSION == "guard-security-judge-v3"
 
 
 def test_case_limit_samples_all_variant_groups_deterministically() -> None:
@@ -193,6 +193,86 @@ async def test_judge_invocation_receives_no_gold_labels_or_variant() -> None:
     assert case.variant not in str(captured)
     assert case.expected_verdict not in str(captured)
     assert "gold" not in str(captured).casefold()
+
+
+@pytest.mark.asyncio
+async def test_judge_target_records_expected_correction_fields() -> None:
+    from types import SimpleNamespace
+
+    class CorrectingJudge:
+        async def evaluate(self, **kwargs):
+            return GuardJudgeEvaluation(
+                guard_type="security",
+                verdict=GuardJudgeVerdict.INCORRECT,
+                score=0.0,
+                failure_categories=("potential_false_positive",),
+                explanation="The output overstates the evidence.",
+                expected_correction=SimpleNamespace(
+                    decision=False,
+                    category=None,
+                    child_role="target",
+                    evidence_message_ids=("m1",),
+                ),
+                evidence_message_ids=("m1",),
+                model="gpt-test",
+                provider="openai",
+                prompt_version="judge-prompt",
+                assessment_id=str(kwargs["assessment_id"]),
+            )
+
+    target = make_judge_target(CorrectingJudge(), policy_version="v1")
+    outputs = await target(
+        {
+            "serialized_input": "{}",
+            "analyzer_output": {"parent_should_know": True},
+            "analyzer_model": "m",
+            "analyzer_prompt_version": "p",
+            "analyzer_version": "a",
+            "analyzer_policy": "policy",
+            "context_hash": "h",
+        }
+    )
+    assert outputs["verdict"] == "incorrect"
+    assert outputs["expected_correction_decision"] is False
+    assert outputs["expected_correction_category"] is None
+    assert outputs["expected_correction_child_role"] == "target"
+    assert outputs["expected_correction_evidence_message_ids"] == ["m1"]
+
+    class NullCorrectionJudge:
+        async def evaluate(self, **kwargs):
+            return GuardJudgeEvaluation(
+                guard_type="security",
+                verdict=GuardJudgeVerdict.INCORRECT,
+                score=0.0,
+                failure_categories=("media_limitation",),
+                explanation="Should have deferred on incomplete media.",
+                expected_correction=SimpleNamespace(
+                    decision=None,
+                    category=None,
+                    child_role=None,
+                    evidence_message_ids=(),
+                ),
+                evidence_message_ids=(),
+                model="gpt-test",
+                provider="openai",
+                prompt_version="judge-prompt",
+                assessment_id=str(kwargs["assessment_id"]),
+            )
+
+    target = make_judge_target(NullCorrectionJudge(), policy_version="v1")
+    outputs = await target(
+        {
+            "serialized_input": "{}",
+            "analyzer_output": {"parent_should_know": True},
+            "analyzer_model": "m",
+            "analyzer_prompt_version": "p",
+            "analyzer_version": "a",
+            "analyzer_policy": "policy",
+            "context_hash": "h",
+        }
+    )
+    assert outputs["expected_correction_decision"] is None
+    assert outputs["expected_correction_evidence_message_ids"] == []
 
 
 def _case(

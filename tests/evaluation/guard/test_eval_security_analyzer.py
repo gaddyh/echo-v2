@@ -37,6 +37,7 @@ from tests.evaluation.guard.eval_support import (
     assert_full_contract,
     build_openai_eval_client,
     dataset_version_for_metadata,
+    dump_results_json,
     full_contract_rate,
     load_examples,
     make_security_target,
@@ -106,6 +107,7 @@ async def test_security_analyzer_gold(monkeypatch: pytest.MonkeyPatch) -> None:
         print(f"experiment: {results.url or results.experiment_name}")
     else:
         print(f"local evaluation: {results.experiment_name}")
+    await dump_results_json(results, component="security")
     rate = await full_contract_rate(results)
     print(f"full_contract pass rate: {rate}")
     print(f"decision metrics: {summary_metrics_for(results)}")
