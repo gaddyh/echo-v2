@@ -8,7 +8,10 @@ from echo_v2.services.prompt_cache import CacheableContent, build_cacheable_cont
 
 
 def _make_payload(
-    messages: list[dict], *, window_end: str = "2026-11-29T12:00:00+00:00"
+    messages: list[dict],
+    *,
+    window_end: str = "2026-11-29T12:00:00+00:00",
+    window_start: str = "2026-11-29T00:00:00+00:00",
 ) -> str:
     return json.dumps(
         {
@@ -17,7 +20,7 @@ def _make_payload(
             "timezone": "Asia/Jerusalem",
             "messages": messages,
             "window": {
-                "start": "2026-11-29T00:00:00+00:00",
+                "start": window_start,
                 "end": window_end,
                 "truncated": False,
                 "omitted_message_count": 0,
@@ -42,6 +45,40 @@ def _make_messages(count: int) -> list[dict]:
 def _get_text_blocks(result: CacheableContent) -> list[str]:
     assert isinstance(result.content, list), "expected block list"
     return [block["text"] for block in result.content]
+
+
+def _block_ends(blocks: list[str]) -> list[int]:
+    ends: list[int] = []
+    offset = 0
+    for text in blocks:
+        offset += len(text)
+        ends.append(offset)
+    return ends
+
+
+def _expected_block_ends(
+    serialized: str, messages: list[dict], *, batch_size: int = 10
+) -> list[int]:
+    """Independent oracle for block-end offsets.
+
+    Recomputes where breakpoints must land by re-serializing each message
+    on its own and walking the array layout, without reusing any utility
+    logic under test.
+    """
+    array_open = serialized.index('"messages":[') + len('"messages":[')
+    sizes = [
+        len(json.dumps(m, ensure_ascii=False, separators=(",", ":"))) for m in messages
+    ]
+
+    def after(k: int) -> int:
+        return array_open + sum(sizes[:k]) + (k - 1)
+
+    total = len(messages)
+    ends = {array_open}
+    ends.update(after(k) for k in range(batch_size, total + 1, batch_size))
+    ends.add(after(total))
+    ends.add(len(serialized))
+    return sorted(ends)
 
 
 class TestByteForByteEquality:
@@ -85,15 +122,19 @@ class TestAppendStability:
     def test_completed_blocks_identical_when_messages_appended(self):
         base_messages = _make_messages(20)
         serialized_20 = _make_payload(base_messages)
-        result_20 = build_cacheable_content(serialized_20)
-        blocks_20 = _get_text_blocks(result_20)
+        blocks_20 = _get_text_blocks(build_cacheable_content(serialized_20))
 
-        serialized_30 = _make_payload(base_messages + _make_messages(10)[20:])
-        result_30 = build_cacheable_content(serialized_30)
-        blocks_30 = _get_text_blocks(result_30)
+        appended = base_messages + _make_messages(30)[20:]
+        assert len(appended) == 30
+        serialized_30 = _make_payload(appended, window_end="2026-11-29T13:00:00+00:00")
+        blocks_30 = _get_text_blocks(build_cacheable_content(serialized_30))
 
-        # The first block (metadata + first batch) must be identical
-        assert blocks_20[0] == blocks_30[0], "first batch block differs"
+        # Every completed block (stable metadata + full message batches)
+        # must stay byte-identical as the conversation grows; only the
+        # trailing suffix block (window fields) may change.
+        assert len(blocks_20) == 4  # metadata, two batches, window suffix
+        completed_20 = blocks_20[:-1]
+        assert blocks_30[: len(completed_20)] == completed_20
 
     def test_first_batch_identical_across_10_20_30_50(self):
         serialized_10 = _make_payload(_make_messages(10))
@@ -101,12 +142,16 @@ class TestAppendStability:
         serialized_30 = _make_payload(_make_messages(30))
         serialized_50 = _make_payload(_make_messages(50))
 
-        block_10 = _get_text_blocks(build_cacheable_content(serialized_10))[0]
-        block_20 = _get_text_blocks(build_cacheable_content(serialized_20))[0]
-        block_30 = _get_text_blocks(build_cacheable_content(serialized_30))[0]
-        block_50 = _get_text_blocks(build_cacheable_content(serialized_50))[0]
-
-        assert block_10 == block_20 == block_30 == block_50
+        first_batches = [
+            _get_text_blocks(build_cacheable_content(serialized))[1]
+            for serialized in (
+                serialized_10,
+                serialized_20,
+                serialized_30,
+                serialized_50,
+            )
+        ]
+        assert len(set(first_batches)) == 1
 
 
 class TestBoundaryPlacement:
@@ -115,23 +160,13 @@ class TestBoundaryPlacement:
         result = build_cacheable_content(serialized)
         blocks = _get_text_blocks(result)
 
-        # With 10 messages and batch_size=10, there should be a block
-        # ending at message 10's closing brace, before the array `]`
-        # and before any window metadata.
-        # The array close is at the position of `]` in the serialized string.
+        # With 10 messages and batch_size=10, a block must end exactly at
+        # message 10's closing brace — the position of the array's `]` —
+        # so the completed batch is cached separately from the window
+        # suffix that follows.
         array_close = serialized.rfind('],"window"')
         assert array_close > 0
-
-        # At least one block must end before the array close
-        block_ends = []
-        offset = 0
-        for text in blocks:
-            offset += len(text)
-            block_ends.append(offset)
-        assert any(end <= array_close for end in block_ends), (
-            f"no block ends before array close at {array_close}; "
-            f"block ends: {block_ends}"
-        )
+        assert array_close in _block_ends(blocks)
 
     def test_breakpoint_not_inside_message_text(self):
         serialized = _make_payload(_make_messages(25))
@@ -147,11 +182,12 @@ class TestBoundaryPlacement:
         serialized = _make_payload(_make_messages(35))
         result = build_cacheable_content(serialized, batch_size=5)
         blocks = _get_text_blocks(result)
-        # With batch_size=5, boundaries at 5,10,15,20,25,30 plus array_end
-        # Should produce more blocks than batch_size=10
+        # batch_size=5: metadata block, batches at 5..30, the partial
+        # 31-35 batch, and the window suffix.
         result_10 = build_cacheable_content(serialized, batch_size=10)
         blocks_10 = _get_text_blocks(result_10)
-        assert len(blocks) >= len(blocks_10)
+        assert len(blocks) == 9
+        assert len(blocks_10) == 6
 
 
 class TestNoModification:
@@ -170,6 +206,99 @@ class TestNoModification:
         result = build_cacheable_content(serialized)
         joined = "".join(_get_text_blocks(result))
         assert joined == serialized
+
+
+class TestIncrementalBoundaries:
+    """Defect 1: batch breakpoints must land after each message batch.
+
+    A 40-message conversation with the default batch size must produce
+    breakpoints after messages 10, 20, 30 and 40 — not a single block
+    containing the whole message array.
+    """
+
+    def test_40_messages_produce_incremental_batch_blocks(self):
+        messages = _make_messages(40)
+        serialized = _make_payload(messages)
+        result = build_cacheable_content(serialized)
+        blocks = _get_text_blocks(result)
+
+        assert len(blocks) >= 5, f"only {len(blocks)} blocks for 40 messages"
+        assert _block_ends(blocks) == _expected_block_ends(serialized, messages)
+
+    def test_exact_batch_multiple_includes_final_batch_boundary(self):
+        messages = _make_messages(10)
+        serialized = _make_payload(messages)
+        result = build_cacheable_content(serialized)
+        blocks = _get_text_blocks(result)
+
+        assert _block_ends(blocks) == _expected_block_ends(serialized, messages)
+
+    def test_non_multiple_total_cuts_at_array_content_end(self):
+        messages = _make_messages(45)
+        serialized = _make_payload(messages)
+        result = build_cacheable_content(serialized)
+        blocks = _get_text_blocks(result)
+
+        assert _block_ends(blocks) == _expected_block_ends(serialized, messages)
+
+    def test_short_history_still_cuts_after_last_message(self):
+        messages = _make_messages(5)
+        serialized = _make_payload(messages)
+        result = build_cacheable_content(serialized)
+        blocks = _get_text_blocks(result)
+
+        assert _block_ends(blocks) == _expected_block_ends(serialized, messages)
+
+
+class TestGrowthStability:
+    """Breakpoint blocks must survive the real conversation change modes."""
+
+    def test_window_end_change_preserves_all_message_blocks(self):
+        messages = _make_messages(25)
+        serialized_a = _make_payload(messages)
+        serialized_b = _make_payload(messages, window_end="2026-11-29T15:30:00+00:00")
+
+        blocks_a = _get_text_blocks(build_cacheable_content(serialized_a))
+        blocks_b = _get_text_blocks(build_cacheable_content(serialized_b))
+
+        # Everything up to and including the last message must be
+        # byte-identical; only the window suffix block may differ.
+        assert blocks_a[:-1] == blocks_b[:-1]
+        assert blocks_a[-1] != blocks_b[-1]
+
+    def test_message_edit_keeps_untouched_batch_blocks_identical(self):
+        messages = _make_messages(20)
+        edited = [dict(m) for m in messages]
+        edited[4]["text"] = "edited message text with שלום 🎉"
+
+        serialized = _make_payload(messages)
+        serialized_edited = _make_payload(edited)
+
+        blocks = _get_text_blocks(build_cacheable_content(serialized))
+        blocks_edited = _get_text_blocks(build_cacheable_content(serialized_edited))
+
+        # Stable metadata prefix and the untouched m11-20 batch stay
+        # byte-identical; only the batch containing the edit changes.
+        assert blocks[0] == blocks_edited[0]
+        assert blocks[1] != blocks_edited[1]
+        assert blocks[2] == blocks_edited[2]
+
+    def test_day_rollover_keeps_only_metadata_prefix(self):
+        day_one = _make_payload(_make_messages(20))
+        day_two = _make_payload(
+            [
+                {"id": f"d2-{i}", "sender": "other", "text": f"Day two {i}"}
+                for i in range(1, 21)
+            ],
+            window_start="2026-11-30T00:00:00+00:00",
+            window_end="2026-11-30T12:00:00+00:00",
+        )
+
+        blocks_one = _get_text_blocks(build_cacheable_content(day_one))
+        blocks_two = _get_text_blocks(build_cacheable_content(day_two))
+
+        assert blocks_one[0] == blocks_two[0]
+        assert blocks_one[1] != blocks_two[1]
 
 
 class TestDeterminism:
@@ -276,3 +405,63 @@ class TestJudgePayload:
         result = build_cacheable_content(serialized)
         joined = "".join(_get_text_blocks(result))
         assert joined == serialized
+
+    def test_unicode_escaped_serialization_falls_back(self):
+        """ensure_ascii=True JSON re-serializes differently than compact.
+
+        The item-size arithmetic assumes the compact layout; an escaped
+        serialization must fall back rather than place breakpoints at
+        arbitrary offsets.
+        """
+        payload = {
+            "messages": [
+                {"id": f"m{i}", "sender": "child", "text": f"שלום {i} 🎉"}
+                for i in range(1, 26)
+            ],
+            "window": {"end": "2026-12-11T12:00:00+00:00"},
+        }
+        serialized = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+        result = build_cacheable_content(serialized)
+        assert result.content == serialized
+        assert result.request_options == {}
+
+    def test_whitespace_layout_falls_back(self):
+        serialized = ' {"messages": [{"id": "m1"}, {"id": "m2"}]}'
+        result = build_cacheable_content(serialized)
+        assert result.content == serialized
+        assert result.request_options == {}
+
+    def test_space_before_separator_falls_back(self):
+        serialized = '{"messages":[{"id":"m1"} , {"id":"m2"}]}'
+        result = build_cacheable_content(serialized)
+        assert result.content == serialized
+        assert result.request_options == {}
+
+    def test_item_size_drift_cancelling_at_array_end_falls_back(self):
+        # Escaped unicode re-serializes shorter and non-canonical numbers
+        # longer; here the drift cancels exactly at the array end, so the
+        # closing-bracket check passes but an intermediate boundary lands
+        # mid-item — the per-item separator check must reject it.
+        serialized = '{"messages":[{"t":"a\\u00e9"},{"n":1e2},{"n":1e3}]}'
+        result = build_cacheable_content(serialized)
+        assert result.content == serialized
+        assert result.request_options == {}
+
+    def test_non_canonical_number_falls_back(self):
+        # 1e2 parses to 100.0 and re-serializes longer, shifting the
+        # computed offsets past the end of the original string.
+        serialized = '{"messages":[{"n":1e2}]}'
+        result = build_cacheable_content(serialized)
+        assert result.content == serialized
+        assert result.request_options == {}
+
+
+class TestCommonPrefixLength:
+    def test_prefix_relationship_returns_min_length(self):
+        from echo_v2.services.prompt_cache import _common_prefix_length
+
+        assert _common_prefix_length("abc", "abcdef") == 3
+        assert _common_prefix_length("abcdef", "abc") == 3
+        assert _common_prefix_length("abc", "abc") == 3
+        assert _common_prefix_length("abcd", "abce") == 3
+        assert _common_prefix_length("", "abc") == 0

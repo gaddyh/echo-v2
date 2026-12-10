@@ -246,13 +246,18 @@ def test_translated_request_keeps_prompt_cache_split_markers() -> None:
 
     assert cached.request_options == {"prompt_cache_options": {"mode": "explicit"}}
     texts = [block["text"] for block in cached.content]
-    assert len(texts) == 2
+    # Policy + stable metadata prefix, the message array (boundary after
+    # the final message), the embedded window tail, then the analyzer
+    # output — incremental breakpoints inside the escaped input, not a
+    # single breakpoint after the whole analyzer input.
+    assert len(texts) == 4
     assert '"production_analyzer_input":"' in texts[0]
     # The embedded input is JSON-escaped inside the judge request; the
     # short IDs are present and the original UUIDs are absent.
-    assert '\\"id\\":\\"M1\\"' in texts[0]
-    assert UUID_A not in texts[0]
-    assert texts[0] + texts[1] == request
+    joined = "".join(texts)
+    assert '\\"id\\":\\"M1\\"' in joined
+    assert UUID_A not in joined
+    assert joined == request
 
 
 @pytest.mark.asyncio

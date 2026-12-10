@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any
 
 __all__ = [
     "CacheableContent",
     "build_cacheable_content",
+    "message_boundary_offsets",
 ]
 
 
@@ -53,25 +55,22 @@ def _resolve_path(payload: dict[str, Any], path: tuple[str, ...]) -> list[Any] |
     return node if isinstance(node, list) else None
 
 
-def _truncated_json(payload: dict[str, Any], path: tuple[str, ...], count: int) -> str:
-    """Re-serialize ``payload`` with only the first ``count`` items at ``path``.
+def _empty_array_json(payload: dict[str, Any], path: tuple[str, ...]) -> str:
+    """Re-serialize ``payload`` with the list at ``path`` emptied.
 
-    Preserves key order at every level. When the path target is not a list
-    or is missing, returns the full serialization.
+    Preserves key order at every level and never mutates ``payload``:
+    the containers along ``path`` are copied before the replacement is
+    spliced in (sibling keys are shared — serialization only reads
+    them). Assumes ``path`` resolves to a list (callers validate via
+    ``_resolve_path``).
     """
-    root: Any = payload
+    copied: dict[str, Any] = dict(payload)
+    node = copied
     for key in path[:-1]:
-        root = root.get(key, {}) if isinstance(root, dict) else {}
-
-    if not isinstance(root, dict) or path[-1] not in root:
-        return _compact_json(payload)
-
-    target = root[path[-1]]
-    if not isinstance(target, list) or count >= len(target):
-        return _compact_json(payload)
-
-    root[path[-1]] = target[:count]
-    return _compact_json(payload)
+        node[key] = dict(node[key])
+        node = node[key]
+    node[path[-1]] = []
+    return _compact_json(copied)
 
 
 def _common_prefix_length(a: str, b: str) -> int:
@@ -86,28 +85,85 @@ def _find_boundary_offsets(
     serialized: str,
     payload: dict[str, Any],
     path: tuple[str, ...],
-    total: int,
+    items: list[Any],
 ) -> dict[int, int] | None:
     """Byte offset in ``serialized`` right after each item's closing delimiter.
 
     Returns a mapping from item index (1-based, meaning "after N items")
-    to the byte position immediately after the Nth item's closing
-    ``}`` or ``]``. Returns None if the path is invalid.
+    to the byte position immediately after the Nth item's closing ``}``
+    or ``]``; index ``total`` maps to the position right after the LAST
+    item (before the array's closing ``]``), and index 0 maps to the
+    position right after the array's opening ``[``. Returns None if the
+    serialized layout does not match the parsed payload's compact
+    serialization.
     """
-    items = _resolve_path(payload, path)
-    if items is None:
+    total = len(items)
+    array_open = _common_prefix_length(_empty_array_json(payload, path), serialized)
+    if array_open <= 0:
         return None
 
-    offsets: dict[int, int] = {
-        0: _common_prefix_length(_truncated_json(payload, path, 0), serialized)
-    }
-    for index in range(1, total + 1):
-        if index == total:
-            offsets[index] = len(serialized)
-            continue
-        prefix = _truncated_json(payload, path, index)
-        offsets[index] = _common_prefix_length(prefix, serialized)
+    offsets: dict[int, int] = {0: array_open}
+    cursor = array_open
+    for index, item in enumerate(items, start=1):
+        if index > 1:
+            cursor += 1  # the "," separator before this item
+        cursor += len(_compact_json(item))
+        offsets[index] = cursor
+
+    # The arithmetic assumes the compact serialization layout (items
+    # joined by "," inside "[...]"); verify the delimiters so that any
+    # other layout (whitespace, unicode escapes, non-canonical numbers)
+    # falls back instead of placing breakpoints at arbitrary positions.
+    if offsets[total] >= len(serialized):
+        return None
+    if serialized[array_open - 1] != "[" or serialized[offsets[total]] != "]":
+        return None
+    if any(serialized[offsets[index]] != "," for index in range(1, total)):
+        return None
     return offsets
+
+
+def message_boundary_offsets(
+    serialized_json: str,
+    *,
+    message_array_path: tuple[str, ...] = ("messages",),
+    batch_size: int = 10,
+) -> list[int] | None:
+    """Byte offsets of cacheable message boundaries within ``serialized_json``.
+
+    Returns sorted offsets: right after the message array's opening ``[``
+    (the stable metadata prefix), after every completed batch of
+    ``batch_size`` messages (including a final exact batch at the total),
+    and after the last message (the array content end, before any suffix
+    fields like ``window`` or analyzer output). Returns None when the
+    payload is not cacheable (empty input, ``batch_size`` < 1, invalid
+    JSON, non-dict root, or a missing/empty message array).
+    """
+    if not serialized_json or batch_size < 1:
+        return None
+    try:
+        payload = json.loads(serialized_json)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    items = _resolve_path(payload, message_array_path)
+    if items is None or not items:
+        return None
+
+    total = len(items)
+    offsets = _find_boundary_offsets(
+        serialized_json, payload, message_array_path, items
+    )
+    if offsets is None:
+        return None
+
+    boundaries = {offsets[0], offsets[total]}
+    boundaries.update(
+        offsets[index] for index in range(batch_size, total + 1, batch_size)
+    )
+    return sorted(boundaries)
 
 
 def build_cacheable_content(
@@ -119,7 +175,10 @@ def build_cacheable_content(
     """Split a serialized JSON string into cacheable text content blocks.
 
     The function produces OpenAI text content blocks with explicit
-    ``prompt_cache_breakpoint`` annotations at stable message boundaries.
+    ``prompt_cache_breakpoint`` annotations at stable message boundaries:
+    after the stable metadata prefix, after every completed
+    ``batch_size``-message batch (including a final exact batch), and
+    after the last message before the changing suffix fields.
     Concatenating the ``text`` field of all blocks reproduces
     ``serialized_json`` byte-for-byte.
 
@@ -134,70 +193,21 @@ def build_cacheable_content(
         explicit caching options, or the original string with empty
         options when safe splitting is impossible.
     """
-    if not serialized_json or batch_size < 1:
-        return CacheableContent(content=serialized_json, request_options={})
-
-    try:
-        payload = json.loads(serialized_json)
-    except (json.JSONDecodeError, TypeError):
-        return CacheableContent(content=serialized_json, request_options={})
-
-    if not isinstance(payload, dict):
-        return CacheableContent(content=serialized_json, request_options={})
-
-    items = _resolve_path(payload, message_array_path)
-    if items is None or not items:
-        return CacheableContent(content=serialized_json, request_options={})
-
-    total = len(items)
-    offsets = _find_boundary_offsets(
-        serialized_json, payload, message_array_path, total
+    boundaries = message_boundary_offsets(
+        serialized_json,
+        message_array_path=message_array_path,
+        batch_size=batch_size,
     )
-    if offsets is None:
+    if boundaries is None:
         return CacheableContent(content=serialized_json, request_options={})
 
-    # Boundaries: every completed batch, the end of the array, and the
-    # end of the string. The end of the array (before any suffix fields
-    # like window or analyzer output) is a stable cut regardless of how
-    # many messages follow.
-    boundary_indices = {
-        index for index in range(batch_size, total + 1, batch_size) if index < total
-    }
-
-    # Find the end of the message array by comparing the full
-    # serialization with one where the array is emptied.
-    empty_array_json = _truncated_json(payload, message_array_path, 0)
-    array_end = _common_prefix_length(empty_array_json, serialized_json)
-
-    boundary_offsets = {offsets[index] for index in boundary_indices}
-    boundary_offsets.discard(len(serialized_json))
-    if array_end < len(serialized_json) and array_end > 0:
-        boundary_offsets.add(array_end)
-
-    cut_points = sorted({0, *boundary_offsets, len(serialized_json)})
-
-    # Validate: all cut points must be distinct and within the string
-    if len(cut_points) < 2:
-        return CacheableContent(content=serialized_json, request_options={})
-
-    blocks: list[dict[str, Any]] = []
-    for i in range(len(cut_points) - 1):
-        start = cut_points[i]
-        end = cut_points[i + 1]
-        text = serialized_json[start:end]
-        if not text:
-            return CacheableContent(content=serialized_json, request_options={})
-        blocks.append(
-            {
-                "type": "text",
-                "text": text,
-                "prompt_cache_breakpoint": {"mode": "explicit"},
-            }
-        )
-
-    # Final byte-for-byte validation
-    joined = "".join(block["text"] for block in blocks)
-    if joined != serialized_json:
-        return CacheableContent(content=serialized_json, request_options={})
-
+    cut_points = [0, *boundaries, len(serialized_json)]
+    blocks = [
+        {
+            "type": "text",
+            "text": serialized_json[start:end],
+            "prompt_cache_breakpoint": {"mode": "explicit"},
+        }
+        for start, end in pairwise(cut_points)
+    ]
     return CacheableContent(content=blocks, request_options=_explicit_cache_options())
