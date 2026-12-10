@@ -294,7 +294,10 @@ async def _conversation_at(
 async def _synthetic_stages(
     run_id: str, sizes: tuple[int, ...] = HISTORY_SIZES
 ) -> list[SimpleConversation]:
-    builder, _, child, chat, connection, start = await _build_synthetic_run(run_id)
+    total = max(sizes)
+    builder, _, child, chat, connection, start = await _build_synthetic_run(
+        run_id, max_messages=total, count=total
+    )
     return [
         await _conversation_at(
             builder,
@@ -726,7 +729,11 @@ async def run_growth(
     rows: list[dict[str, Any]] = []
     semaphore = asyncio.Semaphore(args.concurrency)
     variants = tuple(value for value in args.variants.split(",") if value)
-    sizes = (10, 20) if args.smoke else HISTORY_SIZES
+    sizes = (
+        (10, 20)
+        if args.smoke
+        else tuple(int(value) for value in args.history_sizes.split(",") if value)
+    )
 
     async def sequence(component: str, variant: str, repetition: int) -> None:
         runid = uuid4().hex[:10]
@@ -804,7 +811,7 @@ async def run_growth(
         "mode": "growth",
         "model": MODEL,
         "repetitions": args.repetitions,
-        "history_sizes": (10, 20) if args.smoke else HISTORY_SIZES,
+        "history_sizes": sizes,
         "variants": variants,
         "ttl": "provider implicit default 30m; D explicit mode with inherited default TTL",
         "rows": rows,
@@ -1954,6 +1961,11 @@ def main() -> None:
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--variants", default=",".join(VARIANTS))
+    parser.add_argument(
+        "--history-sizes",
+        default=",".join(str(size) for size in HISTORY_SIZES),
+        help="Comma-separated message counts for growth-mode stages",
+    )
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--output", default=_DEFAULT_OUTPUT)
     args = parser.parse_args()
