@@ -22,6 +22,7 @@ from echo_v2.observability.sanitizers import (
     safe_guard_analysis_output,
 )
 from echo_v2.observability.tracing import tracing_client
+from echo_v2.services.prompt_cache import build_cacheable_content
 
 if TYPE_CHECKING:
     from echo_v2.services.reporting.ai_usage_recorder import (
@@ -162,6 +163,7 @@ class SimpleSafetyAnalyzer:
         analyzer_version: str = SIMPLE_GUARD_ANALYZER_VERSION,
         max_retries: int = 1,
         recorder: AiUsageRecorder | None = None,
+        prompt_caching: bool = False,
     ) -> None:
         if max_retries < 0:
             raise ValueError("max_retries must be non-negative")
@@ -172,6 +174,7 @@ class SimpleSafetyAnalyzer:
         self._max_retries = max_retries
         self._is_reasoning_model = model.startswith(("gpt-5", "gpt-6", "o"))
         self._recorder = recorder
+        self._prompt_caching = prompt_caching
 
     async def analyze(self, conversation: SimpleConversation) -> SafetyAssessment:
         return (await self.analyze_with_raw(conversation)).assessment
@@ -191,13 +194,23 @@ class SimpleSafetyAnalyzer:
                 raw_response="",
             )
 
+        serialized_input = _build_user_message(conversation)
+        if self._prompt_caching:
+            cached = build_cacheable_content(serialized_input)
+            user_content: str | list[dict[str, Any]] = cached.content
+            cache_options = cached.request_options
+        else:
+            user_content = serialized_input
+            cache_options = {}
+
         request_kwargs: dict[str, Any] = {
             "model": self._model,
             "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user", "content": _build_user_message(conversation)},
+                {"role": "user", "content": user_content},
             ],
             "response_format": SimpleSafetyLLMOutput,
+            **cache_options,
         }
         if self._is_reasoning_model:
             request_kwargs["max_completion_tokens"] = 1200
