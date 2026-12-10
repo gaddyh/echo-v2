@@ -770,6 +770,25 @@ async def test_works_without_judge_snapshot() -> None:
     assert metadata["snapshot_completeness"] == "verified"
 
 
+async def test_legacy_prior_concern_context_is_not_presented_as_exact() -> None:
+    """A legacy security assessment that saw an unresolved prior concern cannot
+    have that context reconstructed — the snapshot is marked incomplete with an
+    explicit provenance, never verified/exact historical input."""
+    world = World(
+        assessment=replace(
+            security_assessment(input_content_hash=expected_hash()),
+            diagnostics={"prior_concern_id": "legacy-prior-assessment"},
+        )
+    )
+    await world.actions.save(world.action)
+    await world.record_negative_feedback()
+    await world.enqueue_review_job()
+    await world.worker().run_once()
+    metadata = world.client.created[0]["run"].extra["metadata"]
+    assert metadata["snapshot_completeness"] == "incomplete"
+    assert metadata["provenance"] == "reconstructed_prior_context_dropped"
+
+
 async def test_judge_snapshot_provides_exact_context() -> None:
     world = World(assessment=security_assessment())
     from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload

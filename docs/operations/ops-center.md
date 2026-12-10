@@ -55,7 +55,9 @@ surfaces. For AI-cost metric semantics, see
   `total + sum(excluded) == population` always holds. Reconciliation
   policy: historical semantic-null analyzer decisions (tri-state
   contract era; security identified by the persisted
-  `diagnostics.semantic_uncertainty` flag, exposure by exclusion of
+  `diagnostics.semantic_uncertainty` flag — legacy rows only, the
+  flag is no longer written for new assessments since the
+  previous-day-context removal, exposure by exclusion of
   operational markers under a tri-state version — verified across
   the judged era 2026-11-30 → 2026-12-10, a single tri-state
   version pair whose only operational-null paths all leave markers:

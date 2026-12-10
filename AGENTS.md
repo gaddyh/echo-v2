@@ -71,10 +71,11 @@ Migrations: `src/echo_v2/persistence/alembic/versions/` (head
 - Production is read-only by default and mutations require explicit
   approval (below).
 - Distinguish implemented from planned functionality. Planned (NOT
-  implemented): previous-day assessment removal,
-  PPI (Prediction-Powered Inference) pipeline
+  implemented): PPI (Prediction-Powered Inference) pipeline
   (`docs/engineering-procedures.md` → Planned work). Semantic-null
-  removal is implemented (binary analyzer LLM contracts).
+  removal is implemented (binary analyzer LLM contracts), as is the
+  previous-day assessment context removal (current-day-only analyzer
+  inputs, `baseline-b-v7-current-day`).
 - Full procedures: `docs/engineering-procedures.md`
   (investigation, planning, implementation, evaluation, datasets,
   production investigation, database safety, documentation

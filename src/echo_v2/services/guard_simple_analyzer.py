@@ -31,8 +31,8 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger("echo_v2.services.guard_simple_analyzer")
 
-SIMPLE_GUARD_PROMPT_VERSION = "baseline-b-v6-binary"
-SIMPLE_GUARD_ANALYZER_VERSION = "2026-12-10.1"
+SIMPLE_GUARD_PROMPT_VERSION = "baseline-b-v7-current-day"
+SIMPLE_GUARD_ANALYZER_VERSION = "2026-12-11.1"
 
 
 class SimpleSafetyLLMOutput(BaseModel):
@@ -139,10 +139,7 @@ object or activity remains uncertain. Do not require multiple independent
 signals when one explicit or credible safety signal is already sufficient.
 
 The answer is about whether this current observed conversation is worth a
-parent knowing. An unresolved prior concern is context, not an automatic true
-answer, and a quiet or empty current window is not proof that a prior concern
-was resolved. A prior uncertain or negative assessment is not evidence of harm
-by itself. If the child identity, supplied context, or model result cannot be
+parent knowing. If the child identity, supplied context, or model result cannot be
 trusted, the backend records an internal unknown outcome rather than a
 confident decision. Cite only exact message IDs supplied in the conversation.
 Write the summary in Hebrew.
@@ -360,23 +357,6 @@ def _build_user_message(conversation: SimpleConversation) -> str:
             "omitted_message_count": conversation.omitted_message_count,
         },
     }
-    if conversation.prior_concern is not None:
-        payload["unresolved_prior_concern"] = {
-            "parent_should_know": conversation.prior_concern.parent_should_know,
-            "child_role": conversation.prior_concern.child_role.value,
-            "summary": conversation.prior_concern.summary,
-            "reason": conversation.prior_concern.reason,
-            "evidence_message_ids": list(
-                conversation.prior_concern.evidence_message_ids
-            ),
-            "created_at": conversation.prior_concern.created_at.isoformat(),
-            "first_detected_at": conversation.prior_concern.first_detected_at.isoformat(),
-            "last_evidence_at": (
-                conversation.prior_concern.last_evidence_at.isoformat()
-                if conversation.prior_concern.last_evidence_at is not None
-                else None
-            ),
-        }
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 

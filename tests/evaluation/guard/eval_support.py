@@ -410,23 +410,6 @@ def legacy_user_message(conversation: SimpleConversation, guard_type: str) -> st
                 for message in conversation.messages
             ],
         }
-        if conversation.prior_concern is not None:
-            payload["unresolved_prior_concern"] = {
-                "parent_should_know": conversation.prior_concern.parent_should_know,
-                "child_role": conversation.prior_concern.child_role.value,
-                "summary": conversation.prior_concern.summary,
-                "reason": conversation.prior_concern.reason,
-                "evidence_message_ids": list(
-                    conversation.prior_concern.evidence_message_ids
-                ),
-                "created_at": conversation.prior_concern.created_at.isoformat(),
-                "first_detected_at": conversation.prior_concern.first_detected_at.isoformat(),
-                "last_evidence_at": (
-                    conversation.prior_concern.last_evidence_at.isoformat()
-                    if conversation.prior_concern.last_evidence_at is not None
-                    else None
-                ),
-            }
     elif guard_type == "exposure":
         payload = {
             "monitored_child": {"user_id": conversation.child_user_id, "role": "child"},

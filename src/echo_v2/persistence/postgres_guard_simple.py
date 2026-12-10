@@ -214,35 +214,6 @@ class PostgresGuardSimpleAssessmentRepository:
                 "unknown": sum(value is None for value in rows),
             }
 
-    async def latest_unresolved(
-        self,
-        *,
-        child_user_id: str,
-        chat_id: str,
-        before: datetime | None = None,
-    ) -> SafetyAssessment | None:
-        async with self._session_factory() as session:
-            filters = [
-                GuardSimpleAssessmentRow.child_user_id == child_user_id,
-                GuardSimpleAssessmentRow.chat_id == chat_id,
-                GuardSimpleAssessmentRow.parent_should_know.is_(True),
-                GuardSimpleAssessmentRow.resolved_at.is_(None),
-            ]
-            if before is not None:
-                filters.append(GuardSimpleAssessmentRow.created_at < before)
-            row = (
-                await session.execute(
-                    select(GuardSimpleAssessmentRow)
-                    .where(*filters)
-                    .order_by(
-                        GuardSimpleAssessmentRow.created_at.desc(),
-                        GuardSimpleAssessmentRow.id.desc(),
-                    )
-                    .limit(1)
-                )
-            ).scalar_one_or_none()
-            return _to_domain(row) if row is not None else None
-
     async def resolve(
         self,
         *,

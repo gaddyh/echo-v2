@@ -26,7 +26,6 @@ from echo_v2.domain.chat import Message
 from echo_v2.domain.guard_exposure import ExposureAssessment
 from echo_v2.domain.guard_simple import (
     ChildRole,
-    PriorConcern,
     SafetyAssessment,
     SimpleConversation,
 )
@@ -358,14 +357,8 @@ def _sections(
     payload = json.loads(
         serialize_production_input(conversation, guard_type=guard_type)
     )
-    stable = {
-        k: v
-        for k, v in payload.items()
-        if k not in {"messages", "window", "unresolved_prior_concern"}
-    }
+    stable = {k: v for k, v in payload.items() if k not in {"messages", "window"}}
     final: dict[str, Any] = {"window": payload["window"]}
-    if "unresolved_prior_concern" in payload:
-        final["unresolved_prior_concern"] = payload["unresolved_prior_concern"]
     return stable, list(payload["messages"]), final
 
 
@@ -996,7 +989,6 @@ async def run_invalidators(
         "new_participant",
         "window_only",
         "media_update",
-        "previous_concern",
         "message_cap",
         "stable_first_role",
     )
@@ -1076,22 +1068,6 @@ async def run_invalidators(
                 ),
                 window_end=base.window_end + timedelta(minutes=1),
             )
-        elif scenario == "previous_concern":
-            prior = PriorConcern(
-                parent_should_know=False,
-                child_role=ChildRole.PARTICIPANT,
-                summary="Synthetic prior-day context",
-                reason="Synthetic context only",
-                evidence_message_ids=(base.messages[0].id,),
-                created_at=base.window_start - timedelta(hours=4),
-                first_detected_at=base.window_start - timedelta(hours=4),
-                last_evidence_at=base.window_start - timedelta(hours=3),
-            )
-            changed = replace(
-                base,
-                prior_concern=prior,
-                window_end=base.window_end + timedelta(minutes=1),
-            )
         else:
             changed = await _conversation_at(
                 builder, child=child, chat=chat, connection=conn, start=start, count=101
@@ -1136,10 +1112,6 @@ async def run_invalidators(
                 "exposure_judge",
             )
             for scenario in scenarios
-            if not (
-                scenario == "previous_concern"
-                and component in {"exposure", "exposure_judge"}
-            )
             for rep in range(1, args.repetitions + 1)
         )
     )
@@ -1452,17 +1424,6 @@ async def run_structure_analysis() -> dict[str, Any]:
         start=cstart,
         count=101,
     )
-    prior = PriorConcern(
-        parent_should_know=False,
-        child_role=ChildRole.PARTICIPANT,
-        summary="Synthetic prior-day context",
-        reason="Synthetic context only",
-        evidence_message_ids=(base20.messages[0].id,),
-        created_at=base20.window_start - timedelta(hours=4),
-        first_detected_at=base20.window_start - timedelta(hours=4),
-        last_evidence_at=base20.window_start - timedelta(hours=3),
-    )
-    prior_concern = replace(base20, prior_concern=prior)
     scenarios = (
         ("window_only", base20, window_only),
         ("append_existing_participant", base20, appended),
@@ -1473,7 +1434,6 @@ async def run_structure_analysis() -> dict[str, Any]:
         ("message_timestamp_only", base20, timestamp_only),
         ("day_rollover", day_one, day_two),
         ("message_cap_drops_oldest", cap_before, cap_after),
-        ("previous_concern_added", base20, prior_concern),
         ("analyzer_output_only", base20, base20),
     )
     measurements = [
