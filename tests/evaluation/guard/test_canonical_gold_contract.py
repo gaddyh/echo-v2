@@ -74,10 +74,7 @@ def test_label_semantics_are_explicit() -> None:
     assert [checkpoint.after_message_id for checkpoint in uncertain_exposure] == [
         "media-1"
     ]
-    assert all(
-        checkpoint.exposure is not None
-        for checkpoint in uncertain_exposure
-    )
+    assert all(checkpoint.exposure is not None for checkpoint in uncertain_exposure)
     unlabeled_security = [
         checkpoint
         for case in dataset.cases

@@ -81,6 +81,11 @@ for where these numbers are rendered).
 - Prompt-prefix analysis details and measured caveats live in
   `tests/evaluation/guard/BASELINE.md` (historical measurements — do not
   quote them as permanent guarantees).
+- Prompt or policy-text changes (e.g. the binary-contract analyzer and
+  judge prompt bumps) invalidate cached prefixes **once** at deployment:
+  every analyzer request shares the changed system prompt, and judge
+  requests embed the analyzer policy, so the first post-deploy requests
+  rebuild the caches. One-time, expected — not a prefix-order regression.
 
 ## OpenAI incentivized tier (Nov 2026)
 

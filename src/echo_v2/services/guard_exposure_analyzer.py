@@ -331,7 +331,8 @@ def _assessment_from_output(
             "False or unknown Exposure output cannot include category or evidence"
         )
 
-    significant_exposure = output.significant_exposure
+    # Operational null: incomplete media defers a negative conclusion.
+    significant_exposure: bool | None = output.significant_exposure
     reason = output.reason
     summary = output.summary
     if conversation.incomplete_media_evidence and significant_exposure is False:

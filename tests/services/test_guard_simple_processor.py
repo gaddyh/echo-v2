@@ -920,7 +920,10 @@ async def test_negative_with_incomplete_media_is_deferred_not_committed() -> Non
 
     assert result.parent_should_know is None
     assert result.reason == "incomplete_media_evidence"
-    assert result.summary == "Media evidence is incomplete; the conversation will be retried."
+    assert (
+        result.summary
+        == "Media evidence is incomplete; the conversation will be retried."
+    )
     assert result.diagnostics["semantic_uncertainty"] is False
     assert result.diagnostics["retryable_media_evidence"] is True
 

@@ -188,6 +188,26 @@ LangSmith tracing off, write local JSON reports. COST + MUT-local.
 Note: `security_challenge_gold.json` and `guard_long_day_sanity.json`
 are untracked local inputs — not part of the standard harness.
 
+```bash
+.venv/bin/python scripts/rescore_guard_recorded_runs.py \
+  --component {security,exposure,security_judge,exposure_judge} \
+  --gold tests/evaluation/guard/gold/canonical_v1.json \
+  --results tests/evaluation/results/<dump>.json [--results <dump2>.json ...] \
+  [--cell-e-gold <other-gold.json>] [--compare-results <dump>.json ...] [--out report.json]
+```
+Offline rescoring of recorded Guard evaluation outputs (the
+`GUARD_EVAL_RESULTS_JSON` dumps): scores recorded analyzer/judge
+outputs against a canonical Gold file with zero LLM calls. Analyzer
+reports include the abstention-aware metric suite (conditional
+precision/recall, effective positive detection rate, decision
+coverage, legacy-null counts by Gold class, per-repetition
+mean/std/min–max, per-checkpoint stability); `--cell-e-gold`
+restricts to unchanged singleton-binary checkpoints;
+`--compare-results` adds per-checkpoint decision transitions. Judge
+reports cover verdict agreement by variant group and
+correction-decision accuracy. RO-local (reads dumps + Gold; writes
+`--out` if given).
+
 ## LangSmith dataset & queue management
 
 ```bash

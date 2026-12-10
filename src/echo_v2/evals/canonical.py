@@ -8,14 +8,18 @@ offline source runners use before the remote migration is approved.
 Label semantics (strictly four states):
 
 - ``True`` / ``False`` — a reviewed decision.
-- ``None`` — genuinely uncertain; the analyzer may legitimately answer
-  either the null decision or one of the accepted decisions.
+- ``None`` — an operational-null expectation: the analyzer correctly
+  produces no valid assessment (for example missing media defers the
+  conclusion). Semantic-null (model-uncertainty) expectations were
+  removed with the binary analyzer contract — the model returns only
+  ``True``/``False`` and a model-returned ``None`` is a validation
+  failure. Matching a ``None`` expectation with a ``None`` prediction
+  is the correct expectation (validated, never skipped).
 - *absent expectation* — not labeled / not applicable. The checkpoint is
   never scored for that analyzer.
 
 An expectation that is present always carries a non-empty tuple of
-accepted decisions, preserving intentional ambiguity such as
-``(True, None)`` for transition checkpoints.
+accepted decisions.
 """
 
 from __future__ import annotations

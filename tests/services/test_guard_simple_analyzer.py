@@ -115,7 +115,10 @@ def test_prompt_calibrates_binary_decision_and_current_context() -> None:
     prompt = " ".join(_SYSTEM_PROMPT.lower().split())
 
     assert "must always be either true or false" in prompt
-    assert "including cases involving unresolved ambiguity or insufficient evidence" in prompt
+    assert (
+        "including cases involving unresolved ambiguity or insufficient evidence"
+        in prompt
+    )
     assert "the decision must be boolean" in prompt
     assert (
         "a plausible harmful interpretation is not sufficient evidence of harm"
@@ -124,10 +127,10 @@ def test_prompt_calibrates_binary_decision_and_current_context() -> None:
     assert "quantities, prices, arrival times, or exchanging objects" in prompt
     assert "do not infer either safety or harm from the ambiguity alone" in prompt
     assert "does not itself establish that the situation is safe" in prompt
-    assert "do not treat theoretical unknowns alone as a specific safety concern" in prompt
     assert (
-        "exact identity of the object or activity remains uncertain" in prompt
+        "do not treat theoretical unknowns alone as a specific safety concern" in prompt
     )
+    assert "exact identity of the object or activity remains uncertain" in prompt
     assert "a prior uncertain or negative assessment is not evidence of harm" in prompt
     assert "merely being addressed in a benign or unclear message" in prompt
     assert "do not require multiple independent signals" in prompt
@@ -279,9 +282,7 @@ async def test_model_returned_null_is_a_validation_failure() -> None:
     client.chat.completions.parse = AsyncMock(
         return_value=SimpleNamespace(
             choices=[
-                SimpleNamespace(
-                    message=SimpleNamespace(content="{}", parsed=None)
-                )
+                SimpleNamespace(message=SimpleNamespace(content="{}", parsed=None))
             ],
             usage=None,
         )

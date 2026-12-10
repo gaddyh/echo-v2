@@ -242,11 +242,12 @@ guarantees — record measurements in dated docs (e.g.
 The following are planned changes. Do not document or treat them as
 existing behavior:
 
-- **Semantic-null removal** — removing the `null` (uncertain) decision
-  from the Security analyzer in favor of a strict boolean
-  (`parent_should_know`); A/B experiments exist as untracked scripts
-  (`scripts/evaluate_guard_binary_ab.py` +
-  `security_challenge_gold.json`), production code is unchanged.
 - **Previous-day assessment removal** — dropping the previous-day
-  window from Guard assessment inputs (design decision pending).
+  window from Guard assessment inputs (design decision pending). The
+  semantic-null removal shipped previously (binary
+  `parent_should_know`/`significant_exposure` LLM contracts,
+  `baseline-b-v6-binary` / `exposure-shadow-v3-binary`; judges
+  `guard-{security,exposure}-judge-v2`); the previous-day uncertainty
+  bridge now consumes legacy rows only and decays naturally until this
+  removal lands.
 - **PPI pipeline** — Prediction-Powered Inference; planned only.
