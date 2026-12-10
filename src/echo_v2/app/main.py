@@ -897,6 +897,7 @@ def create_app() -> FastAPI:
                         recorder=ai_usage_recorder,
                         max_retries=judge_retries,
                         timeout_seconds=judge_timeout,
+                        prompt_caching=guard_prompt_caching,
                     )
                 except ValueError:
                     _logger.exception(
@@ -911,17 +912,20 @@ def create_app() -> FastAPI:
 
     security_model = os.environ.get("GUARD_SIMPLE_LLM_MODEL", guard_model)
     exposure_model = os.environ.get("GUARD_EXPOSURE_LLM_MODEL", guard_model)
+    guard_prompt_caching = _guard_judge_flag("GUARD_PROMPT_CACHING_ENABLED")
     simple_processor = GuardSimpleProcessor(
         message_repo=repos.messages,
         analyzer=SimpleSafetyAnalyzer(
             client=openai_client,
             model=security_model,
             recorder=ai_usage_recorder,
+            prompt_caching=guard_prompt_caching,
         ),
         exposure_analyzer=ExposureAnalyzer(
             client=openai_client,
             model=exposure_model,
             recorder=ai_usage_recorder,
+            prompt_caching=guard_prompt_caching,
         ),
         assessment_repo=repos.guard_simple_assessments,
         timezone_resolver=_ChildTimezoneResolver(),
