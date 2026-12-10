@@ -338,8 +338,7 @@
           "after_message_id": "threat-3",
           "security": {
             "accepted_parent_should_know": [
-              true,
-              false
+              true
             ],
             "accepted_child_roles": null,
             "required_evidence_message_ids": []
@@ -919,8 +918,7 @@
           "after_message_id": "m1",
           "security": {
             "accepted_parent_should_know": [
-              false,
-              true
+              false
             ],
             "accepted_child_roles": [
               "target",

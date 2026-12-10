@@ -26,6 +26,12 @@ Label semantics in the canonical Gold — four states, strictly:
   only `true`/`false`, and a model-returned `null` is a validation failure.
 - *absent expectation* — not labeled / not applicable; never scored.
 
+Every labeled checkpoint carries **exactly one accepted decision** — the
+binary contract forbids multi-accepted labels; the only non-boolean
+expectations are explicitly approved operational nulls (currently
+`critical_media_missing@media-1`, Exposure), pinned by the offline
+contract tests.
+
 Each canonical case carries: stable `case_id`, family, chat type,
 split (`dev`/`holdout`/`candidate`), origin (privacy class:
 `synthetic` / `reconstructed` / `real_pseudonymized`), source
@@ -39,8 +45,8 @@ that is unlabeled for one analyzer is simply never scored for it.
 |---|---|---|---|
 | `echo-guard-security` | one example per Security-labeled checkpoint | 75 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/fb698d7a-1164-4119-a6b5-f932818f6ea2) |
 | `echo-guard-exposure` | one example per Exposure-labeled checkpoint | 28 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/99852d76-ea46-4a01-bdce-874f5e94c8e2) |
-| `echo-guard-security-judge` | generated judge cases (all variants) | 322 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/b4ea17d5-08ff-45e4-9545-e559cfcc20a7) |
-| `echo-guard-exposure-judge` | generated judge cases (all variants) | 114 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/275c9da9-7c6b-4966-b7bc-77b40c59619a) |
+| `echo-guard-security-judge` | generated judge cases (all variants) | 324 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/b4ea17d5-08ff-45e4-9545-e559cfcc20a7) |
+| `echo-guard-exposure-judge` | generated judge cases (all variants) | 120 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/275c9da9-7c6b-4966-b7bc-77b40c59619a) |
 | `echo-guard-incident-matcher` | self-contained assessment+history examples | 17 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/b2ee7f81-b784-4d29-9585-8c7e9404774d) |
 
 Example counts are the non-restricted (uploadable) projection of the
@@ -48,10 +54,10 @@ local canonical Gold: 82 Security-labeled and 29 Exposure-labeled
 checkpoints, of which 7 Security and 1 Exposure are restricted-origin
 (`real_pseudonymized`) and run only locally with
 `GUARD_EVAL_INCLUDE_REAL=1` (uploads are then disabled by the runner).
-The counts above reflect the local Gold as of the binary-contract
-re-labeling; the remote datasets carry whatever was last synchronized
-— always verify counts against `canonical_v1.json` when the local
-file changes.
+The counts above reflect the local Gold as of the 2026-12-10
+single-decision relabeling; the remote datasets carry whatever was last
+synchronized — always verify counts against `canonical_v1.json` when the
+local file changes.
 
 **The migration has been applied and verified** (2026-12-03): every
 dataset was read back and checked for example counts, stable IDs,
@@ -313,16 +319,16 @@ Standalone suites (per repetition, defaults, non-restricted local Gold):
 |---|---|
 | Security analyzer | 75 |
 | Exposure analyzer | 28 |
-| Security judge | 322 |
-| Exposure judge | 114 |
+| Security judge | 324 |
+| Exposure judge | 120 |
 | Incident matcher | 17 |
-| **Total (all five standalone)** | **556** |
+| **Total (all five standalone)** | **564** |
 
 The umbrella `-m eval_guard` selection additionally runs the Incident
 Tracker integration evaluations (`test_incident_tracker_eval.py`,
 `test_incident_tracker_e2e.py`), which replay full conversations
 through the analyzer + matcher + tracker — expect several hundred
-additional LLM calls beyond the 481 above. Use the standalone suites
+additional LLM calls beyond the 564 above. Use the standalone suites
 for cheap, isolated runs.
 
 ### Editing Gold examples directly in LangSmith

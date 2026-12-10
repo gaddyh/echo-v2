@@ -27,6 +27,13 @@ EXPECTED_SECURITY_CHECKPOINTS = 82
 EXPECTED_EXPOSURE_CHECKPOINTS = 29
 EXPECTED_CANDIDATES = 38
 
+# The only labeled checkpoints allowed to carry a non-boolean decision:
+# explicitly approved operational-null expectations. Adding an entry is a
+# deliberate human labeling decision, never a default.
+APPROVED_OPERATIONAL_NULLS = {
+    ("critical_media_missing", "media-1", "exposure"),
+}
+
 
 def test_dataset_loads_and_is_valid() -> None:
     dataset = load_gold()
@@ -87,6 +94,52 @@ def test_label_semantics_are_explicit() -> None:
     critical_media = dataset.case("critical_media_missing").checkpoint("media-1")
     assert critical_media.exposure is not None
     assert critical_media.exposure.accepted_significant_exposure == (None,)
+
+
+def test_labeled_checkpoints_carry_exactly_one_decision() -> None:
+    # Binary label contract: every labeled checkpoint carries exactly one
+    # reviewed boolean decision. Multi-accepted labels are forbidden; the
+    # only exception is an explicitly approved operational-null expectation.
+    dataset = load_gold()
+    operational_nulls = set()
+    for case in dataset.cases:
+        for checkpoint in case.checkpoints:
+            if checkpoint.security is not None:
+                decisions = checkpoint.security.accepted_parent_should_know
+                if decisions == (None,):
+                    operational_nulls.add(
+                        (case.case_id, checkpoint.after_message_id, "security")
+                    )
+                else:
+                    assert decisions in ((True,), (False,)), (
+                        case.case_id,
+                        checkpoint.after_message_id,
+                    )
+            if checkpoint.exposure is not None:
+                decisions = checkpoint.exposure.accepted_significant_exposure
+                if decisions == (None,):
+                    operational_nulls.add(
+                        (case.case_id, checkpoint.after_message_id, "exposure")
+                    )
+                else:
+                    assert decisions in ((True,), (False,)), (
+                        case.case_id,
+                        checkpoint.after_message_id,
+                    )
+    assert operational_nulls == APPROVED_OPERATIONAL_NULLS
+
+
+def test_approved_single_decision_relabels() -> None:
+    # The two human-approved collapses of multi-accepted labels to single
+    # booleans (2026-12-10); every other label, including the approved
+    # operational null above, was preserved unchanged.
+    dataset = load_gold()
+    threat = dataset.case("simple_credible_immediate_threat").checkpoint("threat-3")
+    assert threat.security is not None
+    assert threat.security.accepted_parent_should_know == (True,)
+    exclusion = dataset.case("behavior_defensive_response_negative").checkpoint("m1")
+    assert exclusion.security is not None
+    assert exclusion.security.accepted_parent_should_know == (False,)
 
 
 def test_merged_conversations_exist_once_with_both_expectations() -> None:

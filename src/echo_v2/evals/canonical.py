@@ -19,7 +19,12 @@ Label semantics (strictly four states):
   never scored for that analyzer.
 
 An expectation that is present always carries a non-empty tuple of
-accepted decisions.
+accepted decisions. In the canonical Gold every expectation carries
+exactly one accepted decision — a reviewed boolean, or ``None`` for an
+explicitly approved operational-null expectation; multi-accepted labels
+are a tri-state-era legacy rejected by the offline contract tests. The
+schema itself stays tolerant of multi-decision tuples so alternate Gold
+maps (for example the rescorer's changed-gold comparisons) keep loading.
 """
 
 from __future__ import annotations
@@ -66,8 +71,9 @@ class SecurityExpectation:
     """Security (Baseline B) Gold expectation for one checkpoint.
 
     ``accepted_parent_should_know`` is the ordered tuple of accepted
-    decisions. ``None`` inside the tuple means "uncertain" is an accepted
-    answer, not "unlabeled" — an unlabeled checkpoint has no
+    decisions. ``None`` as the sole decision is an operational-null
+    expectation (the analyzer correctly produces no valid assessment),
+    not "unlabeled" — an unlabeled checkpoint has no
     :class:`SecurityExpectation` at all.
     """
 
