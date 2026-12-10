@@ -7,6 +7,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -33,7 +34,7 @@ from echo_v2.services.llm_identifiers import (
     short_id_view,
     translate_analyzer_output,
 )
-from echo_v2.services.prompt_cache import CacheableContent
+from echo_v2.services.prompt_cache import CacheableContent, message_boundary_offsets
 from echo_v2.services.reporting.ai_usage_recorder import (
     AiUsageRecorder,
     UsageContext,
@@ -282,63 +283,73 @@ def _judge_cacheable_content(request: str) -> CacheableContent:
     The accumulating message array lives inside that embedded string,
     not at the top level of the judge request.
 
-    This adapter finds byte boundaries within the judge request that
-    correspond to message-array boundaries in the embedded analyzer
-    input, then uses the shared utility's fallback if that is not
-    possible.
+    This adapter computes the embedded input's message boundaries with
+    the shared utility and maps them into byte offsets of the judge
+    request. JSON string escaping is prefix-preserving (each character
+    maps to a fixed escape sequence), so each embedded boundary maps to
+    an exact request offset — never inside an escape sequence — and the
+    judges get incremental message-batch breakpoints like the analyzers.
+    Falls back to the original string when that is not possible.
     """
+
+    def _fallback() -> CacheableContent:
+        return CacheableContent(content=request, request_options={})
+
     try:
         payload = json.loads(request)
         embedded = payload.get("production_analyzer_input")
         if not isinstance(embedded, str) or not embedded:
-            return CacheableContent(content=request, request_options={})
-        embedded_payload = json.loads(embedded)
-        if not isinstance(embedded_payload, dict):
-            return CacheableContent(content=request, request_options={})
-        messages = embedded_payload.get("messages")
-        if not isinstance(messages, list) or not messages:
-            return CacheableContent(content=request, request_options={})
+            return _fallback()
 
-        # Find the byte offset where the embedded analyzer input starts
-        # within the judge request. The embedded input is a JSON string
-        # value, so we need to find its escaped representation.
-        # The judge request has "production_analyzer_input":"<escaped>"
-        # We find the offset of the embedded string's raw content by
-        # locating the key and adding its JSON-escaped prefix length.
+        boundaries = message_boundary_offsets(embedded)
+        if boundaries is None:
+            return _fallback()
+
+        # Both markers can only match at the top level of the request:
+        # inside the embedded string every quote is escaped, so neither
+        # byte sequence can occur within it.
         key_marker = '"production_analyzer_input":"'
         key_pos = request.find(key_marker)
         if key_pos < 0:
-            return CacheableContent(content=request, request_options={})
+            return _fallback()
+        embedded_start = key_pos + len(key_marker)
 
-        # The embedded input starts after the key marker, but its
-        # content is JSON-escaped within the judge request string.
-        # We cannot split inside the escaped representation without
-        # corrupting it, so we split the judge request at the boundary
-        # between the embedded input and the analyzer output.
-        # This still caches the stable prefix (policy + analyzer input).
         output_key_marker = ',"production_analyzer_output":'
         output_pos = request.find(output_key_marker, key_pos)
         if output_pos < 0:
-            return CacheableContent(content=request, request_options={})
+            return _fallback()
 
-        blocks = [
-            {
-                "type": "text",
-                "text": request[:output_pos],
-                "prompt_cache_breakpoint": {"mode": "explicit"},
-            },
-            {
-                "type": "text",
-                "text": request[output_pos:],
-                "prompt_cache_breakpoint": {"mode": "explicit"},
-            },
-        ]
+        cut_points = {0, output_pos, len(request)}
+        for boundary in boundaries:
+            escaped_prefix = json.dumps(embedded[:boundary], ensure_ascii=False)
+            offset = embedded_start + len(escaped_prefix) - 2
+            if not 0 < offset < len(request):
+                return _fallback()
+            cut_points.add(offset)
+
+        ordered = sorted(cut_points)
+        blocks: list[dict[str, Any]] = []
+        for start, end in pairwise(ordered):
+            text = request[start:end]
+            if not text:
+                return _fallback()
+            blocks.append(
+                {
+                    "type": "text",
+                    "text": text,
+                    "prompt_cache_breakpoint": {"mode": "explicit"},
+                }
+            )
+
+        # Final byte-for-byte validation
+        if "".join(block["text"] for block in blocks) != request:
+            return _fallback()
         return CacheableContent(
             content=blocks,
             request_options={"prompt_cache_options": {"mode": "explicit"}},
         )
     except (json.JSONDecodeError, TypeError, ValueError):
-        return CacheableContent(content=request, request_options={})
+        return _fallback()
 
 
 def _translated_request(

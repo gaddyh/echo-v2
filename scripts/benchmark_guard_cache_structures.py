@@ -55,6 +55,7 @@ from echo_v2.services.guard_judge import (
 from echo_v2.services.guard_judge import (
     GuardJudge,
     _serialize_judge_request,
+    _translated_request,
     _validate_evidence,
 )
 from echo_v2.services.guard_simple_analyzer import (
@@ -74,7 +75,12 @@ from echo_v2.services.guard_simple_worker import _assessment_output
 from echo_v2.services.reporting.pricing_service import PricingService
 
 MODEL = "gpt-6-luna"
-VARIANTS = ("A", "B", "C5", "C10", "D", "D10")
+# A = production request path, caching off; P = production request path with
+# prompt_caching=True (the exact `build_cacheable_content` /
+# `_judge_cacheable_content` code that serves production traffic); B/C5/C10/
+# D/D10 = independently reconstructed cache structures (experimental arms —
+# never use them as evidence about production request building).
+VARIANTS = ("A", "P", "B", "C5", "C10", "D", "D10")
 HISTORY_SIZES = (10, 20, 30, 50, 75, 100)
 _DEFAULT_OUTPUT = "/tmp/echo_guard_cache_structures.json"
 
@@ -310,7 +316,7 @@ def _chunk_ranges(length: int, batch_size: int) -> list[tuple[int, int]]:
 
 
 def _batch_size(variant: str) -> int:
-    return 5 if variant == "C5" else 10 if variant in {"C10", "D10"} else 1
+    return 5 if variant == "C5" else 10 if variant in {"C10", "D10", "P"} else 1
 
 
 def _synthetic_judge_output(
@@ -495,12 +501,20 @@ async def _analyzer_call(
     capture = _UsageCapture()
     if component == "security":
         analyzer = SimpleSafetyAnalyzer(
-            client, model=MODEL, max_retries=0, recorder=capture
+            client,
+            model=MODEL,
+            max_retries=0,
+            recorder=capture,
+            prompt_caching=variant == "P",
         )
         schema = SimpleSafetyLLMOutput
     else:
         analyzer = ExposureAnalyzer(
-            client, model=MODEL, max_retries=0, recorder=capture
+            client,
+            model=MODEL,
+            max_retries=0,
+            recorder=capture,
+            prompt_caching=variant == "P",
         )
         schema = ExposureLLMOutput
     started = time.perf_counter()
@@ -509,7 +523,7 @@ async def _analyzer_call(
     usage = None
     error = None
     try:
-        if variant == "A":
+        if variant in {"A", "P"}:
             run = await analyzer.analyze_with_raw(conversation)
             assessment = run.assessment
             saved = capture.payloads[-1] if capture.payloads else None
@@ -626,6 +640,7 @@ async def _judge_call(
         reasoning_effort="medium",
         max_retries=0,
         timeout_seconds=90,
+        prompt_caching=variant == "P",
     )
     policy = SECURITY_POLICY if guard_type == "security" else EXPOSURE_POLICY
     serialized = serialize_production_input(conversation, guard_type=guard_type)
@@ -634,8 +649,16 @@ async def _judge_call(
     usage = None
     error = None
     try:
-        if variant == "A":
-            _, usage = await judge._call(serialized, analyzer_output, policy)
+        if variant in {"A", "P"}:
+            call_input, call_output = serialized, analyzer_output
+            if variant == "P":
+                # Exact production judge path: short-ID translation first,
+                # then the cached request built inside _call().
+                view, translated_output = _translated_request(
+                    serialized, analyzer_output
+                )
+                call_input, call_output = view.translated_input, translated_output
+            _, usage = await judge._call(call_input, call_output, policy)
             response = SimpleNamespace(
                 usage=usage,
                 choices=[SimpleNamespace(finish_reason="stop")],
@@ -1926,7 +1949,7 @@ def main() -> None:
     )
     parser.add_argument("--input", default=None)
     parser.add_argument(
-        "--candidate", choices=("A", "B", "C5", "C10", "D", "D10"), default="D"
+        "--candidate", choices=("A", "P", "B", "C5", "C10", "D", "D10"), default="D"
     )
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--concurrency", type=int, default=4)

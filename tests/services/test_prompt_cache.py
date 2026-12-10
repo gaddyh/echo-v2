@@ -8,7 +8,10 @@ from echo_v2.services.prompt_cache import CacheableContent, build_cacheable_cont
 
 
 def _make_payload(
-    messages: list[dict], *, window_end: str = "2026-11-29T12:00:00+00:00"
+    messages: list[dict],
+    *,
+    window_end: str = "2026-11-29T12:00:00+00:00",
+    window_start: str = "2026-11-29T00:00:00+00:00",
 ) -> str:
     return json.dumps(
         {
@@ -17,7 +20,7 @@ def _make_payload(
             "timezone": "Asia/Jerusalem",
             "messages": messages,
             "window": {
-                "start": "2026-11-29T00:00:00+00:00",
+                "start": window_start,
                 "end": window_end,
                 "truncated": False,
                 "omitted_message_count": 0,
@@ -283,7 +286,11 @@ class TestGrowthStability:
     def test_day_rollover_keeps_only_metadata_prefix(self):
         day_one = _make_payload(_make_messages(20))
         day_two = _make_payload(
-            _make_messages(20),
+            [
+                {"id": f"d2-{i}", "sender": "other", "text": f"Day two {i}"}
+                for i in range(1, 21)
+            ],
+            window_start="2026-11-30T00:00:00+00:00",
             window_end="2026-11-30T12:00:00+00:00",
         )
 
@@ -398,3 +405,63 @@ class TestJudgePayload:
         result = build_cacheable_content(serialized)
         joined = "".join(_get_text_blocks(result))
         assert joined == serialized
+
+    def test_unicode_escaped_serialization_falls_back(self):
+        """ensure_ascii=True JSON re-serializes differently than compact.
+
+        The item-size arithmetic assumes the compact layout; an escaped
+        serialization must fall back rather than place breakpoints at
+        arbitrary offsets.
+        """
+        payload = {
+            "messages": [
+                {"id": f"m{i}", "sender": "child", "text": f"שלום {i} 🎉"}
+                for i in range(1, 26)
+            ],
+            "window": {"end": "2026-12-11T12:00:00+00:00"},
+        }
+        serialized = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+        result = build_cacheable_content(serialized)
+        assert result.content == serialized
+        assert result.request_options == {}
+
+    def test_whitespace_layout_falls_back(self):
+        serialized = ' {"messages": [{"id": "m1"}, {"id": "m2"}]}'
+        result = build_cacheable_content(serialized)
+        assert result.content == serialized
+        assert result.request_options == {}
+
+    def test_space_before_separator_falls_back(self):
+        serialized = '{"messages":[{"id":"m1"} , {"id":"m2"}]}'
+        result = build_cacheable_content(serialized)
+        assert result.content == serialized
+        assert result.request_options == {}
+
+    def test_item_size_drift_cancelling_at_array_end_falls_back(self):
+        # Escaped unicode re-serializes shorter and non-canonical numbers
+        # longer; here the drift cancels exactly at the array end, so the
+        # closing-bracket check passes but an intermediate boundary lands
+        # mid-item — the per-item separator check must reject it.
+        serialized = '{"messages":[{"t":"a\\u00e9"},{"n":1e2},{"n":1e3}]}'
+        result = build_cacheable_content(serialized)
+        assert result.content == serialized
+        assert result.request_options == {}
+
+    def test_non_canonical_number_falls_back(self):
+        # 1e2 parses to 100.0 and re-serializes longer, shifting the
+        # computed offsets past the end of the original string.
+        serialized = '{"messages":[{"n":1e2}]}'
+        result = build_cacheable_content(serialized)
+        assert result.content == serialized
+        assert result.request_options == {}
+
+
+class TestCommonPrefixLength:
+    def test_prefix_relationship_returns_min_length(self):
+        from echo_v2.services.prompt_cache import _common_prefix_length
+
+        assert _common_prefix_length("abc", "abcdef") == 3
+        assert _common_prefix_length("abcdef", "abc") == 3
+        assert _common_prefix_length("abc", "abc") == 3
+        assert _common_prefix_length("abcd", "abce") == 3
+        assert _common_prefix_length("", "abc") == 0

@@ -165,12 +165,16 @@ COST. RO-local (prints JSON report; no uploads).
 
 ```bash
 .venv/bin/python scripts/benchmark_guard_cache_structures.py --mode {growth,invalidators,delays,routing,structure,summary} \
-  [--candidate {A,B,C5,C10,D,D10}] [--repetitions 3] [--concurrency 4] [--variants ...] \
+  [--candidate {A,P,B,C5,C10,D,D10}] [--repetitions 3] [--concurrency 4] [--variants ...] \
   [--smoke] [--output /tmp/echo_guard_cache_structures.json]
 ```
 Cache-structure benchmark, model `gpt-6-luna`. Modes `summary` /
 `structure` are offline-only; others COST (real calls). Writes output
-file (MUT-local).
+file (MUT-local). Variant `P` runs the exact production
+request-building path with prompt caching on (the only arm valid as
+evidence about production behavior); `A` is the production path with
+caching off; B/C5/C10/D/D10 are independently reconstructed
+experimental structures.
 
 ```bash
 .venv/bin/python scripts/evaluate_guard_cache_structure.py --candidate {B,C5,C10,D,D10,D10P} \

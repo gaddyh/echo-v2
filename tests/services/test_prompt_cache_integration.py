@@ -24,7 +24,10 @@ from echo_v2.services.guard_simple_analyzer import (
     SimpleAnalysisError,
     SimpleSafetyAnalyzer,
 )
-from echo_v2.services.prompt_cache import build_cacheable_content
+from echo_v2.services.prompt_cache import (
+    build_cacheable_content,
+    message_boundary_offsets,
+)
 
 
 def _conversation(
@@ -504,3 +507,56 @@ class TestAnalyzerIncrementalBlocks:
             asyncio.run(uncached.analyze_with_raw(conv))
         original = uncached_client.chat.completions.calls[0]["messages"][1]["content"]
         assert joined == original
+
+
+class TestProductionPathUnity:
+    """All four components must derive breakpoints from the shared utility.
+
+    Permanent regression requirement (docs/operations/ai-costs.md): cache
+    benchmarks and experiments exercise the exact production
+    request-building path. These tests fail if any component stops
+    routing through ``build_cacheable_content`` / the shared
+    ``message_boundary_offsets`` computation, so a drift between the
+    benchmarked and the served request can never reappear silently.
+    """
+
+    @pytest.mark.parametrize("guard_type", ["security", "exposure"])
+    def test_analyzer_blocks_equal_shared_utility_output(self, guard_type: str):
+        import asyncio
+
+        from echo_v2.services.guard_conversation_payload import (
+            serialize_production_input,
+        )
+
+        conv = _conversation(35)
+        client = _MockClient()
+        if guard_type == "security":
+            analyzer = SimpleSafetyAnalyzer(
+                client, model="gpt-6-luna", max_retries=0, prompt_caching=True
+            )
+            error_cls = SimpleAnalysisError
+        else:
+            analyzer = ExposureAnalyzer(
+                client, model="gpt-6-luna", max_retries=0, prompt_caching=True
+            )
+            error_cls = ExposureAnalysisError
+        with pytest.raises(error_cls):
+            asyncio.run(analyzer.analyze_with_raw(conv))
+
+        sent = client.chat.completions.calls[0]["messages"][1]["content"]
+        expected = build_cacheable_content(
+            serialize_production_input(conv, guard_type=guard_type)
+        ).content
+        assert sent == expected
+
+    def test_judge_blocks_equal_shared_utility_boundaries(self):
+        request, embedded = _judge_request(25)
+        result = _judge_cacheable_content(request)
+        ends = _judge_block_ends(result)
+
+        mapped = _map_embedded_offsets(
+            request, embedded, set(message_boundary_offsets(embedded))
+        )
+        mapped.add(request.index(',"production_analyzer_output":'))
+        mapped.add(len(request))
+        assert ends == sorted(mapped)
