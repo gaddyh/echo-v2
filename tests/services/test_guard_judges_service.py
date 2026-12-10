@@ -37,7 +37,7 @@ class _Session:
         self.params.append(params)
         if "SELECT l.id::text AS evaluation_id" in sql:
             key = "evaluation_list"
-        elif "GROUP BY guard_type, analyzer_decision, judge_decision" in sql:
+        elif "GROUP BY guard_type, reconciled_analyzer_decision" in sql:
             key = "agreement_matrix"
         elif "UNION ALL" in sql:
             key = "eligible"
@@ -273,9 +273,7 @@ async def test_evaluation_list_filters_without_loading_sensitive_snapshots() -> 
     assert params["potential_category"] == "potential_false_negative"
 
 
-async def test_agreement_matrix_aggregates_all_cells_and_preserves_semantic_null() -> (
-    None
-):
+async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> None:
     service = _service(
         {
             "agreement_matrix": [
@@ -283,26 +281,105 @@ async def test_agreement_matrix_aggregates_all_cells_and_preserves_semantic_null
                     "guard_type": "security",
                     "analyzer_decision": "true",
                     "judge_decision": "true",
-                    "count": 1,
+                    "exclusion_reason": None,
+                    "semantic_count": 0,
+                    "count": 2,
                 },
                 {
                     "guard_type": "security",
-                    "analyzer_decision": "true",
-                    "judge_decision": "null",
+                    "analyzer_decision": "false",
+                    "judge_decision": "false",
+                    "exclusion_reason": None,
+                    "semantic_count": 1,
+                    "count": 3,
+                },
+                {
+                    "guard_type": "security",
+                    "analyzer_decision": "false",
+                    "judge_decision": "true",
+                    "exclusion_reason": None,
+                    "semantic_count": 0,
                     "count": 1,
                 },
                 {
                     "guard_type": "security",
                     "analyzer_decision": "null",
-                    "judge_decision": "false",
+                    "judge_decision": None,
+                    "exclusion_reason": "analyzer_operational_null",
+                    "semantic_count": 0,
+                    "count": 4,
+                },
+                {
+                    "guard_type": "security",
+                    "analyzer_decision": "null",
+                    "judge_decision": None,
+                    "exclusion_reason": "analyzer_unclassified_null",
+                    "semantic_count": 0,
+                    "count": 2,
+                },
+                {
+                    "guard_type": "security",
+                    "analyzer_decision": None,
+                    "judge_decision": "null",
+                    "exclusion_reason": "judge_null_correction",
+                    "semantic_count": 0,
                     "count": 1,
                 },
                 {
                     "guard_type": "security",
-                    "analyzer_decision": "false",
+                    "analyzer_decision": None,
                     "judge_decision": None,
-                    "count": 0,
-                    "unpaired_count": 1,
+                    "exclusion_reason": "judge_uncertain_no_correction",
+                    "semantic_count": 0,
+                    "count": 3,
+                },
+                {
+                    "guard_type": "security",
+                    "analyzer_decision": None,
+                    "judge_decision": None,
+                    "exclusion_reason": "judge_incorrect_no_correction",
+                    "semantic_count": 0,
+                    "count": 1,
+                },
+                {
+                    "guard_type": "security",
+                    "analyzer_decision": None,
+                    "judge_decision": None,
+                    "exclusion_reason": "execution_failure",
+                    "semantic_count": 0,
+                    "count": 1,
+                },
+                {
+                    "guard_type": "security",
+                    "analyzer_decision": None,
+                    "judge_decision": None,
+                    "exclusion_reason": "judgment_skipped",
+                    "semantic_count": 0,
+                    "count": 1,
+                },
+                {
+                    "guard_type": "security",
+                    "analyzer_decision": None,
+                    "judge_decision": None,
+                    "exclusion_reason": "judgment_pending",
+                    "semantic_count": 0,
+                    "count": 2,
+                },
+                {
+                    "guard_type": "security",
+                    "analyzer_decision": None,
+                    "judge_decision": None,
+                    "exclusion_reason": "judgment_not_completed",
+                    "semantic_count": 0,
+                    "count": 1,
+                },
+                {
+                    "guard_type": "security",
+                    "analyzer_decision": None,
+                    "judge_decision": None,
+                    "exclusion_reason": "missing_assessment",
+                    "semantic_count": 0,
+                    "count": 1,
                 },
             ]
         }
@@ -317,33 +394,65 @@ async def test_agreement_matrix_aggregates_all_cells_and_preserves_semantic_null
     )
 
     security = result["matrices"]["security"]
-    assert security["total"] == 3
-    assert security["unpaired_uncertain"] == 1
-    assert len(security["cells"]) == 9
+    assert security["population"] == 23
+    assert security["population_basis"] == "latest_judge_evaluation_per_assessment"
+    assert security["total"] == 6
+    assert security["reconciled_semantic_null"] == 1
+    assert len(security["cells"]) == 4
     by_pair = {
         (cell["analyzer_decision"], cell["judge_decision"]): cell
         for cell in security["cells"]
     }
-    assert by_pair[("true", "true")] == {
-        "analyzer_decision": "true",
-        "judge_decision": "true",
-        "count": 1,
-        "percent": 33.33,
+    assert set(by_pair) == {
+        ("true", "true"),
+        ("true", "false"),
+        ("false", "true"),
+        ("false", "false"),
     }
-    assert by_pair[("true", "null")]["count"] == 1
-    assert by_pair[("null", "false")]["percent"] == 33.33
-    assert by_pair[("false", "null")]["count"] == 0
-    assert result["matrices"]["exposure"]["total"] == 0
+    assert by_pair[("true", "true")]["count"] == 2
+    assert by_pair[("true", "true")]["percent"] == 33.33
+    assert by_pair[("false", "false")]["count"] == 3
+    assert by_pair[("false", "false")]["percent"] == 50.0
+    assert by_pair[("false", "true")]["count"] == 1
+    assert by_pair[("true", "false")]["count"] == 0
+    assert by_pair[("true", "false")]["percent"] == 0.0
+    assert security["excluded"] == [
+        {"reason": "execution_failure", "count": 1},
+        {"reason": "judgment_skipped", "count": 1},
+        {"reason": "judgment_pending", "count": 2},
+        {"reason": "judgment_not_completed", "count": 1},
+        {"reason": "missing_assessment", "count": 1},
+        {"reason": "analyzer_operational_null", "count": 4},
+        {"reason": "analyzer_unclassified_null", "count": 2},
+        {"reason": "judge_null_correction", "count": 1},
+        {"reason": "judge_uncertain_no_correction", "count": 3},
+        {"reason": "judge_incorrect_no_correction", "count": 1},
+    ]
+    assert (
+        security["total"] + sum(entry["count"] for entry in security["excluded"])
+        == security["population"]
+    )
+    exposure = result["matrices"]["exposure"]
+    assert exposure["population"] == 0
+    assert exposure["population_basis"] == "latest_judge_evaluation_per_assessment"
+    assert exposure["total"] == 0
+    assert exposure["cells"][0]["count"] == 0
+    assert exposure["excluded"] == []
     params = service._session_factory.session.params[0]
-    assert params["require_paired"] is True
+    assert "require_judgment" not in params
+    assert "require_paired" not in params
+    assert params["binary_analyzer_version"] == "2026-12-10.1"
     assert params["guard_type"] == "security"
     assert params["verdict"] == "incorrect"
     assert params["failure_category"] == "evidence_incomplete"
     query = service._session_factory.session.queries[0]
-    assert "j.status = 'completed'" in query
-    assert "WHEN verdict = 'correct' THEN analyzer_decision" in query
+    assert "j.judge_result IS NOT NULL" not in query
+    assert "j.status = 'completed'" not in query
+    assert "analyzer_null_kind" in query
+    assert "semantic_uncertainty" in query
+    assert "exclusion_reason" in query
+    assert "WHEN verdict = 'correct' THEN reconciled_analyzer_decision" in query
     assert "expected_correction ? 'decision'" in query
-    assert "is_unpaired_uncertain" in query
 
 
 async def test_cell_evaluations_bind_decision_filters_including_null() -> None:
@@ -358,10 +467,14 @@ async def test_cell_evaluations_bind_decision_filters_including_null() -> None:
 
     params = service._session_factory.session.params[0]
     query = service._session_factory.session.queries[0]
+    assert "require_judgment" not in params
     assert params["require_paired"] is True
+    assert params["binary_analyzer_version"] == "2026-12-10.1"
     assert params["analyzer_decision"] == "null"
     assert params["judge_decision"] == "false"
-    assert "l.analyzer_decision = :analyzer_decision" in query
+    assert "l.judge_result IS NOT NULL" in query
+    assert "(NOT :require_paired OR l.status = 'completed')" in query
+    assert "l.reconciled_analyzer_decision = :analyzer_decision" in query
     assert "l.judge_decision = :judge_decision" in query
     assert "l.is_paired" in query
 

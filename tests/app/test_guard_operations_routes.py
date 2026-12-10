@@ -153,8 +153,29 @@ class FakeGuardJudgesService:
         return {
             "period": kwargs["period"],
             "matrices": {
-                "security": {"total": 1, "cells": []},
-                "exposure": {"total": 0, "cells": []},
+                "security": {
+                    "population": 2,
+                    "population_basis": "latest_judge_evaluation_per_assessment",
+                    "total": 1,
+                    "reconciled_semantic_null": 1,
+                    "cells": [
+                        {
+                            "analyzer_decision": "false",
+                            "judge_decision": "false",
+                            "count": 1,
+                            "percent": 100.0,
+                        }
+                    ],
+                    "excluded": [{"reason": "analyzer_operational_null", "count": 1}],
+                },
+                "exposure": {
+                    "population": 0,
+                    "population_basis": "latest_judge_evaluation_per_assessment",
+                    "total": 0,
+                    "reconciled_semantic_null": 0,
+                    "cells": [],
+                    "excluded": [],
+                },
             },
         }
 
@@ -374,27 +395,37 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
       throw new Error('persisted investigation comparison/context did not render');
     }
     renderJudgeAgreement({matrices: {
-      security: {total: 2, unpaired_uncertain: 1, cells: [
+      security: {population: 4, population_basis: 'latest_judge_evaluation_per_assessment', total: 2, reconciled_semantic_null: 1, cells: [
         {analyzer_decision: 'true', judge_decision: 'true', count: 1, percent: 50},
-        {analyzer_decision: 'true', judge_decision: 'null', count: 1, percent: 50}
+        {analyzer_decision: 'false', judge_decision: 'false', count: 1, percent: 50}
+      ], excluded: [
+        {reason: 'analyzer_operational_null', count: 1},
+        {reason: 'judge_uncertain_no_correction', count: 1}
       ]},
-      exposure: {total: 0, cells: []}
+      exposure: {population: 0, total: 0, cells: [], excluded: []}
     }});
     const agreement = elements.get('judge-agreement').innerHTML;
     if (!agreement.includes('data-agreement-cell') ||
         !agreement.includes('class="agreement-cell agreement"') ||
         !agreement.includes('class="agreement-cell disagreement"') ||
-        !agreement.includes('data-judge-decision="null"') ||
-        !agreement.includes('Unpaired uncertain (no explicit correction): 1') ||
+        agreement.includes('data-judge-decision="null"') ||
+        !agreement.includes('paired binary evaluations · population: 4 latest judge evaluations') ||
+        !agreement.includes('Historical semantic-null decisions counted as false (reporting layer only): 1') ||
+        !agreement.includes('Excluded, never counted as false: 1 analyzer_operational_null, 1 judge_uncertain_no_correction') ||
         !agreement.includes('Analyzer ↓ / Judge →')) {
-      throw new Error('agreement matrix cells, null labels, or styling did not render');
+      throw new Error('binary agreement matrix cells, exclusions, or styling did not render');
     }
     let requested = '';
     let scrolled = false;
     document.getElementById('judge-evaluation-browser').scrollIntoView = () => {scrolled = true};
     globalThis.fetch = async url => {
       requested = String(url);
-      return {ok: true, json: async () => ({items: [], next_cursor: null})};
+      return {ok: true, json: async () => ({items: [
+        {evaluation_id: 'evaluation-1', assessment_id: 'assessment-1', guard_type: 'security',
+         created_at: '2026-11-30T00:00:00+00:00', status: 'completed', analyzer_model: 'gpt-6-luna',
+         judge_model: 'gpt-5.4', verdict: 'incorrect', failure_categories: ['potential_false_negative'],
+         analyzer_decision: 'false', judge_decision: 'true', analyzer_null_kind: 'semantic'}
+      ], next_cursor: null})};
     };
     (async () => {
       await loadJudgeEvaluations({guard_type: 'security', verdict: 'incorrect'});
@@ -402,15 +433,19 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
           elements.get('judge-evaluation-browser').hidden) {
         throw new Error('filtered evaluation results did not open or scroll into view');
       }
+      const list = elements.get('judge-evaluation-list').innerHTML;
+      if (!list.includes('(semantic null → false)')) {
+        throw new Error('reconciled semantic-null evaluation did not render its marker');
+      }
       elements.get('judge-verdict-filter').value = 'incorrect';
       elements.get('judge-category-filter').value = 'potential_false_negative';
       listeners.click({target: {closest(selector) {
         return selector === '[data-agreement-cell]' ? {dataset: {
-          guardType: 'security', analyzerDecision: 'null', judgeDecision: 'false'
+          guardType: 'security', analyzerDecision: 'false', judgeDecision: 'false'
         }} : null;
       }}});
       await new Promise(resolve => setImmediate(resolve));
-      if (!requested.includes('analyzer_decision=null') ||
+      if (!requested.includes('analyzer_decision=false') ||
           !requested.includes('judge_decision=false') ||
           !requested.includes('verdict=incorrect') ||
           !requested.includes('failure_category=potential_false_negative')) {
@@ -791,6 +826,10 @@ async def test_judge_agreement_and_cell_routes_forward_filters_and_preserve_null
 
     assert agreement.status_code == 200
     assert agreement.json()["matrices"]["security"]["total"] == 1
+    assert (
+        agreement.json()["matrices"]["exposure"]["population_basis"]
+        == "latest_judge_evaluation_per_assessment"
+    )
     assert cell.status_code == 200
     assert judges.calls[-2] == {
         "method": "agreement_matrix",
