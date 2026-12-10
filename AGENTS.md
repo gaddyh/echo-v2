@@ -24,7 +24,10 @@ Migrations: `src/echo_v2/persistence/alembic/versions/` (head
 2. **AGENTS.md** (this file) — mandatory engineering procedures and
    constraints.
 3. **Canonical Gold** (`tests/evaluation/guard/gold/canonical_v1.json`)
-   — approved expected evaluation behavior.
+   — approved expected evaluation behavior: the version-controlled
+   source of record; the LangSmith datasets are its synchronized
+   projection and live editing surface (reconciliation in Dataset
+   management).
 4. **Evaluation README**
    (`tests/evaluation/guard/README.md`) — authoritative evaluation
    CLI and configuration reference.
@@ -69,7 +72,8 @@ Migrations: `src/echo_v2/persistence/alembic/versions/` (head
   approval (below).
 - Distinguish implemented from planned functionality. Planned (NOT
   implemented): semantic-null removal, previous-day assessment removal,
-  PPI pipeline (`docs/engineering-procedures.md` → Planned work).
+  PPI (Prediction-Powered Inference) pipeline
+  (`docs/engineering-procedures.md` → Planned work).
 - Full procedures: `docs/engineering-procedures.md`
   (investigation, planning, implementation, evaluation, datasets,
   production investigation, database safety, documentation
@@ -132,8 +136,10 @@ the PR before merging.
   and infrastructure failures.
 - Offline pass rates are NOT production accuracy; analyzer–judge
   agreement is NOT human ground truth.
-- Canonical Gold is the source of truth; derived datasets only via
-  approved mechanisms (`scripts/sync_guard_datasets.py`,
+- Canonical Gold's version-controlled file is the record of approved
+  expectations and LangSmith is the editable projection (see Dataset
+  management); derived datasets only via approved mechanisms
+  (`scripts/sync_guard_datasets.py`,
   `scripts/export_guard_feedback_candidates.py`).
 - Current limitation: Gold has only `dev`-split cases (no holdout yet);
   challenge datasets are not integrated into the standard harness.
@@ -145,6 +151,12 @@ the PR before merging.
   tests). Unreviewed legacy:
   `tests/evaluation/guard/gold/candidates_v1.json` (never scored).
   Mapping: `tests/evaluation/guard/gold/migration_map_v1.json`.
+- Authority: `canonical_v1.json` is the version-controlled source of
+  record; the LangSmith datasets are its synchronized projection and
+  the live editing surface. Humans edit expectations in LangSmith;
+  every edit is folded back into `canonical_v1.json` in a PR; sync
+  reports `human_reviewed` divergence as a conflict — resolve
+  deliberately, never by silently picking a side.
 - LangSmith sync: `scripts/sync_guard_datasets.py` — dry-run default;
   `--apply` mutates remote datasets and requires approval; never
   deletes; never overwrites `human_reviewed`; skips

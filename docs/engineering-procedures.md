@@ -102,15 +102,16 @@ Rules:
   accuracy.
 - When changing an assessment contract (labels, schema), separately
   account for behavioral changes and labeling-contract changes.
-- Canonical Gold (`tests/evaluation/guard/gold/canonical_v1.json`) is
-  the source of truth for expected behavior; remote LangSmith datasets
-  are its synchronized projection. Derived datasets must be generated
-  through the approved mechanisms (`scripts/sync_guard_datasets.py`,
+- Canonical Gold authority is split (see Dataset management): the
+  version-controlled source of record is
+  `tests/evaluation/guard/gold/canonical_v1.json`; the LangSmith
+  datasets are its synchronized projection and the live editing
+  surface. Derived datasets must be generated through the approved
+  mechanisms (`scripts/sync_guard_datasets.py`,
   `scripts/export_guard_feedback_candidates.py`) — never hand-edit
   remote examples to diverge from the review flow.
 
-### Current evaluation limitations (explicitly accepted, not to be
-### "fixed" silently)
+### Current evaluation limitations (explicitly accepted, not silently "fixed")
 
 - Canonical Gold currently contains **only `dev`-split cases** — there
   are no held-out examples yet, so the dev/holdout discipline above is
@@ -122,7 +123,7 @@ Rules:
 - Offline regression results are not estimates of production accuracy.
 - Analyzer–judge agreement is not human ground truth (judges are
   themselves models under evaluation).
-- PPI (predicted production inference) is planned, not implemented.
+- PPI (Prediction-Powered Inference) is planned, not implemented.
 
 ## Dataset management
 
@@ -132,11 +133,22 @@ Rules:
   awaiting review live in
   `tests/evaluation/guard/gold/candidates_v1.json` (never scored).
   Old→new mapping: `tests/evaluation/guard/gold/migration_map_v1.json`.
-- LangSmith is the authoritative source for editable Gold examples
-  after the 2026-12-03 migration; local fixtures are the fallback and
-  migration source. Edits made in LangSmith should be folded back into
-  the local canonical file (see `tests/evaluation/guard/README.md`
-  "Editing Gold examples directly in LangSmith").
+- Authority and reconciliation (since the 2026-12-03 migration): the
+  version-controlled source of record is `canonical_v1.json` —
+  reviewed in git, used by local runs, and what sync pushes; the
+  LangSmith datasets are its synchronized projection and the live
+  editing surface (edits take effect immediately for
+  `GUARD_EVAL_SOURCE=langsmith` runs). Humans edit expectations in
+  LangSmith; every LangSmith edit must be folded back into
+  `canonical_v1.json` in a PR so the reviewed record, the local
+  fallback and the frozen backups stay consistent.
+  `human_reviewed: true` remote metadata protects an edited example
+  from being overwritten by sync — sync reports the divergence as a
+  conflict instead; a conflict means the two sides disagree and is
+  resolved deliberately (decide the correct expectation, apply it to
+  both sides), never by silently picking one. Full editing procedure:
+  `tests/evaluation/guard/README.md` "Editing Gold examples directly
+  in LangSmith".
 - Sync only via `scripts/sync_guard_datasets.py` (dry-run default;
   `--apply` requires approval; never deletes; never overwrites
   `human_reviewed`; skips `real_pseudonymized` unless
@@ -237,4 +249,4 @@ existing behavior:
   `security_challenge_gold.json`), production code is unchanged.
 - **Previous-day assessment removal** — dropping the previous-day
   window from Guard assessment inputs (design decision pending).
-- **PPI pipeline** — predicted production inference; planned only.
+- **PPI pipeline** — Prediction-Powered Inference; planned only.
