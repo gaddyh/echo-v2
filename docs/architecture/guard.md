@@ -1,0 +1,168 @@
+# Guard Subsystem — Architecture
+
+Read this document when working on: Guard analyzers (Security/Exposure),
+Guard judges, the Incident Tracker, incident deduplication or parent-alert
+delivery, guardian consent, privacy policy versioning, or the parent
+feedback review loop.
+
+For evaluation of Guard components, see `tests/evaluation/guard/README.md`
+(authoritative command reference) and `AGENTS.md` (evaluation engineering
+policy). For the Guard product/taxonomy spec, see
+`GUARD_ANALYSIS_AND_EVALUATION.md`. For the Guard analyzer runtime
+services, see the module references in `src/echo_v2/services/guard_*.py`.
+
+## Incident Tracker
+
+- `IncidentTracker` provides semantic deduplication for parent notifications
+  using the `IncidentMatcher` (LLM) and the `alerted_incidents` table.
+- Feature flag: `GUARD_INCIDENT_TRACKER_ENABLED` (defaults `false`).
+- When enabled, the tracker uses the existing `PostgresUnitOfWork` to
+  atomically persist the incident and its scheduled actions in a single
+  transaction. A PostgreSQL advisory lock (`pg_advisory_xact_lock`) is
+  acquired on the UoW session and held until commit, preventing concurrent
+  workers from creating duplicate incidents.
+- When the tracker is active, legacy `reconcile_pending` in
+  `ParentAttentionDeliveryService` and `ExposureDeliveryService` is skipped
+  by the worker to avoid duplicate alerts from the old evidence-diff
+  delivery path.
+
+### Cutover policy
+
+- Before enabling `GUARD_INCIDENT_TRACKER_ENABLED`, drain pending legacy
+  delivery records (`parent_attention_outcomes`, exposure outcomes). The
+  tracker does not process these; once enabled, only
+  `IncidentTracker.reconcile_pending` runs (which is a no-op for the pilot).
+- Enable the tracker only after the Postgres integration tests pass
+  (`tests/persistence/test_postgres_incident_tracker_concurrency.py`).
+
+### Pilot limitation (accepted)
+
+- For the pilot, if scheduling fails, the UoW transaction rolls back (no
+  incident, no schedule) and the error is logged. There is no reconciliation
+  or retry queue — the alert may be missed if no new assessment arrives.
+  This is an explicitly accepted limitation, not a bug to silently fix.
+
+## Guardian consent audit & privacy policy versioning
+
+- Consent presentations are durable: every authorization message is preceded
+  by persisting a `guardian_consent_challenges` row (migration `0070`) that
+  binds guardian, child, enrollment (`guardian_child_links.id`), and the
+  exact policy + message versions shown. The WhatsApp button callback is
+  `onboarding:authorize:<challenge_token>` (stable command namespace).
+- Acceptance is transactional:
+  `GuardianConsentRepository.authorize_with_consent` validates + consumes
+  the challenge, inserts the append-only `guardian_consents` record
+  (migration `0069`) — copying the PRESENTED versions from the challenge,
+  never the currently-deployed constants — and authorizes the
+  guardian-child link in ONE Postgres transaction (row-locked on the
+  challenge). Concurrent clicks serialize; duplicate `provider_event_id`s
+  are only valid against the same challenge + enrollment;
+  missing/superseded/consumed/mismatched challenges and legacy token-less
+  buttons fail closed with a fresh consent request. Never authorize based
+  on "the latest pending enrollment".
+- One OPEN challenge per enrollment is a database invariant (migration
+  `0071`, partial unique index + create-retry) — a guardian never holds two
+  live consent buttons for the same enrollment. Presentation-vs-acceptance
+  and revocation-vs-acceptance races converge safely (row-locked).
+- Guard-flow QR buttons are enrollment-bound
+  (`onboarding:show_qr:<child_user_id>`) and the handler verifies the
+  requester's guardianship before provisioning; token-less legacy buttons
+  keep the old resolution for rolling deployments. WAHA pairing QRs and
+  disconnect notices for an enrolled child are delivered to the AUTHORIZED
+  REQUESTING guardian (in-memory pairing-requester hint, re-verified at
+  delivery; fallback: most-recently-authorized guardian). Never to an
+  unauthorized guardian, never to the child — with no authorized guardian
+  the message is dropped.
+- An unwired `guardian_consents` repo fails closed at both presentation and
+  authorization. Provisioning gates in `start_pairing`, `show_pairing_qr`
+  and `_resend_qr` refuse QR/session provisioning for pending-unauthorized
+  child enrollments. Links authorized before this audit trail are
+  grandfathered via `guardian_authorized_at` (no fabricated consent
+  records, no forced re-consent); a re-consent strategy for them is a
+  separate decision. Re-enrolling a revoked pair RESETS the old
+  authorization (fresh consent required); idempotent replays only resume a
+  currently-authorized link.
+- Authorization copy and policy constants live in
+  `services/guard_consent.py`; the message links to the immutable versioned
+  policy URL `/guard/privacy/versions/{version}`. The body must stay within
+  the WhatsApp interactive message limit (1024 chars) —
+  `tests/services/test_guard_consent.py` enforces it. If a future copy
+  change exceeds the limit, split into a plain-text disclosure followed by
+  a shorter interactive consent request — never drop material disclosures.
+- Privacy data-flow/retention audit, launch-blocker implementation plans
+  and the launch readiness checklist live in
+  `docs/privacy-launch-readiness.md`.
+
+### Privacy policy versioning procedure
+
+When editing `src/echo_v2/app/static/privacy.html`:
+
+1. Copy the current file to
+   `src/echo_v2/app/static/privacy_archive/<old-version>.html`.
+2. Bump `PRIVACY_POLICY_VERSION` and `PRIVACY_POLICY_SHA256` in
+   `services/guard_consent.py`.
+3. The drift test (`test_privacy_policy_sha_matches_registered_constant`)
+   fails if the file changes without updating the pinned sha.
+4. Archived versions are served at
+   `GET /guard/privacy/versions/{version}`.
+
+## Guard parent feedback review loop (LangSmith annotation queue)
+
+Closes the quality loop: negative (`not_helpful`) parent feedback on Guard
+alerts → durable review job → LangSmith annotation queue
+(`echo-guard-parent-feedback-negative`) → human review → canonical Gold
+candidates → `scripts/sync_guard_datasets.py` (the only sync mechanism).
+
+- Feature flag: `GUARD_PARENT_FEEDBACK_REVIEW_ENABLED` (default `false`).
+  Requires `GUARD_PARENT_FEEDBACK_ANNOTATION_QUEUE_ID` (printed by
+  `scripts/setup_guard_parent_feedback_queue.py`), `LANGSMITH_API_KEY` and
+  `OBSERVABILITY_HASH_KEY`. Works with `LANGSMITH_TRACING=false` — review
+  runs are created explicitly (`client.create_run` with a stable per-job
+  UUID), never via production tracing, and no LLM is invoked.
+- One review job per distinct negative click:
+  `guard_parent_feedback_review_jobs` (migration `0076`), unique on
+  `inbound_message_id` (the duplicate-webhook idempotency boundary),
+  enqueued atomically in the same UoW transaction as the feedback event
+  (`_persist_and_schedule_thank_you`). Claim/lease/retry semantics mirror
+  the judge outbox (`guard_judge_evaluations`).
+- Context recovery priority: (1) judge snapshot `serialized_input`
+  (byte-exact, but sampled/retention-bound); (2) reconstruction from
+  `messages`/`message_enrichments` using the assessment's stored window,
+  verified against the assessment's `input_content_hash` (`verified`) or
+  marked `incomplete` — never fabricated. Missing assessment → skipped
+  (`assessment_missing`).
+- Privacy: the review run carries a sanitized snapshot (pseudonymous
+  senders, HMAC-hashed child/guardian/chat IDs, child name removed,
+  notification first body param replaced). Upload fails closed: purged
+  feedback, expired retention window, or unknown provenance skip the job
+  with an operational reason. Jobs expire at the feedback retention window;
+  terminal rows are deleted after `GUARD_PARENT_FEEDBACK_REVIEW_RETENTION_DAYS`
+  (default 90).
+- SDK limitation (langsmith 0.16.7): no per-run deletion API. Queue-item
+  removal via `scripts/remove_guard_feedback_review_run.py` (items API, by
+  item ID); full data removal requires deleting the review project or a
+  workspace retention policy. Feedback-config keys are
+  `guard_feedback_*`-prefixed (no conflicts with WaitingForMe/Judge keys).
+- LangSmith SmithDB migration (Dec 2026): the worker and export use
+  `client.runs.retrieve` + `client.annotation_queues.items.*` (async,
+  project-UUID-addressed, new `langsmith.NotFoundError`); queue-item removal
+  resolves items by run across review statuses. The legacy `read_run` /
+  annotation-queue run endpoints are deprecated (removal Jan 31, 2027).
+  Completed reviews map to the items API's `archived` status; items carry
+  only lookup keys, so the export retrieves each run in full (the actual
+  enriched conversation messages).
+- Gold promotion: `scripts/export_guard_feedback_candidates.py` (dry-run
+  by default) retrieves completed annotations, validates completeness
+  (decision, rationale, evidence ⊆ snapshot, `exact`/`verified`
+  completeness) and writes a canonical-schema proposal (`split=candidate`,
+  `origin=real_pseudonymized` — never synthetic). Humans merge approved
+  cases into `tests/evaluation/guard/gold/canonical_v1.json`; duplicates
+  of existing canonical conversations become merge proposals.
+- Ops: the Guard health dashboard (`/api/admin/guard/health`) shows a
+  "Parent Feedback Review" section (counts only, plus a direct queue link)
+  from `guard_parent_feedback_review_jobs` +
+  `guard_parent_feedback_events`.
+- A parent changing their rating to helpful later does NOT cancel the
+  review job: the run exposes the updated effective rating
+  (`feedback_changed`) and nothing is auto-interpreted as an analyzer
+  correctness label.

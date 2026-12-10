@@ -1,0 +1,84 @@
+# Operations Center & Admin Dashboards — Operations
+
+Read this document when working on: the Ops Center service, Guard admin
+dashboard, Guard health dashboard, ops digests, judge-agreement matrices,
+or when performing production operational investigations through these
+surfaces. For AI-cost metric semantics, see
+`docs/operations/ai-costs.md`.
+
+## Operations Center
+
+- `OpsCenterService` (`services/ops_center_service.py`) builds a
+  read-only snapshot (grouped SELECTs only, no writes; cached ~15 s)
+  exposed at `GET /api/debug/guard/admin?period=...&provider=...&worker_id=...&user_id=...`
+  and rendered by the admin dashboard page at `GET /debug/guard/admin`.
+- Snapshot sections (each isolated — a failing section returns
+  `{"available": false, "error": ...}`): `providers`,
+  `waha_infrastructure`, `users`, `ingestion`, `media`,
+  `guard_analysis`, `notifications`, `management`, `ai_costs`, plus a
+  derived `overview`.
+- Auth: admin `wls` session cookie — token exchange at
+  `GET /q/guard/operations/{token}`, resolved via
+  `WaitingListTokenService.resolve_session`, gated by
+  `GUARD_OPERATIONS_ADMIN_USER_IDS` (CSV of admin user UUIDs).
+- `ai_costs` exposes `cache_metrics` (per operation/provider/model/
+  price_version over the selected period — default 24h): token/request
+  cache hit rates over telemetry-reported calls only,
+  `telemetry_coverage`, uncached input tokens, cost without caching,
+  estimated savings, and latency. `cache_elapsed_components` preserves
+  the same metrics per elapsed-time bucket × component × provider ×
+  model × price_version (with latency); `cache_elapsed_buckets` is the
+  token-weighted aggregate per bucket (<1m, 1–5m, 5–15m, 15–30m,
+  30–60m, >60m since the previous invocation). The elapsed partition key
+  is `child_user_id + coalesce(cache_group, logical_ref) + operation +
+  provider + model`.
+- Savings compare only cache-eligible events (`measured_usage_priced` +
+  cache telemetry) recorded under the current `price_version` —
+  historical rate cards show N/A rather than mixing eras. All costs are
+  list-price estimates, not provider invoices. Rendered as "Prompt cache
+  efficiency" in the Guard admin dashboard. Missing telemetry renders
+  N/A, never a zero hit rate.
+- Judge operations (same admin auth): `GET
+  /api/debug/guard/admin/judges`, `/judge-agreement` (analyzer–judge
+  agreement matrices), `/judge-evaluations`,
+  `/judge-evaluations/{id}`, `POST /judge-evaluations/{id}/review`,
+  `/ai-executions`, `/users/{user_id}`, `/errors`.
+- Parent-facing Guard activity: `GET /debug/guard/operations` and
+  `/api/debug/guard/operations/{assessment_id}` (+ `/context`).
+- `scripts/preview_ops_center.py` serves the real admin routes on a
+  throwaway Postgres testcontainer (localhost:8765, seeded fake fleet)
+  for local development — never against production.
+- Ops telemetry persistence: `ops_metrics_recorder` /
+  `persistence/ops_metrics.py` (migration `0067_ops_center_telemetry`);
+  health rules in `services/ops_health_rules.py`.
+
+## Guard health dashboard
+
+- `GET /api/admin/guard/health` (HTML) and
+  `/api/admin/guard/health/snapshot` — admin session cookie auth (same
+  `wls` mechanism as the other admin routes).
+- Includes the "Ops Digests (24h)" table, the "Parent Feedback Review"
+  section (counts + queue link), and the "Prompt cache efficiency"
+  rendering described above.
+
+## Ops digests (connector log monitor)
+
+The echo-whatsapp-connector's hourly LLM log digest is POSTed to
+`POST /internal/ops-alerts` (bearer `OPS_ALERT_TOKEN`, constant-time
+compare) and persisted in `ops_digests` (idempotent on
+`worker_id:window_to`; migration `0061_ops_digests`). Browsed via
+`GET /api/admin/guard/ops/digests?period=24h|7d` (admin session cookie,
+same auth as the other admin routes) and rendered as the "Ops Digests
+(24h)" table in the Guard admin health dashboard
+(`/api/admin/guard/health`) — click a row for the full
+happened/resolved/still-open detail. No push notifications by design
+(Option B: table + history only). If `OPS_ALERT_TOKEN` is unset the
+ingest endpoint returns 503.
+
+## Connector incidents
+
+For Baileys connector incidents (disconnects, pairing failures, message
+flow stops), follow `BAILEYS_INCIDENT_COOKBOOK.md` — it documents the
+separate `echo-whatsapp-connector` service, its Render deployment, and
+the incident decision tree. There is no WAHA equivalent cookbook yet
+(known documentation gap).
