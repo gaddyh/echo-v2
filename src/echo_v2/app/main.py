@@ -913,6 +913,7 @@ def create_app() -> FastAPI:
 
     security_model = os.environ.get("GUARD_SIMPLE_LLM_MODEL", guard_model)
     exposure_model = os.environ.get("GUARD_EXPOSURE_LLM_MODEL", guard_model)
+    guard_prompt_caching = _guard_judge_flag("GUARD_PROMPT_CACHING_ENABLED")
     simple_processor = GuardSimpleProcessor(
         message_repo=repos.messages,
         analyzer=SimpleSafetyAnalyzer(
