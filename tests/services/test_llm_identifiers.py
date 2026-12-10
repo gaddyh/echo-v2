@@ -168,10 +168,68 @@ def test_restore_preserves_semantic_evidence_references() -> None:
 
 
 def test_malformed_input_passes_through_unchanged() -> None:
-    for bad in ("not json", "{}", '{"messages": "nope"}', ""):
+    for bad in (
+        "not json",
+        "{}",
+        '{"messages": "nope"}',
+        "",
+        '{"messages":[{"id":123,"sender":"other","text":"x"}]}',
+        '{"messages":[{"sender":"other","text":"x"}]}',
+        '{"messages":[{"id":"","sender":"other","text":"x"}]}',
+    ):
         view = short_id_view(bad)
         assert view.translated_input == bad
         assert view.forward == {} and view.reverse == {}
+
+
+def test_duplicate_message_ids_fail_closed_to_pass_through() -> None:
+    # Duplicate IDs would give one short ID to multiple message
+    # positions; the translator refuses to silently translate ambiguous
+    # input and passes it through so the judge sees the raw payload and
+    # the strict evidence validation remains the sole authority.
+    original = serialized(UUID_A, UUID_B, UUID_A)
+    view = short_id_view(original)
+
+    assert view.translated_input == original
+    assert view.forward == {} and view.reverse == {}
+
+
+def test_late_arriving_message_inserted_before_existing_messages() -> None:
+    """A message inserted before existing ones remaps every position.
+
+    The mapping stays request-correct — the model always sees a
+    consistent M1..Mn view of the exact payload it was given, and
+    citations restore to that request's own IDs — but the serialized
+    prefix changes (the inserted message shifts every later short ID),
+    so provider prompt caches keyed on the previous prefix miss.
+    Production windows append chronologically (the repository returns
+    messages in order), so insertion-before is not the steady-state
+    path; this documents the behavior if it ever occurs.
+    """
+    before = short_id_view(serialized(UUID_A, UUID_B))
+    after = short_id_view(serialized(UUID_C, UUID_A, UUID_B))
+
+    # Positions remap: the inserted first message takes M1 and shifts
+    # the earlier messages to M2/M3.
+    assert after.forward == {UUID_C: "M1", UUID_A: "M2", UUID_B: "M3"}
+    assert restore_ids(["M1"], after) == [UUID_C]
+    assert restore_ids(["M2", "M3"], after) == [UUID_A, UUID_B]
+    # Request correctness: every citation restores to an ID present in
+    # THIS request's original input.
+    assert set(restore_ids(["M1", "M2", "M3"], after)) == {
+        UUID_C,
+        UUID_A,
+        UUID_B,
+    }
+    # The serialized prefix differs — the cache-prefix property holds
+    # only for appends, not insertions before existing messages.
+    common = 0
+    for old, new in zip(before.translated_input, after.translated_input):
+        if old != new:
+            break
+        common += 1
+    assert common < len(before.translated_input)
+    assert before.translated_input[common] != after.translated_input[common]
 
 
 def test_translated_request_keeps_prompt_cache_split_markers() -> None:

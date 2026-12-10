@@ -68,8 +68,19 @@ def short_id_view(serialized_input: str) -> IdentifierView:
         return IdentifierView(serialized_input, {}, {})
     messages = payload.get("messages") if isinstance(payload, dict) else None
     if not isinstance(messages, list) or not all(
-        isinstance(message, dict) and "id" in message for message in messages
+        isinstance(message, dict)
+        and isinstance(message.get("id"), str)
+        and message["id"]
+        for message in messages
     ):
+        return IdentifierView(serialized_input, {}, {})
+    # Fail closed on duplicate or malformed message IDs: pass the input
+    # through untranslated so the judge sees exactly what it was given
+    # and the strict evidence validation remains the sole authority.
+    # Duplicate IDs would give one short ID to multiple message
+    # positions — never silently translate ambiguous input.
+    ids = [message["id"] for message in messages]
+    if len(set(ids)) != len(ids):
         return IdentifierView(serialized_input, {}, {})
 
     forward: dict[str, str] = {}
