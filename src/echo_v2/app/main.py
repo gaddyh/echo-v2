@@ -809,6 +809,7 @@ def create_app() -> FastAPI:
 
     security_judge_enabled = _guard_judge_flag("GUARD_SECURITY_JUDGE_ENABLED")
     exposure_judge_enabled = _guard_judge_flag("GUARD_EXPOSURE_JUDGE_ENABLED")
+    guard_prompt_caching = _guard_judge_flag("GUARD_PROMPT_CACHING_ENABLED")
     security_judge: Any | None = None
     exposure_judge: Any | None = None
     google_judge_client: Any | None = None
