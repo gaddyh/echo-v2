@@ -83,6 +83,13 @@ def _dump_key(item: Any) -> Any:
     return getattr(item, "key", None)
 
 
+def _dump_get(obj: Any, key: str) -> Any:
+    """Read a field from a dict-like row or a pydantic model."""
+    if isinstance(obj, dict):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
 async def dump_results_json(results: Any, *, component: str) -> None:
     """Record per-example evaluation outputs for offline rescoring.
 
@@ -100,15 +107,15 @@ async def dump_results_json(results: Any, *, component: str) -> None:
         return
     rows: list[dict[str, Any]] = []
     async for row in results:
-        example = row.get("example") or {}
-        run = row.get("run") or {}
-        metadata = dict(example.get("metadata") or {})
+        example = _dump_get(row, "example") or {}
+        run = _dump_get(row, "run") or {}
+        metadata = dict(_dump_get(example, "metadata") or {})
         outputs = {
             key: value
-            for key, value in dict(run.get("outputs") or {}).items()
+            for key, value in dict(_dump_get(run, "outputs") or {}).items()
             if key not in _DUMP_TEXT_KEYS
         }
-        feedback = (row.get("evaluation_results") or {}).get("results") or []
+        feedback = _dump_get(_dump_get(row, "evaluation_results"), "results") or []
         scores = {_dump_key(item): _dump_score(item) for item in feedback}
         rows.append(
             {
@@ -120,7 +127,7 @@ async def dump_results_json(results: Any, *, component: str) -> None:
                 "origin": metadata.get("origin"),
                 "split": metadata.get("split"),
                 "family": metadata.get("family"),
-                "gold": example.get("outputs"),
+                "gold": _dump_get(example, "outputs"),
                 "output": outputs,
                 "scores": scores,
             }

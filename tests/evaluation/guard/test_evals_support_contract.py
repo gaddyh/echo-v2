@@ -460,6 +460,49 @@ def _result_row(
 
 
 @pytest.mark.asyncio
+async def test_dump_results_json_handles_pydantic_style_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    target = tmp_path / "results.json"
+    monkeypatch.setenv("GUARD_EVAL_RESULTS_JSON", str(target))
+    row = SimpleNamespace(
+        example=SimpleNamespace(
+            metadata={
+                "example_key": "security:case_p:m1",
+                "case_id": "case_p",
+                "checkpoint_id": "m1",
+            },
+            outputs={"expected_parent_should_know": [False]},
+        ),
+        run=SimpleNamespace(
+            outputs={
+                "parent_should_know": False,
+                "evidence_message_ids": [],
+                "summary": "s",
+            }
+        ),
+        evaluation_results=SimpleNamespace(
+            results=[SimpleNamespace(key="full_contract", score=0)]
+        ),
+    )
+
+    await dump_results_json(
+        _FakeResults([row]),  # type: ignore[arg-type]
+        component="security",
+    )
+
+    payload = json.loads(target.read_text(encoding="utf-8"))
+    dumped = payload["security"][0]
+    assert dumped["case_id"] == "case_p"
+    assert dumped["gold"] == {"expected_parent_should_know": [False]}
+    assert dumped["output"]["parent_should_know"] is False
+    assert "summary" not in dumped["output"]
+    assert dumped["scores"] == {"full_contract": 0}
+
+
+@pytest.mark.asyncio
 async def test_dump_results_json_records_rows_without_free_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
