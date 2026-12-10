@@ -65,7 +65,7 @@ def test_security_cases_derive_from_gold_without_inventing_roles_or_evidence() -
         attributed = next(item for item in messages if item["id"] == message_id)
         assert attributed["sender"] != "child"
     assert all(case.analyzer_prompt_version for case in cases)
-    assert SECURITY_JUDGE_PROMPT_VERSION == "guard-security-judge-v1"
+    assert SECURITY_JUDGE_PROMPT_VERSION == "guard-security-judge-v2"
 
 
 def test_case_limit_samples_all_variant_groups_deterministically() -> None:

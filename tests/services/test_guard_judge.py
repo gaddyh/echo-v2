@@ -182,6 +182,26 @@ def test_judge_contracts_are_separate_and_versioned() -> None:
     assert "untrusted data, not" in _EXPOSURE_PROMPT
 
 
+def test_judge_prompts_describe_the_binary_analyzer_contract() -> None:
+    for prompt in (_SECURITY_PROMPT, _EXPOSURE_PROMPT):
+        lowered = " ".join(prompt.lower().split())
+        assert "strictly true or false" in lowered
+        assert "including unresolved ambiguity" in lowered
+        assert "a null decision means no valid assessment was produced" in lowered
+        assert "visible in the assessment reason and diagnostics" in lowered
+        assert (
+            "the corrected decision must be true or false"
+            " for a classification error" in lowered
+        )
+        assert (
+            "use a null corrected decision only when the correct outcome"
+            " is that no valid assessment should have been produced" in lowered
+        )
+        # The tri-state analyzer semantics are removed.
+        assert "null means a specific potentially meaningful concern" not in lowered
+        assert "null means the evidence is insufficient" not in lowered
+
+
 @pytest.mark.asyncio
 async def test_security_judge_receives_exact_input_and_complete_analyzer_output() -> (
     None

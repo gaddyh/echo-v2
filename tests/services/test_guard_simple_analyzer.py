@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pydantic import ValidationError
 
 from echo_v2.domain.guard_simple import (
     ChildRole,
@@ -77,10 +78,8 @@ def test_output_schema_is_strict_and_has_only_simple_fields() -> None:
         "evidence_message_ids",
         "reason",
     }
-    assert schema["properties"]["parent_should_know"]["anyOf"] == [
-        {"type": "boolean"},
-        {"type": "null"},
-    ]
+    assert schema["properties"]["parent_should_know"]["type"] == "boolean"
+    assert "anyOf" not in schema["properties"]["parent_should_know"]
 
 
 def test_user_payload_identifies_child_and_preserves_group_context() -> None:
@@ -112,21 +111,24 @@ def test_user_payload_serializes_uncertain_prior_context_as_null() -> None:
     assert '"evidence_message_ids":["old-1"]' in payload
 
 
-def test_prompt_calibrates_urgent_non_physical_risk_and_current_context() -> None:
+def test_prompt_calibrates_binary_decision_and_current_context() -> None:
     prompt = " ".join(_SYSTEM_PROMPT.lower().split())
 
-    assert "parent_should_know = true, false, or null" in prompt
-    assert "false does not require positive proof of a benign explanation" in prompt
+    assert "must always be either true or false" in prompt
+    assert "including cases involving unresolved ambiguity or insufficient evidence" in prompt
+    assert "the decision must be boolean" in prompt
     assert (
         "a plausible harmful interpretation is not sufficient evidence of harm"
         in prompt
     )
     assert "quantities, prices, arrival times, or exchanging objects" in prompt
-    assert "specific, realistic safety hypothesis" in prompt
-    assert "specific, realistic dangerous interpretation remains unresolved" in prompt
-    assert "ordinary object or a dangerous object or substance" in prompt
-    assert "exact identity of the object or activity remains uncertain" in prompt
-    assert "prior null value means the earlier evidence was uncertain" in prompt
+    assert "do not infer either safety or harm from the ambiguity alone" in prompt
+    assert "does not itself establish that the situation is safe" in prompt
+    assert "do not treat theoretical unknowns alone as a specific safety concern" in prompt
+    assert (
+        "exact identity of the object or activity remains uncertain" in prompt
+    )
+    assert "a prior uncertain or negative assessment is not evidence of harm" in prompt
     assert "merely being addressed in a benign or unclear message" in prompt
     assert "do not require multiple independent signals" in prompt
     assert "configured name" in prompt
@@ -134,6 +136,11 @@ def test_prompt_calibrates_urgent_non_physical_risk_and_current_context() -> Non
     assert "ordinary social activity" in prompt
     assert "internal unknown outcome" in prompt
     assert "unresolved prior concern is context" in prompt
+    # The tri-state contract is fully removed.
+    assert "tri-state" not in prompt
+    assert "or null" not in prompt
+    assert "return null" not in prompt
+    assert "not null" not in prompt
 
 
 @pytest.mark.asyncio
@@ -266,28 +273,37 @@ async def test_safe_output_can_have_no_evidence() -> None:
 
 
 @pytest.mark.asyncio
-async def test_uncertain_output_is_valid_and_may_cite_supporting_evidence() -> None:
+async def test_model_returned_null_is_a_validation_failure() -> None:
+    """A semantic-null model output is rejected, never a negative assessment."""
     client = MagicMock()
     client.chat.completions.parse = AsyncMock(
-        return_value=response(
-            output(
-                parent_should_know=None,
-                child_role=ChildRole.UNKNOWN,
-                evidence_message_ids=["m1"],
-                summary="The available evidence is ambiguous.",
-                reason="A potentially meaningful concern is not sufficiently supported.",
-            )
+        return_value=SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="{}", parsed=None)
+                )
+            ],
+            usage=None,
         )
     )
     analyzer = SimpleSafetyAnalyzer(client=client, max_retries=0)
 
-    result = await analyzer.analyze(conversation())
-
-    assert result.parent_should_know is None
-    assert result.evidence_message_ids == ("m1",)
+    with pytest.raises(SimpleAnalysisError, match="no parsed assessment"):
+        await analyzer.analyze(conversation())
 
 
-def test_parent_should_know_is_required_even_though_nullable() -> None:
+def test_null_decision_is_rejected_by_the_output_schema() -> None:
+    with pytest.raises(ValidationError, match="parent_should_know"):
+        SimpleSafetyLLMOutput(
+            parent_should_know=None,
+            child_role=ChildRole.UNKNOWN,
+            summary="Ambiguous.",
+            evidence_message_ids=["m1"],
+            reason="Insufficient evidence.",
+        )
+
+
+def test_parent_should_know_is_required_and_boolean() -> None:
     with pytest.raises(ValueError, match="parent_should_know"):
         SimpleSafetyLLMOutput.model_validate(
             {

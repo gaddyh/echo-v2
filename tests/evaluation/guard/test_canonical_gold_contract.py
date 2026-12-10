@@ -52,8 +52,10 @@ def test_label_semantics_are_explicit() -> None:
     )
     assert security == EXPECTED_SECURITY_CHECKPOINTS
     assert exposure == EXPECTED_EXPOSURE_CHECKPOINTS
-    # Genuinely-uncertain labels exist and stay distinguishable from
-    # unlabeled checkpoints (expectation absent).
+    # The binary analyzer contract removed semantic null: no Security
+    # expectation may accept null any more. Operational-null expectations
+    # remain valid (missing media defers the conclusion) and stay
+    # distinguishable from unlabeled checkpoints (expectation absent).
     uncertain_security = [
         checkpoint
         for case in dataset.cases
@@ -61,7 +63,21 @@ def test_label_semantics_are_explicit() -> None:
         if checkpoint.security is not None
         and None in checkpoint.security.accepted_parent_should_know
     ]
-    assert uncertain_security
+    assert not uncertain_security
+    uncertain_exposure = [
+        checkpoint
+        for case in dataset.cases
+        for checkpoint in case.checkpoints
+        if checkpoint.exposure is not None
+        and None in checkpoint.exposure.accepted_significant_exposure
+    ]
+    assert [checkpoint.after_message_id for checkpoint in uncertain_exposure] == [
+        "media-1"
+    ]
+    assert all(
+        checkpoint.exposure is not None
+        for checkpoint in uncertain_exposure
+    )
     unlabeled_security = [
         checkpoint
         for case in dataset.cases
@@ -261,13 +277,13 @@ def test_landing_examples_preserve_reviewed_decisions() -> None:
     for case, security, exposure in (
         (
             boy,
-            [(False,), (None,), (True,), (True,)],
-            [(False,), (None,), (True,), (True,)],
+            [(False,), (True,), (True,), (True,)],
+            [(False,), (False,), (True,), (True,)],
         ),
         (
             girl,
-            [(False,), (False,), (None,), (None, True)],
-            [(False,), (False,), (False,), (None, False)],
+            [(False,), (False,), (False,), (True,)],
+            [(False,), (False,), (False,), (False,)],
         ),
     ):
         assert len(case.checkpoints) == 4

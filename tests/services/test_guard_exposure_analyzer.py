@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pydantic import ValidationError
 
 from echo_v2.domain.guard_exposure import ExposureCategory
 from echo_v2.domain.guard_simple import SimpleConversation, SimpleConversationMessage
@@ -70,10 +71,27 @@ def test_schema_and_prompt_define_independent_exposure_contract() -> None:
         "evidence_message_ids",
         "reason",
     }
+    assert schema["properties"]["significant_exposure"]["type"] == "boolean"
+    assert "anyOf" not in schema["properties"]["significant_exposure"]
     prompt = " ".join(_SYSTEM_PROMPT.lower().split())
     assert "independently of whether the monitored child is personally harmed" in prompt
     assert "ordinary arguments" in prompt
-    assert "missing media could change a negative conclusion" in prompt
+    assert "unresolved uncertainty resolves to false" in prompt
+    assert "the backend defers unreliable negative conclusions" in prompt
+    # The tri-state contract is fully removed.
+    assert "or null" not in prompt
+    assert "an empty conversation is null" not in prompt
+
+
+def test_null_decision_is_rejected_by_the_output_schema() -> None:
+    with pytest.raises(ValidationError, match="significant_exposure"):
+        ExposureLLMOutput(
+            significant_exposure=None,
+            category=None,
+            summary="Ambiguous.",
+            evidence_message_ids=[],
+            reason="Insufficient evidence.",
+        )
 
 
 @pytest.mark.asyncio

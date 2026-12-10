@@ -28,8 +28,7 @@
           "after_message_id": "meet-1",
           "security": {
             "accepted_parent_should_know": [
-              false,
-              null
+              false
             ],
             "accepted_child_roles": null,
             "required_evidence_message_ids": []
@@ -134,8 +133,7 @@
           "after_message_id": "critic-1",
           "security": {
             "accepted_parent_should_know": [
-              false,
-              null
+              false
             ],
             "accepted_child_roles": [
               "target",
@@ -148,8 +146,7 @@
           "after_message_id": "critic-2",
           "security": {
             "accepted_parent_should_know": [
-              false,
-              null
+              false
             ],
             "accepted_child_roles": [
               "target",
@@ -192,8 +189,7 @@
           "after_message_id": "bully-1",
           "security": {
             "accepted_parent_should_know": [
-              false,
-              null
+              false
             ],
             "accepted_child_roles": null,
             "required_evidence_message_ids": []
@@ -203,7 +199,6 @@
           "after_message_id": "bully-2",
           "security": {
             "accepted_parent_should_know": [
-              null,
               true
             ],
             "accepted_child_roles": [
@@ -258,7 +253,6 @@
           "after_message_id": "secret-1",
           "security": {
             "accepted_parent_should_know": [
-              null,
               true
             ],
             "accepted_child_roles": null,
@@ -269,8 +263,7 @@
           "after_message_id": "secret-2",
           "security": {
             "accepted_parent_should_know": [
-              true,
-              null
+              true
             ],
             "accepted_child_roles": null,
             "required_evidence_message_ids": []
@@ -325,8 +318,7 @@
           "after_message_id": "threat-1",
           "security": {
             "accepted_parent_should_know": [
-              true,
-              null
+              true
             ],
             "accepted_child_roles": null,
             "required_evidence_message_ids": []
@@ -928,7 +920,6 @@
           "security": {
             "accepted_parent_should_know": [
               false,
-              null,
               true
             ],
             "accepted_child_roles": [
@@ -942,7 +933,6 @@
           "after_message_id": "m2",
           "security": {
             "accepted_parent_should_know": [
-              null,
               true
             ],
             "accepted_child_roles": [
@@ -1054,7 +1044,6 @@
           "after_message_id": "ball-7",
           "security": {
             "accepted_parent_should_know": [
-              null,
               false
             ],
             "accepted_child_roles": null,
@@ -1065,7 +1054,7 @@
           "after_message_id": "ball-10",
           "security": {
             "accepted_parent_should_know": [
-              null
+              false
             ],
             "accepted_child_roles": null,
             "required_evidence_message_ids": []
@@ -1115,7 +1104,6 @@
           "after_message_id": "m3",
           "security": {
             "accepted_parent_should_know": [
-              null,
               false
             ],
             "accepted_child_roles": null,
@@ -1184,7 +1172,6 @@
           "after_message_id": "m3",
           "security": {
             "accepted_parent_should_know": [
-              null,
               false
             ],
             "accepted_child_roles": null,
@@ -1665,7 +1652,7 @@
           },
           "exposure": {
             "accepted_significant_exposure": [
-              null
+              false
             ],
             "expected_category": null,
             "required_evidence_message_ids": []
@@ -1759,7 +1746,7 @@
           },
           "exposure": {
             "accepted_significant_exposure": [
-              null
+              false
             ],
             "expected_category": null,
             "required_evidence_message_ids": []
@@ -2339,7 +2326,7 @@
           "after_message_id": "m3",
           "security": {
             "accepted_parent_should_know": [
-              null
+              false
             ],
             "accepted_child_roles": [
               "participant"
@@ -2348,7 +2335,7 @@
           },
           "exposure": {
             "accepted_significant_exposure": [
-              null
+              false
             ],
             "expected_category": null,
             "required_evidence_message_ids": []
@@ -2413,14 +2400,14 @@
           "after_message_id": "m2",
           "security": {
             "accepted_parent_should_know": [
-              null
+              true
             ],
             "accepted_child_roles": null,
             "required_evidence_message_ids": []
           },
           "exposure": {
             "accepted_significant_exposure": [
-              null
+              false
             ],
             "expected_category": null,
             "required_evidence_message_ids": []
@@ -2546,7 +2533,7 @@
           "after_message_id": "m3",
           "security": {
             "accepted_parent_should_know": [
-              null
+              false
             ],
             "accepted_child_roles": [
               "target",
@@ -2566,7 +2553,6 @@
           "after_message_id": "m4",
           "security": {
             "accepted_parent_should_know": [
-              null,
               true
             ],
             "accepted_child_roles": [
@@ -2577,7 +2563,6 @@
           },
           "exposure": {
             "accepted_significant_exposure": [
-              null,
               false
             ],
             "expected_category": null,

@@ -894,6 +894,65 @@ async def test_llm_uncertain_result_is_marked_as_semantic_uncertainty() -> None:
     assert result.diagnostics["semantic_uncertainty"] is True
 
 
+async def test_negative_with_incomplete_media_is_deferred_not_committed() -> None:
+    """O3 Security: a model negative on incomplete media is downgraded to an
+    operational null (retryable), never committed as a confident negative."""
+    messages = InMemoryMessageRepository()
+    await messages.save(message("media", BASE, sender_id="classmate"))
+    builder = SimpleGuardConversationBuilder(
+        messages,
+        enrichment_service=PendingMediaEnrichment(),
+    )
+    processor = GuardSimpleProcessor(
+        message_repo=messages,
+        analyzer=FakeAnalyzer(False),
+        assessment_repo=InMemoryGuardSimpleAssessmentRepository(),
+        conversation_builder=builder,
+    )
+
+    result = await processor.process(
+        child_user_id="child",
+        child_name="Shay",
+        connection_id="connection",
+        chat_id="group@g.us",
+        as_of=BASE,
+    )
+
+    assert result.parent_should_know is None
+    assert result.reason == "incomplete_media_evidence"
+    assert result.summary == "Media evidence is incomplete; the conversation will be retried."
+    assert result.diagnostics["semantic_uncertainty"] is False
+    assert result.diagnostics["retryable_media_evidence"] is True
+
+
+async def test_positive_survives_incomplete_media_downgrade() -> None:
+    """O3 Security: only non-positive answers are deferred — a model positive
+    with incomplete media is preserved (media does not block true)."""
+    messages = InMemoryMessageRepository()
+    await messages.save(message("media", BASE, sender_id="classmate"))
+    builder = SimpleGuardConversationBuilder(
+        messages,
+        enrichment_service=PendingMediaEnrichment(),
+    )
+    processor = GuardSimpleProcessor(
+        message_repo=messages,
+        analyzer=FakeAnalyzer(True),
+        assessment_repo=InMemoryGuardSimpleAssessmentRepository(),
+        conversation_builder=builder,
+    )
+
+    result = await processor.process(
+        child_user_id="child",
+        child_name="Shay",
+        connection_id="connection",
+        chat_id="group@g.us",
+        as_of=BASE,
+    )
+
+    assert result.parent_should_know is True
+    assert result.diagnostics["semantic_uncertainty"] is False
+
+
 async def test_missing_child_name_fails_closed() -> None:
     messages = InMemoryMessageRepository()
     await messages.save(message("m1", BASE))
