@@ -27,6 +27,10 @@ from echo_v2.services.guard_judge import (
     _validate_evidence,
 )
 from echo_v2.services.guard_simple_analyzer import _build_user_message as security_input
+from echo_v2.services.llm_identifiers import (
+    short_id_view,
+    translate_analyzer_output,
+)
 
 NOW = datetime(2026, 11, 29, 12, tzinfo=timezone.utc)
 
@@ -59,9 +63,11 @@ def security_result(**overrides: object) -> SecurityJudgeOutput:
             "decision": True,
             "category": "bullying",
             "child_role": "target",
-            "evidence_message_ids": ["m1", "m2"],
+            # The model cites the short LLM-facing IDs; the judge restores
+            # the originals when building the persisted evaluation.
+            "evidence_message_ids": ["M1", "M2"],
         },
-        "evidence_message_ids": ["m1", "m2"],
+        "evidence_message_ids": ["M1", "M2"],
     }
     values.update(overrides)
     return SecurityJudgeOutput(**values)
@@ -250,16 +256,20 @@ async def test_security_judge_receives_exact_input_and_complete_analyzer_output(
         "production_analyzer_input",
         "production_analyzer_output",
     ]
+    view = short_id_view(actual_input)
+    translated_output = translate_analyzer_output(analyzer_output, view)
     assert request_text == _serialize_judge_request(
-        serialized_input=actual_input,
-        analyzer_output=analyzer_output,
+        serialized_input=view.translated_input,
+        analyzer_output=translated_output,
         analyzer_policy="production security policy",
     )
     assert call["model"] == "gpt-test"
     assert call["reasoning_effort"] == "high"
     assert call["max_completion_tokens"] == 4096
-    assert sent["production_analyzer_input"] == actual_input
-    assert sent["production_analyzer_output"] == analyzer_output
+    # The LLM sees short positional message IDs, never the originals.
+    assert sent["production_analyzer_input"] == view.translated_input
+    assert sent["production_analyzer_input"] != actual_input
+    assert sent["production_analyzer_output"] == translated_output
     assert sent["production_analyzer_policy"] == "production security policy"
     assert result.verdict is GuardJudgeVerdict.INCORRECT
     assert result.failure_categories == ("potential_false_negative",)
@@ -276,7 +286,7 @@ async def test_exposure_judge_receives_exact_exposure_input_and_output() -> None
         failure_categories=[],
         explanation="The group event and cited evidence are supported.",
         expected_correction=None,
-        evidence_message_ids=["m1"],
+        evidence_message_ids=["M1"],
     )
     client.chat.completions.parse = AsyncMock(return_value=response(parsed))
     judge = GuardJudge(
@@ -317,13 +327,15 @@ async def test_exposure_judge_receives_exact_exposure_input_and_output() -> None
         "production_analyzer_input",
         "production_analyzer_output",
     ]
+    view = short_id_view(actual_input)
+    translated_output = translate_analyzer_output(analyzer_output, view)
     assert request_text == _serialize_judge_request(
-        serialized_input=actual_input,
-        analyzer_output=analyzer_output,
+        serialized_input=view.translated_input,
+        analyzer_output=translated_output,
         analyzer_policy="production exposure policy",
     )
-    assert sent["production_analyzer_input"] == actual_input
-    assert sent["production_analyzer_output"] == analyzer_output
+    assert sent["production_analyzer_input"] == view.translated_input
+    assert sent["production_analyzer_output"] == translated_output
     assert "prior Child Guard concerns" in _EXPOSURE_PROMPT
     assert result.verdict is GuardJudgeVerdict.CORRECT
 
@@ -368,8 +380,10 @@ def test_guard_judge_cost_estimate_uses_the_request_serializer(
         == 0.25
     )
     expected_request = _serialize_judge_request(
-        serialized_input=serialized_input,
-        analyzer_output=analyzer_output,
+        serialized_input=short_id_view(serialized_input).translated_input,
+        analyzer_output=translate_analyzer_output(
+            analyzer_output, short_id_view(serialized_input)
+        ),
         analyzer_policy=analyzer_policy,
     )
     assert (
@@ -596,7 +610,7 @@ async def test_exposure_judge_records_own_cache_group() -> None:
                 failure_categories=[],
                 explanation="ok",
                 expected_correction=None,
-                evidence_message_ids=["m1"],
+                evidence_message_ids=["M1"],
             )
         )
     )

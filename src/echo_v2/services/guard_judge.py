@@ -27,6 +27,12 @@ from echo_v2.domain.guard_judge_evaluation import (
     GuardJudgeVerdict,
 )
 from echo_v2.observability.tracing import tracing_client
+from echo_v2.services.llm_identifiers import (
+    IdentifierView,
+    restore_ids,
+    short_id_view,
+    translate_analyzer_output,
+)
 from echo_v2.services.prompt_cache import CacheableContent
 from echo_v2.services.reporting.ai_usage_recorder import (
     AiUsageRecorder,
@@ -40,8 +46,8 @@ from echo_v2.services.reporting.pricing_service import PricingService
 
 _logger = logging.getLogger("echo_v2.services.guard_judge")
 
-SECURITY_JUDGE_PROMPT_VERSION = "guard-security-judge-v2"
-EXPOSURE_JUDGE_PROMPT_VERSION = "guard-exposure-judge-v2"
+SECURITY_JUDGE_PROMPT_VERSION = "guard-security-judge-v3"
+EXPOSURE_JUDGE_PROMPT_VERSION = "guard-exposure-judge-v3"
 
 SecurityFailure = Literal[
     "potential_false_negative",
@@ -335,6 +341,21 @@ def _judge_cacheable_content(request: str) -> CacheableContent:
         return CacheableContent(content=request, request_options={})
 
 
+def _translated_request(
+    serialized_input: str, analyzer_output: dict[str, Any]
+) -> tuple[IdentifierView, dict[str, Any]]:
+    """Build the short-identifier view of one judge request.
+
+    Message UUIDs translate to request-local positional short IDs
+    (M1..Mn over the input's own message array); the analyzer output's
+    evidence IDs move into the same view. Original IDs are restored on
+    the model's citations before anything is persisted — the LLM-facing
+    bytes are the only thing that changes.
+    """
+    view = short_id_view(serialized_input)
+    return view, translate_analyzer_output(analyzer_output, view)
+
+
 class GuardJudge:
     def __init__(
         self,
@@ -413,9 +434,10 @@ class GuardJudge:
         analyzer_output: dict[str, Any],
         analyzer_policy: str,
     ) -> float:
+        view, translated_output = _translated_request(serialized_input, analyzer_output)
         request = _serialize_judge_request(
-            serialized_input=serialized_input,
-            analyzer_output=analyzer_output,
+            serialized_input=view.translated_input,
+            analyzer_output=translated_output,
             analyzer_policy=analyzer_policy,
         )
         estimated_prompt_tokens = (
@@ -462,15 +484,18 @@ class GuardJudge:
             if child_user_id and chat_id
             else None
         )
+        view, translated_output = _translated_request(serialized_input, analyzer_output)
         started = time.perf_counter()
         for attempt in range(self._max_retries + 1):
             invocation_id = uuid4()
             try:
                 output, usage = await asyncio.wait_for(
-                    self._call(serialized_input, analyzer_output, analyzer_policy),
+                    self._call(
+                        view.translated_input, translated_output, analyzer_policy
+                    ),
                     timeout=self._timeout_seconds,
                 )
-                _validate_evidence(output, serialized_input)
+                _validate_evidence(output, view.translated_input)
             except Exception as exc:
                 await self._record_usage(
                     status=AiUsageStatus.ERROR,
@@ -523,13 +548,18 @@ class GuardJudge:
                         category=output.expected_correction.category,
                         child_role=output.expected_correction.child_role,
                         evidence_message_ids=tuple(
-                            output.expected_correction.evidence_message_ids
+                            restore_ids(
+                                list(output.expected_correction.evidence_message_ids),
+                                view,
+                            )
                         ),
                     )
                     if output.expected_correction is not None
                     else None
                 ),
-                evidence_message_ids=tuple(output.evidence_message_ids),
+                evidence_message_ids=tuple(
+                    restore_ids(list(output.evidence_message_ids), view)
+                ),
                 model=self._model,
                 provider=self._provider,
                 prompt_version=self._prompt_version,
