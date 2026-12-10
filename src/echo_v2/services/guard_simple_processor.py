@@ -6,14 +6,13 @@ import hashlib
 import json
 import logging
 from dataclasses import dataclass, replace
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from echo_v2.domain.guard_exposure import ExposureAssessment
 from echo_v2.domain.guard_simple import (
     ChildRole,
-    PriorConcern,
     SafetyAssessment,
     SimpleConversation,
 )
@@ -133,11 +132,7 @@ class GuardSimpleProcessor:
             security_assessment=assessment,
             exposure_assessment=exposure,
             security_conversation=conversation,
-            exposure_conversation=(
-                replace(conversation, prior_concern=None)
-                if exposure is not None
-                else None
-            ),
+            exposure_conversation=conversation if exposure is not None else None,
         )
 
     async def _process_internal(
@@ -159,34 +154,11 @@ class GuardSimpleProcessor:
             observed_at,
         )
         timezone_name = await self._timezone(child_user_id)
-        local_zone = ZoneInfo(timezone_name)
-        local_now = observed_at.astimezone(local_zone)
-        current_day_start = datetime.combine(
-            local_now.date(), time.min, tzinfo=local_zone
-        ).astimezone(timezone.utc)
-        previous_day_start = datetime.combine(
-            local_now.date() - timedelta(days=1), time.min, tzinfo=local_zone
-        ).astimezone(timezone.utc)
-        prior_actionable = await self._assessments.latest_unresolved(
-            child_user_id=child_user_id,
-            chat_id=chat_id,
-            before=current_day_start,
-        )
-        prior_uncertain = None
-        if prior_actionable is None:
-            prior_uncertain = await self._latest_uncertain_context(
-                child_user_id=child_user_id,
-                chat_id=chat_id,
-                after=previous_day_start,
-                before=current_day_start,
-            )
-        prior_context = prior_actionable or prior_uncertain
         _logger.info(
-            "guard simple build conversation child_user_id=%s chat_id=%s timezone=%s prior_concern=%s",
+            "guard simple build conversation child_user_id=%s chat_id=%s timezone=%s",
             child_user_id,
             chat_id,
             timezone_name,
-            prior_context.id if prior_context is not None else None,
         )
         conversation = await self._builder.build(
             child_user_id=child_user_id,
@@ -195,7 +167,6 @@ class GuardSimpleProcessor:
             chat_id=chat_id,
             timezone_name=timezone_name,
             as_of=observed_at,
-            prior_concern=_prior_concern(prior_context),
         )
         _logger.info(
             "guard simple conversation built child_user_id=%s chat_id=%s messages=%d usable=%s incomplete_media=%s identity_verified=%s",
@@ -266,23 +237,8 @@ class GuardSimpleProcessor:
             if message.timestamp is not None
         )
         current_evidence_at = max(evidence_timestamps, default=None)
-        first_detected_at = (
-            (
-                prior_actionable.first_detected_at
-                if prior_actionable is not None
-                else observed_at
-            )
-            if parent_should_know is True
-            else None
-        )
+        first_detected_at = observed_at if parent_should_know is True else None
         last_evidence_at = current_evidence_at if parent_should_know is True else None
-        semantic_uncertainty = (
-            parent_should_know is None
-            and current.parent_should_know is None
-            and not conversation.incomplete_media_evidence
-            and bool(conversation.messages)
-            and identity_verified
-        )
         assessment = replace(
             current,
             parent_should_know=parent_should_know,
@@ -324,15 +280,6 @@ class GuardSimpleProcessor:
                     ),
                     default=None,
                 ),
-                "semantic_uncertainty": semantic_uncertainty,
-                "prior_concern_id": prior_context.id
-                if prior_context is not None
-                else None,
-                "prior_concern_parent_should_know": (
-                    prior_context.parent_should_know
-                    if prior_context is not None
-                    else None
-                ),
             },
         )
         exposure = (
@@ -348,36 +295,6 @@ class GuardSimpleProcessor:
         )
         return assessment, exposure, conversation
 
-    async def _latest_uncertain_context(
-        self,
-        *,
-        child_user_id: str,
-        chat_id: str,
-        after: datetime,
-        before: datetime,
-    ) -> SafetyAssessment | None:
-        """Return unresolved semantic uncertainty from the adjacent local day.
-
-        Baseline B raw context is the current local calendar day. Semantic null
-        context is therefore a bounded bridge from the immediately preceding
-        local day, not an indefinite incident. A definitive true/false
-        assessment ends the uncertainty chain. Operational nulls (empty context,
-        incomplete media, or unverified identity) neither resolve nor extend it.
-        """
-        rows = await self._assessments.list_for_children(
-            child_user_ids=[child_user_id],
-            chat_id=chat_id,
-            created_after=after,
-            created_before=before,
-            limit=50,
-        )
-        for row in rows:
-            if row.parent_should_know is not None:
-                return None
-            if row.diagnostics.get("semantic_uncertainty") is True:
-                return row
-        return None
-
     async def _exposure_assessment(
         self,
         *,
@@ -389,9 +306,8 @@ class GuardSimpleProcessor:
     ) -> ExposureAssessment | None:
         if self._exposure_analyzer is None or conversation.chat_type != "group":
             return None
-        exposure_conversation = replace(conversation, prior_concern=None)
         try:
-            current = await self._exposure_analyzer.analyze(exposure_conversation)
+            current = await self._exposure_analyzer.analyze(conversation)
         except Exception as exc:
             _logger.exception(
                 "Exposure analyzer failed for %s/%s",
@@ -458,24 +374,6 @@ def _conversation_input_hash(conversation: SimpleConversation) -> str:
         payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
     )
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
-def _prior_concern(assessment: SafetyAssessment | None) -> PriorConcern | None:
-    if assessment is None or assessment.parent_should_know is False:
-        return None
-    return PriorConcern(
-        parent_should_know=assessment.parent_should_know,
-        child_role=assessment.child_role,
-        summary=assessment.summary,
-        reason=assessment.reason,
-        evidence_message_ids=assessment.evidence_message_ids,
-        created_at=assessment.created_at or datetime.now(timezone.utc),
-        first_detected_at=assessment.first_detected_at
-        or assessment.created_at
-        or datetime.now(timezone.utc),
-        last_evidence_at=assessment.last_evidence_at,
-        assessment_id=assessment.id,
-    )
 
 
 def _aware_utc(value: datetime) -> datetime:

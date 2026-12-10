@@ -8,7 +8,6 @@ from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from echo_v2.domain.guard_simple import (
-    PriorConcern,
     SimpleConversation,
     SimpleConversationMessage,
 )
@@ -143,7 +142,6 @@ class SimpleGuardConversationBuilder:
         chat_id: str,
         timezone_name: str,
         as_of: datetime,
-        prior_concern: PriorConcern | None = None,
     ) -> SimpleConversation:
         zone = _zone_or_fallback(timezone_name)
         current = _aware_utc(as_of).astimezone(zone)
@@ -260,7 +258,6 @@ class SimpleGuardConversationBuilder:
             omitted_message_count=window.omitted_message_count,
             identity_verified=not identity_reasons,
             identity_reason="; ".join(dict.fromkeys(identity_reasons)) or None,
-            prior_concern=prior_concern,
         )
 
 

@@ -491,7 +491,6 @@ async def test_simple_postgres_adapter_contract() -> None:
             FakeResult(scalar="assessment-id"),
             FakeResult(scalar="assessment-id"),
             FakeResult(rows=[row]),
-            FakeResult(row=row),
             FakeResult(rowcount=1),
             FakeResult(row=state_row),
             FakeResult(scalar="assessment-id"),
@@ -504,9 +503,6 @@ async def test_simple_postgres_adapter_contract() -> None:
     saved_id = await repository.save(assessment())
     saved_existing_id = await repository.save(replace(assessment(), id="existing-id"))
     listed = await repository.list_for_chat(child_user_id="child", chat_id="chat@c.us")
-    latest = await repository.latest_unresolved(
-        child_user_id="child", chat_id="chat@c.us"
-    )
     resolved = await repository.resolve(
         assessment_id="assessment-id", resolved_by="guardian"
     )
@@ -520,7 +516,6 @@ async def test_simple_postgres_adapter_contract() -> None:
     assert saved_id == "assessment-id"
     assert saved_existing_id == "assessment-id"
     assert listed[0].child_role is ChildRole.TARGET
-    assert latest is not None and latest.parent_should_know is True
     assert resolved
     assert committed == ("committed", "assessment-id")
 
@@ -574,17 +569,6 @@ async def test_simple_postgres_activity_query_contract() -> None:
     assert loaded is not None and loaded.input_message_ids == ("m1",)
     assert listed[0].input_content_hash == "hash"
     assert counts == {"analyzed": 3, "yes": 1, "no": 1, "unknown": 1}
-
-
-async def test_simple_postgres_latest_unresolved_supports_before_boundary() -> None:
-    session = FakeSession([FakeResult(row=None)])
-    repository = PostgresGuardSimpleAssessmentRepository(FakeSessionFactory(session))
-
-    result = await repository.latest_unresolved(
-        child_user_id="child", chat_id="chat@c.us", before=NOW
-    )
-
-    assert result is None
 
 
 async def test_simple_postgres_commit_rejects_missing_state() -> None:

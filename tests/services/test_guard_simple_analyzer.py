@@ -11,7 +11,6 @@ from pydantic import ValidationError
 
 from echo_v2.domain.guard_simple import (
     ChildRole,
-    PriorConcern,
     SimpleConversation,
     SimpleConversationMessage,
 )
@@ -93,22 +92,14 @@ def test_user_payload_identifies_child_and_preserves_group_context() -> None:
     assert '"id":"m1"' in payload
 
 
-def test_user_payload_serializes_uncertain_prior_context_as_null() -> None:
-    prior = PriorConcern(
-        parent_should_know=None,
-        child_role=ChildRole.PARTICIPANT,
-        summary="Ambiguous object exchange.",
-        reason="The evidence was insufficient.",
-        evidence_message_ids=("old-1",),
-        created_at=NOW,
-        first_detected_at=NOW,
-        last_evidence_at=None,
-    )
+def test_user_payload_has_stable_prefix_and_no_prior_concern() -> None:
+    payload = _build_user_message(conversation())
 
-    payload = _build_user_message(conversation(prior_concern=prior))
-
-    assert '"unresolved_prior_concern":{"parent_should_know":null' in payload
-    assert '"evidence_message_ids":["old-1"]' in payload
+    assert '"unresolved_prior_concern"' not in payload
+    assert payload.index('"monitored_child"') < payload.index('"chat"')
+    assert payload.index('"chat"') < payload.index('"timezone"')
+    assert payload.index('"timezone"') < payload.index('"messages"')
+    assert payload.index('"messages"') < payload.index('"window"')
 
 
 def test_prompt_calibrates_binary_decision_and_current_context() -> None:
@@ -131,14 +122,15 @@ def test_prompt_calibrates_binary_decision_and_current_context() -> None:
         "do not treat theoretical unknowns alone as a specific safety concern" in prompt
     )
     assert "exact identity of the object or activity remains uncertain" in prompt
-    assert "a prior uncertain or negative assessment is not evidence of harm" in prompt
+    assert "this current observed conversation" in prompt
+    assert "prior concern" not in prompt
+    assert "prior uncertain or negative assessment" not in prompt
     assert "merely being addressed in a benign or unclear message" in prompt
     assert "do not require multiple independent signals" in prompt
     assert "configured name" in prompt
     assert "publish private or humiliating material" in prompt
     assert "ordinary social activity" in prompt
     assert "internal unknown outcome" in prompt
-    assert "unresolved prior concern is context" in prompt
     # The tri-state contract is fully removed.
     assert "tri-state" not in prompt
     assert "or null" not in prompt

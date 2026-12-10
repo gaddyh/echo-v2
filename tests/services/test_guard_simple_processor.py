@@ -186,11 +186,10 @@ async def test_incomplete_media_without_text_is_unknown() -> None:
     assert result.parent_should_know is None
     assert result.reason == "incomplete_media_evidence"
     assert result.diagnostics["llm_skipped"] is True
-    assert result.diagnostics["semantic_uncertainty"] is False
     assert analyzer.conversations == []
 
 
-async def test_exposure_uses_same_conversation_without_prior_concern() -> None:
+async def test_exposure_receives_identical_conversation() -> None:
     messages = InMemoryMessageRepository()
     await messages.save(message("m1", BASE, sender_id="classmate"))
     assessments = InMemoryGuardSimpleAssessmentRepository()
@@ -207,10 +206,11 @@ async def test_exposure_uses_same_conversation_without_prior_concern() -> None:
             created_at=BASE - timedelta(days=1),
         )
     )
+    security = FakeAnalyzer(False)
     exposure = FakeExposureAnalyzer()
     processor = GuardSimpleProcessor(
         message_repo=messages,
-        analyzer=FakeAnalyzer(False),
+        analyzer=security,
         exposure_analyzer=exposure,
         assessment_repo=assessments,
     )
@@ -225,8 +225,7 @@ async def test_exposure_uses_same_conversation_without_prior_concern() -> None:
 
     assert child_result.parent_should_know is False
     assert exposure_result is not None and exposure_result.significant_exposure is True
-    assert exposure.conversations[0].prior_concern is None
-    assert exposure.conversations[0] is not None
+    assert exposure.conversations[0] == security.conversations[0]
 
 
 async def test_exposure_assessment_carries_child_and_chat_names() -> None:
@@ -367,16 +366,18 @@ async def test_missing_sender_attribution_fails_closed() -> None:
     assert assessments.assessments == []
 
 
-async def test_prior_actionable_assessment_is_context_not_forced_decision() -> None:
-    messages = InMemoryMessageRepository()
-    await messages.save(
-        message("m1", BASE, direction=MessageDirection.OUTBOUND, sender_id=None)
-    )
-    assessments = InMemoryGuardSimpleAssessmentRepository()
+async def _store_prior_day_assessment(
+    assessments: InMemoryGuardSimpleAssessmentRepository,
+    *,
+    parent_should_know: bool | None,
+    diagnostics: dict | None = None,
+) -> None:
     await assessments.save(
         SafetyAssessment(
-            parent_should_know=True,
-            child_role=ChildRole.TARGET,
+            parent_should_know=parent_should_know,
+            child_role=ChildRole.TARGET
+            if parent_should_know
+            else ChildRole.PARTICIPANT,
             summary="Yesterday's concern",
             evidence_message_ids=("old",),
             reason="prior",
@@ -384,17 +385,71 @@ async def test_prior_actionable_assessment_is_context_not_forced_decision() -> N
             connection_id="connection",
             chat_id="group@g.us",
             created_at=BASE - timedelta(days=1),
+            first_detected_at=BASE - timedelta(days=2),
+            last_evidence_at=BASE - timedelta(days=1),
+            diagnostics=diagnostics or {},
         )
     )
+
+
+async def test_previous_day_unresolved_true_is_not_injected_as_context() -> None:
+    """Analyzer decisions depend exclusively on the current day's conversation."""
+    with_history = InMemoryGuardSimpleAssessmentRepository()
+    await _store_prior_day_assessment(with_history, parent_should_know=True)
+    without_history = InMemoryGuardSimpleAssessmentRepository()
+    messages = InMemoryMessageRepository()
+    await messages.save(message("m1", BASE, sender_id="classmate"))
+    analyzer_with = FakeAnalyzer(False)
+    analyzer_without = FakeAnalyzer(False)
+
+    result_with = await GuardSimpleProcessor(
+        message_repo=messages,
+        analyzer=analyzer_with,
+        assessment_repo=with_history,
+    ).process(
+        child_user_id="child",
+        child_name="Shay",
+        connection_id="connection",
+        chat_id="group@g.us",
+        as_of=BASE + timedelta(minutes=1),
+    )
+    result_without = await GuardSimpleProcessor(
+        message_repo=messages,
+        analyzer=analyzer_without,
+        assessment_repo=without_history,
+    ).process(
+        child_user_id="child",
+        child_name="Shay",
+        connection_id="connection",
+        chat_id="group@g.us",
+        as_of=BASE + timedelta(minutes=1),
+    )
+
+    assert analyzer_with.conversations[0] == analyzer_without.conversations[0]
+    assert result_with.parent_should_know is False
+    assert result_without.parent_should_know is False
+    assert result_with.diagnostics == result_without.diagnostics
+    assert "prior_concern_id" not in result_with.diagnostics
+
+
+async def test_previous_day_semantic_uncertainty_is_not_carried() -> None:
+    """The previous-day uncertainty bridge is gone: legacy uncertain rows have
+    no effect on the current day's analysis."""
+    assessments = InMemoryGuardSimpleAssessmentRepository()
+    await _store_prior_day_assessment(
+        assessments,
+        parent_should_know=None,
+        diagnostics={"semantic_uncertainty": True},
+    )
+    messages = InMemoryMessageRepository()
+    await messages.save(message("m1", BASE, sender_id="classmate"))
     analyzer = FakeAnalyzer(False)
-    processor = GuardSimpleProcessor(
+
+    result = await GuardSimpleProcessor(
         message_repo=messages,
         analyzer=analyzer,
         assessment_repo=assessments,
-        timezone_resolver=FakeTimezoneResolver("Asia/Jerusalem"),
-    )
-
-    result = await processor.process(
+    ).process(
         child_user_id="child",
         child_name="Shay",
         connection_id="connection",
@@ -403,495 +458,109 @@ async def test_prior_actionable_assessment_is_context_not_forced_decision() -> N
     )
 
     assert result.parent_should_know is False
-    assert analyzer.conversations[0].prior_concern is not None
-    assert analyzer.conversations[0].prior_concern.evidence_message_ids == ("old",)
+    assert "prior_concern_id" not in result.diagnostics
+    assert "semantic_uncertainty" not in result.diagnostics
 
 
-async def test_actionable_prior_concern_takes_precedence_over_uncertainty() -> None:
-    messages = InMemoryMessageRepository()
-    await messages.save(
-        message("m1", BASE, direction=MessageDirection.OUTBOUND, sender_id=None)
-    )
+async def test_first_detected_at_no_longer_inherits_across_days() -> None:
+    """A fresh positive detection stamps the current observation time; the
+    cross-day first_detected_at chain is the Incident Tracker's own concern."""
     assessments = InMemoryGuardSimpleAssessmentRepository()
-    uncertain = SafetyAssessment(
-        parent_should_know=None,
-        child_role=ChildRole.PARTICIPANT,
-        summary="Ambiguous object exchange",
-        evidence_message_ids=("ambiguous-object",),
-        reason="A realistic dangerous interpretation remains unresolved.",
+    await _store_prior_day_assessment(assessments, parent_should_know=True)
+    messages = InMemoryMessageRepository()
+    await messages.save(message("m1", BASE, sender_id="classmate"))
+    as_of = BASE + timedelta(minutes=1)
+
+    result = await GuardSimpleProcessor(
+        message_repo=messages,
+        analyzer=FakeAnalyzer(True),
+        assessment_repo=assessments,
+    ).process(
         child_user_id="child",
+        child_name="Shay",
         connection_id="connection",
         chat_id="group@g.us",
-        created_at=BASE - timedelta(hours=22),
-        diagnostics={"semantic_uncertainty": True},
+        as_of=as_of,
     )
-    await assessments.save(uncertain)
-    await assessments.save(
-        replace(
-            uncertain,
-            parent_should_know=True,
-            child_role=ChildRole.TARGET,
-            summary="Actionable threat",
-            evidence_message_ids=("threat",),
-            created_at=BASE - timedelta(hours=21),
-            first_detected_at=BASE - timedelta(hours=21),
-            last_evidence_at=BASE - timedelta(hours=21),
-            diagnostics={},
-        )
+
+    assert result.parent_should_know is True
+    assert result.first_detected_at == as_of
+    assert result.last_evidence_at == BASE
+
+
+async def test_day_rollover_window_isolated_from_assessment_history() -> None:
+    """Yesterday's messages stay outside the input window regardless of any
+    stored assessment history; today's messages are all included."""
+    assessments = InMemoryGuardSimpleAssessmentRepository()
+    await _store_prior_day_assessment(assessments, parent_should_know=True)
+    messages = InMemoryMessageRepository()
+    await messages.save(message("yesterday", BASE - timedelta(days=1)))
+    await messages.save(message("today-1", BASE, sender_id="classmate"))
+    await messages.save(
+        message("today-2", BASE + timedelta(minutes=1), sender_id="classmate")
     )
     analyzer = FakeAnalyzer(False)
-    processor = GuardSimpleProcessor(
+
+    await GuardSimpleProcessor(
         message_repo=messages,
         analyzer=analyzer,
         assessment_repo=assessments,
-    )
-
-    await processor.process(
+    ).process(
         child_user_id="child",
-        connection_id="connection",
-        chat_id="group@g.us",
         child_name="Shay",
-        as_of=BASE,
-    )
-
-    prior = analyzer.conversations[0].prior_concern
-    assert prior is not None
-    assert prior.parent_should_know is True
-    assert prior.evidence_message_ids == ("threat",)
-
-
-async def test_previous_day_semantic_uncertainty_is_carried_as_context() -> None:
-    messages = InMemoryMessageRepository()
-    await messages.save(
-        message("m1", BASE, direction=MessageDirection.OUTBOUND, sender_id=None)
-    )
-    assessments = InMemoryGuardSimpleAssessmentRepository()
-    await assessments.save(
-        SafetyAssessment(
-            parent_should_know=None,
-            child_role=ChildRole.PARTICIPANT,
-            summary="Ambiguous object exchange",
-            evidence_message_ids=("ambiguous-object",),
-            reason="A realistic dangerous interpretation remains unresolved.",
-            child_user_id="child",
-            connection_id="connection",
-            chat_id="group@g.us",
-            created_at=BASE - timedelta(days=1),
-            diagnostics={"semantic_uncertainty": True},
-        )
-    )
-    analyzer = FakeAnalyzer(True)
-    processor = GuardSimpleProcessor(
-        message_repo=messages,
-        analyzer=analyzer,
-        assessment_repo=assessments,
-    )
-
-    result = await processor.process(
-        child_user_id="child",
         connection_id="connection",
         chat_id="group@g.us",
-        child_name="Shay",
-        as_of=BASE,
+        as_of=BASE + timedelta(minutes=2),
     )
 
-    prior = analyzer.conversations[0].prior_concern
-    assert prior is not None
-    assert prior.parent_should_know is None
-    assert prior.evidence_message_ids == ("ambiguous-object",)
-    assert result.first_detected_at == BASE
-
-
-async def test_uncertain_context_does_not_cross_more_than_one_day_boundary() -> None:
-    messages = InMemoryMessageRepository()
-    await messages.save(
-        message("m1", BASE, direction=MessageDirection.OUTBOUND, sender_id=None)
-    )
-    assessments = InMemoryGuardSimpleAssessmentRepository()
-    await assessments.save(
-        SafetyAssessment(
-            parent_should_know=None,
-            child_role=ChildRole.PARTICIPANT,
-            summary="Ambiguous object exchange",
-            evidence_message_ids=("ambiguous-object",),
-            reason="A realistic dangerous interpretation remains unresolved.",
-            child_user_id="child",
-            connection_id="connection",
-            chat_id="group@g.us",
-            created_at=BASE - timedelta(days=3),
-            diagnostics={"semantic_uncertainty": True},
-        )
-    )
-    analyzer = FakeAnalyzer(False)
-    processor = GuardSimpleProcessor(
-        message_repo=messages,
-        analyzer=analyzer,
-        assessment_repo=assessments,
-    )
-
-    await processor.process(
-        child_user_id="child",
-        connection_id="connection",
-        chat_id="group@g.us",
-        child_name="Shay",
-        as_of=BASE,
-    )
-
-    assert analyzer.conversations[0].prior_concern is None
-
-
-async def test_uncertain_context_uses_immediate_previous_local_day_boundary() -> None:
-    messages = InMemoryMessageRepository()
-    await messages.save(
-        message("m1", BASE, direction=MessageDirection.OUTBOUND, sender_id=None)
-    )
-    assessments = InMemoryGuardSimpleAssessmentRepository()
-    await assessments.save(
-        SafetyAssessment(
-            parent_should_know=None,
-            child_role=ChildRole.PARTICIPANT,
-            summary="Ambiguous object exchange",
-            evidence_message_ids=("ambiguous-object",),
-            reason="A realistic dangerous interpretation remains unresolved.",
-            child_user_id="child",
-            connection_id="connection",
-            chat_id="group@g.us",
-            created_at=datetime(2026, 10, 14, 20, 59, tzinfo=timezone.utc),
-            diagnostics={"semantic_uncertainty": True},
-        )
-    )
-    await assessments.save(
-        SafetyAssessment(
-            parent_should_know=None,
-            child_role=ChildRole.PARTICIPANT,
-            summary="Ambiguous object exchange",
-            evidence_message_ids=("ambiguous-object-newer",),
-            reason="A realistic dangerous interpretation remains unresolved.",
-            child_user_id="child",
-            connection_id="connection",
-            chat_id="group@g.us",
-            created_at=datetime(2026, 10, 14, 21, 0, tzinfo=timezone.utc),
-            diagnostics={"semantic_uncertainty": True},
-        )
-    )
-    analyzer = FakeAnalyzer(False)
-    processor = GuardSimpleProcessor(
-        message_repo=messages,
-        analyzer=analyzer,
-        assessment_repo=assessments,
-    )
-
-    await processor.process(
-        child_user_id="child",
-        connection_id="connection",
-        chat_id="group@g.us",
-        child_name="Shay",
-        as_of=BASE,
-    )
-
-    prior = analyzer.conversations[0].prior_concern
-    assert prior is not None
-    assert prior.evidence_message_ids == ("ambiguous-object-newer",)
-
-
-async def test_definitive_assessment_supersedes_previous_day_uncertainty() -> None:
-    messages = InMemoryMessageRepository()
-    await messages.save(
-        message("m1", BASE, direction=MessageDirection.OUTBOUND, sender_id=None)
-    )
-    assessments = InMemoryGuardSimpleAssessmentRepository()
-    uncertain = SafetyAssessment(
-        parent_should_know=None,
-        child_role=ChildRole.PARTICIPANT,
-        summary="Ambiguous object exchange",
-        evidence_message_ids=("ambiguous-object",),
-        reason="A realistic dangerous interpretation remains unresolved.",
-        child_user_id="child",
-        connection_id="connection",
-        chat_id="group@g.us",
-        created_at=BASE - timedelta(days=1),
-        diagnostics={"semantic_uncertainty": True},
-    )
-    await assessments.save(uncertain)
-    await assessments.save(
-        replace(
-            uncertain,
-            parent_should_know=False,
-            created_at=BASE - timedelta(hours=20),
-            diagnostics={},
-        )
-    )
-    analyzer = FakeAnalyzer(False)
-    processor = GuardSimpleProcessor(
-        message_repo=messages,
-        analyzer=analyzer,
-        assessment_repo=assessments,
-    )
-
-    await processor.process(
-        child_user_id="child",
-        connection_id="connection",
-        chat_id="group@g.us",
-        child_name="Shay",
-        as_of=BASE,
-    )
-
-    assert analyzer.conversations[0].prior_concern is None
-
-
-async def test_older_definitive_assessment_does_not_supersede_newer_uncertainty() -> (
-    None
-):
-    messages = InMemoryMessageRepository()
-    await messages.save(
-        message("m1", BASE, direction=MessageDirection.OUTBOUND, sender_id=None)
-    )
-    assessments = InMemoryGuardSimpleAssessmentRepository()
-    definitive = SafetyAssessment(
-        parent_should_know=False,
-        child_role=ChildRole.PARTICIPANT,
-        summary="Earlier resolved conversation",
-        evidence_message_ids=("resolved",),
-        reason="No supported concern in the earlier evidence.",
-        child_user_id="child",
-        connection_id="connection",
-        chat_id="group@g.us",
-        created_at=BASE - timedelta(hours=22),
-    )
-    await assessments.save(definitive)
-    await assessments.save(
-        replace(
-            definitive,
-            parent_should_know=None,
-            summary="Ambiguous object exchange",
-            evidence_message_ids=("ambiguous-object",),
-            reason="A realistic dangerous interpretation remains unresolved.",
-            created_at=BASE - timedelta(hours=20),
-            diagnostics={"semantic_uncertainty": True},
-        )
-    )
-    analyzer = FakeAnalyzer(False)
-    processor = GuardSimpleProcessor(
-        message_repo=messages,
-        analyzer=analyzer,
-        assessment_repo=assessments,
-    )
-
-    await processor.process(
-        child_user_id="child",
-        connection_id="connection",
-        chat_id="group@g.us",
-        child_name="Shay",
-        as_of=BASE,
-    )
-
-    prior = analyzer.conversations[0].prior_concern
-    assert prior is not None
-    assert prior.evidence_message_ids == ("ambiguous-object",)
-
-
-async def test_operational_null_does_not_resolve_or_extend_uncertainty_chain() -> None:
-    messages = InMemoryMessageRepository()
-    await messages.save(
-        message("m1", BASE, direction=MessageDirection.OUTBOUND, sender_id=None)
-    )
-    assessments = InMemoryGuardSimpleAssessmentRepository()
-    uncertain = SafetyAssessment(
-        parent_should_know=None,
-        child_role=ChildRole.PARTICIPANT,
-        summary="Ambiguous object exchange",
-        evidence_message_ids=("ambiguous-object",),
-        reason="A realistic dangerous interpretation remains unresolved.",
-        child_user_id="child",
-        connection_id="connection",
-        chat_id="group@g.us",
-        created_at=BASE - timedelta(hours=20),
-        diagnostics={"semantic_uncertainty": True},
-    )
-    await assessments.save(uncertain)
-    await assessments.save(
-        replace(
-            uncertain,
-            evidence_message_ids=(),
-            created_at=BASE - timedelta(hours=19),
-            diagnostics={"semantic_uncertainty": False},
-        )
-    )
-    analyzer = FakeAnalyzer(False)
-    processor = GuardSimpleProcessor(
-        message_repo=messages,
-        analyzer=analyzer,
-        assessment_repo=assessments,
-    )
-
-    await processor.process(
-        child_user_id="child",
-        connection_id="connection",
-        chat_id="group@g.us",
-        child_name="Shay",
-        as_of=BASE,
-    )
-
-    prior = analyzer.conversations[0].prior_concern
-    assert prior is not None
-    assert prior.evidence_message_ids == ("ambiguous-object",)
-
-
-async def test_resolved_positive_assessment_supersedes_previous_day_uncertainty() -> (
-    None
-):
-    messages = InMemoryMessageRepository()
-    await messages.save(
-        message("m1", BASE, direction=MessageDirection.OUTBOUND, sender_id=None)
-    )
-    assessments = InMemoryGuardSimpleAssessmentRepository()
-    uncertain = SafetyAssessment(
-        parent_should_know=None,
-        child_role=ChildRole.PARTICIPANT,
-        summary="Ambiguous object exchange",
-        evidence_message_ids=("ambiguous-object",),
-        reason="A realistic dangerous interpretation remains unresolved.",
-        child_user_id="child",
-        connection_id="connection",
-        chat_id="group@g.us",
-        created_at=BASE - timedelta(days=1),
-        diagnostics={"semantic_uncertainty": True},
-    )
-    await assessments.save(uncertain)
-    await assessments.save(
-        replace(
-            uncertain,
-            parent_should_know=True,
-            created_at=BASE - timedelta(hours=20),
-            resolved_at=BASE - timedelta(hours=19),
-            diagnostics={},
-        )
-    )
-    analyzer = FakeAnalyzer(False)
-    processor = GuardSimpleProcessor(
-        message_repo=messages,
-        analyzer=analyzer,
-        assessment_repo=assessments,
-    )
-
-    await processor.process(
-        child_user_id="child",
-        connection_id="connection",
-        chat_id="group@g.us",
-        child_name="Shay",
-        as_of=BASE,
-    )
-
-    assert analyzer.conversations[0].prior_concern is None
-
-
-async def test_same_day_parent_concern_is_not_reused_as_recursive_context() -> None:
-    messages = InMemoryMessageRepository()
-    await messages.save(
-        message("m1", BASE, direction=MessageDirection.OUTBOUND, sender_id=None)
-    )
-    assessments = InMemoryGuardSimpleAssessmentRepository()
-    await assessments.save(
-        SafetyAssessment(
-            parent_should_know=True,
-            child_role=ChildRole.TARGET,
-            summary="same-day concern",
-            evidence_message_ids=("old",),
-            reason="prior",
-            child_user_id="child",
-            connection_id="connection",
-            chat_id="group@g.us",
-            created_at=BASE - timedelta(hours=1),
-            first_detected_at=BASE - timedelta(hours=2),
-            last_evidence_at=BASE - timedelta(hours=1),
-        )
-    )
-    analyzer = FakeAnalyzer(False)
-    processor = GuardSimpleProcessor(
-        message_repo=messages,
-        analyzer=analyzer,
-        assessment_repo=assessments,
-    )
-
-    result = await processor.process(
-        child_user_id="child",
-        connection_id="connection",
-        chat_id="group@g.us",
-        child_name="Shay",
-        as_of=BASE,
-    )
-
-    assert result.parent_should_know is False
-    assert analyzer.conversations[0].prior_concern is None
-
-
-async def test_same_day_uncertain_context_remains_in_followup_window() -> None:
-    messages = InMemoryMessageRepository()
-    await messages.save(message("ambiguous-object", BASE - timedelta(hours=2)))
-    await messages.save(
-        message(
-            "resolving-followup",
-            BASE,
-            direction=MessageDirection.OUTBOUND,
-            sender_id=None,
-        )
-    )
-    assessments = InMemoryGuardSimpleAssessmentRepository()
-    await assessments.save(
-        SafetyAssessment(
-            parent_should_know=None,
-            child_role=ChildRole.UNKNOWN,
-            summary="Ambiguous object exchange",
-            evidence_message_ids=("ambiguous-object",),
-            reason="Insufficient evidence",
-            child_user_id="child",
-            connection_id="connection",
-            chat_id="group@g.us",
-            created_at=BASE - timedelta(hours=1),
-        )
-    )
-    analyzer = FakeAnalyzer(False)
-    processor = GuardSimpleProcessor(
-        message_repo=messages,
-        analyzer=analyzer,
-        assessment_repo=assessments,
-    )
-
-    await processor.process(
-        child_user_id="child",
-        connection_id="connection",
-        chat_id="group@g.us",
-        child_name="Shay",
-        as_of=BASE,
-    )
-
-    conversation = analyzer.conversations[0]
-    assert conversation.prior_concern is None
-    assert [message.id for message in conversation.messages] == [
-        "ambiguous-object",
-        "resolving-followup",
+    assert [item.id for item in analyzer.conversations[0].messages] == [
+        "today-1",
+        "today-2",
     ]
 
 
-async def test_llm_uncertain_result_is_marked_as_semantic_uncertainty() -> None:
+async def test_processor_result_independent_of_stored_history() -> None:
+    """Stored history (unresolved, uncertain, resolved) never changes the
+    current-day assessment fields."""
+    with_history = InMemoryGuardSimpleAssessmentRepository()
+    await _store_prior_day_assessment(with_history, parent_should_know=True)
+    await _store_prior_day_assessment(
+        with_history,
+        parent_should_know=None,
+        diagnostics={"semantic_uncertainty": True},
+    )
+    without_history = InMemoryGuardSimpleAssessmentRepository()
     messages = InMemoryMessageRepository()
-    await messages.save(message("m1", BASE))
-    processor = GuardSimpleProcessor(
-        message_repo=messages,
-        analyzer=FakeAnalyzer(None),
-        assessment_repo=InMemoryGuardSimpleAssessmentRepository(),
-    )
+    await messages.save(message("m1", BASE, sender_id="classmate"))
 
-    result = await processor.process(
-        child_user_id="child",
-        connection_id="connection",
-        chat_id="group@g.us",
-        child_name="Shay",
-        as_of=BASE,
+    fields = (
+        "parent_should_know",
+        "summary",
+        "reason",
+        "evidence_message_ids",
+        "input_message_ids",
+        "input_content_hash",
+        "window_start",
+        "window_end",
     )
-
-    assert result.parent_should_know is None
-    assert result.diagnostics["semantic_uncertainty"] is True
+    results = []
+    for repo in (with_history, without_history):
+        result = await GuardSimpleProcessor(
+            message_repo=messages,
+            analyzer=FakeAnalyzer(True),
+            assessment_repo=repo,
+        ).process(
+            child_user_id="child",
+            child_name="Shay",
+            connection_id="connection",
+            chat_id="group@g.us",
+            as_of=BASE + timedelta(minutes=1),
+        )
+        results.append(result)
+    assert all(
+        getattr(results[0], field) == getattr(results[1], field) for field in fields
+    )
+    assert results[0].diagnostics == results[1].diagnostics
 
 
 async def test_negative_with_incomplete_media_is_deferred_not_committed() -> None:
@@ -924,7 +593,6 @@ async def test_negative_with_incomplete_media_is_deferred_not_committed() -> Non
         result.summary
         == "Media evidence is incomplete; the conversation will be retried."
     )
-    assert result.diagnostics["semantic_uncertainty"] is False
     assert result.diagnostics["retryable_media_evidence"] is True
 
 
@@ -953,7 +621,6 @@ async def test_positive_survives_incomplete_media_downgrade() -> None:
     )
 
     assert result.parent_should_know is True
-    assert result.diagnostics["semantic_uncertainty"] is False
 
 
 async def test_missing_child_name_fails_closed() -> None:
@@ -975,7 +642,6 @@ async def test_missing_child_name_fails_closed() -> None:
 
     assert result.parent_should_know is None
     assert not result.identity_verified
-    assert result.diagnostics["semantic_uncertainty"] is False
 
 
 async def test_empty_day_is_unknown_and_does_not_create_false_result() -> None:
@@ -997,7 +663,6 @@ async def test_empty_day_is_unknown_and_does_not_create_false_result() -> None:
     )
 
     assert result.parent_should_know is None
-    assert result.diagnostics["semantic_uncertainty"] is False
 
 
 async def test_processor_rejects_non_positive_message_cap() -> None:
@@ -1054,7 +719,5 @@ async def test_in_memory_history_can_list_and_resolve_assessments() -> None:
         await repository.resolve(assessment_id="missing", resolved_by="tester") is False
     )
     assert await repository.resolve(assessment_id=assessment_id, resolved_by="tester")
-    assert (
-        await repository.latest_unresolved(child_user_id="child", chat_id="chat@c.us")
-        is None
-    )
+    resolved = await repository.get(assessment_id)
+    assert resolved is not None and resolved.resolved_by == "tester"

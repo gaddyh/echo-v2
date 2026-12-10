@@ -55,7 +55,7 @@ for where these numbers are rendered).
 
 - Production analyzers serialize their user payload in stable-prefix
   order: stable child/chat/timezone metadata first, then the
-  chronological messages, then the changing window/prior-concern fields
+  chronological messages, then the changing window fields
   (`guard_simple_analyzer.py`, `guard_exposure_analyzer.py`). Guard judges
   serialize: static analyzer policy, exact serialized analyzer input,
   then the complete analyzer output — `_call()` and

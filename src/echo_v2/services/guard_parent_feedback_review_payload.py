@@ -212,7 +212,6 @@ class GuardFeedbackReviewContextResolver:
 
         from echo_v2.services.guard_simple_processor import (
             _conversation_input_hash,
-            _prior_concern,
         )
 
         judge_snapshot = (
@@ -284,28 +283,30 @@ class GuardFeedbackReviewContextResolver:
                 media_enrichments=enrichment_views,
             )
 
-        if guard_type == "security":
-            prior = await self._security.latest_unresolved(
-                child_user_id=child_user_id,
-                chat_id=assessment.chat_id,
-                before=assessment.window_start,
-            )
-            conversation = SimpleConversation(
-                **{
-                    **conversation.__dict__,
-                    "prior_concern": _prior_concern(prior),
-                }
-            )
         serialized = serialize_production_input(conversation, guard_type=guard_type)
+        # Legacy security assessments created before the previous-day-context
+        # removal saw an ``unresolved_prior_concern`` block that can no longer
+        # be reproduced from current code. Their reconstructions must never be
+        # presented as exact historical inputs (the stored prior_concern_id
+        # diagnostic is the detection signal), so they stay ``incomplete``.
+        prior_context_lost = (
+            guard_type == "security"
+            and (assessment.diagnostics or {}).get("prior_concern_id") is not None
+        )
         verified = (
-            assessment.input_content_hash is not None
+            not prior_context_lost
+            and assessment.input_content_hash is not None
             and _conversation_input_hash(conversation) == assessment.input_content_hash
         )
         return RecoveredReviewContext(
             serialized_input=json.loads(serialized),
             completeness=(SNAPSHOT_VERIFIED if verified else SNAPSHOT_INCOMPLETE),
             provenance=(
-                "reconstructed_verified" if verified else "reconstructed_unverified"
+                "reconstructed_prior_context_dropped"
+                if prior_context_lost
+                else (
+                    "reconstructed_verified" if verified else "reconstructed_unverified"
+                )
             ),
             analyzer_output=_analyzer_output(assessment, guard_type),
             analyzer_model=assessment.model,

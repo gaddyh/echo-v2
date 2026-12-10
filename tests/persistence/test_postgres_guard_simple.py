@@ -220,19 +220,8 @@ async def test_assessments_are_isolated_and_resolution_is_separate(
         )
     )
 
-    current = await repository.latest_unresolved(
-        child_user_id=child, chat_id="group@g.us"
-    )
-    assert current is not None
-    assert current.id == result_id
-    assert current.parent_should_know is True
-
     assert await repository.resolve(
         assessment_id=result_id, resolved_by="guardian", resolved_at=NOW
-    )
-    assert (
-        await repository.latest_unresolved(child_user_id=child, chat_id="group@g.us")
-        is None
     )
     listed = await repository.list_for_chat(child_user_id=child, chat_id="group@g.us")
     assert len(listed) == 3

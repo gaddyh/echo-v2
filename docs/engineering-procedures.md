@@ -242,12 +242,19 @@ guarantees — record measurements in dated docs (e.g.
 The following are planned changes. Do not document or treat them as
 existing behavior:
 
-- **Previous-day assessment removal** — dropping the previous-day
-  window from Guard assessment inputs (design decision pending). The
-  semantic-null removal shipped previously (binary
-  `parent_should_know`/`significant_exposure` LLM contracts,
-  `baseline-b-v6-binary` / `exposure-shadow-v3-binary`; judges
-  `guard-{security,exposure}-judge-v2`); the previous-day uncertainty
-  bridge now consumes legacy rows only and decays naturally until this
-  removal lands.
 - **PPI pipeline** — Prediction-Powered Inference; planned only.
+
+## Recently completed behavior changes
+
+- **Previous-day assessment removal** (implemented; security prompt
+  `baseline-b-v7-current-day`) — Guard analyzer inputs are now the
+  current local calendar day only. The processor no longer retrieves
+  prior unresolved/uncertain assessments, `first_detected_at` always
+  stamps the current detection, the `unresolved_prior_concern` payload
+  block and its prompt sentences are gone, and the
+  `latest_unresolved` repository method was removed. The
+  `diagnostics.semantic_uncertainty` flag is no longer written (legacy
+  rows only; Ops Center reads it for historical tri-state-era
+  reconciliation). Reconstructed parent-feedback review contexts for
+  legacy assessments that saw a prior concern are marked `incomplete`
+  (`reconstructed_prior_context_dropped`), never `verified`/`exact`.

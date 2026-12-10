@@ -28,19 +28,6 @@ class SimpleConversationMessage:
 
 
 @dataclass(frozen=True)
-class PriorConcern:
-    parent_should_know: bool | None
-    child_role: ChildRole
-    summary: str
-    reason: str
-    evidence_message_ids: tuple[str, ...]
-    created_at: datetime
-    first_detected_at: datetime
-    last_evidence_at: datetime | None
-    assessment_id: str | None = None
-
-
-@dataclass(frozen=True)
 class SimpleConversation:
     child_user_id: str
     child_name: str
@@ -57,7 +44,6 @@ class SimpleConversation:
     omitted_message_count: int = 0
     identity_verified: bool = True
     identity_reason: str | None = None
-    prior_concern: PriorConcern | None = None
 
     @property
     def input_message_ids(self) -> tuple[str, ...]:
@@ -119,7 +105,6 @@ class SafetyAssessment:
 
 __all__ = [
     "ChildRole",
-    "PriorConcern",
     "SafetyAssessment",
     "SimpleConversation",
     "SimpleConversationMessage",
