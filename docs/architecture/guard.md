@@ -127,8 +127,10 @@ truth for labels and corrections; Ops Center is the review interface.
   fields are frozen once set (the frame upsert never rewrites decided
   rows). The sweep reuses the agreement-matrix classification rules
   (single-sourced CTE), records every judged evaluation, and drains the
-  backlog each run; matrix `sample_missing` reports the unprocessed
-  population (coverage is audited, never assumed).
+  backlog each run — each evaluation at most once per sweep (transiently
+  excluded judgments are reconsidered on every later sweep, never
+  re-fetched within one); matrix `sample_missing` reports the
+  unprocessed population (coverage is audited, never assumed).
 - **Population contract (PR3 estimation semantics)**: the target
   population is the LATEST judgment per assessment, THEN eligibility —
   exactly the agreement-matrix order of operations. The service exposes

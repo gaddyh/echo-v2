@@ -1056,3 +1056,154 @@ async def test_blind_review_workflow_end_to_end(session_factory, clean_db) -> No
     assert row_after["status"] == "reviewed"
     assert row_after["selection_decided_at"] == decided_before
     assert (row_after["analyzer_decision"], row_after["judge_decision"]) == label_before
+
+
+async def _bulk_insert_evaluations(
+    session_factory,
+    *,
+    child_id: str,
+    connection_id: str,
+    count: int,
+    created_at: datetime,
+    status: str,
+    judge_result: dict[str, Any] | None,
+) -> list[str]:
+    """Bulk-insert assessments + evaluations in one transaction."""
+    evaluation_ids: list[str] = []
+    async with session_factory() as session:
+        for index in range(count):
+            assessment_id = str(uuid.uuid4())
+            evaluation_id = str(uuid.uuid4())
+            evaluation_ids.append(evaluation_id)
+            created = created_at + timedelta(seconds=index)
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO guard_simple_assessments (
+                        id, child_user_id, connection_id, chat_id, chat_type,
+                        timezone, window_start, window_end, parent_should_know,
+                        child_role, summary, reason, evidence_message_ids,
+                        input_message_ids, model, prompt_version,
+                        analyzer_version, identity_verified, diagnostics,
+                        created_at
+                    ) VALUES (
+                        :assessment, :child, :connection, 'chat', 'private',
+                        'UTC', :created, :created, true, 'target', 'summary',
+                        'reason', '[]', '[]', 'analyzer',
+                        'baseline-b-v7-binary', '2026-12-10.1', true, '{}',
+                        :created
+                    )
+                    """
+                ),
+                {
+                    "assessment": assessment_id,
+                    "child": child_id,
+                    "connection": connection_id,
+                    "created": created,
+                },
+            )
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO guard_judge_evaluations (
+                        id, child_user_id, guard_type, assessment_id,
+                        serialized_input, analyzer_output, analyzer_model,
+                        analyzer_prompt_version, analyzer_version,
+                        analyzer_policy, context_hash, judge_prompt_version,
+                        configured_judge_model, configured_judge_provider,
+                        status, judge_result, judge_model, judge_provider,
+                        created_at, updated_at
+                    ) VALUES (
+                        :id, :child, 'security', :assessment,
+                        '{"messages":[{"id":"m1","sender":"Parent","text":"hi"}]}',
+                        CAST(:analyzer_output AS jsonb), 'analyzer',
+                        'baseline-b-v7-binary', '2026-12-10.1', 'policy',
+                        'hash', 'judge-v1', 'judge', 'openai', :status,
+                        CAST(:judge_result AS jsonb), 'judge', 'openai',
+                        :created, :created
+                    )
+                    """
+                ),
+                {
+                    "id": evaluation_id,
+                    "child": child_id,
+                    "assessment": assessment_id,
+                    "analyzer_output": json.dumps({"parent_should_know": True}),
+                    "status": status,
+                    "judge_result": json.dumps(judge_result) if judge_result else None,
+                    "created": created,
+                },
+            )
+        await session.commit()
+    return evaluation_ids
+
+
+async def test_sweep_processes_transient_exclusions_once_per_sweep(
+    session_factory, clean_db
+) -> None:
+    """Regression: transiently excluded (pending) evaluations remain
+    anti-join candidates after being recorded, so a FULL batch of them
+    must be processed at most once per sweep — otherwise the sweep loops
+    endlessly on the same rows and starves the evaluations behind them.
+    They must remain eligible for reconsideration on later sweeps."""
+    child_id, connection_id = await _seed_user_and_connection(session_factory)
+    now = datetime.now(timezone.utc)
+    batch = 500  # the default sweep batch size
+
+    # A full batch of PENDING evaluations (transient exclusions), created
+    # BEFORE the eligible ones so they are fetched first.
+    pending_ids = await _bulk_insert_evaluations(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        count=batch,
+        created_at=now - timedelta(hours=2),
+        status="pending",
+        judge_result=None,
+    )
+    # Followed by eligible evaluations that must not be starved.
+    await _bulk_insert_evaluations(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        count=3,
+        created_at=now - timedelta(hours=1),
+        status="completed",
+        judge_result=_judge_result("correct"),
+    )
+
+    service = _sampling_service(session_factory, ff_rate=1.0)
+    # Without the per-sweep exclusion this call never returns: every
+    # batch query re-fetches the same full batch of pending rows.
+    recorded = await service.sweep()
+
+    # Every evaluation observed exactly once: 500 transient exclusions +
+    # 3 eligible — no repetition, no starvation.
+    assert recorded == batch + 3
+    rows = await _frame_rows(session_factory)
+    assert len(rows) == batch + 3
+    statuses: dict[str, int] = {}
+    for row in rows:
+        statuses[row["status"]] = statuses.get(row["status"], 0) + 1
+    assert statuses == {"excluded": batch, "selected": 3}
+    assert all(
+        row["selection_decided_at"] is None
+        for row in rows
+        if row["status"] == "excluded"
+    )
+
+    # Transient exclusions remain candidates for LATER sweeps: complete
+    # one pending judgment — the next sweep reconsiders it (flips it to
+    # eligible with a frozen selection) and re-observes each of the
+    # still-pending rows exactly once again.
+    await _update_evaluation(
+        session_factory, pending_ids[0], judge_result=_judge_result("correct")
+    )
+    recorded_again = await service.sweep()
+    assert recorded_again == batch  # 499 re-observed + 1 newly eligible
+    frame_after = {
+        row["evaluation_id"]: row for row in await _frame_rows(session_factory)
+    }
+    assert frame_after[pending_ids[0]]["status"] == "selected"
+    assert frame_after[pending_ids[0]]["selection_decided_at"] is not None
+    assert len(frame_after) == batch + 3

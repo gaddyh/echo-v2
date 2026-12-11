@@ -181,18 +181,28 @@ class GuardReviewSamplingService:
         Every judged evaluation in the per-guard snapshot-retention
         window is (re-)observed until its selection decision is frozen or
         its exclusion is stable, so no eligible evaluation inside the
-        retention window is silently missed. Batches are independent
+        retention window is silently missed. Each evaluation is observed
+        AT MOST ONCE PER SWEEP: transiently excluded rows (pending,
+        failed, not completed) remain anti-join candidates after being
+        recorded, so without a per-sweep exclusion a full batch of them
+        would be re-fetched forever and starve the evaluations behind
+        them. The exclusion is per-sweep only — transient exclusions are
+        reconsidered on every later sweep. Batches are independent
         transactions — a crash mid-drain resumes on the next sweep.
         """
         now = now or datetime.now(timezone.utc)
         recorded = 0
+        processed: set[UUID] = set()
         while True:
-            rows = await self._candidate_rows(now=now, limit=self._batch_size)
+            rows = await self._candidate_rows(
+                now=now, limit=self._batch_size, processed=processed
+            )
             if not rows:
                 break
             decisions = [self._frame_decision(row) for row in rows]
             await self._record_frame(decisions)
             recorded += len(decisions)
+            processed.update(UUID(row["evaluation_id"]) for row in rows)
             if len(rows) < self._batch_size:
                 break
         expired = await self.expire_missing_evaluations()
@@ -201,8 +211,36 @@ class GuardReviewSamplingService:
         return recorded
 
     async def _candidate_rows(
-        self, *, now: datetime, limit: int
+        self,
+        *,
+        now: datetime,
+        limit: int,
+        processed: set[UUID] | None = None,
     ) -> list[dict[str, Any]]:
+        anti_join = """
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM guard_review_samples AS s
+                        WHERE s.evaluation_id = l.id
+                          AND (s.inclusion_probability IS NOT NULL
+                               OR s.exclusion_reason NOT IN
+                                   ('judgment_pending', 'judgment_not_completed',
+                                    'execution_failure'))
+                    )"""
+        exclusion = ""
+        params: dict[str, Any] = {
+            "security_since": now - timedelta(days=self._retention_days["security"]),
+            "exposure_since": now - timedelta(days=self._retention_days["exposure"]),
+            "binary_analyzer_version": _BINARY_ANALYZER_VERSION,
+            "limit": limit,
+        }
+        if processed:
+            # Per-sweep deduplication: evaluations already observed by
+            # THIS sweep are excluded from later batches only. The
+            # DB-side anti-join above is unchanged, so transient
+            # exclusions stay candidates for reconsideration on every
+            # subsequent sweep.
+            exclusion = " AND NOT (l.id = ANY(:processed))"
+            params["processed"] = list(processed)
         async with self._session_factory() as session:
             result = await session.execute(
                 text(
@@ -217,26 +255,15 @@ class GuardReviewSamplingService:
                            l.analyzer_version, l.judge_model,
                            l.judge_prompt_version
                     FROM latest AS l
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM guard_review_samples AS s
-                        WHERE s.evaluation_id = l.id
-                          AND (s.inclusion_probability IS NOT NULL
-                               OR s.exclusion_reason NOT IN
-                                   ('judgment_pending', 'judgment_not_completed',
-                                    'execution_failure'))
-                    )
+                    """
+                    + anti_join
+                    + exclusion
+                    + """
                     ORDER BY l.created_at
                     LIMIT :limit
                     """
                 ),
-                {
-                    "security_since": now
-                    - timedelta(days=self._retention_days["security"]),
-                    "exposure_since": now
-                    - timedelta(days=self._retention_days["exposure"]),
-                    "binary_analyzer_version": _BINARY_ANALYZER_VERSION,
-                    "limit": limit,
-                },
+                params,
             )
             return [dict(row) for row in result.mappings().all()]
 
