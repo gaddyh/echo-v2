@@ -106,6 +106,61 @@ When editing `src/echo_v2/app/static/privacy.html`:
 4. Archived versions are served at
    `GET /guard/privacy/versions/{version}`.
 
+## Stratified representative human-review sampling (data collection)
+
+Collects statistically valid human labels across the four analyzer–judge
+agreement strata (Security and Exposure separately) for future
+production quality estimation (e.g. stratified PPI — the estimator
+itself is planned, not implemented). PostgreSQL is the single source of
+truth for labels and corrections; Ops Center is the review interface.
+
+- Feature flag: `GUARD_REVIEW_SAMPLING_ENABLED` (default `false` — when
+  off, no sampling rows are written and the review queue stays empty).
+  `GUARD_REVIEW_SAMPLING_FF_RATE` (default `0.05`) controls the
+  false/false stratum; any-true strata are sampled at 100%. The
+  sampling policy version (`stratified-v1:ff=<rate>`) is recorded per
+  row so inclusion-probability changes are distinguishable.
+- Sampling frame `guard_review_samples` (migration `0078`): one row per
+  judged evaluation — eligible AND excluded. Selection is deterministic
+  (SHA-256 over a fixed seed and the stable evaluation identity),
+  idempotent, retry-safe, and independent of human labels; selection
+  fields are frozen once set. The sweep reuses the agreement-matrix
+  classification rules (single-sourced CTE), records every judged
+  evaluation, and drains the backlog each run; matrix `sample_missing`
+  reports the unprocessed population (coverage is audited, never
+  assumed). The exact matrix population is reconstructable from the
+  frame: latest judgment per assessment, THEN eligibility — including
+  supersession by operationally excluded newer judgments.
+- Labels: blind review in the Ops Center "Representative human review"
+  panel (AI Quality tab) — the conversation renders first; analyzer and
+  judge decisions, models, and the stratum stay hidden until the initial
+  label (`true`/`false`/`insufficient_information`) is submitted.
+  Labels and corrections are append-only
+  `guard_judge_review_events` rows (sample-keyed
+  `representative_review` events — they survive evaluation retention),
+  with the latest-label projection on the sample row used for
+  estimation. Ad hoc `human_review` events can never become
+  representative observations (DB-level CHECK). Pending samples whose
+  evaluation was deleted by the judge retention sweep expire — a review
+  outcome, not a reversal of selection; expired samples stay in selected
+  totals and are never replaced.
+- Regression candidates: exported DIRECTLY from PostgreSQL by
+  `scripts/export_guard_feedback_candidates.py --representative`
+  (labels from `guard_review_samples`, conversations from
+  `guard_judge_evaluations` byte-exact snapshots), reusing the existing
+  candidate validation, fingerprint deduplication, conflict reporting
+  and canonical merge (admission into canonical Gold stays a manual
+  human decision). No LangSmith intermediary is used for
+  representative reviews; the parent-feedback and judge annotation
+  queue workflows are unchanged. Candidates require the conversation,
+  so samples whose evaluation has aged out of
+  `GUARD_JUDGE_RETENTION_DAYS` are reported as unexportable — retention
+  is never extended.
+- Privacy: sample rows and representative events carry no conversation
+  content and no child identifiers; after evaluation deletion (30-day
+  retention or account cascade) they are de-identified metadata
+  (retention matrix in `docs/privacy-launch-readiness.md`).
+
 ## Guard parent feedback review loop (LangSmith annotation queue)
 
 Closes the quality loop: negative (`not_helpful`) parent feedback on Guard

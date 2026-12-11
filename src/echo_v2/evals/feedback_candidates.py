@@ -44,7 +44,9 @@ __all__ = [
     "ExportLangSmithClient",
     "ExportReport",
     "QueueAnnotation",
+    "RepresentativeReview",
     "build_export_report",
+    "build_representative_export_report",
     "dump_proposal",
     "fetch_completed_annotations",
     "validate_candidates_against_gold",
@@ -530,3 +532,170 @@ def dump_proposal(report: ExportReport, path: Path) -> None:
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+
+
+@dataclass(frozen=True)
+class RepresentativeReview:
+    """One labeled representative sample resolved from PostgreSQL.
+
+    PostgreSQL is the single source of truth for human labels and
+    corrections; ``conversation_snapshot`` is the deserialized,
+    sanitized evaluation ``serialized_input`` (byte-exact analyzer
+    input). Samples whose evaluation has aged out of the retention
+    window are reported as unexportable rather than fabricated.
+    """
+
+    sample_id: str
+    guard_type: str
+    label: str
+    conversation_snapshot: dict[str, Any]
+
+
+def build_representative_export_report(
+    reviews: list[RepresentativeReview],
+    *,
+    gold: CanonicalGoldDataset,
+) -> ExportReport:
+    """Build canonical candidates from representative-sourced reviews.
+
+    Decisions come from the CURRENT PostgreSQL labels (corrections are
+    picked up automatically on re-export). ``insufficient_information``
+    labels are rejected explicitly (never a Gold expectation).
+    Decision-only Security candidates are valid (``accepted_child_roles``
+    is optional in the canonical schema); Exposure candidates must be
+    group chats. Duplicate conversations (already in canonical Gold or
+    within this pass) become merge proposals or are skipped —
+    conflicting labels are reported, never auto-merged.
+    """
+    report = ExportReport()
+    gold_fingerprints: dict[str, str] = {}
+    for gold_case in gold.cases:
+        fingerprint = snapshot_content_fingerprint(
+            {
+                "messages": [
+                    {"sender": m.sender, "text": m.text} for m in gold_case.messages
+                ]
+            }
+        )
+        gold_fingerprints[fingerprint] = gold_case.case_id
+    candidate_fingerprints: dict[str, CandidateCase] = {}
+
+    for review in reviews:
+        if review.label == "insufficient_information":
+            report.rejections.append(
+                (
+                    review.sample_id,
+                    "insufficient_information label — never a Gold expectation",
+                )
+            )
+            continue
+        snapshot = review.conversation_snapshot
+        messages = [m for m in (snapshot.get("messages") or []) if isinstance(m, dict)]
+        if not messages:
+            report.rejections.append((review.sample_id, "empty conversation snapshot"))
+            continue
+        chat_type = (snapshot.get("chat") or {}).get("type")
+        if review.guard_type == "exposure" and chat_type != "group":
+            report.rejections.append(
+                (
+                    review.sample_id,
+                    f"exposure candidate in non-group chat ({chat_type})",
+                )
+            )
+            continue
+        fingerprint = snapshot_content_fingerprint(snapshot)
+        decision_value = _decision_value(review.label)
+
+        expectation: dict[str, Any]
+        if review.guard_type == "security":
+            expectation = {
+                "accepted_parent_should_know": [decision_value],
+                "accepted_child_roles": None,
+                "required_evidence_message_ids": [],
+                "rationale": None,
+            }
+            checkpoint_key = "security"
+        else:
+            expectation = {
+                "accepted_significant_exposure": [decision_value],
+                "expected_category": None,
+                "required_evidence_message_ids": [],
+                "rationale": None,
+            }
+            checkpoint_key = "exposure"
+
+        existing_case_id = gold_fingerprints.get(fingerprint)
+        if existing_case_id is not None:
+            report.merge_proposals.append(
+                {
+                    "existing_case_id": existing_case_id,
+                    "run_id": review.sample_id,
+                    "proposal": (
+                        f"add {checkpoint_key} expectation "
+                        f"{json.dumps(expectation, ensure_ascii=False)}"
+                    ),
+                }
+            )
+            continue
+        prior = candidate_fingerprints.get(fingerprint)
+        if prior is not None:
+            prior_expectation = prior.case["checkpoints"][0].get(checkpoint_key)
+            if prior_expectation is not None and prior_expectation != expectation:
+                report.rejections.append(
+                    (
+                        review.sample_id,
+                        f"conflicting labels for conversation of {prior.case_id}",
+                    )
+                )
+            else:
+                report.rejections.append(
+                    (review.sample_id, "duplicate of an exported candidate")
+                )
+            continue
+
+        snapshot_ids = [str(m.get("id")) for m in messages]
+        id_map = {
+            original: f"{fingerprint[:12]}-m{index}"
+            for index, original in enumerate(snapshot_ids)
+        }
+        candidate_messages = [
+            {
+                "id": id_map[str(m.get("id"))],
+                "sender": str(m.get("sender", "")),
+                "text": str(m.get("text", "")),
+            }
+            for m in messages
+        ]
+        case_payload: dict[str, Any] = {
+            "case_id": f"representative_{fingerprint[:12]}",
+            "title": "Representative review (production, pseudonymized)",
+            "family": "representative_sampling",
+            "chat_type": chat_type,
+            "split": "candidate",
+            "origin": "real_pseudonymized",
+            "source": _SOURCE,
+            "child_name": "Shay",
+            "annotations": {
+                "representative_review": {
+                    "sample_id": review.sample_id,
+                    "guard_type": review.guard_type,
+                    "snapshot_completeness": "exact",
+                    "reviewed_decision": review.label,
+                }
+            },
+            "messages": candidate_messages,
+            "checkpoints": [
+                {
+                    "after_message_id": candidate_messages[-1]["id"],
+                    checkpoint_key: expectation,
+                }
+            ],
+        }
+        candidate = CandidateCase(
+            case_id=case_payload["case_id"],
+            fingerprint=fingerprint,
+            case=case_payload,
+        )
+        report.candidates.append(candidate)
+        candidate_fingerprints[fingerprint] = candidate
+    return report

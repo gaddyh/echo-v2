@@ -37,7 +37,7 @@ class _Session:
         self.params.append(params)
         if "SELECT l.id::text AS evaluation_id" in sql:
             key = "evaluation_list"
-        elif "GROUP BY guard_type, reconciled_analyzer_decision" in sql:
+        elif "GROUP BY latest.guard_type" in sql:
             key = "agreement_matrix"
         elif "UNION ALL" in sql:
             key = "eligible"
@@ -283,6 +283,9 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                     "judge_decision": "true",
                     "exclusion_reason": None,
                     "semantic_count": 0,
+                    "sample_selected": 0,
+                    "sample_reviewed": 0,
+                    "sample_missing": 0,
                     "count": 2,
                 },
                 {
@@ -291,6 +294,9 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                     "judge_decision": "false",
                     "exclusion_reason": None,
                     "semantic_count": 1,
+                    "sample_selected": 2,
+                    "sample_reviewed": 1,
+                    "sample_missing": 0,
                     "count": 3,
                 },
                 {
@@ -299,6 +305,9 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                     "judge_decision": "true",
                     "exclusion_reason": None,
                     "semantic_count": 0,
+                    "sample_selected": 0,
+                    "sample_reviewed": 0,
+                    "sample_missing": 0,
                     "count": 1,
                 },
                 {
@@ -307,6 +316,9 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                     "judge_decision": None,
                     "exclusion_reason": "analyzer_operational_null",
                     "semantic_count": 0,
+                    "sample_selected": 0,
+                    "sample_reviewed": 0,
+                    "sample_missing": 0,
                     "count": 4,
                 },
                 {
@@ -315,6 +327,9 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                     "judge_decision": None,
                     "exclusion_reason": "analyzer_unclassified_null",
                     "semantic_count": 0,
+                    "sample_selected": 0,
+                    "sample_reviewed": 0,
+                    "sample_missing": 0,
                     "count": 2,
                 },
                 {
@@ -323,6 +338,9 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                     "judge_decision": "null",
                     "exclusion_reason": "judge_null_correction",
                     "semantic_count": 0,
+                    "sample_selected": 0,
+                    "sample_reviewed": 0,
+                    "sample_missing": 0,
                     "count": 1,
                 },
                 {
@@ -331,6 +349,9 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                     "judge_decision": None,
                     "exclusion_reason": "judge_uncertain_no_correction",
                     "semantic_count": 0,
+                    "sample_selected": 0,
+                    "sample_reviewed": 0,
+                    "sample_missing": 0,
                     "count": 3,
                 },
                 {
@@ -339,6 +360,9 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                     "judge_decision": None,
                     "exclusion_reason": "judge_incorrect_no_correction",
                     "semantic_count": 0,
+                    "sample_selected": 0,
+                    "sample_reviewed": 0,
+                    "sample_missing": 0,
                     "count": 1,
                 },
                 {
@@ -347,6 +371,9 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                     "judge_decision": None,
                     "exclusion_reason": "execution_failure",
                     "semantic_count": 0,
+                    "sample_selected": 0,
+                    "sample_reviewed": 0,
+                    "sample_missing": 0,
                     "count": 1,
                 },
                 {
@@ -355,6 +382,9 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                     "judge_decision": None,
                     "exclusion_reason": "judgment_skipped",
                     "semantic_count": 0,
+                    "sample_selected": 0,
+                    "sample_reviewed": 0,
+                    "sample_missing": 0,
                     "count": 1,
                 },
                 {
@@ -363,6 +393,9 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                     "judge_decision": None,
                     "exclusion_reason": "judgment_pending",
                     "semantic_count": 0,
+                    "sample_selected": 0,
+                    "sample_reviewed": 0,
+                    "sample_missing": 0,
                     "count": 2,
                 },
                 {
@@ -371,6 +404,9 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                     "judge_decision": None,
                     "exclusion_reason": "judgment_not_completed",
                     "semantic_count": 0,
+                    "sample_selected": 0,
+                    "sample_reviewed": 0,
+                    "sample_missing": 0,
                     "count": 1,
                 },
                 {
@@ -379,6 +415,9 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                     "judge_decision": None,
                     "exclusion_reason": "missing_assessment",
                     "semantic_count": 0,
+                    "sample_selected": 0,
+                    "sample_reviewed": 0,
+                    "sample_missing": 0,
                     "count": 1,
                 },
             ]
@@ -413,6 +452,14 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
     assert by_pair[("true", "true")]["percent"] == 33.33
     assert by_pair[("false", "false")]["count"] == 3
     assert by_pair[("false", "false")]["percent"] == 50.0
+    # Sampling counts join the same matrix population: the false/false
+    # cell (the fixture row carrying sample counts) reports them; the
+    # other eligible cells stay at zero.
+    assert by_pair[("false", "false")]["sample_selected"] == 2
+    assert by_pair[("false", "false")]["sample_reviewed"] == 1
+    assert by_pair[("true", "true")]["sample_selected"] == 0
+    assert by_pair[("true", "true")]["sample_reviewed"] == 0
+    assert security["sample_missing"] == 0
     assert by_pair[("false", "true")]["count"] == 1
     assert by_pair[("true", "false")]["count"] == 0
     assert by_pair[("true", "false")]["percent"] == 0.0

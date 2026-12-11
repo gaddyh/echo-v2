@@ -50,8 +50,32 @@ surfaces. For AI-cost metric semantics, see
   agreement matrices), `/judge-evaluations`,
   `/judge-evaluations/{id}`, `POST /judge-evaluations/{id}/review`,
   `/ai-executions`, `/users/{user_id}`, `/errors`.
+- Representative review sampling (same admin auth): `GET
+  /api/debug/guard/admin/review-samples` (FIFO queue ordered by the
+  original evaluation creation time, plus status stats),
+  `/review-samples/{sample_id}` (blind payload while pending — the
+  conversation only, no analyzer/judge decisions, models, or stratum;
+  revealed payload once labeled), and `POST
+  /review-samples/{sample_id}/label` (records the absolute human label
+  `true`/`false`/`insufficient_information`, appends the audit event,
+  and returns the reveal). Pending samples whose evaluation was deleted
+  by the judge retention sweep are marked `expired` — expiration is a
+  review outcome, not a reversal of selection, and expired samples stay
+  in selected totals. Labels and corrections live in
+  `guard_judge_review_events` (sample-keyed `representative_review`
+  events) with the latest-label projection on `guard_review_samples`;
+  ad hoc `human_review` events can never become representative
+  observations (DB-level check). Rendered as the "Representative human
+  review" panel in the AI Quality tab of the admin dashboard; driven by
+  the hourly `GuardReviewSamplingService` sweep, enabled only via
+  `GUARD_REVIEW_SAMPLING_ENABLED` (default `false`).
 - `/judge-agreement` renders binary 2×2 matrices (Security and
-  Exposure) per guard type with per-cell counts/percentages. The
+  Exposure) per guard type with per-cell counts/percentages plus, since
+  the stratified review sampling rollout, per-cell selected/reviewed
+  sample counts and a per-guard `sample_missing` coverage count
+  (matrix-population evaluations the sampling sweep has not yet
+  processed — no completeness claim is made from the hourly cadence).
+  The
   population (`population`, labeled `population_basis:
   latest_judge_evaluation_per_assessment`) is the latest judge
   evaluation per assessment in the selected window and filters —
@@ -59,7 +83,12 @@ surfaces. For AI-cost metric semantics, see
   and the cell drill-through select the same latest evaluation
   before judgment eligibility filters are applied; each row lands
   in exactly one matrix cell or one exclusion bucket, so
-  `total + sum(excluded) == population` always holds. Reconciliation
+  `total + sum(excluded) == population` always holds. The sampling
+  frame (`guard_review_samples`) records EVERY judged evaluation
+  (eligible and excluded) using the same classification rules, so the
+  exact matrix population is reconstructable from the frame — latest
+  judgment per assessment, THEN eligibility, including supersession
+  by operationally excluded newer judgments. Reconciliation
   policy: historical semantic-null analyzer decisions (tri-state
   contract era; security identified by the persisted
   `diagnostics.semantic_uncertainty` flag — legacy rows only, the

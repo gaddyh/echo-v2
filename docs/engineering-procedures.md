@@ -242,7 +242,12 @@ guarantees — record measurements in dated docs (e.g.
 The following are planned changes. Do not document or treat them as
 existing behavior:
 
-- **PPI pipeline** — Prediction-Powered Inference; planned only.
+- **PPI estimator** — Prediction-Powered Inference; planned only. The
+  stratified human-review *data collection* it will consume IS
+  implemented (migration `0078`, `GuardReviewSamplingService`, blind
+  Ops Center review, direct PostgreSQL candidate export via
+  `scripts/export_guard_feedback_candidates.py --representative`);
+  no precision/recall/confidence-interval estimation exists yet.
 
 ## Recently completed behavior changes
 

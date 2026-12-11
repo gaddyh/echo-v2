@@ -32,12 +32,15 @@ _EXCLUSION_REASONS = (
     "judge_incorrect_no_correction",
 )
 _POPULATION_BASIS = "latest_judge_evaluation_per_assessment"
-_PAIRED_EVALUATIONS_CTE = """
-WITH candidates AS (
-    SELECT DISTINCT ON (j.guard_type, j.assessment_id)
-        j.id, j.assessment_id, j.guard_type, j.created_at, j.updated_at,
+# The candidate/classification/exclusion pipeline below is shared by the
+# agreement-matrix population (latest judgment per assessment — the
+# DISTINCT ON variant) and the stratified review-sampling sweep (every
+# judged evaluation — the no-DISTINCT-ON variant). Keeping one copy of
+# the classification rules means the sampling frame can never drift from
+# the matrix eligibility semantics.
+_CANDIDATE_COLUMNS = """        j.id, j.assessment_id, j.guard_type, j.created_at, j.updated_at,
         j.status, j.analyzer_model, j.analyzer_prompt_version,
-        j.analyzer_version, j.judge_model, j.judge_result,
+        j.analyzer_version, j.judge_model, j.judge_prompt_version, j.judge_result,
         j.judge_result->>'verdict' AS verdict,
         j.judge_result->'expected_correction' AS expected_correction,
         (a.id IS NOT NULL OR e.id IS NOT NULL) AS has_assessment,
@@ -57,16 +60,19 @@ WITH candidates AS (
             OR (j.analyzer_version ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
                 AND j.analyzer_version >= :binary_analyzer_version))
             AS binary_analyzer_contract
-    FROM guard_judge_evaluations AS j
+"""
+_CANDIDATE_FROM = """    FROM guard_judge_evaluations AS j
     LEFT JOIN guard_simple_assessments AS a
         ON j.guard_type = 'security' AND j.assessment_id = a.id
     LEFT JOIN guard_exposure_assessments AS e
         ON j.guard_type = 'exposure' AND j.assessment_id = e.id
     WHERE j.created_at >= CASE j.guard_type
         WHEN 'security' THEN :security_since ELSE :exposure_since END
-    ORDER BY j.guard_type, j.assessment_id, j.created_at DESC,
+"""
+_LATEST_PER_ASSESSMENT_ORDER = """    ORDER BY j.guard_type, j.assessment_id, j.created_at DESC,
              j.updated_at DESC, j.id DESC
-), classified AS (
+"""
+_CLASSIFICATION_STAGES = """), classified AS (
     SELECT candidates.*,
         CASE
             WHEN analyzer_decision <> 'null' THEN NULL
@@ -107,7 +113,8 @@ WITH candidates AS (
              expected_correction ? 'decision')
         ) AS is_paired
     FROM reconciled
-), latest AS (
+"""
+_EXCLUSION_STAGE = """), latest AS (
     SELECT judged.*,
         CASE
             WHEN judge_result IS NULL AND status = 'failed'
@@ -130,6 +137,27 @@ WITH candidates AS (
     FROM judged
 )
 """
+_PAIRED_EVALUATIONS_CTE = (
+    "\nWITH candidates AS (\n"
+    "    SELECT DISTINCT ON (j.guard_type, j.assessment_id)\n"
+    + _CANDIDATE_COLUMNS
+    + _CANDIDATE_FROM
+    + _LATEST_PER_ASSESSMENT_ORDER
+    + _CLASSIFICATION_STAGES
+    + _EXCLUSION_STAGE
+)
+# Same classification rules over EVERY judged evaluation (no
+# DISTINCT ON): the stratified sampling sweep uses this so frame
+# membership is sweep-timing-independent and superseded judgments are
+# recorded alongside the eligible ones they displaced.
+_ALL_JUDGED_EVALUATIONS_CTE = (
+    "\nWITH candidates AS (\n"
+    "    SELECT\n"
+    + _CANDIDATE_COLUMNS
+    + _CANDIDATE_FROM
+    + _CLASSIFICATION_STAGES
+    + _EXCLUSION_STAGE
+)
 
 
 @dataclass(frozen=True)
@@ -409,19 +437,30 @@ class GuardJudgesService:
                 session,
                 _PAIRED_EVALUATIONS_CTE
                 + """
-                SELECT guard_type, reconciled_analyzer_decision AS analyzer_decision,
-                       judge_decision, exclusion_reason,
-                       count(*) FILTER (WHERE analyzer_null_kind = 'semantic')
+                SELECT latest.guard_type,
+                       latest.reconciled_analyzer_decision AS analyzer_decision,
+                       latest.judge_decision, latest.exclusion_reason,
+                       count(*) FILTER (WHERE latest.analyzer_null_kind = 'semantic')
                            AS semantic_count,
+                       count(*) FILTER (WHERE s.id IS NOT NULL
+                           AND s.status IN ('selected', 'reviewed'))
+                           AS sample_selected,
+                       count(*) FILTER (WHERE s.human_label IS NOT NULL)
+                           AS sample_reviewed,
+                       count(*) FILTER (WHERE s.id IS NULL)
+                           AS sample_missing,
                        count(*) AS count
                 FROM latest
-                WHERE (CAST(:guard_type AS text) IS NULL OR guard_type = :guard_type)
+                LEFT JOIN guard_review_samples AS s
+                    ON s.evaluation_id = latest.id
+                WHERE (CAST(:guard_type AS text) IS NULL
+                       OR latest.guard_type = :guard_type)
                   AND (CAST(:verdict AS text) IS NULL OR
-                       judge_result->>'verdict' = :verdict)
+                       latest.judge_result->>'verdict' = :verdict)
                   AND (CAST(:failure_category AS text) IS NULL OR
-                       judge_result->'failure_categories' ? :failure_category)
-                GROUP BY guard_type, reconciled_analyzer_decision, judge_decision,
-                         exclusion_reason
+                       latest.judge_result->'failure_categories' ? :failure_category)
+                GROUP BY latest.guard_type, latest.reconciled_analyzer_decision,
+                         latest.judge_decision, latest.exclusion_reason
                 """,
                 params,
             )
@@ -434,10 +473,29 @@ class GuardJudgesService:
                 for row in guard_rows
                 if row["exclusion_reason"] is None
             }
+            cell_sample_selected = {
+                (row["analyzer_decision"], row["judge_decision"]): int(
+                    row["sample_selected"] or 0
+                )
+                for row in guard_rows
+                if row["exclusion_reason"] is None
+            }
+            cell_sample_reviewed = {
+                (row["analyzer_decision"], row["judge_decision"]): int(
+                    row["sample_reviewed"] or 0
+                )
+                for row in guard_rows
+                if row["exclusion_reason"] is None
+            }
             total = sum(counts.values())
             population = sum(int(row["count"]) for row in guard_rows)
             reconciled_semantic_null = sum(
                 int(row["semantic_count"] or 0)
+                for row in guard_rows
+                if row["exclusion_reason"] is None
+            )
+            sample_missing = sum(
+                int(row["sample_missing"] or 0)
                 for row in guard_rows
                 if row["exclusion_reason"] is None
             )
@@ -451,12 +509,22 @@ class GuardJudgesService:
                 "population_basis": _POPULATION_BASIS,
                 "total": total,
                 "reconciled_semantic_null": reconciled_semantic_null,
+                # Matrix-population evaluations with no sampling-frame row
+                # (arrived since the last sweep, or sweep backlog) — the
+                # unprocessed population. Never assumed zero.
+                "sample_missing": sample_missing,
                 "cells": [
                     {
                         "analyzer_decision": analyzer,
                         "judge_decision": judge,
                         "count": count,
                         "percent": self._percent(count, total),
+                        "sample_selected": cell_sample_selected.get(
+                            (analyzer, judge), 0
+                        ),
+                        "sample_reviewed": cell_sample_reviewed.get(
+                            (analyzer, judge), 0
+                        ),
                     }
                     for analyzer in _MATRIX_DECISIONS
                     for judge in _MATRIX_DECISIONS

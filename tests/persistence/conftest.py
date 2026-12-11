@@ -158,6 +158,8 @@ async def clean_db(engine) -> AsyncIterator[None]:
             "waha_sessions, "
             "waha_commands, "
             "waitlist_signups, "
+            "guard_judge_review_events, "
+            "guard_review_samples, "
             "guard_judge_evaluations, "
             "guard_eval_judgments, "
             "guard_eval_snapshots, "

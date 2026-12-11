@@ -18,7 +18,9 @@ from echo_v2.domain.guard_parent_feedback_review import REVIEW_SCHEMA_VERSION
 from echo_v2.evals.canonical import load_canonical_gold
 from echo_v2.evals.feedback_candidates import (
     QueueAnnotation,
+    RepresentativeReview,
     build_export_report,
+    build_representative_export_report,
     dump_proposal,
     fetch_completed_annotations,
     validate_candidates_against_gold,
@@ -450,3 +452,124 @@ def test_dump_proposal_writes_canonical_schema(tmp_path: Path) -> None:
         "messages",
         "checkpoints",
     }
+
+
+# --- representative (stratified sampling) export — direct PostgreSQL source ---
+
+
+def representative_snapshot(
+    *,
+    chat_type: str = "private",
+    messages: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "monitored_child": {"user_id": "hash", "name": "monitored-child"},
+        "chat": {"type": chat_type, "id": "hash"},
+        "window": {"start": "2026-12-10T06:00:00+00:00"},
+        "messages": messages if messages is not None else snapshot_messages(),
+    }
+
+
+def representative_review(
+    *,
+    sample_id: str = "sample-1",
+    guard_type: str = "security",
+    label: str = "true",
+    chat_type: str = "private",
+    messages: list[dict[str, str]] | None = None,
+) -> RepresentativeReview:
+    return RepresentativeReview(
+        sample_id=sample_id,
+        guard_type=guard_type,
+        label=label,
+        conversation_snapshot=representative_snapshot(
+            chat_type=chat_type, messages=messages
+        ),
+    )
+
+
+def test_representative_security_candidate_is_decision_only_and_valid() -> None:
+    report = build_representative_export_report(
+        [representative_review(label="false")], gold=GOLD
+    )
+    assert len(report.candidates) == 1
+    case = report.candidates[0].case
+    assert case["case_id"].startswith("representative_")
+    assert case["origin"] == "real_pseudonymized"
+    assert case["split"] == "candidate"
+    checkpoint = case["checkpoints"][0]["security"]
+    assert checkpoint["accepted_parent_should_know"] == [False]
+    # Decision-only Security candidates are structurally valid —
+    # accepted_child_roles is optional in the canonical schema.
+    assert checkpoint["accepted_child_roles"] is None
+    validate_candidates_against_gold(report, gold=GOLD)
+
+
+def test_representative_exposure_group_candidate_and_non_group_rejection() -> None:
+    group = representative_review(
+        sample_id="sample-exp",
+        guard_type="exposure",
+        label="true",
+        chat_type="group",
+    )
+    private = representative_review(
+        sample_id="sample-exp-private",
+        guard_type="exposure",
+        label="true",
+        chat_type="private",
+    )
+    report = build_representative_export_report([group, private], gold=GOLD)
+    assert len(report.candidates) == 1
+    checkpoint = report.candidates[0].case["checkpoints"][0]["exposure"]
+    assert checkpoint["accepted_significant_exposure"] == [True]
+    reasons = [reason for _, reason in report.rejections]
+    assert any("non-group chat" in reason for reason in reasons)
+    validate_candidates_against_gold(report, gold=GOLD)
+
+
+def test_representative_insufficient_information_never_becomes_gold() -> None:
+    report = build_representative_export_report(
+        [representative_review(label="insufficient_information")], gold=GOLD
+    )
+    assert report.candidates == []
+    assert report.rejections[0][0] == "sample-1"
+    assert "insufficient_information" in report.rejections[0][1]
+
+
+def test_representative_duplicate_and_conflicting_labels() -> None:
+    first = representative_review(sample_id="sample-a", label="true")
+    same_label = representative_review(sample_id="sample-b", label="true")
+    conflicting = representative_review(sample_id="sample-c", label="false")
+    report = build_representative_export_report(
+        [first, same_label, conflicting], gold=GOLD
+    )
+    assert len(report.candidates) == 1
+    reasons = {sample_id: reason for sample_id, reason in report.rejections}
+    assert reasons["sample-b"] == "duplicate of an exported candidate"
+    assert "conflicting labels" in reasons["sample-c"]
+
+
+def test_representative_existing_gold_conversation_becomes_merge_proposal() -> None:
+    gold_case = GOLD.cases[0]
+    messages = [
+        {"id": f"m{index}", "sender": m.sender, "text": m.text}
+        for index, m in enumerate(gold_case.messages)
+    ]
+    report = build_representative_export_report(
+        [representative_review(messages=messages)], gold=GOLD
+    )
+    assert report.candidates == []
+    assert len(report.merge_proposals) == 1
+    assert report.merge_proposals[0]["existing_case_id"] == gold_case.case_id
+
+
+def test_representative_empty_snapshot_rejected() -> None:
+    review = RepresentativeReview(
+        sample_id="sample-empty",
+        guard_type="security",
+        label="true",
+        conversation_snapshot={"chat": {"type": "private"}, "messages": []},
+    )
+    report = build_representative_export_report([review], gold=GOLD)
+    assert report.candidates == []
+    assert "empty conversation snapshot" in report.rejections[0][1]

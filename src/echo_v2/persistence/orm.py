@@ -75,11 +75,13 @@ __all__ = [
     "GuardExposureDeliveryOutcomeRow",
     "GuardExposureDeliveryRow",
     "GuardJudgeEvaluationRow",
+    "GuardJudgeReviewEventRow",
     "GuardParentAttentionDeliveryOutcomeRow",
     "GuardParentAttentionDeliveryRow",
     "GuardParentFeedbackEventRow",
     "GuardParentFeedbackRow",
     "GuardReconnectRequestRow",
+    "GuardReviewSampleRow",
     "GuardSimpleAssessmentRow",
     "GuardThresholdStateRow",
     "GuardianChildLinkRow",
@@ -1321,10 +1323,15 @@ class GuardJudgeReviewEventRow(Base):
     id: Mapped[str] = mapped_column(
         Uuid, primary_key=True, server_default=text("gen_random_uuid()")
     )
-    evaluation_id: Mapped[str] = mapped_column(
+    evaluation_id: Mapped[str | None] = mapped_column(
         Uuid,
         ForeignKey("guard_judge_evaluations.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
+    )
+    sample_id: Mapped[str | None] = mapped_column(
+        Uuid,
+        ForeignKey("guard_review_samples.id", ondelete="CASCADE"),
+        nullable=True,
     )
     reviewer_user_id: Mapped[str] = mapped_column(
         Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
@@ -1340,7 +1347,10 @@ class GuardJudgeReviewEventRow(Base):
             "(event_type = 'snapshot_viewed' AND human_verdict IS NULL) OR "
             "(event_type = 'human_review' AND human_verdict IS NOT NULL AND human_verdict IN "
             "('analyzer_correct', 'judge_correct', 'both_incorrect', "
-            "'insufficient_information'))",
+            "'insufficient_information') AND sample_id IS NULL) OR "
+            "(event_type = 'representative_review' AND human_verdict IS NOT NULL AND "
+            "human_verdict IN ('true', 'false', 'insufficient_information') AND "
+            "sample_id IS NOT NULL AND evaluation_id IS NULL)",
             name="guard_judge_review_events_payload_check",
         ),
         Index(
@@ -1353,6 +1363,127 @@ class GuardJudgeReviewEventRow(Base):
             "ix_guard_judge_review_events_reviewer_created",
             "reviewer_user_id",
             "created_at",
+        ),
+        Index(
+            "ix_guard_judge_review_events_sample_created",
+            "sample_id",
+            "created_at",
+        ),
+    )
+
+
+class GuardReviewSampleRow(Base):
+    """Stratified sampling frame for representative Guard human review.
+
+    One row per judged evaluation (eligible or excluded). Selection
+    fields (``inclusion_probability``, ``sampling_policy_version``,
+    ``status`` among the eligible values) are frozen once set; state
+    fields (``exclusion_reason``, stratum decisions) track the currently
+    observed matrix classification until then.
+    """
+
+    __tablename__ = "guard_review_samples"
+
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    evaluation_id: Mapped[str] = mapped_column(Uuid, nullable=False)
+    assessment_id: Mapped[str] = mapped_column(Uuid, nullable=False)
+    guard_type: Mapped[str] = mapped_column(Text, nullable=False)
+    analyzer_decision: Mapped[str | None] = mapped_column(Text, nullable=True)
+    judge_decision: Mapped[str | None] = mapped_column(Text, nullable=True)
+    analyzer_model: Mapped[str] = mapped_column(Text, nullable=False)
+    analyzer_prompt_version: Mapped[str] = mapped_column(Text, nullable=False)
+    analyzer_version: Mapped[str] = mapped_column(Text, nullable=False)
+    judge_model: Mapped[str | None] = mapped_column(Text, nullable=True)
+    judge_prompt_version: Mapped[str] = mapped_column(Text, nullable=False)
+    inclusion_probability: Mapped[Decimal | None] = mapped_column(
+        Numeric(6, 5), nullable=True
+    )
+    sampling_policy_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    exclusion_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    human_label: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reviewer_user_id: Mapped[str | None] = mapped_column(Uuid, nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    evaluation_created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "guard_type IN ('security', 'exposure')",
+            name="guard_review_samples_guard_type_check",
+        ),
+        CheckConstraint(
+            "analyzer_decision IS NULL OR analyzer_decision IN ('true', 'false')",
+            name="guard_review_samples_analyzer_decision_check",
+        ),
+        CheckConstraint(
+            "judge_decision IS NULL OR judge_decision IN ('true', 'false')",
+            name="guard_review_samples_judge_decision_check",
+        ),
+        CheckConstraint(
+            "inclusion_probability IS NULL OR "
+            "(inclusion_probability >= 0 AND inclusion_probability <= 1)",
+            name="guard_review_samples_probability_check",
+        ),
+        CheckConstraint(
+            "status IN ('selected', 'not_selected', 'reviewed', 'expired', 'excluded')",
+            name="guard_review_samples_status_check",
+        ),
+        CheckConstraint(
+            "human_label IS NULL OR "
+            "human_label IN ('true', 'false', 'insufficient_information')",
+            name="guard_review_samples_label_check",
+        ),
+        CheckConstraint(
+            "(status = 'excluded') = (exclusion_reason IS NOT NULL)",
+            name="guard_review_samples_exclusion_state_check",
+        ),
+        CheckConstraint(
+            "status <> 'excluded' OR (inclusion_probability IS NULL "
+            "AND sampling_policy_version IS NULL AND human_label IS NULL)",
+            name="guard_review_samples_excluded_no_selection_check",
+        ),
+        CheckConstraint(
+            "status = 'excluded' OR (inclusion_probability IS NOT NULL "
+            "AND sampling_policy_version IS NOT NULL "
+            "AND analyzer_decision IS NOT NULL AND judge_decision IS NOT NULL)",
+            name="guard_review_samples_eligible_selection_check",
+        ),
+        CheckConstraint(
+            "status NOT IN ('selected', 'not_selected', 'expired') OR "
+            "(human_label IS NULL AND reviewer_user_id IS NULL "
+            "AND reviewed_at IS NULL)",
+            name="guard_review_samples_unreviewed_check",
+        ),
+        CheckConstraint(
+            "(status = 'reviewed') = (human_label IS NOT NULL AND "
+            "reviewer_user_id IS NOT NULL AND reviewed_at IS NOT NULL)",
+            name="guard_review_samples_reviewed_check",
+        ),
+        UniqueConstraint(
+            "evaluation_id", name="guard_review_samples_evaluation_id_key"
+        ),
+        Index(
+            "ix_guard_review_samples_status_eval_created",
+            "status",
+            "evaluation_created_at",
+        ),
+        Index("ix_guard_review_samples_guard_status", "guard_type", "status"),
+        Index(
+            "ix_guard_review_samples_assessment_created",
+            "assessment_id",
+            "evaluation_created_at",
         ),
     )
 
