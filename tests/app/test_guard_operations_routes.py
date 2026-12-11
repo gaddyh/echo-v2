@@ -318,7 +318,7 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
         capture_output=True,
     )
     assert result.returncode == 0, result.stderr
-    startup = "loadSnapshot();loadErrors(false);loadJudges();loadAIHistory();"
+    startup = "loadSnapshot();loadErrors(false);loadJudges();loadAIHistory();syncTabsFromHash();"
     executable_script = script.replace(startup, "")
     assert executable_script != script
     harness = """
@@ -326,7 +326,15 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
     const listeners = {};
     globalThis.document = {
       getElementById(id) {
-        if (!elements.has(id)) elements.set(id, {value: '', options: []});
+        if (!elements.has(id)) elements.set(id, {
+          value: '',
+          options: [],
+          attrs: {},
+          setAttribute(name, value) {this.attrs[name] = value;},
+          focus() {},
+          scrollIntoView() {},
+          closest() {return null;},
+        });
         return elements.get(id);
       },
       addEventListener(type, callback) {listeners[type] = callback;},
@@ -414,6 +422,40 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
         !agreement.includes('Excluded, never counted as false: 1 analyzer_operational_null, 1 judge_uncertain_no_correction') ||
         !agreement.includes('Analyzer ↓ / Judge →')) {
       throw new Error('binary agreement matrix cells, exclusions, or styling did not render');
+    }
+    activateTab('pane-costs-performance');
+    if (elements.get('pane-system-health').hidden !== true ||
+        elements.get('pane-costs-performance').hidden !== false ||
+        elements.get('tab-costs-performance').className !== 'tab active' ||
+        elements.get('tab-costs-performance').attrs['aria-selected'] !== 'true' ||
+        elements.get('tab-system-health').attrs['aria-selected'] !== 'false') {
+      throw new Error('tab activation does not toggle pane visibility or aria-selected');
+    }
+    elements.get('q').value = 'dana';
+    activateTab('pane-errors-incidents');
+    activateTab('pane-system-health');
+    if (elements.get('q').value !== 'dana') {
+      throw new Error('switching tabs must not reset panel filters');
+    }
+    let anchorScrolled = false;
+    document.getElementById('ai-history').closest = selector =>
+      selector === '[role="tabpanel"]' ? {id: 'pane-costs-performance'} : null;
+    document.getElementById('ai-history').scrollIntoView = () => {anchorScrolled = true};
+    globalThis.location = {hash: '#ai-history'};
+    syncTabsFromHash();
+    if (elements.get('pane-costs-performance').hidden !== false || !anchorScrolled) {
+      throw new Error('legacy anchor did not activate its tab and scroll to its target');
+    }
+    activateTab('pane-errors-incidents');
+    let workersScrolled = false;
+    document.getElementById('workers').closest = selector =>
+      selector === '.panel' ? {scrollIntoView: () => {workersScrolled = true}} : null;
+    listeners.click({target: {closest(selector) {
+      return selector === '.issue[data-user],.issue[data-worker],#pairing-issue'
+        ? {dataset: {worker: 'waha-1'}} : null;
+    }}});
+    if (elements.get('pane-system-health').hidden !== false || !workersScrolled) {
+      throw new Error('attention issue did not reveal the System Health tab and workers panel');
     }
     let requested = '';
     let scrolled = false;
@@ -527,6 +569,96 @@ def test_admin_page_desktop_refactor_structure() -> None:
         "ingestion_backlog",
     ):
         assert classification in lowered
+
+
+def test_admin_page_four_section_structure() -> None:
+    """Four-section layout: global band + attention panel above an accessible
+    tab bar, and every existing panel moved verbatim into exactly one tab
+    pane. Deep-link anchors resolve through the panes."""
+    page = ADMIN_DASHBOARD_PAGE
+    panes = (
+        "pane-system-health",
+        "pane-ai-quality",
+        "pane-costs-performance",
+        "pane-errors-incidents",
+    )
+    positions = {pane: page.index(f'id="{pane}"') for pane in panes}
+    assert (
+        positions["pane-system-health"]
+        < positions["pane-ai-quality"]
+        < positions["pane-costs-performance"]
+        < positions["pane-errors-incidents"]
+    )
+    tablist = page.index('role="tablist"')
+    assert (
+        page.index('id="attention-panel"') < tablist < positions["pane-system-health"]
+    )
+    assert page.count('<button type="button" role="tab"') == 4
+    assert 'aria-selected="true">System Health<' in page
+    for pane in panes:
+        assert f'<section class="tab-pane" id="{pane}" role="tabpanel"' in page
+    # The old "AI Intelligence" anchor nav is replaced by the tab bar; the
+    # section it pointed at is preserved inside its pane.
+    assert 'aria-label="AI Intelligence Center"' not in page
+    assert "AI Intelligence Center" in page
+
+    def region(pane: str) -> str:
+        start = positions[pane]
+        later = [pos for pos in positions.values() if pos > start]
+        return page[start : min(later) if later else len(page)]
+
+    for needle in (
+        "WAHA infrastructure",
+        "Per-user monitoring health",
+        "Message ingestion and processing",
+        "Provider health",
+        "Media AI execution health",
+        "Parent notification delivery",
+        "WAHA session management and onboarding",
+        'id="workers"',
+        'id="users"',
+        'id="providers"',
+        'id="media"',
+        'id="notifications"',
+        'id="management"',
+    ):
+        assert needle in region("pane-system-health"), needle
+    for needle in (
+        'id="ai-analyzers"',
+        'id="ai-funnel"',
+        'id="guard-judges"',
+        'id="judge-agreement"',
+        'id="judge-evaluation-browser"',
+        'id="judge-investigation"',
+    ):
+        assert needle in region("pane-ai-quality"), needle
+    for needle in ('id="ai-center"', 'id="ai-cost-panel"', 'id="ai-history"'):
+        assert needle in region("pane-costs-performance"), needle
+    for needle in (
+        "Recent errors and operational incidents",
+        'id="errors"',
+        'id="err-aggregates"',
+    ):
+        assert needle in region("pane-errors-incidents"), needle
+    # Panels moved, not duplicated.
+    for unique_id in (
+        "workers",
+        "users",
+        "providers",
+        "media",
+        "notifications",
+        "management",
+        "guard",
+        "ai-center",
+        "ai-cost-panel",
+        "ai-history",
+        "errors",
+        "judge-agreement",
+    ):
+        assert page.count(f'id="{unique_id}"') == 1, unique_id
+    # Global elements stay outside the panes.
+    assert page.index('<aside id="drawer"') < page.index("<main")
+    assert 'id="period"' in page and 'id="refresh"' in page
 
 
 async def test_admin_session_forwards_admin_scope() -> None:

@@ -10,12 +10,15 @@ commands or makes provider HTTP calls.
 Desktop-first layout: no page-level max-width (the viewport is the limit),
 every table lives inside its own horizontally scrollable wrapper so wide
 tables never push the page sideways, and flex/grid children can shrink
-(min-width:0). Visual hierarchy, top to bottom: system health summary band →
-attention required → WAHA workers → per-user monitoring → ingestion →
-remaining diagnostics. All detail interactions reuse the existing row-click
-detail endpoints (users in a right-side drawer, workers in an expandable
-row); filters above the user table operate client-side on already-loaded
-data — no additional polling or API calls are introduced.
+(min-width:0). Visual hierarchy, top to bottom: global system health
+summary band → attention required → tab bar. Below the tab bar the
+diagnostics are grouped into four in-page tabs (System Health, AI Quality,
+Costs & Performance, Errors & Incidents) with accessible tablist semantics;
+legacy #anchors deep-link into their tab, and switching tabs never rewrites
+the URL hash and never refetches data. All detail interactions reuse the
+existing row-click detail endpoints (users in a right-side drawer, workers
+in an expandable row); filters above the user table operate client-side on
+already-loaded data — no additional polling or API calls are introduced.
 """
 
 ADMIN_DASHBOARD_PAGE = r"""<!doctype html>
@@ -34,6 +37,12 @@ h3{font-size:.86rem;margin-bottom:6px}
 .controls select,.controls input,.controls button,.toolbar select,.toolbar input{border:1px solid #cbd5dc;border-radius:8px;background:#fff;padding:7px 10px;font:inherit;font-size:.84rem;color:#17202a}
 .controls button,.btn{cursor:pointer}
 .controls button.active{background:#2a78d0;color:#fff;border-color:#2a78d0}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 14px}
+.tab{border:1px solid #cbd5dc;border-radius:8px;background:#fff;padding:8px 14px;font:inherit;font-size:.84rem;cursor:pointer;color:#17202a}
+.tab:hover{border-color:#7aa6d8}
+.tab.active{background:#2a78d0;color:#fff;border-color:#2a78d0}
+.tab:focus-visible{outline:2px solid #2a78d0;outline-offset:1px}
+.tab-pane[hidden]{display:none}
 .badge{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border-radius:999px;font-size:.78rem;font-weight:700}
 .badge.healthy{background:#e4f6ec;color:#176b43}.badge.warning{background:#fdf3e0;color:#9a6300}.badge.critical{background:#fdeaea;color:#a32020}.badge.unknown,.badge.unavailable{background:#eef1f3;color:#5d6b76}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(146px,1fr));gap:10px;margin:12px 0}
@@ -159,10 +168,10 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 <div class="strip" id="overview"></div>
 </section>
 
-<nav class="panel toolbar" aria-label="AI Intelligence Center"><b>AI Intelligence</b><a href="#ai-center">Overview</a><a href="#ai-analyzers">Analyzers</a><a href="#guard-judges">Judges & quality</a><a href="#ai-cost-panel">Costs</a><a href="#ai-funnel">Pipeline health</a><a href="#ai-history">Execution history</a></nav>
-<section class="panel" id="ai-center"><h2>AI Intelligence Center</h2><p class="muted">Production AI telemetry from persisted assessments, provider usage, pipeline events, and local judge records. No conversation content is loaded here.</p><div id="ai-center-kpis" class="grid"></div><div class="row"><div><h3>Daily estimated cost</h3><div id="ai-cost-trend" class="chart"></div></div><div><h3>Component cost mix</h3><div id="ai-component-mix"></div></div></div><p class="tiny" id="ai-center-notes"></p></section>
-
 <section class="panel" id="attention-panel"><h2>Attention required <span class="muted" id="issue-count"></span></h2><div id="issues"></div></section>
+
+<nav class="tabs" role="tablist" aria-label="Dashboard sections"><button type="button" role="tab" id="tab-system-health" class="tab active" aria-controls="pane-system-health" aria-selected="true">System Health</button><button type="button" role="tab" id="tab-ai-quality" class="tab" aria-controls="pane-ai-quality" aria-selected="false" tabindex="-1">AI Quality</button><button type="button" role="tab" id="tab-costs-performance" class="tab" aria-controls="pane-costs-performance" aria-selected="false" tabindex="-1">Costs & Performance</button><button type="button" role="tab" id="tab-errors-incidents" class="tab" aria-controls="pane-errors-incidents" aria-selected="false" tabindex="-1">Errors & Incidents</button></nav>
+<section class="tab-pane" id="pane-system-health" role="tabpanel" aria-labelledby="tab-system-health">
 
 <section class="panel"><h2>WAHA infrastructure</h2><p class="muted">Echo-assigned session counts are authoritative; agent-reported counts are observational. CPU / RAM come from optional agent resource telemetry; missing telemetry shows N/A. Click a worker for secondary detail.</p>
 <div id="waha-summary" class="grid"></div><div id="workers"></div></section>
@@ -181,6 +190,12 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 
 <section class="panel" id="ai-media-health"><h2>Media AI execution health</h2><p class="muted">Retrieval / decryption / enrichment / transcription classified by typed errors. Success rate denominator: media with an enrichment row; retrieval and AI processing failures remain distinct where persisted.</p><div id="media"></div></section>
 
+<section class="panel"><h2>Parent notification delivery</h2><p class="muted">"Sent" = provider API acceptance. No device delivery receipts exist anywhere in Echo — do not read it as delivered-to-device.</p><div id="notifications"></div></section>
+
+<section class="panel"><h2>WAHA session management and onboarding</h2><p class="muted">Command lifecycle, session lifecycle, onboarding timings. Read-only — no management actions.</p><div id="management"></div></section>
+</section>
+<section class="tab-pane" id="pane-ai-quality" role="tabpanel" aria-labelledby="tab-ai-quality" hidden>
+
 <section class="panel" id="ai-analyzers"><h2>AI analyzers</h2><p class="muted">Assessments, provider invocation attempts, and skipped/empty contexts are separate measures. Analyzer decision distributions preserve each component’s native labels.</p><div id="guard"></div></section>
 
 <section class="panel" id="ai-funnel"><h2>Guard pipeline funnel</h2><p class="muted">Stages show persisted counts only. Stages with mismatched units or no cohort linkage are not converted into rates.</p><div id="ai-funnel-body"></div></section>
@@ -189,19 +204,21 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 <div class="toolbar"><label class="tiny" for="judge-period">Time range</label><select id="judge-period"><option value="today">Today (UTC)</option><option value="24h" selected>Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option></select><label class="tiny" for="judge-guard-filter">Guard</label><select id="judge-guard-filter"><option value="">Both guards</option><option value="security">Security</option><option value="exposure">Exposure</option></select><label class="tiny" for="judge-verdict-filter">Verdict</label><select id="judge-verdict-filter"><option value="">Incorrect and uncertain</option><option value="incorrect">Incorrect</option><option value="uncertain">Uncertain</option></select><label class="tiny" for="judge-category-filter">Failure category</label><select id="judge-category-filter"><option value="">All categories</option></select><button id="judge-refresh">Refresh judges</button></div>
 <div id="judge-budget" class="grid"></div><div class="row"><div><h3>Security Judge</h3><div id="judge-security"></div></div><div><h3>Exposure Judge</h3><div id="judge-exposure"></div></div></div>
 <h3 style="margin-top:14px">Analyzer–Judge Agreement</h3><p class="muted">Persisted analyzer decisions by judge-proposed decisions under the binary analyzer contract (2×2). Historical semantic-null analyzer decisions from the tri-state contract era are counted as false at the reporting layer only — persisted records are unchanged. Operational nulls, missing judgments, execution failures, uncertain judge verdicts without an explicit decision, and nulls that cannot be reliably classified are never counted as false; they are excluded and reported with counts and reasons under each matrix. This is analyzer–judge agreement, not ground-truth accuracy. Select any cell to inspect examples.</p><div id="judge-agreement"></div><h3 style="margin-top:14px">Verdict trends by day and version</h3><div id="judge-verdict-trends"></div><h3 style="margin-top:14px">Recent disagreements</h3><div id="judge-disagreements"></div><h3 style="margin-top:14px">Waiting For Me Judge</h3><div id="wfm-judge-status"></div><section id="judge-evaluation-browser" class="panel" hidden><div class="panel-head"><h3 id="judge-evaluation-title">Filtered evaluations</h3><button type="button" class="btn" id="judge-evaluation-close">Close</button></div><div id="judge-evaluation-list"></div><button type="button" class="more" id="judge-evaluation-more" hidden>Load more</button></section><section id="judge-investigation" class="panel" hidden><div id="judge-investigation-body"></div></section></section>
-
-<section class="panel"><h2>Parent notification delivery</h2><p class="muted">"Sent" = provider API acceptance. No device delivery receipts exist anywhere in Echo — do not read it as delivered-to-device.</p><div id="notifications"></div></section>
-
-<section class="panel"><h2>WAHA session management and onboarding</h2><p class="muted">Command lifecycle, session lifecycle, onboarding timings. Read-only — no management actions.</p><div id="management"></div></section>
+</section>
+<section class="tab-pane" id="pane-costs-performance" role="tabpanel" aria-labelledby="tab-costs-performance" hidden>
+<section class="panel" id="ai-center"><h2>AI Intelligence Center</h2><p class="muted">Production AI telemetry from persisted assessments, provider usage, pipeline events, and local judge records. No conversation content is loaded here.</p><div id="ai-center-kpis" class="grid"></div><div class="row"><div><h3>Daily estimated cost</h3><div id="ai-cost-trend" class="chart"></div></div><div><h3>Component cost mix</h3><div id="ai-component-mix"></div></div></div><p class="tiny" id="ai-center-notes"></p></section>
 
 <section class="panel" id="ai-cost-panel"><h2>AI cost intelligence</h2><p class="muted">Estimated list-price exposure from versioned pricing.yaml, not provider invoices or discounted amounts. Unpriced usage remains unknown.</p>
 <div id="ai-overview" class="grid"></div><div id="ai-costs"></div></section>
 
 <section class="panel" id="ai-history"><h2>Recent AI execution history</h2><p class="muted">One row per persisted provider attempt. Raw prompts, outputs, user IDs, chat IDs, and provider error text are excluded. Decisions and judge verdicts are unavailable because no invocation-to-assessment link is persisted.</p><div class="toolbar"><select id="ai-history-component"><option value="">All components</option><option>guard_security</option><option>guard_exposure</option><option>wfm_analyzer</option><option>analysis_judge</option><option>media_audio</option><option>media_image</option><option>media_document</option><option>media_video</option><option>media_link</option><option>guard_incident_match</option><option>summary_rewriter</option><option>time_parser</option><option>other</option></select><select id="ai-history-provider"><option value="">All providers</option><option value="openai">OpenAI</option><option value="google">Google</option><option value="modal">Modal</option></select><select id="ai-history-model"><option value="">All models</option></select><select id="ai-history-status"><option value="">All statuses</option><option value="success">Success</option><option value="error">Error</option></select><input id="ai-history-failure" placeholder="Failure category" size="18"><button id="ai-history-refresh">Refresh history</button></div><div id="ai-history-table"></div><button id="ai-history-more" class="more" hidden>Load more</button><p class="tiny" id="ai-history-note"></p></section>
+</section>
+<section class="tab-pane" id="pane-errors-incidents" role="tabpanel" aria-labelledby="tab-errors-incidents" hidden>
 
 <section class="panel"><h2>Recent errors and operational incidents</h2>
 <div class="err-filters"><select id="err-sub"><option value="">All subsystems</option></select><select id="err-sev"><option value="">All severities</option><option value="retryable">Retryable</option><option value="terminal">Terminal</option></select><button id="err-more">Load more</button></div>
 <div id="err-aggregates" class="counters"></div><div id="errors"></div></section>
+</section>
 
 <p class="tiny" style="margin-top:18px">UTC internally; times shown in your local timezone. Live sections (workers, backlogs, commands) always reflect current state regardless of the selected window.</p>
 </main><script>
@@ -216,6 +233,29 @@ const pill=(v,label)=>v===null||v===undefined?'<span class="pill na">N/A</span>'
 const cell=v=>v===null||v===undefined?'<span class="na">N/A</span>':esc(v);
 let state={paused:false,users:[],errors:[],errOffset:0,sortUsers:{key:null,dir:1},expanded:new Set(),drawerUser:null,workersCache:[],wahaNotes:{},userNotes:'',judgeSnapshot:null,aiHistory:[],aiHistoryCursor:null,judgeEvaluationFilters:null,judgeEvaluationCursor:null};
 const $=id=>document.getElementById(id);
+
+// Four-section navigation. Panes are shown/hidden only — filters, sort state,
+// expanded rows and loaded data survive tab switches. Tab clicks never
+// rewrite the URL hash, so deep-link anchors are preserved; the hash is only
+// read (initial load + hashchange, which also covers browser back/forward).
+const TABS=[['tab-system-health','pane-system-health'],['tab-ai-quality','pane-ai-quality'],['tab-costs-performance','pane-costs-performance'],['tab-errors-incidents','pane-errors-incidents']];
+function activateTab(paneId){
+  for(const [tabId,pane] of TABS){
+    const active=pane===paneId;
+    $(pane).hidden=!active;
+    const btn=$(tabId);
+    btn.className='tab'+(active?' active':'');
+    btn.setAttribute('aria-selected',String(active));
+    btn.tabIndex=active?0:-1;
+  }
+}
+function syncTabsFromHash(){
+  const raw=(typeof location!=='undefined'&&location.hash||'').slice(1);
+  const el=raw?$(raw):null;
+  const pane=el&&el.closest?el.closest('[role="tabpanel"]'):null;
+  activateTab(pane?pane.id:TABS[0][1]);
+  if(el&&el.scrollIntoView)el.scrollIntoView({behavior:'smooth',block:'start'});
+}
 
 // Existing health classifications, relabeled for humans. Raw enum values stay
 // in tooltips — no new semantics are introduced on the client.
@@ -785,8 +825,8 @@ document.addEventListener('click',e=>{
   const issue=e.target.closest('.issue[data-user],.issue[data-worker],#pairing-issue');
   if(issue){
     if(issue.dataset.user){openDrawer(issue.dataset.user);return}
-    if(issue.dataset.worker){toggleWorker(issue.dataset.worker);$('workers').closest('.panel').scrollIntoView({behavior:'smooth',block:'start'});return}
-    if(issue.id==='pairing-issue'){$('view').value='attention';renderUsers({available:true,users:state.users,notes:''});$('users').closest('.panel').scrollIntoView({behavior:'smooth',block:'start'});return}
+    if(issue.dataset.worker){activateTab('pane-system-health');toggleWorker(issue.dataset.worker);$('workers').closest('.panel').scrollIntoView({behavior:'smooth',block:'start'});return}
+    if(issue.id==='pairing-issue'){activateTab('pane-system-health');$('view').value='attention';renderUsers({available:true,users:state.users,notes:''});$('users').closest('.panel').scrollIntoView({behavior:'smooth',block:'start'});return}
   }
   const ur=e.target.closest('#users tbody tr[data-uid]');
   if(ur){openDrawer(ur.dataset.uid);return}
@@ -794,6 +834,15 @@ document.addEventListener('click',e=>{
   if(wr&&!e.target.closest('details,summary,a')){toggleWorker(wr.dataset.wid);renderWorkersTable(state.workersCache||[],state.wahaNotes||{})}
 });
 $('drawer-close').onclick=closeDrawer;
+for(const [tabId,pane] of TABS)$(tabId).onclick=()=>activateTab(pane);
+document.addEventListener('keydown',e=>{
+  if(e.key!=='ArrowLeft'&&e.key!=='ArrowRight'&&e.key!=='Home'&&e.key!=='End')return;
+  const tab=e.target&&e.target.closest?e.target.closest('[role="tab"]'):null;if(!tab)return;
+  e.preventDefault();
+  let next=TABS.findIndex(([id])=>id===tab.id);
+  if(e.key==='ArrowLeft')next=(next+TABS.length-1)%TABS.length;else if(e.key==='ArrowRight')next=(next+1)%TABS.length;else if(e.key==='Home')next=0;else next=TABS.length-1;
+  activateTab(TABS[next][1]);const btn=$(TABS[next][0]);if(btn.focus)btn.focus();
+});
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeDrawer()});
 $('refresh').onclick=()=>{loadSnapshot();loadErrors(false);loadJudges();loadAIHistory()};
 $('judge-refresh').onclick=loadJudges;
@@ -812,7 +861,8 @@ $('view').onchange=()=>renderUsers({available:true,users:state.users,notes:''});
 $('pfilter').onchange=()=>renderUsers({available:true,users:state.users,notes:''});
 $('err-sub').onchange=()=>loadErrors(false);$('err-sev').onchange=()=>loadErrors(false);
 $('err-more').onclick=()=>loadErrors(true);
-loadSnapshot();loadErrors(false);loadJudges();loadAIHistory();
+globalThis.addEventListener&&globalThis.addEventListener('hashchange',syncTabsFromHash);
+loadSnapshot();loadErrors(false);loadJudges();loadAIHistory();syncTabsFromHash();
 setInterval(()=>{if(!state.paused){loadSnapshot();loadJudges();loadAIHistory()}},30000);
 setInterval(()=>{if(!state.paused){loadErrors(false)}},120000);
 </script></body></html>"""
