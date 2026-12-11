@@ -88,7 +88,11 @@ surfaces. For AI-cost metric semantics, see
   (eligible and excluded) using the same classification rules, so the
   exact matrix population is reconstructable from the frame — latest
   judgment per assessment, THEN eligibility, including supersession
-  by operationally excluded newer judgments. Reconciliation
+  by operationally excluded newer judgments
+  (`GuardReviewSamplingService.population_projection` exposes that
+  population for estimation; superseded judgments keep their frozen
+  selection and labels for audit but are never substituted for the
+  current unit). Reconciliation
   policy: historical semantic-null analyzer decisions (tri-state
   contract era; security identified by the persisted
   `diagnostics.semantic_uncertainty` flag — legacy rows only, the

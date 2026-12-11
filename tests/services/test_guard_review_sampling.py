@@ -121,12 +121,20 @@ def _candidate_row(
     }
 
 
-def test_representative_run_ids_are_distinct_and_stable() -> None:
+def test_policy_version_is_auditable_including_seed() -> None:
+    # The full policy identity: algorithm family, FF probability AND
+    # the selection seed — every input to the selection outcome.
     assert (
         GuardReviewSamplingPolicy(ff_rate=0.05).version
         != GuardReviewSamplingPolicy(ff_rate=0.10).version
     )
-    assert GuardReviewSamplingPolicy(ff_rate=0.05).version == "stratified-v1:ff=0.05"
+    assert (
+        GuardReviewSamplingPolicy(ff_rate=0.05).version
+        != GuardReviewSamplingPolicy(ff_rate=0.05, seed="other-seed").version
+    )
+    assert GuardReviewSamplingPolicy(ff_rate=0.05).version == (
+        "stratified-v1:ff=0.05:seed=echo-guard-review-sampling-v1"
+    )
 
 
 def test_policy_inclusion_probabilities_by_stratum() -> None:
@@ -190,7 +198,11 @@ def test_frame_decision_freezes_selection_for_eligible_rows_only() -> None:
     assert isinstance(eligible, GuardReviewFrameDecision)
     assert eligible.selected is True
     assert eligible.inclusion_probability == 1.0
-    assert eligible.sampling_policy_version == "stratified-v1:ff=1.0"
+    assert eligible.sampling_policy_version == (
+        "stratified-v1:ff=1.0:seed=echo-guard-review-sampling-v1"
+    )
+    # The decision timestamp is persisted with the frozen selection.
+    assert eligible.selection_decided_at is not None
     assert eligible.exclusion_reason is None
 
     excluded = service._frame_decision(
@@ -199,6 +211,7 @@ def test_frame_decision_freezes_selection_for_eligible_rows_only() -> None:
     assert excluded.selected is None
     assert excluded.inclusion_probability is None
     assert excluded.sampling_policy_version is None
+    assert excluded.selection_decided_at is None
     assert excluded.analyzer_decision is None
     assert excluded.exclusion_reason == "judgment_pending"
 

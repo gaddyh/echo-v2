@@ -194,7 +194,8 @@ async def _frame_rows(session_factory) -> list[dict[str, Any]]:
             text(
                 "SELECT id::text AS sample_id, evaluation_id::text, status, "
                 "exclusion_reason, inclusion_probability, "
-                "sampling_policy_version, analyzer_decision, judge_decision "
+                "sampling_policy_version, analyzer_decision, judge_decision, "
+                "selection_decided_at, evaluation_created_at, created_at "
                 "FROM guard_review_samples ORDER BY evaluation_created_at"
             )
         )
@@ -347,7 +348,10 @@ async def test_sweep_records_frame_with_frozen_selection(
     assert float(rows[tt]["inclusion_probability"]) == 1.0
     assert rows[ff]["status"] == "selected"
     assert float(rows[ff]["inclusion_probability"]) == 1.0
-    assert rows[tt]["sampling_policy_version"] == "stratified-v1:ff=1.0"
+    assert rows[tt]["sampling_policy_version"] == (
+        "stratified-v1:ff=1.0:seed=echo-guard-review-sampling-v1"
+    )
+    assert rows[tt]["selection_decided_at"] is not None
 
     # Re-sweep is a no-op: selection decisions are frozen, never
     # duplicated or re-decided.
@@ -386,7 +390,9 @@ async def test_sweep_applies_ff_rate_and_records_not_selected(
     # auditable denominator; any-true strata are always selected.
     assert rows[ff]["status"] == "not_selected"
     assert float(rows[ff]["inclusion_probability"]) == 0.0
-    assert rows[ff]["sampling_policy_version"] == "stratified-v1:ff=0.0"
+    assert rows[ff]["sampling_policy_version"] == (
+        "stratified-v1:ff=0.0:seed=echo-guard-review-sampling-v1"
+    )
     assert rows[tf]["status"] == "selected"
 
 
@@ -767,3 +773,286 @@ async def test_events_check_constraints_enforce_source_separation(
                 {"sample": sample["sample_id"], "reviewer": reviewer},
             )
         await session.rollback()
+
+
+async def test_population_projection_matches_matrix_and_supersession(
+    session_factory, clean_db
+) -> None:
+    """Targeted population-contract test (PR3 estimation semantics).
+
+    The matrix population is the LATEST judgment per assessment, THEN
+    eligibility. The frame records every judgment; the projection must
+    reproduce the matrix population exactly, with each unit carrying its
+    own frozen inclusion probability — and a superseded judgment's label
+    must NOT transfer to the current unit (no substitution bias).
+    """
+    child_id, connection_id = await _seed_user_and_connection(session_factory)
+    now = datetime.now(timezone.utc)
+    # Assessment A: eligible selected+labeled E1 superseded by eligible
+    # selected (unlabeled) E2 — E2 is the population unit.
+    assessment_a = str(uuid.uuid4())
+    e1 = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        assessment_id=assessment_a,
+        analyzer_decision=True,
+        judge_result=_judge_result("correct"),
+        created_at=now - timedelta(hours=3),
+    )
+    e2 = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        assessment_id=assessment_a,
+        analyzer_decision=True,
+        judge_result=_judge_result("correct"),
+        created_at=now - timedelta(hours=2),
+        judge_prompt_version="judge-v2",
+    )
+    # Assessment B: eligible older judgment superseded by a PENDING
+    # newer one — the latest judgment is excluded, so B is NOT in the
+    # population even though its older judgment is eligible.
+    assessment_b = str(uuid.uuid4())
+    b_e1 = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        assessment_id=assessment_b,
+        analyzer_decision=True,
+        judge_result=_judge_result("correct"),
+        created_at=now - timedelta(hours=4),
+    )
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        assessment_id=assessment_b,
+        analyzer_decision=True,
+        judge_result=None,
+        created_at=now - timedelta(hours=1),
+        status="pending",
+        judge_prompt_version="judge-v2",
+    )
+    # Assessment C: single false/false judgment — not selected at rate 0,
+    # but still a population unit (the estimator's denominator includes
+    # non-sampled eligible units).
+    assessment_c = str(uuid.uuid4())
+    c_eval = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        assessment_id=assessment_c,
+        analyzer_decision=False,
+        judge_result=_judge_result("incorrect", correction_decision=False),
+        created_at=now - timedelta(minutes=30),
+    )
+
+    reviewer = await _seed_reviewer(session_factory)
+    service = _sampling_service(session_factory, ff_rate=0.0)
+    assert await service.sweep() == 5
+    samples = {
+        row["evaluation_id"]: row["sample_id"]
+        for row in await _frame_rows(session_factory)
+    }
+    # Label the SUPERSEDED judgment E1 — it stays in the frame for audit
+    # but must not become the current unit's label.
+    await service.record_label(
+        sample_id=samples[e1], reviewer_user_id=reviewer, label="true"
+    )
+
+    judges = _judges_service(session_factory)
+    matrix = (await judges.agreement_matrix(period="24h"))["matrices"]["security"]
+    cells = {
+        (cell["analyzer_decision"], cell["judge_decision"]): cell
+        for cell in matrix["cells"]
+    }
+    # The matrix counts A once (via E2) and C once; B is excluded via its
+    # pending latest judgment; A's superseded E1 lands in no cell.
+    assert matrix["total"] == 2
+    assert cells[("true", "true")]["count"] == 1
+    assert cells[("false", "false")]["count"] == 1
+    assert {"reason": "judgment_pending", "count": 1} in matrix["excluded"]
+
+    projection = await service.population_projection(
+        guard_type="security", since=now - timedelta(hours=24)
+    )
+    by_assessment = {row["assessment_id"]: row for row in projection}
+    assert set(by_assessment) == {assessment_a, assessment_c}
+
+    unit_a = by_assessment[assessment_a]
+    assert unit_a["evaluation_id"] == e2
+    assert float(unit_a["inclusion_probability"]) == 1.0
+    assert unit_a["sampling_policy_version"] == (
+        "stratified-v1:ff=0.0:seed=echo-guard-review-sampling-v1"
+    )
+    assert unit_a["selection_decided_at"] is not None
+    # The superseded judgment's label is NOT transferred to the current
+    # unit — the unit remains unlabeled (non-response), no substitution.
+    assert unit_a["human_label"] is None
+
+    unit_c = by_assessment[assessment_c]
+    assert unit_c["evaluation_id"] == c_eval
+    assert unit_c["status"] == "not_selected"
+    assert float(unit_c["inclusion_probability"]) == 0.0
+
+    # The projection's strata reproduce the matrix cell counts exactly.
+    strata = sorted(
+        (row["analyzer_decision"], row["judge_decision"]) for row in projection
+    )
+    assert strata == [("false", "false"), ("true", "true")]
+
+    # The labeled superseded row stays in the frame (audit) but never in
+    # the projection, and a re-sweep leaves every decided row untouched.
+    frame = {row["evaluation_id"]: row for row in await _frame_rows(session_factory)}
+    assert frame[e1]["status"] == "reviewed"
+    decided_before = {key: row["selection_decided_at"] for key, row in frame.items()}
+    await service.sweep()
+    frame_after = {
+        row["evaluation_id"]: row for row in await _frame_rows(session_factory)
+    }
+    assert frame_after[e1]["status"] == "reviewed"
+    for key, decided_at in decided_before.items():
+        if decided_at is not None:
+            assert frame_after[key]["selection_decided_at"] == decided_at
+    assert e1 not in {row["evaluation_id"] for row in projection}
+    _ = b_e1
+
+
+async def test_selection_timestamps_distinct_from_evaluation_creation(
+    session_factory, clean_db
+) -> None:
+    """evaluation_created_at (population window, FIFO) is distinct from
+    selection_decided_at (when the sampling decision was persisted)."""
+    child_id, connection_id = await _seed_user_and_connection(session_factory)
+    evaluation_created = datetime.now(timezone.utc) - timedelta(hours=5)
+    evaluation = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        assessment_id=str(uuid.uuid4()),
+        analyzer_decision=True,
+        judge_result=_judge_result("correct"),
+        created_at=evaluation_created,
+    )
+    service = _sampling_service(session_factory, ff_rate=1.0)
+    assert await service.sweep() == 1
+    row = (await _frame_rows(session_factory))[0]
+
+    # The frame records the evaluation's creation time verbatim —
+    # that is what windows and FIFO order on.
+    assert row["evaluation_created_at"] == evaluation_created
+    # The decision was persisted ~5 hours later and is recorded
+    # separately; the two timestamps are never conflated.
+    assert row["selection_decided_at"] is not None
+    assert row["selection_decided_at"] > evaluation_created + timedelta(hours=4)
+    assert row["created_at"] >= row["selection_decided_at"] - timedelta(seconds=5)
+
+    # Population windows filter on evaluation_created_at — NOT on the
+    # decision or persistence timestamps: an old evaluation swept
+    # recently still belongs to the historical window.
+    recent = await service.population_projection(
+        guard_type="security", since=datetime.now(timezone.utc) - timedelta(hours=1)
+    )
+    assert recent == []
+    historical = await service.population_projection(
+        guard_type="security", since=datetime.now(timezone.utc) - timedelta(hours=6)
+    )
+    assert [row["evaluation_id"] for row in historical] == [evaluation]
+
+
+async def test_blind_review_workflow_end_to_end(session_factory, clean_db) -> None:
+    """Full flow: blind queue → blind detail (audited) → initial label →
+    reveal → re-open (audited) → correction → PostgreSQL persistence →
+    re-sweep immutability."""
+    child_id, connection_id = await _seed_user_and_connection(session_factory)
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        assessment_id=str(uuid.uuid4()),
+        analyzer_decision=True,
+        judge_result=_judge_result("correct"),
+        created_at=datetime.now(timezone.utc) - timedelta(hours=1),
+    )
+    reviewer = await _seed_reviewer(session_factory)
+    service = _sampling_service(session_factory, ff_rate=1.0)
+    assert await service.sweep() == 1
+    sample_id = (await _frame_rows(session_factory))[0]["sample_id"]
+
+    # Blind queue listing: pending items expose no decisions or labels.
+    queue = await service.queue(status="selected")
+    item = queue["items"][0]
+    assert item["sample_id"] == sample_id
+    assert "analyzer_decision" not in item
+    assert "judge_decision" not in item
+
+    # Blind detail: conversation only — the ENTIRE payload contains no
+    # decision, model, probability, or history field, and the access is
+    # audited as a sensitive-snapshot view.
+    blind = await service.sample_detail(sample_id=sample_id, reviewer_user_id=reviewer)
+    assert blind is not None
+    assert blind["status"] == "selected"
+    assert blind["serialized_input"]
+    blind_json = json.dumps(blind)
+    for forbidden in (
+        "analyzer_decision",
+        "judge_decision",
+        "analyzer_model",
+        "judge_model",
+        "inclusion_probability",
+        "sampling_policy_version",
+        "label_history",
+    ):
+        assert forbidden not in blind_json
+    assert await _count_events(session_factory, event_type="snapshot_viewed") == 1
+
+    # Initial label → the same response reveals the decisions, stratum,
+    # models, and the frozen selection metadata.
+    reveal = await service.record_label(
+        sample_id=sample_id, reviewer_user_id=reviewer, label="true"
+    )
+    assert reveal is not None
+    assert reveal["status"] == "reviewed"
+    assert reveal["analyzer_decision"] == "true"
+    assert reveal["judge_decision"] == "true"
+    assert reveal["selection_decided_at"] is not None
+    assert len(reveal["label_history"]) == 1
+    assert reveal["label_history"][0]["human_label"] == "true"
+
+    # Re-opening a reviewed sample reveals directly and is audited too.
+    reopened = await service.sample_detail(
+        sample_id=sample_id, reviewer_user_id=reviewer
+    )
+    assert reopened is not None
+    assert reopened["status"] == "reviewed"
+    assert reopened["human_label"] == "true"
+    assert reopened["serialized_input"]
+    assert await _count_events(session_factory, event_type="snapshot_viewed") == 2
+
+    # Correction: appends an event (prior label preserved in the audit
+    # trail), the latest valid label becomes the projection.
+    corrected = await service.record_label(
+        sample_id=sample_id, reviewer_user_id=reviewer, label="false"
+    )
+    assert corrected is not None
+    assert corrected["human_label"] == "false"
+    assert [event["human_label"] for event in corrected["label_history"]] == [
+        "false",
+        "true",
+    ]
+
+    # PostgreSQL persistence: two append-only events + the latest-label
+    # projection on the sample row.
+    assert await _count_events(session_factory, event_type="representative_review") == 2
+    row = (await _frame_rows(session_factory))[0]
+    assert row["status"] == "reviewed"
+    decided_before = row["selection_decided_at"]
+    label_before = row["analyzer_decision"], row["judge_decision"]
+
+    # A later sweep never rewrites a decided, labeled row.
+    await service.sweep()
+    row_after = (await _frame_rows(session_factory))[0]
+    assert row_after["status"] == "reviewed"
+    assert row_after["selection_decided_at"] == decided_before
+    assert (row_after["analyzer_decision"], row_after["judge_decision"]) == label_before

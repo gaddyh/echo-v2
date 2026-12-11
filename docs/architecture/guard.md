@@ -124,13 +124,44 @@ truth for labels and corrections; Ops Center is the review interface.
   judged evaluation — eligible AND excluded. Selection is deterministic
   (SHA-256 over a fixed seed and the stable evaluation identity),
   idempotent, retry-safe, and independent of human labels; selection
-  fields are frozen once set. The sweep reuses the agreement-matrix
-  classification rules (single-sourced CTE), records every judged
-  evaluation, and drains the backlog each run; matrix `sample_missing`
-  reports the unprocessed population (coverage is audited, never
-  assumed). The exact matrix population is reconstructable from the
-  frame: latest judgment per assessment, THEN eligibility — including
-  supersession by operationally excluded newer judgments.
+  fields are frozen once set (the frame upsert never rewrites decided
+  rows). The sweep reuses the agreement-matrix classification rules
+  (single-sourced CTE), records every judged evaluation, and drains the
+  backlog each run; matrix `sample_missing` reports the unprocessed
+  population (coverage is audited, never assumed).
+- **Population contract (PR3 estimation semantics)**: the target
+  population is the LATEST judgment per assessment, THEN eligibility —
+  exactly the agreement-matrix order of operations. The service exposes
+  it as `GuardReviewSamplingService.population_projection(guard_type,
+  since, until)`, which returns one unit per assessment (latest frame
+  row, eligible only) with its own frozen inclusion probability and
+  policy version, plus the current human label. Superseded rows (older
+  judgments for the same assessment, including labeled ones) are NOT
+  returned and their labels are NOT transferred to the current unit —
+  an assessment whose current unit is unlabeled is non-response, never
+  a substituted observation from a superseded evaluation. Superseded
+  labels stay in the frame for audit only. The projection's per-stratum
+  counts reproduce the displayed matrix population (verified by tests).
+  Residual caveat: the matrix ranks same-assessment judgments by
+  (created_at, updated_at, id) while the projection uses
+  (evaluation_created_at, id) — same-assessment evaluations are
+  enqueued at distinct times (one per judge prompt version,
+  conflict-guarded), so the orderings never diverge in practice; `id`
+  is the deterministic final tiebreak.
+- **Policy identity is auditable**: `sampling_policy_version` records
+  the full selection policy — algorithm family (`stratified-v1`:
+  SHA-256 first-8-bytes threshold over `seed:evaluation_id`, any-true
+  strata at 100%, FF at the policy rate), the FF probability, AND the
+  selection seed. Any change to the rate, seed, or algorithm must bump
+  the family prefix. Existing selections are immutable.
+- **Timestamp semantics**: `evaluation_created_at` is the judged
+  evaluation's creation — what population windows and the FIFO queue
+  order on. `selection_decided_at` is when the sampling decision was
+  persisted (NULL while the row is still excluded/undecided — e.g. a
+  pending judgment first observed as excluded). `created_at` is the
+  first frame-row persistence, which can predate the decision. The
+  sweep lag between evaluation completion and decision persistence is
+  visible and must never be conflated with the population window.
 - Labels: blind review in the Ops Center "Representative human review"
   panel (AI Quality tab) — the conversation renders first; analyzer and
   judge decisions, models, and the stratum stay hidden until the initial

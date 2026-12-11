@@ -77,8 +77,14 @@ _TRANSIENT_EXCLUSION_REASONS = (
 class GuardReviewSamplingPolicy:
     """Fixed stratified sampling policy: 100% for any-true strata, FF configurable.
 
-    ``version`` encodes the FF probability so inclusion-probability
-    changes are distinguishable per recorded row.
+    ``version`` is the full auditable policy identity — algorithm family
+    (``stratified-v1``: SHA-256 first-8-bytes threshold selection over
+    ``seed:evaluation_id``, any-true strata at 100%, FF at the policy
+    rate), the FF probability, AND the selection seed. Any change to the
+    rate, seed, or selection algorithm must bump the family prefix so
+    recorded rows remain attributable to the exact policy that decided
+    them. Existing selections are immutable: the frame upsert never
+    rewrites decided rows (``WHERE inclusion_probability IS NULL``).
     """
 
     ff_rate: float
@@ -90,7 +96,7 @@ class GuardReviewSamplingPolicy:
 
     @property
     def version(self) -> str:
-        return f"stratified-v1:ff={self.ff_rate}"
+        return f"stratified-v1:ff={self.ff_rate}:seed={self.seed}"
 
     def inclusion_probability(
         self, *, analyzer_decision: str, judge_decision: str
@@ -127,6 +133,10 @@ class GuardReviewFrameDecision:
     selected: bool | None
     inclusion_probability: float | None
     sampling_policy_version: str | None
+    # When the selection decision was persisted (None while the row is
+    # still excluded/undecided). Distinct from evaluation_created_at —
+    # see GuardReviewSampleRow.selection_decided_at.
+    selection_decided_at: datetime | None
 
 
 class GuardReviewSamplingService:
@@ -249,6 +259,7 @@ class GuardReviewSamplingService:
                 selected=None,
                 inclusion_probability=None,
                 sampling_policy_version=None,
+                selection_decided_at=None,
             )
         analyzer_decision = row["reconciled_analyzer_decision"]
         judge_decision = row["judge_decision"]
@@ -274,6 +285,7 @@ class GuardReviewSamplingService:
             selected=selected,
             inclusion_probability=probability,
             sampling_policy_version=self._policy.version,
+            selection_decided_at=datetime.now(timezone.utc),
         )
 
     async def _record_frame(self, decisions: list[GuardReviewFrameDecision]) -> None:
@@ -300,6 +312,7 @@ class GuardReviewSamplingService:
                 ),
                 "exclusion_reason": decision.exclusion_reason,
                 "evaluation_created_at": decision.evaluation_created_at,
+                "selection_decided_at": decision.selection_decided_at,
                 "updated_at": datetime.now(timezone.utc),
             }
             for decision in decisions
@@ -329,6 +342,9 @@ class GuardReviewSamplingService:
                         ),
                         "status": statement.excluded.status,
                         "exclusion_reason": statement.excluded.exclusion_reason,
+                        "selection_decided_at": (
+                            statement.excluded.selection_decided_at
+                        ),
                         "updated_at": statement.excluded.updated_at,
                     },
                     # Selection decisions and labels are frozen once set:
@@ -364,6 +380,89 @@ class GuardReviewSamplingService:
             )
             await session.commit()
             return updated.rowcount or 0
+
+    # --- population projection (PR3 estimation contract) ----------------------
+
+    async def population_projection(
+        self,
+        *,
+        guard_type: str,
+        since: datetime,
+        until: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Target population for estimation: latest judgment per assessment, THEN eligibility.
+
+        This is the executable population contract for the future
+        estimator (PR3). It mirrors the agreement-matrix semantics
+        exactly, computed from the persistent frame:
+
+        - Units are judged evaluations; for each assessment the LATEST
+          frame row (by ``evaluation_created_at DESC, id DESC``) is the
+          population unit — an assessment whose latest judgment is
+          operationally excluded is NOT in the population, even when an
+          older eligible judgment exists (the matrix's order of
+          operations, preserved).
+        - Each returned unit carries its own frozen
+          ``inclusion_probability`` and ``sampling_policy_version``
+          (decided once, never rewritten), plus the current human label.
+        - Superseded rows (older judgments for the same assessment,
+          including labeled ones) are NOT returned and their labels are
+          NOT transferred to the current unit: an assessment whose
+          current unit is unlabeled is non-response, not a substituted
+          observation from a superseded evaluation. Superseded labels
+          stay in the frame for audit only.
+        - Window filters use ``evaluation_created_at`` (the judged
+          evaluation's creation — the same field the matrix windows on),
+          NOT the frame-row persistence timestamps. For windows within
+          the evaluation retention period this equals the displayed
+          matrix population; beyond retention the projection is a
+          documented superset (the matrix can no longer display rows
+          its source table has deleted).
+        - Residual caveat: the matrix ranks same-assessment judgments by
+          (created_at, updated_at, id); the projection uses
+          (evaluation_created_at, id). Same-assessment evaluations are
+          enqueued at distinct times (one per judge prompt version,
+          conflict-guarded), so the ordering never diverges in
+          practice; ``id`` is the deterministic final tiebreak.
+        """
+        async with self._session_factory() as session:
+            result = await session.execute(
+                text(
+                    """
+                    SELECT sample_id, evaluation_id, assessment_id, guard_type,
+                           analyzer_decision, judge_decision,
+                           inclusion_probability, sampling_policy_version,
+                           status, human_label, exclusion_reason,
+                           evaluation_created_at, selection_decided_at,
+                           created_at
+                    FROM (
+                        SELECT s.id::text AS sample_id,
+                               s.evaluation_id::text AS evaluation_id,
+                               s.assessment_id::text AS assessment_id,
+                               s.guard_type, s.analyzer_decision,
+                               s.judge_decision, s.inclusion_probability,
+                               s.sampling_policy_version, s.status,
+                               s.human_label, s.exclusion_reason,
+                               s.evaluation_created_at,
+                               s.selection_decided_at, s.created_at,
+                               row_number() OVER (
+                                   PARTITION BY s.assessment_id
+                                   ORDER BY s.evaluation_created_at DESC,
+                                            s.id DESC
+                               ) AS rn
+                        FROM guard_review_samples AS s
+                        WHERE s.guard_type = :guard_type
+                          AND s.evaluation_created_at >= :since
+                          AND (CAST(:until AS timestamptz) IS NULL
+                               OR s.evaluation_created_at < :until)
+                    ) AS ranked
+                    WHERE ranked.rn = 1 AND ranked.status <> 'excluded'
+                    ORDER BY ranked.evaluation_created_at, ranked.sample_id
+                    """
+                ),
+                {"guard_type": guard_type, "since": since, "until": until},
+            )
+            return [dict(row) for row in result.mappings().all()]
 
     # --- review queue -------------------------------------------------------
 
@@ -522,6 +621,15 @@ class GuardReviewSamplingService:
                 )
             ).scalar_one_or_none()
             if row.status == "reviewed":
+                if evaluation is not None:
+                    session.add(
+                        GuardJudgeReviewEventRow(
+                            evaluation_id=row.evaluation_id,
+                            sample_id=row.id,
+                            reviewer_user_id=reviewer_user_id,
+                            event_type="snapshot_viewed",
+                        )
+                    )
                 history = await self._label_history(session, str(row.id))
                 await session.commit()
                 return self._revealed_payload(row, evaluation, history)
@@ -604,6 +712,7 @@ class GuardReviewSamplingService:
             row.reviewer_user_id = reviewer_user_id
             row.reviewed_at = now
             row.status = "reviewed"
+            row.updated_at = now
             history = await self._label_history(session, str(row.id))
             await session.commit()
             return self._revealed_payload(row, evaluation, history)
@@ -641,6 +750,11 @@ class GuardReviewSamplingService:
             "guard_type": row.guard_type,
             "status": row.status,
             "evaluation_created_at": row.evaluation_created_at.isoformat(),
+            "selection_decided_at": (
+                row.selection_decided_at.isoformat()
+                if row.selection_decided_at
+                else None
+            ),
             "analyzer_decision": row.analyzer_decision,
             "judge_decision": row.judge_decision,
             "analyzer_model": row.analyzer_model,

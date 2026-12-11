@@ -55,6 +55,11 @@ def upgrade() -> None:
         ),
         sa.Column("evaluation_created_at", sa.TIMESTAMP(timezone=True), nullable=False),
         sa.Column(
+            "selection_decided_at",
+            sa.TIMESTAMP(timezone=True),
+            nullable=True,
+        ),
+        sa.Column(
             "created_at",
             sa.TIMESTAMP(timezone=True),
             server_default=sa.func.now(),
@@ -102,13 +107,15 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "status <> 'excluded' OR (inclusion_probability IS NULL "
-            "AND sampling_policy_version IS NULL AND human_label IS NULL)",
+            "AND sampling_policy_version IS NULL AND human_label IS NULL "
+            "AND selection_decided_at IS NULL)",
             name="guard_review_samples_excluded_no_selection_check",
         ),
         sa.CheckConstraint(
             "status = 'excluded' OR (inclusion_probability IS NOT NULL "
             "AND sampling_policy_version IS NOT NULL "
-            "AND analyzer_decision IS NOT NULL AND judge_decision IS NOT NULL)",
+            "AND analyzer_decision IS NOT NULL AND judge_decision IS NOT NULL "
+            "AND selection_decided_at IS NOT NULL)",
             name="guard_review_samples_eligible_selection_check",
         ),
         sa.CheckConstraint(

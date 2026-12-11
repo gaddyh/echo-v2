@@ -1411,6 +1411,14 @@ class GuardReviewSampleRow(Base):
     evaluation_created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False
     )
+    # When the sampling DECISION was persisted — distinct from
+    # evaluation_created_at (the judged evaluation's creation, which
+    # drives population windows and FIFO) and from created_at (the first
+    # frame-row persistence, which can predate the decision when a
+    # pending judgment is first observed as excluded).
+    selection_decided_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
@@ -1451,13 +1459,15 @@ class GuardReviewSampleRow(Base):
         ),
         CheckConstraint(
             "status <> 'excluded' OR (inclusion_probability IS NULL "
-            "AND sampling_policy_version IS NULL AND human_label IS NULL)",
+            "AND sampling_policy_version IS NULL AND human_label IS NULL "
+            "AND selection_decided_at IS NULL)",
             name="guard_review_samples_excluded_no_selection_check",
         ),
         CheckConstraint(
             "status = 'excluded' OR (inclusion_probability IS NOT NULL "
             "AND sampling_policy_version IS NOT NULL "
-            "AND analyzer_decision IS NOT NULL AND judge_decision IS NOT NULL)",
+            "AND analyzer_decision IS NOT NULL AND judge_decision IS NOT NULL "
+            "AND selection_decided_at IS NOT NULL)",
             name="guard_review_samples_eligible_selection_check",
         ),
         CheckConstraint(
