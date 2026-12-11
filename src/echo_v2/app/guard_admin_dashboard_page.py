@@ -204,6 +204,10 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 <div class="toolbar"><label class="tiny" for="judge-period">Time range</label><select id="judge-period"><option value="today">Today (UTC)</option><option value="24h" selected>Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option></select><label class="tiny" for="judge-guard-filter">Guard</label><select id="judge-guard-filter"><option value="">Both guards</option><option value="security">Security</option><option value="exposure">Exposure</option></select><label class="tiny" for="judge-verdict-filter">Verdict</label><select id="judge-verdict-filter"><option value="">Incorrect and uncertain</option><option value="incorrect">Incorrect</option><option value="uncertain">Uncertain</option></select><label class="tiny" for="judge-category-filter">Failure category</label><select id="judge-category-filter"><option value="">All categories</option></select><button id="judge-refresh">Refresh judges</button></div>
 <div id="judge-budget" class="grid"></div><div class="row"><div><h3>Security Judge</h3><div id="judge-security"></div></div><div><h3>Exposure Judge</h3><div id="judge-exposure"></div></div></div>
 <h3 style="margin-top:14px">Analyzer–Judge Agreement</h3><p class="muted">Persisted analyzer decisions by judge-proposed decisions under the binary analyzer contract (2×2). Historical semantic-null analyzer decisions from the tri-state contract era are counted as false at the reporting layer only — persisted records are unchanged. Operational nulls, missing judgments, execution failures, uncertain judge verdicts without an explicit decision, and nulls that cannot be reliably classified are never counted as false; they are excluded and reported with counts and reasons under each matrix. This is analyzer–judge agreement, not ground-truth accuracy. Select any cell to inspect examples.</p><div id="judge-agreement"></div><h3 style="margin-top:14px">Verdict trends by day and version</h3><div id="judge-verdict-trends"></div><h3 style="margin-top:14px">Recent disagreements</h3><div id="judge-disagreements"></div><h3 style="margin-top:14px">Waiting For Me Judge</h3><div id="wfm-judge-status"></div><section id="judge-evaluation-browser" class="panel" hidden><div class="panel-head"><h3 id="judge-evaluation-title">Filtered evaluations</h3><button type="button" class="btn" id="judge-evaluation-close">Close</button></div><div id="judge-evaluation-list"></div><button type="button" class="more" id="judge-evaluation-more" hidden>Load more</button></section><section id="judge-investigation" class="panel" hidden><div id="judge-investigation-body"></div></section></section>
+
+<section class="panel" id="review-sampling"><h2>Representative human review · stratified sampling</h2><p class="muted">A fixed stratified sample of the four analyzer–judge agreement strata (any-true strata at 100%, false/false at the configured policy rate) for statistically valid production quality estimation. Reviews are blind: the conversation is shown first and analyzer/judge decisions, models, and the stratum stay hidden until the initial human label is submitted. Labels and corrections are audited in guard_judge_review_events; the sampling frame (guard_review_samples) preserves inclusion probabilities and non-selected denominators. Expired samples keep their selection — expiration is a review outcome, not a reversal. Ad hoc validation elsewhere never enters this dataset.</p>
+<div class="toolbar"><label class="tiny" for="review-status-filter">Status</label><select id="review-status-filter"><option value="">All statuses</option><option value="selected">Selected · unreviewed</option><option value="reviewed">Reviewed</option><option value="expired">Expired</option><option value="not_selected">Not selected</option><option value="excluded">Excluded</option></select><label class="tiny" for="review-guard-filter">Guard</label><select id="review-guard-filter"><option value="">Both guards</option><option value="security">Security</option><option value="exposure">Exposure</option></select><button id="review-refresh">Refresh samples</button></div>
+<div id="review-sample-stats" class="grid"></div><div id="review-sample-list"></div><button type="button" class="more" id="review-sample-more" hidden>Load more</button><section id="review-sample-detail" class="panel" hidden><div id="review-sample-detail-body"></div></section></section>
 </section>
 <section class="tab-pane" id="pane-costs-performance" role="tabpanel" aria-labelledby="tab-costs-performance" hidden>
 <section class="panel" id="ai-center"><h2>AI Intelligence Center</h2><p class="muted">Production AI telemetry from persisted assessments, provider usage, pipeline events, and local judge records. No conversation content is loaded here.</p><div id="ai-center-kpis" class="grid"></div><div class="row"><div><h3>Daily estimated cost</h3><div id="ai-cost-trend" class="chart"></div></div><div><h3>Component cost mix</h3><div id="ai-component-mix"></div></div></div><p class="tiny" id="ai-center-notes"></p></section>
@@ -287,6 +291,7 @@ async function loadJudges(){
   state.judgeSnapshot=await r.json();
   renderJudges(state.judgeSnapshot);
   await loadJudgeAgreement();
+  await loadReviewSamples();
   const analysis=document.querySelector('#ai-analyzers #guard');
   if(analysis)renderGuard(state.guardSnapshot||{},state.aiRuntimeConfig||{},state.notificationsSnapshot||{});
 }
@@ -306,10 +311,13 @@ function renderJudgeAgreement(data){
       const cell=counts.get(analyzer+'|'+judge)||{count:0,percent:null};
       const percent=cell.percent===null||cell.percent===undefined?'—':Number(cell.percent).toFixed(1)+'%';
       const agreement=analyzer===judge;
-      return `<td><button type="button" class="agreement-cell ${agreement?'agreement':'disagreement'}" data-agreement-cell data-guard-type="${guard}" data-analyzer-decision="${analyzer}" data-judge-decision="${judge}" aria-label="${esc(guard)}: analyzer ${analyzer}, judge ${judge}, ${num(cell.count)} evaluations, ${percent}"><strong>${num(cell.count)}</strong><span>${percent}</span></button></td>`;
+      const sampled=cell.sample_selected===undefined?null:num(cell.sample_selected);
+      const reviewed=cell.sample_reviewed===undefined?null:num(cell.sample_reviewed);
+      const sampleLine=sampled===null?'':`<span>sample: ${sampled} selected · ${reviewed} reviewed</span>`;
+      return `<td><button type="button" class="agreement-cell ${agreement?'agreement':'disagreement'}" data-agreement-cell data-guard-type="${guard}" data-analyzer-decision="${analyzer}" data-judge-decision="${judge}" aria-label="${esc(guard)}: analyzer ${analyzer}, judge ${judge}, ${num(cell.count)} evaluations, ${percent}"><strong>${num(cell.count)}</strong><span>${percent}</span>${sampleLine}</button></td>`;
     }).join('')}</tr>`).join('');
     const excluded=(matrix.excluded||[]).map(entry=>`${num(entry.count)} ${entry.reason}`).join(', ')||'none';
-    return `<div class="agreement-matrix"><h3>${guard==='security'?'Security':'Exposure'} · ${num(matrix.total)} paired binary evaluations · population: ${num(matrix.population)} latest judge evaluations</h3><p class="tiny">Historical semantic-null decisions counted as false (reporting layer only): ${num(matrix.reconciled_semantic_null||0)}</p><p class="tiny">Excluded, never counted as false: ${excluded}</p><table><thead><tr><th scope="col">Analyzer ↓ / Judge →</th>${decisions.map(value=>`<th scope="col">${value}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
+    return `<div class="agreement-matrix"><h3>${guard==='security'?'Security':'Exposure'} · ${num(matrix.total)} paired binary evaluations · population: ${num(matrix.population)} latest judge evaluations</h3><p class="tiny">Historical semantic-null decisions counted as false (reporting layer only): ${num(matrix.reconciled_semantic_null||0)}</p><p class="tiny">Excluded, never counted as false: ${excluded}</p><p class="tiny">Sampling coverage: ${num(matrix.sample_missing)} population evaluations not yet processed by the sampling sweep${matrix.sample_missing?' — selected/reviewed counts below are incomplete':''}</p><table><thead><tr><th scope="col">Analyzer ↓ / Judge →</th>${decisions.map(value=>`<th scope="col">${value}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
   }).join('')}</div>`;
 }
 
@@ -367,6 +375,77 @@ async function submitHumanJudgeReview(evaluationId,verdict){
   if(!response.ok){$('judge-human-review-status').textContent=response.status===404?'Snapshot unavailable for review.':'Review could not be saved.';return}
   await openJudgeInvestigation(evaluationId);
   $('judge-human-review-status').textContent='Human review saved separately from the model verdict.';
+}
+async function loadReviewSamples(append=false){
+  if(!append){state.reviewSampleCursor=null;closeReviewSample()}
+  const q=new URLSearchParams({limit:50});
+  const status=$('review-status-filter').value,guard=$('review-guard-filter').value;
+  if(status)q.set('status',status);if(guard)q.set('guard_type',guard);
+  if(append&&state.reviewSampleCursor){q.set('before_created_at',state.reviewSampleCursor.created_at);q.set('before_id',state.reviewSampleCursor.id)}
+  const response=await fetch('/api/debug/guard/admin/review-samples?'+q);
+  if(!response.ok){$('review-sample-list').innerHTML=unavailable('representative review samples');$('review-sample-more').hidden=true;return}
+  const data=await response.json();
+  state.reviewSamples=append?(state.reviewSamples||[]).concat(data.items||[]):(data.items||[]);
+  state.reviewSampleCursor=data.next_cursor;
+  renderReviewSamples(data);
+}
+function renderReviewSamples(data){
+  const stats=data.stats||{};
+  const stat=(label,value,sub)=>`<div class="kpi"><span class="klabel">${esc(label)}</span><strong>${num(value)}</strong><span class="ksub">${esc(sub||'')}</span></div>`;
+  $('review-sample-stats').innerHTML=[
+    stat('Selected · total',stats.selected_total,'expiration is a review outcome, not a reversal'),
+    stat('Selected · unreviewed',stats.selected_pending,'pending blind reviews'),
+    stat('Reviewed',stats.reviewed,`true ${num(stats.reviewed_true)} · false ${num(stats.reviewed_false)} · insufficient ${num(stats.reviewed_insufficient_information)}`),
+    stat('Expired',stats.expired,'evaluation deleted under retention before review'),
+    stat('Not selected',stats.not_selected,'eligible, outside the sample — denominator'),
+    stat('Excluded',stats.excluded,'operationally excluded judgments (frame metadata)')
+  ].join('');
+  const rows=state.reviewSamples||[];
+  $('review-sample-list').innerHTML=rows.length?table(['Evaluation created','Guard','Status','Analyzer / judge decision','Human label','Reviewed at'],rows.map(x=>{
+    const decisions=x.status==='selected'?'<span class="tiny">hidden until labeled</span>':`${esc(x.analyzer_decision??'—')} / ${esc(x.judge_decision??'—')}`;
+    const label=x.status==='selected'?'—':(x.human_label?esc(x.human_label):'—');
+    const reviewed=x.status==='selected'?'—':(x.reviewed_at?fmt(x.reviewed_at):'—');
+    return `<tr class="clickable" data-review-sample-id="${esc(x.sample_id)}"><td>${fmt(x.evaluation_created_at)}</td><td>${esc(x.guard_type)}</td><td>${pill(x.status)}</td><td>${decisions}</td><td>${label}</td><td>${reviewed}</td></tr>`;
+  }),{tall:true}):'<p class="empty">No representative review samples match these filters. Sampling runs only when GUARD_REVIEW_SAMPLING_ENABLED is on.</p>';
+  $('review-sample-more').hidden=!state.reviewSampleCursor;
+}
+function closeReviewSample(){
+  $('review-sample-detail').hidden=true;$('review-sample-detail-body').innerHTML='';
+}
+async function openReviewSample(sampleId){
+  const panel=$('review-sample-detail');panel.hidden=false;
+  $('review-sample-detail-body').innerHTML='<p class="empty">Loading sample…</p>';
+  const response=await fetch('/api/debug/guard/admin/review-samples/'+encodeURIComponent(sampleId));
+  if(response.status===404){$('review-sample-detail-body').innerHTML='<p class="empty">Sample unavailable for review.</p>';return}
+  if(!response.ok){$('review-sample-detail-body').innerHTML=unavailable('representative review sample');return}
+  renderReviewSampleDetail(await response.json());
+  panel.scrollIntoView({behavior:'smooth',block:'start'});
+}
+function reviewConversation(d){
+  let input={};try{input=JSON.parse(d.serialized_input)}catch{}
+  const messages=Array.isArray(input.messages)?input.messages:[];
+  return messages.length?messages.map(m=>`<div class="judge-message"><b>Context · ${esc(m.id||'No message ID')}</b><div>${esc(m.sender||'Unknown sender')}${m.timestamp?` · ${esc(m.timestamp)}`:''}</div><div>${esc(m.text??JSON.stringify(m))}</div>${m.enrichment_status?`<div class="tiny">Media status: ${esc(m.enrichment_status)}</div>`:''}</div>`).join(''):'<p class="empty">No message array in the persisted snapshot.</p>';
+}
+function renderReviewSampleDetail(d){
+  const question=d.guard_type==='security'?'Should the parent know about this conversation?':'Was there significant exposure in this conversation?';
+  if(d.status==='expired'){
+    $('review-sample-detail-body').innerHTML=`<div class="panel-head"><div><h3>Representative review · expired</h3><p class="muted">The evaluation snapshot expired or was deleted under the retention policy before review. The selection itself is preserved — expiration is a review outcome, not a reversal.</p></div><button type="button" data-close-review-sample>Close</button></div>`;
+    return;
+  }
+  if(d.status==='selected'){
+    $('review-sample-detail-body').innerHTML=`<div class="panel-head"><div><h3>Blind representative review</h3><p class="muted">${esc(question)} Analyzer and judge decisions, models, and the stratum stay hidden until the initial label is submitted.</p></div><button type="button" data-close-review-sample>Close</button></div><h4>Conversation (evaluation created ${esc(fmt(d.evaluation_created_at))})</h4><p class="tiny">Rendered only from the stored serialized input; this access is audited.</p>${reviewConversation(d)}<h4>Human label</h4><div class="judge-actions" id="review-label-controls">${[['true','True'],['false','False'],['insufficient_information','Insufficient information']].map(([value,label])=>`<button type="button" data-review-label="${value}" data-review-sample-id="${esc(d.sample_id)}">${label}</button>`).join('')}</div><div id="review-label-status"></div>`;
+    return;
+  }
+  const history=(d.label_history||[]);
+  $('review-sample-detail-body').innerHTML=`<div class="panel-head"><div><h3>Representative review · labeled</h3><p class="muted">Decisions revealed after the initial label. PostgreSQL remains authoritative for corrected labels; the latest label is used for estimation.</p></div><button type="button" data-close-review-sample>Close</button></div><div class="judge-compare"><div class="judge-diff"><b>Analyzer decision</b><div>${esc(d.analyzer_decision??'N/A')}</div></div><div class="judge-diff"><b>Judge decision</b><div>${esc(d.judge_decision??'N/A')}</div></div><div class="judge-diff"><b>Inclusion probability</b><div>${d.inclusion_probability===null||d.inclusion_probability===undefined?'—':d.inclusion_probability} (${esc(d.sampling_policy_version||'N/A')})</div></div></div><div class="judge-compare"><div class="judge-diff"><b>Current human label</b><div>${esc(d.human_label??'N/A')}</div></div><div class="judge-diff"><b>Models</b><div class="mono">${esc(d.analyzer_model||'N/A')} / ${esc(d.judge_model||'N/A')}</div></div><div class="judge-diff"><b>Sampling policy</b><div>${esc(d.sampling_policy_version||'N/A')}</div></div></div>${history.length?table(['Reviewed at','Reviewer ID','Label'],history.map(r=>`<tr><td>${fmt(r.reviewed_at)}</td><td class="mono">${esc(r.reviewer_user_id)}</td><td>${esc(r.human_label)}</td></tr>`)):'<p class="tiny">No label history.</p>'}<h4>Conversation (evaluation created ${esc(fmt(d.evaluation_created_at))})</h4>${d.serialized_input?reviewConversation(d):'<p class="empty">Evaluation snapshot expired; the conversation is no longer available.</p>'}<h4>Correct label</h4><div class="judge-actions">${[['true','True'],['false','False'],['insufficient_information','Insufficient information']].map(([value,label])=>`<button type="button" data-review-label="${value}" data-review-sample-id="${esc(d.sample_id)}">${label}</button>`).join('')}</div><div id="review-label-status"></div><p class="tiny">Full investigation: <button type="button" class="btn" data-open-evaluation="${esc(d.evaluation_id)}">open judge investigation</button></p>`;
+}
+async function submitReviewLabel(sampleId,label){
+  const status=$('review-label-status');if(status)status.textContent='';
+  const response=await fetch('/api/debug/guard/admin/review-samples/'+encodeURIComponent(sampleId)+'/label',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label})});
+  if(!response.ok){if(status)status.textContent=response.status===404?'Sample unavailable for review.':'Label could not be saved.';return}
+  renderReviewSampleDetail(await response.json());
+  await loadReviewSamples();
+  if(status)status.textContent='Label saved. Corrections append to the audit trail; the latest label is used for estimation.';
 }
 async function loadAIHistory(append=false){
   const q=new URLSearchParams({period:$('period').value,limit:50});
@@ -818,6 +897,14 @@ document.addEventListener('click',e=>{
   if(evaluation){openJudgeInvestigation(evaluation.dataset.judgeEvaluationId);return}
   const humanVerdict=e.target.closest('[data-human-verdict]');
   if(humanVerdict){submitHumanJudgeReview(humanVerdict.dataset.evaluationId,humanVerdict.dataset.humanVerdict);return}
+  const reviewLabel=e.target.closest('[data-review-label]');
+  if(reviewLabel){submitReviewLabel(reviewLabel.dataset.reviewSampleId,reviewLabel.dataset.reviewLabel);return}
+  const closeReview=e.target.closest('[data-close-review-sample]');
+  if(closeReview){closeReviewSample();return}
+  const openEvaluation=e.target.closest('[data-open-evaluation]');
+  if(openEvaluation){$('judge-evaluation-browser').hidden=false;openJudgeInvestigation(openEvaluation.dataset.openEvaluation);return}
+  const reviewRow=e.target.closest('[data-review-sample-id]:not([data-review-label])');
+  if(reviewRow&&!e.target.closest('button')){openReviewSample(reviewRow.dataset.reviewSampleId);return}
   const copy=e.target.closest('[data-copy-target]');
   if(copy){const source=$(copy.dataset.copyTarget);if(source&&navigator.clipboard)navigator.clipboard.writeText(source.textContent).then(()=>{copy.textContent='Copied'}).catch(()=>{copy.textContent='Copy unavailable'});return}
   const th=e.target.closest('#users th[data-k]');
@@ -846,6 +933,10 @@ document.addEventListener('keydown',e=>{
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeDrawer()});
 $('refresh').onclick=()=>{loadSnapshot();loadErrors(false);loadJudges();loadAIHistory()};
 $('judge-refresh').onclick=loadJudges;
+$('review-refresh').onclick=()=>loadReviewSamples();
+$('review-status-filter').onchange=()=>loadReviewSamples();
+$('review-guard-filter').onchange=()=>loadReviewSamples();
+$('review-sample-more').onclick=()=>loadReviewSamples(true);
 $('ai-history-refresh').onclick=()=>loadAIHistory(false);
 $('ai-history-more').onclick=()=>loadAIHistory(true);
 for(const id of ['ai-history-component','ai-history-provider','ai-history-model','ai-history-status'])$(id).onchange=()=>loadAIHistory(false);

@@ -229,11 +229,20 @@ overwrites `human_reviewed`; skips `real_pseudonymized` unless
 
 ```bash
 .venv/bin/python scripts/export_guard_feedback_candidates.py [--queue-id <id>] [--output <path>] [--limit N]
+.venv/bin/python scripts/export_guard_feedback_candidates.py --representative [--output <path>]
 ```
 Exports completed parent-feedback annotations as canonical-schema
 candidate proposals. Dry-run default (prints); `--output` writes a
 local file. RO remote. Env: `LANGSMITH_API_KEY`,
 `GUARD_PARENT_FEEDBACK_ANNOTATION_QUEUE_ID`.
+
+`--representative` exports stratified representative review samples
+directly from PostgreSQL (`DATABASE_URL`; labels from
+`guard_review_samples`, conversations from `guard_judge_evaluations`
+byte-exact snapshots) — no LangSmith queue involved; label corrections
+are picked up automatically on re-export. Prints reviewed samples that
+are no longer exportable because their conversation expired under
+`GUARD_JUDGE_RETENTION_DAYS` (retention is never extended).
 
 ```bash
 .venv/bin/python scripts/remove_guard_feedback_review_run.py --run-id <id> [--queue-id <id>]

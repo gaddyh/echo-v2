@@ -18,6 +18,7 @@ from echo_v2.services.guard_judges_service import (
     GUARD_JUDGE_PERIODS,
     GuardJudgesService,
 )
+from echo_v2.services.guard_review_sampling import GuardReviewSamplingService
 from echo_v2.services.guard_simple_telemetry_service import GuardSimpleTelemetryService
 from echo_v2.services.ops_center_service import (
     DEFAULT_PERIOD,
@@ -38,6 +39,10 @@ class GuardJudgeHumanReviewRequest(BaseModel):
         "both_incorrect",
         "insufficient_information",
     ]
+
+
+class GuardReviewSampleLabelRequest(BaseModel):
+    label: Literal["true", "false", "insufficient_information"]
 
 
 def _headers() -> dict[str, str]:
@@ -61,6 +66,7 @@ def build_guard_operations_router(
     ops_health_rules: OpsHealthRules | None = None,
     ops_error_view: OpsErrorView | None = None,
     guard_judges_service: GuardJudgesService | None = None,
+    guard_review_sampling: GuardReviewSamplingService | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -267,6 +273,76 @@ def build_guard_operations_router(
             content={"saved": True, "human_verdict": body.verdict},
             headers=_headers(),
         )
+
+    @router.get("/api/debug/guard/admin/review-samples")
+    async def admin_review_samples(
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+        status: str | None = Query(default=None),
+        guard_type: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=100),
+        before_created_at: datetime | None = None,
+        before_id: UUID | None = None,
+    ) -> JSONResponse:
+        await _require_admin(wls)
+        if guard_review_sampling is None:
+            raise HTTPException(status_code=503, detail="review sampling unavailable")
+        if status not in (
+            None,
+            "selected",
+            "not_selected",
+            "reviewed",
+            "expired",
+            "excluded",
+        ):
+            raise HTTPException(status_code=422, detail="invalid sample status")
+        if guard_type not in (None, "security", "exposure"):
+            raise HTTPException(status_code=422, detail="invalid guard type")
+        if (before_created_at is None) != (before_id is None):
+            raise HTTPException(status_code=422, detail="invalid sample cursor")
+        result = await guard_review_sampling.queue(
+            status=status,
+            guard_type=guard_type,
+            limit=limit,
+            before_created_at=before_created_at,
+            before_id=str(before_id) if before_id is not None else None,
+        )
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
+
+    @router.get("/api/debug/guard/admin/review-samples/{sample_id}")
+    async def admin_review_sample(
+        sample_id: UUID,
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+    ) -> JSONResponse:
+        reviewer_user_id = await _require_admin(wls)
+        if guard_review_sampling is None:
+            raise HTTPException(status_code=503, detail="review sampling unavailable")
+        result = await guard_review_sampling.sample_detail(
+            sample_id=str(sample_id), reviewer_user_id=reviewer_user_id
+        )
+        if result is None:
+            raise HTTPException(status_code=404, detail="sample unavailable for review")
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
+
+    @router.post("/api/debug/guard/admin/review-samples/{sample_id}/label")
+    async def admin_review_sample_label(
+        sample_id: UUID,
+        body: GuardReviewSampleLabelRequest,
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+    ) -> JSONResponse:
+        reviewer_user_id = await _require_admin(wls)
+        if guard_review_sampling is None:
+            raise HTTPException(status_code=503, detail="review sampling unavailable")
+        try:
+            result = await guard_review_sampling.record_label(
+                sample_id=str(sample_id),
+                reviewer_user_id=reviewer_user_id,
+                label=body.label,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if result is None:
+            raise HTTPException(status_code=404, detail="sample unavailable for review")
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
 
     @router.get("/api/debug/guard/admin/ai-executions")
     async def admin_ai_executions(

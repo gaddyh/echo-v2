@@ -5,6 +5,23 @@ Gold set and LangSmith datasets. Every evaluation runs the actual
 production components — no evaluation-specific prompts or simplified
 analyzer behavior.
 
+## Representative review candidates (direct PostgreSQL export)
+
+`scripts/export_guard_feedback_candidates.py --representative` turns
+labeled stratified review samples into canonical-schema candidate
+proposals — the same validation, fingerprint deduplication, conflict
+reporting and manual-merge admission as the parent-feedback export, but
+sourced entirely from PostgreSQL (`guard_review_samples` labels +
+`guard_judge_evaluations` byte-exact conversation snapshots; no
+LangSmith queue intermediary, so label corrections are picked up on
+re-export). `insufficient_information` labels never become Gold
+expectations; Security candidates are decision-only (`accepted_child_roles`
+optional); Exposure candidates must be group chats. Samples whose
+evaluation has aged out of `GUARD_JUDGE_RETENTION_DAYS` are reported as
+unexportable (retention is never extended). See
+`docs/architecture/guard.md` → Stratified representative human-review
+sampling.
+
 ## Architecture
 
 ```text

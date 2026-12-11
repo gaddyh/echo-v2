@@ -845,6 +845,12 @@ def create_app() -> FastAPI:
     judge_retention_days = max(
         1, _guard_judge_int("GUARD_JUDGE_RETENTION_DAYS", 30, maximum=3650)
     )
+    guard_review_sampling_enabled = os.environ.get(
+        "GUARD_REVIEW_SAMPLING_ENABLED", "false"
+    ).strip().lower() in ("1", "true", "yes", "on")
+    guard_review_sampling_ff_rate = _guard_judge_rate(
+        "GUARD_REVIEW_SAMPLING_FF_RATE", 0.05
+    )
     if judge_lease_seconds != configured_lease:
         _logger.warning(
             "Guard judge lease increased to %d seconds to cover timeout/retries",
@@ -1604,6 +1610,17 @@ def create_app() -> FastAPI:
         ),
         langsmith_project_id=os.environ.get("LANGSMITH_PROJECT_ID", ""),
     )
+    from echo_v2.services.guard_review_sampling import (
+        GuardReviewSamplingPolicy,
+        GuardReviewSamplingService,
+    )
+
+    guard_review_sampling_service = GuardReviewSamplingService(
+        session_factory=repos.session_factory,
+        policy=GuardReviewSamplingPolicy(ff_rate=guard_review_sampling_ff_rate),
+        security_retention_days=judge_retention_days,
+        exposure_retention_days=judge_retention_days,
+    )
     ops_health_rules = OpsHealthRules(ops_center_settings)
     ops_error_view = OpsErrorView(
         session_factory=repos.session_factory,
@@ -1622,6 +1639,7 @@ def create_app() -> FastAPI:
         ops_health_rules=ops_health_rules,
         ops_error_view=ops_error_view,
         guard_judges_service=guard_judges_service,
+        guard_review_sampling=guard_review_sampling_service,
     )
     guard_demo_router = build_guard_demo_router(live_compare=guard_live_compare)
 
@@ -1711,6 +1729,7 @@ def create_app() -> FastAPI:
     guard_worker_task: asyncio.Task[None] | None = None
     guard_simple_worker_task: asyncio.Task[None] | None = None
     guard_judge_retention_task: asyncio.Task[None] | None = None
+    guard_review_sampling_task: asyncio.Task[None] | None = None
     guard_feedback_retention_task: asyncio.Task[None] | None = None
     guard_feedback_review_worker_task: asyncio.Task[None] | None = None
     guard_feedback_review_retention_task: asyncio.Task[None] | None = None
@@ -1770,6 +1789,7 @@ def create_app() -> FastAPI:
             guard_worker_task, \
             guard_simple_worker_task, \
             guard_judge_retention_task, \
+            guard_review_sampling_task, \
             guard_feedback_retention_task, \
             guard_feedback_review_worker_task, \
             guard_feedback_review_retention_task, \
@@ -1827,6 +1847,19 @@ def create_app() -> FastAPI:
             simple_worker.run_retention_loop()
         )
         _logger.info("Guard judge snapshot retention loop started")
+
+        # Stratified representative review sampling: sweep + LangSmith
+        # delivery run only when explicitly enabled — disabled by
+        # default, so no sampling rows are written and no external
+        # upload happens until the flag is turned on.
+        if guard_review_sampling_enabled:
+            guard_review_sampling_task = asyncio.create_task(
+                guard_review_sampling_service.run_loop()
+            )
+            _logger.info(
+                "Guard review sampling loop started (ff_rate=%s)",
+                guard_review_sampling_ff_rate,
+            )
 
         # Guard parent feedback retention: runs whenever a valid retention
         # duration is configured — independent of the template-rollout and
@@ -1965,6 +1998,13 @@ def create_app() -> FastAPI:
             except asyncio.CancelledError:
                 pass
             _logger.info("Guard judge retention loop stopped")
+        if guard_review_sampling_task is not None:
+            guard_review_sampling_task.cancel()
+            try:
+                await guard_review_sampling_task
+            except asyncio.CancelledError:
+                pass
+            _logger.info("Guard review sampling loop stopped")
         if guard_feedback_retention_task is not None:
             guard_feedback_retention_task.cancel()
             try:

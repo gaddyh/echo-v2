@@ -255,6 +255,7 @@ def _client(
     ops_snapshot: FakeOpsSnapshot | None = None,
     error_view: FakeErrorView | None = None,
     judges: FakeGuardJudgesService | None = None,
+    review_sampling: object | None = None,
 ) -> AsyncClient:
     app = FastAPI()
     app.include_router(
@@ -266,9 +267,77 @@ def _client(
             ops_health_rules=OpsHealthRules() if ops_snapshot else None,
             ops_error_view=error_view,
             guard_judges_service=judges,
+            guard_review_sampling=review_sampling,  # type: ignore[arg-type]
         )
     )
     return AsyncClient(transport=ASGITransport(app=app), base_url="https://test")
+
+
+class FakeReviewSamplingService:
+    """Static representative-sampling service for route-level tests."""
+
+    def __init__(self) -> None:
+        self.queue_calls: list[dict[str, object]] = []
+        self.detail_calls: list[dict[str, object]] = []
+        self.label_calls: list[dict[str, object]] = []
+        self.queue_payload = {
+            "items": [
+                {
+                    "sample_id": "11111111-1111-1111-1111-111111111111",
+                    "guard_type": "security",
+                    "status": "selected",
+                    "evaluation_created_at": "2026-12-10T00:00:00+00:00",
+                }
+            ],
+            "next_cursor": None,
+            "stats": {
+                "selected_pending": 1,
+                "reviewed_true": 0,
+                "reviewed_false": 0,
+                "reviewed_insufficient_information": 0,
+                "expired": 0,
+                "not_selected": 2,
+                "excluded": 0,
+                "selected_total": 1,
+                "reviewed": 0,
+            },
+        }
+        self.blind_payload = {
+            "sample_id": "11111111-1111-1111-1111-111111111111",
+            "guard_type": "security",
+            "status": "selected",
+            "evaluation_created_at": "2026-12-10T00:00:00+00:00",
+            "serialized_input": (
+                '{"chat":{"type":"private"},"messages":['
+                '{"id":"m1","sender":"Parent","text":"Please call me"}]}'
+            ),
+        }
+        self.reveal_payload = {
+            "sample_id": "11111111-1111-1111-1111-111111111111",
+            "guard_type": "security",
+            "status": "reviewed",
+            "evaluation_created_at": "2026-12-10T00:00:00+00:00",
+            "analyzer_decision": "true",
+            "judge_decision": "true",
+            "human_label": "true",
+            "label_history": [],
+        }
+
+    async def queue(self, **kwargs):
+        self.queue_calls.append(kwargs)
+        return self.queue_payload
+
+    async def sample_detail(self, **kwargs):
+        self.detail_calls.append(kwargs)
+        if not kwargs["sample_id"].startswith("11111111"):
+            return None
+        return self.blind_payload
+
+    async def record_label(self, **kwargs):
+        self.label_calls.append(kwargs)
+        if kwargs["label"] not in ("true", "false", "insufficient_information"):
+            raise ValueError("invalid human label")
+        return self.reveal_payload
 
 
 async def test_operations_route_requires_session_and_serializes_activity() -> None:
@@ -403,9 +472,9 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
       throw new Error('persisted investigation comparison/context did not render');
     }
     renderJudgeAgreement({matrices: {
-      security: {population: 4, population_basis: 'latest_judge_evaluation_per_assessment', total: 2, reconciled_semantic_null: 1, cells: [
-        {analyzer_decision: 'true', judge_decision: 'true', count: 1, percent: 50},
-        {analyzer_decision: 'false', judge_decision: 'false', count: 1, percent: 50}
+      security: {population: 4, population_basis: 'latest_judge_evaluation_per_assessment', total: 2, reconciled_semantic_null: 1, sample_missing: 1, cells: [
+        {analyzer_decision: 'true', judge_decision: 'true', count: 1, percent: 50, sample_selected: 2, sample_reviewed: 1},
+        {analyzer_decision: 'false', judge_decision: 'false', count: 1, percent: 50, sample_selected: 0, sample_reviewed: 0}
       ], excluded: [
         {reason: 'analyzer_operational_null', count: 1},
         {reason: 'judge_uncertain_no_correction', count: 1}
@@ -420,8 +489,49 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
         !agreement.includes('paired binary evaluations · population: 4 latest judge evaluations') ||
         !agreement.includes('Historical semantic-null decisions counted as false (reporting layer only): 1') ||
         !agreement.includes('Excluded, never counted as false: 1 analyzer_operational_null, 1 judge_uncertain_no_correction') ||
+        !agreement.includes('Sampling coverage: 1 population evaluations not yet processed by the sampling sweep') ||
+        !agreement.includes('sample: 2 selected · 1 reviewed') ||
         !agreement.includes('Analyzer ↓ / Judge →')) {
-      throw new Error('binary agreement matrix cells, exclusions, or styling did not render');
+      throw new Error('binary agreement matrix cells, exclusions, or sampling counts did not render');
+    }
+    state.reviewSamples = [
+      {sample_id: 'sample-1', guard_type: 'security', status: 'selected', evaluation_created_at: '2026-12-10T00:00:00+00:00'},
+      {sample_id: 'sample-2', guard_type: 'exposure', status: 'reviewed', evaluation_created_at: '2026-12-09T00:00:00+00:00', analyzer_decision: 'true', judge_decision: 'false', human_label: 'true', reviewed_at: '2026-12-10T01:00:00+00:00'}
+    ];
+    renderReviewSamples({
+      items: state.reviewSamples,
+      next_cursor: null,
+      stats: {selected_pending: 1, reviewed: 1, reviewed_true: 1, reviewed_false: 0, reviewed_insufficient_information: 0, expired: 0, not_selected: 2, excluded: 0, selected_total: 2}
+    });
+    const sampleList = elements.get('review-sample-list').innerHTML;
+    const sampleStats = elements.get('review-sample-stats').innerHTML;
+    if (!sampleList.includes('hidden until labeled') ||
+        !sampleList.includes('data-review-sample-id="sample-1"') ||
+        !sampleStats.includes('expiration is a review outcome') ||
+        !sampleStats.includes('Selected · total')) {
+      throw new Error('representative review queue or stats did not render');
+    }
+    renderReviewSampleDetail({sample_id: 'sample-1', guard_type: 'security', status: 'selected', evaluation_created_at: '2026-12-10T00:00:00+00:00', serialized_input: JSON.stringify({chat: {type: 'private'}, messages: [{id: 'm1', sender: 'Parent', text: 'Please call me'}]})});
+    const blind = elements.get('review-sample-detail-body').innerHTML;
+    if (!blind.includes('Blind representative review') ||
+        !blind.includes('data-review-label="true"') ||
+        !blind.includes('Please call me') ||
+        blind.includes('Analyzer decision')) {
+      throw new Error('blind representative review did not render the conversation with label controls only');
+    }
+    renderReviewSampleDetail({sample_id: 'sample-2', guard_type: 'exposure', status: 'reviewed', evaluation_created_at: '2026-12-09T00:00:00+00:00', analyzer_decision: 'true', judge_decision: 'false', analyzer_model: 'a', judge_model: 'j', inclusion_probability: 1, sampling_policy_version: 'stratified-v1:ff=1.0', human_label: 'true', reviewed_at: '2026-12-10T01:00:00+00:00', label_history: [{human_label: 'true', reviewer_user_id: 'admin', reviewed_at: '2026-12-10T01:00:00+00:00'}], evaluation_id: 'evaluation-2', serialized_input: '{}'});
+    const reveal = elements.get('review-sample-detail-body').innerHTML;
+    if (!reveal.includes('Representative review · labeled') ||
+        !reveal.includes('Analyzer decision') ||
+        !reveal.includes('stratified-v1:ff=1.0') ||
+        !reveal.includes('data-open-evaluation="evaluation-2"') ||
+        !reveal.includes('PostgreSQL remains authoritative for corrected labels')) {
+      throw new Error('revealed representative review did not render decisions, policy, or history');
+    }
+    renderReviewSampleDetail({sample_id: 'sample-3', status: 'expired'});
+    const expired = elements.get('review-sample-detail-body').innerHTML;
+    if (!expired.includes('expired') || !expired.includes('not a reversal')) {
+      throw new Error('expired representative review did not explain that expiration is a review outcome');
     }
     activateTab('pane-costs-performance');
     if (elements.get('pane-system-health').hidden !== true ||
@@ -984,6 +1094,113 @@ async def test_guard_judges_route_reports_missing_reporting_service() -> None:
     ) as client:
         response = await client.get(
             "/api/debug/guard/admin/judges", cookies={"wls": admin_session}
+        )
+    assert response.status_code == 503
+
+
+async def test_review_sample_routes_require_admin_and_forward_filters() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    guardian_session, _ = await tokens.issue(user_id="guardian")
+    sampling = FakeReviewSamplingService()
+    async with _client(
+        FakeOperationsService(),
+        tokens,
+        {"admin"},
+        FakeOpsSnapshot(),
+        review_sampling=sampling,
+    ) as client:
+        denied = await client.get(
+            "/api/debug/guard/admin/review-samples",
+            cookies={"wls": guardian_session},
+        )
+        response = await client.get(
+            "/api/debug/guard/admin/review-samples",
+            params={"status": "selected", "guard_type": "security", "limit": 25},
+            cookies={"wls": admin_session},
+        )
+        invalid = await client.get(
+            "/api/debug/guard/admin/review-samples?status=unknown",
+            cookies={"wls": admin_session},
+        )
+
+    assert denied.status_code == 401
+    assert response.status_code == 200
+    payload = response.json()
+    # Blind queue: pending items expose no analyzer/judge decisions.
+    assert payload["items"][0]["status"] == "selected"
+    assert "analyzer_decision" not in payload["items"][0]
+    assert payload["stats"]["selected_total"] == 1
+    assert sampling.queue_calls == [
+        {
+            "status": "selected",
+            "guard_type": "security",
+            "limit": 25,
+            "before_created_at": None,
+            "before_id": None,
+        }
+    ]
+    assert invalid.status_code == 422
+
+
+async def test_review_sample_detail_and_label_routes() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    sampling = FakeReviewSamplingService()
+    sample_id = "11111111-1111-1111-1111-111111111111"
+    async with _client(
+        FakeOperationsService(),
+        tokens,
+        {"admin"},
+        FakeOpsSnapshot(),
+        review_sampling=sampling,
+    ) as client:
+        detail = await client.get(
+            f"/api/debug/guard/admin/review-samples/{sample_id}",
+            cookies={"wls": admin_session},
+        )
+        labeled = await client.post(
+            f"/api/debug/guard/admin/review-samples/{sample_id}/label",
+            json={"label": "true"},
+            cookies={"wls": admin_session},
+        )
+        invalid_label = await client.post(
+            f"/api/debug/guard/admin/review-samples/{sample_id}/label",
+            json={"label": "maybe"},
+            cookies={"wls": admin_session},
+        )
+        missing = await client.get(
+            "/api/debug/guard/admin/review-samples/"
+            "99999999-9999-9999-9999-999999999999",
+            cookies={"wls": admin_session},
+        )
+
+    assert detail.status_code == 200
+    blind = detail.json()
+    assert blind["serialized_input"]
+    # Blind detail never carries analyzer/judge decisions or models.
+    for forbidden in ("analyzer_decision", "judge_decision", "analyzer_model"):
+        assert forbidden not in blind
+    assert labeled.status_code == 200
+    reveal = labeled.json()
+    assert reveal["status"] == "reviewed"
+    assert reveal["analyzer_decision"] == "true"
+    assert reveal["judge_decision"] == "true"
+    assert invalid_label.status_code == 422
+    assert missing.status_code == 404
+
+
+async def test_review_sample_routes_report_missing_service() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    async with _client(
+        FakeOperationsService(), tokens, {"admin"}, FakeOpsSnapshot()
+    ) as client:
+        response = await client.get(
+            "/api/debug/guard/admin/review-samples", cookies={"wls": admin_session}
         )
     assert response.status_code == 503
 
