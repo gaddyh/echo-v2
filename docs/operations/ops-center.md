@@ -12,6 +12,13 @@ surfaces. For AI-cost metric semantics, see
   read-only snapshot (grouped SELECTs only, no writes; cached ~15 s)
   exposed at `GET /api/debug/guard/admin?period=...&provider=...&worker_id=...&user_id=...`
   and rendered by the admin dashboard page at `GET /debug/guard/admin`.
+- The admin dashboard page groups its diagnostics into four in-page tabs —
+  System Health, AI Quality, Costs & Performance, Errors & Incidents —
+  below the global summary band and "Attention required" panel. Legacy
+  in-page anchors (`#ai-history`, `#guard-judges`, …) still resolve and
+  activate their tab; tab activation never rewrites the URL. Panel
+  contents, data fetching, and review workflows are unchanged by the
+  grouping.
 - Snapshot sections (each isolated — a failing section returns
   `{"available": false, "error": ...}`): `providers`,
   `waha_infrastructure`, `users`, `ingestion`, `media`,
