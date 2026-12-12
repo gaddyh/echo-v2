@@ -516,15 +516,51 @@ async def test_postgres_agreement_matrix_is_binary_and_reconciles_population(
     assert security_cells[("false", "true")] == 1
     assert security_cells[("false", "false")] == 3
     assert security["excluded"] == [
-        {"reason": "execution_failure", "count": 1},
-        {"reason": "judgment_pending", "count": 1},
-        {"reason": "judgment_not_completed", "count": 1},
-        {"reason": "missing_assessment", "count": 1},
-        {"reason": "analyzer_operational_null", "count": 2},
-        {"reason": "analyzer_unclassified_null", "count": 1},
-        {"reason": "judge_null_correction", "count": 1},
-        {"reason": "judge_uncertain_no_correction", "count": 1},
-        {"reason": "judge_incorrect_no_correction", "count": 1},
+        {
+            "reason": "execution_failure",
+            "count": 1,
+            "analyzer_decisions": {"false": 1},
+        },
+        {
+            "reason": "judgment_pending",
+            "count": 1,
+            "analyzer_decisions": {"false": 1},
+        },
+        {
+            "reason": "judgment_not_completed",
+            "count": 1,
+            "analyzer_decisions": {"false": 1},
+        },
+        {
+            "reason": "missing_assessment",
+            "count": 1,
+            "analyzer_decisions": {"null": 1},
+        },
+        {
+            "reason": "analyzer_operational_null",
+            "count": 2,
+            "analyzer_decisions": {"null": 2},
+        },
+        {
+            "reason": "analyzer_unclassified_null",
+            "count": 1,
+            "analyzer_decisions": {"null": 1},
+        },
+        {
+            "reason": "judge_null_correction",
+            "count": 1,
+            "analyzer_decisions": {"true": 1},
+        },
+        {
+            "reason": "judge_uncertain_no_correction",
+            "count": 1,
+            "analyzer_decisions": {"false": 1},
+        },
+        {
+            "reason": "judge_incorrect_no_correction",
+            "count": 1,
+            "analyzer_decisions": {"false": 1},
+        },
     ]
     assert (
         security["total"] + sum(entry["count"] for entry in security["excluded"])
@@ -540,7 +576,13 @@ async def test_postgres_agreement_matrix_is_binary_and_reconciles_population(
     }
     assert exposure_cells[("false", "false")] == 2
     assert exposure_cells[("true", "true")] == 0
-    assert exposure["excluded"] == [{"reason": "analyzer_operational_null", "count": 1}]
+    assert exposure["excluded"] == [
+        {
+            "reason": "analyzer_operational_null",
+            "count": 1,
+            "analyzer_decisions": {"null": 1},
+        }
+    ]
     assert (
         exposure["total"] + sum(entry["count"] for entry in exposure["excluded"])
         == exposure["population"]
@@ -572,16 +614,45 @@ async def test_postgres_agreement_matrix_is_binary_and_reconciles_population(
         if item["evaluation_id"] == semantic_correct_id
     )
     assert semantic_item["analyzer_null_kind"] == "semantic"
-    null_examples = await service.evaluations(
+    # Excluded rows are browsed by their exclusion reason, never as paired
+    # decision rows: a null analyzer decision cannot land in a matrix cell.
+    operational_nulls = await service.evaluations(
+        period="24h",
+        guard_type="security",
+        exclusion_reason="analyzer_operational_null",
+        now=now,
+    )
+    assert len(operational_nulls["items"]) == 2
+    unclassified_nulls = await service.evaluations(
+        period="24h",
+        guard_type="security",
+        exclusion_reason="analyzer_unclassified_null",
+        now=now,
+    )
+    assert len(unclassified_nulls["items"]) == 1
+    assert all(
+        item["analyzer_null_kind"] != "semantic"
+        for item in operational_nulls["items"] + unclassified_nulls["items"]
+    )
+    assert all(
+        item["exclusion_reason"] is not None
+        for item in operational_nulls["items"] + unclassified_nulls["items"]
+    )
+    paired_null = await service.evaluations(
         period="24h",
         guard_type="security",
         analyzer_decision="null",
         now=now,
     )
-    assert len(null_examples["items"]) == 3
-    assert all(
-        item["analyzer_null_kind"] != "semantic" for item in null_examples["items"]
+    assert paired_null["items"] == []
+    null_corrections = await service.evaluations(
+        period="24h",
+        guard_type="security",
+        exclusion_reason="judge_null_correction",
+        now=now,
     )
+    assert [item["analyzer_decision"] for item in null_corrections["items"]] == ["true"]
+    assert all(item["judge_decision"] == "null" for item in null_corrections["items"])
     exposure_examples = await service.evaluations(
         period="24h",
         guard_type="exposure",
@@ -600,10 +671,162 @@ async def test_postgres_agreement_matrix_is_binary_and_reconciles_population(
     assert filtered_security["population"] == 3
     assert filtered_security["total"] == 1
     assert filtered_security["excluded"] == [
-        {"reason": "judge_null_correction", "count": 1},
-        {"reason": "judge_incorrect_no_correction", "count": 1},
+        {
+            "reason": "judge_null_correction",
+            "count": 1,
+            "analyzer_decisions": {"true": 1},
+        },
+        {
+            "reason": "judge_incorrect_no_correction",
+            "count": 1,
+            "analyzer_decisions": {"false": 1},
+        },
     ]
     assert filtered["matrices"]["exposure"]["population"] == 0
+
+
+async def test_postgres_matrix_reports_exclusion_composition_and_null_correction_drill(
+    session_factory, clean_db
+) -> None:
+    """Production failure pattern (2026-12-12 Mika incident).
+
+    A binary-contract Security analyzer ``true`` decision judged ``incorrect``
+    with a JSON-null proposed decision is excluded as ``judge_null_correction``
+    — it is never a decision-disagreement cell — and the exclusion entry must
+    expose its analyzer-decision composition so positive decisions hidden in
+    exclusions stay visible and reachable.
+    """
+    child_id = str(uuid4())
+    connection_id = str(uuid4())
+    now = datetime.now(timezone.utc)
+    async with session_factory() as session:
+        await session.execute(
+            text("INSERT INTO users (id, phone_number) VALUES (:id, '+10000000003')"),
+            {"id": child_id},
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO whatsapp_connections (
+                    id, user_id, provider, provider_connection_id, credentials,
+                    webhook_token_hash, connection_status
+                ) VALUES (:id, :user, 'waha', 'null-correction-test', 'x', 'y',
+                          'connected')
+                """
+            ),
+            {"id": connection_id, "user": child_id},
+        )
+        await session.commit()
+
+    binary_contract = {
+        "analyzer_prompt_version": "baseline-b-v8-natural-names",
+        "analyzer_version": "2026-12-12.1",
+    }
+    true_null_corrected_id = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="security",
+        analyzer_decision=True,
+        judge_result=_valid_judge_result("incorrect", correction_decision=None),
+        created_at=now - timedelta(minutes=30),
+        **binary_contract,
+    )
+    false_null_corrected_id = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="security",
+        analyzer_decision=False,
+        judge_result=_valid_judge_result("incorrect", correction_decision=None),
+        created_at=now - timedelta(minutes=25),
+        **binary_contract,
+    )
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        guard_type="security",
+        analyzer_decision=False,
+        judge_result=_valid_judge_result("correct"),
+        created_at=now - timedelta(minutes=20),
+        **binary_contract,
+    )
+    service = GuardJudgesService(
+        session_factory=session_factory,
+        security=_runtime(enabled=True),
+        exposure=_runtime(enabled=True),
+        daily_cost_limit_usd=10,
+    )
+
+    matrix = await service.agreement_matrix(period="24h", now=now)
+    security = matrix["matrices"]["security"]
+    assert security["population"] == 3
+    assert security["total"] == 1
+    cells = {
+        (cell["analyzer_decision"], cell["judge_decision"]): cell["count"]
+        for cell in security["cells"]
+    }
+    assert cells[("true", "false")] == 0
+    assert cells[("true", "true")] == 0
+    assert cells[("false", "true")] == 0
+    assert cells[("false", "false")] == 1
+    assert security["excluded"] == [
+        {
+            "reason": "judge_null_correction",
+            "count": 2,
+            "analyzer_decisions": {"true": 1, "false": 1},
+        }
+    ]
+    assert (
+        security["total"] + sum(entry["count"] for entry in security["excluded"])
+        == security["population"]
+    )
+
+    null_corrected = await service.evaluations(
+        period="24h",
+        guard_type="security",
+        exclusion_reason="judge_null_correction",
+        now=now,
+    )
+    assert {item["evaluation_id"] for item in null_corrected["items"]} == {
+        true_null_corrected_id,
+        false_null_corrected_id,
+    }
+    assert all(
+        item["exclusion_reason"] == "judge_null_correction"
+        for item in null_corrected["items"]
+    )
+    true_only = await service.evaluations(
+        period="24h",
+        guard_type="security",
+        exclusion_reason="judge_null_correction",
+        analyzer_decision="true",
+        now=now,
+    )
+    assert [item["evaluation_id"] for item in true_only["items"]] == [
+        true_null_corrected_id
+    ]
+    assert true_only["items"][0]["analyzer_decision"] == "true"
+    assert true_only["items"][0]["judge_decision"] == "null"
+    # The judge proposed no binary decision, so the null-corrected rows are
+    # never decision-disagreement pairs: every paired drill-through (cell
+    # clicks and analyzer-only decision filters) excludes them.
+    cell_drill = await service.evaluations(
+        period="24h",
+        guard_type="security",
+        analyzer_decision="true",
+        judge_decision="false",
+        now=now,
+    )
+    assert cell_drill["items"] == []
+    analyzer_only = await service.evaluations(
+        period="24h",
+        guard_type="security",
+        analyzer_decision="true",
+        now=now,
+    )
+    assert analyzer_only["items"] == []
 
 
 async def test_postgres_agreement_matrix_selects_latest_evaluation_before_eligibility(
@@ -730,9 +953,21 @@ async def test_postgres_agreement_matrix_selects_latest_evaluation_before_eligib
     assert security_cells[("true", "true")] == 0
     assert security_cells[("false", "false")] == 0
     assert security["excluded"] == [
-        {"reason": "execution_failure", "count": 1},
-        {"reason": "judgment_skipped", "count": 1},
-        {"reason": "judgment_pending", "count": 1},
+        {
+            "reason": "execution_failure",
+            "count": 1,
+            "analyzer_decisions": {"true": 1},
+        },
+        {
+            "reason": "judgment_skipped",
+            "count": 1,
+            "analyzer_decisions": {"true": 1},
+        },
+        {
+            "reason": "judgment_pending",
+            "count": 1,
+            "analyzer_decisions": {"false": 1},
+        },
     ]
     assert (
         security["total"] + sum(entry["count"] for entry in security["excluded"])
@@ -743,7 +978,11 @@ async def test_postgres_agreement_matrix_selects_latest_evaluation_before_eligib
     assert exposure["total"] == 0
     assert exposure["reconciled_semantic_null"] == 0
     assert exposure["excluded"] == [
-        {"reason": "analyzer_unclassified_null", "count": 1}
+        {
+            "reason": "analyzer_unclassified_null",
+            "count": 1,
+            "analyzer_decisions": {"null": 1},
+        }
     ]
     assert (
         exposure["total"] + sum(entry["count"] for entry in exposure["excluded"])
@@ -762,7 +1001,7 @@ async def test_postgres_agreement_matrix_selects_latest_evaluation_before_eligib
     exposure_null = await service.evaluations(
         period="24h",
         guard_type="exposure",
-        analyzer_decision="null",
+        exclusion_reason="analyzer_unclassified_null",
         now=now,
     )
     assert len(exposure_null["items"]) == 1

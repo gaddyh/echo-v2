@@ -316,8 +316,12 @@ function renderJudgeAgreement(data){
       const sampleLine=sampled===null?'':`<span>sample: ${sampled} selected · ${reviewed} reviewed</span>`;
       return `<td><button type="button" class="agreement-cell ${agreement?'agreement':'disagreement'}" data-agreement-cell data-guard-type="${guard}" data-analyzer-decision="${analyzer}" data-judge-decision="${judge}" aria-label="${esc(guard)}: analyzer ${analyzer}, judge ${judge}, ${num(cell.count)} evaluations, ${percent}"><strong>${num(cell.count)}</strong><span>${percent}</span>${sampleLine}</button></td>`;
     }).join('')}</tr>`).join('');
-    const excluded=(matrix.excluded||[]).map(entry=>`${num(entry.count)} ${entry.reason}`).join(', ')||'none';
-    return `<div class="agreement-matrix"><h3>${guard==='security'?'Security':'Exposure'} · ${num(matrix.total)} paired binary evaluations · population: ${num(matrix.population)} latest judge evaluations</h3><p class="tiny">Historical semantic-null decisions counted as false (reporting layer only): ${num(matrix.reconciled_semantic_null||0)}</p><p class="tiny">Excluded, never counted as false: ${excluded}</p><p class="tiny">Sampling coverage: ${num(matrix.sample_missing)} population evaluations not yet processed by the sampling sweep${matrix.sample_missing?' — selected/reviewed counts below are incomplete':''}</p><table><thead><tr><th scope="col">Analyzer ↓ / Judge →</th>${decisions.map(value=>`<th scope="col">${value}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
+    const coverage=matrix.population>0?((100*matrix.total)/matrix.population).toFixed(1)+'%':'—';
+    const excluded=(matrix.excluded||[]).map(entry=>{
+      const chips=Object.entries(entry.analyzer_decisions||{}).map(([decision,count])=>`<button type="button" class="judge-category" data-exclusion-drill data-guard-type="${guard}" data-exclusion-reason="${esc(entry.reason)}" data-analyzer-decision="${esc(decision)}">${num(count)} analyzer=${esc(decision)}</button>`).join('');
+      return `<button type="button" class="judge-category" data-exclusion-drill data-guard-type="${guard}" data-exclusion-reason="${esc(entry.reason)}"><b>${num(entry.count)}</b> ${esc(entry.reason)}</button>${chips?'<span class="tiny">'+chips+'</span>':''}`;
+    }).join(' ')||'none';
+    return `<div class="agreement-matrix"><h3>${guard==='security'?'Security':'Exposure'} · ${num(matrix.total)} paired binary evaluations · population: ${num(matrix.population)} latest judge evaluations · paired coverage: ${coverage}</h3><p class="tiny">Historical semantic-null decisions counted as false (reporting layer only): ${num(matrix.reconciled_semantic_null||0)}</p><p class="tiny">Excluded, never counted as false (select a reason or analyzer decision to inspect): ${excluded}</p><p class="tiny">Sampling coverage: ${num(matrix.sample_missing)} population evaluations not yet processed by the sampling sweep${matrix.sample_missing?' — selected/reviewed counts below are incomplete':''}</p><table><thead><tr><th scope="col">Analyzer ↓ / Judge →</th>${decisions.map(value=>`<th scope="col">${value}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
   }).join('')}</div>`;
 }
 
@@ -338,9 +342,9 @@ async function loadJudgeEvaluations(filters,append=false){
 function renderJudgeEvaluationList(data){
   const filters=state.judgeEvaluationFilters||{};
   const decisionFilter=filters.analyzer_decision!==undefined||filters.judge_decision!==undefined;
-  $('judge-evaluation-title').textContent=`${filters.guard_type||'Guard'} evaluations${decisionFilter?` · Analyzer ${filters.analyzer_decision} / Judge ${filters.judge_decision}`:''}${filters.verdict?' · '+filters.verdict:''}${filters.failure_category?' · '+filters.failure_category:''}${filters.potential_category?' · '+filters.potential_category:''}`;
+  $('judge-evaluation-title').textContent=`${filters.guard_type||'Guard'} evaluations${decisionFilter?` · Analyzer ${filters.analyzer_decision} / Judge ${filters.judge_decision}`:''}${filters.exclusion_reason?` · excluded: ${filters.exclusion_reason}`:''}${filters.verdict?' · '+filters.verdict:''}${filters.failure_category?' · '+filters.failure_category:''}${filters.potential_category?' · '+filters.potential_category:''}`;
   const rows=state.judgeEvaluationItems||[];
-  $('judge-evaluation-list').innerHTML=rows.length?table(['Timestamp','Guard','Assessment','Analyzer decision','Judge decision','Judge verdict','Failure categories','Analyzer / judge model','Status'],rows.map(x=>`<tr class="clickable" data-judge-evaluation-id="${esc(x.evaluation_id)}"><td>${fmt(x.created_at)}</td><td>${esc(x.guard_type)}</td><td class="mono">${esc(x.assessment_id)}</td><td>${esc(x.analyzer_decision??'N/A')}${x.analyzer_null_kind==='semantic'?' <span class="tiny">(semantic null → false)</span>':''}</td><td>${esc(x.judge_decision??'N/A')}</td><td>${pill(x.verdict)}</td><td>${(x.failure_categories||[]).map(esc).join(', ')||'—'}</td><td class="mono">${esc(x.analyzer_model||'N/A')} / ${esc(x.judge_model||'N/A')}</td><td>${pill(x.status)}</td></tr>`),{tall:true}):'<p class="empty">No persisted judge evaluations match these filters.</p>';
+  $('judge-evaluation-list').innerHTML=rows.length?table(['Timestamp','Guard','Assessment','Analyzer decision','Judge decision','Judge verdict','Failure categories','Exclusion','Analyzer / judge model','Status'],rows.map(x=>`<tr class="clickable" data-judge-evaluation-id="${esc(x.evaluation_id)}"><td>${fmt(x.created_at)}</td><td>${esc(x.guard_type)}</td><td class="mono">${esc(x.assessment_id)}</td><td>${esc(x.analyzer_decision??'N/A')}${x.analyzer_null_kind==='semantic'?' <span class="tiny">(semantic null → false)</span>':''}</td><td>${esc(x.judge_decision??'N/A')}</td><td>${pill(x.verdict)}</td><td>${(x.failure_categories||[]).map(esc).join(', ')||'—'}</td><td>${x.exclusion_reason?esc(x.exclusion_reason):'—'}</td><td class="mono">${esc(x.analyzer_model||'N/A')} / ${esc(x.judge_model||'N/A')}</td><td>${pill(x.status)}</td></tr>`),{tall:true}):'<p class="empty">No persisted judge evaluations match these filters.</p>';
   $('judge-evaluation-more').hidden=!state.judgeEvaluationCursor;
 }
 async function openJudgeInvestigation(evaluationId){
@@ -883,6 +887,12 @@ document.addEventListener('click',e=>{
   const agreementCell=e.target.closest('[data-agreement-cell]');
   if(agreementCell){
     loadJudgeEvaluations({guard_type:agreementCell.dataset.guardType,analyzer_decision:agreementCell.dataset.analyzerDecision,judge_decision:agreementCell.dataset.judgeDecision,verdict:$('judge-verdict-filter').value,failure_category:$('judge-category-filter').value});return
+  }
+  const exclusionDrill=e.target.closest('[data-exclusion-drill]');
+  if(exclusionDrill){
+    const filters={guard_type:exclusionDrill.dataset.guardType,exclusion_reason:exclusionDrill.dataset.exclusionReason,verdict:$('judge-verdict-filter').value,failure_category:$('judge-category-filter').value};
+    if(exclusionDrill.dataset.analyzerDecision)filters.analyzer_decision=exclusionDrill.dataset.analyzerDecision;
+    loadJudgeEvaluations(filters);return
   }
   const judgeFilter=e.target.closest('[data-judge-filter]');
   if(judgeFilter){loadJudgeEvaluations(JSON.parse(decodeURIComponent(judgeFilter.dataset.judgeFilter)));return}

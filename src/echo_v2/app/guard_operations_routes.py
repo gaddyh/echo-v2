@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from echo_v2.app.guard_admin_dashboard_page import ADMIN_DASHBOARD_PAGE
 from echo_v2.app.guard_operations_page import GUARD_ACTIVITY_PAGE
 from echo_v2.services.guard_judges_service import (
+    GUARD_JUDGE_EXCLUSION_REASONS,
     GUARD_JUDGE_PERIODS,
     GuardJudgesService,
 )
@@ -193,6 +194,7 @@ def build_guard_operations_router(
         potential_category: str | None = Query(default=None),
         analyzer_decision: str | None = Query(default=None),
         judge_decision: str | None = Query(default=None),
+        exclusion_reason: str | None = Query(default=None, max_length=40),
         limit: int = Query(default=50, ge=1, le=100),
         before_created_at: datetime | None = None,
         before_id: UUID | None = None,
@@ -216,6 +218,10 @@ def build_guard_operations_router(
             raise HTTPException(status_code=422, detail="invalid analyzer decision")
         if judge_decision not in (None, "true", "false", "null"):
             raise HTTPException(status_code=422, detail="invalid judge decision")
+        if exclusion_reason is not None and exclusion_reason not in (
+            GUARD_JUDGE_EXCLUSION_REASONS
+        ):
+            raise HTTPException(status_code=422, detail="invalid exclusion reason")
         if (before_created_at is None) != (before_id is None):
             raise HTTPException(status_code=422, detail="invalid evaluation cursor")
         result = await guard_judges_service.evaluations(
@@ -226,6 +232,7 @@ def build_guard_operations_router(
             potential_category=potential_category,
             analyzer_decision=analyzer_decision,
             judge_decision=judge_decision,
+            exclusion_reason=exclusion_reason,
             limit=limit,
             before_created_at=before_created_at,
             before_id=str(before_id) if before_id is not None else None,

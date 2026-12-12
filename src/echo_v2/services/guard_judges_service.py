@@ -18,8 +18,9 @@ from echo_v2.persistence.orm import (
 
 GUARD_JUDGE_PERIODS = {"today", "24h", "7d", "30d"}
 _MATRIX_DECISIONS = ("true", "false")
+_EXCLUSION_DECISION_ORDER = ("true", "false", "null")
 _BINARY_ANALYZER_VERSION = "2026-12-10.1"
-_EXCLUSION_REASONS = (
+GUARD_JUDGE_EXCLUSION_REASONS = (
     "execution_failure",
     "judgment_skipped",
     "judgment_pending",
@@ -31,6 +32,7 @@ _EXCLUSION_REASONS = (
     "judge_uncertain_no_correction",
     "judge_incorrect_no_correction",
 )
+_EXCLUSION_REASONS = GUARD_JUDGE_EXCLUSION_REASONS
 _POPULATION_BASIS = "latest_judge_evaluation_per_assessment"
 # The candidate/classification/exclusion pipeline below is shared by the
 # agreement-matrix population (latest judgment per assessment — the
@@ -106,12 +108,7 @@ _CLASSIFICATION_STAGES = """), classified AS (
                  CASE WHEN jsonb_typeof(expected_correction->'decision') = 'boolean'
                       THEN expected_correction->>'decision' ELSE 'null' END
              ELSE NULL
-        END AS judge_decision,
-        has_assessment AND (
-            verdict = 'correct' OR
-            (verdict IN ('incorrect', 'uncertain') AND
-             expected_correction ? 'decision')
-        ) AS is_paired
+        END AS judge_decision
     FROM reconciled
 """
 _EXCLUSION_STAGE = """), latest AS (
@@ -500,10 +497,16 @@ class GuardJudgesService:
                 if row["exclusion_reason"] is None
             )
             excluded: dict[str, int] = {}
+            excluded_analyzer: dict[str, dict[str, int]] = {}
             for row in guard_rows:
                 reason = row["exclusion_reason"]
                 if reason is not None:
-                    excluded[reason] = excluded.get(reason, 0) + int(row["count"])
+                    count = int(row["count"])
+                    excluded[reason] = excluded.get(reason, 0) + count
+                    decision = row["analyzer_decision"]
+                    if decision is not None:
+                        by_decision = excluded_analyzer.setdefault(reason, {})
+                        by_decision[decision] = by_decision.get(decision, 0) + count
             matrices[name] = {
                 "population": population,
                 "population_basis": _POPULATION_BASIS,
@@ -530,8 +533,20 @@ class GuardJudgesService:
                     for judge in _MATRIX_DECISIONS
                     for count in [counts.get((analyzer, judge), 0)]
                 ],
+                # Analyzer-decision composition per exclusion reason (the
+                # reconciled decision — the matrix's analyzer axis), so
+                # positive decisions hidden inside an exclusion bucket stay
+                # visible. Null corrections are never mapped to binary cells.
                 "excluded": [
-                    {"reason": reason, "count": excluded[reason]}
+                    {
+                        "reason": reason,
+                        "count": excluded[reason],
+                        "analyzer_decisions": {
+                            decision: excluded_analyzer[reason][decision]
+                            for decision in _EXCLUSION_DECISION_ORDER
+                            if decision in excluded_analyzer.get(reason, {})
+                        },
+                    }
                     for reason in _EXCLUSION_REASONS
                     if reason in excluded
                 ],
@@ -548,6 +563,7 @@ class GuardJudgesService:
         potential_category: str | None = None,
         analyzer_decision: str | None = None,
         judge_decision: str | None = None,
+        exclusion_reason: str | None = None,
         limit: int = 50,
         before_created_at: datetime | None = None,
         before_id: str | None = None,
@@ -577,9 +593,11 @@ class GuardJudgesService:
                        l.judge_result->>'verdict' AS verdict,
                        l.judge_result->'failure_categories' AS failure_categories,
                        l.reconciled_analyzer_decision AS analyzer_decision,
-                       l.judge_decision, l.analyzer_null_kind
+                       l.judge_decision, l.analyzer_null_kind,
+                       l.exclusion_reason
                 FROM latest AS l
-                WHERE l.judge_result IS NOT NULL
+                WHERE (CAST(:exclusion_reason AS text) IS NOT NULL
+                       OR l.judge_result IS NOT NULL)
                   AND (NOT :require_paired OR l.status = 'completed')
                   AND (CAST(:guard_type AS text) IS NULL OR l.guard_type = :guard_type)
                   AND (CAST(:verdict AS text) IS NULL OR
@@ -592,7 +610,9 @@ class GuardJudgesService:
                        l.reconciled_analyzer_decision = :analyzer_decision)
                   AND (CAST(:judge_decision AS text) IS NULL OR
                        l.judge_decision = :judge_decision)
-                  AND (NOT :require_paired OR l.is_paired)
+                  AND (CAST(:exclusion_reason AS text) IS NULL OR
+                       l.exclusion_reason = :exclusion_reason)
+                  AND (NOT :require_paired OR l.exclusion_reason IS NULL)
                   AND (CAST(:before_created_at AS timestamptz) IS NULL OR
                        (l.created_at, l.id) <
                        (:before_created_at, CAST(:before_id AS uuid)))
@@ -602,8 +622,17 @@ class GuardJudgesService:
                 {
                     "security_since": security_since,
                     "exposure_since": exposure_since,
+                    # Decision filters drill into the binary 2×2 population:
+                    # only evaluations that actually land in a matrix cell
+                    # (binary analyzer AND binary judge decision — a judge
+                    # null correction is not a decision disagreement) count
+                    # as paired. Exclusion drill-throughs browse the excluded
+                    # rows themselves and never require pairing.
                     "require_paired": (
-                        analyzer_decision is not None or judge_decision is not None
+                        exclusion_reason is None
+                        and (
+                            analyzer_decision is not None or judge_decision is not None
+                        )
                     ),
                     "binary_analyzer_version": _BINARY_ANALYZER_VERSION,
                     "guard_type": guard_type,
@@ -612,6 +641,7 @@ class GuardJudgesService:
                     "potential_category": potential_category,
                     "analyzer_decision": analyzer_decision,
                     "judge_decision": judge_decision,
+                    "exclusion_reason": exclusion_reason,
                     "before_created_at": before_created_at,
                     "before_id": before_id,
                     "limit": limit + 1,

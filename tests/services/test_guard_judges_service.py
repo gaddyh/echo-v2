@@ -334,7 +334,7 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                 },
                 {
                     "guard_type": "security",
-                    "analyzer_decision": None,
+                    "analyzer_decision": "true",
                     "judge_decision": "null",
                     "exclusion_reason": "judge_null_correction",
                     "semantic_count": 0,
@@ -345,8 +345,8 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                 },
                 {
                     "guard_type": "security",
-                    "analyzer_decision": None,
                     "judge_decision": None,
+                    "analyzer_decision": "false",
                     "exclusion_reason": "judge_uncertain_no_correction",
                     "semantic_count": 0,
                     "sample_selected": 0,
@@ -356,8 +356,8 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                 },
                 {
                     "guard_type": "security",
-                    "analyzer_decision": None,
                     "judge_decision": None,
+                    "analyzer_decision": "false",
                     "exclusion_reason": "judge_incorrect_no_correction",
                     "semantic_count": 0,
                     "sample_selected": 0,
@@ -367,8 +367,8 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                 },
                 {
                     "guard_type": "security",
-                    "analyzer_decision": None,
                     "judge_decision": None,
+                    "analyzer_decision": "true",
                     "exclusion_reason": "execution_failure",
                     "semantic_count": 0,
                     "sample_selected": 0,
@@ -378,8 +378,8 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                 },
                 {
                     "guard_type": "security",
-                    "analyzer_decision": None,
                     "judge_decision": None,
+                    "analyzer_decision": "false",
                     "exclusion_reason": "judgment_skipped",
                     "semantic_count": 0,
                     "sample_selected": 0,
@@ -389,8 +389,8 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                 },
                 {
                     "guard_type": "security",
-                    "analyzer_decision": None,
                     "judge_decision": None,
+                    "analyzer_decision": "false",
                     "exclusion_reason": "judgment_pending",
                     "semantic_count": 0,
                     "sample_selected": 0,
@@ -400,8 +400,8 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                 },
                 {
                     "guard_type": "security",
-                    "analyzer_decision": None,
                     "judge_decision": None,
+                    "analyzer_decision": "false",
                     "exclusion_reason": "judgment_not_completed",
                     "semantic_count": 0,
                     "sample_selected": 0,
@@ -411,8 +411,8 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
                 },
                 {
                     "guard_type": "security",
-                    "analyzer_decision": None,
                     "judge_decision": None,
+                    "analyzer_decision": "null",
                     "exclusion_reason": "missing_assessment",
                     "semantic_count": 0,
                     "sample_selected": 0,
@@ -464,16 +464,56 @@ async def test_agreement_matrix_is_binary_and_reconciles_semantic_nulls() -> Non
     assert by_pair[("true", "false")]["count"] == 0
     assert by_pair[("true", "false")]["percent"] == 0.0
     assert security["excluded"] == [
-        {"reason": "execution_failure", "count": 1},
-        {"reason": "judgment_skipped", "count": 1},
-        {"reason": "judgment_pending", "count": 2},
-        {"reason": "judgment_not_completed", "count": 1},
-        {"reason": "missing_assessment", "count": 1},
-        {"reason": "analyzer_operational_null", "count": 4},
-        {"reason": "analyzer_unclassified_null", "count": 2},
-        {"reason": "judge_null_correction", "count": 1},
-        {"reason": "judge_uncertain_no_correction", "count": 3},
-        {"reason": "judge_incorrect_no_correction", "count": 1},
+        {
+            "reason": "execution_failure",
+            "count": 1,
+            "analyzer_decisions": {"true": 1},
+        },
+        {
+            "reason": "judgment_skipped",
+            "count": 1,
+            "analyzer_decisions": {"false": 1},
+        },
+        {
+            "reason": "judgment_pending",
+            "count": 2,
+            "analyzer_decisions": {"false": 2},
+        },
+        {
+            "reason": "judgment_not_completed",
+            "count": 1,
+            "analyzer_decisions": {"false": 1},
+        },
+        {
+            "reason": "missing_assessment",
+            "count": 1,
+            "analyzer_decisions": {"null": 1},
+        },
+        {
+            "reason": "analyzer_operational_null",
+            "count": 4,
+            "analyzer_decisions": {"null": 4},
+        },
+        {
+            "reason": "analyzer_unclassified_null",
+            "count": 2,
+            "analyzer_decisions": {"null": 2},
+        },
+        {
+            "reason": "judge_null_correction",
+            "count": 1,
+            "analyzer_decisions": {"true": 1},
+        },
+        {
+            "reason": "judge_uncertain_no_correction",
+            "count": 3,
+            "analyzer_decisions": {"false": 3},
+        },
+        {
+            "reason": "judge_incorrect_no_correction",
+            "count": 1,
+            "analyzer_decisions": {"false": 1},
+        },
     ]
     assert (
         security["total"] + sum(entry["count"] for entry in security["excluded"])
@@ -516,6 +556,7 @@ async def test_cell_evaluations_bind_decision_filters_including_null() -> None:
     query = service._session_factory.session.queries[0]
     assert "require_judgment" not in params
     assert params["require_paired"] is True
+    assert params["exclusion_reason"] is None
     assert params["binary_analyzer_version"] == "2026-12-10.1"
     assert params["analyzer_decision"] == "null"
     assert params["judge_decision"] == "false"
@@ -523,7 +564,34 @@ async def test_cell_evaluations_bind_decision_filters_including_null() -> None:
     assert "(NOT :require_paired OR l.status = 'completed')" in query
     assert "l.reconciled_analyzer_decision = :analyzer_decision" in query
     assert "l.judge_decision = :judge_decision" in query
-    assert "l.is_paired" in query
+    # Pairing means landing in a matrix cell: a binary analyzer decision AND
+    # a binary judge decision. A judge null correction is not a decision
+    # disagreement and never satisfies a paired drill-through.
+    assert "(NOT :require_paired OR l.exclusion_reason IS NULL)" in query
+    assert "l.is_paired" not in query
+
+
+async def test_exclusion_evaluations_bind_reason_without_paired_requirement() -> None:
+    service = _service({"evaluation_list": []})
+    await service.evaluations(
+        period="24h",
+        guard_type="security",
+        exclusion_reason="judge_null_correction",
+        analyzer_decision="true",
+        now=datetime(2026, 11, 30, tzinfo=timezone.utc),
+    )
+
+    params = service._session_factory.session.params[0]
+    query = service._session_factory.session.queries[0]
+    assert params["require_paired"] is False
+    assert params["exclusion_reason"] == "judge_null_correction"
+    assert params["analyzer_decision"] == "true"
+    assert "l.exclusion_reason = :exclusion_reason" in query
+    assert "(NOT :require_paired OR l.exclusion_reason IS NULL)" in query
+    # Excluded rows may carry no judge result at all (pending, skipped,
+    # failed): the judge-result requirement yields to the exclusion filter.
+    assert "WHERE l.judge_result IS NOT NULL" not in query
+    assert "(CAST(:exclusion_reason AS text) IS NOT NULL" in query
 
 
 def test_langsmith_trace_link_is_only_present_with_workspace_and_project_configured() -> (
