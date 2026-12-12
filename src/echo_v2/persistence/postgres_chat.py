@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from types import TracebackType
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, and_, desc, func, or_, select, update
+from sqlalchemy import CursorResult, and_, case, desc, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
@@ -884,6 +884,13 @@ class PostgresIngestionRepository:
                 elif analysis_target == AnalysisTarget.GUARD:
                     if next_analysis_at is None:
                         raise ValueError("Guard ingestion requires a schedule")
+                    # Late (out-of-order) messages never move the chat head,
+                    # but they are still pending: every newly ingested message
+                    # bumps the version and (re)establishes a schedule when
+                    # none exists, so a drained chat can never strand them
+                    # unscheduled. For in-order messages COALESCE(existing,
+                    # new) equals the previous LEAST(existing, new) because
+                    # existing schedules are always <= the new one.
                     queue_stmt = (
                         pg_insert(GuardChatStateRow)
                         .values(
@@ -905,11 +912,18 @@ class PostgresIngestionRepository:
                             set_={
                                 "activity_version": GuardChatStateRow.activity_version
                                 + 1,
-                                "last_message_at": observed_at,
+                                "last_message_at": case(
+                                    (
+                                        GuardChatStateRow.last_message_at
+                                        <= observed_at,
+                                        observed_at,
+                                    ),
+                                    else_=GuardChatStateRow.last_message_at,
+                                ),
                                 "pending_since": func.coalesce(
                                     GuardChatStateRow.pending_since, observed_at
                                 ),
-                                "next_analysis_at": func.least(
+                                "next_analysis_at": func.coalesce(
                                     GuardChatStateRow.next_analysis_at, next_analysis_at
                                 ),
                                 "next_analysis_reason": func.coalesce(
@@ -921,7 +935,6 @@ class PostgresIngestionRepository:
                                 "connection_id": connection_id or message.connection_id,
                                 "is_group": message.chat_id.endswith("@g.us"),
                             },
-                            where=GuardChatStateRow.last_message_at <= observed_at,
                         )
                     )
                 else:

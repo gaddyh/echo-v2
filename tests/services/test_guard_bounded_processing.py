@@ -693,3 +693,168 @@ async def test_exposure_persistence_failure_does_not_mark_messages() -> None:
     state = await states.get("child", GROUP)
     assert state is not None
     assert state.next_analysis_at is not None
+
+
+# --- analyzer-input integrity (selected ⊆ analyzed) -----------------------------
+
+
+async def test_selected_message_missing_from_input_aborts_batch() -> None:
+    """A pending message with >= 50 later same-day messages can never fit in
+    the capped window ending at the boundary — the batch must abort (never
+    mark a message processed without analysis) and stay retryable."""
+    messages = InMemoryMessageRepository()
+    await messages.save(message("s0", BASE))
+    for index in range(1, 51):
+        await messages.save(message(f"p{index}", BASE + timedelta(minutes=index)))
+    await messages.mark_guard_processed(
+        [f"p{index}" for index in range(1, 51)], processed_at=BASE
+    )
+    for index in range(1, 40):
+        await messages.save(message(f"s{index}", BASE + timedelta(minutes=50 + index)))
+    analyzer = RecordingAnalyzer()
+    states = InMemoryGuardChatStateRepository()
+    worker = make_worker(
+        states=states,
+        messages=messages,
+        assessments=InMemoryGuardSimpleAssessmentRepository(),
+        analyzer=analyzer,
+    )
+
+    with pytest.raises(GuardProcessingIntegrityError):
+        await worker._process(await make_due(states))
+
+    # Aborted before any analyzer call, nothing newly marked, schedule
+    # untouched (only the pre-processed context messages carry markers).
+    assert analyzer.conversations == []
+    assert await processed_ids(messages) == {f"p{index}" for index in range(1, 51)}
+    state = await states.get("child", CHAT)
+    assert state is not None
+    assert state.next_analysis_at is not None
+
+
+async def test_out_of_order_race_between_selection_and_window_heals_on_retry() -> None:
+    """A message landing between pending selection and window loading can
+    push a selected message out of the capped window — abort, then the
+    retry re-selects (including the latecomer) and succeeds."""
+
+    class RaceInjectingRepository(InMemoryMessageRepository):
+        def __init__(self, latecomer: Message) -> None:
+            super().__init__()
+            self._race_latecomer = latecomer
+            self.injected = False
+
+        async def list_for_chat_window(self, **kwargs):
+            if not self.injected:
+                self.injected = True
+                await self.save(self._race_latecomer)
+            return await super().list_for_chat_window(**kwargs)
+
+    messages = RaceInjectingRepository(
+        message("latecomer", BASE + timedelta(minutes=5))
+    )
+    await messages.save(message("s0", BASE))
+    for index in range(1, 11):
+        await messages.save(message(f"p{index}", BASE + timedelta(minutes=index)))
+    await messages.mark_guard_processed(
+        [f"p{index}" for index in range(1, 11)], processed_at=BASE
+    )
+    for index in range(1, 40):
+        await messages.save(message(f"s{index}", BASE + timedelta(minutes=10 + index)))
+    analyzer = RecordingAnalyzer()
+    states = InMemoryGuardChatStateRepository()
+    worker = make_worker(
+        states=states,
+        messages=messages,
+        assessments=InMemoryGuardSimpleAssessmentRepository(),
+        analyzer=analyzer,
+    )
+
+    # First run: the injected latecomer pushes s0 out of the 50-cap window.
+    pre_marked = {f"p{index}" for index in range(1, 11)}
+    with pytest.raises(GuardProcessingIntegrityError):
+        await worker._process(await make_due(states))
+    assert messages.injected
+    assert analyzer.conversations == []
+    assert await processed_ids(messages) == pre_marked
+
+    # Retry heals: the latecomer is now selected and the window contains it.
+    assert await worker._process(await make_due(states)) == "committed"
+    first_conversation = analyzer.conversations[0]
+    assert "s0" in first_conversation.pending_message_ids
+    assert "latecomer" in first_conversation.pending_message_ids
+    assert await processed_ids(messages) == pre_marked | {
+        "s0",
+        "latecomer",
+        *(f"s{index}" for index in range(1, 39)),
+    }
+
+    assert await worker._process(await make_due(states)) == "committed"
+    assert await processed_ids(messages) == pre_marked | {
+        "s0",
+        "latecomer",
+        *(f"s{index}" for index in range(1, 40)),
+    }
+    assert await messages.count_pending_for_guard(user_id="child", chat_id=CHAT) == 0
+
+
+# --- late (out-of-order) arrivals in drained chats -------------------------------
+
+
+async def test_late_message_in_drained_chat_is_scheduled_and_processed() -> None:
+    """A late out-of-order message arriving in a fully drained chat must be
+    scheduled (not stranded) and processed by the next worker run."""
+    from echo_v2.services.guard_taxonomy import GuardDecision
+
+    messages = InMemoryMessageRepository()
+    await seed(messages, 3)
+    await messages.mark_guard_processed(
+        [f"m{index}" for index in range(3)], processed_at=BASE
+    )
+    states = InMemoryGuardChatStateRepository()
+    state = await make_due(states)
+    await states.mark_processed(
+        "child",
+        CHAT,
+        state.activity_version,
+        decision=GuardDecision.NONE,
+        analyzed_at=BASE,
+    )
+    drained = await states.get("child", CHAT)
+    assert drained is not None
+    assert drained.next_analysis_at is None
+
+    late = message("late", BASE - timedelta(hours=2))
+    await messages.save(late)
+    await states.upsert_on_message(
+        child_user_id="child",
+        chat_id=CHAT,
+        observed_at=late.timestamp,
+        next_analysis_at=late.timestamp + timedelta(minutes=5),
+        pending_since=late.timestamp,
+        next_analysis_reason="fixed_parent_attention_quiet_period",
+        connection_id="connection",
+    )
+    state = await states.get("child", CHAT)
+    assert state is not None
+    assert state.next_analysis_at == late.timestamp + timedelta(minutes=5)
+    assert state.activity_version == drained.activity_version + 1
+    assert state.last_message_at == BASE  # head unchanged
+
+    analyzer = RecordingAnalyzer()
+    worker = make_worker(
+        states=states,
+        messages=messages,
+        assessments=InMemoryGuardSimpleAssessmentRepository(),
+        analyzer=analyzer,
+    )
+    assert await worker.run_once()
+    assert [item.id for item in analyzer.conversations[0].messages] == [
+        "m0",
+        "m1",
+        "m2",
+        "late",
+    ]
+    assert await processed_ids(messages) == {"m0", "m1", "m2", "late"}
+    state = await states.get("child", CHAT)
+    assert state is not None
+    assert state.next_analysis_at is None

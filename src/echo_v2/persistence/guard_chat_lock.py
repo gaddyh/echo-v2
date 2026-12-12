@@ -9,12 +9,17 @@ an open transaction across the analysis.
 
 Release safety: the context manager unlocks and closes in ``finally``, so
 success, failure, cancellation and externally-imposed timeouts (which
-cancel the task) all release the lock. If the connection dies, Postgres
-releases the lock automatically when the session closes.
+cancel the task) all release the lock. If unlocking fails or is
+interrupted, the physical connection may still hold the session-scoped
+lock — it is invalidated (discarded from the pool) so it can never be
+reused while potentially holding the lock; Postgres releases the lock
+when the discarded connection closes. If the connection dies outright,
+Postgres releases the lock automatically.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 from collections.abc import AsyncIterator
@@ -72,16 +77,50 @@ class PostgresGuardChatLock:
         finally:
             if acquired:
                 try:
-                    await session.execute(
+                    result = await session.execute(
                         text("SELECT pg_advisory_unlock(:key)"), {"key": key}
                     )
+                    if not result.scalar_one():
+                        _logger.warning(
+                            "pg_advisory_unlock reported the Guard chat lock "
+                            "was not held child_user_id=%s chat_id=%s",
+                            child_user_id,
+                            chat_id,
+                        )
+                except asyncio.CancelledError:
+                    # Unlock interrupted: the connection may still hold the
+                    # lock — discard it, then let the cancellation proceed.
+                    await self._discard(session, child_user_id, chat_id)
+                    raise
                 except Exception:
                     _logger.exception(
-                        "failed to release Guard chat lock child_user_id=%s chat_id=%s",
+                        "failed to release Guard chat lock child_user_id=%s "
+                        "chat_id=%s; discarding the connection",
                         child_user_id,
                         chat_id,
                     )
+                    await self._discard(session, child_user_id, chat_id)
             await session.close()
+
+    async def _discard(
+        self, session: AsyncSession, child_user_id: str, chat_id: str
+    ) -> None:
+        """Invalidate the connection so it never returns to the pool.
+
+        The pooled connection may still hold the session-scoped advisory
+        lock; invalidation closes it (Postgres releases the lock) instead of
+        recycling it for reuse.
+        """
+        try:
+            await session.invalidate()
+        except BaseException:  # noqa: BLE001 — best-effort discard, keep logging
+            _logger.critical(
+                "could not invalidate the Guard chat lock connection "
+                "child_user_id=%s chat_id=%s; the connection may be leaked "
+                "rather than pooled",
+                child_user_id,
+                chat_id,
+            )
 
 
 class InMemoryGuardChatLock:

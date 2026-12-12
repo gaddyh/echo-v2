@@ -669,15 +669,17 @@ class InMemoryGuardChatStateRepository:
                 connection_id=connection_id,
                 is_group=is_group,
             )
-        elif observed_at >= existing.last_message_at:
+        else:
+            # Late (out-of-order) messages never move the chat head, but they
+            # are still pending: always (re)establish a schedule when none
+            # exists so a drained chat can never strand them unscheduled.
+            in_order = observed_at >= existing.last_message_at
             state = replace(
                 existing,
                 activity_version=existing.activity_version + 1,
-                last_message_at=observed_at,
+                last_message_at=observed_at if in_order else existing.last_message_at,
                 pending_since=existing.pending_since or pending_since,
-                next_analysis_at=min(
-                    existing.next_analysis_at or next_analysis_at, next_analysis_at
-                ),
+                next_analysis_at=existing.next_analysis_at or next_analysis_at,
                 next_analysis_reason=existing.next_analysis_reason
                 or next_analysis_reason,
                 chat_name=chat_name or existing.chat_name,
@@ -685,8 +687,6 @@ class InMemoryGuardChatStateRepository:
                 is_group=is_group,
                 updated_at=datetime.now(timezone.utc),
             )
-        else:
-            state = existing
         self._states[key] = state
         return state
 

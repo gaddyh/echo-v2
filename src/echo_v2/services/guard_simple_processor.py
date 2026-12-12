@@ -18,6 +18,7 @@ from echo_v2.domain.guard_simple import (
 )
 from echo_v2.persistence.chat_repositories import MessageRepository
 from echo_v2.persistence.guard_simple_repositories import (
+    GuardProcessingIntegrityError,
     GuardSimpleAssessmentRepository,
 )
 from echo_v2.services.guard_conversation import SimpleGuardConversationBuilder
@@ -186,6 +187,19 @@ class GuardSimpleProcessor:
                 chat_id,
             )
             return None, None, None
+        # Invariant: every selected pending message must be part of the
+        # immutable analyzer input. A concurrent out-of-order ingestion
+        # between selection and window loading (or an unfavorable window
+        # geometry) must never mark a message processed without analysis —
+        # abort the whole batch; the retry re-selects and re-loads.
+        missing = set(conversation.pending_message_ids) - {
+            message.id for message in conversation.messages
+        }
+        if missing:
+            raise GuardProcessingIntegrityError(
+                "selected pending messages missing from the analyzer input "
+                f"for {child_user_id}/{chat_id}: {sorted(missing)}"
+            )
         _logger.info(
             "guard simple conversation built child_user_id=%s chat_id=%s messages=%d usable=%s incomplete_media=%s identity_verified=%s",
             child_user_id,
