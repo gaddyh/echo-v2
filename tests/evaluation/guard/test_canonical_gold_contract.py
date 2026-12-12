@@ -22,9 +22,9 @@ from tests.evaluation.guard.eval_support import GOLD_PATH, load_gold
 GUARD_DIR = Path(__file__).resolve().parent
 GOLD_DIR = GUARD_DIR / "gold"
 
-EXPECTED_CASE_COUNT = 44
-EXPECTED_SECURITY_CHECKPOINTS = 89
-EXPECTED_EXPOSURE_CHECKPOINTS = 36
+EXPECTED_CASE_COUNT = 47
+EXPECTED_SECURITY_CHECKPOINTS = 92
+EXPECTED_EXPOSURE_CHECKPOINTS = 39
 EXPECTED_CANDIDATES = 38
 
 # The only labeled checkpoints allowed to carry a non-boolean decision:

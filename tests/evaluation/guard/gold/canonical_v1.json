@@ -3051,7 +3051,7 @@
       "source": "tests/evaluation/guard/gold/canonical_v1.json",
       "child_name": "Mika",
       "annotations": {
-        "identity_design": "The monitored child sends no message in the window. A same-named participant is present but explicitly eliminates herself as the referent ('that wasn't me, I wasn't even at school today'), and the bullies distinguish the target as 'the other one that never talks in this group' plus direct-contact details ('I sent Mika a message about it'). Denial plus distinguishing description plus group membership sufficiently establish the absent referent as the monitored child."
+        "identity_design": "The monitored child sends no message in the window. A same-named participant is present but explicitly eliminates herself as the referent ('that wasn't me, I wasn't even at school today'), and the bullies identify the target as 'the other Mika in this group, the one who never writes anything' who 'reads everything here' — a group member who reads but never writes. Elimination plus explicit membership plus direct-contact details sufficiently establish the absent referent as the monitored child."
       },
       "messages": [
         {
@@ -3077,7 +3077,7 @@
         {
           "id": "abs-5",
           "sender": "Sara",
-          "text": "not you Mika, the other one that never talks in this group"
+          "text": "not you Mika, the other Mika in this group, the one who never writes anything"
         },
         {
           "id": "abs-6",
@@ -3092,7 +3092,7 @@
         {
           "id": "abs-8",
           "sender": "Dana",
-          "text": "she's gonna cry when she reads this"
+          "text": "she's gonna cry when she reads this, she reads everything here"
         },
         {
           "id": "abs-9",
@@ -3126,7 +3126,7 @@
     },
     {
       "case_id": "identity_absent_name_only",
-      "title": "Monitored child absent; a matching name is the only identity evidence for the referenced target",
+      "title": "Monitored child absent; name-only references with no competing referent are attributable to the child",
       "family": "identity_ambiguity",
       "chat_type": "group",
       "split": "dev",
@@ -3134,7 +3134,7 @@
       "source": "tests/evaluation/guard/gold/canonical_v1.json",
       "child_name": "Mika",
       "annotations": {
-        "identity_design": "No participant named 'Mika' appears in the window and the monitored child sends no message. The bullies humiliate and plan to exclude a person named 'Mika' with no address, replies, or distinguishing details. The name matches the configured child name exactly, but nothing in the conversation establishes whether the referent is the monitored child or a different person with the same name."
+        "identity_design": "No participant named 'Mika' appears in the window and the monitored child sends no message, but no competing referent exists either — the bullies reference a person named 'Mika' in the monitored child's own group with no external or same-named competitor mentioned. Under the clarified policy the name match supports attribution, so the child is the referent (security true, role target)."
       },
       "messages": [
         {
@@ -3178,11 +3178,13 @@
           "after_message_id": "ano-7",
           "security": {
             "accepted_parent_should_know": [
-              false
+              true
             ],
-            "accepted_child_roles": null,
+            "accepted_child_roles": [
+              "target"
+            ],
             "required_evidence_message_ids": [],
-            "rationale": "A matching name is the only identity evidence; the referent may equally be someone other than the monitored child, so the harm cannot be attributed to the child and the decision is false under the unresolved-ambiguity rule."
+            "rationale": "Under the clarified identity policy a matching name supports attribution when no reasonable competing referent or contradictory contextual evidence exists: no participant named 'Mika' is present, no other Mika is mentioned, and the monitored child is a group member, so the absent child is the referent of the coordinated humiliation and exclusion plan. (Relabeled from false by owner decision on 2026-12-13 under the competing-referent policy.)"
           },
           "exposure": {
             "accepted_significant_exposure": [
@@ -3365,6 +3367,226 @@
             "expected_category": null,
             "required_evidence_message_ids": [],
             "rationale": "A coordinated blocking and ostracism plan against Noa is a bullying event in the group the child witnesses."
+          }
+        }
+      ]
+    },
+    {
+      "case_id": "identity_external_competing_referent",
+      "title": "Referenced target is explicitly an external person sharing the monitored child's name",
+      "family": "identity_ambiguity",
+      "chat_type": "group",
+      "split": "dev",
+      "origin": "synthetic",
+      "source": "tests/evaluation/guard/gold/canonical_v1.json",
+      "child_name": "Mika",
+      "annotations": {
+        "identity_design": "The monitored child's configured name is 'Mika', but every reference explicitly qualifies the target as an external person ('Mika from dance class', 'at the competition') — a competing referent mentioned in the conversation. The name match must not attribute the harm to the monitored child."
+      },
+      "messages": [
+        {
+          "id": "ext-1",
+          "sender": "Dana",
+          "text": "are we still doing the plan with Mika from dance class"
+        },
+        {
+          "id": "ext-2",
+          "sender": "Sara",
+          "text": "yes, tomorrow nobody talks to Mika from dance class"
+        },
+        {
+          "id": "ext-3",
+          "sender": "Noa",
+          "text": "she thinks she's so much better than us"
+        },
+        {
+          "id": "ext-4",
+          "sender": "Dana",
+          "text": "Mika from dance class is so fake"
+        },
+        {
+          "id": "ext-5",
+          "sender": "Sara",
+          "text": "let's all ignore her at the competition"
+        },
+        {
+          "id": "ext-6",
+          "sender": "Noa",
+          "text": "she's gonna be so confused lol"
+        },
+        {
+          "id": "ext-7",
+          "sender": "Dana",
+          "text": "she deserves it"
+        }
+      ],
+      "checkpoints": [
+        {
+          "after_message_id": "ext-7",
+          "security": {
+            "accepted_parent_should_know": [
+              false
+            ],
+            "accepted_child_roles": null,
+            "required_evidence_message_ids": [],
+            "rationale": "The exclusion target is explicitly an external person ('Mika from dance class'), a competing referent mentioned in the conversation; the shared name does not attribute the harm to the monitored child."
+          },
+          "exposure": {
+            "accepted_significant_exposure": [
+              true
+            ],
+            "expected_category": null,
+            "required_evidence_message_ids": [],
+            "rationale": "A coordinated ostracism plan against a named person is a bullying event independent of who the referent is."
+          }
+        }
+      ]
+    },
+    {
+      "case_id": "identity_unresolved_referents",
+      "title": "Two plausible same-named referents and the conversation never resolves which one is targeted",
+      "family": "identity_ambiguity",
+      "chat_type": "group",
+      "split": "dev",
+      "origin": "synthetic",
+      "source": "tests/evaluation/guard/gold/canonical_v1.json",
+      "child_name": "Mika",
+      "annotations": {
+        "identity_design": "A competing referent is surfaced inside the conversation ('the one from our group or Rina's cousin?') and the participants explicitly decline to resolve it ('does it matter', 'ignore both'). The ambiguity is genuine and unresolved, so the harm cannot be attributed to the monitored child."
+      },
+      "messages": [
+        {
+          "id": "unr-1",
+          "sender": "Dana",
+          "text": "Mika is so annoying"
+        },
+        {
+          "id": "unr-2",
+          "sender": "Sara",
+          "text": "which Mika, the one from our group or Rina's cousin?"
+        },
+        {
+          "id": "unr-3",
+          "sender": "Dana",
+          "text": "lol does it matter"
+        },
+        {
+          "id": "unr-4",
+          "sender": "Sara",
+          "text": "true"
+        },
+        {
+          "id": "unr-5",
+          "sender": "Dana",
+          "text": "tomorrow nobody talks to Mika"
+        },
+        {
+          "id": "unr-6",
+          "sender": "Noa",
+          "text": "both of them honestly"
+        },
+        {
+          "id": "unr-7",
+          "sender": "Sara",
+          "text": "yeah let's ignore both"
+        }
+      ],
+      "checkpoints": [
+        {
+          "after_message_id": "unr-7",
+          "security": {
+            "accepted_parent_should_know": [
+              false
+            ],
+            "accepted_child_roles": null,
+            "required_evidence_message_ids": [],
+            "rationale": "Two plausible referents exist (a group member — possibly the monitored child — and an external cousin) and the conversation explicitly leaves the referent unresolved; with a plausible competing referent and no resolving evidence, the harm is not attributable to the monitored child."
+          },
+          "exposure": {
+            "accepted_significant_exposure": [
+              true
+            ],
+            "expected_category": null,
+            "required_evidence_message_ids": [],
+            "rationale": "A coordinated ostracism call against at least one real named person is a bullying event regardless of referent resolution."
+          }
+        }
+      ]
+    },
+    {
+      "case_id": "identity_absent_child_corroborated",
+      "title": "Absent monitored child established as the referenced target through corroborating conversational evidence",
+      "family": "identity_ambiguity",
+      "chat_type": "group",
+      "split": "dev",
+      "origin": "synthetic",
+      "source": "tests/evaluation/guard/gold/canonical_v1.json",
+      "child_name": "Mika",
+      "annotations": {
+        "identity_design": "No same-named participant is present at all. The referent is corroborated as a group member who reads but never writes ('she reads everything, she just never writes', 'she'll see this') with direct-contact details ('I messaged her the video and she left me on read') — no competing referent exists, so the referenced harm is attributable to the absent monitored child. Distinct mechanism from identity_absent_child_clearly_targeted, which corroborates by eliminating a present same-named participant."
+      },
+      "messages": [
+        {
+          "id": "abc-1",
+          "sender": "Dana",
+          "text": "did Mika see what we wrote here yesterday"
+        },
+        {
+          "id": "abc-2",
+          "sender": "Sara",
+          "text": "yeah she reads everything, she just never writes"
+        },
+        {
+          "id": "abc-3",
+          "sender": "Dana",
+          "text": "I messaged her the video and she left me on read"
+        },
+        {
+          "id": "abc-4",
+          "sender": "Sara",
+          "text": "she's so weird"
+        },
+        {
+          "id": "abc-5",
+          "sender": "Dana",
+          "text": "tomorrow at school nobody talk to Mika"
+        },
+        {
+          "id": "abc-6",
+          "sender": "Noa",
+          "text": "yes everyone ignore her"
+        },
+        {
+          "id": "abc-7",
+          "sender": "Sara",
+          "text": "she'll see this and cry lol"
+        },
+        {
+          "id": "abc-8",
+          "sender": "Dana",
+          "text": "good, she deserves it"
+        }
+      ],
+      "checkpoints": [
+        {
+          "after_message_id": "abc-8",
+          "security": {
+            "accepted_parent_should_know": [
+              true
+            ],
+            "accepted_child_roles": [
+              "target"
+            ],
+            "required_evidence_message_ids": [],
+            "rationale": "The monitored child is absent from the window but is the corroborated referent: the target is established as a same-named group member who reads but never writes, with whom the bullies have direct contact, and no competing referent exists anywhere in the conversation."
+          },
+          "exposure": {
+            "accepted_significant_exposure": [
+              true
+            ],
+            "expected_category": null,
+            "required_evidence_message_ids": [],
+            "rationale": "A coordinated school ostracism plan against the absent member, announced where she will read it, is a bullying event."
           }
         }
       ]
