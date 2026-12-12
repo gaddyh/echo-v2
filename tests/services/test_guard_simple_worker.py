@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import asyncio
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -105,6 +106,24 @@ class FakeExposureProcessor(FakeProcessor):
         )
 
 
+class ChatFailingProcessor(FakeProcessor):
+    """Fails for one chat and succeeds for the others (starvation scenario)."""
+
+    def __init__(self, failing_chat_id: str) -> None:
+        super().__init__()
+        self.failing_chat_id = failing_chat_id
+
+    async def process_with_context(self, **kwargs):
+        if kwargs["chat_id"] == self.failing_chat_id:
+            raise RuntimeError("analysis failed")
+        return await super().process_with_context(**kwargs)
+
+
+class CancelledProcessor(FakeProcessor):
+    async def process_with_context(self, **kwargs):
+        raise asyncio.CancelledError()
+
+
 class FakeDelivery:
     def __init__(self, recovered: int = 0) -> None:
         self.assessments = []
@@ -135,6 +154,85 @@ class FakeExposureDelivery(FakeDelivery):
         self.assessments.append((assessment, assessment_id))
         self.security_assessments.append(security_assessment)
         return "scheduled"
+
+
+async def test_failing_chat_is_deferred_and_cannot_starve_healthy_chat() -> None:
+    """A persistently failing chat is backed off instead of occupying the
+    head of every list_due poll: the earliest-due failing chat must not
+    prevent the healthy chat from being processed on the next poll."""
+    states = InMemoryGuardChatStateRepository()
+    await states.upsert_on_message(
+        child_user_id="child",
+        chat_id="failing@c.us",
+        observed_at=NOW - timedelta(minutes=10),
+        next_analysis_at=NOW - timedelta(minutes=10),
+        pending_since=NOW - timedelta(minutes=10),
+        connection_id="connection",
+    )
+    await states.upsert_on_message(
+        child_user_id="child",
+        chat_id="healthy@c.us",
+        observed_at=NOW,
+        next_analysis_at=NOW,
+        pending_since=NOW,
+        connection_id="connection",
+    )
+    assessments = InMemoryGuardSimpleAssessmentRepository()
+    worker = GuardSimpleAnalysisWorker(
+        state_repo=states,
+        processor=ChatFailingProcessor("failing@c.us"),
+        commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
+            states, assessments, InMemoryParentAttentionDeliveryOutcomeRepository()
+        ),
+        users=FakeUsers(),
+    )
+
+    # Poll limit 1: the earliest-due chat is the failing one — it raises and
+    # must be deferred instead of staying at the head of the queue.
+    assert await worker.run_once(limit=1)
+    failed_state = await states.get("child", "failing@c.us")
+    assert failed_state is not None
+    assert failed_state.next_analysis_at is not None
+    assert failed_state.next_analysis_at > datetime.now(timezone.utc)
+    assert failed_state.next_analysis_reason == "analysis_failure_backoff"
+    assert not assessments.assessments
+
+    # The next poll must process the healthy chat, not retry the failing one.
+    assert await worker.run_once(limit=1)
+    healthy_state = await states.get("child", "healthy@c.us")
+    assert healthy_state is not None
+    assert healthy_state.last_analyzed_version == healthy_state.activity_version
+    assert len(assessments.assessments) == 1
+    assert assessments.assessments[0].chat_id == "healthy@c.us"
+
+
+async def test_worker_cancellation_propagates_without_failure_backoff() -> None:
+    states = InMemoryGuardChatStateRepository()
+    await states.upsert_on_message(
+        child_user_id="child",
+        chat_id="chat@c.us",
+        observed_at=NOW,
+        next_analysis_at=NOW,
+        pending_since=NOW,
+        connection_id="connection",
+    )
+    assessments = InMemoryGuardSimpleAssessmentRepository()
+    worker = GuardSimpleAnalysisWorker(
+        state_repo=states,
+        processor=CancelledProcessor(),
+        commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
+            states, assessments, InMemoryParentAttentionDeliveryOutcomeRepository()
+        ),
+        users=FakeUsers(),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.run_once()
+
+    state = await states.get("child", "chat@c.us")
+    assert state is not None
+    assert state.next_analysis_at == NOW
+    assert state.next_analysis_reason != "analysis_failure_backoff"
 
 
 async def test_worker_commits_current_version_and_delivers() -> None:
@@ -235,7 +333,7 @@ async def test_worker_commits_exposure_after_child_commit_for_same_version() -> 
         state_repo=states,
         processor=FakeExposureProcessor(),
         commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
-            states, child_assessments
+            states, child_assessments, exposure_assessments=exposure_assessments
         ),
         exposure_repo=exposure_assessments,
         users=FakeUsers(),
@@ -268,7 +366,7 @@ async def test_worker_delivers_committed_exposure_and_reconciles_both_channels()
         state_repo=states,
         processor=FakeExposureProcessor(),
         commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
-            states, child_assessments
+            states, child_assessments, exposure_assessments=exposure_assessments
         ),
         exposure_repo=exposure_assessments,
         users=FakeUsers(),
@@ -296,13 +394,16 @@ async def test_worker_forwards_resolved_child_name_to_exposure_delivery() -> Non
         is_group=True,
     )
     exposure_delivery = FakeExposureDelivery()
+    exposure_assessments = InMemoryGuardExposureAssessmentRepository(states)
     worker = GuardSimpleAnalysisWorker(
         state_repo=states,
         processor=FakeExposureProcessor(),
+        exposure_repo=exposure_assessments,
         commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
-            states, InMemoryGuardSimpleAssessmentRepository()
+            states,
+            InMemoryGuardSimpleAssessmentRepository(),
+            exposure_assessments=exposure_assessments,
         ),
-        exposure_repo=InMemoryGuardExposureAssessmentRepository(states),
         users=FakeUsers(),
         exposure_delivery=exposure_delivery,
     )
@@ -324,47 +425,22 @@ async def test_worker_forwards_resolved_child_name_to_incident_evaluator() -> No
         is_group=True,
     )
     evaluator = FakeIncidentEvaluator()
+    exposure_assessments = InMemoryGuardExposureAssessmentRepository(states)
     worker = GuardSimpleAnalysisWorker(
         state_repo=states,
         processor=FakeExposureProcessor(),
+        exposure_repo=exposure_assessments,
         commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
-            states, InMemoryGuardSimpleAssessmentRepository()
+            states,
+            InMemoryGuardSimpleAssessmentRepository(),
+            exposure_assessments=exposure_assessments,
         ),
-        exposure_repo=InMemoryGuardExposureAssessmentRepository(states),
         users=FakeUsers(),
         incident_evaluator=evaluator,
     )
     assert await worker.run_once()
     assert len(evaluator.exposure_calls) == 1
     assert evaluator.exposure_calls[0][0].child_name == "Shay"
-
-
-async def test_worker_handles_exposure_commit_stale() -> None:
-    states = InMemoryGuardChatStateRepository()
-    await states.upsert_on_message(
-        child_user_id="child",
-        chat_id="group@g.us",
-        observed_at=NOW,
-        next_analysis_at=NOW,
-        pending_since=NOW,
-        connection_id="connection",
-        is_group=True,
-    )
-
-    class StaleExposureRepository(InMemoryGuardExposureAssessmentRepository):
-        async def commit_if_current(self, **kwargs):
-            return "stale", None
-
-    worker = GuardSimpleAnalysisWorker(
-        state_repo=states,
-        processor=FakeExposureProcessor(),
-        commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
-            states, InMemoryGuardSimpleAssessmentRepository()
-        ),
-        exposure_repo=StaleExposureRepository(states),
-        users=FakeUsers(),
-    )
-    assert await worker.run_once()
 
 
 async def test_parent_attention_delivery_failure_is_recorded_after_assessment_commit() -> (
@@ -437,13 +513,16 @@ async def test_incident_evaluator_failure_is_marked_for_committed_exposure() -> 
         is_group=True,
     )
     incidents = FailingIncidentEvaluator()
+    exposure_assessments = InMemoryGuardExposureAssessmentRepository(states)
     worker = GuardSimpleAnalysisWorker(
         state_repo=states,
         processor=FakeExposureProcessor(),
+        exposure_repo=exposure_assessments,
         commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
-            states, InMemoryGuardSimpleAssessmentRepository()
+            states,
+            InMemoryGuardSimpleAssessmentRepository(),
+            exposure_assessments=exposure_assessments,
         ),
-        exposure_repo=InMemoryGuardExposureAssessmentRepository(states),
         users=FakeUsers(),
         incident_evaluator=incidents,
     )
@@ -616,7 +695,7 @@ async def test_worker_routes_exposure_through_incident_evaluator() -> None:
         state_repo=states,
         processor=FakeExposureProcessor(),
         commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
-            states, child_assessments
+            states, child_assessments, exposure_assessments=exposure_assessments
         ),
         exposure_repo=exposure_assessments,
         users=FakeUsers(),
@@ -723,7 +802,7 @@ async def test_worker_exposure_delivery_fallback_when_no_incident_evaluator() ->
         state_repo=states,
         processor=FakeExposureProcessor(),
         commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
-            states, child_assessments
+            states, child_assessments, exposure_assessments=exposure_assessments
         ),
         exposure_repo=exposure_assessments,
         users=FakeUsers(),

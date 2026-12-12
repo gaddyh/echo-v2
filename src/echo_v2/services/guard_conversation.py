@@ -278,6 +278,37 @@ class SimpleGuardConversationBuilder:
             boundary=boundary,
         )
         messages = list(window.messages)
+        window_ids = {message.id for message in messages}
+        if any(message.id not in window_ids for message in batch):
+            # Out-of-order straggler: the capped window (the last
+            # max_messages of the day ending at the batch boundary) cannot
+            # contain the oldest pending message once ≥ max_messages newer
+            # same-day messages exist. Missing batch members are always a
+            # chronological prefix, so re-anchor the batch at the straggler
+            # itself — as the boundary's maximum tuple it is always inside
+            # the reloaded capped window. The dropped pendings anchor the
+            # next batch, so every pending message is eventually processed.
+            _logger.warning(
+                "guard conversation re-anchored at out-of-order straggler "
+                "child_user_id=%s chat_id=%s batch=%d reduced_to=%d window_count=%d",
+                child_user_id,
+                chat_id,
+                len(batch),
+                1,
+                len(messages),
+            )
+            batch = batch[:1]
+            boundary = batch[0]
+            window_end = _aware_utc(boundary.timestamp)
+            window = await self._messages.list_for_chat_window(
+                user_id=child_user_id,
+                chat_id=chat_id,
+                since=window_start,
+                until=local_end.astimezone(timezone.utc),
+                limit=self._max_messages,
+                boundary=boundary,
+            )
+            messages = list(window.messages)
         _logger.info(
             "guard conversation window child_user_id=%s chat_id=%s count=%d truncated=%s pending=%d batch=%d day=%s",
             child_user_id,

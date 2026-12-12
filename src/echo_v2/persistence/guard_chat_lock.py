@@ -69,9 +69,17 @@ class PostgresGuardChatLock:
         session = self._session_factory()
         acquired = False
         try:
-            result = await session.execute(
-                text("SELECT pg_try_advisory_lock(:key)"), {"key": key}
-            )
+            try:
+                result = await session.execute(
+                    text("SELECT pg_try_advisory_lock(:key)"), {"key": key}
+                )
+            except BaseException:
+                # The acquisition outcome is unknown — the server may have
+                # granted the session-scoped lock before the cancellation or
+                # error arrived. A connection that may still hold the lock
+                # must never return to the pool.
+                await self._discard(session, child_user_id, chat_id)
+                raise
             acquired = bool(result.scalar_one())
             yield acquired
         finally:

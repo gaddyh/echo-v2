@@ -209,12 +209,16 @@ async def _commit_and_track(
 
     Returns (commit_status, assessment_id, tracker_result).
     """
-    status, assessment_id = await commit_repo.commit_if_current(
+    outcome = await commit_repo.commit_batch_outcome(
         child_user_id=child_user_id,
         chat_id=chat_id,
         target_version=target_version,
         assessment=assessment,
+        processed_message_ids=[],
+        analyzed_at=_T0,
     )
+    status = outcome.status
+    assessment_id = outcome.security_assessment_id
     tracker_result = "not_committed"
     if status in {"committed", "completed"} and assessment_id:
         tracker_result = await tracker.evaluate_security(

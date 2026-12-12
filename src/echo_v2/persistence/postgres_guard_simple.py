@@ -10,14 +10,22 @@ from sqlalchemy import CursorResult, and_, desc, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from echo_v2.domain.guard_exposure import ExposureAssessment
 from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload
 from echo_v2.domain.guard_simple import ChildRole, SafetyAssessment
 from echo_v2.persistence.guard_judge_evaluations import enqueue_guard_judge_job
-from echo_v2.persistence.guard_simple_repositories import GuardProcessingIntegrityError
+from echo_v2.persistence.guard_simple_repositories import (
+    BatchCommitOutcome,
+    GuardProcessingIntegrityError,
+)
 from echo_v2.persistence.orm import (
     GuardChatStateRow,
     GuardSimpleAssessmentRow,
     MessageRow,
+)
+from echo_v2.persistence.postgres_guard_exposure import (
+    find_existing_exposure_id,
+    insert_exposure_in_session,
 )
 
 _logger = logging.getLogger("echo_v2.persistence.postgres_guard_simple")
@@ -244,15 +252,36 @@ class PostgresGuardSimpleAssessmentRepository:
             await session.commit()
             return result.rowcount > 0
 
-    async def commit_if_current(
+    async def commit_batch_outcome(
         self,
         *,
         child_user_id: str,
         chat_id: str,
         target_version: int,
         assessment: SafetyAssessment,
+        processed_message_ids: list[str],
+        analyzed_at: datetime,
         judge_job: GuardJudgeJobPayload | None = None,
-    ) -> tuple[str, str | None]:
+        exposure_assessment: ExposureAssessment | None = None,
+        exposure_judge_job: GuardJudgeJobPayload | None = None,
+        parent_should_know: bool | None = None,
+    ) -> BatchCommitOutcome:
+        """Atomically persist one analysis-batch outcome in one transaction.
+
+        Committed batches insert the Security assessment (and its judge
+        job), the Exposure assessment (and its judge job) when required,
+        and advance the processing checkpoint (mark the selected pendings
+        with the rowcount validation, reschedule or drain). A failure
+        anywhere rolls back everything, so the retry starts clean and can
+        never duplicate assessments or judge jobs. Retryable
+        (media-deferral) batches insert neither a new row nor a new judge
+        job when an assessment with the same window ids and content hash
+        already exists; a materially changed assessment gets a new
+        immutable row and a fresh judgment.
+
+        Serialized by the per-(child, chat) advisory lock the worker holds
+        across analysis and persistence.
+        """
         values: dict[str, Any] = {
             "child_user_id": assessment.child_user_id,
             "connection_id": assessment.connection_id,
@@ -285,80 +314,6 @@ class PostgresGuardSimpleAssessmentRepository:
             values["id"] = assessment.id
         async with self._session_factory() as session:
             try:
-                state_exists = (
-                    await session.execute(
-                        select(GuardChatStateRow.child_user_id).where(
-                            GuardChatStateRow.child_user_id == child_user_id,
-                            GuardChatStateRow.chat_id == chat_id,
-                        )
-                    )
-                ).scalar_one_or_none()
-                if state_exists is None:
-                    await session.rollback()
-                    return "missing", None
-                result_id = (
-                    await session.execute(
-                        pg_insert(GuardSimpleAssessmentRow)
-                        .values(values)
-                        .returning(GuardSimpleAssessmentRow.id)
-                    )
-                ).scalar_one()
-                now = datetime.now(timezone.utc)
-                retry_at_value = assessment.diagnostics.get("next_media_retry_at")
-                if isinstance(retry_at_value, str):
-                    retry_at_value = datetime.fromisoformat(retry_at_value)
-                retry_at = retry_at_value
-                retryable = assessment.diagnostics.get(
-                    "retryable_media_evidence"
-                ) is True and isinstance(retry_at, datetime)
-                if retryable:
-                    await session.execute(
-                        update(GuardChatStateRow)
-                        .where(
-                            GuardChatStateRow.child_user_id == child_user_id,
-                            GuardChatStateRow.chat_id == chat_id,
-                        )
-                        .values(
-                            next_analysis_at=retry_at,
-                            next_analysis_reason="incomplete_media_evidence",
-                            last_parent_should_know=assessment.parent_should_know,
-                            last_analysis_at=now,
-                            updated_at=now,
-                        )
-                    )
-                    await session.commit()
-                    return "deferred", str(result_id)
-                if judge_job is not None:
-                    try:
-                        async with session.begin_nested():
-                            await enqueue_guard_judge_job(
-                                session,
-                                child_user_id=child_user_id,
-                                assessment_id=str(result_id),
-                                payload=judge_job,
-                            )
-                    except Exception:
-                        _logger.exception(
-                            "failed to enqueue Security judge assessment_id=%s",
-                            result_id,
-                        )
-                await session.commit()
-                return "committed", str(result_id)
-            except Exception:
-                await session.rollback()
-                raise
-
-    async def advance_processing_checkpoint(
-        self,
-        *,
-        child_user_id: str,
-        chat_id: str,
-        processed_message_ids: list[str],
-        analyzed_at: datetime,
-        parent_should_know: bool | None = None,
-    ) -> tuple[str, int]:
-        async with self._session_factory() as session:
-            try:
                 state = (
                     await session.execute(
                         select(GuardChatStateRow)
@@ -371,71 +326,186 @@ class PostgresGuardSimpleAssessmentRepository:
                 ).scalar_one_or_none()
                 if state is None:
                     await session.rollback()
-                    return "missing", 0
-                marked = cast(
-                    CursorResult[Any],
-                    await session.execute(
-                        update(MessageRow)
-                        .where(
-                            MessageRow.id.in_(processed_message_ids),
-                            MessageRow.guard_processed_at.is_(None),
-                        )
-                        .values(guard_processed_at=analyzed_at)
-                    ),
-                ).rowcount
-                if marked != len(processed_message_ids):
-                    await session.rollback()
-                    raise GuardProcessingIntegrityError(
-                        f"expected to mark {len(processed_message_ids)} messages for "
-                        f"{child_user_id}/{chat_id} but marked {marked}"
+                    return BatchCommitOutcome("missing", None, None, "missing", 0)
+                retry_at_value = assessment.diagnostics.get("next_media_retry_at")
+                if isinstance(retry_at_value, str):
+                    retry_at_value = datetime.fromisoformat(retry_at_value)
+                retry_at = retry_at_value
+                retryable = assessment.diagnostics.get(
+                    "retryable_media_evidence"
+                ) is True and isinstance(retry_at, datetime)
+                if retryable:
+                    assert retry_at is not None
+                    existing_id = await find_existing_simple_id(
+                        session,
+                        child_user_id=child_user_id,
+                        chat_id=chat_id,
+                        input_message_ids=list(assessment.input_message_ids),
+                        input_content_hash=assessment.input_content_hash,
                     )
-                remaining = int(
+                    if existing_id is not None:
+                        security_id = existing_id
+                    else:
+                        security_id = str(
+                            (
+                                await session.execute(
+                                    pg_insert(GuardSimpleAssessmentRow)
+                                    .values(values)
+                                    .returning(GuardSimpleAssessmentRow.id)
+                                )
+                            ).scalar_one()
+                        )
+                        if judge_job is not None:
+                            await self._enqueue_judge_job(
+                                session,
+                                child_user_id=child_user_id,
+                                assessment_id=security_id,
+                                judge_job=judge_job,
+                            )
+                    exposure_id: str | None = None
+                    if exposure_assessment is not None:
+                        exposure_id = await self._insert_or_existing_exposure(
+                            session,
+                            child_user_id=child_user_id,
+                            chat_id=chat_id,
+                            target_version=target_version,
+                            assessment=exposure_assessment,
+                            judge_job=exposure_judge_job,
+                        )
+                    await session.execute(
+                        update(GuardChatStateRow)
+                        .where(
+                            GuardChatStateRow.child_user_id == child_user_id,
+                            GuardChatStateRow.chat_id == chat_id,
+                        )
+                        .values(
+                            next_analysis_at=retry_at,
+                            next_analysis_reason="incomplete_media_evidence",
+                            last_parent_should_know=assessment.parent_should_know,
+                            last_analysis_at=analyzed_at,
+                            updated_at=analyzed_at,
+                        )
+                    )
+                    await session.commit()
+                    return BatchCommitOutcome(
+                        "deferred", security_id, exposure_id, "skipped", 0
+                    )
+                security_id = str(
                     (
                         await session.execute(
-                            select(func.count())
-                            .select_from(MessageRow)
-                            .where(
-                                MessageRow.user_id == child_user_id,
-                                MessageRow.chat_id == chat_id,
-                                MessageRow.guard_processed_at.is_(None),
-                            )
+                            pg_insert(GuardSimpleAssessmentRow)
+                            .values(values)
+                            .returning(GuardSimpleAssessmentRow.id)
                         )
                     ).scalar_one()
                 )
-                if remaining > 0:
-                    await session.execute(
-                        update(GuardChatStateRow)
-                        .where(
-                            GuardChatStateRow.child_user_id == child_user_id,
-                            GuardChatStateRow.chat_id == chat_id,
-                        )
-                        .values(
-                            next_analysis_at=analyzed_at,
-                            next_analysis_reason="bounded_batch_backlog",
-                            last_parent_should_know=parent_should_know,
-                            last_analysis_at=analyzed_at,
-                            updated_at=analyzed_at,
-                        )
+                if judge_job is not None:
+                    await self._enqueue_judge_job(
+                        session,
+                        child_user_id=child_user_id,
+                        assessment_id=security_id,
+                        judge_job=judge_job,
+                    )
+                if exposure_assessment is not None:
+                    exposure_id = await insert_exposure_in_session(
+                        session,
+                        child_user_id=child_user_id,
+                        target_version=target_version,
+                        assessment=exposure_assessment,
+                        judge_job=exposure_judge_job,
                     )
                 else:
-                    await session.execute(
-                        update(GuardChatStateRow)
-                        .where(
-                            GuardChatStateRow.child_user_id == child_user_id,
-                            GuardChatStateRow.chat_id == chat_id,
-                        )
-                        .values(
-                            last_analyzed_version=state.activity_version,
-                            last_parent_should_know=parent_should_know,
-                            last_analysis_at=analyzed_at,
-                            pending_since=None,
-                            next_analysis_at=None,
-                            next_analysis_reason=None,
-                            updated_at=analyzed_at,
-                        )
-                    )
+                    exposure_id = None
+                checkpoint_status, remaining = await _advance_checkpoint_in_session(
+                    session,
+                    child_user_id=child_user_id,
+                    chat_id=chat_id,
+                    processed_message_ids=processed_message_ids,
+                    analyzed_at=analyzed_at,
+                    parent_should_know=parent_should_know,
+                )
                 await session.commit()
-                return ("scheduled" if remaining > 0 else "drained"), remaining
+                return BatchCommitOutcome(
+                    "committed", security_id, exposure_id, checkpoint_status, remaining
+                )
+            except Exception:
+                await session.rollback()
+                raise
+
+    async def _enqueue_judge_job(
+        self,
+        session: AsyncSession,
+        *,
+        child_user_id: str,
+        assessment_id: str,
+        judge_job: GuardJudgeJobPayload,
+    ) -> None:
+        """Enqueue inside the caller's transaction; an enqueue failure is
+        contained by a savepoint — the assessment itself is preserved."""
+        try:
+            async with session.begin_nested():
+                await enqueue_guard_judge_job(
+                    session,
+                    child_user_id=child_user_id,
+                    assessment_id=assessment_id,
+                    payload=judge_job,
+                )
+        except Exception:
+            _logger.exception(
+                "failed to enqueue Security judge assessment_id=%s",
+                assessment_id,
+            )
+
+    async def _insert_or_existing_exposure(
+        self,
+        session: AsyncSession,
+        *,
+        child_user_id: str,
+        chat_id: str,
+        target_version: int,
+        assessment: ExposureAssessment,
+        judge_job: GuardJudgeJobPayload | None,
+    ) -> str | None:
+        """Deferred batches only: reuse the unchanged Exposure assessment
+        (same window ids and content hash) instead of duplicating it."""
+        existing_id = await find_existing_exposure_id(
+            session,
+            child_user_id=child_user_id,
+            chat_id=chat_id,
+            input_message_ids=list(assessment.input_message_ids),
+            input_content_hash=assessment.input_content_hash,
+        )
+        if existing_id is not None:
+            return existing_id
+        return await insert_exposure_in_session(
+            session,
+            child_user_id=child_user_id,
+            target_version=target_version,
+            assessment=assessment,
+            judge_job=judge_job,
+        )
+
+    async def advance_processing_checkpoint(
+        self,
+        *,
+        child_user_id: str,
+        chat_id: str,
+        processed_message_ids: list[str],
+        analyzed_at: datetime,
+        parent_should_know: bool | None = None,
+    ) -> tuple[str, int]:
+        async with self._session_factory() as session:
+            try:
+                outcome = await _advance_checkpoint_in_session(
+                    session,
+                    child_user_id=child_user_id,
+                    chat_id=chat_id,
+                    processed_message_ids=processed_message_ids,
+                    analyzed_at=analyzed_at,
+                    parent_should_know=parent_should_know,
+                )
+                await session.commit()
+                return outcome
             except Exception:
                 await session.rollback()
                 raise
@@ -498,6 +568,127 @@ class PostgresGuardSimpleAssessmentRepository:
             except Exception:
                 await session.rollback()
                 raise
+
+
+async def _advance_checkpoint_in_session(
+    session: AsyncSession,
+    *,
+    child_user_id: str,
+    chat_id: str,
+    processed_message_ids: list[str],
+    analyzed_at: datetime,
+    parent_should_know: bool | None = None,
+) -> tuple[str, int]:
+    """Mark the selected pendings processed and reschedule or drain, inside
+    the caller's transaction (no commit — the caller owns the transaction)."""
+    state = (
+        await session.execute(
+            select(GuardChatStateRow)
+            .where(
+                GuardChatStateRow.child_user_id == child_user_id,
+                GuardChatStateRow.chat_id == chat_id,
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if state is None:
+        return "missing", 0
+    marked = cast(
+        CursorResult[Any],
+        await session.execute(
+            update(MessageRow)
+            .where(
+                MessageRow.id.in_(processed_message_ids),
+                MessageRow.guard_processed_at.is_(None),
+            )
+            .values(guard_processed_at=analyzed_at)
+        ),
+    ).rowcount
+    if marked != len(processed_message_ids):
+        raise GuardProcessingIntegrityError(
+            f"expected to mark {len(processed_message_ids)} messages for "
+            f"{child_user_id}/{chat_id} but marked {marked}"
+        )
+    remaining = int(
+        (
+            await session.execute(
+                select(func.count())
+                .select_from(MessageRow)
+                .where(
+                    MessageRow.user_id == child_user_id,
+                    MessageRow.chat_id == chat_id,
+                    MessageRow.guard_processed_at.is_(None),
+                )
+            )
+        ).scalar_one()
+    )
+    if remaining > 0:
+        await session.execute(
+            update(GuardChatStateRow)
+            .where(
+                GuardChatStateRow.child_user_id == child_user_id,
+                GuardChatStateRow.chat_id == chat_id,
+            )
+            .values(
+                next_analysis_at=analyzed_at,
+                next_analysis_reason="bounded_batch_backlog",
+                last_parent_should_know=parent_should_know,
+                last_analysis_at=analyzed_at,
+                updated_at=analyzed_at,
+            )
+        )
+    else:
+        await session.execute(
+            update(GuardChatStateRow)
+            .where(
+                GuardChatStateRow.child_user_id == child_user_id,
+                GuardChatStateRow.chat_id == chat_id,
+            )
+            .values(
+                last_analyzed_version=state.activity_version,
+                last_parent_should_know=parent_should_know,
+                last_analysis_at=analyzed_at,
+                pending_since=None,
+                next_analysis_at=None,
+                next_analysis_reason=None,
+                updated_at=analyzed_at,
+            )
+        )
+    return ("scheduled" if remaining > 0 else "drained"), remaining
+
+
+async def find_existing_simple_id(
+    session: AsyncSession,
+    *,
+    child_user_id: str,
+    chat_id: str,
+    input_message_ids: list[str],
+    input_content_hash: str | None,
+) -> str | None:
+    """The most recent Security assessment of exactly this content, if any.
+
+    Used by the atomic batch commit to keep media-deferral retries
+    idempotent: an unchanged assessment (same window ids and content hash)
+    generates no new row and no new judge job, while a materially changed
+    assessment (grown window or completed enrichment) hashes differently
+    and is treated as new.
+    """
+    if input_content_hash is None:
+        return None
+    row_id = (
+        await session.execute(
+            select(GuardSimpleAssessmentRow.id)
+            .where(
+                GuardSimpleAssessmentRow.child_user_id == child_user_id,
+                GuardSimpleAssessmentRow.chat_id == chat_id,
+                GuardSimpleAssessmentRow.input_message_ids == input_message_ids,
+                GuardSimpleAssessmentRow.input_content_hash == input_content_hash,
+            )
+            .order_by(GuardSimpleAssessmentRow.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    return str(row_id) if row_id is not None else None
 
 
 def _json_safe_diagnostics(value: Any) -> Any:

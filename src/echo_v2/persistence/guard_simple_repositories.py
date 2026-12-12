@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from echo_v2.domain.guard import GuardChatState
+from echo_v2.domain.guard_exposure import ExposureAssessment
 from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload
 from echo_v2.domain.guard_simple import SafetyAssessment
 from echo_v2.persistence.chat_repositories import InMemoryMessageRepository
@@ -16,23 +17,56 @@ from echo_v2.persistence.parent_attention_delivery import (
 )
 from echo_v2.services.guard_taxonomy import GuardDecision
 
+if TYPE_CHECKING:
+    # Imported lazily to avoid the circular import with
+    # guard_exposure_repositories (which imports GuardJudgeJobEnqueuer).
+    from echo_v2.persistence.guard_exposure_repositories import (
+        InMemoryGuardExposureAssessmentRepository,
+    )
+
 
 class GuardProcessingIntegrityError(RuntimeError):
     """Fewer messages were marked processed than were selected for the batch."""
 
 
+@dataclass(frozen=True)
+class BatchCommitOutcome:
+    """The result of atomically persisting one analysis-batch outcome."""
+
+    status: str
+    security_assessment_id: str | None
+    exposure_assessment_id: str | None
+    checkpoint_status: str
+    remaining_pending: int
+
+
 @runtime_checkable
 class GuardSimpleAssessmentCommitRepository(Protocol):
-    async def commit_if_current(
+    async def commit_batch_outcome(
         self,
         *,
         child_user_id: str,
         chat_id: str,
         target_version: int,
         assessment: SafetyAssessment,
+        processed_message_ids: list[str],
+        analyzed_at: datetime,
         judge_job: GuardJudgeJobPayload | None = None,
-    ) -> tuple[str, str | None]:
-        """Durably persist the assessment (no message marking, no schedule drain)."""
+        exposure_assessment: ExposureAssessment | None = None,
+        exposure_judge_job: GuardJudgeJobPayload | None = None,
+        parent_should_know: bool | None = None,
+    ) -> BatchCommitOutcome:
+        """Atomically persist one analysis-batch outcome.
+
+        Committed batches persist both required assessments, their judge
+        outbox jobs and the processing checkpoint (mark + reschedule/drain)
+        in a single transaction — a failure anywhere rolls back everything,
+        so a retry starts clean and cannot duplicate assessments or judge
+        jobs. Retryable (media-deferral) batches insert neither a new row
+        nor a new judge job when an assessment with the same window ids and
+        content hash already exists; a materially changed assessment gets a
+        new immutable row and a fresh judgment.
+        """
         ...
 
     async def advance_processing_checkpoint(
@@ -272,35 +306,73 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
         outcome_repo: ParentAttentionDeliveryOutcomeRepository | None = None,
         judge_evaluations: GuardJudgeJobEnqueuer | None = None,
         messages: InMemoryMessageRepository | None = None,
+        exposure_assessments: InMemoryGuardExposureAssessmentRepository | None = None,
     ) -> None:
         self._state = state_repo
         self._assessments = assessment_repo
         self._outcomes = outcome_repo
         self._judge_evaluations = judge_evaluations
         self._messages = messages
+        self._exposure_assessments = exposure_assessments
 
-    async def commit_if_current(
+    async def commit_batch_outcome(
         self,
         *,
         child_user_id: str,
         chat_id: str,
         target_version: int,
         assessment: SafetyAssessment,
+        processed_message_ids: list[str],
+        analyzed_at: datetime,
         judge_job: GuardJudgeJobPayload | None = None,
-    ) -> tuple[str, str | None]:
+        exposure_assessment: ExposureAssessment | None = None,
+        exposure_judge_job: GuardJudgeJobPayload | None = None,
+        parent_should_know: bool | None = None,
+    ) -> BatchCommitOutcome:
         state: GuardChatState | None = await self._state.get(child_user_id, chat_id)
         if state is None:
-            return "missing", None
-        assessment_id = await self._assessments.save(assessment)
-        analyzed_at = datetime.now(timezone.utc)
+            return BatchCommitOutcome("missing", None, None, "missing", 0)
+        exposure_id: str | None = None
         retry_at_value = assessment.diagnostics.get("next_media_retry_at")
-        retry_at = retry_at_value if isinstance(retry_at_value, datetime) else None
-        retryable = (
-            assessment.diagnostics.get("retryable_media_evidence") is True
-            and retry_at is not None
-        )
+        if isinstance(retry_at_value, str):
+            retry_at_value = datetime.fromisoformat(retry_at_value)
+        retry_at = retry_at_value
+        retryable = assessment.diagnostics.get(
+            "retryable_media_evidence"
+        ) is True and isinstance(retry_at, datetime)
         if retryable:
             assert retry_at is not None
+            # Unchanged retries persist no new rows and no new judge jobs.
+            existing = self._existing_security(child_user_id, chat_id, assessment)
+            assessment_id = (
+                existing
+                if existing is not None
+                else await self._assessments.save(assessment)
+            )
+            if exposure_assessment is not None:
+                if self._exposure_assessments is None:
+                    raise RuntimeError(
+                        "Exposure assessment provided without an exposure repository"
+                    )
+                existing_exposure = next(
+                    (
+                        row
+                        for row in reversed(self._exposure_assessments.assessments)
+                        if row.child_user_id == child_user_id
+                        and row.chat_id == chat_id
+                        and row.input_message_ids
+                        == exposure_assessment.input_message_ids
+                        and row.input_content_hash
+                        == exposure_assessment.input_content_hash
+                    ),
+                    None,
+                )
+                exposure_id = (
+                    existing_exposure.id
+                    if existing_exposure is not None
+                    and existing_exposure.id is not None
+                    else await self._exposure_assessments.save(exposure_assessment)
+                )
             deferred = await self._state.defer_analysis(
                 child_user_id,
                 chat_id,
@@ -309,14 +381,69 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
                 reason="incomplete_media_evidence",
                 analyzed_at=analyzed_at,
             )
-            return ("deferred", assessment_id) if deferred else ("stale", None)
-        if judge_job is not None and self._judge_evaluations is not None:
-            await self._judge_evaluations.enqueue(
+            status = "deferred" if deferred else "stale"
+            return BatchCommitOutcome(status, assessment_id, exposure_id, "skipped", 0)
+        # Emulate the Postgres single-transaction rollback: snapshot the
+        # in-memory stores so a failure anywhere restores the whole batch.
+        assessments_before = list(self._assessments.assessments)
+        exposure_before = (
+            list(self._exposure_assessments.assessments)
+            if self._exposure_assessments is not None
+            else None
+        )
+        try:
+            assessment_id = await self._assessments.save(assessment)
+            if exposure_assessment is not None:
+                if self._exposure_assessments is None:
+                    raise RuntimeError(
+                        "Exposure assessment provided without an exposure repository"
+                    )
+                exposure_id = await self._exposure_assessments.save(exposure_assessment)
+            if judge_job is not None and self._judge_evaluations is not None:
+                await self._judge_evaluations.enqueue(
+                    child_user_id=child_user_id,
+                    assessment_id=assessment_id,
+                    payload=judge_job,
+                )
+            if (
+                exposure_judge_job is not None
+                and exposure_id is not None
+                and self._judge_evaluations is not None
+            ):
+                await self._judge_evaluations.enqueue(
+                    child_user_id=child_user_id,
+                    assessment_id=exposure_id,
+                    payload=exposure_judge_job,
+                )
+            checkpoint_status, remaining = await self.advance_processing_checkpoint(
                 child_user_id=child_user_id,
-                assessment_id=assessment_id,
-                payload=judge_job,
+                chat_id=chat_id,
+                processed_message_ids=processed_message_ids,
+                analyzed_at=analyzed_at,
+                parent_should_know=parent_should_know,
             )
-        return "committed", assessment_id
+        except Exception:
+            self._assessments.assessments[:] = assessments_before
+            if exposure_before is not None and self._exposure_assessments is not None:
+                self._exposure_assessments.assessments[:] = exposure_before
+            raise
+        return BatchCommitOutcome(
+            "committed", assessment_id, exposure_id, checkpoint_status, remaining
+        )
+
+    def _existing_security(
+        self, child_user_id: str, chat_id: str, assessment: SafetyAssessment
+    ) -> str | None:
+        for row in reversed(self._assessments.assessments):
+            if (
+                row.child_user_id == child_user_id
+                and row.chat_id == chat_id
+                and row.input_message_ids == assessment.input_message_ids
+                and row.input_content_hash == assessment.input_content_hash
+                and row.id is not None
+            ):
+                return row.id
+        return None
 
     async def advance_processing_checkpoint(
         self,

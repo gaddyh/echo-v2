@@ -44,6 +44,12 @@ from echo_v2.services.guard_simple_processor import (
 
 _logger = logging.getLogger("echo_v2.services.guard_simple_worker")
 
+# Fixed backoff for chats whose analysis failed: a persistently failing chat
+# keeps its original past-due schedule and would otherwise occupy the head
+# of every list_due poll (ORDER BY next_analysis_at, LIMIT n), starving
+# healthy chats. Retries continue at this cadence.
+_FAILURE_RETRY_SECONDS = 300.0
+
 
 @asynccontextmanager
 async def _always_acquired() -> AsyncIterator[bool]:
@@ -223,6 +229,7 @@ class GuardSimpleAnalysisWorker:
                     chat.child_user_id,
                     chat.chat_id,
                 )
+                await self._defer_failed_chat(chat)
             touched = True
         if self._incident_evaluator is not None:
             # Incident Tracker is active — skip legacy reconciliation to avoid
@@ -250,6 +257,35 @@ class GuardSimpleAnalysisWorker:
             except Exception:
                 _logger.exception("Baseline B worker loop error")
             await asyncio.sleep(self._poll_interval)
+
+    async def _defer_failed_chat(self, chat: GuardChatState) -> None:
+        """Best-effort failure backoff so a persistently failing chat cannot
+        starve the poll queue. Reuses the existing scheduling mechanism;
+        retries continue at the fixed cadence."""
+        now = datetime.now(timezone.utc)
+        try:
+            deferred = await self._state.defer_analysis(
+                chat.child_user_id,
+                chat.chat_id,
+                chat.activity_version,
+                retry_at=now + timedelta(seconds=_FAILURE_RETRY_SECONDS),
+                reason="analysis_failure_backoff",
+                analyzed_at=now,
+            )
+            if deferred:
+                _logger.info(
+                    "guard simple failure backoff child_user_id=%s chat_id=%s "
+                    "retry_in_seconds=%s",
+                    chat.child_user_id,
+                    chat.chat_id,
+                    _FAILURE_RETRY_SECONDS,
+                )
+        except Exception:
+            _logger.exception(
+                "failed to defer failing chat %s/%s",
+                chat.child_user_id,
+                chat.chat_id,
+            )
 
     async def _process(self, chat: GuardChatState) -> str:
         user_info = await self._users.get_user_info_by_id(chat.child_user_id)
@@ -355,13 +391,22 @@ class GuardSimpleAnalysisWorker:
             assessment.reason,
             len(assessment.input_message_ids),
         )
-        status, assessment_id = await self._commit.commit_if_current(
+        outcome = await self._commit.commit_batch_outcome(
             child_user_id=chat.child_user_id,
             chat_id=chat.chat_id,
             target_version=chat.activity_version,
             assessment=assessment,
+            processed_message_ids=list(
+                prepared.security_conversation.pending_message_ids
+            ),
+            analyzed_at=datetime.now(timezone.utc),
             judge_job=security_judge_job,
+            exposure_assessment=exposure,
+            exposure_judge_job=exposure_judge_job,
+            parent_should_know=assessment.parent_should_know,
         )
+        status = outcome.status
+        assessment_id = outcome.security_assessment_id
         if status not in {"committed", "completed", "deferred"}:
             _logger.info(
                 "Baseline B analysis %s for %s/%s version=%d (not persisted)",
@@ -371,43 +416,15 @@ class GuardSimpleAnalysisWorker:
                 chat.activity_version,
             )
             return status
-        exposure_id: str | None = None
-        exposure_status: str | None = None
-        if exposure is not None and self._exposure is not None:
-            exposure_status, exposure_id = await self._exposure.commit_if_current(
-                child_user_id=chat.child_user_id,
-                chat_id=chat.chat_id,
-                target_version=chat.activity_version,
-                assessment=exposure,
-                judge_job=exposure_judge_job,
-            )
-            if exposure_status != "committed" or exposure_id is None:
-                raise RuntimeError(
-                    f"Exposure assessment could not be persisted for "
-                    f"{chat.child_user_id}/{chat.chat_id} version={chat.activity_version}"
-                )
-        checkpoint_status = "skipped"
-        remaining = 0
-        if status in {"committed", "completed"}:
-            (
-                checkpoint_status,
-                remaining,
-            ) = await self._commit.advance_processing_checkpoint(
-                child_user_id=chat.child_user_id,
-                chat_id=chat.chat_id,
-                processed_message_ids=list(
-                    prepared.security_conversation.pending_message_ids
-                ),
-                analyzed_at=datetime.now(timezone.utc),
-                parent_should_know=assessment.parent_should_know,
-            )
-            _logger.info(
-                "guard checkpoint advanced child_user_id=%s chat_id=%s status=%s remaining=%d",
-                chat.child_user_id,
-                chat.chat_id,
-                checkpoint_status,
-                remaining,
-            )
+        exposure_id = outcome.exposure_assessment_id
+        _logger.info(
+            "guard batch committed child_user_id=%s chat_id=%s status=%s checkpoint=%s remaining=%d",
+            chat.child_user_id,
+            chat.chat_id,
+            status,
+            outcome.checkpoint_status,
+            outcome.remaining_pending,
+        )
         if (
             status in {"committed", "completed"}
             and assessment_id
@@ -502,7 +519,7 @@ class GuardSimpleAnalysisWorker:
                 PipelineEvent(
                     event_name="guard.analysis.completed",
                     pipeline="guard_analysis",
-                    status=exposure_status or "unavailable",
+                    status=status,
                     duration_ms=analysis_ms,
                     user_id_hash=chat.child_user_id,
                     chat_id_hash=chat.chat_id,

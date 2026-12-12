@@ -10,6 +10,7 @@ import pytest
 
 from echo_v2.domain.guard_exposure import ExposureAssessment, ExposureCategory
 from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload
+from echo_v2.domain.guard_simple import ChildRole, SafetyAssessment
 from echo_v2.domain.parent_attention import ParentAttentionOutcomeStatus
 from echo_v2.persistence.guard_exposure_delivery import (
     ExposureDeliveryOutcome,
@@ -24,6 +25,9 @@ from echo_v2.persistence.postgres_guard_exposure import (
 )
 from echo_v2.persistence.postgres_guard_exposure_delivery import (
     PostgresExposureDeliveryRepository,
+)
+from echo_v2.persistence.postgres_guard_simple import (
+    PostgresGuardSimpleAssessmentRepository,
 )
 from tests.persistence.conftest import insert_user
 
@@ -76,6 +80,30 @@ def assessment(
     )
 
 
+def security_assessment(child: str, connection_id: str) -> SafetyAssessment:
+    return SafetyAssessment(
+        parent_should_know=False,
+        child_role=ChildRole.PARTICIPANT,
+        summary="No concern.",
+        evidence_message_ids=(),
+        reason="Ordinary conversation.",
+        input_message_ids=("m1", "m2"),
+        input_content_hash="hash",
+        child_user_id=child,
+        connection_id=connection_id,
+        chat_id="class@g.us",
+        chat_type="group",
+        chat_name="Class group",
+        timezone="UTC",
+        window_start=NOW.replace(hour=0),
+        window_end=NOW,
+        model="test",
+        prompt_version="test",
+        analyzer_version="test",
+        created_at=NOW,
+    )
+
+
 async def test_exposure_commit_enqueues_judge_job_atomically(
     session_factory, clean_db
 ) -> None:
@@ -107,19 +135,23 @@ async def test_exposure_commit_enqueues_judge_job_atomically(
         judge_model="judge-model",
         judge_provider="openai",
     )
-    status, assessment_id = await PostgresGuardExposureAssessmentRepository(
+    outcome = await PostgresGuardSimpleAssessmentRepository(
         session_factory
-    ).commit_if_current(
+    ).commit_batch_outcome(
         child_user_id=child,
         chat_id="class@g.us",
         target_version=1,
-        assessment=assessment(child, connection_id, decision=False),
-        judge_job=payload,
+        assessment=security_assessment(child, connection_id),
+        exposure_assessment=assessment(child, connection_id, decision=False),
+        processed_message_ids=[],
+        analyzed_at=NOW,
+        exposure_judge_job=payload,
     )
 
-    assert status == "committed" and assessment_id
+    assert outcome.status == "committed"
+    assert outcome.exposure_assessment_id
     [job] = await PostgresGuardJudgeEvaluationRepository(session_factory).claim_due()
-    assert job.assessment_id == assessment_id
+    assert job.assessment_id == outcome.exposure_assessment_id
     assert job.guard_type == "exposure"
     assert job.serialized_input == payload.serialized_input
 
@@ -265,27 +297,25 @@ async def test_exposure_commit_requires_existing_guard_state(
             },
         )
         await session.commit()
-    repository = PostgresGuardExposureAssessmentRepository(session_factory)
-    status, item_id = await repository.commit_if_current(
-        child_user_id=child,
-        chat_id="class@g.us",
-        target_version=1,
-        assessment=assessment(child, connection_id, decision=True),
-    )
+    repo = PostgresGuardSimpleAssessmentRepository(session_factory)
+
+    async def commit(chat: str, version: int) -> tuple[str, str | None]:
+        outcome = await repo.commit_batch_outcome(
+            child_user_id=child,
+            chat_id=chat,
+            target_version=version,
+            assessment=security_assessment(child, connection_id),
+            exposure_assessment=assessment(child, connection_id, decision=True),
+            processed_message_ids=[],
+            analyzed_at=NOW,
+        )
+        return outcome.status, outcome.exposure_assessment_id
+
+    status, item_id = await commit("class@g.us", 1)
     # Version drift during analysis is benign under the per-chat lock — the
     # Exposure result for a committed batch must not be dropped.
-    drifted_status, drifted_id = await repository.commit_if_current(
-        child_user_id=child,
-        chat_id="class@g.us",
-        target_version=99,
-        assessment=assessment(child, connection_id, decision=True),
-    )
-    missing_status, missing_id = await repository.commit_if_current(
-        child_user_id=child,
-        chat_id="absent@g.us",
-        target_version=1,
-        assessment=assessment(child, connection_id, decision=True),
-    )
-    assert (status, item_id) == ("committed", item_id)
+    drifted_status, drifted_id = await commit("class@g.us", 99)
+    missing_status, missing_id = await commit("absent@g.us", 1)
+    assert status == "committed" and item_id
     assert (drifted_status, drifted_id) == ("committed", drifted_id)
-    assert (missing_status, missing_id) == ("stale", None)
+    assert (missing_status, missing_id) == ("missing", None)
