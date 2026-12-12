@@ -28,6 +28,23 @@ surfaces. For AI-cost metric semantics, see
   `GET /q/guard/operations/{token}`, resolved via
   `WaitingListTokenService.resolve_session`, gated by
   `GUARD_OPERATIONS_ADMIN_USER_IDS` (CSV of admin user UUIDs).
+- Parent notification delivery (admin dashboard panel + overview band +
+  per-user "Notifications sent" + user-detail "Notifications 7d"): Guard
+  parent notifications are `scheduled_actions` rows with payload kind
+  `guard_parent_attention` (Security) or `guard_exposure_alert` (Exposure),
+  scheduled by the Incident Tracker and executed by the scheduler. "Sent" =
+  the action succeeded with a provider message id recorded (WhatsApp
+  Business API acceptance); "skipped" = succeeded without a provider send
+  (e.g. an expired send window); failed/cancelled/indeterminate keep their
+  own labels; pending/in_progress count as scheduled. Feedback
+  acknowledgments (`guard_parent_feedback_thank_you`) and other bot sends
+  are excluded from notification metrics but remain visible under
+  "Scheduled send actions" (all bot/WhatsApp sends). No device delivery or
+  read receipts are captured anywhere in Echo. The legacy evidence-diff
+  delivery-outcome tables and the legacy alert funnel
+  (`guard_alerts`/`guard_alert_evaluations`) are no longer read by Ops
+  Center; failed notification sends surface through the scheduler error
+  source (`action_failed:send_bot_message`).
 - `ai_costs` exposes `cache_metrics` (per operation/provider/model/
   price_version over the selected period — default 24h): token/request
   cache hit rates over telemetry-reported calls only,

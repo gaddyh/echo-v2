@@ -9,6 +9,7 @@ plus empty-database and no-WAHA-HTTP behavior.
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -569,32 +570,70 @@ async def test_snapshot_media_guard_notifications_management_costs(
         },
     )
 
-    # Notifications: security sent + failed outcomes, incident, AI usage.
+    # Notifications: Guard parent notifications are scheduled_actions with
+    # the notification payload kinds (the Incident Tracker production flow).
+    # The legacy evidence-diff delivery-outcome tables stay EMPTY — exactly
+    # the production condition that hid sent notifications from the
+    # dashboard. The feedback thank-you carries a provider message id but is
+    # not a parent notification and must stay excluded from metrics.
     guardian = await insert_user(session_factory, "+972500000021")
     guardian2 = await insert_user(session_factory, "+972500000022")
-    assessment_id = await _scalar(
-        session_factory,
-        "SELECT id FROM guard_simple_assessments LIMIT 1",
-    )
-    await _exec(
-        session_factory,
-        """
-        INSERT INTO guard_parent_attention_delivery_outcomes (
-            assessment_id, guardian_user_id, child_user_id, chat_id, status,
-            reason, scheduled_at, sent_at, failed_at, created_at, updated_at)
-        VALUES (:aid, :guardian, :child, 'c@c.us', 'sent', 'ok', :s, :s,
-                NULL, :s, :s),
-               (:aid, :guardian2, :child, 'c@c.us', 'failed', 'boom', :s,
-                NULL, :s, :s, :s)
-        """,
-        {
-            "aid": assessment_id,
-            "child": child,
-            "guardian": guardian,
-            "guardian2": guardian2,
-            "s": NOW - timedelta(hours=1),
-        },
-    )
+    for kind, guardian_id, status, result, error in (
+        (
+            "guard_parent_attention",
+            guardian,
+            "succeeded",
+            '{"sent": true, "provider_message_id": "wamid.test-1"}',
+            None,
+        ),
+        ("guard_parent_attention", guardian, "succeeded", '{"skipped": true}', None),
+        ("guard_parent_attention", guardian, "pending", None, None),
+        (
+            "guard_exposure_alert",
+            guardian2,
+            "failed",
+            None,
+            "no bot channel configured for SEND_BOT_MESSAGE",
+        ),
+        ("guard_exposure_alert", guardian2, "cancelled", None, "suppressed"),
+        (
+            "guard_parent_feedback_thank_you",
+            guardian,
+            "succeeded",
+            '{"sent": true, "provider_message_id": "wamid.test-thanks"}',
+            None,
+        ),
+    ):
+        await _exec(
+            session_factory,
+            """
+            INSERT INTO scheduled_actions (id, user_id, type, execute_at_utc,
+                timezone, status, payload, result, error, created_at,
+                updated_at, executed_at)
+            VALUES (:id, :guardian, 'send_bot_message', :execute_at, 'UTC',
+                    :status, CAST(:payload AS jsonb), CAST(:result AS jsonb),
+                    :error, :created, :created,
+                    CASE WHEN :status = 'pending' THEN NULL ELSE :executed END)
+            """,
+            {
+                "id": uuid.uuid4(),
+                "guardian": guardian_id,
+                "execute_at": NOW - timedelta(minutes=30),
+                "status": status,
+                "payload": json.dumps(
+                    {
+                        "kind": kind,
+                        "chat_id": "+972500000021",
+                        "child_user_id": child,
+                        "incident_id": "inc-1",
+                    }
+                ),
+                "result": result,
+                "error": error,
+                "created": NOW - timedelta(hours=1),
+                "executed": NOW - timedelta(minutes=59),
+            },
+        )
     await _exec(
         session_factory,
         """
@@ -722,11 +761,45 @@ async def test_snapshot_media_guard_notifications_management_costs(
     )
 
     notifications = sections["notifications"]
+    # Regression: metrics derive from scheduled_actions (Incident Tracker
+    # flow), never from the legacy delivery-outcome tables — which this
+    # test deliberately leaves empty.
     assert notifications["summary"]["sent"] == 1
     assert notifications["summary"]["failed"] == 1
+    assert notifications["summary"]["scheduled"] == 1
+    assert notifications["summary"]["skipped"] == 1
+    assert notifications["summary"]["cancelled"] == 1
+    assert notifications["summary"]["indeterminate"] == 0
+    assert "legacy_alert_evaluations" not in notifications
+    assert "legacy_alerts" not in notifications
+    security = {row["status"]: row for row in notifications["security_outcomes"]}
+    assert set(security) == {"sent", "scheduled", "skipped"}
+    assert security["sent"]["count"] == 1
+    assert security["sent"]["delivery_p50_s"] is not None
+    assert security["scheduled"]["oldest_scheduled_at"] is not None
+    exposure = {row["status"]: row for row in notifications["exposure_outcomes"]}
+    assert set(exposure) == {"failed", "cancelled"}
+    assert exposure["failed"]["count"] == 1
+    assert exposure["failed"]["last_failed_at"] is not None
+    actions = {row["status"]: row for row in notifications["scheduled_actions"]}
+    assert actions["succeeded"]["count"] == 3  # includes the feedback thank-you
+    assert actions["pending"]["overdue_pending"] == 1
     assert notifications["incidents"]["re_notified"] == 1
     assert notifications["incidents_by_type"][0]["alert_type"] == "security"
     assert notifications["incidents_by_type"][0]["created"] == 1
+    overview = sections["overview"]
+    assert overview["notifications_sent_period"] == 1
+    assert overview["notifications_failed_period"] == 1
+    detail = await service.user_detail(child)
+    assert {
+        row["status"]: row["count"]
+        for row in detail["notifications_7d"]["security_outcomes"]
+    } == {"sent": 1, "scheduled": 1, "skipped": 1}
+    assert {
+        row["status"]: row["count"]
+        for row in detail["notifications_7d"]["exposure_outcomes"]
+    } == {"failed": 1, "cancelled": 1}
+    assert detail["notifications_7d"]["incidents"]["total"] == 1
 
     management = sections["management"]
     assert management["session_statuses"][0]["status"] == "connected"
