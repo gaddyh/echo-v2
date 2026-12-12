@@ -477,7 +477,7 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
         {analyzer_decision: 'false', judge_decision: 'false', count: 1, percent: 50, sample_selected: 0, sample_reviewed: 0}
       ], excluded: [
         {reason: 'analyzer_operational_null', count: 1},
-        {reason: 'judge_uncertain_no_correction', count: 1}
+        {reason: 'judge_null_correction', count: 2, analyzer_decisions: {true: 1, false: 1}}
       ]},
       exposure: {population: 0, total: 0, cells: [], excluded: []}
     }});
@@ -487,8 +487,15 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
         !agreement.includes('class="agreement-cell disagreement"') ||
         agreement.includes('data-judge-decision="null"') ||
         !agreement.includes('paired binary evaluations · population: 4 latest judge evaluations') ||
+        !agreement.includes('paired coverage: 50.0%') ||
         !agreement.includes('Historical semantic-null decisions counted as false (reporting layer only): 1') ||
-        !agreement.includes('Excluded, never counted as false: 1 analyzer_operational_null, 1 judge_uncertain_no_correction') ||
+        !agreement.includes('Excluded, never counted as false (select a reason or analyzer decision to inspect)') ||
+        !agreement.includes('data-exclusion-drill') ||
+        !agreement.includes('data-exclusion-reason="analyzer_operational_null"') ||
+        !agreement.includes('<b>2</b> judge_null_correction') ||
+        !agreement.includes('data-exclusion-reason="judge_null_correction" data-analyzer-decision="true"') ||
+        !agreement.includes('1 analyzer=true') ||
+        !agreement.includes('1 analyzer=false') ||
         !agreement.includes('Sampling coverage: 1 population evaluations not yet processed by the sampling sweep') ||
         !agreement.includes('sample: 2 selected · 1 reviewed') ||
         !agreement.includes('Analyzer ↓ / Judge →')) {
@@ -1061,6 +1068,16 @@ async def test_judge_agreement_and_cell_routes_forward_filters_and_preserve_null
             },
             cookies={"wls": admin_session},
         )
+        exclusion = await client.get(
+            "/api/debug/guard/admin/judge-evaluations",
+            params={
+                "period": "7d",
+                "guard_type": "security",
+                "exclusion_reason": "judge_null_correction",
+                "analyzer_decision": "true",
+            },
+            cookies={"wls": admin_session},
+        )
         invalid = await client.get(
             "/api/debug/guard/admin/judge-evaluations?analyzer_decision=unknown",
             cookies={"wls": admin_session},
@@ -1073,15 +1090,30 @@ async def test_judge_agreement_and_cell_routes_forward_filters_and_preserve_null
         == "latest_judge_evaluation_per_assessment"
     )
     assert cell.status_code == 200
-    assert judges.calls[-2] == {
+    assert exclusion.status_code == 200
+    assert judges.calls[-3] == {
         "method": "agreement_matrix",
         "period": "7d",
         "guard_type": "exposure",
         "verdict": "incorrect",
         "failure_category": "evidence_incomplete",
     }
-    assert judges.calls[-1]["analyzer_decision"] == "null"
-    assert judges.calls[-1]["judge_decision"] == "false"
+    assert judges.calls[-2]["analyzer_decision"] == "null"
+    assert judges.calls[-2]["judge_decision"] == "false"
+    assert judges.calls[-1] == {
+        "method": "evaluations",
+        "period": "7d",
+        "guard_type": "security",
+        "verdict": None,
+        "failure_category": None,
+        "potential_category": None,
+        "analyzer_decision": "true",
+        "judge_decision": None,
+        "exclusion_reason": "judge_null_correction",
+        "limit": 50,
+        "before_created_at": None,
+        "before_id": None,
+    }
     assert invalid.status_code == 422
 
 
@@ -1396,6 +1428,10 @@ async def test_judge_routes_reject_invalid_filters() -> None:
             "/api/debug/guard/admin/judge-evaluations?potential_category=weird",
             cookies={"wls": admin_session},
         )
+        bad_exclusion_reason = await client.get(
+            "/api/debug/guard/admin/judge-evaluations?exclusion_reason=weird",
+            cookies={"wls": admin_session},
+        )
         bad_cursor = await client.get(
             "/api/debug/guard/admin/judge-evaluations"
             "?before_created_at=2026-11-01T00:00:00Z",
@@ -1408,6 +1444,7 @@ async def test_judge_routes_reject_invalid_filters() -> None:
     assert bad_guard_type.status_code == 422
     assert bad_verdict.status_code == 422
     assert bad_category.status_code == 422
+    assert bad_exclusion_reason.status_code == 422
     assert bad_cursor.status_code == 422
     assert judges.calls == []
 

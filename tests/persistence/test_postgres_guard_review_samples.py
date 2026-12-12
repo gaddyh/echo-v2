@@ -446,7 +446,11 @@ async def test_supersession_by_excluded_newer_judgment(
     matrix = await judges.agreement_matrix(period="24h")
     security = matrix["matrices"]["security"]
     assert security["total"] == 0
-    assert {"reason": "judgment_pending", "count": 1} in security["excluded"]
+    assert {
+        "reason": "judgment_pending",
+        "count": 1,
+        "analyzer_decisions": {"true": 1},
+    } in security["excluded"]
     for cell in security["cells"]:
         assert cell["sample_selected"] == 0
 
@@ -872,7 +876,11 @@ async def test_population_projection_matches_matrix_and_supersession(
     assert matrix["total"] == 2
     assert cells[("true", "true")]["count"] == 1
     assert cells[("false", "false")]["count"] == 1
-    assert {"reason": "judgment_pending", "count": 1} in matrix["excluded"]
+    assert {
+        "reason": "judgment_pending",
+        "count": 1,
+        "analyzer_decisions": {"true": 1},
+    } in matrix["excluded"]
 
     projection = await service.population_projection(
         guard_type="security", since=now - timedelta(hours=24)

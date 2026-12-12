@@ -138,11 +138,27 @@ surfaces. For AI-cost metric semantics, see
   `judge_null_correction`, `judge_uncertain_no_correction`,
   `judge_incorrect_no_correction`). Nulls that cannot be reliably
   classified (`analyzer_unclassified_null`) are reported separately
-  and excluded. The matrix is analyzer–judge agreement, not
+  and excluded. Each `excluded` entry also carries the
+  `analyzer_decisions` composition (reconciled analyzer decisions of
+  its rows, ordered true → false → null) — e.g. a
+  `judge_null_correction` bucket of `{"true": 2, "false": 42}` means
+  every analyzer=true decision in the window was judge-invalidated,
+  which the 2×2 alone does not show. The exclusion reasons and their
+  per-decision counts are clickable in the dashboard and drill through
+  the evaluations browser via the `exclusion_reason` filter (plus
+  `analyzer_decision` for a per-decision segment); the matrix header
+  shows paired coverage (`total / population`) alongside the per-cell
+  agreement percentages. The matrix is analyzer–judge agreement, not
   human-ground-truth accuracy. The evaluations browser and cell
   drill-down use the same reconciled decision
   (`analyzer_decision`) plus `analyzer_null_kind`, with semantic-null
-  rows marked in the list.
+  rows marked in the list. "Paired" drill-throughs (any
+  `analyzer_decision`/`judge_decision` decision filter) select only
+  evaluations that land in a matrix cell — a binary analyzer decision
+  AND a binary judge decision; a judge null correction (judge
+  decision `"null"`) or a null analyzer decision is never paired, so
+  excluded rows are browsed by `exclusion_reason` instead (which also
+  returns rows with no judge result yet — pending, skipped, failed).
 - Parent-facing Guard activity: `GET /debug/guard/operations` and
   `/api/debug/guard/operations/{assessment_id}` (+ `/context`).
 - `scripts/preview_ops_center.py` serves the real admin routes on a
