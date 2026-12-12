@@ -120,13 +120,17 @@ def message(
     )
 
 
-async def test_builder_uses_local_calendar_day_and_newest_cap() -> None:
+async def test_builder_selects_oldest_pending_and_ends_window_at_boundary() -> None:
     messages = InMemoryMessageRepository()
     for index in range(101):
         await messages.save(message(f"m{index}", BASE - timedelta(minutes=index)))
     await messages.save(message("yesterday", BASE - timedelta(days=1)))
+    # Yesterday's message was already processed by a previous run.
+    await messages.mark_guard_processed(["yesterday"], processed_at=BASE)
 
-    built = await SimpleGuardConversationBuilder(messages, max_messages=100).build(
+    built = await SimpleGuardConversationBuilder(
+        messages, max_messages=100, max_new_messages=40
+    ).build(
         child_user_id="child",
         child_name="Shay",
         connection_id="connection",
@@ -135,12 +139,17 @@ async def test_builder_uses_local_calendar_day_and_newest_cap() -> None:
         as_of=BASE,
     )
 
-    assert len(built.messages) == 100
-    assert built.truncated
-    assert built.omitted_message_count == 1
-    assert built.messages[0].id == "m99"
-    assert built.messages[-1].id == "m0"
-    assert built.messages[-1].id != "yesterday"
+    # The batch is the 40 OLDEST pending messages of the day, oldest first.
+    assert built.pending_message_ids == tuple(
+        f"m{index}" for index in range(100, 60, -1)
+    )
+    # The window ends at the boundary (m61), not at the newest message (m0).
+    assert [item.id for item in built.messages] == [
+        f"m{index}" for index in range(100, 60, -1)
+    ]
+    assert built.window_end == BASE - timedelta(minutes=61)
+    assert not built.truncated
+    assert all(item.id != "yesterday" for item in built.messages)
 
 
 async def test_invalid_timezone_falls_back_to_pilot_timezone() -> None:
@@ -489,8 +498,9 @@ async def test_first_detected_at_no_longer_inherits_across_days() -> None:
 
 
 async def test_day_rollover_window_isolated_from_assessment_history() -> None:
-    """Yesterday's messages stay outside the input window regardless of any
-    stored assessment history; today's messages are all included."""
+    """Yesterday's pending messages are processed first with only that day's
+    context; today's messages are analyzed with today-only context (no
+    cross-day mixing) regardless of any stored assessment history."""
     assessments = InMemoryGuardSimpleAssessmentRepository()
     await _store_prior_day_assessment(assessments, parent_should_know=True)
     messages = InMemoryMessageRepository()
@@ -500,20 +510,34 @@ async def test_day_rollover_window_isolated_from_assessment_history() -> None:
         message("today-2", BASE + timedelta(minutes=1), sender_id="classmate")
     )
     analyzer = FakeAnalyzer(False)
-
-    await GuardSimpleProcessor(
+    processor = GuardSimpleProcessor(
         message_repo=messages,
         analyzer=analyzer,
         assessment_repo=assessments,
-    ).process(
+    )
+
+    first = await processor.process(
         child_user_id="child",
         child_name="Shay",
         connection_id="connection",
         chat_id="group@g.us",
         as_of=BASE + timedelta(minutes=2),
     )
+    assert first is not None
+    assert [item.id for item in analyzer.conversations[0].messages] == ["yesterday"]
 
-    assert [item.id for item in analyzer.conversations[0].messages] == [
+    # The checkpoint advance marks the processed batch; the next run drains
+    # today's messages with today-only context.
+    await messages.mark_guard_processed(["yesterday"], processed_at=BASE)
+    second = await processor.process(
+        child_user_id="child",
+        child_name="Shay",
+        connection_id="connection",
+        chat_id="group@g.us",
+        as_of=BASE + timedelta(minutes=2),
+    )
+    assert second is not None
+    assert [item.id for item in analyzer.conversations[1].messages] == [
         "today-1",
         "today-2",
     ]
@@ -645,6 +669,8 @@ async def test_missing_child_name_fails_closed() -> None:
 
 
 async def test_empty_day_is_unknown_and_does_not_create_false_result() -> None:
+    """A due chat with no pending messages produces no assessment at all —
+    an empty inbox is not an assessment."""
     messages = InMemoryMessageRepository()
     analyzer = FakeAnalyzer(False)
     assessments = InMemoryGuardSimpleAssessmentRepository()
@@ -662,7 +688,8 @@ async def test_empty_day_is_unknown_and_does_not_create_false_result() -> None:
         as_of=BASE,
     )
 
-    assert result.parent_should_know is None
+    assert result is None
+    assert analyzer.conversations == []
 
 
 async def test_processor_rejects_non_positive_message_cap() -> None:

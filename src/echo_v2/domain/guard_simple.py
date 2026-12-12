@@ -44,6 +44,7 @@ class SimpleConversation:
     omitted_message_count: int = 0
     identity_verified: bool = True
     identity_reason: str | None = None
+    pending_message_ids: tuple[str, ...] = ()
 
     @property
     def input_message_ids(self) -> tuple[str, ...]:

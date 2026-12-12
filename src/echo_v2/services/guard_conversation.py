@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from echo_v2.domain.chat import Message
 from echo_v2.domain.guard_simple import (
     SimpleConversation,
     SimpleConversationMessage,
@@ -118,19 +119,33 @@ class GuardConversationBuilder:
 
 
 class SimpleGuardConversationBuilder:
-    """Build a child-aware, bounded calendar-day Baseline B context."""
+    """Build a child-aware, bounded, day-scoped Baseline B context.
+
+    Selects up to ``max_new_messages`` oldest Guard-unprocessed messages
+    (the batch), cuts the batch at the first local-day change (one calendar
+    day per analysis — no cross-day context mixing), and loads up to
+    ``max_messages`` chronological messages of that day ending at the last
+    selected message (the boundary), including previously processed
+    messages of the same day.
+    """
 
     def __init__(
         self,
         message_repo: MessageRepository,
         *,
-        max_messages: int = 100,
+        max_messages: int = 50,
+        max_new_messages: int = 40,
         enrichment_service: MediaEnrichmentService | None = None,
     ) -> None:
         if max_messages < 1:
             raise ValueError("max_messages must be positive")
+        if max_new_messages < 1:
+            raise ValueError("max_new_messages must be positive")
+        if max_new_messages > max_messages:
+            raise ValueError("max_new_messages must not exceed max_messages")
         self._messages = message_repo
         self._max_messages = max_messages
+        self._max_new_messages = max_new_messages
         self._enrichment = enrichment_service
 
     async def build(
@@ -144,24 +159,51 @@ class SimpleGuardConversationBuilder:
         as_of: datetime,
     ) -> SimpleConversation:
         zone = _zone_or_fallback(timezone_name)
-        current = _aware_utc(as_of).astimezone(zone)
-        local_start = datetime.combine(current.date(), time.min, tzinfo=zone)
+        observed_at = _aware_utc(as_of)
+        selected = await self._messages.list_pending_for_guard(
+            user_id=child_user_id,
+            chat_id=chat_id,
+            limit=self._max_new_messages,
+        )
+        if not selected:
+            return SimpleConversation(
+                child_user_id=child_user_id,
+                child_name=child_name,
+                chat_id=chat_id,
+                chat_type="group" if chat_id.endswith("@g.us") else "private",
+                connection_id=connection_id,
+                timezone=zone.key,
+                window_start=observed_at,
+                window_end=observed_at,
+                monitored_child_role="child",
+            )
+        batch = _same_day_prefix(selected, zone)
+        boundary = batch[-1]
+        batch_day = _local_date(batch[0], zone)
+        local_start = datetime.combine(batch_day, time.min, tzinfo=zone)
+        local_end = datetime.combine(
+            batch_day + timedelta(days=1), time.min, tzinfo=zone
+        )
         window_start = local_start.astimezone(timezone.utc)
-        window_end = _aware_utc(as_of)
+        window_end = _aware_utc(boundary.timestamp)
         window = await self._messages.list_for_chat_window(
             user_id=child_user_id,
             chat_id=chat_id,
             since=window_start,
-            until=window_end + timedelta(microseconds=1),
+            until=local_end.astimezone(timezone.utc),
             limit=self._max_messages,
+            boundary=boundary,
         )
         messages = list(window.messages)
         _logger.info(
-            "guard conversation window child_user_id=%s chat_id=%s count=%d truncated=%s",
+            "guard conversation window child_user_id=%s chat_id=%s count=%d truncated=%s pending=%d batch=%d day=%s",
             child_user_id,
             chat_id,
             len(messages),
             window.truncated,
+            len(selected),
+            len(batch),
+            batch_day.isoformat(),
         )
         enriched = (
             await self._enrichment.enrich(messages)
@@ -258,7 +300,23 @@ class SimpleGuardConversationBuilder:
             omitted_message_count=window.omitted_message_count,
             identity_verified=not identity_reasons,
             identity_reason="; ".join(dict.fromkeys(identity_reasons)) or None,
+            pending_message_ids=tuple(message.id for message in batch),
         )
+
+
+def _local_date(message: Message, zone: ZoneInfo) -> date:
+    return _aware_utc(message.timestamp).astimezone(zone).date()
+
+
+def _same_day_prefix(messages: list[Message], zone: ZoneInfo) -> list[Message]:
+    """Cut the selection at the first local-day change (chronological batches)."""
+    day = _local_date(messages[0], zone)
+    batch: list[Message] = []
+    for message in messages:
+        if _local_date(message, zone) != day:
+            break
+        batch.append(message)
+    return batch
 
 
 def _aware_utc(value: datetime) -> datetime:

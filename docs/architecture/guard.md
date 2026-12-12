@@ -11,6 +11,50 @@ policy). For the Guard product/taxonomy spec, see
 `GUARD_ANALYSIS_AND_EVALUATION.md`. For the Guard analyzer runtime
 services, see the module references in `src/echo_v2/services/guard_*.py`.
 
+## Bounded incremental analysis + per-chat locking (Baseline B)
+
+The Baseline B worker (`GuardSimpleAnalysisWorker`) processes messages in
+bounded, day-scoped batches:
+
+- **Selection**: up to `GUARD_MAX_NEW_MESSAGES` (default 40) oldest
+  Guard-unprocessed messages per run, tracked durably by
+  `messages.guard_processed_at` (nullable; migration `0079` backfills all
+  pre-deploy rows as processed). The batch is cut at the first local-day
+  change — one calendar day per analysis, no cross-day context mixing, and
+  unprocessed messages are never discarded at midnight: previous-day
+  backlogs drain first with that day's context, then the new day starts
+  fresh.
+- **Window**: up to `GUARD_SIMPLE_MESSAGE_CAP` (default 50) chronological
+  messages of the batch's local day ending at the last selected message
+  (deterministic `(timestamp, created_at, id)` boundary, including
+  tie-breakers), including previously processed messages of that day. The
+  window ends at the batch boundary, not at the newest inbox message.
+- **Serialization**: a session-scoped PostgreSQL advisory lock
+  (`pg_try_advisory_lock`, `persistence/guard_chat_lock.py`) per
+  (child, chat) — one analysis batch per chat across workers and instances,
+  acquired before pending selection and held through analysis, result
+  persistence and checkpoint advancement; released in `finally` (success,
+  failure, cancellation, timeout). Judge execution stays on the outbox and
+  never blocks analyzer batches. Different chats lock independently.
+- **Checkpoint**: messages are marked processed only after ALL required
+  analyzer results (Security, and Exposure when required) are durably
+  persisted — `advance_processing_checkpoint` marks the selected ids,
+  validates that the number of newly marked messages equals the selection
+  (`GuardProcessingIntegrityError` rolls back and surfaces as a failed
+  analysis otherwise), then either reschedules immediately
+  (`bounded_batch_backlog` — backlog draining never waits for new incoming
+  messages) or fully drains the schedule. A failure between Security and
+  Exposure persistence leaves the batch unmarked, so the retry regenerates
+  both results. A due chat with no pending messages drains silently: the
+  schedule is cleared under the state-row lock (a concurrently ingested
+  message cannot lose its schedule), with no analyzer call, assessment row
+  or judge job.
+- Version drift during analysis is expected and benign: the legacy exact
+  `activity_version` commit checks are removed — duplicate protection comes
+  from the per-chat lock plus the idempotent marking validation.
+- Security and Exposure run sequentially on the same immutable conversation
+  snapshot; judges receive the exact corresponding analyzer input.
+
 ## Incident Tracker
 
 - `IncidentTracker` provides semantic deduplication for parent notifications

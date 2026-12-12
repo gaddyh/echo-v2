@@ -1,0 +1,105 @@
+"""Per-chat Guard analysis locks.
+
+Serializes whole Guard analysis batches per (child, chat) across workers
+and application instances. The lock must span LLM round-trips, so it is a
+PostgreSQL **session-scoped** advisory lock (``pg_try_advisory_lock``) held
+on a dedicated connection — not the transaction-scoped
+``pg_advisory_xact_lock`` used elsewhere in the codebase, which would pin
+an open transaction across the analysis.
+
+Release safety: the context manager unlocks and closes in ``finally``, so
+success, failure, cancellation and externally-imposed timeouts (which
+cancel the task) all release the lock. If the connection dies, Postgres
+releases the lock automatically when the session closes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Protocol
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+_logger = logging.getLogger("echo_v2.persistence.guard_chat_lock")
+
+__all__ = [
+    "GuardChatLock",
+    "InMemoryGuardChatLock",
+    "PostgresGuardChatLock",
+]
+
+
+class GuardChatLock(Protocol):
+    @asynccontextmanager
+    def try_acquire(self, *, child_user_id: str, chat_id: str) -> AsyncIterator[bool]:
+        """Yield ``True`` when the caller owns the per-chat analysis lock."""
+        ...
+
+
+def _lock_key(child_user_id: str, chat_id: str) -> int:
+    """Stable 64-bit advisory lock key from the (child, chat) identity."""
+    return int(
+        hashlib.sha256(
+            f"guard-analysis:{child_user_id}:{chat_id}".encode()
+        ).hexdigest()[:15],
+        16,
+    )
+
+
+class PostgresGuardChatLock:
+    """Cross-worker, cross-instance per-chat lock via session-scoped advisory locks."""
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    @asynccontextmanager
+    async def try_acquire(
+        self, *, child_user_id: str, chat_id: str
+    ) -> AsyncIterator[bool]:
+        key = _lock_key(child_user_id, chat_id)
+        session = self._session_factory()
+        acquired = False
+        try:
+            result = await session.execute(
+                text("SELECT pg_try_advisory_lock(:key)"), {"key": key}
+            )
+            acquired = bool(result.scalar_one())
+            yield acquired
+        finally:
+            if acquired:
+                try:
+                    await session.execute(
+                        text("SELECT pg_advisory_unlock(:key)"), {"key": key}
+                    )
+                except Exception:
+                    _logger.exception(
+                        "failed to release Guard chat lock child_user_id=%s chat_id=%s",
+                        child_user_id,
+                        chat_id,
+                    )
+            await session.close()
+
+
+class InMemoryGuardChatLock:
+    """Process-local per-chat lock for unit tests and single-instance deployments."""
+
+    def __init__(self) -> None:
+        self._locked: set[tuple[str, str]] = set()
+
+    @asynccontextmanager
+    async def try_acquire(
+        self, *, child_user_id: str, chat_id: str
+    ) -> AsyncIterator[bool]:
+        key = (child_user_id, chat_id)
+        acquired = key not in self._locked
+        if acquired:
+            self._locked.add(key)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                self._locked.discard(key)

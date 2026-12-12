@@ -9,11 +9,16 @@ from typing import Protocol, runtime_checkable
 from echo_v2.domain.guard import GuardChatState
 from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload
 from echo_v2.domain.guard_simple import SafetyAssessment
+from echo_v2.persistence.chat_repositories import InMemoryMessageRepository
 from echo_v2.persistence.guard_repositories import GuardChatStateRepository
 from echo_v2.persistence.parent_attention_delivery import (
     ParentAttentionDeliveryOutcomeRepository,
 )
 from echo_v2.services.guard_taxonomy import GuardDecision
+
+
+class GuardProcessingIntegrityError(RuntimeError):
+    """Fewer messages were marked processed than were selected for the batch."""
 
 
 @runtime_checkable
@@ -26,7 +31,39 @@ class GuardSimpleAssessmentCommitRepository(Protocol):
         target_version: int,
         assessment: SafetyAssessment,
         judge_job: GuardJudgeJobPayload | None = None,
-    ) -> tuple[str, str | None]: ...
+    ) -> tuple[str, str | None]:
+        """Durably persist the assessment (no message marking, no schedule drain)."""
+        ...
+
+    async def advance_processing_checkpoint(
+        self,
+        *,
+        child_user_id: str,
+        chat_id: str,
+        processed_message_ids: list[str],
+        analyzed_at: datetime,
+        parent_should_know: bool | None = None,
+    ) -> tuple[str, int]:
+        """Mark the selected messages processed and reschedule or drain.
+
+        Validates that the number of newly marked messages equals
+        ``len(processed_message_ids)`` — a mismatch raises
+        :class:`GuardProcessingIntegrityError` and leaves nothing marked.
+        Returns ``(status, remaining_pending)`` where status is
+        ``"scheduled"`` (backlog remains, next run is due now),
+        ``"drained"`` (no pending remains) or ``"missing"`` (no chat state).
+        """
+        ...
+
+    async def drain_if_no_pending(
+        self,
+        child_user_id: str,
+        chat_id: str,
+        *,
+        analyzed_at: datetime,
+    ) -> bool:
+        """Clear the schedule only when no pending messages remain at all."""
+        ...
 
 
 class GuardJudgeJobEnqueuer(Protocol):
@@ -234,11 +271,13 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
         assessment_repo: InMemoryGuardSimpleAssessmentRepository,
         outcome_repo: ParentAttentionDeliveryOutcomeRepository | None = None,
         judge_evaluations: GuardJudgeJobEnqueuer | None = None,
+        messages: InMemoryMessageRepository | None = None,
     ) -> None:
         self._state = state_repo
         self._assessments = assessment_repo
         self._outcomes = outcome_repo
         self._judge_evaluations = judge_evaluations
+        self._messages = messages
 
     async def commit_if_current(
         self,
@@ -250,8 +289,8 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
         judge_job: GuardJudgeJobPayload | None = None,
     ) -> tuple[str, str | None]:
         state: GuardChatState | None = await self._state.get(child_user_id, chat_id)
-        if state is None or state.activity_version != target_version:
-            return "stale", None
+        if state is None:
+            return "missing", None
         assessment_id = await self._assessments.save(assessment)
         analyzed_at = datetime.now(timezone.utc)
         retry_at_value = assessment.diagnostics.get("next_media_retry_at")
@@ -265,22 +304,12 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
             deferred = await self._state.defer_analysis(
                 child_user_id,
                 chat_id,
-                target_version,
+                state.activity_version,
                 retry_at=retry_at,
                 reason="incomplete_media_evidence",
                 analyzed_at=analyzed_at,
             )
             return ("deferred", assessment_id) if deferred else ("stale", None)
-        committed = await self._state.mark_processed(
-            child_user_id,
-            chat_id,
-            target_version,
-            decision=GuardDecision.NONE,
-            analyzed_at=analyzed_at,
-            parent_should_know=assessment.parent_should_know,
-        )
-        if not committed:
-            return "stale", None
         if judge_job is not None and self._judge_evaluations is not None:
             await self._judge_evaluations.enqueue(
                 child_user_id=child_user_id,
@@ -288,6 +317,93 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
                 payload=judge_job,
             )
         return "committed", assessment_id
+
+    async def advance_processing_checkpoint(
+        self,
+        *,
+        child_user_id: str,
+        chat_id: str,
+        processed_message_ids: list[str],
+        analyzed_at: datetime,
+        parent_should_know: bool | None = None,
+    ) -> tuple[str, int]:
+        state: GuardChatState | None = await self._state.get(child_user_id, chat_id)
+        if state is None:
+            return "missing", 0
+        if self._messages is None:
+            committed = await self._state.mark_processed(
+                child_user_id,
+                chat_id,
+                state.activity_version,
+                decision=GuardDecision.NONE,
+                analyzed_at=analyzed_at,
+                parent_should_know=parent_should_know,
+            )
+            if not committed:
+                return "missing", 0
+            return "drained", 0
+        # Test double: snapshot the processing markers so an integrity failure
+        # can emulate the Postgres transactional rollback.
+        markers_before = dict(self._messages._guard_processed)
+        marked = await self._messages.mark_guard_processed(
+            list(processed_message_ids), processed_at=analyzed_at
+        )
+        if marked != len(processed_message_ids):
+            self._messages._guard_processed = markers_before
+            raise GuardProcessingIntegrityError(
+                f"expected to mark {len(processed_message_ids)} messages for "
+                f"{child_user_id}/{chat_id} but marked {marked}"
+            )
+        remaining = await self._messages.count_pending_for_guard(
+            user_id=child_user_id, chat_id=chat_id
+        )
+        if remaining > 0:
+            deferred = await self._state.defer_analysis(
+                child_user_id,
+                chat_id,
+                state.activity_version,
+                retry_at=analyzed_at,
+                reason="bounded_batch_backlog",
+                analyzed_at=analyzed_at,
+            )
+            if not deferred:
+                return "missing", remaining
+            return "scheduled", remaining
+        committed = await self._state.mark_processed(
+            child_user_id,
+            chat_id,
+            state.activity_version,
+            decision=GuardDecision.NONE,
+            analyzed_at=analyzed_at,
+            parent_should_know=parent_should_know,
+        )
+        if not committed:
+            return "missing", 0
+        return "drained", 0
+
+    async def drain_if_no_pending(
+        self,
+        child_user_id: str,
+        chat_id: str,
+        *,
+        analyzed_at: datetime,
+    ) -> bool:
+        if self._messages is not None:
+            remaining = await self._messages.count_pending_for_guard(
+                user_id=child_user_id, chat_id=chat_id
+            )
+            if remaining > 0:
+                return False
+        state: GuardChatState | None = await self._state.get(child_user_id, chat_id)
+        if state is None:
+            return False
+        return await self._state.mark_processed(
+            child_user_id,
+            chat_id,
+            state.activity_version,
+            decision=GuardDecision.NONE,
+            analyzed_at=analyzed_at,
+        )
 
 
 def _matches_chat_name(chat_value: str | None, chat_name: str | None) -> bool:
@@ -309,6 +425,7 @@ def _matches_decision(assessment: SafetyAssessment, decision: str | None) -> boo
 
 __all__ = [
     "GuardJudgeJobEnqueuer",
+    "GuardProcessingIntegrityError",
     "GuardSimpleAssessmentCommitRepository",
     "GuardSimpleAssessmentRepository",
     "InMemoryGuardSimpleAssessmentCommitRepository",

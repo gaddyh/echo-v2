@@ -42,12 +42,13 @@ async def build(
     connection_id: str = "connection",
     chat_id: str = "chat@c.us",
     max_messages: int = 100,
+    max_new_messages: int = 40,
 ):
     repository = InMemoryMessageRepository()
     for item in messages:
         await repository.save(item)
     return await SimpleGuardConversationBuilder(
-        repository, max_messages=max_messages
+        repository, max_messages=max_messages, max_new_messages=max_new_messages
     ).build(
         child_user_id="child",
         child_name="Shay",
@@ -144,6 +145,7 @@ async def test_connection_mismatch_hidden_by_cap_still_fails_closed() -> None:
             make_message("new", direction=MessageDirection.INBOUND, sender_id="b"),
         ],
         max_messages=1,
+        max_new_messages=1,
     )
 
     assert not conversation.identity_verified

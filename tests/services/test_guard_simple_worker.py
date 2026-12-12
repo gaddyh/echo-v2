@@ -7,7 +7,11 @@ from datetime import datetime, timezone
 import pytest
 
 from echo_v2.domain.guard_exposure import ExposureAssessment, ExposureCategory
-from echo_v2.domain.guard_simple import ChildRole, SafetyAssessment
+from echo_v2.domain.guard_simple import (
+    ChildRole,
+    SafetyAssessment,
+    SimpleConversation,
+)
 from echo_v2.persistence.guard_exposure_repositories import (
     InMemoryGuardExposureAssessmentRepository,
 )
@@ -19,6 +23,7 @@ from echo_v2.persistence.guard_simple_repositories import (
 from echo_v2.persistence.parent_attention_delivery import (
     InMemoryParentAttentionDeliveryOutcomeRepository,
 )
+from echo_v2.services.guard_simple_processor import GuardSimplePreparedAnalysis
 from echo_v2.services.guard_simple_worker import GuardSimpleAnalysisWorker
 
 pytestmark = pytest.mark.asyncio
@@ -31,16 +36,31 @@ class FakeUsers:
 
 
 class FailingProcessor:
-    async def process(self, **kwargs):
+    async def process_with_context(self, **kwargs):
         raise RuntimeError("analysis failed")
+
+
+def _fake_conversation(kwargs: dict, *, pending: tuple[str, ...] = ("m1",)):
+    return SimpleConversation(
+        child_user_id=kwargs["child_user_id"],
+        child_name=kwargs["child_name"],
+        chat_id=kwargs["chat_id"],
+        chat_type="group" if kwargs.get("include_exposure") else "private",
+        connection_id=kwargs["connection_id"],
+        timezone="UTC",
+        window_start=NOW,
+        window_end=NOW,
+        monitored_child_role="child",
+        pending_message_ids=pending,
+    )
 
 
 class FakeProcessor:
     def __init__(self, parent_should_know: bool | None = True) -> None:
         self.parent_should_know = parent_should_know
 
-    async def process(self, **kwargs):
-        return SafetyAssessment(
+    async def process_with_context(self, **kwargs):
+        assessment = SafetyAssessment(
             parent_should_know=self.parent_should_know,
             child_role=ChildRole.TARGET
             if self.parent_should_know is True
@@ -53,11 +73,17 @@ class FakeProcessor:
             chat_id=kwargs["chat_id"],
             created_at=NOW,
         )
+        return GuardSimplePreparedAnalysis(
+            security_assessment=assessment,
+            exposure_assessment=None,
+            security_conversation=_fake_conversation(kwargs),
+            exposure_conversation=None,
+        )
 
 
 class FakeExposureProcessor(FakeProcessor):
-    async def process_with_exposure(self, **kwargs):
-        child = await self.process(**kwargs)
+    async def process_with_context(self, **kwargs):
+        prepared = await super().process_with_context(**kwargs)
         exposure = ExposureAssessment(
             significant_exposure=True,
             category=ExposureCategory.BULLYING,
@@ -69,9 +95,14 @@ class FakeExposureProcessor(FakeProcessor):
             connection_id=kwargs["connection_id"],
             chat_id=kwargs["chat_id"],
             chat_type="group",
-            target_version=kwargs["target_version"],
+            target_version=kwargs.get("target_version"),
         )
-        return child, exposure
+        return GuardSimplePreparedAnalysis(
+            security_assessment=prepared.security_assessment,
+            exposure_assessment=exposure,
+            security_conversation=prepared.security_conversation,
+            exposure_conversation=prepared.security_conversation,
+        )
 
 
 class FakeDelivery:

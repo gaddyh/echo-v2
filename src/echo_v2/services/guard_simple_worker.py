@@ -6,6 +6,8 @@ import asyncio
 import hashlib
 import logging
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -23,6 +25,7 @@ from echo_v2.domain.guard_judge_evaluation import (
 from echo_v2.domain.guard_simple import SafetyAssessment, SimpleConversation
 from echo_v2.domain.pipeline_event import PipelineEvent
 from echo_v2.observability.tracing import tracing_client
+from echo_v2.persistence.guard_chat_lock import GuardChatLock
 from echo_v2.persistence.guard_exposure_repositories import (
     GuardExposureAssessmentRepository,
 )
@@ -34,9 +37,17 @@ from echo_v2.persistence.guard_simple_repositories import (
 from echo_v2.persistence.pipeline_events import PipelineEventRepository
 from echo_v2.services.guard_conversation_payload import serialize_production_input
 from echo_v2.services.guard_judge import GuardJudge
-from echo_v2.services.guard_simple_processor import GuardSimpleProcessor
+from echo_v2.services.guard_simple_processor import (
+    GuardSimplePreparedAnalysis,
+    GuardSimpleProcessor,
+)
 
 _logger = logging.getLogger("echo_v2.services.guard_simple_worker")
+
+
+@asynccontextmanager
+async def _always_acquired() -> AsyncIterator[bool]:
+    yield True
 
 
 class ChildNameResolver(Protocol):
@@ -125,6 +136,7 @@ class GuardSimpleAnalysisWorker:
         daily_cost_limit_usd: float | None = 10.0,
         judge_job_lease_seconds: int = 300,
         judge_retention_days: int = 30,
+        chat_lock: GuardChatLock | None = None,
     ) -> None:
         self._state = state_repo
         self._processor = processor
@@ -137,6 +149,7 @@ class GuardSimpleAnalysisWorker:
         self._poll_interval = poll_interval_seconds
         self._excluded = excluded_chat_ids
         self._pipeline_events = pipeline_events
+        self._chat_lock = chat_lock
         for rate in (
             security_judge_sample_rate,
             exposure_judge_sample_rate,
@@ -239,8 +252,6 @@ class GuardSimpleAnalysisWorker:
             await asyncio.sleep(self._poll_interval)
 
     async def _process(self, chat: GuardChatState) -> str:
-        if not chat.connection_id:
-            raise ValueError("Baseline B chat has no monitored connection")
         user_info = await self._users.get_user_info_by_id(chat.child_user_id)
         child_name = user_info[1] if user_info and user_info[1] else ""
         _logger.info(
@@ -250,35 +261,53 @@ class GuardSimpleAnalysisWorker:
             chat.activity_version,
         )
         started = time.perf_counter()
-        prepared = None
+        lock = (
+            self._chat_lock.try_acquire(
+                child_user_id=chat.child_user_id, chat_id=chat.chat_id
+            )
+            if self._chat_lock is not None
+            else _always_acquired()
+        )
+        async with lock as acquired:
+            if not acquired:
+                _logger.info(
+                    "guard analysis lock busy child_user_id=%s chat_id=%s",
+                    chat.child_user_id,
+                    chat.chat_id,
+                )
+                return "locked"
+            return await self._process_locked(chat, child_name, started)
+
+    async def _process_locked(
+        self, chat: GuardChatState, child_name: str, started: float
+    ) -> str:
+        if not chat.connection_id:
+            raise ValueError("Baseline B chat has no monitored connection")
+        prepared: GuardSimplePreparedAnalysis | None = None
         try:
-            if self._security_judge is not None or self._exposure_judge is not None:
-                prepared = await self._processor.process_with_context(
-                    child_user_id=chat.child_user_id,
-                    connection_id=chat.connection_id,
-                    chat_id=chat.chat_id,
-                    child_name=child_name,
-                    include_exposure=self._exposure is not None and chat.is_group,
-                    target_version=chat.activity_version,
+            prepared = await self._processor.process_with_context(
+                child_user_id=chat.child_user_id,
+                connection_id=chat.connection_id,
+                chat_id=chat.chat_id,
+                child_name=child_name,
+                include_exposure=self._exposure is not None and chat.is_group,
+                target_version=chat.activity_version,
+            )
+            if prepared is None:
+                drained = await self._commit.drain_if_no_pending(
+                    chat.child_user_id,
+                    chat.chat_id,
+                    analyzed_at=datetime.now(timezone.utc),
                 )
-                assessment = prepared.security_assessment
-                exposure = prepared.exposure_assessment
-            elif self._exposure is not None and chat.is_group:
-                assessment, exposure = await self._processor.process_with_exposure(
-                    child_user_id=chat.child_user_id,
-                    connection_id=chat.connection_id,
-                    chat_id=chat.chat_id,
-                    child_name=child_name,
-                    target_version=chat.activity_version,
+                _logger.info(
+                    "guard simple idle drain child_user_id=%s chat_id=%s drained=%s",
+                    chat.child_user_id,
+                    chat.chat_id,
+                    drained,
                 )
-            else:
-                assessment = await self._processor.process(
-                    child_user_id=chat.child_user_id,
-                    connection_id=chat.connection_id,
-                    chat_id=chat.chat_id,
-                    child_name=child_name,
-                )
-                exposure = None
+                return "drained" if drained else "idle"
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             await self._record_event(
                 PipelineEvent(
@@ -291,21 +320,20 @@ class GuardSimpleAnalysisWorker:
                 )
             )
             raise
+        assert prepared is not None
+        assessment = prepared.security_assessment
+        exposure = prepared.exposure_assessment
         analysis_ms = (time.perf_counter() - started) * 1000
         assessment = replace(
             assessment, chat_type="group" if chat.is_group else "private"
         )
-        security_judge_job = (
-            self._make_judge_job(
-                guard_type="security",
-                judge=self._security_judge,
-                sample_rate=self._security_judge_sample_rate,
-                assessment=assessment,
-                conversation=prepared.security_conversation,
-                sample_key=f"{chat.child_user_id}:{chat.chat_id}:{chat.activity_version}",
-            )
-            if prepared is not None
-            else None
+        security_judge_job = self._make_judge_job(
+            guard_type="security",
+            judge=self._security_judge,
+            sample_rate=self._security_judge_sample_rate,
+            assessment=assessment,
+            conversation=prepared.security_conversation,
+            sample_key=f"{chat.child_user_id}:{chat.chat_id}:{chat.activity_version}",
         )
         exposure_judge_job = (
             self._make_judge_job(
@@ -316,9 +344,7 @@ class GuardSimpleAnalysisWorker:
                 conversation=prepared.exposure_conversation,
                 sample_key=f"{chat.child_user_id}:{chat.chat_id}:{chat.activity_version}",
             )
-            if prepared is not None
-            and exposure is not None
-            and prepared.exposure_conversation is not None
+            if exposure is not None and prepared.exposure_conversation is not None
             else None
         )
         _logger.info(
@@ -336,13 +362,18 @@ class GuardSimpleAnalysisWorker:
             assessment=assessment,
             judge_job=security_judge_job,
         )
+        if status not in {"committed", "completed", "deferred"}:
+            _logger.info(
+                "Baseline B analysis %s for %s/%s version=%d (not persisted)",
+                status,
+                chat.child_user_id,
+                chat.chat_id,
+                chat.activity_version,
+            )
+            return status
         exposure_id: str | None = None
         exposure_status: str | None = None
-        if (
-            exposure is not None
-            and self._exposure is not None
-            and status in {"committed", "completed", "deferred"}
-        ):
+        if exposure is not None and self._exposure is not None:
             exposure_status, exposure_id = await self._exposure.commit_if_current(
                 child_user_id=chat.child_user_id,
                 chat_id=chat.chat_id,
@@ -350,13 +381,33 @@ class GuardSimpleAnalysisWorker:
                 assessment=exposure,
                 judge_job=exposure_judge_job,
             )
-            if exposure_status == "stale":
-                _logger.info(
-                    "Exposure assessment skipped as stale for %s/%s version=%d",
-                    chat.child_user_id,
-                    chat.chat_id,
-                    chat.activity_version,
+            if exposure_status != "committed" or exposure_id is None:
+                raise RuntimeError(
+                    f"Exposure assessment could not be persisted for "
+                    f"{chat.child_user_id}/{chat.chat_id} version={chat.activity_version}"
                 )
+        checkpoint_status = "skipped"
+        remaining = 0
+        if status in {"committed", "completed"}:
+            (
+                checkpoint_status,
+                remaining,
+            ) = await self._commit.advance_processing_checkpoint(
+                child_user_id=chat.child_user_id,
+                chat_id=chat.chat_id,
+                processed_message_ids=list(
+                    prepared.security_conversation.pending_message_ids
+                ),
+                analyzed_at=datetime.now(timezone.utc),
+                parent_should_know=assessment.parent_should_know,
+            )
+            _logger.info(
+                "guard checkpoint advanced child_user_id=%s chat_id=%s status=%s remaining=%d",
+                chat.child_user_id,
+                chat.chat_id,
+                checkpoint_status,
+                remaining,
+            )
         if (
             status in {"committed", "completed"}
             and assessment_id
