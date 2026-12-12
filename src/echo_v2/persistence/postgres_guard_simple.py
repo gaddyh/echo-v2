@@ -6,14 +6,19 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, and_, desc, or_, select, update
+from sqlalchemy import CursorResult, and_, desc, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload
 from echo_v2.domain.guard_simple import ChildRole, SafetyAssessment
 from echo_v2.persistence.guard_judge_evaluations import enqueue_guard_judge_job
-from echo_v2.persistence.orm import GuardChatStateRow, GuardSimpleAssessmentRow
+from echo_v2.persistence.guard_simple_repositories import GuardProcessingIntegrityError
+from echo_v2.persistence.orm import (
+    GuardChatStateRow,
+    GuardSimpleAssessmentRow,
+    MessageRow,
+)
 
 _logger = logging.getLogger("echo_v2.persistence.postgres_guard_simple")
 
@@ -279,81 +284,220 @@ class PostgresGuardSimpleAssessmentRepository:
         if assessment.id is not None:
             values["id"] = assessment.id
         async with self._session_factory() as session:
-            state = (
-                await session.execute(
-                    select(GuardChatStateRow)
-                    .where(
-                        GuardChatStateRow.child_user_id == child_user_id,
-                        GuardChatStateRow.chat_id == chat_id,
+            try:
+                state_exists = (
+                    await session.execute(
+                        select(GuardChatStateRow.child_user_id).where(
+                            GuardChatStateRow.child_user_id == child_user_id,
+                            GuardChatStateRow.chat_id == chat_id,
+                        )
                     )
-                    .with_for_update()
-                )
-            ).scalar_one_or_none()
-            if state is None or state.activity_version != target_version:
+                ).scalar_one_or_none()
+                if state_exists is None:
+                    await session.rollback()
+                    return "missing", None
+                result_id = (
+                    await session.execute(
+                        pg_insert(GuardSimpleAssessmentRow)
+                        .values(values)
+                        .returning(GuardSimpleAssessmentRow.id)
+                    )
+                ).scalar_one()
+                now = datetime.now(timezone.utc)
+                retry_at_value = assessment.diagnostics.get("next_media_retry_at")
+                if isinstance(retry_at_value, str):
+                    retry_at_value = datetime.fromisoformat(retry_at_value)
+                retry_at = retry_at_value
+                retryable = assessment.diagnostics.get(
+                    "retryable_media_evidence"
+                ) is True and isinstance(retry_at, datetime)
+                if retryable:
+                    await session.execute(
+                        update(GuardChatStateRow)
+                        .where(
+                            GuardChatStateRow.child_user_id == child_user_id,
+                            GuardChatStateRow.chat_id == chat_id,
+                        )
+                        .values(
+                            next_analysis_at=retry_at,
+                            next_analysis_reason="incomplete_media_evidence",
+                            last_parent_should_know=assessment.parent_should_know,
+                            last_analysis_at=now,
+                            updated_at=now,
+                        )
+                    )
+                    await session.commit()
+                    return "deferred", str(result_id)
+                if judge_job is not None:
+                    try:
+                        async with session.begin_nested():
+                            await enqueue_guard_judge_job(
+                                session,
+                                child_user_id=child_user_id,
+                                assessment_id=str(result_id),
+                                payload=judge_job,
+                            )
+                    except Exception:
+                        _logger.exception(
+                            "failed to enqueue Security judge assessment_id=%s",
+                            result_id,
+                        )
+                await session.commit()
+                return "committed", str(result_id)
+            except Exception:
                 await session.rollback()
-                return "stale", None
-            result_id = (
-                await session.execute(
-                    pg_insert(GuardSimpleAssessmentRow)
-                    .values(values)
-                    .returning(GuardSimpleAssessmentRow.id)
+                raise
+
+    async def advance_processing_checkpoint(
+        self,
+        *,
+        child_user_id: str,
+        chat_id: str,
+        processed_message_ids: list[str],
+        analyzed_at: datetime,
+        parent_should_know: bool | None = None,
+    ) -> tuple[str, int]:
+        async with self._session_factory() as session:
+            try:
+                state = (
+                    await session.execute(
+                        select(GuardChatStateRow)
+                        .where(
+                            GuardChatStateRow.child_user_id == child_user_id,
+                            GuardChatStateRow.chat_id == chat_id,
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if state is None:
+                    await session.rollback()
+                    return "missing", 0
+                marked = cast(
+                    CursorResult[Any],
+                    await session.execute(
+                        update(MessageRow)
+                        .where(
+                            MessageRow.id.in_(processed_message_ids),
+                            MessageRow.guard_processed_at.is_(None),
+                        )
+                        .values(guard_processed_at=analyzed_at)
+                    ),
+                ).rowcount
+                if marked != len(processed_message_ids):
+                    await session.rollback()
+                    raise GuardProcessingIntegrityError(
+                        f"expected to mark {len(processed_message_ids)} messages for "
+                        f"{child_user_id}/{chat_id} but marked {marked}"
+                    )
+                remaining = int(
+                    (
+                        await session.execute(
+                            select(func.count())
+                            .select_from(MessageRow)
+                            .where(
+                                MessageRow.user_id == child_user_id,
+                                MessageRow.chat_id == chat_id,
+                                MessageRow.guard_processed_at.is_(None),
+                            )
+                        )
+                    ).scalar_one()
                 )
-            ).scalar_one()
-            now = datetime.now(timezone.utc)
-            retry_at_value = assessment.diagnostics.get("next_media_retry_at")
-            if isinstance(retry_at_value, str):
-                retry_at_value = datetime.fromisoformat(retry_at_value)
-            retry_at = retry_at_value
-            retryable = assessment.diagnostics.get(
-                "retryable_media_evidence"
-            ) is True and isinstance(retry_at, datetime)
-            values_for_state: dict[str, Any] = {
-                "last_parent_should_know": assessment.parent_should_know,
-                "last_analysis_at": now,
-                "updated_at": now,
-            }
-            if retryable:
-                values_for_state.update(
-                    next_analysis_at=retry_at,
-                    next_analysis_reason="incomplete_media_evidence",
+                if remaining > 0:
+                    await session.execute(
+                        update(GuardChatStateRow)
+                        .where(
+                            GuardChatStateRow.child_user_id == child_user_id,
+                            GuardChatStateRow.chat_id == chat_id,
+                        )
+                        .values(
+                            next_analysis_at=analyzed_at,
+                            next_analysis_reason="bounded_batch_backlog",
+                            last_parent_should_know=parent_should_know,
+                            last_analysis_at=analyzed_at,
+                            updated_at=analyzed_at,
+                        )
+                    )
+                else:
+                    await session.execute(
+                        update(GuardChatStateRow)
+                        .where(
+                            GuardChatStateRow.child_user_id == child_user_id,
+                            GuardChatStateRow.chat_id == chat_id,
+                        )
+                        .values(
+                            last_analyzed_version=state.activity_version,
+                            last_parent_should_know=parent_should_know,
+                            last_analysis_at=analyzed_at,
+                            pending_since=None,
+                            next_analysis_at=None,
+                            next_analysis_reason=None,
+                            updated_at=analyzed_at,
+                        )
+                    )
+                await session.commit()
+                return ("scheduled" if remaining > 0 else "drained"), remaining
+            except Exception:
+                await session.rollback()
+                raise
+
+    async def drain_if_no_pending(
+        self,
+        child_user_id: str,
+        chat_id: str,
+        *,
+        analyzed_at: datetime,
+    ) -> bool:
+        async with self._session_factory() as session:
+            try:
+                state = (
+                    await session.execute(
+                        select(GuardChatStateRow)
+                        .where(
+                            GuardChatStateRow.child_user_id == child_user_id,
+                            GuardChatStateRow.chat_id == chat_id,
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if state is None:
+                    await session.rollback()
+                    return False
+                remaining = int(
+                    (
+                        await session.execute(
+                            select(func.count())
+                            .select_from(MessageRow)
+                            .where(
+                                MessageRow.user_id == child_user_id,
+                                MessageRow.chat_id == chat_id,
+                                MessageRow.guard_processed_at.is_(None),
+                            )
+                        )
+                    ).scalar_one()
                 )
-            else:
-                values_for_state.update(
-                    last_analyzed_version=target_version,
-                    pending_since=None,
-                    next_analysis_at=None,
-                    next_analysis_reason=None,
-                )
-            updated = cast(
-                CursorResult[Any],
+                if remaining > 0:
+                    await session.rollback()
+                    return False
                 await session.execute(
                     update(GuardChatStateRow)
                     .where(
                         GuardChatStateRow.child_user_id == child_user_id,
                         GuardChatStateRow.chat_id == chat_id,
-                        GuardChatStateRow.activity_version == target_version,
                     )
-                    .values(**values_for_state)
-                ),
-            )
-            if updated.rowcount != 1:
+                    .values(
+                        last_analyzed_version=state.activity_version,
+                        last_analysis_at=analyzed_at,
+                        pending_since=None,
+                        next_analysis_at=None,
+                        next_analysis_reason=None,
+                        updated_at=analyzed_at,
+                    )
+                )
+                await session.commit()
+                return True
+            except Exception:
                 await session.rollback()
-                return "stale", None
-            if judge_job is not None and not retryable:
-                try:
-                    async with session.begin_nested():
-                        await enqueue_guard_judge_job(
-                            session,
-                            child_user_id=child_user_id,
-                            assessment_id=str(result_id),
-                            payload=judge_job,
-                        )
-                except Exception:
-                    _logger.exception(
-                        "failed to enqueue Security judge assessment_id=%s", result_id
-                    )
-            await session.commit()
-            return ("deferred" if retryable else "committed"), str(result_id)
+                raise
 
 
 def _json_safe_diagnostics(value: Any) -> Any:

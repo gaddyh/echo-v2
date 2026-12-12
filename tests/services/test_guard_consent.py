@@ -1558,10 +1558,14 @@ async def test_pre_migration_customer_stays_active_and_notified():
     )
 
     class _Processor:
-        async def process(self, **kwargs):
-            from echo_v2.domain.guard_simple import ChildRole, SafetyAssessment
+        async def process_with_context(self, **kwargs):
+            from echo_v2.domain.guard_simple import (
+                ChildRole,
+                SafetyAssessment,
+                SimpleConversation,
+            )
 
-            return SafetyAssessment(
+            assessment = SafetyAssessment(
                 parent_should_know=True,
                 child_role=ChildRole.TARGET,
                 summary="סיכום",
@@ -1574,6 +1578,28 @@ async def test_pre_migration_customer_stays_active_and_notified():
                 chat_type="private",
                 chat_name=None,
                 created_at=datetime.now(timezone.utc),
+            )
+            conversation = SimpleConversation(
+                child_user_id=kwargs["child_user_id"],
+                child_name=kwargs["child_name"],
+                chat_id=kwargs["chat_id"],
+                chat_type="private",
+                connection_id=kwargs["connection_id"],
+                timezone="Asia/Jerusalem",
+                window_start=datetime.now(timezone.utc),
+                window_end=datetime.now(timezone.utc),
+                monitored_child_role="child",
+                pending_message_ids=("m1",),
+            )
+            from echo_v2.services.guard_simple_processor import (
+                GuardSimplePreparedAnalysis,
+            )
+
+            return GuardSimplePreparedAnalysis(
+                security_assessment=assessment,
+                exposure_assessment=None,
+                security_conversation=conversation,
+                exposure_conversation=None,
             )
 
     worker = GuardSimpleAnalysisWorker(

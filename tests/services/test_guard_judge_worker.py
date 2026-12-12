@@ -524,7 +524,7 @@ async def test_worker_run_once_isolates_chat_errors_and_excludes_configured_chat
     attempted: list[str] = []
 
     class FailingProcessor:
-        async def process(self, **kwargs):
+        async def process_with_context(self, **kwargs):
             attempted.append(kwargs["chat_id"])
             raise RuntimeError("synthetic analyzer failure")
 

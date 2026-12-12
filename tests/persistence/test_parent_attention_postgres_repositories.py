@@ -582,29 +582,17 @@ async def test_simple_postgres_commit_rejects_missing_state() -> None:
         assessment=assessment(),
     )
 
-    assert result == ("stale", None)
+    assert result == ("missing", None)
 
 
-async def test_simple_postgres_commit_rejects_stale_version() -> None:
-    session = FakeSession([FakeResult(row=SimpleNamespace(activity_version=2))])
-    repository = PostgresGuardSimpleAssessmentRepository(FakeSessionFactory(session))
-
-    result = await repository.commit_if_current(
-        child_user_id="child",
-        chat_id="chat@c.us",
-        target_version=3,
-        assessment=assessment(),
-    )
-
-    assert result == ("stale", None)
-
-
-async def test_simple_postgres_commit_rejects_lost_activity_update() -> None:
+async def test_simple_postgres_commit_allows_version_drift() -> None:
+    """Version drift during analysis is expected and benign under the
+    per-chat lock — the assessment persists and the batch checkpoint owns
+    message marking and scheduling."""
     session = FakeSession(
         [
-            FakeResult(row=SimpleNamespace(activity_version=3)),
+            FakeResult(row=SimpleNamespace(child_user_id="child")),
             FakeResult(scalar="assessment-id"),
-            FakeResult(rowcount=0),
         ]
     )
     repository = PostgresGuardSimpleAssessmentRepository(FakeSessionFactory(session))
@@ -616,4 +604,4 @@ async def test_simple_postgres_commit_rejects_lost_activity_update() -> None:
         assessment=assessment(),
     )
 
-    assert result == ("stale", None)
+    assert result == ("committed", "assessment-id")

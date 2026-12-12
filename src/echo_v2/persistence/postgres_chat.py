@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from types import TracebackType
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, desc, func, select, update
+from sqlalchemy import CursorResult, and_, case, desc, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
@@ -52,6 +52,26 @@ __all__ = [
     "PostgresWaitingForMeActiveRepository",
     "PostgresWaitingForMeResultRepository",
 ]
+
+
+def _boundary_filter(boundary: Message) -> Any:
+    """Row-wise ``(timestamp, created_at, id) <= boundary`` predicate."""
+    boundary_created_at = boundary.created_at or datetime.min.replace(
+        tzinfo=timezone.utc
+    )
+    return or_(
+        MessageRow.timestamp < boundary.timestamp,
+        and_(
+            MessageRow.timestamp == boundary.timestamp,
+            or_(
+                MessageRow.created_at < boundary_created_at,
+                and_(
+                    MessageRow.created_at == boundary_created_at,
+                    MessageRow.id <= boundary.id,
+                ),
+            ),
+        ),
+    )
 
 
 class _SessionContext:
@@ -322,15 +342,18 @@ class PostgresMessageRepository:
         since: datetime,
         until: datetime,
         limit: int = 100,
+        boundary: Message | None = None,
     ) -> MessageWindow:
         bounded_limit = max(0, limit)
         async with self._session() as session:
-            filters = (
+            filters = [
                 MessageRow.user_id == user_id,
                 MessageRow.chat_id == chat_id,
                 MessageRow.timestamp >= since,
                 MessageRow.timestamp < until,
-            )
+            ]
+            if boundary is not None:
+                filters.append(_boundary_filter(boundary))
             total = int(
                 (
                     await session.execute(
@@ -388,6 +411,69 @@ class PostgresMessageRepository:
                 unknown_sender_count=unknown_sender_count,
             )
 
+    async def list_pending_for_guard(
+        self,
+        *,
+        user_id: str,
+        chat_id: str,
+        limit: int,
+    ) -> list[Message]:
+        if limit <= 0:
+            return []
+        async with self._session() as session:
+            stmt = (
+                select(MessageRow)
+                .where(
+                    MessageRow.user_id == user_id,
+                    MessageRow.chat_id == chat_id,
+                    MessageRow.guard_processed_at.is_(None),
+                )
+                .order_by(
+                    MessageRow.timestamp,
+                    MessageRow.created_at,
+                    MessageRow.id,
+                )
+                .limit(limit)
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            return [self._row_to_domain(row) for row in rows]
+
+    async def count_pending_for_guard(self, *, user_id: str, chat_id: str) -> int:
+        async with self._session() as session:
+            return int(
+                (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(MessageRow)
+                        .where(
+                            MessageRow.user_id == user_id,
+                            MessageRow.chat_id == chat_id,
+                            MessageRow.guard_processed_at.is_(None),
+                        )
+                    )
+                ).scalar_one()
+            )
+
+    async def mark_guard_processed(
+        self, message_ids: list[str], *, processed_at: datetime
+    ) -> int:
+        if not message_ids:
+            return 0
+        async with self._session() as session:
+            result = cast(
+                CursorResult[Any],
+                await session.execute(
+                    update(MessageRow)
+                    .where(
+                        MessageRow.id.in_(message_ids),
+                        MessageRow.guard_processed_at.is_(None),
+                    )
+                    .values(guard_processed_at=processed_at)
+                ),
+            )
+            await session.commit()
+            return result.rowcount
+
     @staticmethod
     def _row_to_domain(row: MessageRow) -> Message:
         return Message(
@@ -409,6 +495,7 @@ class PostgresMessageRepository:
             media_mime_type=row.media_mime_type,
             media_file_name=row.media_file_name,
             media_size=row.media_size,
+            created_at=row.created_at,
         )
 
 
@@ -797,6 +884,13 @@ class PostgresIngestionRepository:
                 elif analysis_target == AnalysisTarget.GUARD:
                     if next_analysis_at is None:
                         raise ValueError("Guard ingestion requires a schedule")
+                    # Late (out-of-order) messages never move the chat head,
+                    # but they are still pending: every newly ingested message
+                    # bumps the version and (re)establishes a schedule when
+                    # none exists, so a drained chat can never strand them
+                    # unscheduled. For in-order messages COALESCE(existing,
+                    # new) equals the previous LEAST(existing, new) because
+                    # existing schedules are always <= the new one.
                     queue_stmt = (
                         pg_insert(GuardChatStateRow)
                         .values(
@@ -818,11 +912,18 @@ class PostgresIngestionRepository:
                             set_={
                                 "activity_version": GuardChatStateRow.activity_version
                                 + 1,
-                                "last_message_at": observed_at,
+                                "last_message_at": case(
+                                    (
+                                        GuardChatStateRow.last_message_at
+                                        <= observed_at,
+                                        observed_at,
+                                    ),
+                                    else_=GuardChatStateRow.last_message_at,
+                                ),
                                 "pending_since": func.coalesce(
                                     GuardChatStateRow.pending_since, observed_at
                                 ),
-                                "next_analysis_at": func.least(
+                                "next_analysis_at": func.coalesce(
                                     GuardChatStateRow.next_analysis_at, next_analysis_at
                                 ),
                                 "next_analysis_reason": func.coalesce(
@@ -834,7 +935,6 @@ class PostgresIngestionRepository:
                                 "connection_id": connection_id or message.connection_id,
                                 "is_group": message.chat_id.endswith("@g.us"),
                             },
-                            where=GuardChatStateRow.last_message_at <= observed_at,
                         )
                     )
                 else:

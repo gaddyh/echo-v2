@@ -165,7 +165,7 @@ class InMemoryGuardExposureAssessmentRepository:
     ) -> tuple[str, str | None]:
         if self._state is not None:
             state: GuardChatState | None = await self._state.get(child_user_id, chat_id)
-            if state is None or state.activity_version != target_version:
+            if state is None:
                 return "stale", None
         assessment_id = await self.save(
             replace(assessment, target_version=target_version)

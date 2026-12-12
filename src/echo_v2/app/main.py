@@ -623,6 +623,7 @@ def create_app() -> FastAPI:
         _logger.info("WAHA message consumer enabled")
 
     # --- chat analysis worker (NOT started by default — CHAT_ANALYSIS_ENABLED)
+    from echo_v2.persistence.guard_chat_lock import PostgresGuardChatLock
     from echo_v2.services.gemini_video_summarizer import GeminiVideoSummarizer
     from echo_v2.services.guard_analysis import GuardAnalysisProcessor
     from echo_v2.services.guard_analysis_worker import GuardAnalysisWorker
@@ -937,7 +938,8 @@ def create_app() -> FastAPI:
         assessment_repo=repos.guard_simple_assessments,
         timezone_resolver=_ChildTimezoneResolver(),
         enrichment_service=media_enrichment,
-        max_messages=int(os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "100")),
+        max_messages=int(os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "50")),
+        max_new_messages=int(os.environ.get("GUARD_MAX_NEW_MESSAGES", "40")),
     )
     simple_worker = GuardSimpleAnalysisWorker(
         state_repo=repos.guard_chat_state,
@@ -945,6 +947,7 @@ def create_app() -> FastAPI:
         commit_repo=repos.guard_simple_assessments,
         users=user_repo,
         exposure_repo=repos.guard_exposure_assessments,
+        chat_lock=PostgresGuardChatLock(repos.session_factory),
         poll_interval_seconds=float(
             os.environ.get("GUARD_SIMPLE_ANALYSIS_POLL_INTERVAL", "10")
         ),
@@ -1532,7 +1535,7 @@ def create_app() -> FastAPI:
                     os.environ.get("GUARD_SIMPLE_ANALYSIS_POLL_INTERVAL", "10")
                 ),
                 "context_window_messages": int(
-                    os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "100")
+                    os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "50")
                 ),
                 "thresholds": None,
             },
@@ -1547,7 +1550,7 @@ def create_app() -> FastAPI:
                     os.environ.get("GUARD_SIMPLE_ANALYSIS_POLL_INTERVAL", "10")
                 ),
                 "context_window_messages": int(
-                    os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "100")
+                    os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "50")
                 ),
                 "thresholds": None,
             },

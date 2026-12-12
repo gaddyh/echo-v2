@@ -11,6 +11,84 @@ policy). For the Guard product/taxonomy spec, see
 `GUARD_ANALYSIS_AND_EVALUATION.md`. For the Guard analyzer runtime
 services, see the module references in `src/echo_v2/services/guard_*.py`.
 
+## Bounded incremental analysis + per-chat locking (Baseline B)
+
+The Baseline B worker (`GuardSimpleAnalysisWorker`) processes messages in
+bounded, day-scoped batches:
+
+- **Selection**: up to `GUARD_MAX_NEW_MESSAGES` (default 40) oldest
+  Guard-unprocessed messages per run, tracked durably by
+  `messages.guard_processed_at` (nullable; migration `0079` backfills all
+  pre-deploy rows as processed). The batch is cut at the first local-day
+  change — one calendar day per analysis, no cross-day context mixing, and
+  unprocessed messages are never discarded at midnight: previous-day
+  backlogs drain first with that day's context, then the new day starts
+  fresh. Late (out-of-order) messages never move the chat head but still
+  bump the version and (re)establish a schedule when none exists, so a
+  drained chat can never strand them unscheduled.
+- **Window**: up to `GUARD_SIMPLE_MESSAGE_CAP` (default 50) chronological
+  messages of the batch's local day ending at the last selected message
+  (deterministic `(timestamp, created_at, id)` boundary, including
+  tie-breakers), including previously processed messages of that day. The
+  window ends at the batch boundary, not at the newest inbox message.
+- **Analyzer-input invariant**: the processor verifies that every selected
+  pending message ID is present in the immutable analyzer input before any
+  analyzer runs. A concurrent out-of-order ingestion between selection and
+  window loading (or an unfavorable window geometry — a pending message
+  with ≥ cap later same-day messages) aborts the batch with
+  `GuardProcessingIntegrityError` — a message is never marked processed
+  without analysis. The retry re-selects (races self-heal); a persistent
+  geometry fails loudly every run instead of silently skipping.
+- **Serialization**: a session-scoped PostgreSQL advisory lock
+  (`pg_try_advisory_lock`, `persistence/guard_chat_lock.py`) per
+  (child, chat) — one analysis batch per chat across workers and instances,
+  acquired before pending selection and held through analysis, result
+  persistence and checkpoint advancement; released in `finally` (success,
+  failure, cancellation, timeout). If unlocking fails or is interrupted,
+  the physical connection is invalidated so it can never return to the
+  pool while potentially holding the lock. Judge execution stays on the
+  outbox and never blocks analyzer batches. Different chats lock
+  independently.
+- **Checkpoint**: messages are marked processed only after ALL required
+  analyzer results (Security, and Exposure when required) are durably
+  persisted — `advance_processing_checkpoint` marks the selected ids,
+  validates that the number of newly marked messages equals the selection
+  (`GuardProcessingIntegrityError` rolls back and surfaces as a failed
+  analysis otherwise), then either reschedules immediately
+  (`bounded_batch_backlog` — backlog draining never waits for new incoming
+  messages) or fully drains the schedule. A failure between Security and
+  Exposure persistence leaves the batch unmarked, so the retry regenerates
+  both results. A due chat with no pending messages drains silently: the
+  schedule is cleared under the state-row lock (a concurrently ingested
+  message cannot lose its schedule), with no analyzer call, assessment row
+  or judge job.
+- Version drift during analysis is expected and benign: the legacy exact
+  `activity_version` commit checks are removed — duplicate protection comes
+  from the per-chat lock plus the idempotent marking validation.
+- Security and Exposure run sequentially on the same immutable conversation
+  snapshot; judges receive the exact corresponding analyzer input.
+
+### Duplicate assessments after partial persistence failures (PPI impact)
+
+A failure between Security and Exposure persistence (or a checkpoint
+integrity abort) leaves the batch unmarked; the retry re-analyzes and
+persists a **second assessment for the same message window**. The orphaned
+Security assessment from the failed attempt remains in
+`guard_simple_assessments` (identical `input_content_hash`, distinct id).
+Implications for the planned stratified PPI estimation and the review
+sampling frame:
+
+- Duplicates are a known, rare source of identical-content population
+  units; the "latest judgment per assessment" population contract does not
+  collapse them (they are separate assessments).
+- Estimation populations and any per-content analyses must deduplicate by
+  `input_content_hash` (within child + chat) — otherwise the same content
+  can be counted (and labeled) twice, inflating N and double-weighting
+  identical evidence.
+- Ops/monitoring should treat repeated identical `input_content_hash`
+  rows as a signal of partial-persistence retries, not as independent
+  assessments.
+
 ## Incident Tracker
 
 - `IncidentTracker` provides semantic deduplication for parent notifications

@@ -172,15 +172,16 @@ class PostgresGuardExposureAssessmentRepository:
         judge_job: GuardJudgeJobPayload | None = None,
     ) -> tuple[str, str | None]:
         async with self._session_factory() as session:
-            state = (
+            state_exists = (
                 await session.execute(
-                    select(GuardChatStateRow.activity_version).where(
+                    select(GuardChatStateRow.child_user_id).where(
                         GuardChatStateRow.child_user_id == child_user_id,
                         GuardChatStateRow.chat_id == chat_id,
                     )
                 )
             ).scalar_one_or_none()
-            if state != target_version:
+            if state_exists is None:
+                await session.rollback()
                 return "stale", None
             values = replace(assessment, target_version=target_version)
             assessment_id = await _save_in_session(session, values)

@@ -20,7 +20,7 @@ The repos are thin persistence layers.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
@@ -64,6 +64,15 @@ __all__ = [
 
 
 # --- MessageRepository -----------------------------------------------------
+
+
+def _message_sort_key(message: Message) -> tuple[datetime, datetime, str]:
+    """Deterministic total order for inbox messages (ties: created_at, id)."""
+    return (
+        message.timestamp,
+        message.created_at or datetime.min.replace(tzinfo=timezone.utc),
+        message.id,
+    )
 
 
 @dataclass(frozen=True)
@@ -134,8 +143,38 @@ class MessageRepository(Protocol):
         since: datetime,
         until: datetime,
         limit: int = 100,
+        boundary: Message | None = None,
     ) -> MessageWindow:
-        """Return a bounded chronological local-time window and omission count."""
+        """Return a bounded chronological local-time window and omission count.
+
+        When ``boundary`` is set, the window ends at (inclusive) the boundary
+        message's deterministic ``(timestamp, created_at, id)`` position instead
+        of the ``until`` timestamp alone.
+        """
+        ...
+
+    async def list_pending_for_guard(
+        self,
+        *,
+        user_id: str,
+        chat_id: str,
+        limit: int,
+    ) -> list[Message]:
+        """Oldest-first Guard-unprocessed messages for the chat.
+
+        Ordered by ``(timestamp, created_at, id)``; day scoping is the
+        caller's concern. Empty when nothing is pending.
+        """
+        ...
+
+    async def count_pending_for_guard(self, *, user_id: str, chat_id: str) -> int:
+        """Count Guard-unprocessed messages for the chat (any day)."""
+        ...
+
+    async def mark_guard_processed(
+        self, message_ids: list[str], *, processed_at: datetime
+    ) -> int:
+        """Mark messages Guard-processed. Returns the newly-marked count."""
         ...
 
     async def list_by_ids(
@@ -165,11 +204,14 @@ class InMemoryMessageRepository:
 
     def __init__(self) -> None:
         self._messages: dict[tuple[str, str], Message] = {}
+        self._guard_processed: dict[str, datetime] = {}
 
     async def save(self, message: Message) -> bool:
         key = (message.connection_id, message.provider_message_id)
         if key in self._messages:
             return False
+        if message.created_at is None:
+            message = replace(message, created_at=datetime.now(timezone.utc))
         self._messages[key] = message
         return True
 
@@ -255,17 +297,23 @@ class InMemoryMessageRepository:
         since: datetime,
         until: datetime,
         limit: int = 100,
+        boundary: Message | None = None,
     ) -> MessageWindow:
-        messages = sorted(
-            (
+        messages = [
+            message
+            for message in self._messages.values()
+            if message.user_id == user_id
+            and message.chat_id == chat_id
+            and since <= message.timestamp < until
+        ]
+        if boundary is not None:
+            boundary_key = _message_sort_key(boundary)
+            messages = [
                 message
-                for message in self._messages.values()
-                if message.user_id == user_id
-                and message.chat_id == chat_id
-                and since <= message.timestamp < until
-            ),
-            key=lambda message: (message.timestamp, message.id),
-        )
+                for message in messages
+                if _message_sort_key(message) <= boundary_key
+            ]
+        messages.sort(key=_message_sort_key)
         omitted = max(0, len(messages) - max(0, limit))
         return MessageWindow(
             messages=tuple(messages[-max(0, limit) :]) if limit else (),
@@ -279,6 +327,45 @@ class InMemoryMessageRepository:
                 if message.direction.value == "inbound" and not message.sender_id
             ),
         )
+
+    async def list_pending_for_guard(
+        self,
+        *,
+        user_id: str,
+        chat_id: str,
+        limit: int,
+    ) -> list[Message]:
+        pending = sorted(
+            (
+                message
+                for message in self._messages.values()
+                if message.user_id == user_id
+                and message.chat_id == chat_id
+                and message.id not in self._guard_processed
+            ),
+            key=_message_sort_key,
+        )
+        return pending[: max(0, limit)]
+
+    async def count_pending_for_guard(self, *, user_id: str, chat_id: str) -> int:
+        return sum(
+            1
+            for message in self._messages.values()
+            if message.user_id == user_id
+            and message.chat_id == chat_id
+            and message.id not in self._guard_processed
+        )
+
+    async def mark_guard_processed(
+        self, message_ids: list[str], *, processed_at: datetime
+    ) -> int:
+        marked = 0
+        for message_id in message_ids:
+            if message_id in self._guard_processed:
+                continue
+            self._guard_processed[message_id] = processed_at
+            marked += 1
+        return marked
 
     async def list_by_ids(
         self,

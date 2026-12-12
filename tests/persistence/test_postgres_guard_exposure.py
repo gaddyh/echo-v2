@@ -243,7 +243,7 @@ async def test_exposure_delivery_repository_round_trip_and_overlap(
     assert await repository.list_reconcilable(limit=10) == []
 
 
-async def test_exposure_commit_requires_current_guard_state(
+async def test_exposure_commit_requires_existing_guard_state(
     session_factory, clean_db
 ) -> None:
     child = await insert_user(session_factory, "+972546610691")
@@ -272,11 +272,20 @@ async def test_exposure_commit_requires_current_guard_state(
         target_version=1,
         assessment=assessment(child, connection_id, decision=True),
     )
-    stale_status, stale_id = await repository.commit_if_current(
+    # Version drift during analysis is benign under the per-chat lock — the
+    # Exposure result for a committed batch must not be dropped.
+    drifted_status, drifted_id = await repository.commit_if_current(
         child_user_id=child,
         chat_id="class@g.us",
         target_version=99,
         assessment=assessment(child, connection_id, decision=True),
     )
+    missing_status, missing_id = await repository.commit_if_current(
+        child_user_id=child,
+        chat_id="absent@g.us",
+        target_version=1,
+        assessment=assessment(child, connection_id, decision=True),
+    )
     assert (status, item_id) == ("committed", item_id)
-    assert (stale_status, stale_id) == ("stale", None)
+    assert (drifted_status, drifted_id) == ("committed", drifted_id)
+    assert (missing_status, missing_id) == ("stale", None)

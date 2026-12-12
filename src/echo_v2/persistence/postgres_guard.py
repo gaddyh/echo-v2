@@ -5,7 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, func, select, update
+from sqlalchemy import CursorResult, case, func, select, update
+from sqlalchemy import cast as sa_cast
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -673,6 +674,10 @@ class PostgresGuardChatStateRepository:
         is_group: bool = False,
     ) -> GuardChatState:
         async with self._session_factory() as session:
+            # Late (out-of-order) messages never move the chat head, but they
+            # are still pending: every newly ingested message bumps the
+            # version and (re)establishes a schedule when none exists, so a
+            # drained chat can never strand them unscheduled.
             stmt = (
                 pg_insert(GuardChatStateRow)
                 .values(
@@ -693,11 +698,17 @@ class PostgresGuardChatStateRepository:
                     index_elements=["child_user_id", "chat_id"],
                     set_={
                         "activity_version": GuardChatStateRow.activity_version + 1,
-                        "last_message_at": observed_at,
+                        "last_message_at": case(
+                            (
+                                GuardChatStateRow.last_message_at <= observed_at,
+                                observed_at,
+                            ),
+                            else_=GuardChatStateRow.last_message_at,
+                        ),
                         "pending_since": func.coalesce(
                             GuardChatStateRow.pending_since, pending_since
                         ),
-                        "next_analysis_at": func.least(
+                        "next_analysis_at": func.coalesce(
                             GuardChatStateRow.next_analysis_at, next_analysis_at
                         ),
                         "next_analysis_reason": func.coalesce(
@@ -707,12 +718,14 @@ class PostgresGuardChatStateRepository:
                             chat_name, GuardChatStateRow.chat_name
                         ),
                         "connection_id": func.coalesce(
-                            connection_id, GuardChatStateRow.connection_id
+                            sa_cast(
+                                connection_id, GuardChatStateRow.connection_id.type
+                            ),
+                            GuardChatStateRow.connection_id,
                         ),
                         "is_group": is_group,
                         "updated_at": datetime.now(timezone.utc),
                     },
-                    where=GuardChatStateRow.last_message_at <= observed_at,
                 )
             )
             await session.execute(stmt)

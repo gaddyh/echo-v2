@@ -70,6 +70,7 @@ class Message:
     media_mime_type: str | None = None
     media_file_name: str | None = None
     media_size: int | None = None
+    created_at: datetime | None = None
 
 
 @dataclass

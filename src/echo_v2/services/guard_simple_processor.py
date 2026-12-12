@@ -18,6 +18,7 @@ from echo_v2.domain.guard_simple import (
 )
 from echo_v2.persistence.chat_repositories import MessageRepository
 from echo_v2.persistence.guard_simple_repositories import (
+    GuardProcessingIntegrityError,
     GuardSimpleAssessmentRepository,
 )
 from echo_v2.services.guard_conversation import SimpleGuardConversationBuilder
@@ -28,7 +29,8 @@ from echo_v2.services.media_enrichment import MediaEnrichmentService
 _logger = logging.getLogger("echo_v2.services.guard_simple_processor")
 
 DEFAULT_SIMPLE_GUARD_TIMEZONE = "Asia/Jerusalem"
-DEFAULT_SIMPLE_GUARD_MESSAGE_CAP = 100
+DEFAULT_SIMPLE_GUARD_MESSAGE_CAP = 50
+DEFAULT_SIMPLE_GUARD_MAX_NEW_MESSAGES = 40
 
 
 class ChildTimezoneResolver(Protocol):
@@ -55,9 +57,14 @@ class GuardSimpleProcessor:
         conversation_builder: SimpleGuardConversationBuilder | None = None,
         enrichment_service: MediaEnrichmentService | None = None,
         max_messages: int = DEFAULT_SIMPLE_GUARD_MESSAGE_CAP,
+        max_new_messages: int = DEFAULT_SIMPLE_GUARD_MAX_NEW_MESSAGES,
     ) -> None:
         if max_messages < 1:
             raise ValueError("max_messages must be positive")
+        if max_new_messages < 1:
+            raise ValueError("max_new_messages must be positive")
+        if max_new_messages > max_messages:
+            raise ValueError("max_new_messages must not exceed max_messages")
         self._analyzer = analyzer
         self._exposure_analyzer = exposure_analyzer
         self._assessments = assessment_repo
@@ -65,6 +72,7 @@ class GuardSimpleProcessor:
         self._builder = conversation_builder or SimpleGuardConversationBuilder(
             message_repo,
             max_messages=max_messages,
+            max_new_messages=max_new_messages,
             enrichment_service=enrichment_service,
         )
 
@@ -76,7 +84,7 @@ class GuardSimpleProcessor:
         chat_id: str,
         child_name: str,
         as_of: datetime | None = None,
-    ) -> SafetyAssessment:
+    ) -> SafetyAssessment | None:
         child_assessment, _, _ = await self._process_internal(
             child_user_id=child_user_id,
             connection_id=connection_id,
@@ -96,7 +104,7 @@ class GuardSimpleProcessor:
         child_name: str,
         as_of: datetime | None = None,
         target_version: int | None = None,
-    ) -> tuple[SafetyAssessment, ExposureAssessment | None]:
+    ) -> tuple[SafetyAssessment | None, ExposureAssessment | None]:
         assessment, exposure, _ = await self._process_internal(
             child_user_id=child_user_id,
             connection_id=connection_id,
@@ -118,7 +126,7 @@ class GuardSimpleProcessor:
         include_exposure: bool,
         as_of: datetime | None = None,
         target_version: int | None = None,
-    ) -> GuardSimplePreparedAnalysis:
+    ) -> GuardSimplePreparedAnalysis | None:
         assessment, exposure, conversation = await self._process_internal(
             child_user_id=child_user_id,
             connection_id=connection_id,
@@ -128,6 +136,8 @@ class GuardSimpleProcessor:
             include_exposure=include_exposure,
             target_version=target_version,
         )
+        if assessment is None or conversation is None:
+            return None
         return GuardSimplePreparedAnalysis(
             security_assessment=assessment,
             exposure_assessment=exposure,
@@ -145,7 +155,9 @@ class GuardSimpleProcessor:
         as_of: datetime | None,
         include_exposure: bool,
         target_version: int | None = None,
-    ) -> tuple[SafetyAssessment, ExposureAssessment | None, SimpleConversation]:
+    ) -> tuple[
+        SafetyAssessment | None, ExposureAssessment | None, SimpleConversation | None
+    ]:
         observed_at = _aware_utc(as_of or datetime.now(timezone.utc))
         _logger.info(
             "guard simple processor start child_user_id=%s chat_id=%s as_of=%s",
@@ -168,6 +180,26 @@ class GuardSimpleProcessor:
             timezone_name=timezone_name,
             as_of=observed_at,
         )
+        if not conversation.pending_message_ids:
+            _logger.info(
+                "guard simple no pending messages child_user_id=%s chat_id=%s",
+                child_user_id,
+                chat_id,
+            )
+            return None, None, None
+        # Invariant: every selected pending message must be part of the
+        # immutable analyzer input. A concurrent out-of-order ingestion
+        # between selection and window loading (or an unfavorable window
+        # geometry) must never mark a message processed without analysis —
+        # abort the whole batch; the retry re-selects and re-loads.
+        missing = set(conversation.pending_message_ids) - {
+            message.id for message in conversation.messages
+        }
+        if missing:
+            raise GuardProcessingIntegrityError(
+                "selected pending messages missing from the analyzer input "
+                f"for {child_user_id}/{chat_id}: {sorted(missing)}"
+            )
         _logger.info(
             "guard simple conversation built child_user_id=%s chat_id=%s messages=%d usable=%s incomplete_media=%s identity_verified=%s",
             child_user_id,
@@ -383,6 +415,7 @@ def _aware_utc(value: datetime) -> datetime:
 
 
 __all__ = [
+    "DEFAULT_SIMPLE_GUARD_MAX_NEW_MESSAGES",
     "DEFAULT_SIMPLE_GUARD_MESSAGE_CAP",
     "DEFAULT_SIMPLE_GUARD_TIMEZONE",
     "ChildTimezoneResolver",

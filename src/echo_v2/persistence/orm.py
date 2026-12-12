@@ -39,6 +39,9 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy import (
+    text as sa_text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import (
     DeclarativeBase,
@@ -551,6 +554,10 @@ class MessageRow(Base):
     media_mime_type: Mapped[str | None] = mapped_column(Text, nullable=True)
     media_file_name: Mapped[str | None] = mapped_column(Text, nullable=True)
     media_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    guard_processed_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True),
         nullable=False,
@@ -568,6 +575,13 @@ class MessageRow(Base):
             "user_id",
             "chat_id",
             "timestamp",
+        ),
+        Index(
+            "ix_messages_guard_pending",
+            "user_id",
+            "chat_id",
+            "timestamp",
+            postgresql_where=sa_text("guard_processed_at IS NULL"),
         ),
     )
 
