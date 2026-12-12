@@ -72,6 +72,22 @@ representation differs. Generated judge cases embed the adapted
 the next approved `scripts/sync_guard_datasets.py --apply` (counts
 must be re-verified against the regenerated local projection).
 
+### Known identity-attribution limitations of the production baseline
+
+The `identity_ambiguity` family (2026-12-13) records the measured
+limitations of the production Security Analyzer prompt
+(`baseline-b-v8-natural-names`) under the owner-approved
+competing-referent identity policy: competing-referent false positives
+(same-named participant / external / unresolved referents), an
+elimination-corroboration false negative for absent monitored
+children, and a stochastic same-name production false positive
+(0/39 local replays; proven in production 2026-12-12). Three prompt
+revisions were evaluated and rejected — behavior on the identical
+input swung from 0/30 to 20/25 false positives across formulations.
+Full results, the rejected prompt texts, and the statistical treatment
+are preserved in `IDENTITY_EVALUATION_2026-12-13.md`; re-use them for
+future model or prompt comparisons rather than re-deriving.
+
 ## Datasets (LangSmith)
 
 | Dataset | Contents | Examples | Link |
