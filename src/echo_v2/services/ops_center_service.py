@@ -62,6 +62,38 @@ DEFAULT_PERIOD = "24h"
 # long after its device timestamp is historical sync, not live delivery.
 _SYNC_LAG_SECONDS = 600
 
+# Guard parent-notification delivery observability. Notifications are
+# scheduled_actions rows (send_bot_message / send_whatsapp_message) whose
+# payload ``kind`` marks them as Guard notifications — feedback
+# acknowledgments (guard_parent_feedback_thank_you) and other bot sends are
+# NOT notifications. Provider acceptance is the scheduler-recorded
+# ``result.provider_message_id``; no device delivery or read receipts are
+# captured anywhere in Echo.
+_NOTIFICATION_KINDS = ("guard_parent_attention", "guard_exposure_alert")
+_NOTIFICATION_KINDS_SQL = ", ".join(f"'{kind}'" for kind in _NOTIFICATION_KINDS)
+_NOTIFICATION_ACTION_FILTER_SQL = (
+    "type IN ('send_bot_message', 'send_whatsapp_message') "
+    f"AND payload->>'kind' IN ({_NOTIFICATION_KINDS_SQL})"
+)
+# A notification the provider accepted (provider message id recorded).
+_NOTIFICATION_SENT_SQL = (
+    "status = 'succeeded' AND result->>'provider_message_id' IS NOT NULL"
+)
+# Outcome classification for a notification scheduled action: succeeded with
+# a provider message id = sent; succeeded without one = skipped (completed
+# without a provider send, e.g. an expired send window); pending/in_progress
+# = scheduled; failed/cancelled/indeterminate keep their own labels so every
+# action status stays visible.
+_NOTIFICATION_OUTCOME_SQL = """
+    CASE
+        WHEN status = 'succeeded' AND result->>'provider_message_id' IS NOT NULL
+            THEN 'sent'
+        WHEN status = 'succeeded' THEN 'skipped'
+        WHEN status IN ('pending', 'in_progress') THEN 'scheduled'
+        ELSE status
+    END
+"""
+
 # Cache-telemetry SQL fragments shared by the ai_costs cache queries.
 # ``_CACHE_WRITE_N_SQL`` extracts provider-reported cache-write tokens from
 # usage_details (0 when absent); ``_HAS_CACHE_TELEMETRY_SQL`` is true when
@@ -942,20 +974,14 @@ class OpsCenterService:
             row["child_user_id"]: row["sent"]
             for row in await self._rows(
                 session,
-                """
-                SELECT child_user_id::text AS child_user_id, count(*) AS sent
-                  FROM (
-                    SELECT child_user_id, status
-                      FROM guard_parent_attention_delivery_outcomes
-                     WHERE created_at >= :since
-                       AND status = 'sent'
-                    UNION ALL
-                    SELECT child_user_id, status
-                      FROM guard_exposure_delivery_outcomes
-                     WHERE created_at >= :since
-                       AND status = 'sent'
-                  ) sent_outcomes
-                 GROUP BY child_user_id
+                f"""
+                SELECT payload->>'child_user_id' AS child_user_id,
+                       count(*) AS sent
+                  FROM scheduled_actions
+                 WHERE created_at >= :since
+                   AND {_NOTIFICATION_ACTION_FILTER_SQL}
+                   AND {_NOTIFICATION_SENT_SQL}
+                 GROUP BY 1
                 """,
                 {"since": since},
             )
@@ -1964,30 +1990,34 @@ class OpsCenterService:
     async def _notifications(
         self, session: AsyncSession, since: datetime, now: datetime
     ) -> dict[str, Any]:
-        async def outcome_stats(table: str) -> list[dict[str, Any]]:
+        async def outcome_stats(kind: str) -> list[dict[str, Any]]:
             return await self._rows(
                 session,
                 f"""
-                SELECT status, count(*) AS count,
+                SELECT {_NOTIFICATION_OUTCOME_SQL} AS status,
+                       count(*) AS count,
                        percentile_cont(0.5) WITHIN GROUP (ORDER BY
-                           EXTRACT(EPOCH FROM (sent_at - scheduled_at)))
+                           EXTRACT(EPOCH FROM (executed_at - created_at)))
+                           FILTER (WHERE {_NOTIFICATION_SENT_SQL})
                            AS delivery_p50_s,
                        percentile_cont(0.95) WITHIN GROUP (ORDER BY
-                           EXTRACT(EPOCH FROM (sent_at - scheduled_at)))
+                           EXTRACT(EPOCH FROM (executed_at - created_at)))
+                           FILTER (WHERE {_NOTIFICATION_SENT_SQL})
                            AS delivery_p95_s,
-                       min(scheduled_at) AS oldest_scheduled_at,
-                       max(failed_at) AS last_failed_at
-                  FROM {table}
+                       min(created_at) AS oldest_scheduled_at,
+                       max(executed_at) FILTER (WHERE status = 'failed')
+                           AS last_failed_at
+                  FROM scheduled_actions
                  WHERE created_at >= :since
-                 GROUP BY status
+                   AND {_NOTIFICATION_ACTION_FILTER_SQL}
+                   AND payload->>'kind' = :kind
+                 GROUP BY 1
                 """,
-                {"since": since},
+                {"since": since, "kind": kind},
             )
 
-        security_outcomes = await outcome_stats(
-            "guard_parent_attention_delivery_outcomes"
-        )
-        exposure_outcomes = await outcome_stats("guard_exposure_delivery_outcomes")
+        security_outcomes = await outcome_stats("guard_parent_attention")
+        exposure_outcomes = await outcome_stats("guard_exposure_alert")
         scheduled_actions = await self._rows(
             session,
             """
@@ -2013,26 +2043,6 @@ class OpsCenterService:
                 "since": since,
                 "overdue": self._settings.notification_overdue_seconds,
             },
-        )
-        alert_evaluations = await self._rows(
-            session,
-            """
-            SELECT outcome, count(*) AS count
-              FROM guard_alert_evaluations
-             WHERE evaluated_at >= :since
-             GROUP BY outcome
-            """,
-            {"since": since},
-        )
-        alerts = await self._rows(
-            session,
-            """
-            SELECT kind, status, count(*) AS count
-              FROM guard_alerts
-             WHERE created_at >= :since
-             GROUP BY kind, status
-            """,
-            {"since": since},
         )
         incidents = await self._one(
             session,
@@ -2067,31 +2077,36 @@ class OpsCenterService:
         def _status_count(rows: list[dict[str, Any]], status: str) -> int:
             return sum(row["count"] for row in rows if row["status"] == status)
 
+        all_outcomes = security_outcomes + exposure_outcomes
         return {
             "available": True,
             "security_outcomes": security_outcomes,
             "exposure_outcomes": exposure_outcomes,
             "scheduled_actions": scheduled_actions,
-            "legacy_alert_evaluations": alert_evaluations,
-            "legacy_alerts": alerts,
             "incidents": incidents,
             "incidents_by_type": incidents_by_type,
             "summary": {
-                "sent": _status_count(security_outcomes, "sent")
-                + _status_count(exposure_outcomes, "sent"),
-                "failed": _status_count(security_outcomes, "failed")
-                + _status_count(exposure_outcomes, "failed"),
-                "scheduled": _status_count(security_outcomes, "scheduled")
-                + _status_count(exposure_outcomes, "scheduled"),
+                "sent": _status_count(all_outcomes, "sent"),
+                "scheduled": _status_count(all_outcomes, "scheduled"),
+                "failed": _status_count(all_outcomes, "failed"),
+                "skipped": _status_count(all_outcomes, "skipped"),
+                "cancelled": _status_count(all_outcomes, "cancelled"),
+                "indeterminate": _status_count(all_outcomes, "indeterminate"),
             },
             "notes": (
-                "'sent' means the WhatsApp Business API accepted the send "
-                "(provider submission) — no device delivery or read "
-                "receipts are captured anywhere in Echo. Duplicate-"
-                "incident suppression counts are not persisted by the "
-                "incident matcher; recurrences (linked incidents) and "
-                "re-notifications (notification_version > 1) are shown "
-                "instead. All sends go through the independent bot "
+                "Metrics count Guard parent notifications only — "
+                "scheduled_actions with kind guard_parent_attention or "
+                "guard_exposure_alert; feedback acknowledgments and other "
+                "bot sends are excluded here but still visible under "
+                "Scheduled send actions. 'sent' means the WhatsApp Business "
+                "API accepted the send (the scheduler records the provider "
+                "message id on the action) — no device delivery or read "
+                "receipts are captured anywhere in Echo. 'skipped' sends "
+                "completed without a provider send (e.g. an expired send "
+                "window). Duplicate-incident suppression counts are not "
+                "persisted by the incident matcher; recurrences (linked "
+                "incidents) and re-notifications (notification_version > 1) "
+                "are shown instead. All sends go through the independent bot "
                 "infrastructure, never through monitored WAHA accounts."
             ),
         }
@@ -2980,26 +2995,24 @@ class OpsCenterService:
     async def _user_notifications(
         self, session: AsyncSession, user_id: str, since: datetime
     ) -> dict[str, Any]:
-        security = await self._rows(
-            session,
-            """
-            SELECT status, count(*) AS count, max(updated_at) AS last_at
-              FROM guard_parent_attention_delivery_outcomes
-             WHERE child_user_id::text = :user_id AND created_at >= :since
-             GROUP BY status
-            """,
-            {"user_id": user_id, "since": since},
-        )
-        exposure = await self._rows(
-            session,
-            """
-            SELECT status, count(*) AS count, max(updated_at) AS last_at
-              FROM guard_exposure_delivery_outcomes
-             WHERE child_user_id::text = :user_id AND created_at >= :since
-             GROUP BY status
-            """,
-            {"user_id": user_id, "since": since},
-        )
+        async def outcome_stats(kind: str) -> list[dict[str, Any]]:
+            return await self._rows(
+                session,
+                f"""
+                SELECT {_NOTIFICATION_OUTCOME_SQL} AS status,
+                       count(*) AS count, max(updated_at) AS last_at
+                  FROM scheduled_actions
+                 WHERE created_at >= :since
+                   AND {_NOTIFICATION_ACTION_FILTER_SQL}
+                   AND payload->>'child_user_id' = :user_id
+                   AND payload->>'kind' = :kind
+                 GROUP BY 1
+                """,
+                {"user_id": user_id, "since": since, "kind": kind},
+            )
+
+        security = await outcome_stats("guard_parent_attention")
+        exposure = await outcome_stats("guard_exposure_alert")
         incidents = await self._one(
             session,
             """

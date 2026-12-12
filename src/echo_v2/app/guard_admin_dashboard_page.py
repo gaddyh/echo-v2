@@ -190,7 +190,7 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 
 <section class="panel" id="ai-media-health"><h2>Media AI execution health</h2><p class="muted">Retrieval / decryption / enrichment / transcription classified by typed errors. Success rate denominator: media with an enrichment row; retrieval and AI processing failures remain distinct where persisted.</p><div id="media"></div></section>
 
-<section class="panel"><h2>Parent notification delivery</h2><p class="muted">"Sent" = provider API acceptance. No device delivery receipts exist anywhere in Echo — do not read it as delivered-to-device.</p><div id="notifications"></div></section>
+<section class="panel"><h2>Parent notification delivery</h2><p class="muted">Counts Guard parent notifications only (scheduled_actions with kind guard_parent_attention / guard_exposure_alert — feedback acknowledgments and other bot sends excluded). "Sent" = provider API acceptance, recorded as the action's provider message id. No device delivery receipts exist anywhere in Echo — do not read it as delivered-to-device.</p><div id="notifications"></div></section>
 
 <section class="panel"><h2>WAHA session management and onboarding</h2><p class="muted">Command lifecycle, session lifecycle, onboarding timings. Read-only — no management actions.</p><div id="management"></div></section>
 </section>
@@ -802,12 +802,11 @@ function agoDuration(seconds){if(seconds===null||seconds===undefined)return'N/A'
 function renderNotifications(n){
   if(!n.available){$('notifications').innerHTML=unavailable('notifications');return}
   const sum=n.summary||{};
-  $('notifications').innerHTML=`<div class="counters">${['sent','scheduled','failed'].map(k=>`<div class="chip">${k}<b>${num(sum[k])}</b></div>`).join('')}</div>
+  $('notifications').innerHTML=`<div class="counters">${['sent','scheduled','failed','skipped','cancelled','indeterminate'].map(k=>`<div class="chip">${k}<b>${num(sum[k])}</b></div>`).join('')}</div>
   <div class="row"><div><h3>Security outcomes</h3>${table(['Status','Count','Delivery p50/p95','Oldest scheduled','Last failed'],(n.security_outcomes||[]).map(x=>`<tr><td>${pill(x.status)}</td><td class="num">${num(x.count)}</td><td class="num">${secs(x.delivery_p50_s)} / ${secs(x.delivery_p95_s)}</td><td>${fmt(x.oldest_scheduled_at)}</td><td>${fmt(x.last_failed_at)}</td></tr>`))}</div>
   <div><h3>Exposure outcomes</h3>${table(['Status','Count','Delivery p50/p95','Oldest scheduled','Last failed'],(n.exposure_outcomes||[]).map(x=>`<tr><td>${pill(x.status)}</td><td class="num">${num(x.count)}</td><td class="num">${secs(x.delivery_p50_s)} / ${secs(x.delivery_p95_s)}</td><td>${fmt(x.oldest_scheduled_at)}</td><td>${fmt(x.last_failed_at)}</td></tr>`))}</div>
-  <div><h3>Scheduled send actions</h3>${table(['Status','Count','Overdue pending','Oldest pending','Total latency p50/p95'],(n.scheduled_actions||[]).map(x=>`<tr><td>${pill(x.status)}</td><td class="num">${num(x.count)}</td><td class="num">${num(x.overdue_pending)}</td><td>${fmt(x.oldest_pending_at)}</td><td class="num">${secs(x.total_latency_p50_s)} / ${secs(x.total_latency_p95_s)}</td></tr>`))}
-  <h3>Incidents</h3>${table(['Created','Open','Recurrences','Re-notified'],[`<tr><td class="num">${num(n.incidents&&n.incidents.created)}</td><td class="num">${num(n.incidents&&n.incidents.open)}</td><td class="num">${num(n.incidents&&n.incidents.recurrences)}</td><td class="num">${num(n.incidents&&n.incidents.re_notified)}</td></tr>`])}
-  <h3>Legacy alert funnel</h3>${table(['Evaluations','Count'],(n.legacy_alert_evaluations||[]).map(x=>`<tr><td>${esc(x.outcome)}</td><td class="num">${num(x.count)}</td></tr>`))}${table(['Alerts (kind/status)','Count'],(n.legacy_alerts||[]).map(x=>`<tr><td>${esc(x.kind)}/${esc(x.status)}</td><td class="num">${num(x.count)}</td></tr>`))}</div></div>
+  <div><h3>Scheduled send actions</h3><p class="tiny">All bot/WhatsApp sends by the scheduler, not only notifications.</p>${table(['Status','Count','Overdue pending','Oldest pending','Total latency p50/p95'],(n.scheduled_actions||[]).map(x=>`<tr><td>${pill(x.status)}</td><td class="num">${num(x.count)}</td><td class="num">${num(x.overdue_pending)}</td><td>${fmt(x.oldest_pending_at)}</td><td class="num">${secs(x.total_latency_p50_s)} / ${secs(x.total_latency_p95_s)}</td></tr>`))}
+  <h3>Incidents</h3>${table(['Created','Open','Recurrences','Re-notified'],[`<tr><td class="num">${num(n.incidents&&n.incidents.created)}</td><td class="num">${num(n.incidents&&n.incidents.open)}</td><td class="num">${num(n.incidents&&n.incidents.recurrences)}</td><td class="num">${num(n.incidents&&n.incidents.re_notified)}</td></tr>`])}</div></div>
   <p class="tiny">${esc(n.notes||'')}</p>`;
 }
 function renderManagement(m){

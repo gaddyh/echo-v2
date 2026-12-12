@@ -78,7 +78,13 @@ async def seed(session_factory) -> None:
                 connection_status, updated_at)
             VALUES (:id, :uid, :provider, :pcid, 'x', 'y', :status, now())
             """,
-            {"id": cid, "uid": uid, "provider": provider, "pcid": pcid, "status": status},
+            {
+                "id": cid,
+                "uid": uid,
+                "provider": provider,
+                "pcid": pcid,
+                "status": status,
+            },
         )
         return str(cid)
 
@@ -183,9 +189,7 @@ async def seed(session_factory) -> None:
         ("m-7", "processing", 1, True, 0, 1),
         ("m-8", "pending", 0, False, 0, 0),
     ):
-        lease_sql = (
-            "now() - interval '10 minutes'" if has_lease else "NULL"
-        )
+        lease_sql = "now() - interval '10 minutes'" if has_lease else "NULL"
         await exec(
             f"""
             INSERT INTO waha_event_inbox (session, message_id, chat_jid,
@@ -240,8 +244,7 @@ async def seed(session_factory) -> None:
         )
         if mtype in ("image", "video", "audio", "document"):
             status = (
-                "completed" if i % 3 == 0
-                else "terminal" if i % 3 == 1 else "pending"
+                "completed" if i % 3 == 0 else "terminal" if i % 3 == 1 else "pending"
             )
             await exec(
                 """
@@ -312,33 +315,71 @@ async def seed(session_factory) -> None:
         """,
         {"uid": ids["shay"]},
     )
-    assessment_id = await _scalar(
-        session_factory,
-        "SELECT id FROM guard_simple_assessments LIMIT 1",
-    )
     guardian2 = "00000000-0000-0000-0000-000000000002"
     await exec(
         "INSERT INTO users (id, phone_number, first_name) VALUES "
         "(:id, '+972500000099', 'Guardian2') ON CONFLICT (id) DO NOTHING",
         {"id": guardian2},
     )
-    for status, guardian in (("sent", ADMIN_USER), ("failed", guardian2)):
+    # Guard parent notifications: scheduled_actions with the notification
+    # payload kinds (the Incident Tracker flow). One sent (provider id
+    # recorded), one pending (overdue), one failed, and a feedback
+    # acknowledgment that must stay excluded from notification metrics.
+    for kind, guardian, status, result, error in (
+        (
+            "guard_parent_attention",
+            ADMIN_USER,
+            "succeeded",
+            '{"sent": true, "provider_message_id": "wamid.preview-1"}',
+            None,
+        ),
+        (
+            "guard_parent_attention",
+            ADMIN_USER,
+            "pending",
+            None,
+            None,
+        ),
+        (
+            "guard_exposure_alert",
+            guardian2,
+            "failed",
+            None,
+            "no bot channel configured for SEND_BOT_MESSAGE",
+        ),
+        (
+            "guard_parent_feedback_thank_you",
+            ADMIN_USER,
+            "succeeded",
+            '{"sent": true, "provider_message_id": "wamid.preview-thanks"}',
+            None,
+        ),
+    ):
         await exec(
             """
-            INSERT INTO guard_parent_attention_delivery_outcomes (
-                assessment_id, guardian_user_id, child_user_id, chat_id, status,
-                reason, scheduled_at, sent_at, failed_at, created_at, updated_at)
-            VALUES (:aid, :guardian,
-                    (SELECT child_user_id FROM guard_simple_assessments
-                     WHERE id = :aid), 'friend@c.us', :status, 'ok',
-                    now() - interval '50 minutes',
-                    CASE WHEN :status = 'sent'
-                         THEN now() - interval '49 minutes' ELSE NULL END,
-                    CASE WHEN :status = 'failed'
-                         THEN now() - interval '49 minutes' ELSE NULL END,
-                    now() - interval '49 minutes', now() - interval '49 minutes')
+            INSERT INTO scheduled_actions (id, user_id, type, execute_at_utc,
+                timezone, status, payload, result, error, created_at,
+                updated_at, executed_at)
+            VALUES (gen_random_uuid(), :guardian, 'send_bot_message',
+                    now() - interval '50 minutes', 'UTC', :status,
+                    CAST(:payload AS jsonb), CAST(:result AS jsonb), :error,
+                    now() - interval '51 minutes', now() - interval '49 minutes',
+                    CASE WHEN :status = 'pending'
+                         THEN NULL ELSE now() - interval '49 minutes' END)
             """,
-            {"aid": assessment_id, "guardian": guardian, "status": status},
+            {
+                "guardian": guardian,
+                "status": status,
+                "payload": json.dumps(
+                    {
+                        "kind": kind,
+                        "chat_id": "+972500000099",
+                        "child_user_id": ids["shay"],
+                    }
+                ),
+                "result": result,
+                "error": error,
+            },
         )
     await exec(
         """
@@ -425,12 +466,6 @@ async def seed(session_factory) -> None:
                 'validation', 'invalid sha256', '{}', now() - interval '4 hours')
         """
     )
-
-
-async def _scalar(session_factory, sql: str):
-    async with session_factory() as session:
-        result = await session.execute(text(sql))
-        return result.scalar()
 
 
 async def main() -> None:

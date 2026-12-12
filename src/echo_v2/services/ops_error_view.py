@@ -92,7 +92,6 @@ class OpsErrorView:
                 self._pipeline_event_errors,
                 self._ai_usage_errors,
                 self._scheduled_action_errors,
-                self._delivery_errors,
             ):
                 try:
                     sources.extend(await loader(session, window, cap))
@@ -402,49 +401,6 @@ class OpsErrorView:
                 "worker_id": None,
                 "category": f"action_failed:{row['type']}",
                 "description": _sanitize(row["error"]),
-                "state": "terminal",
-                "attempt_count": None,
-                "recovered": None,
-            }
-            for row in rows
-        ]
-
-    async def _delivery_errors(
-        self, session: AsyncSession, since: datetime, cap: int
-    ) -> list[dict[str, Any]]:
-        rows = await self._rows(
-            session,
-            """
-            SELECT failed_at AS timestamp, status, reason,
-                   child_user_id::text AS user_id
-              FROM guard_parent_attention_delivery_outcomes
-             WHERE status = 'failed' AND failed_at >= :since
-             ORDER BY failed_at DESC
-             LIMIT :cap
-            """,
-            {"since": since, "cap": cap},
-        )
-        rows += await self._rows(
-            session,
-            """
-            SELECT failed_at AS timestamp, status, reason,
-                   child_user_id::text AS user_id
-              FROM guard_exposure_delivery_outcomes
-             WHERE status = 'failed' AND failed_at >= :since
-             ORDER BY failed_at DESC
-             LIMIT :cap
-            """,
-            {"since": since, "cap": cap},
-        )
-        return [
-            {
-                "timestamp": row["timestamp"],
-                "subsystem": "notifications",
-                "provider": None,
-                "user_id": row["user_id"],
-                "worker_id": None,
-                "category": "delivery_failed",
-                "description": _sanitize(row["reason"]),
                 "state": "terminal",
                 "attempt_count": None,
                 "recovered": None,
