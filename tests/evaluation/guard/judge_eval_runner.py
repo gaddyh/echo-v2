@@ -95,6 +95,15 @@ async def run_judge_evaluation(guard_type: str) -> None:
                     price_version=outputs.get("price_version"),
                     run_id=outputs.get("run_id"),
                     error=outputs.get("error"),
+                    actual_correction_present=bool(
+                        outputs.get("expected_correction_present")
+                    ),
+                    actual_correction_decision=outputs.get(
+                        "expected_correction_decision"
+                    ),
+                    actual_operational_deferral=outputs.get(
+                        "expected_correction_operational_deferral"
+                    ),
                 )
             )
         report = summarize(
