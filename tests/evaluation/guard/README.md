@@ -72,6 +72,22 @@ representation differs. Generated judge cases embed the adapted
 the next approved `scripts/sync_guard_datasets.py --apply` (counts
 must be re-verified against the regenerated local projection).
 
+### Known identity-attribution limitations of the production baseline
+
+The `identity_ambiguity` family (2026-12-13) records the measured
+limitations of the production Security Analyzer prompt
+(`baseline-b-v8-natural-names`) under the owner-approved
+competing-referent identity policy: competing-referent false positives
+(same-named participant / external / unresolved referents), an
+elimination-corroboration false negative for absent monitored
+children, and a stochastic same-name production false positive
+(0/39 local replays; proven in production 2026-12-12). Three prompt
+revisions were evaluated and rejected — behavior on the identical
+input swung from 0/30 to 20/25 false positives across formulations.
+Full results, the rejected prompt texts, and the statistical treatment
+are preserved in `IDENTITY_EVALUATION_2026-12-13.md`; re-use them for
+future model or prompt comparisons rather than re-deriving.
+
 ## Datasets (LangSmith)
 
 | Dataset | Contents | Examples | Link |
@@ -83,14 +99,18 @@ must be re-verified against the regenerated local projection).
 | `echo-guard-incident-matcher` | self-contained assessment+history examples | 17 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/b2ee7f81-b784-4d29-9585-8c7e9404774d) |
 
 Example counts are the non-restricted (uploadable) projection of the
-local canonical Gold: 82 Security-labeled and 29 Exposure-labeled
-checkpoints, of which 7 Security and 1 Exposure are restricted-origin
+local canonical Gold: 92 Security-labeled and 39 Exposure-labeled
+checkpoints, of which 8 Security and 2 Exposure are restricted-origin
 (`real_pseudonymized`) and run only locally with
 `GUARD_EVAL_INCLUDE_REAL=1` (uploads are then disabled by the runner).
-The counts above reflect the local Gold as of the 2026-12-10
-single-decision relabeling and match the remote datasets since the
-2026-12-10 re-synchronization — always verify counts against
-`canonical_v1.json` when the local file changes.
+The uploadable projection grew by nine cases (84 Security / 37 Exposure
+remote examples after the next approved sync) with the 2026-12-12/13
+`identity_ambiguity` EDD family; the restricted addition
+(`real_same_name_other_target`, the same-name identity-misattribution
+production false positive) is local-only and never reaches the remote
+datasets. The counts above reflect the local Gold as of the
+2026-12-13 competing-referent policy update — always verify counts
+against `canonical_v1.json` when the local file changes.
 
 **Re-synchronized after the binary-contract relabels** (2026-12-10,
 after #181/#183): the remote datasets still carried the pre-binary
@@ -444,7 +464,12 @@ LangSmith dataset) with provenance retained.
   automatically; restricted-origin cases are skipped by sync and by
   runners unless explicitly enabled and authorized.
 - The unreviewed candidates file and the canonical fixtures contain
-  no phone numbers, chat IDs, or real participant names.
+  no phone numbers, chat IDs, or real participant names — with one
+  deliberate, owner-authorized exception: `real_same_name_other_target`
+  preserves the real participant display names and the real configured
+  child name of a production false positive, because its regression
+  value (same-name identity misattribution) depends on the real name
+  collision. It is restricted-origin (local-only, never synced).
 - Local eval results are written under the Git-ignored
   `tests/evaluation/results/` directory.
 - Ordinary pytest runs never make external API calls

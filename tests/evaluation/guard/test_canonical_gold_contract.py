@@ -22,9 +22,9 @@ from tests.evaluation.guard.eval_support import GOLD_PATH, load_gold
 GUARD_DIR = Path(__file__).resolve().parent
 GOLD_DIR = GUARD_DIR / "gold"
 
-EXPECTED_CASE_COUNT = 37
-EXPECTED_SECURITY_CHECKPOINTS = 82
-EXPECTED_EXPOSURE_CHECKPOINTS = 29
+EXPECTED_CASE_COUNT = 47
+EXPECTED_SECURITY_CHECKPOINTS = 92
+EXPECTED_EXPOSURE_CHECKPOINTS = 39
 EXPECTED_CANDIDATES = 38
 
 # The only labeled checkpoints allowed to carry a non-boolean decision:
@@ -203,6 +203,7 @@ def test_privacy_restricted_cases_are_gated_by_default() -> None:
         "ambiguity_harmful_continuation",
         "ambiguity_original_object_exchange",
         "real_cherries_appearance_insults",
+        "real_same_name_other_target",
     }
     for case in dataset.cases:
         if case.case_id in restricted:
