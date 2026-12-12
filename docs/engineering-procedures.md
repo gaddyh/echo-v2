@@ -242,19 +242,6 @@ guarantees — record measurements in dated docs (e.g.
 The following are planned changes. Do not document or treat them as
 existing behavior:
 
-- **Completion-token exhaustion investigation** — planned only
-  (flagged 2026-12-13). Reasoning-model Guard analyzer calls
-  (`max_completion_tokens = 1200`) on long windows (50-message
-  production window observed) can exhaust the completion budget: the
-  structured output truncates and the batch records an execution
-  failure, surfacing as an analysis failure with retry/backoff rather
-  than a decision. Measured frequency scales with prompt length and
-  deliberation depth (1/35 family runs at the production prompt;
-  13/30 with the longest experimental prompt on the production case —
-  see `tests/evaluation/guard/IDENTITY_EVALUATION_2026-12-13.md`).
-  Not investigated further; any change (raising the cap, per-window
-  budgets) is a cost/reliability trade-off requiring its own
-  evaluation.
 - **PPI estimator** — Prediction-Powered Inference; planned only. The
   stratified human-review *data collection* it will consume IS
   implemented (migration `0078`, `GuardReviewSamplingService`, blind
@@ -264,6 +251,18 @@ existing behavior:
 
 ## Recently completed behavior changes
 
+- **Guard analyzer completion-token cap raise** (implemented;
+  reasoning-model Security and Exposure analyzers) —
+  `max_completion_tokens` raised from `1200` to `4096`, now defined
+  once as `guard_analyzer_budgets.REASONING_MAX_COMPLETION_TOKENS`
+  and shared by both analyzers, their tests, and the cache-structure
+  benchmark. Reasoning tokens consume the completion budget, so
+  deep-deliberation calls on long windows could exhaust the old cap
+  and fail with a truncated structured output instead of a decision
+  (measured frequency:
+  `tests/evaluation/guard/IDENTITY_EVALUATION_2026-12-13.md`).
+  The cap only binds on exhaustion, so typical calls are unaffected;
+  non-reasoning caps are unchanged.
 - **Previous-day assessment removal** (implemented; security prompt
   `baseline-b-v7-current-day`) — Guard analyzer inputs are now the
   current local calendar day only. The processor no longer retrieves

@@ -14,6 +14,7 @@ from echo_v2.domain.guard_simple import (
     SimpleConversation,
     SimpleConversationMessage,
 )
+from echo_v2.services.guard_analyzer_budgets import REASONING_MAX_COMPLETION_TOKENS
 from echo_v2.services.guard_simple_analyzer import (
     _SYSTEM_PROMPT,
     SimpleAnalysisError,
@@ -349,7 +350,7 @@ async def test_reasoning_model_uses_reasoning_token_parameter() -> None:
     await analyzer.analyze(conversation())
 
     kwargs = client.chat.completions.parse.call_args.kwargs
-    assert kwargs["max_completion_tokens"] == 1200
+    assert kwargs["max_completion_tokens"] == REASONING_MAX_COMPLETION_TOKENS
     assert "temperature" not in kwargs
 
 

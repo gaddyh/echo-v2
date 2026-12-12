@@ -22,6 +22,10 @@ from echo_v2.observability.sanitizers import (
     safe_guard_analysis_output,
 )
 from echo_v2.observability.tracing import tracing_client
+from echo_v2.services.guard_analyzer_budgets import (
+    NON_REASONING_MAX_COMPLETION_TOKENS,
+    REASONING_MAX_COMPLETION_TOKENS,
+)
 from echo_v2.services.guard_conversation_payload import build_conversation_payload
 from echo_v2.services.prompt_cache import build_cacheable_content
 
@@ -213,10 +217,12 @@ class SimpleSafetyAnalyzer:
             **cache_options,
         }
         if self._is_reasoning_model:
-            request_kwargs["max_completion_tokens"] = 1200
+            request_kwargs["max_completion_tokens"] = REASONING_MAX_COMPLETION_TOKENS
         else:
             request_kwargs["temperature"] = 0
-            request_kwargs["max_completion_tokens"] = 300
+            request_kwargs["max_completion_tokens"] = (
+                NON_REASONING_MAX_COMPLETION_TOKENS
+            )
 
         last_error: SimpleAnalysisError | None = None
         for attempt in range(self._max_retries + 1):

@@ -31,6 +31,7 @@ from echo_v2.domain.guard_simple import (
 )
 from echo_v2.persistence.chat_repositories import InMemoryMessageRepository
 from echo_v2.ports.whatsapp import MessageDirection
+from echo_v2.services.guard_analyzer_budgets import REASONING_MAX_COMPLETION_TOKENS
 from echo_v2.services.guard_conversation import SimpleGuardConversationBuilder
 from echo_v2.services.guard_conversation_payload import serialize_production_input
 from echo_v2.services.guard_exposure_analyzer import (
@@ -564,7 +565,7 @@ async def _analyzer_call(
                 model=MODEL,
                 messages=messages,
                 response_format=schema,
-                max_completion_tokens=1200,
+                max_completion_tokens=REASONING_MAX_COMPLETION_TOKENS,
                 **options,
             )
             parsed = response.choices[0].message.parsed
@@ -1513,7 +1514,7 @@ async def run_structure_analysis() -> dict[str, Any]:
                     if guard == "security"
                     else "ExposureLLMOutput"
                 ),
-                "max_completion_tokens": 1200,
+                "max_completion_tokens": REASONING_MAX_COMPLETION_TOKENS,
                 "reasoning_effort": None,
                 "system_prompt_characters": len(
                     SECURITY_POLICY if guard == "security" else EXPOSURE_POLICY
