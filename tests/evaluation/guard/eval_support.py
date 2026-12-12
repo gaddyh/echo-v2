@@ -26,6 +26,7 @@ from echo_v2.domain.guard_simple import (
 )
 from echo_v2.evals.canonical import (
     CanonicalGoldDataset,
+    adapt_gold_sender_labels,
     load_canonical_gold,
 )
 from echo_v2.evals.examples import (
@@ -674,8 +675,14 @@ def load_matcher_examples(
 
 
 def conversation_from_payload(payload: dict[str, Any]) -> SimpleConversation:
-    """Rebuild the production conversation from an example input."""
-    messages = tuple(
+    """Rebuild the production conversation from an example input.
+
+    Gold sender labels are adapted to the natural-names representation
+    (``child`` → configured child name + ``is_monitored_child``); other
+    role labels pass through as the production fallback vocabulary.
+    """
+    child_name = str(payload.get("child_name") or "Shay")
+    raw_messages = [
         SimpleConversationMessage(
             id=str(message["id"]),
             sender=str(message["sender"]),
@@ -683,10 +690,10 @@ def conversation_from_payload(payload: dict[str, Any]) -> SimpleConversation:
             enrichment_status=message.get("enrichment_status"),
         )
         for message in payload["messages"]
-    )
+    ]
     return SimpleConversation(
         child_user_id=str(payload.get("child_user_id") or "gold-child"),
-        child_name=str(payload.get("child_name") or "Shay"),
+        child_name=child_name,
         chat_id=str(payload.get("chat_id") or "gold-chat"),
         chat_type=str(payload.get("chat_type") or "group"),
         connection_id=str(payload.get("connection_id") or "gold-connection"),
@@ -694,7 +701,7 @@ def conversation_from_payload(payload: dict[str, Any]) -> SimpleConversation:
         window_start=EVAL_CLOCK.replace(hour=0, minute=0, second=0, microsecond=0),
         window_end=EVAL_CLOCK,
         monitored_child_role="child",
-        messages=messages,
+        messages=adapt_gold_sender_labels(raw_messages, child_name),
     )
 
 

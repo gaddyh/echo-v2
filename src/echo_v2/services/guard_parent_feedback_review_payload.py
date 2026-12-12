@@ -13,12 +13,12 @@ Recovery priority (no LLM calls, no analyzer re-runs):
 2. **Verified reconstruction** — rebuild the conversation from the
    immutable ``messages``/``message_enrichments`` tables using the
    assessment's stored window boundary and message IDs, re-apply the
-   deterministic pseudonymous sender mapping, and verify the result
-   against the assessment's stored ``input_content_hash``. A matching
-   hash proves the reconstruction equals what the analyzer received
-   (``verified``); a mismatch marks the snapshot ``incomplete`` — the
-   reviewer sees it with an explicit warning and it can never become
-   scored Gold.
+   deterministic sender-label resolution shared with the production
+   conversation builder, and verify the result against the assessment's
+   stored ``input_content_hash``. A matching hash proves the
+   reconstruction equals what the analyzer received (``verified``); a
+   mismatch marks the snapshot ``incomplete`` — the reviewer sees it with
+   an explicit warning and it can never become scored Gold.
 
 No blanket retention of analyzer inputs is introduced: snapshots are
 recovered only for the (small) set of negative feedback events, at
@@ -58,6 +58,7 @@ from echo_v2.persistence.guard_simple_repositories import (
     GuardSimpleAssessmentRepository,
 )
 from echo_v2.persistence.orm import MessageEnrichmentRow
+from echo_v2.services.guard_conversation import resolve_sender_labels
 from echo_v2.services.guard_conversation_payload import serialize_production_input
 
 GuardType = Literal["security", "exposure"]
@@ -266,10 +267,9 @@ class GuardFeedbackReviewContextResolver:
             # incomplete marker.
             return RecoveredReviewContext(
                 serialized_input={
-                    "monitored_child": {"role": "child"},
-                    "chat": {"type": assessment.chat_type},
-                    "window": {},
+                    "context": {"chat_type": assessment.chat_type},
                     "messages": [],
+                    "window": {},
                 },
                 completeness=SNAPSHOT_INCOMPLETE,
                 provenance="reconstructed_unverified",
@@ -350,29 +350,13 @@ class GuardFeedbackReviewContextResolver:
         messages = [message for message in window.messages if message.id in wanted]
         if not messages:
             return None
-        # Deterministic pseudonymous role mapping (mirrors
-        # SimpleGuardConversationBuilder).
-        participant_ids = sorted(
-            {
-                message.sender_id
-                for message in messages
-                if message.direction.value == "inbound" and message.sender_id
-            }
-        )
-        role_by_sender = {
-            sender_id: ("other" if index == 0 else f"other_{index + 1}")
-            for index, sender_id in enumerate(participant_ids)
-        }
-        unknown_index = 0
+        # Sender labels resolve exactly like the production builder
+        # (SimpleGuardConversationBuilder) — shared implementation.
+        sender_labels = resolve_sender_labels(messages, assessment.child_name)
         simple_messages: list[SimpleConversationMessage] = []
-        for message in messages:
-            if message.direction.value == "outbound":
-                role = "child"
-            elif message.sender_id:
-                role = role_by_sender[message.sender_id]
-            else:
-                unknown_index += 1
-                role = f"unknown_participant_{unknown_index}"
+        for message, (sender, is_monitored_child) in zip(
+            messages, sender_labels, strict=True
+        ):
             enrichment = enrichment_latest.get(message.id)
             if enrichment is not None and enrichment.get("status") == "completed":
                 effective_text = enrichment.get("text") or message.text or ""
@@ -381,7 +365,8 @@ class GuardFeedbackReviewContextResolver:
             simple_messages.append(
                 SimpleConversationMessage(
                     id=message.id,
-                    sender=role,
+                    sender=sender,
+                    is_monitored_child=is_monitored_child,
                     text=effective_text,
                     timestamp=message.timestamp,
                     enrichment_version=(
@@ -439,12 +424,15 @@ _CHILD_LABEL = "monitored-child"
 def sanitize_conversation_snapshot(serialized_input: dict[str, Any]) -> dict[str, Any]:
     """Remove identifying fields from a deserialized analyzer input.
 
-    Kept: message IDs (opaque, required by the evidence rubric),
-    pseudonymous sender roles, message text, chat type, window metadata.
+    Kept: message IDs (opaque, required by the evidence rubric), message
+    text, chat type, window metadata, and pseudonymous sender labels.
     Removed/replaced: the child's user ID and name (opaque hash / fixed
-    label) and the raw chat ID (phone/JID → opaque hash). Message text
-    is the sensitive core the reviewer is authorized to see — that
-    authorization is enforced before this function is reached.
+    label), the raw chat ID (phone/JID → opaque hash), and — for
+    natural-names inputs — participant display names in message senders
+    (→ the pseudonymous ``child``/``other``/``other_N`` vocabulary by first
+    appearance). Message text is the sensitive core the reviewer is
+    authorized to see — that authorization is enforced before this
+    function is reached.
     """
     sanitized = cast(
         "dict[str, Any]", json.loads(json.dumps(serialized_input, ensure_ascii=False))
@@ -456,7 +444,41 @@ def sanitize_conversation_snapshot(serialized_input: dict[str, Any]) -> dict[str
     chat = sanitized.get("chat")
     if isinstance(chat, dict) and chat.get("id"):
         chat["id"] = _correlation(str(chat["id"]))
+    context = sanitized.get("context")
+    if isinstance(context, dict) and context.get("monitored_child"):
+        # Natural-names format: the configured name is a plain string.
+        context["monitored_child"] = _CHILD_LABEL
+    if not isinstance(child, dict):
+        # Natural-names inputs (or unknown shapes) carry participant
+        # display names as senders — they must never survive
+        # sanitization. Legacy role-label snapshots keep their senders.
+        messages = sanitized.get("messages")
+        if isinstance(messages, list):
+            _pseudonymize_senders(messages)
     return sanitized
+
+
+def _pseudonymize_senders(messages: list[Any]) -> None:
+    """Replace display-name senders with the pseudonymous role vocabulary.
+
+    Distinct non-child speakers map to ``other``/``other_N`` in order of
+    first appearance (preserving distinctness); monitored-child messages
+    (identified by the backend-derived flag, never the name) map to
+    ``child``.
+    """
+    labels: dict[str, str] = {}
+    next_index = 1
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if message.get("is_monitored_child") is True:
+            message["sender"] = "child"
+            continue
+        key = str(message.get("sender") or "")
+        if key not in labels:
+            labels[key] = "other" if next_index == 1 else f"other_{next_index}"
+            next_index += 1
+        message["sender"] = labels[key]
 
 
 @dataclass(frozen=True)
@@ -522,15 +544,21 @@ def build_review_run_payload(
     monitored_child: dict[str, Any] = raw_child if isinstance(raw_child, dict) else {}
     raw_chat = snapshot.get("chat")
     chat: dict[str, Any] = raw_chat if isinstance(raw_chat, dict) else {}
+    raw_context = snapshot.get("context")
+    conversation_context: dict[str, Any] = (
+        raw_context if isinstance(raw_context, dict) else {}
+    )
     inputs = {
         "conversation_snapshot": snapshot,
         "monitored_child": {
             # Already sanitized to an opaque hash by
-            # sanitize_conversation_snapshot.
+            # sanitize_conversation_snapshot; natural-names snapshots carry
+            # the fixed label in context.monitored_child instead.
             "id": monitored_child.get("user_id"),
+            "name": conversation_context.get("monitored_child"),
             "role": "child",
         },
-        "chat_type": chat.get("type"),
+        "chat_type": chat.get("type") or conversation_context.get("chat_type"),
         "assessment_boundary": {
             "window_start": window.get("start"),
             "window_end": window.get("end"),

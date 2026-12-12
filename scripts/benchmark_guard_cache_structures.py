@@ -1072,7 +1072,7 @@ async def run_invalidators(
                 for message in changed.messages:
                     raw_message = raw_by_id[message.id]
                     if raw_message.direction is MessageDirection.OUTBOUND:
-                        rewritten.append(replace(message, sender="child"))
+                        rewritten.append(replace(message, sender="Synthetic Child"))
                         continue
                     sender_id = raw_message.sender_id or "unknown"
                     if sender_id not in order:
@@ -1194,7 +1194,7 @@ def _stable_role_conversation(
     for message in conversation.messages:
         raw = raw_by_id[message.id]
         if raw.direction is MessageDirection.OUTBOUND:
-            stable_messages.append(replace(message, sender="child"))
+            stable_messages.append(replace(message, sender=conversation.child_name))
             continue
         sender_id = raw.sender_id or "unknown"
         if sender_id not in role_by_sender:

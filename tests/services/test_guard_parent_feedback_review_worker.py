@@ -454,10 +454,19 @@ async def test_review_payload_is_sanitized_and_complete() -> None:
     snapshot = inputs["conversation_snapshot"]
     # No future messages leak into the snapshot (see messages_fixture).
     assert [m["id"] for m in snapshot["messages"]] == ["m1", "m2", "m3"]
-    # The child's name, user ID and the raw chat ID never reach LangSmith.
-    assert snapshot["monitored_child"]["name"] == "monitored-child"
-    assert snapshot["monitored_child"]["user_id"] != CHILD_ID
-    assert snapshot["chat"]["id"] != CHAT_ID
+    # The child's configured name, user ID and the raw chat ID never reach
+    # LangSmith; display-name senders are pseudonymized to the role
+    # vocabulary with the backend-derived flag preserved.
+    assert snapshot["context"]["monitored_child"] == "monitored-child"
+    assert "monitored_child" not in snapshot
+    assert "chat" not in snapshot
+    assert [m["sender"] for m in snapshot["messages"]] == ["other", "child", "other"]
+    assert snapshot["messages"][1]["is_monitored_child"] is True
+    assert "Secret Name" not in str(snapshot)
+    assert CHILD_ID not in str(snapshot)
+    assert CHAT_ID not in str(snapshot)
+    assert inputs["monitored_child"]["name"] == "monitored-child"
+    assert inputs["chat_type"] == "private"
     metadata = run.extra["metadata"]
     assert metadata["child_hash"]
     assert metadata["guardian_hash"]

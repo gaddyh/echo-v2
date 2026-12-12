@@ -651,6 +651,9 @@ class GuardSimpleAnalysisWorker:
                     policy_version=job.analyzer_prompt_version,
                     context_hash=job.context_hash,
                     session_id=self._langsmith_project_id or None,
+                    # New-format inputs carry no identifiers; the scope is
+                    # passed out-of-band for usage-ledger grouping.
+                    child_user_id=job.child_user_id,
                 )
             except asyncio.CancelledError:
                 raise

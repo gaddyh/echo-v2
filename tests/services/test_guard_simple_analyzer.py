@@ -38,7 +38,9 @@ def conversation(**overrides: object) -> SimpleConversation:
         "monitored_child_role": "child",
         "messages": (
             SimpleConversationMessage("m1", "other", "They keep excluding Shay."),
-            SimpleConversationMessage("m2", "child", "Please stop."),
+            SimpleConversationMessage(
+                "m2", "Shay", "Please stop.", is_monitored_child=True
+            ),
         ),
     }
     values.update(overrides)
@@ -85,21 +87,45 @@ def test_user_payload_identifies_child_and_preserves_group_context() -> None:
     payload = _build_user_message(conversation())
 
     assert (
-        '"monitored_child":{"user_id":"child-1","name":"Shay","role":"child"}'
-        in payload
+        '"context":{"monitored_child":"Shay","chat_type":"group",'
+        '"timezone":"Asia/Jerusalem"}' in payload
     )
-    assert '"type":"group"' in payload
     assert '"id":"m1"' in payload
+
+
+def test_user_payload_marks_only_child_messages_and_omits_identifiers() -> None:
+    payload = _build_user_message(conversation())
+
+    # The flag appears exactly once — only on the monitored child's message,
+    # between the sender and the text.
+    assert payload.count('"is_monitored_child"') == 1
+    assert '"sender":"Shay","is_monitored_child":true,"text":"Please stop."' in payload
+    assert '"sender":"other","text":"They keep excluding Shay."' in payload
+    # A participant referring to the child by name in the text is preserved
+    # verbatim next to the child's sender name.
+    assert "They keep excluding Shay." in payload
+    # Internal identifiers and chat JIDs never reach the LLM payload.
+    assert "child-1" not in payload
+    assert "group@g.us" not in payload
+    assert '"user_id"' not in payload
+    assert '"role"' not in payload
+
+
+def test_user_payload_omits_child_name_when_unavailable() -> None:
+    payload = _build_user_message(conversation(child_name=""))
+
+    assert '"monitored_child"' not in payload
+    assert '"chat_type":"group"' in payload
 
 
 def test_user_payload_has_stable_prefix_and_no_prior_concern() -> None:
     payload = _build_user_message(conversation())
 
     assert '"unresolved_prior_concern"' not in payload
-    assert payload.index('"monitored_child"') < payload.index('"chat"')
-    assert payload.index('"chat"') < payload.index('"timezone"')
-    assert payload.index('"timezone"') < payload.index('"messages"')
+    assert payload.index('"context"') < payload.index('"messages"')
     assert payload.index('"messages"') < payload.index('"window"')
+    assert payload.index('"monitored_child"') < payload.index('"chat_type"')
+    assert payload.index('"chat_type"') < payload.index('"timezone"')
 
 
 def test_prompt_calibrates_binary_decision_and_current_context() -> None:

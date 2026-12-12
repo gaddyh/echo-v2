@@ -48,7 +48,9 @@ def conversation(*, chat_type: str = "private") -> SimpleConversation:
         monitored_child_role="child",
         messages=(
             SimpleConversationMessage("m1", "other", "Everyone hates Shay."),
-            SimpleConversationMessage("m2", "child", "Please stop."),
+            SimpleConversationMessage(
+                "m2", "Shay", "Please stop.", is_monitored_child=True
+            ),
         ),
     )
 
@@ -589,6 +591,9 @@ async def test_judge_records_chat_scoped_cache_group() -> None:
         analyzer_policy="policy",
         policy_version="policy-v1",
         context_hash="hash",
+        # New-format inputs carry no identifiers — the scope is explicit.
+        child_user_id="child-1",
+        chat_id="chat@c.us",
     )
 
     usage_context = recorder.record.await_args.args[0]
@@ -597,6 +602,81 @@ async def test_judge_records_chat_scoped_cache_group() -> None:
     assert usage_context.cache_group == "guard_security_judge:child-1:chat@c.us"
     # Assessment-level reference and invocation identity are unchanged.
     assert usage_context.logical_ref == "security:assessment-9"
+
+
+@pytest.mark.asyncio
+async def test_judge_scope_falls_back_to_child_scoped_group() -> None:
+    """Without a chat id the judge groups usage rows per child."""
+    client = MagicMock()
+    client.chat.completions.parse = AsyncMock(return_value=response(security_result()))
+    recorder = MagicMock()
+    recorder.record = AsyncMock()
+    judge = GuardJudge(
+        guard_type="security",
+        client=client,
+        model="gpt-test",
+        recorder=recorder,
+        max_retries=0,
+    )
+
+    await judge.evaluate(
+        serialized_input=security_input(conversation()),
+        analyzer_output={"parent_should_know": False},
+        assessment_id="assessment-11",
+        analyzer_model="guard-model",
+        analyzer_prompt_version="prompt-v1",
+        analyzer_version="analyzer-v1",
+        analyzer_policy="policy",
+        policy_version="policy-v1",
+        context_hash="hash",
+        child_user_id="child-1",
+    )
+
+    usage_context = recorder.record.await_args.args[0]
+    assert usage_context.cache_group == "guard_security_judge:child-1"
+
+
+@pytest.mark.asyncio
+async def test_judge_scope_falls_back_to_legacy_payload_ids() -> None:
+    """Old-format in-flight snapshots still embed the chat scope."""
+    client = MagicMock()
+    client.chat.completions.parse = AsyncMock(return_value=response(security_result()))
+    recorder = MagicMock()
+    recorder.record = AsyncMock()
+    judge = GuardJudge(
+        guard_type="security",
+        client=client,
+        model="gpt-test",
+        recorder=recorder,
+        max_retries=0,
+    )
+
+    legacy_input = json.dumps(
+        {
+            "monitored_child": {"user_id": "child-1", "name": "Shay", "role": "child"},
+            "chat": {"type": "private", "id": "chat@c.us"},
+            "timezone": "Asia/Jerusalem",
+            "messages": [
+                {"id": "m1", "sender": "other", "text": "x"},
+                {"id": "m2", "sender": "child", "text": "y"},
+            ],
+            "window": {},
+        }
+    )
+    await judge.evaluate(
+        serialized_input=legacy_input,
+        analyzer_output={"parent_should_know": False},
+        assessment_id="assessment-12",
+        analyzer_model="guard-model",
+        analyzer_prompt_version="prompt-v1",
+        analyzer_version="analyzer-v1",
+        analyzer_policy="policy",
+        policy_version="policy-v1",
+        context_hash="hash",
+    )
+
+    usage_context = recorder.record.await_args.args[0]
+    assert usage_context.cache_group == "guard_security_judge:child-1:chat@c.us"
 
 
 @pytest.mark.asyncio
@@ -634,6 +714,8 @@ async def test_exposure_judge_records_own_cache_group() -> None:
         analyzer_policy="policy",
         policy_version="policy-v1",
         context_hash="hash",
+        child_user_id="child-1",
+        chat_id="chat@g.us",
     )
 
     usage_context = recorder.record.await_args.args[0]
