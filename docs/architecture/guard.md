@@ -125,7 +125,23 @@ earlier rows and their judge results, human annotations and review
 samples are never mutated. `input_content_hash` remains a content
 fingerprint (not an idempotency key by itself: the same batch with
 completed enrichment hashes differently); dedup by (child, chat,
-window ids, hash) applies only to the unchanged-retry check.
+window ids, hash) applies only to the unchanged-retry check. The dedup
+deliberately does not compare analyzer output: identical deferred input
+means the enrichment state is unchanged (media still incomplete), so a
+re-run differs only by LLM nondeterminism on the same incomplete
+evidence — the first attempt's row is kept and the re-run output is
+discarded. The authoritative result arrives when the media resolves,
+and because enrichment state is part of the hash, that attempt always
+gets a new row and a fresh judgment.
+
+Judge-outbox enqueue failures inside the atomic commit remain contained
+by a savepoint (by design, unchanged from before the atomic commit):
+the assessment and the checkpoint still commit and the judgment for
+that attempt is lost. Judge sampling is best-effort — there is no
+re-enqueue recovery for a job that was never durably enqueued; the
+outbox retry machinery (lease reclaim via `claim_due`,
+`retry_or_fail` with backoff, budget deferral) guarantees eventual
+execution attempts only for jobs that exist in the outbox.
 
 Historical note: before the atomic commit, a failure between Security
 and Exposure persistence left an orphaned Security assessment that the

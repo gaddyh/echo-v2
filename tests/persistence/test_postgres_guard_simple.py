@@ -133,6 +133,11 @@ async def test_assessment_commit_enqueues_judge_snapshot_atomically(
 async def test_judge_outbox_failure_does_not_rollback_security_assessment(
     session_factory, clean_db, monkeypatch
 ) -> None:
+    """A judge-outbox enqueue failure is contained by a savepoint: the
+    assessment AND the checkpoint still commit (judge sampling is
+    best-effort by design), the batch is marked processed, and the judgment
+    for this attempt is lost — there is no re-enqueue recovery; the outbox
+    retry machinery only covers jobs that were durably enqueued."""
     from unittest.mock import AsyncMock
 
     import echo_v2.persistence.postgres_guard_simple as persistence_module
@@ -152,6 +157,23 @@ async def test_judge_outbox_failure_does_not_rollback_security_assessment(
             {"child": child, "connection": connection_id, "at": NOW},
         )
         await session.commit()
+    messages = PostgresMessageRepository(session_factory)
+    message_ids = []
+    for index in range(2):
+        item = Message(
+            id=str(uuid.uuid4()),
+            user_id=child,
+            connection_id=connection_id,
+            chat_id="group@g.us",
+            provider_message_id=f"judge-fail-{index}",
+            direction=MessageDirection.INBOUND,
+            sender_id="peer",
+            timestamp=NOW - timedelta(minutes=2 - index),
+            message_type="text",
+            text=f"m{index}",
+        )
+        await messages.save(item)
+        message_ids.append(item.id)
     monkeypatch.setattr(
         persistence_module,
         "enqueue_guard_judge_job",
@@ -165,7 +187,7 @@ async def test_judge_outbox_failure_does_not_rollback_security_assessment(
         assessment=assessment(
             child, connection_id, parent_should_know=True, created_at=NOW
         ),
-        processed_message_ids=[],
+        processed_message_ids=message_ids,
         analyzed_at=NOW,
         judge_job=GuardJudgeJobPayload(
             guard_type="security",
@@ -188,6 +210,24 @@ async def test_judge_outbox_failure_does_not_rollback_security_assessment(
     assert (
         await PostgresGuardJudgeEvaluationRepository(session_factory).claim_due() == []
     )
+    # The checkpoint advanced despite the lost judge job: the batch is
+    # fully marked and the schedule drained.
+    assert (
+        await messages.count_pending_for_guard(user_id=child, chat_id="group@g.us") == 0
+    )
+    async with session_factory() as session:
+        schedule = (
+            await session.execute(
+                text(
+                    "SELECT next_analysis_at, last_analyzed_version, "
+                    "activity_version FROM guard_chat_state "
+                    "WHERE child_user_id = :child AND chat_id = 'group@g.us'"
+                ),
+                {"child": child},
+            )
+        ).one()
+    assert schedule.next_analysis_at is None
+    assert schedule.last_analyzed_version == schedule.activity_version
 
 
 async def _seed_group_state(session_factory, child: str, connection_id: str) -> None:
@@ -405,6 +445,68 @@ async def test_changed_media_deferral_retry_gets_new_rows_and_judgments(
     assert len(await exposure_repo.list_for_children(child_user_ids=[child])) == 2
     jobs = await PostgresGuardJudgeEvaluationRepository(session_factory).claim_due()
     assert len(jobs) == 4
+
+
+async def test_unchanged_deferred_input_discards_new_analyzer_output(
+    session_factory, clean_db
+) -> None:
+    """Identical deferred input (same window ids and content hash — the
+    enrichment state is unchanged, so the media is still incomplete) carries
+    no new information: a retry's differing analyzer output (LLM
+    nondeterminism on the same incomplete evidence) is discarded and the
+    first attempt's row is kept. The authoritative result arrives when the
+    media resolves — enrichment state is part of the content hash, so the
+    resolved attempt hashes differently and gets a new row plus a fresh
+    judgment (previous test)."""
+    from dataclasses import replace as dc_replace
+
+    child = await insert_user(session_factory, "+972546610704")
+    connection_id = await connection(session_factory, child)
+    await _seed_group_state(session_factory, child, connection_id)
+    repo = PostgresGuardSimpleAssessmentRepository(session_factory)
+
+    first_attempt = dc_replace(
+        _retryable(child, connection_id, hash_value="hash-A"),
+        child_role=ChildRole.TARGET,
+        summary="first attempt output",
+    )
+    # Same input, different analyzer output.
+    second_attempt = dc_replace(
+        first_attempt,
+        child_role=ChildRole.BYSTANDER,
+        summary="second attempt output",
+    )
+
+    first = await repo.commit_batch_outcome(
+        child_user_id=child,
+        chat_id="group@g.us",
+        target_version=1,
+        assessment=first_attempt,
+        processed_message_ids=[],
+        analyzed_at=NOW,
+        judge_job=_job("security", context_hash="hash-A"),
+    )
+    second = await repo.commit_batch_outcome(
+        child_user_id=child,
+        chat_id="group@g.us",
+        target_version=1,
+        assessment=second_attempt,
+        processed_message_ids=[],
+        analyzed_at=NOW,
+        judge_job=_job("security", context_hash="hash-A"),
+    )
+
+    assert first.status == "deferred" and second.status == "deferred"
+    assert second.security_assessment_id == first.security_assessment_id
+    # Exactly one row; it keeps the FIRST attempt's output.
+    assert len(await repo.list_for_chat(child_user_id=child, chat_id="group@g.us")) == 1
+    stored = await repo.get(first.security_assessment_id or "")
+    assert stored is not None
+    assert stored.child_role is ChildRole.TARGET
+    assert stored.summary == "first attempt output"
+    # And exactly one judge job — the second attempt enqueues nothing.
+    jobs = await PostgresGuardJudgeEvaluationRepository(session_factory).claim_due()
+    assert [job.guard_type for job in jobs] == ["security"]
 
 
 async def test_assessments_are_isolated_and_resolution_is_separate(
