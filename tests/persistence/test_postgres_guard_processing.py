@@ -330,6 +330,61 @@ async def test_window_boundary_tie_break_uses_created_at(session_factory, clean_
     assert window.omitted_message_count == 0
 
 
+async def test_out_of_order_straggler_fits_via_reanchored_window(
+    session_factory, clean_db
+):
+    """An out-of-order pending straggler older than >= cap newer same-day
+    messages falls outside the capped window ending at the batch boundary;
+    the builder must reduce the batch to the straggler so every selected
+    pending message is inside the analyzer input (pre-fix: permanent
+    GuardProcessingIntegrityError on every run)."""
+    from echo_v2.services.guard_conversation import SimpleGuardConversationBuilder
+
+    user = await insert_user(session_factory)
+    conn_id = await _seed_connection(session_factory, user)
+    messages = PostgresMessageRepository(session_factory)
+    straggler = _message("straggler", user, conn_id, NOW - timedelta(minutes=500))
+    await messages.save(straggler)
+    processed = []
+    for index in range(1, 56):
+        item = _message(
+            f"p{index}", user, conn_id, NOW - timedelta(minutes=500 - index)
+        )
+        await messages.save(item)
+        processed.append(item.id)
+    await messages.mark_guard_processed(processed, processed_at=NOW)
+    late = [
+        _message(f"q{index}", user, conn_id, NOW - timedelta(minutes=10 - index * 3))
+        for index in range(3)
+    ]
+    for item in late:
+        await messages.save(item)
+    builder = SimpleGuardConversationBuilder(messages)
+
+    async def build() -> object:
+        return await builder.build(
+            child_user_id=user,
+            child_name="Shay",
+            connection_id=conn_id,
+            chat_id=CHAT,
+            timezone_name="Asia/Jerusalem",
+            as_of=NOW,
+        )
+
+    conversation = await build()
+
+    # The batch reduced to the straggler; every pending id is in the window.
+    assert conversation.pending_message_ids == (straggler.id,)
+    assert [item.id for item in conversation.messages] == [straggler.id]
+    assert len(conversation.messages) <= 50
+
+    # After the straggler is marked, the remaining pendings process normally.
+    await messages.mark_guard_processed([straggler.id], processed_at=NOW)
+    second = await build()
+    assert set(second.pending_message_ids) == {item.id for item in late}
+    assert {item.id for item in late} <= {item.id for item in second.messages}
+
+
 # --- commit, checkpoint and drain ------------------------------------------------
 
 
@@ -347,12 +402,16 @@ async def test_commit_allows_version_drift_and_checkpoint_schedules_backlog(
     await _seed_chat_state(session_factory, user, conn_id, activity_version=6)
     repo = PostgresGuardSimpleAssessmentRepository(session_factory)
 
-    status, assessment_id = await repo.commit_if_current(
+    outcome = await repo.commit_batch_outcome(
         child_user_id=user,
         chat_id=CHAT,
         target_version=5,
         assessment=_assessment(user, conn_id),
+        processed_message_ids=[],
+        analyzed_at=NOW,
     )
+    status = outcome.status
+    assessment_id = outcome.security_assessment_id
     assert status == "committed" and assessment_id
 
     pending = await messages.list_pending_for_guard(
@@ -640,12 +699,20 @@ async def test_postgres_guard_chat_lock_released_on_failure(session_factory, cle
 
 
 class _WrappedSession:
-    """Delegates to a real AsyncSession; instruments unlock/invalidate."""
+    """Delegates to a real AsyncSession; instruments acquire/unlock/invalidate."""
 
-    def __init__(self, real, *, fail_unlock: bool, hang: asyncio.Event | None):
+    def __init__(
+        self,
+        real,
+        *,
+        fail_unlock: bool,
+        hang: asyncio.Event | None,
+        cancel_acquire: bool = False,
+    ):
         self._real = real
         self._fail_unlock = fail_unlock
         self._hang = hang
+        self._cancel_acquire = cancel_acquire
         self.invalidated = False
         self.unlock_started = asyncio.Event()
 
@@ -656,7 +723,12 @@ class _WrappedSession:
                 await self._hang.wait()
             if self._fail_unlock:
                 raise RuntimeError("unlock transport failure")
-        return await self._real.execute(statement, *args, **kwargs)
+        result = await self._real.execute(statement, *args, **kwargs)
+        if "pg_try_advisory_lock" in str(statement) and self._cancel_acquire:
+            # The server granted the lock; cancellation arrives before the
+            # application records the acquisition.
+            raise asyncio.CancelledError()
+        return result
 
     async def invalidate(self) -> None:
         self.invalidated = True
@@ -666,12 +738,20 @@ class _WrappedSession:
         await self._real.close()
 
 
-def _wrapped_factory(session_factory, *, fail_unlock: bool, hang: asyncio.Event | None):
+def _wrapped_factory(
+    session_factory,
+    *,
+    fail_unlock: bool,
+    hang: asyncio.Event | None,
+    cancel_acquire: bool = False,
+):
     wrapped: list[_WrappedSession] = []
 
     def factory():
         real = session_factory()
-        wrapper = _WrappedSession(real, fail_unlock=fail_unlock, hang=hang)
+        wrapper = _WrappedSession(
+            real, fail_unlock=fail_unlock, hang=hang, cancel_acquire=cancel_acquire
+        )
         wrapped.append(wrapper)
         return wrapper  # type: ignore[return-value]
 
@@ -726,6 +806,50 @@ async def test_postgres_guard_chat_lock_invalidates_connection_on_cancelled_unlo
         await task
 
     assert wrapper.invalidated is True
+
+    # The lock is genuinely free: a fresh connection can acquire it.
+    async with PostgresGuardChatLock(session_factory).try_acquire(
+        child_user_id="child", chat_id=CHAT
+    ) as reacquired:
+        assert reacquired is True
+
+
+async def test_postgres_guard_chat_lock_invalidates_connection_on_cancelled_acquisition(
+    session_factory, clean_db, engine
+):
+    """Cancellation between the server granting the advisory lock and the
+    application recording the acquisition must invalidate the connection:
+    otherwise the pooled connection keeps the session-scoped lock and the
+    chat can never be analyzed again (fault-injection reproduction)."""
+    from sqlalchemy import text
+
+    from echo_v2.persistence.guard_chat_lock import _lock_key
+
+    factory, wrapped = _wrapped_factory(
+        session_factory, fail_unlock=False, hang=None, cancel_acquire=True
+    )
+    lock = PostgresGuardChatLock(factory)  # type: ignore[arg-type]
+
+    with pytest.raises(asyncio.CancelledError):
+        async with lock.try_acquire(child_user_id="child", chat_id=CHAT):
+            pass  # pragma: no cover - acquisition is cancelled before the body
+
+    assert wrapped[0].invalidated is True
+
+    # No advisory lock survives anywhere (pg_locks is server-global, so
+    # this also catches a lock held by a pooled connection). The 64-bit
+    # key is stored split across classid/objid (both uint32).
+    key = _lock_key("child", CHAT)
+    async with engine.connect() as conn:
+        held = await conn.execute(
+            text(
+                "SELECT count(*) FROM pg_locks "
+                "WHERE locktype = 'advisory' "
+                "AND classid = :classid AND objid = :objid"
+            ),
+            {"classid": key >> 32, "objid": key & 0xFFFFFFFF},
+        )
+        assert held.scalar_one() == 0
 
     # The lock is genuinely free: a fresh connection can acquire it.
     async with PostgresGuardChatLock(session_factory).try_acquire(

@@ -157,7 +157,10 @@ def make_worker(
         state_repo=states,
         processor=processor,
         commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
-            states, assessments, messages=messages
+            states,
+            assessments,
+            messages=messages,
+            exposure_assessments=exposure_repo,
         ),
         users=FakeUsers(),
         exposure_repo=exposure_repo,
@@ -591,6 +594,49 @@ async def test_partial_marking_is_an_integrity_failure() -> None:
     assert await processed_ids(messages) == {"m1"}
 
 
+async def test_out_of_order_straggler_is_reanchored_and_eventually_processed() -> None:
+    """A late out-of-order pending message older than ≥ cap newer same-day
+    messages cannot fit in the capped window ending at the batch boundary.
+    Pre-fix this raised GuardProcessingIntegrityError on every run; the
+    batch must be reduced to the straggler (which the re-anchored window
+    always contains), and the remaining pendings must drain afterwards."""
+    messages = InMemoryMessageRepository()
+    await messages.save(message("straggler", at(0)))
+    for index in range(1, 56):
+        await messages.save(message(f"m{index}", at(index)))
+    await messages.mark_guard_processed(
+        [f"m{index}" for index in range(1, 56)], processed_at=BASE
+    )
+    for index in (90, 91, 92):
+        await messages.save(message(f"p{index}", at(index)))
+    analyzer = RecordingAnalyzer()
+    states = InMemoryGuardChatStateRepository()
+    worker = make_worker(
+        states=states,
+        messages=messages,
+        assessments=InMemoryGuardSimpleAssessmentRepository(),
+        analyzer=analyzer,
+    )
+
+    assert await worker._process(await make_due(states)) == "committed"
+    conversation = analyzer.conversations[0]
+    assert conversation.pending_message_ids == ("straggler",)
+    assert [item.id for item in conversation.messages] == ["straggler"]
+    assert len(conversation.messages) <= 50
+    assert "straggler" in await processed_ids(messages)
+
+    # The dropped pendings anchor the next batch and are processed normally.
+    assert await worker._process(await make_due(states)) == "committed"
+    second = analyzer.conversations[1]
+    assert set(second.pending_message_ids) == {"p90", "p91", "p92"}
+    assert await processed_ids(messages) >= {
+        "straggler",
+        "p90",
+        "p91",
+        "p92",
+    }
+
+
 async def test_media_retry_deferral_keeps_batch_pending_for_retry() -> None:
     from dataclasses import replace as dc_replace
 
@@ -628,10 +674,11 @@ async def test_media_retry_deferral_keeps_batch_pending_for_retry() -> None:
     builder = SimpleGuardConversationBuilder(messages, enrichment_service=enrichment)
     analyzer = RecordingAnalyzer()
     states = InMemoryGuardChatStateRepository()
+    assessments = InMemoryGuardSimpleAssessmentRepository()
     worker = make_worker(
         states=states,
         messages=messages,
-        assessments=InMemoryGuardSimpleAssessmentRepository(),
+        assessments=assessments,
         analyzer=analyzer,
         conversation_builder=builder,
     )
@@ -645,20 +692,31 @@ async def test_media_retry_deferral_keeps_batch_pending_for_retry() -> None:
     assert state.next_analysis_at == BASE - timedelta(minutes=5) + timedelta(minutes=5)
     assert state.next_analysis_reason == "incomplete_media_evidence"
 
+    # An unchanged retry persists no new rows and no new judge jobs.
+    assert len(assessments.assessments) == 1
+    second = await worker._process(await make_due(states))
+    assert second == "deferred"
+    assert len(assessments.assessments) == 1
+
     # The retry re-selects the same batch and marks it once media resolves.
     enrichment.pending = False
     assert await worker._process(await make_due(states)) == "committed"
     assert await processed_ids(messages) == {"media"}
 
 
-async def test_exposure_persistence_failure_does_not_mark_messages() -> None:
+async def test_exposure_persistence_failure_rolls_back_the_whole_batch() -> None:
+    """An exposure persistence failure inside the atomic batch commit rolls
+    back the Security assessment, the exposure assessment, the judge jobs
+    and the checkpoint — the batch stays pending and the retry starts clean
+    (pre-fix: the Security row was orphaned and the retry duplicated it)."""
     messages = InMemoryMessageRepository()
     await messages.save(message("g1", BASE - timedelta(minutes=10), chat_id=GROUP))
     states = InMemoryGuardChatStateRepository()
+    assessments = InMemoryGuardSimpleAssessmentRepository()
 
-    class StaleExposureRepository(InMemoryGuardExposureAssessmentRepository):
-        async def commit_if_current(self, **kwargs):
-            return "stale", None
+    class FailingExposureRepository(InMemoryGuardExposureAssessmentRepository):
+        async def save(self, assessment):
+            raise RuntimeError("exposure persistence failed")
 
     class FakeExposureAnalyzer:
         async def analyze(self, conversation):
@@ -676,19 +734,17 @@ async def test_exposure_persistence_failure_does_not_mark_messages() -> None:
     worker = make_worker(
         states=states,
         messages=messages,
-        assessments=InMemoryGuardSimpleAssessmentRepository(),
+        assessments=assessments,
         analyzer=RecordingAnalyzer(),
-        exposure_repo=StaleExposureRepository(states),
+        exposure_repo=FailingExposureRepository(states),
         exposure_analyzer=FakeExposureAnalyzer(),
     )
 
-    with pytest.raises(
-        RuntimeError, match="Exposure assessment could not be persisted"
-    ):
+    with pytest.raises(RuntimeError, match="exposure persistence failed"):
         await worker._process(await make_due(states, chat_id=GROUP))
 
-    # The security assessment was persisted, but the batch was NOT marked:
-    # the retry re-analyzes the same messages instead of losing Exposure.
+    # Full rollback: nothing persisted, nothing marked, still scheduled.
+    assert assessments.assessments == []
     assert await processed_ids(messages) == set()
     state = await states.get("child", GROUP)
     assert state is not None
@@ -698,10 +754,12 @@ async def test_exposure_persistence_failure_does_not_mark_messages() -> None:
 # --- analyzer-input integrity (selected ⊆ analyzed) -----------------------------
 
 
-async def test_selected_message_missing_from_input_aborts_batch() -> None:
+async def test_straggler_behind_cap_reduces_batch_and_drains() -> None:
     """A pending message with >= 50 later same-day messages can never fit in
-    the capped window ending at the boundary — the batch must abort (never
-    mark a message processed without analysis) and stay retryable."""
+    the capped window ending at the boundary — the batch must be reduced to
+    the straggler (which the re-anchored window always contains) and the
+    remaining pendings must drain afterwards; a message is never marked
+    processed without analysis."""
     messages = InMemoryMessageRepository()
     await messages.save(message("s0", BASE))
     for index in range(1, 51):
@@ -720,22 +778,30 @@ async def test_selected_message_missing_from_input_aborts_batch() -> None:
         analyzer=analyzer,
     )
 
-    with pytest.raises(GuardProcessingIntegrityError):
-        await worker._process(await make_due(states))
+    # The batch reduces to the straggler instead of aborting the run.
+    assert await worker._process(await make_due(states)) == "committed"
+    first = analyzer.conversations[0]
+    assert first.pending_message_ids == ("s0",)
+    assert [item.id for item in first.messages] == ["s0"]
+    assert len(first.messages) <= 50
+    assert await processed_ids(messages) == {f"p{index}" for index in range(1, 51)} | {
+        "s0"
+    }
 
-    # Aborted before any analyzer call, nothing newly marked, schedule
-    # untouched (only the pre-processed context messages carry markers).
-    assert analyzer.conversations == []
-    assert await processed_ids(messages) == {f"p{index}" for index in range(1, 51)}
-    state = await states.get("child", CHAT)
-    assert state is not None
-    assert state.next_analysis_at is not None
+    # The dropped pendings anchor the next batch and drain normally.
+    assert await worker._process(await make_due(states)) == "committed"
+    second = analyzer.conversations[1]
+    assert set(second.pending_message_ids) == {f"s{index}" for index in range(1, 40)}
+    assert await processed_ids(messages) == {f"p{index}" for index in range(1, 51)} | {
+        "s0"
+    } | {f"s{index}" for index in range(1, 40)}
 
 
 async def test_out_of_order_race_between_selection_and_window_heals_on_retry() -> None:
     """A message landing between pending selection and window loading can
-    push a selected message out of the capped window — abort, then the
-    retry re-selects (including the latecomer) and succeeds."""
+    push a selected message out of the capped window — the batch reduces to
+    the straggler, then the retry re-selects (including the latecomer) and
+    drains everything."""
 
     class RaceInjectingRepository(InMemoryMessageRepository):
         def __init__(self, latecomer: Message) -> None:
@@ -769,26 +835,22 @@ async def test_out_of_order_race_between_selection_and_window_heals_on_retry() -
         analyzer=analyzer,
     )
 
-    # First run: the injected latecomer pushes s0 out of the 50-cap window.
+    # First run: the injected latecomer pushes s0 out of the 50-cap window;
+    # the batch reduces to s0 instead of aborting.
     pre_marked = {f"p{index}" for index in range(1, 11)}
-    with pytest.raises(GuardProcessingIntegrityError):
-        await worker._process(await make_due(states))
+    assert await worker._process(await make_due(states)) == "committed"
     assert messages.injected
-    assert analyzer.conversations == []
-    assert await processed_ids(messages) == pre_marked
+    first = analyzer.conversations[0]
+    assert first.pending_message_ids == ("s0",)
+    assert await processed_ids(messages) == pre_marked | {"s0"}
 
     # Retry heals: the latecomer is now selected and the window contains it.
     assert await worker._process(await make_due(states)) == "committed"
-    first_conversation = analyzer.conversations[0]
-    assert "s0" in first_conversation.pending_message_ids
-    assert "latecomer" in first_conversation.pending_message_ids
-    assert await processed_ids(messages) == pre_marked | {
-        "s0",
-        "latecomer",
-        *(f"s{index}" for index in range(1, 39)),
+    second = analyzer.conversations[1]
+    assert "latecomer" in second.pending_message_ids
+    assert set(second.pending_message_ids) == {"latecomer"} | {
+        f"s{index}" for index in range(1, 40)
     }
-
-    assert await worker._process(await make_due(states)) == "committed"
     assert await processed_ids(messages) == pre_marked | {
         "s0",
         "latecomer",

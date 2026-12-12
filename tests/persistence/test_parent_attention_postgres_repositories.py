@@ -485,16 +485,11 @@ async def test_parent_attention_outcome_postgres_adapter_contract() -> None:
 
 async def test_simple_postgres_adapter_contract() -> None:
     row = simple_row()
-    state_row = SimpleNamespace(activity_version=3)
     session = FakeSession(
         [
             FakeResult(scalar="assessment-id"),
             FakeResult(scalar="assessment-id"),
             FakeResult(rows=[row]),
-            FakeResult(rowcount=1),
-            FakeResult(row=state_row),
-            FakeResult(scalar="assessment-id"),
-            FakeResult(),
             FakeResult(rowcount=1),
         ]
     )
@@ -506,18 +501,11 @@ async def test_simple_postgres_adapter_contract() -> None:
     resolved = await repository.resolve(
         assessment_id="assessment-id", resolved_by="guardian"
     )
-    committed = await repository.commit_if_current(
-        child_user_id="child",
-        chat_id="chat@c.us",
-        target_version=3,
-        assessment=replace(assessment(), id="assessment-id"),
-    )
 
     assert saved_id == "assessment-id"
     assert saved_existing_id == "assessment-id"
     assert listed[0].child_role is ChildRole.TARGET
     assert resolved
-    assert committed == ("committed", "assessment-id")
 
 
 async def test_simple_postgres_activity_query_contract() -> None:
@@ -575,14 +563,17 @@ async def test_simple_postgres_commit_rejects_missing_state() -> None:
     session = FakeSession([FakeResult(row=None)])
     repository = PostgresGuardSimpleAssessmentRepository(FakeSessionFactory(session))
 
-    result = await repository.commit_if_current(
+    result = await repository.commit_batch_outcome(
         child_user_id="child",
         chat_id="chat@c.us",
         target_version=3,
         assessment=assessment(),
+        processed_message_ids=[],
+        analyzed_at=NOW,
     )
 
-    assert result == ("missing", None)
+    assert result.status == "missing"
+    assert result.security_assessment_id is None
 
 
 async def test_simple_postgres_commit_allows_version_drift() -> None:
@@ -591,17 +582,22 @@ async def test_simple_postgres_commit_allows_version_drift() -> None:
     message marking and scheduling."""
     session = FakeSession(
         [
-            FakeResult(row=SimpleNamespace(child_user_id="child")),
+            FakeResult(row=SimpleNamespace(activity_version=4, child_user_id="child")),
             FakeResult(scalar="assessment-id"),
+            FakeResult(rowcount=0),
+            FakeResult(scalar=0),
         ]
     )
     repository = PostgresGuardSimpleAssessmentRepository(FakeSessionFactory(session))
 
-    result = await repository.commit_if_current(
+    result = await repository.commit_batch_outcome(
         child_user_id="child",
         chat_id="chat@c.us",
         target_version=3,
         assessment=assessment(),
+        processed_message_ids=[],
+        analyzed_at=NOW,
     )
 
-    assert result == ("committed", "assessment-id")
+    assert result.status == "committed"
+    assert result.security_assessment_id == "assessment-id"

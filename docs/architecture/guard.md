@@ -35,33 +35,35 @@ bounded, day-scoped batches:
   pending message ID is present in the immutable analyzer input before any
   analyzer runs. A concurrent out-of-order ingestion between selection and
   window loading (or an unfavorable window geometry — a pending message
-  with ≥ cap later same-day messages) aborts the batch with
+  with ≥ cap later same-day messages) either heals via the straggler
+  re-anchoring (see below) or aborts the batch with
   `GuardProcessingIntegrityError` — a message is never marked processed
-  without analysis. The retry re-selects (races self-heal); a persistent
-  geometry fails loudly every run instead of silently skipping.
+  without analysis. The retry re-selects (races self-heal).
 - **Serialization**: a session-scoped PostgreSQL advisory lock
   (`pg_try_advisory_lock`, `persistence/guard_chat_lock.py`) per
   (child, chat) — one analysis batch per chat across workers and instances,
   acquired before pending selection and held through analysis, result
   persistence and checkpoint advancement; released in `finally` (success,
-  failure, cancellation, timeout). If unlocking fails or is interrupted,
-  the physical connection is invalidated so it can never return to the
-  pool while potentially holding the lock. Judge execution stays on the
-  outbox and never blocks analyzer batches. Different chats lock
+  failure, cancellation, timeout). If unlocking fails or is interrupted —
+  or the acquisition itself is interrupted before the grant outcome is
+  known — the physical connection is invalidated so it can never return
+  to the pool while potentially holding the lock. Judge execution stays on
+  the outbox and never blocks analyzer batches. Different chats lock
   independently.
 - **Checkpoint**: messages are marked processed only after ALL required
   analyzer results (Security, and Exposure when required) are durably
-  persisted — `advance_processing_checkpoint` marks the selected ids,
-  validates that the number of newly marked messages equals the selection
+  persisted — the atomic batch commit below persists both assessments,
+  their judge outbox jobs and the checkpoint in one transaction, so a
+  failure anywhere leaves nothing marked and the retry regenerates both
+  results cleanly. The checkpoint marks the selected ids, validates that
+  the number of newly marked messages equals the selection
   (`GuardProcessingIntegrityError` rolls back and surfaces as a failed
   analysis otherwise), then either reschedules immediately
   (`bounded_batch_backlog` — backlog draining never waits for new incoming
-  messages) or fully drains the schedule. A failure between Security and
-  Exposure persistence leaves the batch unmarked, so the retry regenerates
-  both results. A due chat with no pending messages drains silently: the
-  schedule is cleared under the state-row lock (a concurrently ingested
-  message cannot lose its schedule), with no analyzer call, assessment row
-  or judge job.
+  messages) or fully drains the schedule. A due chat with no pending
+  messages drains silently: the schedule is cleared under the state-row
+  lock (a concurrently ingested message cannot lose its schedule), with
+  no analyzer call, assessment row or judge job.
 - Version drift during analysis is expected and benign: the legacy exact
   `activity_version` commit checks are removed — duplicate protection comes
   from the per-chat lock plus the idempotent marking validation.
@@ -103,26 +105,68 @@ identifier:
   review-payload reconstruction (`services/guard_conversation.py::
   resolve_sender_labels`) so the two can never drift.
 
-### Duplicate assessments after partial persistence failures (PPI impact)
+### Atomic batch commit and duplicate prevention
 
-A failure between Security and Exposure persistence (or a checkpoint
-integrity abort) leaves the batch unmarked; the retry re-analyzes and
-persists a **second assessment for the same message window**. The orphaned
-Security assessment from the failed attempt remains in
-`guard_simple_assessments` (identical `input_content_hash`, distinct id).
-Implications for the planned stratified PPI estimation and the review
-sampling frame:
+Security assessment, its judge outbox job, the Exposure assessment (and
+its judge job) when required, and the processing checkpoint persist in
+ONE transaction (`commit_batch_outcome`, serialized by the per-chat
+advisory lock the worker holds across analysis and persistence). A
+failure anywhere — including Exposure persistence after Security inserts
+— rolls back everything, so a retry starts clean and cannot orphan
+assessments or duplicate judge jobs. A checkpoint integrity abort also
+rolls back the whole batch.
 
-- Duplicates are a known, rare source of identical-content population
-  units; the "latest judgment per assessment" population contract does not
-  collapse them (they are separate assessments).
-- Estimation populations and any per-content analyses must deduplicate by
-  `input_content_hash` (within child + chat) — otherwise the same content
-  can be counted (and labeled) twice, inflating N and double-weighting
-  identical evidence.
-- Ops/monitoring should treat repeated identical `input_content_hash`
-  rows as a signal of partial-persistence retries, not as independent
-  assessments.
+Retryable (media-deferral) batches are idempotent: when an assessment
+with the same window message ids and `input_content_hash` already
+exists, the retry inserts no new row and enqueues no new judge job; a
+materially changed retry (enrichment completed, or a grown window)
+hashes differently and gets a new immutable row plus a fresh judgment —
+earlier rows and their judge results, human annotations and review
+samples are never mutated. `input_content_hash` remains a content
+fingerprint (not an idempotency key by itself: the same batch with
+completed enrichment hashes differently); dedup by (child, chat,
+window ids, hash) applies only to the unchanged-retry check.
+
+Historical note: before the atomic commit, a failure between Security
+and Exposure persistence left an orphaned Security assessment that the
+retry duplicated (identical `input_content_hash`, distinct id).
+Estimation populations and per-content analyses should still deduplicate
+by `input_content_hash` (within child + chat) for pre-atomicity rows.
+
+### Failure backoff (queue-starvation guard)
+
+A chat whose analysis fails is rescheduled via the existing
+`defer_analysis` mechanism to now + 300s
+(`analysis_failure_backoff`). Without it, a persistently failing chat
+keeps its original past-due schedule and permanently occupies the head
+of every `list_due` poll (`ORDER BY next_analysis_at`, LIMIT n),
+starving healthy chats once at least `limit` chats fail. Retries
+continue at the fixed cadence; `asyncio.CancelledError` still propagates
+without a backoff.
+
+### Straggler re-anchoring (out-of-order arrivals)
+
+When the capped window (last `GUARD_SIMPLE_MESSAGE_CAP` messages of the
+day ending at the batch boundary) cannot contain the oldest selected
+pending message — a late out-of-order arrival behind ≥ cap newer
+same-day messages — the builder reduces the batch to that straggler and
+re-anchors the window at it: the straggler, as the boundary's maximum
+tuple, is always inside the reloaded capped window, and the dropped
+pendings anchor the next batch. Every pending message is eventually
+processed; the processor's analyzer-input integrity check
+(`GuardProcessingIntegrityError`) remains the backstop. The 40-new /
+50-total caps, same-local-day scope and chronological ordering are
+preserved; the straggler itself is analyzed with only the same-day
+context at or before it.
+
+### Advisory-lock acquisition cancellation safety
+
+The per-chat analysis lock wraps its acquisition in a guard: any
+exception (including `CancelledError`) before the grant outcome is
+known best-effort-invalidates the connection, so a connection that may
+still hold a session-scoped `pg_try_advisory_lock` can never return to
+the pool. Unlock failures and interrupted unlocks were already covered;
+the acquisition race was reproduced via fault injection and closed.
 
 ## Incident Tracker
 

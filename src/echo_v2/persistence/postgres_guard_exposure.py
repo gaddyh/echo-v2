@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from echo_v2.domain.guard_exposure import ExposureAssessment, ExposureCategory
 from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload
 from echo_v2.persistence.guard_judge_evaluations import enqueue_guard_judge_job
-from echo_v2.persistence.orm import GuardChatStateRow, GuardExposureAssessmentRow
+from echo_v2.persistence.orm import GuardExposureAssessmentRow
 
 _logger = logging.getLogger("echo_v2.persistence.postgres_guard_exposure")
 
@@ -162,45 +162,70 @@ class PostgresGuardExposureAssessmentRepository:
             "unknown": sum(row.significant_exposure is None for row in rows),
         }
 
-    async def commit_if_current(
-        self,
-        *,
-        child_user_id: str,
-        chat_id: str,
-        target_version: int,
-        assessment: ExposureAssessment,
-        judge_job: GuardJudgeJobPayload | None = None,
-    ) -> tuple[str, str | None]:
-        async with self._session_factory() as session:
-            state_exists = (
-                await session.execute(
-                    select(GuardChatStateRow.child_user_id).where(
-                        GuardChatStateRow.child_user_id == child_user_id,
-                        GuardChatStateRow.chat_id == chat_id,
-                    )
+
+async def find_existing_exposure_id(
+    session: AsyncSession,
+    *,
+    child_user_id: str,
+    chat_id: str,
+    input_message_ids: list[str],
+    input_content_hash: str | None,
+) -> str | None:
+    """The most recent Exposure assessment of exactly this content, if any.
+
+    Used by the atomic batch commit to keep media-deferral retries
+    idempotent: an unchanged assessment (same window ids and content hash)
+    generates no new row and no new judge job, while a materially changed
+    assessment (grown window or completed enrichment) hashes differently
+    and is treated as new.
+    """
+    if input_content_hash is None:
+        return None
+    row_id = (
+        await session.execute(
+            select(GuardExposureAssessmentRow.id)
+            .where(
+                GuardExposureAssessmentRow.child_user_id == child_user_id,
+                GuardExposureAssessmentRow.chat_id == chat_id,
+                GuardExposureAssessmentRow.input_message_ids == input_message_ids,
+                GuardExposureAssessmentRow.input_content_hash == input_content_hash,
+            )
+            .order_by(GuardExposureAssessmentRow.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    return str(row_id) if row_id is not None else None
+
+
+async def insert_exposure_in_session(
+    session: AsyncSession,
+    *,
+    child_user_id: str,
+    target_version: int,
+    assessment: ExposureAssessment,
+    judge_job: GuardJudgeJobPayload | None,
+) -> str:
+    """Insert the Exposure assessment and its judge outbox job inside the
+    caller's transaction. An enqueue failure is contained by a savepoint —
+    the assessment itself is preserved."""
+    assessment_id = await _save_in_session(
+        session, replace(assessment, target_version=target_version)
+    )
+    if judge_job is not None:
+        try:
+            async with session.begin_nested():
+                await enqueue_guard_judge_job(
+                    session,
+                    child_user_id=child_user_id,
+                    assessment_id=assessment_id,
+                    payload=judge_job,
                 )
-            ).scalar_one_or_none()
-            if state_exists is None:
-                await session.rollback()
-                return "stale", None
-            values = replace(assessment, target_version=target_version)
-            assessment_id = await _save_in_session(session, values)
-            if judge_job is not None:
-                try:
-                    async with session.begin_nested():
-                        await enqueue_guard_judge_job(
-                            session,
-                            child_user_id=child_user_id,
-                            assessment_id=assessment_id,
-                            payload=judge_job,
-                        )
-                except Exception:
-                    _logger.exception(
-                        "failed to enqueue Exposure judge assessment_id=%s",
-                        assessment_id,
-                    )
-            await session.commit()
-            return "committed", assessment_id
+        except Exception:
+            _logger.exception(
+                "failed to enqueue Exposure judge assessment_id=%s",
+                assessment_id,
+            )
+    return assessment_id
 
 
 async def _save_in_session(
