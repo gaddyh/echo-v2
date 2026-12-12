@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -23,6 +24,7 @@ __all__ = [
     "GuardConversationBuilder",
     "ParticipantDiagnostic",
     "SimpleGuardConversationBuilder",
+    "resolve_sender_labels",
 ]
 
 
@@ -39,6 +41,87 @@ class GuardConversation:
     participant_diagnostics: tuple[ParticipantDiagnostic, ...] = ()
     connection_id: str = ""
     latest_message_at: datetime | None = None
+
+
+def resolve_sender_labels(
+    messages: Sequence[Message], child_name: str
+) -> list[tuple[str, bool]]:
+    """Resolve the LLM-facing sender label and monitored-child flag per message.
+
+    Labels are actual participant display names when available — per
+    participant, the first non-empty chronological ``sender_name`` in the
+    window (append-stable as the window grows). The pre-existing
+    pseudonymous aliases remain the deterministic fallback: ``other`` /
+    ``other_N`` indexed over all inbound ``sender_id``s (sorted), and
+    ``unknown_participant_N`` for unattributed inbound messages.
+
+    Distinct non-child participants that resolve to the same display name
+    are disambiguated with a ``" (2)"`` suffix in chronological
+    first-appearance order (the suffix decorates the real name; it is
+    append-stable within the window). The monitored child always keeps the
+    plain configured name (or ``child`` when unavailable): a same-named
+    other participant may share the child's name string without ambiguity,
+    because child attribution is the ``is_monitored_child`` flag — derived
+    from message direction (outbound on the monitored connection), never
+    from name comparison.
+    """
+    child_label = child_name.strip() or "child"
+    participant_ids = sorted(
+        {
+            message.sender_id
+            for message in messages
+            if message.direction.value == "inbound" and message.sender_id
+        }
+    )
+    alias_by_sender = {
+        sender_id: ("other" if index == 0 else f"other_{index + 1}")
+        for index, sender_id in enumerate(participant_ids)
+    }
+    name_by_sender: dict[str, str] = {}
+    for message in messages:
+        raw_name = (message.sender_name or "").strip()
+        sender_id = message.sender_id
+        if (
+            message.direction.value == "inbound"
+            and sender_id
+            and sender_id not in name_by_sender
+            and raw_name
+        ):
+            name_by_sender[sender_id] = raw_name
+    label_by_sender: dict[str, str] = {}
+    used_labels: set[str] = set()
+    for message in messages:
+        sender_id = message.sender_id
+        if message.direction.value == "outbound" or not sender_id:
+            continue
+        if sender_id in label_by_sender:
+            continue
+        base = name_by_sender.get(sender_id) or alias_by_sender[sender_id]
+        label = base
+        suffix = 2
+        while label in used_labels:
+            label = f"{base} ({suffix})"
+            suffix += 1
+        used_labels.add(label)
+        label_by_sender[sender_id] = label
+    unknown_index = 0
+    resolved: list[tuple[str, bool]] = []
+    for message in messages:
+        if message.direction.value == "outbound":
+            resolved.append((child_label, True))
+        elif message.sender_id:
+            resolved.append((label_by_sender[message.sender_id], False))
+        else:
+            unknown_index += 1
+            base = f"unknown_participant_{unknown_index}"
+            label = base
+            suffix = 2
+            while label in used_labels:
+                label = f"{base} ({suffix})"
+                suffix += 1
+            used_labels.add(label)
+            resolved.append((label, False))
+    return resolved
 
 
 class GuardConversationBuilder:
@@ -220,33 +303,19 @@ class SimpleGuardConversationBuilder:
         if window.unknown_sender_count:
             identity_reasons.append("inbound sender attribution is missing")
 
-        participant_ids = sorted(
-            {
-                message.sender_id
-                for message in messages
-                if message.direction.value == "inbound" and message.sender_id
-            }
-        )
-        role_by_sender = {
-            sender_id: ("other" if index == 0 else f"other_{index + 1}")
-            for index, sender_id in enumerate(participant_ids)
-        }
-        unknown_index = 0
+        sender_labels = resolve_sender_labels(messages, child_name)
         simple_messages: list[SimpleConversationMessage] = []
-        for message in messages:
-            if message.direction.value == "outbound":
-                role = "child"
-            elif message.sender_id:
-                role = role_by_sender[message.sender_id]
-            else:
-                unknown_index += 1
-                role = f"unknown_participant_{unknown_index}"
+        for message, (sender, is_monitored_child) in zip(
+            messages, sender_labels, strict=True
+        ):
+            if message.direction.value == "inbound" and not message.sender_id:
                 identity_reasons.append("inbound sender attribution is missing")
             enriched_message = enriched_by_id.get(message.id)
             simple_messages.append(
                 SimpleConversationMessage(
                     id=message.id,
-                    sender=role,
+                    sender=sender,
+                    is_monitored_child=is_monitored_child,
                     text=(
                         enriched_message.effective_text
                         if enriched_message

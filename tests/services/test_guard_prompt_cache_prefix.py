@@ -32,7 +32,9 @@ def conversation(**overrides: object) -> SimpleConversation:
         "monitored_child_role": "child",
         "messages": (
             SimpleConversationMessage("m1", "other", "First message"),
-            SimpleConversationMessage("m2", "child", "Second message"),
+            SimpleConversationMessage(
+                "m2", "Shay", "Second message", is_monitored_child=True
+            ),
         ),
     }
     values.update(overrides)
@@ -55,14 +57,13 @@ def test_dynamic_window_metadata_follows_the_complete_message_history(
     before_payload = json.loads(before)
     after_payload = json.loads(after)
 
-    assert list(before_payload)[:4] == [
+    assert list(before_payload) == ["context", "messages", "window"]
+    assert list(before_payload["context"]) == [
         "monitored_child",
-        "chat",
+        "chat_type",
         "timezone",
-        "messages",
     ]
-    assert list(before_payload)[4] == "window"
-    assert before_payload["timezone"] == conversation().timezone
+    assert before_payload["context"]["timezone"] == conversation().timezone
     assert before_payload["messages"] == after_payload["messages"]
     assert common_prefix_length(before, after) > before.index('"window"')
     assert after_payload["window"]["end"] != before_payload["window"]["end"]

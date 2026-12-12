@@ -22,6 +22,7 @@ from echo_v2.evals.canonical import (
     CanonicalCase,
     CanonicalCheckpoint,
     CanonicalGoldDataset,
+    adapt_gold_sender_labels,
     load_canonical_gold,
     validate_canonical_dataset,
 )
@@ -95,7 +96,7 @@ def _unsupported_reason(
     guard_type: GuardType, messages: tuple[SimpleConversationMessage, ...]
 ) -> str | None:
     attributed_message = next(
-        (message for message in messages if message.sender != "child"), None
+        (message for message in messages if not message.is_monitored_child), None
     )
     if attributed_message is None:
         return None
@@ -248,7 +249,7 @@ def _security_conversation(
         window_start=EVAL_CLOCK.replace(hour=0),
         window_end=EVAL_CLOCK,
         monitored_child_role="child",
-        messages=messages,
+        messages=adapt_gold_sender_labels(messages, case.child_name),
     )
 
 
@@ -266,7 +267,7 @@ def _exposure_conversation(
         window_start=EVAL_CLOCK.replace(hour=0),
         window_end=EVAL_CLOCK,
         monitored_child_role="child",
-        messages=messages,
+        messages=adapt_gold_sender_labels(messages, case.child_name),
     )
     return conversation, id_mapping
 

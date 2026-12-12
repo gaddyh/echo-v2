@@ -56,6 +56,22 @@ provenance, stable message IDs, chronological checkpoints, and
 optional Security and/or Exposure expectations per checkpoint. A case
 that is unlabeled for one analyzer is simply never scored for it.
 
+### Natural-names input adaptation
+
+The canonical Gold stores the monitored child as the `child` sender
+label; production analyzers receive participant display names with
+`is_monitored_child` on the child's messages. The adapter
+(`evals/canonical.py::adapt_gold_sender_labels`, used by
+`conversation_from_payload` and the judge-case generators) maps Gold
+`child` senders to the case's configured child name plus the flag at
+evaluation time; `other_N` role labels pass through as the production
+fallback vocabulary. The Gold file and the LangSmith analyzer datasets
+are unchanged by this adaptation — only the runtime input
+representation differs. Generated judge cases embed the adapted
+(new-format) serialized inputs, so the judge datasets change shape on
+the next approved `scripts/sync_guard_datasets.py --apply` (counts
+must be re-verified against the regenerated local projection).
+
 ## Datasets (LangSmith)
 
 | Dataset | Contents | Examples | Link |

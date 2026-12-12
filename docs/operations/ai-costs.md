@@ -54,12 +54,22 @@ for where these numbers are rendered).
 ## Prompt-prefix stability (production cost constraint)
 
 - Production analyzers serialize their user payload in stable-prefix
-  order: stable child/chat/timezone metadata first, then the
-  chronological messages, then the changing window fields
-  (`guard_simple_analyzer.py`, `guard_exposure_analyzer.py`). Guard judges
-  serialize: static analyzer policy, exact serialized analyzer input,
-  then the complete analyzer output — `_call()` and
-  `estimate_max_call_cost()` share the same serializer.
+  order: a stable `context` block first (monitored-child configured name
+  when available, chat type, timezone), then the chronological messages
+  (participant display names or pseudonymous fallback labels as senders,
+  with `is_monitored_child` only on the monitored child's messages), then
+  the changing window fields (`guard_simple_analyzer.py`,
+  `guard_exposure_analyzer.py`; the `{context, messages}` core comes from
+  the shared `guard_conversation_payload.py`). Guard judges serialize:
+  static analyzer policy, exact serialized analyzer input, then the
+  complete analyzer output — `_call()` and `estimate_max_call_cost()` share
+  the same serializer.
+- Analyzer inputs never serialize internal user IDs or chat JIDs; the judge
+  `cache_group` is therefore passed out-of-band (`GuardJudge.evaluate`'
+  `child_user_id`/`chat_id` params — the worker supplies the child id;
+  legacy pre-natural-names snapshots still parse their embedded ids as a
+  fallback). Without a chat id the group degrades to
+  `guard_{type}_judge:{child_user_id}` (child-scoped).
 - Do not reorder these payload fields casually: provider prompt caches
   key on the request prefix, and reordering breaks the cache and raises
   cost substantially (measured ~92% cache hit for stable prefixes on the

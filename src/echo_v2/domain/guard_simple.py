@@ -20,6 +20,10 @@ class SimpleConversationMessage:
     id: str
     sender: str
     text: str
+    # Backend-derived monitored-child attribution (direction-based), never
+    # inferred from display names. Serialized into LLM payloads only when
+    # true; identical display names across participants stay possible.
+    is_monitored_child: bool = False
     timestamp: datetime | None = None
     enrichment_version: str | None = None
     enrichment_status: str | None = None

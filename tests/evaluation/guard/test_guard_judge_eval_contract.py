@@ -63,9 +63,11 @@ def test_security_cases_derive_from_gold_without_inventing_roles_or_evidence() -
         message_id = reason.split("message ", 1)[1].split(" ", 1)[0]
         messages = json.loads(case.serialized_input)["messages"]
         attributed = next(item for item in messages if item["id"] == message_id)
-        assert attributed["sender"] != "child"
+        # The misattributed message belongs to a participant, never the
+        # flag-identified monitored child.
+        assert attributed.get("is_monitored_child") is not True
     assert all(case.analyzer_prompt_version for case in cases)
-    assert SECURITY_JUDGE_PROMPT_VERSION == "guard-security-judge-v3"
+    assert SECURITY_JUDGE_PROMPT_VERSION == "guard-security-judge-v4"
 
 
 def test_case_limit_samples_all_variant_groups_deterministically() -> None:
@@ -116,8 +118,22 @@ def test_generated_cases_hide_gold_labels_and_corruption_metadata() -> None:
         assert "variant" not in case.analyzer_output
         assert "deliberately" not in str(case.analyzer_output).casefold()
         assert case.analyzer_output["model"] not in {"gold-eval-variant", "eval"}
-        assert UUID(payload["chat"]["id"])
-        assert UUID(payload["monitored_child"]["user_id"])
+        # Natural-names inputs carry no identifiers or chat JIDs — only the
+        # configured child name in the context and opaque UUID message IDs.
+        assert "monitored_child" not in payload
+        assert "chat" not in payload
+        assert isinstance(payload["context"]["monitored_child"], str)
+        assert payload["context"]["chat_type"] in {"private", "group"}
+        child_messages = [
+            message
+            for message in payload["messages"]
+            if message.get("is_monitored_child") is True
+        ]
+        # Flagged messages (when the child writes) carry the configured
+        # name as their sender; a silent child flags nothing.
+        assert {message["sender"] for message in child_messages} <= {
+            payload["context"]["monitored_child"]
+        }
         for message in payload["messages"]:
             assert UUID(message["id"])
         if case.variant.startswith(

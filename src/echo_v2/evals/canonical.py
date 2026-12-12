@@ -31,7 +31,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,7 @@ __all__ = [
     "CanonicalGoldDataset",
     "ExposureExpectation",
     "SecurityExpectation",
+    "adapt_gold_sender_labels",
     "case_content_hash",
     "checkpoint_prefix",
     "dump_canonical_gold",
@@ -159,6 +161,28 @@ def checkpoint_prefix(
         if message.id == after_message_id:
             return tuple(prefix)
     raise KeyError(f"{case.case_id}: unknown checkpoint message {after_message_id!r}")
+
+
+def adapt_gold_sender_labels(
+    messages: Sequence[SimpleConversationMessage], child_name: str
+) -> tuple[SimpleConversationMessage, ...]:
+    """Adapt Gold role-label senders to the production representation.
+
+    The canonical Gold stores the monitored child as the ``child`` sender
+    label; the production analyzers receive the configured child name plus
+    ``is_monitored_child`` on exactly those messages. Other role labels
+    (``other``/``other_N``/``unknown_participant_N``) pass through — they
+    match the production fallback vocabulary for missing display names.
+    The underlying conversations and expectations are unchanged; only the
+    input representation is adapted at evaluation time.
+    """
+    adapted: list[SimpleConversationMessage] = []
+    for message in messages:
+        if message.sender == "child":
+            adapted.append(replace(message, sender=child_name, is_monitored_child=True))
+        else:
+            adapted.append(message)
+    return tuple(adapted)
 
 
 def _stable_json(value: Any) -> str:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -22,6 +22,8 @@ def make_message(
     sender_id: str | None,
     connection_id: str = "connection",
     chat_id: str = "chat@c.us",
+    sender_name: str | None = None,
+    minutes: int = 0,
 ) -> Message:
     return Message(
         id=message_id,
@@ -31,7 +33,8 @@ def make_message(
         provider_message_id=f"provider-{message_id}",
         direction=direction,
         sender_id=sender_id,
-        timestamp=NOW,
+        sender_name=sender_name,
+        timestamp=NOW + timedelta(minutes=minutes),
         text=message_id,
     )
 
@@ -39,6 +42,7 @@ def make_message(
 async def build(
     messages: list[Message],
     *,
+    child_name: str = "Shay",
     connection_id: str = "connection",
     chat_id: str = "chat@c.us",
     max_messages: int = 100,
@@ -51,11 +55,11 @@ async def build(
         repository, max_messages=max_messages, max_new_messages=max_new_messages
     ).build(
         child_user_id="child",
-        child_name="Shay",
+        child_name=child_name,
         connection_id=connection_id,
         chat_id=chat_id,
         timezone_name="Asia/Jerusalem",
-        as_of=NOW,
+        as_of=NOW + timedelta(hours=1),
     )
 
 
@@ -71,8 +75,12 @@ async def test_private_inbound_and_outbound_roles_are_direction_based() -> None:
         ]
     )
 
-    roles = {message.id: message.sender for message in conversation.messages}
-    assert roles == {"inbound": "other", "outbound": "child"}
+    senders = {message.id: message.sender for message in conversation.messages}
+    flags = {
+        message.id: message.is_monitored_child for message in conversation.messages
+    }
+    assert senders == {"inbound": "other", "outbound": "Shay"}
+    assert flags == {"inbound": False, "outbound": True}
     assert conversation.identity_verified
 
 
@@ -95,9 +103,331 @@ async def test_group_participants_have_stable_anonymous_roles() -> None:
         chat_id="group@g.us",
     )
 
-    roles = {message.id: message.sender for message in conversation.messages}
-    assert roles == {"z": "other_2", "a": "other"}
+    senders = {message.id: message.sender for message in conversation.messages}
+    assert senders == {"z": "other_2", "a": "other"}
+    assert not any(message.is_monitored_child for message in conversation.messages)
     assert conversation.identity_verified
+
+
+async def test_display_names_replace_aliases_when_available() -> None:
+    conversation = await build(
+        [
+            make_message(
+                "a-1",
+                direction=MessageDirection.INBOUND,
+                sender_id="a",
+                sender_name="דניאל",
+                chat_id="group@g.us",
+                minutes=0,
+            ),
+            make_message(
+                "out-1",
+                direction=MessageDirection.OUTBOUND,
+                sender_id=None,
+                chat_id="group@g.us",
+                minutes=1,
+            ),
+            make_message(
+                "a-2",
+                direction=MessageDirection.INBOUND,
+                sender_id="a",
+                chat_id="group@g.us",
+                minutes=2,
+            ),
+            make_message(
+                "b-1",
+                direction=MessageDirection.INBOUND,
+                sender_id="b",
+                sender_name="נועם",
+                chat_id="group@g.us",
+                minutes=3,
+            ),
+        ],
+        chat_id="group@g.us",
+    )
+
+    senders = {message.id: message.sender for message in conversation.messages}
+    assert senders == {
+        "a-1": "דניאל",
+        "out-1": "Shay",
+        "a-2": "דניאל",
+        "b-1": "נועם",
+    }
+    flags = {
+        message.id: message.is_monitored_child for message in conversation.messages
+    }
+    assert flags == {
+        "a-1": False,
+        "out-1": True,
+        "a-2": False,
+        "b-1": False,
+    }
+
+
+async def test_participant_without_any_name_keeps_positional_alias() -> None:
+    conversation = await build(
+        [
+            make_message(
+                "named",
+                direction=MessageDirection.INBOUND,
+                sender_id="a",
+                sender_name="דניאל",
+                chat_id="group@g.us",
+            ),
+            make_message(
+                "unnamed",
+                direction=MessageDirection.INBOUND,
+                sender_id="b",
+                chat_id="group@g.us",
+                minutes=1,
+            ),
+        ],
+        chat_id="group@g.us",
+    )
+
+    senders = {message.id: message.sender for message in conversation.messages}
+    # The alias index spans all inbound sender_ids (sorted) — "a" keeps the
+    # first slot, so the unnamed participant stays "other_2" regardless of
+    # the other participant's name availability.
+    assert senders == {"named": "דניאל", "unnamed": "other_2"}
+
+
+async def test_first_non_empty_name_wins_across_the_participant_messages() -> None:
+    conversation = await build(
+        [
+            make_message(
+                "a-1",
+                direction=MessageDirection.INBOUND,
+                sender_id="a",
+                chat_id="group@g.us",
+            ),
+            make_message(
+                "a-2",
+                direction=MessageDirection.INBOUND,
+                sender_id="a",
+                sender_name="Later Name",
+                chat_id="group@g.us",
+                minutes=1,
+            ),
+            make_message(
+                "a-3",
+                direction=MessageDirection.INBOUND,
+                sender_id="a",
+                sender_name="Even Later",
+                chat_id="group@g.us",
+                minutes=2,
+            ),
+        ],
+        chat_id="group@g.us",
+    )
+
+    senders = {message.id: message.sender for message in conversation.messages}
+    # One label per participant: the first non-empty name in the window,
+    # applied to all of that participant's messages.
+    assert senders == {"a-1": "Later Name", "a-2": "Later Name", "a-3": "Later Name"}
+
+
+async def test_identical_display_names_get_deterministic_suffixes() -> None:
+    messages = [
+        make_message(
+            "a-1",
+            direction=MessageDirection.INBOUND,
+            sender_id="a",
+            sender_name="דניאל",
+            chat_id="group@g.us",
+            minutes=0,
+        ),
+        make_message(
+            "b-1",
+            direction=MessageDirection.INBOUND,
+            sender_id="b",
+            sender_name="דניאל",
+            chat_id="group@g.us",
+            minutes=1,
+        ),
+        make_message(
+            "a-2",
+            direction=MessageDirection.INBOUND,
+            sender_id="a",
+            chat_id="group@g.us",
+            minutes=2,
+        ),
+        make_message(
+            "c-1",
+            direction=MessageDirection.INBOUND,
+            sender_id="c",
+            sender_name="דניאל",
+            chat_id="group@g.us",
+            minutes=3,
+        ),
+    ]
+    conversation = await build(messages, chat_id="group@g.us")
+
+    senders = {message.id: message.sender for message in conversation.messages}
+    # Chronological first appearance keeps the plain name; later colliding
+    # speakers get suffixes; speaker identity is never lost.
+    assert senders == {
+        "a-1": "דניאל",
+        "b-1": "דניאל (2)",
+        "a-2": "דניאל",
+        "c-1": "דניאל (3)",
+    }
+    assert not any(message.is_monitored_child for message in conversation.messages)
+
+
+async def test_suffixes_are_append_stable_for_later_colliders() -> None:
+    base = [
+        make_message(
+            "a-1",
+            direction=MessageDirection.INBOUND,
+            sender_id="a",
+            sender_name="דניאל",
+            chat_id="group@g.us",
+            minutes=0,
+        ),
+        make_message(
+            "b-1",
+            direction=MessageDirection.INBOUND,
+            sender_id="b",
+            sender_name="דניאל",
+            chat_id="group@g.us",
+            minutes=1,
+        ),
+    ]
+    before = await build(base, chat_id="group@g.us")
+    after = await build(
+        [
+            *base,
+            make_message(
+                "c-1",
+                direction=MessageDirection.INBOUND,
+                sender_id="c",
+                sender_name="דניאל",
+                chat_id="group@g.us",
+                minutes=2,
+            ),
+        ],
+        chat_id="group@g.us",
+    )
+
+    before_senders = [message.sender for message in before.messages]
+    after_senders = [message.sender for message in after.messages]
+    assert before_senders == ["דניאל", "דניאל (2)"]
+    assert after_senders == ["דניאל", "דניאל (2)", "דניאל (3)"]
+
+
+async def test_same_name_as_child_shares_string_flag_distinguishes() -> None:
+    conversation = await build(
+        [
+            make_message(
+                "other-shay",
+                direction=MessageDirection.INBOUND,
+                sender_id="a",
+                sender_name="Shay",
+                chat_id="group@g.us",
+                minutes=0,
+            ),
+            make_message(
+                "child-msg",
+                direction=MessageDirection.OUTBOUND,
+                sender_id=None,
+                chat_id="group@g.us",
+                minutes=1,
+            ),
+        ],
+        chat_id="group@g.us",
+    )
+
+    senders = {message.id: message.sender for message in conversation.messages}
+    flags = {
+        message.id: message.is_monitored_child for message in conversation.messages
+    }
+    # The other participant may share the child's name string; the
+    # direction-derived flag — never the name — identifies the child.
+    assert senders == {"other-shay": "Shay", "child-msg": "Shay"}
+    assert flags == {"other-shay": False, "child-msg": True}
+
+
+async def test_child_who_never_writes_has_no_flagged_messages() -> None:
+    conversation = await build(
+        [
+            make_message(
+                "a-1",
+                direction=MessageDirection.INBOUND,
+                sender_id="a",
+                sender_name="דניאל",
+                chat_id="group@g.us",
+            ),
+            make_message(
+                "b-1",
+                direction=MessageDirection.INBOUND,
+                sender_id="b",
+                sender_name="נועם",
+                chat_id="group@g.us",
+                minutes=1,
+            ),
+        ],
+        chat_id="group@g.us",
+    )
+
+    assert not any(message.is_monitored_child for message in conversation.messages)
+    assert {message.sender for message in conversation.messages} == {"דניאל", "נועם"}
+
+
+async def test_missing_child_name_falls_back_to_child_label() -> None:
+    conversation = await build(
+        [
+            make_message("out-1", direction=MessageDirection.OUTBOUND, sender_id=None),
+            make_message(
+                "a-1",
+                direction=MessageDirection.INBOUND,
+                sender_id="a",
+                sender_name="דניאל",
+                minutes=1,
+            ),
+        ],
+        child_name="",
+    )
+
+    senders = {message.id: message.sender for message in conversation.messages}
+    flags = {
+        message.id: message.is_monitored_child for message in conversation.messages
+    }
+    assert senders == {"out-1": "child", "a-1": "דניאל"}
+    assert flags == {"out-1": True, "a-1": False}
+
+
+async def test_unattributed_inbound_gets_unknown_participant_label() -> None:
+    conversation = await build(
+        [
+            make_message(
+                "a-1",
+                direction=MessageDirection.INBOUND,
+                sender_id="a",
+                sender_name="דניאל",
+            ),
+            make_message(
+                "unknown-1",
+                direction=MessageDirection.INBOUND,
+                sender_id=None,
+                minutes=1,
+            ),
+            make_message(
+                "unknown-2",
+                direction=MessageDirection.INBOUND,
+                sender_id=None,
+                minutes=2,
+            ),
+        ]
+    )
+
+    senders = {message.id: message.sender for message in conversation.messages}
+    assert senders == {
+        "a-1": "דניאל",
+        "unknown-1": "unknown_participant_1",
+        "unknown-2": "unknown_participant_2",
+    }
+    assert not conversation.identity_verified
 
 
 async def test_echo_like_inbound_message_is_not_relabelled_as_child() -> None:
@@ -107,13 +437,20 @@ async def test_echo_like_inbound_message_is_not_relabelled_as_child() -> None:
                 "outbound", direction=MessageDirection.OUTBOUND, sender_id=None
             ),
             make_message(
-                "echo", direction=MessageDirection.INBOUND, sender_id="same-text"
+                "echo",
+                direction=MessageDirection.INBOUND,
+                sender_id="same-text",
+                minutes=1,
             ),
         ]
     )
 
-    roles = {message.id: message.sender for message in conversation.messages}
-    assert roles == {"outbound": "child", "echo": "other"}
+    senders = {message.id: message.sender for message in conversation.messages}
+    flags = {
+        message.id: message.is_monitored_child for message in conversation.messages
+    }
+    assert senders == {"outbound": "Shay", "echo": "other"}
+    assert flags == {"outbound": True, "echo": False}
 
 
 async def test_mixed_connections_fail_closed() -> None:
@@ -125,6 +462,7 @@ async def test_mixed_connections_fail_closed() -> None:
                 direction=MessageDirection.INBOUND,
                 sender_id="b",
                 connection_id="different-connection",
+                minutes=1,
             ),
         ]
     )
@@ -142,7 +480,9 @@ async def test_connection_mismatch_hidden_by_cap_still_fails_closed() -> None:
                 sender_id="a",
                 connection_id="different-connection",
             ),
-            make_message("new", direction=MessageDirection.INBOUND, sender_id="b"),
+            make_message(
+                "new", direction=MessageDirection.INBOUND, sender_id="b", minutes=1
+            ),
         ],
         max_messages=1,
         max_new_messages=1,

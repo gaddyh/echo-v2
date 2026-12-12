@@ -80,7 +80,8 @@ def _conversation_stages(run_id: str) -> list[SimpleConversation]:
     messages = tuple(
         SimpleConversationMessage(
             id=f"cache-{run_id}-{index + 1:03d}",
-            sender="child" if index % 2 == 0 else "other",
+            sender="Benchmark Child" if index % 2 == 0 else "other",
+            is_monitored_child=index % 2 == 0,
             text=f"Message {index + 1}: {_MESSAGE_TEXT}",
             timestamp=start + timedelta(minutes=index + 1),
         )

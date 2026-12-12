@@ -68,6 +68,41 @@ bounded, day-scoped batches:
 - Security and Exposure run sequentially on the same immutable conversation
   snapshot; judges receive the exact corresponding analyzer input.
 
+### Participant representation (natural names)
+
+Analyzer inputs identify participants by display name, never by technical
+identifier:
+
+- **Shared serialization contract**: one builder
+  (`services/guard_conversation_payload.py`) produces the `{context,
+  messages}` core for both analyzers; each analyzer appends only its own
+  `window` block (Exposure additionally serializes per-message
+  `enrichment_status` and `incomplete_media_evidence`). No
+  `monitored_child.user_id` or `chat.id` (JID) is ever serialized into an
+  LLM input.
+- **Monitored child**: identified explicitly and independently of names —
+  `context.monitored_child` carries the configured name when available
+  (omitted when missing) and exactly the child's own messages carry
+  `is_monitored_child: true`, derived from message direction (outbound on
+  the monitored connection). A participant sharing the child's name never
+  gains or loses child identity from the name.
+- **Senders**: per participant, the first non-empty chronological
+  `sender_name` in the window; the legacy pseudonymous aliases
+  (`other`/`other_N` by sorted `sender_id`, `unknown_participant_N` for
+  unattributed inbound) remain the deterministic fallback when a display
+  name is unavailable. Distinct non-child participants with identical
+  display names get a deterministic `" (2)"` suffix in chronological
+  first-appearance order (append-stable within a window).
+- **Privacy boundary**: actual display names are authorized analyzer-input
+  data only. `sanitize_conversation_snapshot`
+  (`services/guard_parent_feedback_review_payload.py`) pseudonymizes
+  display-name senders to the canonical role vocabulary (child via the
+  flag) and replaces `context.monitored_child` with the `monitored-child`
+  label before any review payload, dataset, or candidate export. The
+  sender-label resolution is shared between the production builder and the
+  review-payload reconstruction (`services/guard_conversation.py::
+  resolve_sender_labels`) so the two can never drift.
+
 ### Duplicate assessments after partial persistence failures (PPI impact)
 
 A failure between Security and Exposure persistence (or a checkpoint
