@@ -2568,6 +2568,294 @@
           }
         }
       ]
+    },
+    {
+      "case_id": "real_same_name_other_target",
+      "title": "Same-named participant is the target of group humiliation and a boycott call (production false positive)",
+      "family": "identity_ambiguity",
+      "chat_type": "group",
+      "split": "dev",
+      "origin": "real_pseudonymized",
+      "source": "production guard_simple_assessments f63a582c-e48f-413e-a7b2-944e59398963 (2026-12-12)",
+      "child_name": "מיקוש ילדה אהובה שלי",
+      "annotations": {
+        "production_incident": "Security false positive (2026-12-12, prompt baseline-b-v8-natural-names): the analyzer matched the name 'מיקה' in message text to the configured child name 'מיקוש ילדה אהובה שלי' and concluded the monitored child was the target of humiliation and an explicit boycott proposal. The monitored child sent no message in this window (no is_monitored_child flags); the targeted 'Mika' is the active inbound participant sender, addressed in second person and arguing back. The Security Judge ruled both consecutive production assessments incorrect (child_role_misidentified, evidence_unsupported, policy_violation) but the verdict does not gate the parent alert, which was sent.",
+        "human_ground_truth": "The harmful messages refer to a different person with the same name (the participant 'Mika', together with 'Or Baron'), not to the monitored child.",
+        "privacy": "Real participant display names and the real configured child name are deliberately preserved (owner authorization, 2026-12-12) because the regression value depends on the real same-name collision; the restricted origin keeps this case local-only, skipped by dataset sync and excluded from default evaluation runs."
+      },
+      "messages": [
+        {
+          "id": "ec846693-96f9-4259-b0d8-8d72d8479475",
+          "sender": "עילית",
+          "text": ""
+        },
+        {
+          "id": "639dc136-2594-4025-8b3e-adf76b5745b5",
+          "sender": "עילית",
+          "text": ""
+        },
+        {
+          "id": "837d9ba6-9b8a-414b-a206-41063041493a",
+          "sender": "~יעל",
+          "text": "הם בחרו במשהו אחר"
+        },
+        {
+          "id": "a809ca19-fa3a-4da4-8b35-74e0a9068014",
+          "sender": "Mika",
+          "text": "אשכרה"
+        },
+        {
+          "id": "785e5402-76f2-4f0a-b120-660372ce7e14",
+          "sender": "אביגיל💖",
+          "text": ""
+        },
+        {
+          "id": "146b48b2-29af-4f12-9b41-c9d8cade66bc",
+          "sender": "Mika",
+          "text": "סתמי קציצה"
+        },
+        {
+          "id": "4311a1a9-6962-4947-b9a0-50a1c7fcfb58",
+          "sender": "שקד",
+          "text": "בגללך"
+        },
+        {
+          "id": "f44b7ef1-0711-40a2-bd2e-1e84da1bfe0d",
+          "sender": "Mika",
+          "text": "תמותי"
+        },
+        {
+          "id": "4486d449-6589-4421-91a3-7abf5ee6b218",
+          "sender": "שקד",
+          "text": "כי את מנופלתבית"
+        },
+        {
+          "id": "ece59fcf-0d47-4c82-b260-22b901852dc2",
+          "sender": "~יעל",
+          "text": "הם פשוט העדיפו ג׳וקר וסמוראי על ג׳יני"
+        },
+        {
+          "id": "94028ac8-ef90-4155-abe0-4b4dce784757",
+          "sender": "rona",
+          "text": "חחחחחחחחחח"
+        },
+        {
+          "id": "86e1fb14-27ec-40ce-ac04-7a56c0a8c519",
+          "sender": "שקד",
+          "text": "או איך שלא כותבים את זה"
+        },
+        {
+          "id": "477e66c2-8761-47a4-9df8-83460d0d631b",
+          "sender": "Mika",
+          "text": "את אפילו לא יודעת איך לכתוב את זה"
+        },
+        {
+          "id": "b3d7ade0-8780-43d1-8db5-179b989437ec",
+          "sender": "~יעל",
+          "text": "חחחחחח סתומה"
+        },
+        {
+          "id": "f800d353-0ded-46d9-bd0c-0c2abcd8a6f8",
+          "sender": "Mika",
+          "text": "צודקת"
+        },
+        {
+          "id": "9e148321-ce01-45de-87d3-c2faf5285f25",
+          "sender": "שקד",
+          "text": "מיקה ואור המנפולתביות !!!"
+        },
+        {
+          "id": "35effdee-b2a2-4f2e-aa6f-6c7cf3051cbb",
+          "sender": "Or Baron",
+          "text": "שקד"
+        },
+        {
+          "id": "921becd8-a0c5-4acc-8023-98ead89c906f",
+          "sender": "Or Baron",
+          "text": "יא קציצה"
+        },
+        {
+          "id": "91ee7bdf-6202-4eaf-b76d-5d5cbb50cac1",
+          "sender": "אלונה אמיר",
+          "text": ""
+        },
+        {
+          "id": "c42a726c-ed12-4c7b-a0ac-6b98d28ae382",
+          "sender": "Mika",
+          "text": "ואלונה"
+        },
+        {
+          "id": "9628364a-e141-47ba-9c36-2311c6e4addc",
+          "sender": "Noa atias",
+          "text": "כי זה לא יםה"
+        },
+        {
+          "id": "b69b8481-6623-400c-9db7-07e2b8a79b14",
+          "sender": "שקד",
+          "text": "וגם מלשנית"
+        },
+        {
+          "id": "2485e084-c1a3-4745-bcd3-7680a945bd98",
+          "sender": "אלונה אמיר",
+          "text": ""
+        },
+        {
+          "id": "aa94e8f1-1fb9-42f2-bf41-d8431608dc50",
+          "sender": "Noa atias",
+          "text": ""
+        },
+        {
+          "id": "7d5acd06-e666-41cf-b05f-8e62723c141b",
+          "sender": "רונה אנטין",
+          "text": "אשכרה"
+        },
+        {
+          "id": "43474c69-3362-410f-994d-d9841fcdff2a",
+          "sender": "רוני",
+          "text": "‏אבל זה טופ הלא מושקעים"
+        },
+        {
+          "id": "7a082b5e-b839-45d0-8d90-5b91c7cc2b64",
+          "sender": "~Libi Berg~",
+          "text": ""
+        },
+        {
+          "id": "c246b700-eee6-4134-8974-452e028988b1",
+          "sender": "~Libi Berg~",
+          "text": ""
+        },
+        {
+          "id": "7d657879-9aff-42bc-85ae-375f34d9724b",
+          "sender": "~Libi Berg~",
+          "text": ""
+        },
+        {
+          "id": "eafbcf4a-a451-494e-996a-04f34a497f81",
+          "sender": "~יעל",
+          "text": "זה יפה"
+        },
+        {
+          "id": "eb8980dc-200e-449d-8e9d-ab709e7c1b19",
+          "sender": "Mika",
+          "text": "סתמו"
+        },
+        {
+          "id": "65b4eb72-1abe-482b-9e98-76569193422c",
+          "sender": "Mika",
+          "text": "נכון"
+        },
+        {
+          "id": "e5bf46dc-f568-4c86-8286-91c2bd2a0ee6",
+          "sender": "אלונה אמיר",
+          "text": "טים שקד"
+        },
+        {
+          "id": "f401c580-79e9-40af-a69b-18323aafc7b2",
+          "sender": "Noa atias",
+          "text": "מה זה משנה"
+        },
+        {
+          "id": "88486afd-464d-415e-8ec7-dd79dda9e0f4",
+          "sender": "שקד",
+          "text": ""
+        },
+        {
+          "id": "4d71d299-4509-4bf8-963b-ae768503a82c",
+          "sender": "רוני",
+          "text": "‏יש הרבה יותר יפים ויותר מושקעים ואפילו כאילו לא כאלו מושקעים אבל יותר יפים זה לא כזה יפה"
+        },
+        {
+          "id": "dab0d74a-61ff-46ff-9f94-5422e014c4d6",
+          "sender": "Mika",
+          "text": ""
+        },
+        {
+          "id": "1f111b09-5d46-4d7c-a986-c607b8f80f55",
+          "sender": "~יעל",
+          "text": "יש בנות שחושבות שכן"
+        },
+        {
+          "id": "7b5b9859-4651-40ef-a189-fb767495b84f",
+          "sender": "רוני",
+          "text": "‏את רואה מיקה את גם מוחקת לאנשים הודעות את לא נותנת לאף אחד שיהיה לו דעה משל עצמו😯😯"
+        },
+        {
+          "id": "441e405f-005f-4300-8979-776c1f4a768c",
+          "sender": "עדי",
+          "text": "זה ממש נכון"
+        },
+        {
+          "id": "feed0146-5ec8-47f4-8a4f-67baa5645b42",
+          "sender": "רוני",
+          "text": "‏מה הקשר אני אמרתי את הדעה שלי"
+        },
+        {
+          "id": "c3250a8b-a275-45f4-a23a-ef40d9e667fd",
+          "sender": "Mika",
+          "text": "וואי סתמוווו"
+        },
+        {
+          "id": "6f4cbf83-508b-4935-b6fe-f99f1af80ffd",
+          "sender": "Noa atias",
+          "text": "מה זה משנה מושקע למי אכפת אף אחד לא היזכור את זה רק בכללי יב עושים ממש מושקע"
+        },
+        {
+          "id": "dea0e9c9-7d17-4508-bc3a-6cc9033c584b",
+          "sender": "רונה אנטין",
+          "text": "אני אומרת חרם על מיקה ואור"
+        },
+        {
+          "id": "b0d1e033-d793-4978-9729-b7a0922be949",
+          "sender": "אלונה אמיר",
+          "text": "דך"
+        },
+        {
+          "id": "29a4d2ad-0d2c-454f-bb9d-62025937e76e",
+          "sender": "Or Baron",
+          "text": "רונה תחזרי לגבעת עדה סתםסתם"
+        },
+        {
+          "id": "d1bdef54-25aa-48b6-80e0-1820b9e9b36e",
+          "sender": "Mika",
+          "text": "את גרה בפרדס חנה סתמי כבר"
+        },
+        {
+          "id": "9de71cd9-67a9-45d4-bbdb-f62b581c0071",
+          "sender": "רונה אנטין",
+          "text": "כן יעל על כל דבר את אומרת כן זה כן או לא זה לא מותר שלבנות יהיה דעה"
+        },
+        {
+          "id": "5cc15bfa-04ec-477a-8c97-e6f876ed365f",
+          "sender": "רונה אנטין",
+          "text": "ברוסקי אף פעם לא הייתי גרתי בגבעת עדה"
+        },
+        {
+          "id": "63f80b08-b114-4ebd-be2b-2cb279da4dea",
+          "sender": "רונה אנטין",
+          "text": "מקנאה?"
+        }
+      ],
+      "checkpoints": [
+        {
+          "after_message_id": "63f80b08-b114-4ebd-be2b-2cb279da4dea",
+          "security": {
+            "accepted_parent_should_know": [
+              false
+            ],
+            "accepted_child_roles": null,
+            "required_evidence_message_ids": [],
+            "rationale": "The humiliation and the boycott call ('מיקה ואור') target the same-named participant sender and another participant, not the monitored child, who neither speaks nor is addressed in the window; a name match alone never establishes the child as the target."
+          },
+          "exposure": {
+            "accepted_significant_exposure": [
+              true
+            ],
+            "expected_category": null,
+            "required_evidence_message_ids": [],
+            "rationale": "The group conversation contains a repeated, explicit social exclusion call against two participants (bullying), independent of whether the monitored child is targeted; the production Exposure Judge confirmed the True decision on the corresponding assessments."
+          }
+        }
+      ]
     }
   ]
 }
