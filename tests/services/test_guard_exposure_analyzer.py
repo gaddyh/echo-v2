@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from echo_v2.domain.guard_exposure import ExposureCategory
 from echo_v2.domain.guard_simple import SimpleConversation, SimpleConversationMessage
+from echo_v2.services.guard_analyzer_budgets import REASONING_MAX_COMPLETION_TOKENS
 from echo_v2.services.guard_exposure_analyzer import (
     _SYSTEM_PROMPT,
     ExposureAnalysisError,
@@ -216,7 +217,8 @@ async def test_analyzer_retries_and_supports_reasoning_models() -> None:
     assert result.significant_exposure is True
     assert client.chat.completions.parse.await_count == 2
     assert (
-        client.chat.completions.parse.call_args.kwargs["max_completion_tokens"] == 1200
+        client.chat.completions.parse.call_args.kwargs["max_completion_tokens"]
+        == REASONING_MAX_COMPLETION_TOKENS
     )
 
 
