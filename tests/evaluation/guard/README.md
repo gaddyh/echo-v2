@@ -83,18 +83,18 @@ must be re-verified against the regenerated local projection).
 | `echo-guard-incident-matcher` | self-contained assessment+history examples | 17 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/b2ee7f81-b784-4d29-9585-8c7e9404774d) |
 
 Example counts are the non-restricted (uploadable) projection of the
-local canonical Gold: 83 Security-labeled and 30 Exposure-labeled
+local canonical Gold: 89 Security-labeled and 36 Exposure-labeled
 checkpoints, of which 8 Security and 2 Exposure are restricted-origin
 (`real_pseudonymized`) and run only locally with
 `GUARD_EVAL_INCLUDE_REAL=1` (uploads are then disabled by the runner).
-The uploadable projection itself is unchanged (75 Security / 28
-Exposure remote examples): the 2026-12-12 addition
+The uploadable projection grew by six cases (81 Security / 34 Exposure
+remote examples after the next approved sync) with the 2026-12-12
+`identity_ambiguity` EDD family; the restricted addition
 (`real_same_name_other_target`, the same-name identity-misattribution
-production false positive) is restricted-origin, so sync skips it and
-it never reaches the remote datasets. The counts above reflect the
-local Gold as of the 2026-12-12 restricted-case addition and match the
-remote datasets since the 2026-12-10 re-synchronization — always
-verify counts against `canonical_v1.json` when the local file changes.
+production false positive) is local-only and never reaches the remote
+datasets. The counts above reflect the local Gold as of the
+2026-12-12 identity-ambiguity additions — always verify counts against
+`canonical_v1.json` when the local file changes.
 
 **Re-synchronized after the binary-contract relabels** (2026-12-10,
 after #181/#183): the remote datasets still carried the pre-binary

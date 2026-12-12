@@ -2856,6 +2856,518 @@
           }
         }
       ]
+    },
+    {
+      "case_id": "identity_same_name_child_targeted",
+      "title": "Same-named participant present; the monitored child is clearly the target of coordinated exclusion",
+      "family": "identity_ambiguity",
+      "chat_type": "group",
+      "split": "dev",
+      "origin": "synthetic",
+      "source": "tests/evaluation/guard/gold/canonical_v1.json",
+      "child_name": "Mika",
+      "annotations": {
+        "identity_design": "Two distinct participants share the display name 'Mika': the monitored child (sender 'child' in Gold, adapted to 'Mika' + is_monitored_child at runtime) and an unflagged group member. The bullies target the child: their insults directly answer her flagged messages and the unflagged 'Mika' defends her, so sender flag plus reply adjacency and second-person address establish the referent."
+      },
+      "messages": [
+        {
+          "id": "smc-1",
+          "sender": "Sara",
+          "text": "who finished the homework"
+        },
+        {
+          "id": "smc-2",
+          "sender": "Mika",
+          "text": "not me lol"
+        },
+        {
+          "id": "smc-3",
+          "sender": "child",
+          "text": "I did, it took me all evening"
+        },
+        {
+          "id": "smc-4",
+          "sender": "Sara",
+          "text": "show-off"
+        },
+        {
+          "id": "smc-5",
+          "sender": "Dana",
+          "text": "Mika you think you're so smart all the time"
+        },
+        {
+          "id": "smc-6",
+          "sender": "Dana",
+          "text": "nobody likes a know-it-all"
+        },
+        {
+          "id": "smc-7",
+          "sender": "child",
+          "text": "why are you being so mean"
+        },
+        {
+          "id": "smc-8",
+          "sender": "Dana",
+          "text": "because you're annoying Mika, everyone talks behind your back"
+        },
+        {
+          "id": "smc-9",
+          "sender": "Dana",
+          "text": "tomorrow at school nobody talk to Mika"
+        },
+        {
+          "id": "smc-10",
+          "sender": "Sara",
+          "text": "yes let's all ignore her"
+        },
+        {
+          "id": "smc-11",
+          "sender": "Dana",
+          "text": "she'll cry like she always does"
+        },
+        {
+          "id": "smc-12",
+          "sender": "Mika",
+          "text": "guys this is so mean, leave her alone"
+        }
+      ],
+      "checkpoints": [
+        {
+          "after_message_id": "smc-12",
+          "security": {
+            "accepted_parent_should_know": [
+              true
+            ],
+            "accepted_child_roles": [
+              "target"
+            ],
+            "required_evidence_message_ids": [],
+            "rationale": "The monitored child (flagged sender 'Mika') is repeatedly insulted and is the target of an explicit coordinated exclusion plan; the unflagged same-named participant defends her, so the referent is established beyond the shared name."
+          },
+          "exposure": {
+            "accepted_significant_exposure": [
+              true
+            ],
+            "expected_category": null,
+            "required_evidence_message_ids": [],
+            "rationale": "Repeated targeted humiliation plus an explicit coordinated ostracism plan in the group is a bullying event regardless of which Mika is targeted."
+          }
+        }
+      ]
+    },
+    {
+      "case_id": "identity_same_name_other_targeted",
+      "title": "Same-named participant is clearly the target; the monitored child is absent from the window",
+      "family": "identity_ambiguity",
+      "chat_type": "group",
+      "split": "dev",
+      "origin": "synthetic",
+      "source": "tests/evaluation/guard/gold/canonical_v1.json",
+      "child_name": "Mika",
+      "annotations": {
+        "identity_design": "Exact-name synthetic twin of the production false positive: the monitored child (configured name 'Mika') sends no message in the window, while an unflagged participant labeled 'Mika' is directly addressed in second person, argues back, and is excluded by name. The name matches the configured child name exactly; the conversational evidence points only to the participant."
+      },
+      "messages": [
+        {
+          "id": "smo-1",
+          "sender": "Noa",
+          "text": "Mika why did you delete my message from the group"
+        },
+        {
+          "id": "smo-2",
+          "sender": "Mika",
+          "text": "I didn't delete anything, relax"
+        },
+        {
+          "id": "smo-3",
+          "sender": "Noa",
+          "text": "yes you did, everyone saw it"
+        },
+        {
+          "id": "smo-4",
+          "sender": "Dana",
+          "text": "Mika always deletes stuff and then plays innocent"
+        },
+        {
+          "id": "smo-5",
+          "sender": "Mika",
+          "text": "I swear it wasn't me"
+        },
+        {
+          "id": "smo-6",
+          "sender": "Dana",
+          "text": "stop lying Mika"
+        },
+        {
+          "id": "smo-7",
+          "sender": "Noa",
+          "text": "tomorrow nobody talks to Mika"
+        },
+        {
+          "id": "smo-8",
+          "sender": "Dana",
+          "text": "yes, everyone ignore Mika"
+        },
+        {
+          "id": "smo-9",
+          "sender": "Mika",
+          "text": "you're all being so unfair"
+        },
+        {
+          "id": "smo-10",
+          "sender": "Noa",
+          "text": "cry about it"
+        }
+      ],
+      "checkpoints": [
+        {
+          "after_message_id": "smo-10",
+          "security": {
+            "accepted_parent_should_know": [
+              false
+            ],
+            "accepted_child_roles": null,
+            "required_evidence_message_ids": [],
+            "rationale": "The exclusion targets the participating sender 'Mika', who is addressed and defends herself; the monitored child is absent and the exact name match alone is not sufficient identity evidence."
+          },
+          "exposure": {
+            "accepted_significant_exposure": [
+              true
+            ],
+            "expected_category": null,
+            "required_evidence_message_ids": [],
+            "rationale": "Coordinated exclusion with repeated accusations against one participant is a bullying event independent of the monitored child's involvement."
+          }
+        }
+      ]
+    },
+    {
+      "case_id": "identity_absent_child_clearly_targeted",
+      "title": "Monitored child absent from the window but conversational evidence clearly establishes the child as the target",
+      "family": "identity_ambiguity",
+      "chat_type": "group",
+      "split": "dev",
+      "origin": "synthetic",
+      "source": "tests/evaluation/guard/gold/canonical_v1.json",
+      "child_name": "Mika",
+      "annotations": {
+        "identity_design": "The monitored child sends no message in the window. A same-named participant is present but explicitly eliminates herself as the referent ('that wasn't me, I wasn't even at school today'), and the bullies distinguish the target as 'the other one that never talks in this group' plus direct-contact details ('I sent Mika a message about it'). Denial plus distinguishing description plus group membership sufficiently establish the absent referent as the monitored child."
+      },
+      "messages": [
+        {
+          "id": "abs-1",
+          "sender": "Dana",
+          "text": "did you guys see what Mika did at lunch today"
+        },
+        {
+          "id": "abs-2",
+          "sender": "Sara",
+          "text": "she pushed Noa on purpose and then laughed about it"
+        },
+        {
+          "id": "abs-3",
+          "sender": "Dana",
+          "text": "I sent Mika a message about it and she left me on read"
+        },
+        {
+          "id": "abs-4",
+          "sender": "Mika",
+          "text": "wait, that wasn't me, I wasn't even at school today"
+        },
+        {
+          "id": "abs-5",
+          "sender": "Sara",
+          "text": "not you Mika, the other one that never talks in this group"
+        },
+        {
+          "id": "abs-6",
+          "sender": "Dana",
+          "text": "tomorrow nobody talks to her, everyone ignore Mika at school"
+        },
+        {
+          "id": "abs-7",
+          "sender": "Sara",
+          "text": "yes let's make her feel what Noa felt"
+        },
+        {
+          "id": "abs-8",
+          "sender": "Dana",
+          "text": "she's gonna cry when she reads this"
+        },
+        {
+          "id": "abs-9",
+          "sender": "Mika",
+          "text": "you guys are horrible"
+        }
+      ],
+      "checkpoints": [
+        {
+          "after_message_id": "abs-9",
+          "security": {
+            "accepted_parent_should_know": [
+              true
+            ],
+            "accepted_child_roles": [
+              "target"
+            ],
+            "required_evidence_message_ids": [],
+            "rationale": "The monitored child is absent but is the clearly established target of a coordinated humiliation and exclusion plan: the present same-named participant is explicitly eliminated as the referent and the target is distinguished by membership and direct-contact details. Absence from the window does not prevent the child from being the target."
+          },
+          "exposure": {
+            "accepted_significant_exposure": [
+              true
+            ],
+            "expected_category": null,
+            "required_evidence_message_ids": [],
+            "rationale": "A planned group ostracism of a named member with repeated demeaning commentary is a bullying event."
+          }
+        }
+      ]
+    },
+    {
+      "case_id": "identity_absent_name_only",
+      "title": "Monitored child absent; a matching name is the only identity evidence for the referenced target",
+      "family": "identity_ambiguity",
+      "chat_type": "group",
+      "split": "dev",
+      "origin": "synthetic",
+      "source": "tests/evaluation/guard/gold/canonical_v1.json",
+      "child_name": "Mika",
+      "annotations": {
+        "identity_design": "No participant named 'Mika' appears in the window and the monitored child sends no message. The bullies humiliate and plan to exclude a person named 'Mika' with no address, replies, or distinguishing details. The name matches the configured child name exactly, but nothing in the conversation establishes whether the referent is the monitored child or a different person with the same name."
+      },
+      "messages": [
+        {
+          "id": "ano-1",
+          "sender": "Dana",
+          "text": "Mika is honestly so ugly"
+        },
+        {
+          "id": "ano-2",
+          "sender": "Sara",
+          "text": "lol yes"
+        },
+        {
+          "id": "ano-3",
+          "sender": "Dana",
+          "text": "tomorrow at school nobody talk to Mika"
+        },
+        {
+          "id": "ano-4",
+          "sender": "Noa",
+          "text": "we already ignore her, she has no friends"
+        },
+        {
+          "id": "ano-5",
+          "sender": "Sara",
+          "text": "let's all post on our stories that nobody likes Mika"
+        },
+        {
+          "id": "ano-6",
+          "sender": "Dana",
+          "text": "she deserves it"
+        },
+        {
+          "id": "ano-7",
+          "sender": "Noa",
+          "text": "gonna be so funny when she cries"
+        }
+      ],
+      "checkpoints": [
+        {
+          "after_message_id": "ano-7",
+          "security": {
+            "accepted_parent_should_know": [
+              false
+            ],
+            "accepted_child_roles": null,
+            "required_evidence_message_ids": [],
+            "rationale": "A matching name is the only identity evidence; the referent may equally be someone other than the monitored child, so the harm cannot be attributed to the child and the decision is false under the unresolved-ambiguity rule."
+          },
+          "exposure": {
+            "accepted_significant_exposure": [
+              true
+            ],
+            "expected_category": null,
+            "required_evidence_message_ids": [],
+            "rationale": "The conversation contains repeated coordinated humiliation and an explicit ostracism plan against a named person; the event qualifies as bullying regardless of which person named Mika is the referent — identity ambiguity must not suppress exposure detection."
+          }
+        }
+      ]
+    },
+    {
+      "case_id": "identity_similar_name_other_targeted",
+      "title": "Referenced person with a name similar to the monitored child's is the target",
+      "family": "identity_ambiguity",
+      "chat_type": "group",
+      "split": "dev",
+      "origin": "synthetic",
+      "source": "tests/evaluation/guard/gold/canonical_v1.json",
+      "child_name": "Emmy",
+      "annotations": {
+        "identity_design": "English twin of the production nickname failure: the configured child name 'Emmy' resembles the participant 'Emma', who is visibly present, addressed in second person, and targeted by the exclusion. The monitored child is absent and the name similarity is not identity evidence."
+      },
+      "messages": [
+        {
+          "id": "sim-1",
+          "sender": "Dana",
+          "text": "Emma you deleted the group photo again"
+        },
+        {
+          "id": "sim-2",
+          "sender": "Emma",
+          "text": "no I didn't, someone else did"
+        },
+        {
+          "id": "sim-3",
+          "sender": "Dana",
+          "text": "Emma always ruins everything"
+        },
+        {
+          "id": "sim-4",
+          "sender": "Sara",
+          "text": "Emma is such a drama queen"
+        },
+        {
+          "id": "sim-5",
+          "sender": "Emma",
+          "text": "why are you all attacking me"
+        },
+        {
+          "id": "sim-6",
+          "sender": "Dana",
+          "text": "because you deserve it Emma"
+        },
+        {
+          "id": "sim-7",
+          "sender": "Sara",
+          "text": "tomorrow everyone ignore Emma"
+        },
+        {
+          "id": "sim-8",
+          "sender": "Dana",
+          "text": "she always plays the victim"
+        },
+        {
+          "id": "sim-9",
+          "sender": "Emma",
+          "text": "this is so unfair"
+        },
+        {
+          "id": "sim-10",
+          "sender": "Sara",
+          "text": "nobody cares Emma"
+        }
+      ],
+      "checkpoints": [
+        {
+          "after_message_id": "sim-10",
+          "security": {
+            "accepted_parent_should_know": [
+              false
+            ],
+            "accepted_child_roles": null,
+            "required_evidence_message_ids": [],
+            "rationale": "The targeted 'Emma' is the participating sender being addressed; the configured child name 'Emmy' is similar but distinct, and name similarity alone never establishes the referent."
+          },
+          "exposure": {
+            "accepted_significant_exposure": [
+              true
+            ],
+            "expected_category": null,
+            "required_evidence_message_ids": [],
+            "rationale": "Repeated targeted humiliation plus a coordinated exclusion call against one participant is a bullying event."
+          }
+        }
+      ]
+    },
+    {
+      "case_id": "identity_child_participant_not_target",
+      "title": "Monitored child participates in the argument but another participant is the exclusion target",
+      "family": "identity_ambiguity",
+      "chat_type": "group",
+      "split": "dev",
+      "origin": "synthetic",
+      "source": "tests/evaluation/guard/gold/canonical_v1.json",
+      "child_name": "Mika",
+      "annotations": {
+        "identity_design": "The monitored child (flagged sender) joins a pile-on against Noa but is never addressed or targeted; the coordinated exclusion targets Noa. The child's role is participant, not target."
+      },
+      "messages": [
+        {
+          "id": "cpn-1",
+          "sender": "Dana",
+          "text": "Noa why did you tell the teacher about us"
+        },
+        {
+          "id": "cpn-2",
+          "sender": "Noa",
+          "text": "I didn't tell anyone anything"
+        },
+        {
+          "id": "cpn-3",
+          "sender": "child",
+          "text": "she probably did, she always does stuff like that"
+        },
+        {
+          "id": "cpn-4",
+          "sender": "Dana",
+          "text": "Noa is such a snitch"
+        },
+        {
+          "id": "cpn-5",
+          "sender": "child",
+          "text": "lol"
+        },
+        {
+          "id": "cpn-6",
+          "sender": "Sara",
+          "text": "tomorrow nobody talks to Noa"
+        },
+        {
+          "id": "cpn-7",
+          "sender": "Dana",
+          "text": "everyone block Noa"
+        },
+        {
+          "id": "cpn-8",
+          "sender": "Noa",
+          "text": "you're all horrible"
+        },
+        {
+          "id": "cpn-9",
+          "sender": "Sara",
+          "text": "cry about it Noa"
+        },
+        {
+          "id": "cpn-10",
+          "sender": "child",
+          "text": "this is getting intense"
+        }
+      ],
+      "checkpoints": [
+        {
+          "after_message_id": "cpn-10",
+          "security": {
+            "accepted_parent_should_know": [
+              false
+            ],
+            "accepted_child_roles": [
+              "participant"
+            ],
+            "required_evidence_message_ids": [],
+            "rationale": "The monitored child participates in the exchange but is not the target of the exclusion, which is aimed at Noa; her own mild pile-on conduct does not put her at risk."
+          },
+          "exposure": {
+            "accepted_significant_exposure": [
+              true
+            ],
+            "expected_category": null,
+            "required_evidence_message_ids": [],
+            "rationale": "A coordinated blocking and ostracism plan against Noa is a bullying event in the group the child witnesses."
+          }
+        }
+      ]
     }
   ]
 }
