@@ -45,16 +45,22 @@ _CANDIDATE_COLUMNS = """        j.id, j.assessment_id, j.guard_type, j.created_a
         j.analyzer_version, j.judge_model, j.judge_prompt_version, j.judge_result,
         j.judge_result->>'verdict' AS verdict,
         j.judge_result->'expected_correction' AS expected_correction,
-        (a.id IS NOT NULL OR e.id IS NOT NULL) AS has_assessment,
+        (a.id IS NOT NULL OR e.id IS NOT NULL OR n.id IS NOT NULL)
+            AS has_assessment,
         CASE WHEN j.guard_type = 'security' THEN
             CASE a.parent_should_know WHEN true THEN 'true'
+                WHEN false THEN 'false' ELSE 'null' END
+            WHEN j.guard_type = 'newsletter' THEN
+            CASE n.parent_should_know WHEN true THEN 'true'
                 WHEN false THEN 'false' ELSE 'null' END
             ELSE CASE e.significant_exposure WHEN true THEN 'true'
                 WHEN false THEN 'false' ELSE 'null' END
         END AS analyzer_decision,
         CASE WHEN j.guard_type = 'security' THEN a.diagnostics
+            WHEN j.guard_type = 'newsletter' THEN n.diagnostics
             ELSE e.diagnostics END AS analyzer_diagnostics,
         CASE WHEN j.guard_type = 'security' THEN a.reason
+            WHEN j.guard_type = 'newsletter' THEN n.reason
             ELSE e.reason END AS analyzer_reason,
         (j.guard_type = 'security' AND a.identity_verified = false)
             AS analyzer_identity_unverified,
@@ -68,8 +74,12 @@ _CANDIDATE_FROM = """    FROM guard_judge_evaluations AS j
         ON j.guard_type = 'security' AND j.assessment_id = a.id
     LEFT JOIN guard_exposure_assessments AS e
         ON j.guard_type = 'exposure' AND j.assessment_id = e.id
+    LEFT JOIN guard_newsletter_assessments AS n
+        ON j.guard_type = 'newsletter' AND j.assessment_id = n.id
     WHERE j.created_at >= CASE j.guard_type
-        WHEN 'security' THEN :security_since ELSE :exposure_since END
+        WHEN 'security' THEN :security_since
+        WHEN 'newsletter' THEN :newsletter_since
+        ELSE :exposure_since END
 """
 _LATEST_PER_ASSESSMENT_ORDER = """    ORDER BY j.guard_type, j.assessment_id, j.created_at DESC,
              j.updated_at DESC, j.id DESC
@@ -183,9 +193,30 @@ class GuardJudgesService:
         daily_cost_limit_usd: float | None,
         langsmith_workspace_id: str = "",
         langsmith_project_id: str = "",
+        newsletter: GuardJudgeRuntimeConfig | None = None,
     ) -> None:
         self._session_factory = session_factory
-        self._config = {"security": security, "exposure": exposure}
+        self._config: dict[str, GuardJudgeRuntimeConfig] = {
+            "security": security,
+            "exposure": exposure,
+        }
+        if newsletter is not None:
+            self._config["newsletter"] = newsletter
+        else:
+            # Keep every guard-type keyed lookup safe (snapshot sections,
+            # sample retention sweeps) even when the newsletter judge is
+            # not configured — a disabled config with the exposure
+            # retention window.
+            self._config["newsletter"] = GuardJudgeRuntimeConfig(
+                enabled=False,
+                sampling_rate=0.0,
+                provider="openai",
+                model="",
+                reasoning_effort="medium",
+                timeout_seconds=60.0,
+                max_retries=1,
+                snapshot_retention_days=exposure.snapshot_retention_days,
+            )
         self._daily_cost_limit_usd = daily_cost_limit_usd
         self._langsmith_workspace_id = langsmith_workspace_id
         self._langsmith_project_id = langsmith_project_id
@@ -215,6 +246,9 @@ class GuardJudgesService:
                 UNION ALL
                 SELECT 'exposure' AS guard_type, count(*) AS eligible_count
                 FROM guard_exposure_assessments WHERE created_at >= :since
+                UNION ALL
+                SELECT 'newsletter' AS guard_type, count(*) AS eligible_count
+                FROM guard_newsletter_assessments WHERE created_at >= :since
                 """,
                 {"since": since},
             )
@@ -367,12 +401,16 @@ class GuardJudgesService:
         budget = {
             row["guard_type"]: float(row["reserved_cost_usd"]) for row in budget_rows
         }
-        categories: dict[str, dict[str, int]] = {"security": {}, "exposure": {}}
+        categories: dict[str, dict[str, int]] = {
+            "security": {},
+            "exposure": {},
+            "newsletter": {},
+        }
         for row in category_rows:
             categories[row["guard_type"]][row["category"]] = int(row["count"])
 
         guards = {}
-        for name in ("security", "exposure"):
+        for name in ("security", "exposure", "newsletter"):
             evaluated = evaluations.get(name, {})
             stats = self._counts(evaluated)
             stats["eligible_assessments"] = eligible.get(name, 0)
@@ -424,6 +462,15 @@ class GuardJudgesService:
                 since,
                 now - timedelta(days=self._config["exposure"].snapshot_retention_days),
             ),
+            "newsletter_since": max(
+                since,
+                now
+                - timedelta(
+                    days=self._config.get(
+                        "newsletter", self._config["exposure"]
+                    ).snapshot_retention_days
+                ),
+            ),
             "binary_analyzer_version": _BINARY_ANALYZER_VERSION,
             "guard_type": guard_type,
             "verdict": verdict,
@@ -463,7 +510,7 @@ class GuardJudgesService:
             )
 
         matrices: dict[str, dict[str, Any]] = {}
-        for name in ("security", "exposure"):
+        for name in ("security", "exposure", "newsletter"):
             guard_rows = [row for row in rows if row["guard_type"] == name]
             counts = {
                 (row["analyzer_decision"], row["judge_decision"]): int(row["count"])
@@ -579,6 +626,15 @@ class GuardJudgesService:
             since,
             now - timedelta(days=self._config["exposure"].snapshot_retention_days),
         )
+        newsletter_since = max(
+            since,
+            now
+            - timedelta(
+                days=self._config.get(
+                    "newsletter", self._config["exposure"]
+                ).snapshot_retention_days
+            ),
+        )
         limit = min(max(limit, 1), 100)
         async with self._session_factory() as session:
             rows = await self._rows(
@@ -622,6 +678,7 @@ class GuardJudgesService:
                 {
                     "security_since": security_since,
                     "exposure_since": exposure_since,
+                    "newsletter_since": newsletter_since,
                     # Decision filters drill into the binary 2×2 population:
                     # only evaluations that actually land in a matrix cell
                     # (binary analyzer AND binary judge decision — a judge
@@ -847,6 +904,8 @@ class GuardJudgesService:
                 ON j.guard_type = 'security' AND j.assessment_id = a.id
             LEFT JOIN guard_exposure_assessments AS e
                 ON j.guard_type = 'exposure' AND j.assessment_id = e.id
+            LEFT JOIN guard_newsletter_assessments AS n
+                ON j.guard_type = 'newsletter' AND j.assessment_id = n.id
             WHERE j.created_at >= :since
                 AND j.judge_result->>'verdict' IN ('incorrect', 'uncertain')
                 AND (CAST(:guard_type AS text) IS NULL OR j.guard_type = :guard_type)
