@@ -1,0 +1,490 @@
+"""Postgres integration tests for the Guard Overview service.
+
+Verifies the product-reporting semantics end-to-end against a migrated
+testcontainer database: unique incident records vs repeated positive
+assessments, analyzer breakdown including Newsletter, exposure category
+counts, fixed Today/7d/30d/Cumulative window boundaries (UTC calendar day
+vs rolling windows), notification-status semantics for feedback cohorts,
+incident-to-notification latency, and zero-vs-unavailable states.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from sqlalchemy import text
+
+from echo_v2.services.guard_overview_service import GuardOverviewService
+
+pytestmark = pytest.mark.asyncio
+
+# Fixed clock: Monday 2026-12-14 12:00 UTC. Today (UTC) starts at
+# 2026-12-14 00:00; the 24h period starts at 2026-12-13 12:00.
+NOW = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
+
+
+async def _exec(session_factory, sql: str, params: dict | None = None) -> None:
+    async with session_factory() as session:
+        await session.execute(text(sql), params or {})
+        await session.commit()
+
+
+async def _insert_user(session_factory, phone: str, first_name: str) -> str:
+    user_id = uuid.uuid4()
+    await _exec(
+        session_factory,
+        "INSERT INTO users (id, phone_number, first_name) VALUES (:id, :phone, :name)",
+        {"id": user_id, "phone": phone, "name": first_name},
+    )
+    return str(user_id)
+
+
+async def _insert_connection(session_factory, user_id: str) -> str:
+    conn_id = uuid.uuid4()
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO whatsapp_connections (
+            id, user_id, provider, provider_connection_id, credentials,
+            webhook_token_hash, connection_status)
+        VALUES (:id, :user_id, 'waha', :pcid, :cred, :hash, 'connected')
+        """,
+        {
+            "id": conn_id,
+            "user_id": user_id,
+            "pcid": f"echo-{uuid.uuid4()}",
+            "cred": b"x",
+            "hash": b"y",
+        },
+    )
+    return str(conn_id)
+
+
+async def _insert_incident(
+    session_factory,
+    *,
+    incident_id: str,
+    child: str,
+    alert_type: str,
+    created_at: datetime,
+    closed_at: datetime | None = None,
+    related_incident_id: str | None = None,
+    notification_version: int = 1,
+    assessment_ids: list[str] | None = None,
+    evidence_ids: list[str] | None = None,
+) -> None:
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO alerted_incidents (id, child_user_id, chat_id, alert_type,
+            summary, severity_summary, notified_severity_summary,
+            evidence_message_ids, assessment_ids, last_seen_at, closed_at,
+            related_incident_id, notification_version, created_at, updated_at)
+        VALUES (:id, :child, :chat, :alert_type, 'summary', 'summary',
+                'summary', CAST(:evidence AS jsonb), CAST(:assessments AS jsonb),
+                :at, :closed, :related, :version, :at, :at)
+        """,
+        {
+            "id": incident_id,
+            "child": child,
+            "chat": "c@c.us",
+            "alert_type": alert_type,
+            "evidence": json.dumps(evidence_ids or []),
+            "assessments": json.dumps(assessment_ids or []),
+            "at": created_at,
+            "closed": closed_at,
+            "related": related_incident_id,
+            "version": notification_version,
+        },
+    )
+
+
+def _service(session_factory) -> GuardOverviewService:
+    return GuardOverviewService(session_factory=session_factory, clock=lambda: NOW)
+
+
+async def test_incident_counts_are_unique_records_not_assessments(
+    session_factory, clean_db
+) -> None:
+    child = await _insert_user(session_factory, "+972500000101", "Shay")
+    conn = await _insert_connection(session_factory, child)
+
+    # Two positive assessments today are merged into ONE open incident
+    # (SAME match): the tracker keeps one record with both assessment ids.
+    await _insert_incident(
+        session_factory,
+        incident_id="inc-open",
+        child=child,
+        alert_type="security",
+        created_at=NOW - timedelta(hours=2),
+        assessment_ids=[
+            "11111111-1111-1111-1111-111111111111",
+            "22222222-2222-2222-2222-222222222222",
+        ],
+        evidence_ids=["m1", "m2", "m3"],
+    )
+    # Escalation: same row re-notified (no new incident record).
+    await _insert_incident(
+        session_factory,
+        incident_id="inc-escalated",
+        child=child,
+        alert_type="security",
+        created_at=NOW - timedelta(days=3),
+        notification_version=2,
+    )
+    # A recurrence is a NEW linked row (created after the 30d window's
+    # parent, both outside the rolling windows but inside cumulative).
+    await _insert_incident(
+        session_factory,
+        incident_id="inc-old",
+        child=child,
+        alert_type="security",
+        created_at=NOW - timedelta(days=40),
+        closed_at=NOW - timedelta(days=39),
+    )
+    await _insert_incident(
+        session_factory,
+        incident_id="inc-recurrence",
+        child=child,
+        alert_type="security",
+        created_at=NOW - timedelta(days=35),
+        closed_at=NOW - timedelta(days=34),
+        related_incident_id="inc-old",
+    )
+    # One exposure incident (independent stream, closed) and one newsletter
+    # incident: the by-analyzer breakdown must include all three types.
+    await _insert_incident(
+        session_factory,
+        incident_id="inc-exposure",
+        child=child,
+        alert_type="exposure",
+        created_at=NOW - timedelta(days=10),
+        closed_at=NOW - timedelta(days=9),
+    )
+    await _insert_incident(
+        session_factory,
+        incident_id="inc-newsletter",
+        child=child,
+        alert_type="newsletter",
+        created_at=NOW - timedelta(days=5),
+    )
+    # Boundary case: yesterday 11:00 — inside 7d/30d/cumulative, outside
+    # Today (UTC midnight) and outside the 24h period (starts 12:00).
+    await _insert_incident(
+        session_factory,
+        incident_id="inc-boundary",
+        child=child,
+        alert_type="security",
+        created_at=NOW - timedelta(days=1, hours=1),
+    )
+
+    # Assessments: repeated positives must NOT inflate incident counts.
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO guard_simple_assessments (id, child_user_id, connection_id,
+            chat_id, chat_type, timezone, window_start, window_end,
+            parent_should_know, child_role, summary, reason,
+            evidence_message_ids, input_message_ids, model, prompt_version,
+            analyzer_version, diagnostics, created_at)
+        VALUES ('11111111-1111-1111-1111-111111111111', :child, :conn,
+                'c@c.us', 'private', 'Asia/Jerusalem', :ws, :we, TRUE,
+                'target', 's', 'r', '["m1"]', '[]', 'gpt-5.6-luna', 'pv',
+                'av', '{}', :today),
+               ('22222222-2222-2222-2222-222222222222', :child, :conn,
+                'c@c.us', 'private', 'Asia/Jerusalem', :ws, :we, TRUE,
+                'target', 's', 'r', '["m2","m3"]', '[]', 'gpt-5.6-luna',
+                'pv', 'av', '{}', :today),
+               (gen_random_uuid(), :child, :conn, 'c@c.us', 'private',
+                'Asia/Jerusalem', :ws, :we, FALSE, 'target', 's', 'r', '[]',
+                '[]', 'gpt-5.6-luna', 'pv', 'av', '{}', :today),
+               (gen_random_uuid(), :child, :conn, 'c@c.us', 'private',
+                'Asia/Jerusalem', :ws, :we, TRUE, 'target', 's', 'r', '[]',
+                '[]', 'gpt-5.6-luna', 'pv', 'av', '{}', :week),
+               (gen_random_uuid(), :child, :conn, 'c@c.us', 'private',
+                'Asia/Jerusalem', :ws, :we, TRUE, 'target', 's', 'r', '[]',
+                '[]', 'gpt-5.6-luna', 'pv', 'av', '{}', :month)
+        """,
+        {
+            "child": child,
+            "conn": conn,
+            "ws": NOW - timedelta(hours=3),
+            "we": NOW - timedelta(hours=2),
+            "today": NOW - timedelta(hours=2),
+            "week": NOW - timedelta(days=6),
+            "month": NOW - timedelta(days=31),
+        },
+    )
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO guard_exposure_assessments (id, child_user_id,
+            connection_id, chat_id, chat_type, timezone, window_start,
+            window_end, target_version, significant_exposure, category,
+            summary, reason, evidence_message_ids, input_message_ids, model,
+            prompt_version, analyzer_version, created_at)
+        VALUES (gen_random_uuid(), :child, :conn, 'g@g.us', 'group',
+                'Asia/Jerusalem', :ws, :we, 1, TRUE, 'bullying', 's', 'r',
+                '[]', '[]', 'gpt-5.6-luna', 'pv', 'av', :today),
+               (gen_random_uuid(), :child, :conn, 'g@g.us', 'group',
+                'Asia/Jerusalem', :ws, :we, 2, TRUE, 'violence', 's', 'r',
+                '[]', '[]', 'gpt-5.6-luna', 'pv', 'av', :week8),
+               (gen_random_uuid(), :child, :conn, 'g@g.us', 'group',
+                'Asia/Jerusalem', :ws, :we, 3, FALSE, NULL, 's', 'r',
+                '[]', '[]', 'gpt-5.6-luna', 'pv', 'av', :today)
+        """,
+        {
+            "child": child,
+            "conn": conn,
+            "ws": NOW - timedelta(hours=3),
+            "we": NOW - timedelta(hours=2),
+            "today": NOW - timedelta(hours=2),
+            "week8": NOW - timedelta(days=8),
+        },
+    )
+
+    service = _service(session_factory)
+    result = await service.overview(period="24h")
+
+    incidents = result["sections"]["incidents"]
+    assert incidents["available"] is True
+    assert incidents["totals"] == {
+        "cumulative_retained": 7,
+        "period": 1,
+        "today": 1,
+        "last_7d": 4,
+        "last_30d": 5,
+        "open": 4,
+        "recurrences": 1,
+        "re_notified": 1,
+    }
+    assert incidents["by_type"]["security"]["cumulative_retained"] == 5
+    assert incidents["by_type"]["exposure"]["cumulative_retained"] == 1
+    assert incidents["by_type"]["newsletter"]["cumulative_retained"] == 1
+    assert incidents["by_type"]["security"]["today"] == 1
+    assert incidents["by_type"]["security"]["last_7d"] == 3
+    assert incidents["by_type"]["security"]["last_30d"] == 3
+
+    assessments = result["sections"]["assessments"]
+    assert assessments["available"] is True
+    # Two positive assessments today merged into one incident: positives
+    # show 2, incidents show 1 — the two measures stay distinct.
+    assert assessments["security"]["today"] == 2
+    assert assessments["security"]["last_7d"] == 3
+    assert assessments["security"]["last_30d"] == 3
+    assert assessments["security"]["cumulative"] == 4
+    assert assessments["exposure"]["today"] == 1
+    assert assessments["exposure"]["cumulative"] == 2
+    assert assessments["exposure_categories"]["bullying"] == {
+        "period": 1,
+        "today": 1,
+        "last_7d": 1,
+        "last_30d": 1,
+        "cumulative": 1,
+    }
+    assert assessments["exposure_categories"]["violence"]["last_30d"] == 1
+    assert assessments["exposure_categories"]["violence"]["last_7d"] == 0
+    assert assessments["newsletter"]["cumulative"] == 0
+
+    # Drill-down: today's security incidents are exactly the one record.
+    listed = await service.list_incidents(alert_type="security", window="today")
+    assert [item["id"] for item in listed["items"]] == ["inc-open"]
+    assert listed["total_matching"] == 1
+    assert listed["items"][0]["child_name"] == "Shay"
+    assert listed["items"][0]["assessment_count"] == 2
+    assert listed["items"][0]["evidence_count"] == 3
+    # Drill-down: all retained incidents, newest first.
+    all_listed = await service.list_incidents(window="all")
+    assert all_listed["total_matching"] == 7
+    assert [item["id"] for item in all_listed["items"]] == [
+        "inc-open",
+        "inc-boundary",
+        "inc-escalated",
+        "inc-newsletter",
+        "inc-exposure",
+        "inc-recurrence",
+        "inc-old",
+    ]
+    # Drill-down: open-only status filter.
+    open_listed = await service.list_incidents(status="open", window="all")
+    assert sorted(item["id"] for item in open_listed["items"]) == [
+        "inc-boundary",
+        "inc-escalated",
+        "inc-newsletter",
+        "inc-open",
+    ]
+
+
+async def test_empty_database_returns_legitimate_zero_not_unavailable(
+    session_factory, clean_db
+) -> None:
+    service = _service(session_factory)
+    result = await service.overview(period="7d")
+    incidents = result["sections"]["incidents"]
+    assert incidents["available"] is True
+    assert incidents["totals"]["cumulative_retained"] == 0
+    assert incidents["totals"]["today"] == 0
+    assert incidents["by_type"] == {}
+    assessments = result["sections"]["assessments"]
+    assert assessments["security"]["cumulative"] == 0
+    assert assessments["exposure_categories"] == {}
+    # No feedback-enabled sends: the response rate is unavailable (None),
+    # never a fabricated 0%.
+    feedback = result["sections"]["feedback"]
+    assert feedback["available"] is True
+    assert feedback["response_rate"] is None
+    assert feedback["feedback_eligible_sent"] == 0
+    latency = result["sections"]["latency"]
+    assert latency["available"] is True
+    assert latency["p50_s"] is None and latency["p95_s"] is None
+    assert latency["notified_incidents"] == 0
+
+
+async def test_feedback_cohort_and_incident_notification_latency(
+    session_factory, clean_db
+) -> None:
+    child = await _insert_user(session_factory, "+972500000102", "Dana")
+    guardian = await _insert_user(session_factory, "+972500000103", "Parent")
+    # One incident created 2h ago; its notification was provider-accepted
+    # 30 minutes later (latency 1800s).
+    await _insert_incident(
+        session_factory,
+        incident_id="inc-latency",
+        child=child,
+        alert_type="security",
+        created_at=NOW - timedelta(hours=2),
+    )
+
+    def _action(
+        action_id: str,
+        *,
+        kind: str,
+        status: str,
+        result: str | None,
+        incident_id: str,
+        feedback_enabled: bool,
+        executed: bool,
+    ) -> dict[str, object]:
+        return {
+            "id": action_id,
+            "guardian": guardian,
+            "kind": kind,
+            "status": status,
+            "result": result,
+            "incident_id": incident_id,
+            "feedback_enabled": feedback_enabled,
+            "executed": executed,
+        }
+
+    rows = [
+        # Two feedback-enabled sent notifications; one is rated helpful.
+        _action(
+            "aaaaaaaa-0000-0000-0000-000000000001",
+            kind="guard_parent_attention",
+            status="succeeded",
+            result='{"sent": true, "provider_message_id": "wamid.1"}',
+            incident_id="inc-latency",
+            feedback_enabled=True,
+            executed=True,
+        ),
+        _action(
+            "aaaaaaaa-0000-0000-0000-000000000002",
+            kind="guard_parent_attention",
+            status="succeeded",
+            result='{"sent": true, "provider_message_id": "wamid.2"}',
+            incident_id="other-incident",
+            feedback_enabled=True,
+            executed=True,
+        ),
+        # A non-feedback-enabled send: excluded from the cohort denominator.
+        _action(
+            "aaaaaaaa-0000-0000-0000-000000000003",
+            kind="guard_exposure_alert",
+            status="succeeded",
+            result='{"sent": true, "provider_message_id": "wamid.3"}',
+            incident_id="other-incident",
+            feedback_enabled=False,
+            executed=True,
+        ),
+        # Pending and failed notifications keep their own labels.
+        _action(
+            "aaaaaaaa-0000-0000-0000-000000000004",
+            kind="guard_newsletter_alert",
+            status="pending",
+            result=None,
+            incident_id="other-incident",
+            feedback_enabled=True,
+            executed=False,
+        ),
+        _action(
+            "aaaaaaaa-0000-0000-0000-000000000005",
+            kind="guard_parent_attention",
+            status="failed",
+            result=None,
+            incident_id="other-incident",
+            feedback_enabled=True,
+            executed=False,
+        ),
+    ]
+    for row in rows:
+        payload: dict[str, object] = {
+            "kind": row["kind"],
+            "chat_id": "+972500000103",
+            "child_user_id": child,
+            "incident_id": row["incident_id"],
+        }
+        if row["feedback_enabled"]:
+            payload["guard_feedback_enabled"] = True
+        await _exec(
+            session_factory,
+            """
+            INSERT INTO scheduled_actions (id, user_id, type, execute_at_utc,
+                timezone, status, payload, result, created_at, updated_at,
+                executed_at)
+            VALUES (:id, :guardian, 'send_bot_message', :execute_at, 'UTC',
+                    :status, CAST(:payload AS jsonb), CAST(:result AS jsonb),
+                    :created, :created, :executed)
+            """,
+            {
+                "id": row["id"],
+                "guardian": row["guardian"],
+                "execute_at": NOW - timedelta(hours=2),
+                "status": row["status"],
+                "payload": json.dumps(payload),
+                "result": row["result"],
+                "created": NOW - timedelta(hours=1, minutes=50),
+                "executed": (NOW - timedelta(minutes=90) if row["executed"] else None),
+            },
+        )
+    # The helpful rating on the first feedback-enabled send.
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO guard_parent_feedback (notification_action_id,
+            guardian_user_id, child_user_id, guard_type, rating,
+            inbound_message_id, created_at, updated_at)
+        VALUES ('aaaaaaaa-0000-0000-0000-000000000001', :guardian, :child,
+                'security', 'helpful', 'inbound-1', :at, :at)
+        """,
+        {"guardian": guardian, "child": child, "at": NOW - timedelta(minutes=30)},
+    )
+
+    service = _service(session_factory)
+    result = await service.overview(period="24h")
+
+    feedback = result["sections"]["feedback"]
+    assert feedback["available"] is True
+    assert feedback["ratings"] == {"helpful": 1}
+    # Cohort: 2 feedback-enabled provider-accepted sends, 1 rated.
+    assert feedback["feedback_eligible_sent"] == 2
+    assert feedback["feedback_rated"] == 1
+    assert feedback["response_rate"] == 0.5
+
+    latency = result["sections"]["latency"]
+    assert latency["available"] is True
+    assert latency["notified_incidents"] == 1
+    assert latency["p50_s"] == pytest.approx(1800.0)
+    assert latency["p95_s"] == pytest.approx(1800.0)

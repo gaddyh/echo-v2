@@ -33,7 +33,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import text
@@ -43,8 +43,11 @@ from echo_v2.services.reporting.pricing_service import PricingService
 
 __all__ = [
     "PERIOD_SECONDS",
+    "PERIOD_TODAY",
+    "SUPPORTED_PERIODS",
     "OpsCenterService",
     "OpsCenterSettings",
+    "period_since",
 ]
 
 _logger = logging.getLogger("echo_v2.services.ops_center_service")
@@ -57,6 +60,22 @@ PERIOD_SECONDS: dict[str, int] = {
     "30d": 30 * 24 * 60 * 60,
 }
 DEFAULT_PERIOD = "24h"
+# "today" is the UTC calendar day — the same boundary semantics as the
+# Guard judge reporting periods — so product-facing dashboards can share
+# one period selector with judge reporting. Rolling periods stay
+# second-based; nothing else about windowed sections changes.
+PERIOD_TODAY = "today"
+SUPPORTED_PERIODS = frozenset(PERIOD_SECONDS) | {PERIOD_TODAY}
+
+
+def period_since(period: str, now: datetime) -> datetime:
+    """Start of the reporting window for a snapshot period."""
+    if period == PERIOD_TODAY:
+        return datetime.combine(now.date(), time.min, tzinfo=timezone.utc)
+    return now - timedelta(
+        seconds=PERIOD_SECONDS.get(period, PERIOD_SECONDS[DEFAULT_PERIOD])
+    )
+
 
 # Sync/catch-up label threshold: a WhatsApp message received more than this
 # long after its device timestamp is historical sync, not live delivery.
@@ -340,9 +359,13 @@ class OpsCenterService:
         worker_id: str | None,
         user_id: str | None,
     ) -> dict[str, Any]:
-        seconds = PERIOD_SECONDS.get(period, PERIOD_SECONDS[DEFAULT_PERIOD])
         now = self._clock()
-        since = now - timedelta(seconds=seconds)
+        since = period_since(period, now)
+        seconds = (
+            int((now - since).total_seconds())
+            if period == PERIOD_TODAY
+            else PERIOD_SECONDS.get(period, PERIOD_SECONDS[DEFAULT_PERIOD])
+        )
         sections: dict[str, Any] = {}
 
         async with self._session_factory() as session:
@@ -379,7 +402,7 @@ class OpsCenterService:
         sections["overview"] = self._overview(sections)
         return {
             "generated_at": now.isoformat(),
-            "period": period if period in PERIOD_SECONDS else DEFAULT_PERIOD,
+            "period": period if period in SUPPORTED_PERIODS else DEFAULT_PERIOD,
             "period_seconds": seconds,
             "filters": {
                 "provider": provider,

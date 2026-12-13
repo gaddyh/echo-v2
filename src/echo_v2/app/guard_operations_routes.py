@@ -14,16 +14,25 @@ from pydantic import BaseModel
 
 from echo_v2.app.guard_admin_dashboard_page import ADMIN_DASHBOARD_PAGE
 from echo_v2.app.guard_operations_page import GUARD_ACTIVITY_PAGE
+from echo_v2.app.guard_overview_page import GUARD_OVERVIEW_PAGE
 from echo_v2.services.guard_judges_service import (
     GUARD_JUDGE_EXCLUSION_REASONS,
     GUARD_JUDGE_PERIODS,
     GuardJudgesService,
+)
+from echo_v2.services.guard_overview_service import (
+    DEFAULT_PERIOD as GUARD_OVERVIEW_DEFAULT_PERIOD,
+)
+from echo_v2.services.guard_overview_service import (
+    GUARD_OVERVIEW_PERIODS,
+    GuardOverviewService,
 )
 from echo_v2.services.guard_review_sampling import GuardReviewSamplingService
 from echo_v2.services.guard_simple_telemetry_service import GuardSimpleTelemetryService
 from echo_v2.services.ops_center_service import (
     DEFAULT_PERIOD,
     PERIOD_SECONDS,
+    SUPPORTED_PERIODS,
     OpsCenterService,
 )
 from echo_v2.services.ops_error_view import OpsErrorView
@@ -68,6 +77,7 @@ def build_guard_operations_router(
     ops_error_view: OpsErrorView | None = None,
     guard_judges_service: GuardJudgesService | None = None,
     guard_review_sampling: GuardReviewSamplingService | None = None,
+    guard_overview_service: GuardOverviewService | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -100,6 +110,48 @@ def build_guard_operations_router(
     async def admin_page() -> HTMLResponse:
         return HTMLResponse(content=ADMIN_DASHBOARD_PAGE, headers=_headers())
 
+    @router.get("/debug/guard/overview", response_class=HTMLResponse)
+    async def overview_page() -> HTMLResponse:
+        return HTMLResponse(content=GUARD_OVERVIEW_PAGE, headers=_headers())
+
+    @router.get("/api/debug/guard/admin/overview")
+    async def admin_guard_overview(
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+        period: str = Query(default=GUARD_OVERVIEW_DEFAULT_PERIOD),
+    ) -> JSONResponse:
+        await _require_admin(wls)
+        if guard_overview_service is None:
+            raise HTTPException(status_code=503, detail="guard overview unavailable")
+        if period not in GUARD_OVERVIEW_PERIODS:
+            raise HTTPException(status_code=422, detail="invalid time range")
+        result = await guard_overview_service.overview(period=period)
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
+
+    @router.get("/api/debug/guard/admin/overview/incidents")
+    async def admin_guard_overview_incidents(
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+        alert_type: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        window: str = Query(default="all"),
+        limit: int = Query(default=50, ge=1, le=100),
+    ) -> JSONResponse:
+        await _require_admin(wls)
+        if guard_overview_service is None:
+            raise HTTPException(status_code=503, detail="guard overview unavailable")
+        if alert_type not in (None, "security", "exposure", "newsletter"):
+            raise HTTPException(status_code=422, detail="invalid alert type")
+        if status not in (None, "open", "closed"):
+            raise HTTPException(status_code=422, detail="invalid incident status")
+        if window not in ("today", "24h", "7d", "30d", "all"):
+            raise HTTPException(status_code=422, detail="invalid incident window")
+        result = await guard_overview_service.list_incidents(
+            alert_type=alert_type,
+            status=status,
+            window=window,
+            limit=limit,
+        )
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
+
     async def _require_admin(
         wls: str | None,
     ) -> str:
@@ -122,7 +174,7 @@ def build_guard_operations_router(
         if ops_center_service is None:
             raise HTTPException(status_code=503, detail="ops center unavailable")
         snapshot = await ops_center_service.snapshot(
-            period=period if period in PERIOD_SECONDS else DEFAULT_PERIOD,
+            period=period if period in SUPPORTED_PERIODS else DEFAULT_PERIOD,
             provider=provider,
             worker_id=worker_id,
             user_id=user_id,
