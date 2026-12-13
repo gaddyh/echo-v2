@@ -82,7 +82,27 @@ def _valid_judge_result(
     correction_decision: bool | None = None,
     has_correction: bool = True,
     guard_type: str = "security",
+    operational_deferral: str | None = None,
+    validate_schema: bool = True,
 ) -> dict[str, Any]:
+    """Build a persisted-shape judge result.
+
+    ``validate_schema=False`` reproduces historical (pre-v5) persisted
+    output — e.g. a bare null correction, which the current Security
+    schema rejects but persisted rows are never rewritten. Security
+    null corrections under the v5 contract must pass
+    ``operational_deferral`` alongside ``correction_decision=None``.
+    """
+    correction: dict[str, Any] | None = None
+    if has_correction and verdict != "correct":
+        correction = {
+            "decision": correction_decision,
+            "category": None,
+            "child_role": None,
+            "evidence_message_ids": [],
+        }
+        if operational_deferral is not None:
+            correction["operational_deferral"] = operational_deferral
     result = {
         "verdict": verdict,
         "score": {"correct": 1.0, "incorrect": 0.0, "uncertain": 0.5}[verdict],
@@ -90,18 +110,11 @@ def _valid_judge_result(
         if verdict == "incorrect"
         else [],
         "explanation": "Persisted test evaluation.",
-        "expected_correction": (
-            {
-                "decision": correction_decision,
-                "category": None,
-                "child_role": None,
-                "evidence_message_ids": [],
-            }
-            if has_correction and verdict != "correct"
-            else None
-        ),
+        "expected_correction": correction,
         "evidence_message_ids": [],
     }
+    if not validate_schema:
+        return {"guard_type": guard_type, **result}
     output_type = (
         SecurityJudgeOutput if guard_type == "security" else ExposureJudgeOutput
     )
@@ -308,7 +321,9 @@ async def test_postgres_agreement_matrix_is_binary_and_reconciles_population(
         connection_id=connection_id,
         guard_type="security",
         analyzer_decision=True,
-        judge_result=_valid_judge_result("incorrect", correction_decision=None),
+        judge_result=_valid_judge_result(
+            "incorrect", correction_decision=None, validate_schema=False
+        ),
         created_at=now - timedelta(minutes=50),
     )
     semantic_correct_id = await _insert_paired_evaluation(
@@ -728,7 +743,9 @@ async def test_postgres_matrix_reports_exclusion_composition_and_null_correction
         connection_id=connection_id,
         guard_type="security",
         analyzer_decision=True,
-        judge_result=_valid_judge_result("incorrect", correction_decision=None),
+        judge_result=_valid_judge_result(
+            "incorrect", correction_decision=None, validate_schema=False
+        ),
         created_at=now - timedelta(minutes=30),
         **binary_contract,
     )
@@ -738,7 +755,11 @@ async def test_postgres_matrix_reports_exclusion_composition_and_null_correction
         connection_id=connection_id,
         guard_type="security",
         analyzer_decision=False,
-        judge_result=_valid_judge_result("incorrect", correction_decision=None),
+        judge_result=_valid_judge_result(
+            "incorrect",
+            correction_decision=None,
+            operational_deferral="unverified_identity",
+        ),
         created_at=now - timedelta(minutes=25),
         **binary_contract,
     )

@@ -11,6 +11,45 @@ policy). For the Guard product/taxonomy spec, see
 `GUARD_ANALYSIS_AND_EVALUATION.md`. For the Guard analyzer runtime
 services, see the module references in `src/echo_v2/services/guard_*.py`.
 
+## Guard judge correction contract (Security judge v5)
+
+The Security judge evaluates a production assessment against the exact
+serialized analyzer input, output, and policy. Its verdict
+(`correct`/`incorrect`/`uncertain`) is non-blocking telemetry — it never
+gates alerts. The correction contract (v5, `guard-security-judge-v5`):
+
+- For a valid binary analyzer assessment the judge determines the correct
+  **binary** decision: it keeps the analyzer's decision unless the failure
+  is a misclassification, and any reclassification follows the supplied
+  policy (the monitored child is identified by `context.monitored_child`
+  and per-message `is_monitored_child` flags, never by name similarity;
+  identity ambiguity is expressed through the corrected `child_role`,
+  never through the decision).
+- A null corrected decision is an **operational-deferral claim** — the
+  judge asserts the analyzer produced a decision where the backend
+  contract requires an operational null — and must name the exact
+  condition in `expected_correction.operational_deferral`
+  (`incomplete_media_evidence`, `unverified_identity`, or
+  `empty_context`). This pairing is enforced by the pydantic schema
+  (`SecurityExpectedCorrection`): a bare null correction is
+  unrepresentable, and an incorrect verdict on a null analyzer decision
+  requires a boolean corrected decision (validated in `GuardJudge.evaluate`).
+  Both violations retry the judge call and fail the evaluation after
+  retries — never silently accepted.
+- Evidence, reasoning, and child-role errors are reported through
+  failure categories, not semantic null decisions.
+- The Exposure judge (v4) is unchanged and remains the control arm; its
+  correction schema has no `operational_deferral` field.
+
+Historical note: before v5 (2026-11-30 → 2026-12-12) the judge could emit
+bare null corrections ("no valid assessment should have been produced"),
+which the Ops Center agreement matrix correctly excludes as
+`judge_null_correction` — under the v4 prompt the judge applied that clause
+to identity-ambiguity cases (~10% of Security evaluations for one day,
+including every positive decision; see the 2026-12-12 incident record).
+Persisted v4-era null corrections are preserved as-is; the matrix and the
+sampling frame classify them by their recorded content.
+
 ## Bounded incremental analysis + per-chat locking (Baseline B)
 
 The Baseline B worker (`GuardSimpleAnalysisWorker`) processes messages in

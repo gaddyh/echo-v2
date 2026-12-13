@@ -67,7 +67,7 @@ def test_security_cases_derive_from_gold_without_inventing_roles_or_evidence() -
         # flag-identified monitored child.
         assert attributed.get("is_monitored_child") is not True
     assert all(case.analyzer_prompt_version for case in cases)
-    assert SECURITY_JUDGE_PROMPT_VERSION == "guard-security-judge-v4"
+    assert SECURITY_JUDGE_PROMPT_VERSION == "guard-security-judge-v5"
 
 
 def test_case_limit_samples_all_variant_groups_deterministically() -> None:

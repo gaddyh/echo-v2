@@ -35,6 +35,10 @@ class GuardJudgeExpectedCorrection:
     category: str | None
     child_role: str | None
     evidence_message_ids: tuple[str, ...]
+    # Security judge v5+: set exactly when decision is None — the
+    # operational condition the judge claims required a deferral
+    # (incomplete_media_evidence / unverified_identity / empty_context).
+    operational_deferral: str | None = None
 
 
 @dataclass(frozen=True)

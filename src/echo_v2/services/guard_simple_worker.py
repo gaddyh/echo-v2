@@ -914,6 +914,11 @@ def _judge_result_payload(result: GuardJudgeEvaluation) -> dict[str, Any]:
                 "category": correction.category,
                 "child_role": correction.child_role,
                 "evidence_message_ids": list(correction.evidence_message_ids),
+                **(
+                    {"operational_deferral": correction.operational_deferral}
+                    if getattr(correction, "operational_deferral", None) is not None
+                    else {}
+                ),
             }
             if correction is not None
             else None
