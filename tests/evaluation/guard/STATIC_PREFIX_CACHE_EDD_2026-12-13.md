@@ -171,41 +171,66 @@ execution errors across all 614 candidate observations**, i.e. the
 provider accepts every block-shaped request (system-message block;
 two-block judge requests) and the structured outputs parse.
 
-### Cost and latency (AC3/AC4/AC6)
+### Cost and latency (AC3/AC4/AC6) — three distinct comparison baselines
+
+The savings numbers below must not be conflated. They are labeled by
+what each is measured or projected **against**:
+
+**(a) MEASURED vs fully-uncached input pricing** (same request profile,
+in-suite, single repetition):
 
 - Security judge: cache-aware per-observation cost $0.000314 (mean
-  prompt 2,446 tokens) ≈ 38% below pure-uncached input pricing for the
-  same profile ($0.000508) — consistent with the 1,839-token static
-  prefix being read at 0.1× on warm requests. Latency p50 3,239 ms,
-  mean 3,737 ms (production judges: 3.6–4.0 s p50) — no regression.
-- Exposure judge: per-observation cost $0.000268 (mean prompt 1,628
-  tokens) ≈ 30% below uncached ($0.000382); latency p50 3,015 ms.
-- Versus the flag-off implicit-mode eval baseline (JUDGE_V5 r2 records,
-  $0.000348/obs security judge) the measured improvement is ~10% —
-  smaller than the production projection because the implicit baseline
-  already obtains partial developer-block-end reads, and single-rep
-  completion-token variance dominates the difference. The production
-  comparison that matters is against the OLD EXPLICIT implementation
-  (measured production nets: Security analyzer +14.2%, Exposure
-  −10.2%, judges +11.5%/+0.1%), where the static-prefix strategy's
-  projected nets are +50%/0%/+54–62%/+51% input — to be confirmed by
-  the post-deployment validation plan, not by this spot check.
-- Per-request cache read/write telemetry for the analyzers is not
-  captured by the eval suites; the mechanism evidence is the
-  pre-implementation probes (cold write = static prefix only; warm
-  read = static prefix, suffix write 0; Exposure analyzer zero writes)
-  plus the judge cost decomposition above.
+  prompt 2,446 tokens) vs $0.000508 uncached → **38% below uncached**
+  — consistent with the 1,839-token static prefix being read at 0.1×
+  on warm requests. Latency p50 3,239 ms, mean 3,737 ms (production
+  judges: 3.6–4.0 s p50) — no regression.
+- Exposure judge: $0.000268/obs (mean prompt 1,628 tokens) vs $0.000382
+  uncached → **30% below uncached**; latency p50 3,015 ms.
+
+**(b) MEASURED vs the flag-off implicit-caching baseline** (the JUDGE_V5
+r2 recorded eval run, $0.000348/obs security judge): the improvement is
+**~10%** — smaller than (a) because the implicit baseline already
+obtains partial developer-block-end reads, and single-repetition
+completion-token variance dominates the difference. Noisy at this
+sample size; direction only.
+
+**(c) PROJECTED vs the current production dynamic explicit strategy —
+NOT measured.** The production nets of the outgoing implementation
+were measured before this change (Security analyzer +14.2%, Exposure
+−10.2%, judges +11.5%/+0.1% of total cost); the static-prefix
+strategy's nets against it (+50%/0%/+54–62%/+51% of input cost) are
+**projections** from the investigation's simulation and probe-measured
+static shares. They are **not measured production results** and are
+pending the post-deployment validation plan.
+
+Per-request cache read/write telemetry for the analyzers is not
+captured by the eval suites; the mechanism evidence is the
+pre-implementation probes (cold write = static prefix only; warm
+read = static prefix, suffix write 0; Exposure analyzer zero writes)
+plus the judge cost decomposition in (a).
 
 ### Acceptance-criteria verdicts
 
-AC1 ✓ (offline, deterministic). AC2 ✓ at spot-check strength (single
-repetition; all four suites within recorded variation; the statistical
-burden shifts to the post-deployment validation per the scope
-reduction). AC3 ✓ (probes + judge cost decomposition; analyzer
-read/write telemetry deferred to post-deploy Ops Center). AC4 ✓ for
-judges in-suite (30–38% below uncached input pricing); the
-production-net comparison is deferred to post-deploy. AC5 ✓ (0 errors /
-614). AC6 ✓ (latency p50 unchanged or better).
+- **AC1 ✓ verified** — byte-identical rendering, enforced
+  deterministically by the offline integration tests.
+- **AC2 ✓ verified at the owner-reduced spot-check scope** — single
+  repetition; all four suites within recorded variation; the
+  statistical burden shifts to the post-deployment validation.
+- **AC3 ◐ partially verified** — the caching mechanism (static-only
+  writes, static reads on warm requests, zero suffix writes, Exposure
+  zero writes) is directly measured by the provider probes, and the
+  judge in-suite cost decomposition is consistent with it; per-request
+  production read/write telemetry is **deferred** to the post-deploy
+  Ops Center validation.
+- **AC4 ◐ partially verified, pending production validation** — in-suite
+  measurements cover (a) 30–38% below uncached input pricing and (b)
+  ~10% vs the implicit baseline; the savings vs the current production
+  dynamic strategy are **projections** (c), not measured results.
+- **AC5 ✓ verified** — 0 execution errors across 614 candidate
+  observations.
+- **AC6 ◐ verified in-suite, production deferred** — eval latency p50
+  3.0–3.2 s, unchanged or better vs the recorded baselines; production
+  latency confirmed by the post-deploy plan.
 
 ## Deletions
 
@@ -250,9 +275,31 @@ pre-deploy baseline in Ops Center's cache metrics, per component:
 - Net input savings vs uncached ≥ 40% (Security analyzer and judges).
 - `guard.analysis.failed` / judge error rates unchanged; judge latency
   p50 unchanged ±10%.
-- Estimated monthly savings at the measured post-transition run rate:
-  ≈ $5/mo at current pilot scale (list-price exposure; billed ≈ $0
-  under the incentivized quotas), ≈ $700/mo at 1,000 monitored
-  children, ≈ $4,900/mo at 7,000 (vs the current implementation;
-  ~24% of total Guard AI cost, ~48% of input-token cost where caching
-  applies — output tokens, ~45% of cost, are uncachable).
+- Estimated monthly savings (**projection**, anchored to the measured
+  post-transition run rate, not a measured result): ≈ $5/mo at current
+  pilot scale (list-price exposure; billed ≈ $0 under the incentivized
+  quotas), ≈ $700/mo at 1,000 monitored children, ≈ $4,900/mo at 7,000
+  (vs the outgoing dynamic implementation; ~24% of total Guard AI cost,
+  ~48% of input-token cost where caching applies — output tokens, ~45%
+  of cost, are uncachable). Replace with measured numbers from this
+  48-hour comparison before quoting externally.
+
+## Rollback procedure
+
+`GUARD_PROMPT_CACHING_ENABLED` is read at application startup
+(`app/main.py`), so rolling back the caching behavior means flipping
+the flag in the Render environment and restarting the service — **no
+code deploy required, and requests become byte-identical to the pre-flag
+behavior immediately after restart**.
+
+Important: **disabling the flag restores the provider's default
+implicit caching, NOT the previous dynamic explicit strategy.** The
+message-boundary/JSON-offset machinery this PR deletes is not
+recoverable by configuration; implicit mode writes full prompts and
+obtains only partial developer-block-end reads (measured production
+behavior of the flag-off path). If the dynamic strategy itself is ever
+required again, the recovery path is a code rollback (`git revert` of
+this PR) — the deleted machinery remains in git history. The 48-hour
+post-deploy comparison should be read against BOTH baselines recorded
+in this EDD (dynamic-explicit pre-deploy, implicit flag-off) so a
+rollback decision is made on measured numbers.

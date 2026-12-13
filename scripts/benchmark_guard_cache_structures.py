@@ -456,13 +456,11 @@ async def _judge_call(
     usage = None
     error = None
     try:
-        call_input, call_output = serialized, analyzer_output
-        if variant == "P":
-            # Exact production judge path: short-ID translation first,
-            # then the cached request built inside _call().
-            view, translated_output = _translated_request(serialized, analyzer_output)
-            call_input, call_output = view.translated_input, translated_output
-        _, usage = await judge._call(call_input, call_output, policy)
+        # Production applies short-ID translation regardless of the
+        # caching flag; the ONLY difference between arms A and P is the
+        # caching configuration inside _call().
+        view, translated_output = _translated_request(serialized, analyzer_output)
+        _, usage = await judge._call(view.translated_input, translated_output, policy)
         response = SimpleNamespace(
             usage=usage,
             choices=[SimpleNamespace(finish_reason="stop")],
