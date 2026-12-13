@@ -233,6 +233,49 @@ still hold a session-scoped `pg_try_advisory_lock` can never return to
 the pool. Unlock failures and interrupted unlocks were already covered;
 the acquisition race was reproduced via fault injection and closed.
 
+## Newsletter Guard (third analyzer — one-way channels)
+
+`@newsletter` chats are routed exclusively to the Newsletter analyzer
+(`services/guard_newsletter_analyzer.py`, prompt `newsletter-v1`) when
+`GUARD_NEWSLETTER_ANALYZER_ENABLED=true` — Newsletter REPLACES the Security
+analysis for channels, it never runs alongside it. Routing is a
+deterministic JID-suffix branch in `GuardSimpleAnalysisWorker` (a newsletter
+processor is wired only when the flag is on; off = byte-identical existing
+behavior). Scheduling arms at ingestion on a channel-specific quiet period
+(`GUARD_NEWSLETTER_QUIET_PERIOD_SECONDS`, default 3600 s — the maximum
+analysis delay; the earliest-deadline COALESCE keeps the per-message delay
+bounded) and otherwise reuses the Baseline B caps, day-scoped windows,
+checkpoint, backlog draining and failure backoff unchanged.
+
+Content-incident contract (deliberately not Security child-role semantics):
+binary `parent_should_know` + `summary` (parent-facing Hebrew, delivered
+through the Incident Tracker template) + `reason` (internal) +
+`evidence_message_ids`; no `child_role`, no identity gate, and **no child
+name serialized into the LLM input** (senders stay pseudonymous — channels
+carry no push names). Operational deferrals stay at the backend boundary
+(`GuardNewsletterProcessor`): empty-context and media-deferral nulls are
+never enrolled for judgment.
+
+Persistence: `guard_newsletter_assessments` (migration `0080`, exposure
+precedent; no child-role/identity columns) committed atomically with its
+judge outbox job and the checkpoint by `commit_newsletter_outcome` on the
+shared repository — identical invariants to the Security arm. Incidents flow
+through the shared Incident Tracker as `alert_type='newsletter'` (same
+NEW/SAME/ESCALATION, 24 h auto-close, recurrence linking; matching key
+(child, channel, alert_type)). Newsletter notifications are
+**interaction-neutral by construction**: the fixed 360dialog template copy
+(`guard_newsletter_alert_he`) never claims the child read, opened, or
+interacted with the content, and the analyzer prompt contractually forbids
+interaction claims in the summary. The tracker is REQUIRED when the
+newsletter flag is on — startup fails loudly otherwise (no silent
+assessment processing without alert delivery). Parent feedback
+(`guard_type='newsletter'`), the review loop, the newsletter judge
+(`guard-newsletter-judge-v1`, binary corrections — the corrected decision
+is a strict boolean, bare null corrections are unrepresentable), judge
+sampling (`GUARD_NEWSLETTER_JUDGE_SAMPLE_RATE`, default 1.0), the
+agreement matrices, and representative review sampling all extend the
+existing per-guard-type machinery.
+
 ## Incident Tracker
 
 - `IncidentTracker` provides semantic deduplication for parent notifications

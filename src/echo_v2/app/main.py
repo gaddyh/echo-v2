@@ -447,6 +447,31 @@ def create_app() -> FastAPI:
         "yes",
     )
 
+    # --- Newsletter Guard (third analyzer, one-way channels) ----------------
+    # Master feature flag: default OFF, zero behavior change when disabled.
+    # Enabling routes @newsletter chats exclusively to the Newsletter
+    # analyzer on a 60-minute scheduling interval. Newsletter alerts are
+    # delivered by the Incident Tracker only (there is no legacy delivery
+    # path for them), so a misconfigured deployment must fail loudly at
+    # startup rather than silently process assessments without delivering
+    # required alerts.
+    guard_newsletter_analyzer_enabled = os.environ.get(
+        "GUARD_NEWSLETTER_ANALYZER_ENABLED", "false"
+    ).lower() in ("1", "true", "yes")
+    if guard_newsletter_analyzer_enabled and not os.environ.get(
+        "GUARD_INCIDENT_TRACKER_ENABLED", "false"
+    ).lower() in ("1", "true", "yes"):
+        raise RuntimeError(
+            "GUARD_NEWSLETTER_ANALYZER_ENABLED=true requires "
+            "GUARD_INCIDENT_TRACKER_ENABLED=true: newsletter alerts are "
+            "delivered exclusively by the Incident Tracker, and a "
+            "misconfigured deployment must not process newsletter "
+            "assessments without delivering required alerts"
+        )
+    newsletter_quiet_period_seconds = float(
+        os.environ.get("GUARD_NEWSLETTER_QUIET_PERIOD_SECONDS", "3600")
+    )
+
     # --- Guard parent feedback (Phase 1) -----------------------------------
     # Feature-level fail-closed: invalid or missing retention configuration
     # disables feedback processing and feedback-template selection for this
@@ -496,6 +521,9 @@ def create_app() -> FastAPI:
     )
     guard_feedback_exposure_template_name = os.environ.get(
         "GUARD_EXPOSURE_FEEDBACK_ALERT_TEMPLATE_NAME", "guard_exposure_alert_he_v2"
+    )
+    guard_feedback_newsletter_template_name = os.environ.get(
+        "GUARD_NEWSLETTER_FEEDBACK_ALERT_TEMPLATE_NAME", "guard_newsletter_alert_he_v2"
     )
     # --- Guard parent feedback review loop (LangSmith annotation queue) ---
     # Disabled by default until the queue, privacy requirements and the
@@ -550,6 +578,8 @@ def create_app() -> FastAPI:
     ingestion_service = ChatIngestionService(
         repos.ingestion,
         quiet_period_seconds=float(os.environ.get("CHAT_QUIET_PERIOD_SECONDS", "300")),
+        newsletter_routing_enabled=guard_newsletter_analyzer_enabled,
+        newsletter_quiet_period_seconds=newsletter_quiet_period_seconds,
         private_only=os.environ.get("CHAT_PRIVATE_ONLY", "true").lower()
         in ("1", "true", "yes"),
         excluded_chat_ids=excluded_chat_ids,
@@ -810,16 +840,27 @@ def create_app() -> FastAPI:
 
     security_judge_enabled = _guard_judge_flag("GUARD_SECURITY_JUDGE_ENABLED")
     exposure_judge_enabled = _guard_judge_flag("GUARD_EXPOSURE_JUDGE_ENABLED")
+    newsletter_judge_enabled = _guard_judge_flag("GUARD_NEWSLETTER_JUDGE_ENABLED")
     guard_prompt_caching = _guard_judge_flag("GUARD_PROMPT_CACHING_ENABLED")
     security_judge: Any | None = None
     exposure_judge: Any | None = None
+    newsletter_judge: Any | None = None
     google_judge_client: Any | None = None
     judge_provider = os.environ.get("GUARD_JUDGE_PROVIDER", "openai").lower()
     security_judge_model = (
-        os.environ.get("GUARD_SECURITY_JUDGE_MODEL", "gpt-5.4").strip() or "gpt-5.4"
+        os.environ.get("GUARD_SECURITY_JUDGE_MODEL", "gpt-6-luna").strip()
+        or "gpt-6-luna"
     )
     exposure_judge_model = (
-        os.environ.get("GUARD_EXPOSURE_JUDGE_MODEL", "gpt-5.4").strip() or "gpt-5.4"
+        os.environ.get("GUARD_EXPOSURE_JUDGE_MODEL", "gpt-6-luna").strip()
+        or "gpt-6-luna"
+    )
+    newsletter_judge_model = (
+        os.environ.get("GUARD_NEWSLETTER_JUDGE_MODEL", "gpt-6-luna").strip()
+        or "gpt-6-luna"
+    )
+    newsletter_reasoning_effort = os.environ.get(
+        "GUARD_NEWSLETTER_JUDGE_REASONING_EFFORT", "medium"
     )
     security_reasoning_effort = os.environ.get(
         "GUARD_SECURITY_JUDGE_REASONING_EFFORT", "medium"
@@ -834,6 +875,9 @@ def create_app() -> FastAPI:
     )
     exposure_judge_sample_rate = _guard_judge_rate(
         "GUARD_EXPOSURE_JUDGE_SAMPLE_RATE", 1.0
+    )
+    newsletter_judge_sample_rate = _guard_judge_rate(
+        "GUARD_NEWSLETTER_JUDGE_SAMPLE_RATE", 1.0
     )
     judge_daily_cost_limit = _guard_judge_daily_limit()
     configured_lease = _guard_judge_int(
@@ -885,23 +929,24 @@ def create_app() -> FastAPI:
         else:
 
             def _make_guard_judge(
-                *, guard_type: Literal["security", "exposure"]
+                *, guard_type: Literal["security", "exposure", "newsletter"]
             ) -> Any | None:
+                if guard_type == "security":
+                    judge_model = security_judge_model
+                    judge_effort = security_reasoning_effort
+                elif guard_type == "newsletter":
+                    judge_model = newsletter_judge_model
+                    judge_effort = newsletter_reasoning_effort
+                else:
+                    judge_model = exposure_judge_model
+                    judge_effort = exposure_reasoning_effort
                 try:
                     return GuardJudge(
                         guard_type=guard_type,
                         client=judge_client,
                         provider=judge_provider,
-                        model=(
-                            security_judge_model
-                            if guard_type == "security"
-                            else exposure_judge_model
-                        ),
-                        reasoning_effort=(
-                            security_reasoning_effort
-                            if guard_type == "security"
-                            else exposure_reasoning_effort
-                        ),
+                        model=judge_model,
+                        reasoning_effort=judge_effort,
                         recorder=ai_usage_recorder,
                         max_retries=judge_retries,
                         timeout_seconds=judge_timeout,
@@ -917,9 +962,14 @@ def create_app() -> FastAPI:
                 security_judge = _make_guard_judge(guard_type="security")
             if exposure_judge_enabled:
                 exposure_judge = _make_guard_judge(guard_type="exposure")
+            if newsletter_judge_enabled:
+                newsletter_judge = _make_guard_judge(guard_type="newsletter")
 
     security_model = os.environ.get("GUARD_SIMPLE_LLM_MODEL", guard_model)
     exposure_model = os.environ.get("GUARD_EXPOSURE_LLM_MODEL", guard_model)
+    # gpt-6-luna is the pinned initial-release model (integration plan
+    # amendment 6) — cheaper-model experiments are a separate follow-up.
+    newsletter_model = os.environ.get("GUARD_NEWSLETTER_LLM_MODEL", "gpt-6-luna")
     guard_prompt_caching = _guard_judge_flag("GUARD_PROMPT_CACHING_ENABLED")
     simple_processor = GuardSimpleProcessor(
         message_repo=repos.messages,
@@ -941,6 +991,30 @@ def create_app() -> FastAPI:
         max_messages=int(os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "50")),
         max_new_messages=int(os.environ.get("GUARD_MAX_NEW_MESSAGES", "40")),
     )
+    # Newsletter routing: constructed ONLY when the feature flag is on —
+    # None keeps the worker byte-identical to the pre-newsletter behavior.
+    # Shares the repository, checkpoint, outbox and worker machinery with
+    # the Security arm; the 60-minute scheduling interval is armed at
+    # ingestion (see ChatIngestionService).
+    newsletter_processor: Any | None = None
+    if guard_newsletter_analyzer_enabled:
+        from echo_v2.services.guard_newsletter_analyzer import NewsletterAnalyzer
+        from echo_v2.services.guard_newsletter_processor import (
+            GuardNewsletterProcessor,
+        )
+
+        newsletter_processor = GuardNewsletterProcessor(
+            message_repo=repos.messages,
+            analyzer=NewsletterAnalyzer(
+                client=openai_client,
+                model=newsletter_model,
+                recorder=ai_usage_recorder,
+            ),
+            timezone_resolver=_ChildTimezoneResolver(),
+            enrichment_service=media_enrichment,
+            max_messages=int(os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "50")),
+            max_new_messages=int(os.environ.get("GUARD_MAX_NEW_MESSAGES", "40")),
+        )
     simple_worker = GuardSimpleAnalysisWorker(
         state_repo=repos.guard_chat_state,
         processor=simple_processor,
@@ -955,8 +1029,11 @@ def create_app() -> FastAPI:
         pipeline_events=repos.pipeline_events,
         security_judge=security_judge,
         exposure_judge=exposure_judge,
+        newsletter_judge=newsletter_judge,
         security_judge_sample_rate=security_judge_sample_rate,
         exposure_judge_sample_rate=exposure_judge_sample_rate,
+        newsletter_judge_sample_rate=newsletter_judge_sample_rate,
+        newsletter_processor=newsletter_processor,
         random_audit_sample_rate=_guard_judge_rate(
             "GUARD_JUDGE_RANDOM_AUDIT_SAMPLE_RATE", 0.05
         ),
@@ -1141,6 +1218,17 @@ def create_app() -> FastAPI:
                 if guard_feedback_templates_effective
                 else None
             ),
+            newsletter_template_name=os.environ.get(
+                "GUARD_NEWSLETTER_ALERT_TEMPLATE_NAME", "guard_newsletter_alert_he"
+            ),
+            newsletter_template_language=os.environ.get(
+                "GUARD_NEWSLETTER_ALERT_TEMPLATE_LANGUAGE", "he"
+            ),
+            newsletter_feedback_template_name=(
+                guard_feedback_newsletter_template_name
+                if guard_feedback_templates_effective
+                else None
+            ),
             close_after_hours=int(
                 os.environ.get("GUARD_INCIDENT_CLOSE_AFTER_HOURS", "24")
             ),
@@ -1156,6 +1244,7 @@ def create_app() -> FastAPI:
         if incident_tracker is not None and (
             payload.get("kind") == "guard_parent_attention"
             or payload.get("kind") == "guard_exposure_alert"
+            or payload.get("kind") == "guard_newsletter_alert"
         ):
             return await incident_tracker.validate_before_send(payload)
         if payload.get("kind") == "guard_exposure_alert":
@@ -1195,6 +1284,7 @@ def create_app() -> FastAPI:
         feedback_template_names={
             guard_feedback_security_template_name,
             guard_feedback_exposure_template_name,
+            guard_feedback_newsletter_template_name,
         },
         retention_days=guard_feedback_retention_days or 0,
         enabled=guard_parent_feedback_enabled,
@@ -1232,6 +1322,7 @@ def create_app() -> FastAPI:
                 judge_evaluations=repos.guard_judge_evaluations,
                 messages=repos.messages,
                 enrichment_reader=PostgresLatestEnrichmentReader(repos.session_factory),
+                newsletter_assessments=repos.guard_simple_assessments,
             ),
             langsmith_client_factory=_review_langsmith_client,
             queue_id=guard_feedback_review_queue_id,
@@ -1603,6 +1694,16 @@ def create_app() -> FastAPI:
             provider=judge_provider,
             model=exposure_judge_model,
             reasoning_effort=exposure_reasoning_effort,
+            timeout_seconds=judge_timeout,
+            max_retries=judge_retries,
+            snapshot_retention_days=judge_retention_days,
+        ),
+        newsletter=GuardJudgeRuntimeConfig(
+            enabled=newsletter_judge is not None,
+            sampling_rate=newsletter_judge_sample_rate,
+            provider=judge_provider,
+            model=newsletter_judge_model,
+            reasoning_effort=newsletter_reasoning_effort,
             timeout_seconds=judge_timeout,
             max_retries=judge_retries,
             snapshot_retention_days=judge_retention_days,

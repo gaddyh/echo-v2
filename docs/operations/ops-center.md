@@ -62,6 +62,11 @@ surfaces. For AI-cost metric semantics, see
   list-price estimates, not provider invoices. Rendered as "Prompt cache
   efficiency" in the Guard admin dashboard. Missing telemetry renders
   N/A, never a zero hit rate.
+- The `guard_analysis` section reports the Newsletter analyzer alongside
+  Security/Exposure (committed volume, decision distribution, model
+  versions, analysis delay percentiles, daily decision trends with the
+  `'newsletter'` analyzer label); notification metrics include the
+  `guard_newsletter_alert` kind.
 - Judge operations (same admin auth): `GET
   /api/debug/guard/admin/judges`, `/judge-agreement` (analyzer–judge
   agreement matrices), `/judge-evaluations`,
