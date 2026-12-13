@@ -30,12 +30,22 @@ gates alerts. The correction contract (v5, `guard-security-judge-v5`):
   contract requires an operational null — and must name the exact
   condition in `expected_correction.operational_deferral`
   (`incomplete_media_evidence`, `unverified_identity`, or
-  `empty_context`). This pairing is enforced by the pydantic schema
-  (`SecurityExpectedCorrection`): a bare null correction is
-  unrepresentable, and an incorrect verdict on a null analyzer decision
-  requires a boolean corrected decision (validated in `GuardJudge.evaluate`).
-  Both violations retry the judge call and fail the evaluation after
-  retries — never silently accepted.
+  `empty_context`). The claim is validated against deterministic
+  backend facts, never the judge's self-reported reason alone:
+  `unverified_identity` requires the analyzer output's
+  `diagnostics.identity_verified` to be false (the backend identity
+  gate — attribution integrity and the configured child identity —
+  actually failed), `incomplete_media_evidence` requires
+  `diagnostics.incomplete_media_evidence` to be true, and
+  `empty_context` requires an empty message array. Referent ambiguity
+  (the monitored child not identifiable among participants) is none of
+  these — it is a binary decision with `child_role` unknown. The
+  null⟺deferral pairing is enforced by the pydantic schema
+  (`SecurityExpectedCorrection`), and `GuardJudge.evaluate` additionally
+  requires a boolean correction for valid binary assessments and for
+  incorrect verdicts on null analyzer decisions. All violations retry
+  the judge call and fail the evaluation after retries — never silently
+  accepted.
 - Evidence, reasoning, and child-role errors are reported through
   failure categories, not semantic null decisions.
 - The Exposure judge (v4) is unchanged and remains the control arm; its

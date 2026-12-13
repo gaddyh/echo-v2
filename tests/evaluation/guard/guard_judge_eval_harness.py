@@ -137,6 +137,14 @@ def summarize(
                 item in null_corrections and item.actual_operational_deferral is None
                 for item in family_incorrect
             ),
+            "binary_correction_coverage": _rate(
+                sum(
+                    item.actual_correction_present
+                    and item.actual_correction_decision is not None
+                    for item in family_incorrect
+                ),
+                len(family_incorrect),
+            ),
             "binary_decision_denominator": len(family_binary),
             "binary_decision_accuracy": _rate(
                 sum(
@@ -340,6 +348,14 @@ def summarize(
             and item.actual_correction_decision is None
             and item.actual_operational_deferral is None
             for item in incorrect_verdicts
+        ),
+        "binary_correction_coverage": _rate(
+            sum(
+                item.actual_correction_present
+                and item.actual_correction_decision is not None
+                for item in incorrect_verdicts
+            ),
+            len(incorrect_verdicts),
         ),
         "binary_decision_denominator": len(binary_decision_cases),
         "binary_decision_accuracy": _rate(

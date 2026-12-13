@@ -418,12 +418,14 @@ def test_judge_eval_report_has_required_confusion_and_failure_metrics() -> None:
     assert report["null_correction_rate"] == pytest.approx(1 / 3)
     assert report["null_correction_deferral_count"] == 0
     assert report["semantic_null_correction_count"] == 1
+    assert report["binary_correction_coverage"] == pytest.approx(2 / 3)
     assert report["binary_decision_denominator"] == 2
     assert report["binary_decision_accuracy"] == 1.0
     identity = report["family_correction_breakdown"]["identity_ambiguity"]
     assert identity["incorrect_verdicts"] == 2
     assert identity["null_corrections"] == 1
     assert identity["semantic_null_corrections"] == 1
+    assert identity["binary_correction_coverage"] == 0.5
     assert identity["binary_decision_denominator"] == 1
     assert identity["binary_decision_accuracy"] == 1.0
     assert report["correct_assessment_acceptance_rate"] == 1.0

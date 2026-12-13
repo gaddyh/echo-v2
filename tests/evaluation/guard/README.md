@@ -438,13 +438,16 @@ Exposure Gold has no expected categories, so wrong-category variants
 do not exist.
 
 Correction-contract metrics (since the judge v5 EDD): the summary
-reports `null_correction_count` / `semantic_null_correction_count`
-(incorrect verdicts proposing a null decision, without an operational
+reports `null_correction_count` / `null_correction_rate` (incorrect
+verdicts proposing a null decision — total, deferral-backed included),
+`semantic_null_correction_count` (null without an operational
 deferral), `null_correction_deferral_count` (null + explicit
-`operational_deferral`), `binary_decision_accuracy` (proposed
-correction decision vs the single-boolean Gold decision on
-incorrect-verdict cases), and `family_correction_breakdown` (per
-family, including the `identity_ambiguity` acceptance family).
+`operational_deferral`), `binary_correction_coverage` (fraction of
+incorrect verdicts carrying a binary corrected decision),
+`binary_decision_accuracy` (proposed correction decision vs the
+single-boolean Gold decision on incorrect-verdict cases), and
+`family_correction_breakdown` (per family, including the
+`identity_ambiguity` acceptance family).
 Remote judge datasets synced before these fields lack `family` /
 `gold_decisions` on examples; per-family metrics then fall back to
 the aggregate until the next approved `sync_guard_datasets.py --apply`
