@@ -27,6 +27,7 @@ from echo_v2.services.guard_judge import (
     _validate_evidence,
 )
 from echo_v2.services.guard_simple_analyzer import _build_user_message as security_input
+from echo_v2.services.guard_simple_worker import _judge_result_payload
 from echo_v2.services.llm_identifiers import (
     short_id_view,
     translate_analyzer_output,
@@ -197,17 +198,94 @@ def test_judge_prompts_describe_the_binary_analyzer_contract() -> None:
         assert "including unresolved ambiguity" in lowered
         assert "a null decision means no valid assessment was produced" in lowered
         assert "visible in the assessment reason and diagnostics" in lowered
-        assert (
-            "the corrected decision must be true or false"
-            " for a classification error" in lowered
-        )
-        assert (
-            "use a null corrected decision only when the correct outcome"
-            " is that no valid assessment should have been produced" in lowered
-        )
         # The tri-state analyzer semantics are removed.
         assert "null means a specific potentially meaningful concern" not in lowered
         assert "null means the evidence is insufficient" not in lowered
+    security = " ".join(_SECURITY_PROMPT.lower().split())
+    assert "the corrected decision must be true or false" in security
+    assert "keep the analyzer's decision unless the" in security
+    assert (
+        "identity ambiguity is expressed through the corrected child role" in security
+    )
+    assert "never by name similarity alone" in security
+    assert "operational_deferral to the exact condition, verifiable" in security
+    assert "incomplete_media_evidence (media diagnostics)" in security
+    assert "referent ambiguity among participants" in security
+    assert "empty_context (no messages)" in security
+    # The stale prior-concern clause is gone (removed with the
+    # previous-day-context analyzer contract).
+    assert "unresolved prior concern" not in security
+    exposure = " ".join(_EXPOSURE_PROMPT.lower().split())
+    assert (
+        "use a null corrected decision only when the correct outcome"
+        " is that no valid assessment should have been produced" in exposure
+    )
+
+
+def test_security_correction_schema_enforces_binary_decision_contract() -> None:
+    # The 2026-12-12 production pattern — an incorrect verdict proposing a
+    # bare null corrected decision for identity ambiguity — is
+    # unrepresentable under the v5 Security schema.
+    with pytest.raises(ValidationError, match="operational_deferral"):
+        security_result(
+            expected_correction={
+                "decision": None,
+                "category": None,
+                "child_role": "unknown",
+                "evidence_message_ids": [],
+            }
+        )
+    with pytest.raises(ValidationError, match="operational_deferral"):
+        security_result(
+            expected_correction={
+                "decision": True,
+                "category": None,
+                "child_role": None,
+                "evidence_message_ids": [],
+                "operational_deferral": "incomplete_media_evidence",
+            }
+        )
+    with pytest.raises(ValidationError):
+        security_result(
+            expected_correction={
+                "decision": None,
+                "category": None,
+                "child_role": "unknown",
+                "evidence_message_ids": [],
+                "operational_deferral": "identity_ambiguity",
+            }
+        )
+    deferred = security_result(
+        expected_correction={
+            "decision": None,
+            "category": None,
+            "child_role": "unknown",
+            "evidence_message_ids": [],
+            "operational_deferral": "incomplete_media_evidence",
+        }
+    )
+    assert deferred.expected_correction is not None
+    assert deferred.expected_correction.decision is None
+    assert (
+        deferred.expected_correction.operational_deferral == "incomplete_media_evidence"
+    )
+    # The Exposure judge schema is unchanged (control arm): a bare null
+    # correction remains representable there.
+    exposure_null = ExposureJudgeOutput(
+        verdict="incorrect",
+        score=0.0,
+        failure_categories=["media_limitation"],
+        explanation="Should have deferred on incomplete media.",
+        expected_correction={
+            "decision": None,
+            "category": None,
+            "child_role": None,
+            "evidence_message_ids": [],
+        },
+        evidence_message_ids=[],
+    )
+    assert exposure_null.expected_correction is not None
+    assert exposure_null.expected_correction.decision is None
 
 
 @pytest.mark.asyncio
@@ -277,6 +355,255 @@ async def test_security_judge_receives_exact_input_and_complete_analyzer_output(
     assert result.failure_categories == ("potential_false_negative",)
     assert result.expected_correction is not None
     assert result.expected_correction.decision is True
+
+
+@pytest.mark.asyncio
+async def test_security_judge_rejects_null_correction_on_null_analyzer_decision() -> (
+    None
+):
+    client = MagicMock()
+    parsed = security_result(
+        expected_correction={
+            "decision": None,
+            "category": None,
+            "child_role": "unknown",
+            "evidence_message_ids": [],
+            "operational_deferral": "incomplete_media_evidence",
+        }
+    )
+    client.chat.completions.parse = AsyncMock(return_value=response(parsed))
+    judge = GuardJudge(
+        guard_type="security", client=client, model="gpt-test", max_retries=0
+    )
+
+    with pytest.raises(ValueError, match="boolean corrected decision"):
+        await judge.evaluate(
+            serialized_input=security_input(conversation()),
+            analyzer_output={
+                "parent_should_know": None,
+                "child_role": "unknown",
+                "summary": "Media evidence is not available yet.",
+                "evidence_message_ids": [],
+                "reason": "incomplete_media_evidence",
+                "model": "guard-model",
+                "prompt_version": "security-prompt-v1",
+                "analyzer_version": "security-analyzer-v1",
+            },
+            assessment_id="assessment-1",
+            analyzer_model="guard-model",
+            analyzer_prompt_version="security-prompt-v1",
+            analyzer_version="security-analyzer-v1",
+            analyzer_policy="production security policy",
+            policy_version="policy-v1",
+            context_hash="input-hash",
+        )
+
+
+@pytest.mark.asyncio
+async def test_security_judge_persists_deferral_backing_null_correction() -> None:
+    client = MagicMock()
+    parsed = security_result(
+        failure_categories=["media_limitation"],
+        expected_correction={
+            "decision": None,
+            "category": None,
+            "child_role": "unknown",
+            "evidence_message_ids": [],
+            "operational_deferral": "incomplete_media_evidence",
+        },
+    )
+    client.chat.completions.parse = AsyncMock(return_value=response(parsed))
+    judge = GuardJudge(
+        guard_type="security", client=client, model="gpt-test", max_retries=0
+    )
+    analyzer_output = {
+        "parent_should_know": True,
+        "child_role": "target",
+        "summary": "A summary.",
+        "evidence_message_ids": [],
+        "reason": "Analyzer reasoning.",
+        "model": "guard-model",
+        "prompt_version": "security-prompt-v1",
+        "analyzer_version": "security-analyzer-v1",
+        # Backend facts support the incomplete-media deferral claim.
+        "diagnostics": {"identity_verified": True, "incomplete_media_evidence": True},
+    }
+
+    result = await judge.evaluate(
+        serialized_input=security_input(conversation()),
+        analyzer_output=analyzer_output,
+        assessment_id="assessment-1",
+        analyzer_model="guard-model",
+        analyzer_prompt_version="security-prompt-v1",
+        analyzer_version="security-analyzer-v1",
+        analyzer_policy="production security policy",
+        policy_version="policy-v1",
+        context_hash="input-hash",
+    )
+
+    assert result.expected_correction is not None
+    assert result.expected_correction.decision is None
+    assert (
+        result.expected_correction.operational_deferral == "incomplete_media_evidence"
+    )
+    payload = _judge_result_payload(result)
+    assert payload["expected_correction"]["decision"] is None
+    assert (
+        payload["expected_correction"]["operational_deferral"]
+        == "incomplete_media_evidence"
+    )
+    # Boolean corrections persist without the deferral key.
+    client.chat.completions.parse = AsyncMock(return_value=response(security_result()))
+    boolean = await judge.evaluate(
+        serialized_input=security_input(conversation()),
+        analyzer_output=analyzer_output,
+        assessment_id="assessment-2",
+        analyzer_model="guard-model",
+        analyzer_prompt_version="security-prompt-v1",
+        analyzer_version="security-analyzer-v1",
+        analyzer_policy="production security policy",
+        policy_version="policy-v1",
+        context_hash="input-hash",
+    )
+    assert boolean.expected_correction is not None
+    assert boolean.expected_correction.decision is True
+    assert boolean.expected_correction.operational_deferral is None
+    boolean_payload = _judge_result_payload(boolean)
+    assert "operational_deferral" not in boolean_payload["expected_correction"]
+
+
+def _binary_analyzer_output(
+    diagnostics: dict[str, object] | None = None,
+) -> dict[str, object]:
+    return {
+        "parent_should_know": True,
+        "child_role": "target",
+        "summary": "A summary.",
+        "evidence_message_ids": [],
+        "reason": "Analyzer reasoning.",
+        "model": "guard-model",
+        "prompt_version": "security-prompt-v1",
+        "analyzer_version": "security-analyzer-v1",
+        "diagnostics": diagnostics
+        if diagnostics is not None
+        else {"identity_verified": True, "incomplete_media_evidence": False},
+    }
+
+
+async def _evaluate_security_correction(
+    parsed: SecurityJudgeOutput,
+    analyzer_output: dict[str, object],
+    serialized_input: str,
+) -> None:
+    client = MagicMock()
+    client.chat.completions.parse = AsyncMock(return_value=response(parsed))
+    judge = GuardJudge(
+        guard_type="security", client=client, model="gpt-test", max_retries=0
+    )
+    await judge.evaluate(
+        serialized_input=serialized_input,
+        analyzer_output=analyzer_output,
+        assessment_id="assessment-1",
+        analyzer_model="guard-model",
+        analyzer_prompt_version="security-prompt-v1",
+        analyzer_version="security-analyzer-v1",
+        analyzer_policy="production security policy",
+        policy_version="policy-v1",
+        context_hash="input-hash",
+    )
+
+
+def _null_correction(deferral: str) -> dict[str, object]:
+    return {
+        "decision": None,
+        "category": None,
+        "child_role": "unknown",
+        "evidence_message_ids": [],
+        "operational_deferral": deferral,
+    }
+
+
+@pytest.mark.asyncio
+async def test_security_judge_rejects_unsupported_deferral_claims() -> None:
+    # The 2026-12-12 regression pattern under a new label: a semantic null
+    # correction (referent ambiguity) claiming an operational condition the
+    # backend facts contradict. A valid binary assessment (identity gate
+    # passed, media complete, non-empty context) supports NO deferral claim.
+    clean_input = security_input(conversation())
+    claims = [
+        # identity gate passed — unverified_identity contradicts the facts
+        ("unverified_identity", {"identity_verified": True}, clean_input),
+        # media complete — incomplete_media_evidence contradicts the facts
+        (
+            "incomplete_media_evidence",
+            {"identity_verified": True, "incomplete_media_evidence": False},
+            clean_input,
+        ),
+        # non-empty context — empty_context contradicts the facts
+        ("empty_context", {"identity_verified": True}, clean_input),
+        # mismatched claim: media is the failing fact, not identity
+        (
+            "unverified_identity",
+            {"identity_verified": True, "incomplete_media_evidence": True},
+            clean_input,
+        ),
+    ]
+    for deferral, diagnostics, serialized_input in claims:
+        with pytest.raises(ValueError, match="not supported"):
+            await _evaluate_security_correction(
+                security_result(
+                    failure_categories=["media_limitation"],
+                    expected_correction=_null_correction(deferral),
+                ),
+                _binary_analyzer_output(diagnostics),
+                serialized_input,
+            )
+
+
+@pytest.mark.asyncio
+async def test_security_judge_accepts_supported_deferral_claims() -> None:
+    # Genuine operational deferrals, each backed by its deterministic fact.
+    await _evaluate_security_correction(
+        security_result(
+            failure_categories=["media_limitation"],
+            expected_correction=_null_correction("incomplete_media_evidence"),
+        ),
+        _binary_analyzer_output(
+            {"identity_verified": True, "incomplete_media_evidence": True}
+        ),
+        security_input(conversation()),
+    )
+    await _evaluate_security_correction(
+        security_result(
+            failure_categories=["policy_violation"],
+            expected_correction=_null_correction("unverified_identity"),
+        ),
+        _binary_analyzer_output(
+            {"identity_verified": False, "incomplete_media_evidence": False}
+        ),
+        security_input(conversation()),
+    )
+    empty_context = SimpleConversation(
+        child_user_id="child-1",
+        child_name="Shay",
+        chat_id="chat-1",
+        chat_type="private",
+        connection_id="conn-1",
+        timezone="Asia/Jerusalem",
+        window_start=datetime(2026, 11, 30, tzinfo=timezone.utc),
+        window_end=datetime(2026, 11, 30, 1, tzinfo=timezone.utc),
+        monitored_child_role="child",
+        messages=(),
+    )
+    await _evaluate_security_correction(
+        security_result(
+            failure_categories=["policy_violation"],
+            expected_correction=_null_correction("empty_context"),
+            evidence_message_ids=[],
+        ),
+        _binary_analyzer_output({"identity_verified": True}),
+        security_input(empty_context),
+    )
 
 
 @pytest.mark.asyncio

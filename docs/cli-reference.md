@@ -296,6 +296,22 @@ Re-runs the current WFM analyzer locally over stored production
 `DATABASE_URL`, `OPENAI_API_KEY`, `LLM_MODEL_NAME`, `WFM_PROMPT_VERSION`.
 
 ```bash
+.venv/bin/python scripts/replay_guard_null_corrections.py \
+    [--guard-type security] [--limit 100] [--since 2026-12-12] [--evaluations ID ...]
+```
+Read-only replay of historical judge null-correction evaluations using
+their original persisted snapshots (exact `serialized_input`,
+`analyzer_output`, `analyzer_policy`) under the currently deployed judge
+prompt. Reads the production DB in an explicit read-only transaction
+(RO-prod) + judge API calls (COST); never writes evaluations, review
+events, or notifications — originals are preserved untouched. Writes a
+decision-level report (no conversation text) under
+`tests/evaluation/results/null_correction_replay/` (MUT-local). Env:
+`DATABASE_URL`, `OPENAI_API_KEY`, `GUARD_JUDGE_EVAL_MODEL`,
+`GUARD_JUDGE_EVAL_REASONING_EFFORT`, `LANGSMITH_TRACING=false` (refuses
+to run with tracing enabled).
+
+```bash
 .venv/bin/python scripts/preview_ops_center.py
 ```
 Serves the real Ops Center admin routes on a throwaway Postgres

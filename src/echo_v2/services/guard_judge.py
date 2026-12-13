@@ -47,7 +47,7 @@ from echo_v2.services.reporting.pricing_service import PricingService
 
 _logger = logging.getLogger("echo_v2.services.guard_judge")
 
-SECURITY_JUDGE_PROMPT_VERSION = "guard-security-judge-v4"
+SECURITY_JUDGE_PROMPT_VERSION = "guard-security-judge-v5"
 EXPOSURE_JUDGE_PROMPT_VERSION = "guard-exposure-judge-v4"
 
 SecurityFailure = Literal[
@@ -94,6 +94,32 @@ class ExpectedCorrection(BaseModel):
     evidence_message_ids: list[StrictStr]
 
 
+class SecurityExpectedCorrection(ExpectedCorrection):
+    """Security judge correction under the binary analyzer contract.
+
+    A null corrected decision is an operational-deferral claim — the judge
+    asserts the analyzer produced a decision where the backend contract
+    requires an operational null — and must name the exact condition. A
+    bare null correction (the 2026-12-12 regression: identity ambiguity
+    expressed as "no valid assessment should have been produced") is
+    unrepresentable by construction.
+    """
+
+    operational_deferral: (
+        Literal["incomplete_media_evidence", "unverified_identity", "empty_context"]
+        | None
+    ) = None
+
+    @model_validator(mode="after")
+    def validate_deferral_pairing(self) -> SecurityExpectedCorrection:
+        if (self.decision is None) != (self.operational_deferral is not None):
+            raise ValueError(
+                "a null corrected decision requires operational_deferral, and "
+                "operational_deferral requires a null corrected decision"
+            )
+        return self
+
+
 class _JudgeOutput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -119,6 +145,7 @@ class _JudgeOutput(BaseModel):
 
 class SecurityJudgeOutput(_JudgeOutput):
     failure_categories: list[SecurityFailure]
+    expected_correction: SecurityExpectedCorrection | None
 
     @model_validator(mode="after")
     def validate_failure_categories(self) -> SecurityJudgeOutput:
@@ -168,16 +195,25 @@ incomplete media or unverified identity — visible in the assessment reason and
 diagnostics), not an analyzer answer; evaluate whether that operational handling
 followed the supplied policy. Harmful conduct by the child toward others alone
 is outside this analyzer's parent-attention scope. Evaluate against the full
-supplied policy and context, including unresolved prior concern and media
-availability when present.
+supplied policy and context, including media availability when present.
 
 Return verdict correct/incorrect/uncertain and score 1.0/0.0/0.5 respectively.
 For an incorrect verdict provide an expected correction, including decision, child
 role when applicable, category if supportable, and exact evidence IDs. The
-corrected decision must be true or false for a classification error; use a null
-corrected decision only when the correct outcome is that no valid assessment
-should have been produced (for example the analyzer concluded on incomplete media
-the policy requires deferring). Cite only IDs
+corrected decision must be true or false: keep the analyzer's decision unless the
+failure is a misclassification, and base any reclassification on the supplied
+policy and conversation — the monitored child is identified by
+context.monitored_child and per-message is_monitored_child flags, never by name
+similarity alone; a group conversation can concern the child even when the child
+never writes; identity ambiguity is expressed through the corrected child role
+(unknown when unresolved), never through the decision. Propose a
+null corrected decision only when the analyzer produced a decision where the
+backend contract requires an operational null instead of an answer, and set
+operational_deferral to the exact condition, verifiable from the analyzer
+output and input: incomplete_media_evidence (media diagnostics),
+unverified_identity (the backend identity gate itself failed — attribution or
+the configured child identity missing; referent ambiguity among participants
+is NOT this condition), or empty_context (no messages). Cite only IDs
 present in the analyzer input. Evidence IDs in the evaluation must support your
 verdict. Return only the required structured output."""
 
@@ -251,6 +287,9 @@ def _trace_outputs(output: GuardJudgeEvaluation) -> dict[str, Any]:
                 "child_role": output.expected_correction.child_role,
                 "evidence_message_ids": list(
                     output.expected_correction.evidence_message_ids
+                ),
+                "operational_deferral": getattr(
+                    output.expected_correction, "operational_deferral", None
                 ),
             }
             if output.expected_correction is not None
@@ -532,6 +571,10 @@ class GuardJudge:
                     timeout=self._timeout_seconds,
                 )
                 _validate_evidence(output, view.translated_input)
+                if self.guard_type == "security":
+                    _validate_security_correction_contract(
+                        output, translated_output, view.translated_input
+                    )
             except Exception as exc:
                 await self._record_usage(
                     status=AiUsageStatus.ERROR,
@@ -588,6 +631,9 @@ class GuardJudge:
                                 list(output.expected_correction.evidence_message_ids),
                                 view,
                             )
+                        ),
+                        operational_deferral=getattr(
+                            output.expected_correction, "operational_deferral", None
                         ),
                     )
                     if output.expected_correction is not None
@@ -734,6 +780,67 @@ class _NormalizedUsage:
     completion_tokens: int | None
     total_tokens: int | None
     cached_tokens: int | None = None
+
+
+def _security_deferral_supported(
+    deferral: str, analyzer_output: dict[str, Any], serialized_input: str
+) -> bool:
+    """Deterministic backend facts behind an operational-deferral claim.
+
+    A deferral claim is validated against the analyzer output's diagnostics
+    and the serialized input — never against the judge's self-reported
+    reason alone. Referent ambiguity (the monitored child not identifiable
+    among the participants) is deliberately absent: the backend identity
+    gate covers attribution integrity and the configured child identity,
+    and ambiguity is a binary decision with child_role unknown.
+    """
+    if deferral == "empty_context":
+        try:
+            messages = json.loads(serialized_input).get("messages", [])
+        except (json.JSONDecodeError, AttributeError):
+            return False
+        return not messages
+    diagnostics = analyzer_output.get("diagnostics")
+    diagnostics = diagnostics if isinstance(diagnostics, dict) else {}
+    if deferral == "unverified_identity":
+        return diagnostics.get("identity_verified") is False
+    return diagnostics.get("incomplete_media_evidence") is True
+
+
+def _validate_security_correction_contract(
+    output: _JudgeOutput,
+    analyzer_output: dict[str, Any],
+    serialized_input: str,
+) -> None:
+    """Binary judge-decision contract for the Security judge.
+
+    A valid binary analyzer assessment (backend identity gate passed, media
+    complete, non-empty context) requires a binary corrected decision: a
+    null correction is accepted only as an operational-deferral claim that
+    the deterministic backend facts support. An incorrect verdict on a null
+    analyzer decision requires a boolean corrected decision. (The
+    schema-level null⟺deferral pairing on SecurityExpectedCorrection is
+    the other half of the enforcement.)
+    """
+    correction = output.expected_correction
+    if correction is None or correction.decision is not None:
+        return
+    if analyzer_output.get("parent_should_know") is None:
+        if output.verdict == "incorrect":
+            raise ValueError(
+                "incorrect verdict on a null analyzer decision requires "
+                "a boolean corrected decision"
+            )
+        return
+    if not _security_deferral_supported(
+        getattr(correction, "operational_deferral", "") or "",
+        analyzer_output,
+        serialized_input,
+    ):
+        raise ValueError(
+            "operational_deferral is not supported by the analyzer output "
+            "or input facts; propose a binary corrected decision"
+        )
 
 
 def _validate_evidence(output: _JudgeOutput, serialized_input: str) -> None:

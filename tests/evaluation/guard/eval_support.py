@@ -589,6 +589,7 @@ def judge_example(guard_type: str, case: Any) -> schemas.Example:
             outputs={
                 "expected_verdict": case.expected_verdict,
                 "expected_failure_categories": list(case.expected_failure_categories),
+                "gold_decisions": list(case.gold_decisions),
             },
             metadata={
                 "schema_version": "guard-canonical-v1",
@@ -598,7 +599,7 @@ def judge_example(guard_type: str, case: Any) -> schemas.Example:
                 "checkpoint_id": case.checkpoint_id,
                 "variant": case.variant,
                 "variant_group": case.variant_group,
-                "family": "judge",
+                "family": case.family or "judge",
                 "split": "dev",
                 "source": f"generated from canonical {guard_type} gold",
                 "origin": case.origin,
@@ -649,6 +650,12 @@ def judge_case_from_example(example: schemas.Example) -> Any:
         expected_failure_categories=tuple(
             outputs.get("expected_failure_categories") or []
         ),
+        gold_decisions=tuple(
+            decision
+            for decision in (outputs.get("gold_decisions") or [])
+            if decision is None or isinstance(decision, bool)
+        ),
+        family=str(metadata.get("family", "")),
     )
 
 
@@ -791,6 +798,7 @@ def make_judge_target(judge: Any, *, policy_version: str) -> Any:
         return {
             "verdict": evaluation.verdict.value,
             "failure_categories": list(evaluation.failure_categories),
+            "expected_correction_present": evaluation.expected_correction is not None,
             "expected_correction_decision": (
                 evaluation.expected_correction.decision
                 if evaluation.expected_correction is not None
@@ -810,6 +818,17 @@ def make_judge_target(judge: Any, *, policy_version: str) -> Any:
                 list(evaluation.expected_correction.evidence_message_ids)
                 if evaluation.expected_correction is not None
                 else []
+            ),
+            # getattr: the operational-deferral field arrives with the
+            # judge v5 contract; v4 baselines run before it exists.
+            "expected_correction_operational_deferral": (
+                getattr(
+                    evaluation.expected_correction,
+                    "operational_deferral",
+                    None,
+                )
+                if evaluation.expected_correction is not None
+                else None
             ),
             "explanation": evaluation.explanation,
             "prompt_tokens": evaluation.prompt_tokens,

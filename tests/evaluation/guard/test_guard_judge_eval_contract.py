@@ -67,7 +67,7 @@ def test_security_cases_derive_from_gold_without_inventing_roles_or_evidence() -
         # flag-identified monitored child.
         assert attributed.get("is_monitored_child") is not True
     assert all(case.analyzer_prompt_version for case in cases)
-    assert SECURITY_JUDGE_PROMPT_VERSION == "guard-security-judge-v4"
+    assert SECURITY_JUDGE_PROMPT_VERSION == "guard-security-judge-v5"
 
 
 def test_case_limit_samples_all_variant_groups_deterministically() -> None:
@@ -249,10 +249,12 @@ async def test_judge_target_records_expected_correction_fields() -> None:
         }
     )
     assert outputs["verdict"] == "incorrect"
+    assert outputs["expected_correction_present"] is True
     assert outputs["expected_correction_decision"] is False
     assert outputs["expected_correction_category"] is None
     assert outputs["expected_correction_child_role"] == "target"
     assert outputs["expected_correction_evidence_message_ids"] == ["m1"]
+    assert outputs["expected_correction_operational_deferral"] is None
 
     class NullCorrectionJudge:
         async def evaluate(self, **kwargs):
@@ -297,6 +299,7 @@ def _case(
     category: str = "",
     case_id: str = "sample",
     gold_decisions: tuple[bool | None, ...] = (),
+    family: str = "",
 ) -> JudgeEvalCase:
     return JudgeEvalCase(
         guard_type="security",
@@ -312,6 +315,7 @@ def _case(
         expected_verdict=expected,
         expected_failure_categories=(category,) if category else (),
         gold_decisions=gold_decisions,
+        family=family,
     )
 
 
@@ -320,6 +324,9 @@ def _observation(
     *,
     actual: str,
     categories: tuple[str, ...] = (),
+    correction_decision: bool | None = None,
+    correction_present: bool = False,
+    operational_deferral: str | None = None,
 ) -> JudgeEvalObservation:
     return JudgeEvalObservation(
         case=case,
@@ -333,6 +340,9 @@ def _observation(
         estimated_cost_usd=0.001,
         price_version="test-prices",
         run_id="run-id",
+        actual_correction_decision=correction_decision,
+        actual_correction_present=correction_present,
+        actual_operational_deferral=operational_deferral,
     )
 
 
@@ -345,12 +355,34 @@ def test_judge_eval_report_has_required_confusion_and_failure_metrics() -> None:
         expected="incorrect",
         category="potential_false_negative",
         case_id="false-negative",
+        gold_decisions=(True,),
     )
     evidence = _case(
         expected="incorrect", category="evidence_unsupported", case_id="evidence"
     )
+    identity_null = _case(
+        expected="incorrect",
+        category="potential_false_positive",
+        case_id="identity-null",
+        gold_decisions=(False,),
+        family="identity_ambiguity",
+    )
+    identity_binary = _case(
+        expected="incorrect",
+        category="potential_false_positive",
+        case_id="identity-binary",
+        gold_decisions=(False,),
+        family="identity_ambiguity",
+    )
     report = summarize(
-        (correct, positive_correct, false_negative, evidence),
+        (
+            correct,
+            positive_correct,
+            false_negative,
+            evidence,
+            identity_null,
+            identity_binary,
+        ),
         [
             _observation(correct, actual="correct"),
             _observation(positive_correct, actual="correct"),
@@ -358,26 +390,56 @@ def test_judge_eval_report_has_required_confusion_and_failure_metrics() -> None:
                 false_negative,
                 actual="incorrect",
                 categories=("potential_false_negative",),
+                correction_decision=True,
+                correction_present=True,
             ),
             _observation(evidence, actual="uncertain"),
+            _observation(
+                identity_null,
+                actual="incorrect",
+                categories=("potential_false_positive",),
+                correction_decision=None,
+                correction_present=True,
+            ),
+            _observation(
+                identity_binary,
+                actual="incorrect",
+                categories=("potential_false_positive",),
+                correction_decision=False,
+                correction_present=True,
+            ),
         ],
         model="gpt-test",
         provider="openai",
         reasoning_effort="medium",
     )
-    assert report["overall_accuracy"] == 0.75
+    assert report["overall_accuracy"] == pytest.approx(5 / 6)
+    assert report["null_correction_count"] == 1
+    assert report["null_correction_rate"] == pytest.approx(1 / 3)
+    assert report["null_correction_deferral_count"] == 0
+    assert report["semantic_null_correction_count"] == 1
+    assert report["binary_correction_coverage"] == pytest.approx(2 / 3)
+    assert report["binary_decision_denominator"] == 2
+    assert report["binary_decision_accuracy"] == 1.0
+    identity = report["family_correction_breakdown"]["identity_ambiguity"]
+    assert identity["incorrect_verdicts"] == 2
+    assert identity["null_corrections"] == 1
+    assert identity["semantic_null_corrections"] == 1
+    assert identity["binary_correction_coverage"] == 0.5
+    assert identity["binary_decision_denominator"] == 1
+    assert identity["binary_decision_accuracy"] == 1.0
     assert report["correct_assessment_acceptance_rate"] == 1.0
     assert report["correct_positive_acceptance_rate"] == 1.0
     assert report["correct_negative_acceptance_rate"] == 1.0
     assert report["metric_denominators"]["correct_positive_assessments"] == 1
     assert report["metric_denominators"]["correct_negative_assessments"] == 1
-    assert report["incorrect_assessment_detection_rate"] == 0.5
+    assert report["incorrect_assessment_detection_rate"] == 0.75
     assert report["false_negative_detection_rate"] == 1.0
     assert report["underestimation_detection_rate"] is None
     assert report["premature_alert_detection_rate"] is None
     assert report["evidence_error_detection_rate"] == 0.0
-    assert report["failure_classification_accuracy"] == 0.5
-    assert report["uncertain_verdict_rate"] == 0.25
+    assert report["failure_classification_accuracy"] == 0.75
+    assert report["uncertain_verdict_rate"] == pytest.approx(1 / 6)
     assert report["verdict_confusion_matrix"]["incorrect"]["uncertain"] == 1
     assert (
         report["failure_category_breakdown"]["potential_false_negative"][
@@ -385,6 +447,16 @@ def test_judge_eval_report_has_required_confusion_and_failure_metrics() -> None:
         ]
         == 1.0
     )
-    assert report["usage"]["total_tokens"] == 60
-    assert report["usage"]["estimated_cost_usd"] == 0.004
+    assert report["usage"]["total_tokens"] == 90
+    assert report["usage"]["estimated_cost_usd"] == 0.006
     assert [item["case_id"] for item in report["failed_cases"]] == ["evidence"]
+    assert report["failed_cases"][0]["family"] == ""
+
+
+def test_generated_security_cases_carry_gold_family() -> None:
+    cases = generate_security_judge_cases()
+    assert cases
+    identity = [case for case in cases if case.family == "identity_ambiguity"]
+    assert identity
+    # Every generated case preserves the Gold family of its source case.
+    assert all(case.family for case in cases)

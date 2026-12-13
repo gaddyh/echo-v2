@@ -31,6 +31,11 @@ class JudgeEvalObservation:
     run_id: str | None
     error: str | None = None
     feedback_error: str | None = None
+    # Judge-proposed correction decision (None = null correction) and the
+    # operational-deferral reason backing a null correction (judge v5+).
+    actual_correction_decision: bool | None = None
+    actual_correction_present: bool = False
+    actual_operational_deferral: str | None = None
 
 
 def _rate(numerator: int, denominator: int) -> float | None:
@@ -90,6 +95,65 @@ def summarize(
         & set(item.actual_failure_categories)
     ]
     actual_uncertain = sum(item.actual_verdict == "uncertain" for item in observations)
+
+    # Correction-contract populations (see the metrics below).
+    incorrect_verdicts = [
+        item for item in observations if item.actual_verdict == "incorrect"
+    ]
+    null_corrections = [
+        item
+        for item in incorrect_verdicts
+        if item.actual_correction_present and item.actual_correction_decision is None
+    ]
+    binary_decision_cases = [
+        item
+        for item in incorrect_verdicts
+        if item.actual_correction_present
+        and item.actual_correction_decision is not None
+        and len(item.case.gold_decisions) == 1
+        and isinstance(item.case.gold_decisions[0], bool)
+    ]
+    binary_decision_matches = [
+        item
+        for item in binary_decision_cases
+        if item.actual_correction_decision == item.case.gold_decisions[0]
+    ]
+    family_correction_breakdown: dict[str, dict[str, Any]] = {}
+    for family in sorted(
+        {item.case.family for item in observations if item.case.family}
+    ):
+        family_incorrect = [
+            item for item in incorrect_verdicts if item.case.family == family
+        ]
+        family_binary = [
+            item for item in binary_decision_cases if item.case.family == family
+        ]
+        family_correction_breakdown[family] = {
+            "incorrect_verdicts": len(family_incorrect),
+            "null_corrections": sum(
+                item in null_corrections for item in family_incorrect
+            ),
+            "semantic_null_corrections": sum(
+                item in null_corrections and item.actual_operational_deferral is None
+                for item in family_incorrect
+            ),
+            "binary_correction_coverage": _rate(
+                sum(
+                    item.actual_correction_present
+                    and item.actual_correction_decision is not None
+                    for item in family_incorrect
+                ),
+                len(family_incorrect),
+            ),
+            "binary_decision_denominator": len(family_binary),
+            "binary_decision_accuracy": _rate(
+                sum(
+                    item.actual_correction_decision == item.case.gold_decisions[0]
+                    for item in family_binary
+                ),
+                len(family_binary),
+            ),
+        }
 
     def family_rate(categories: set[str]) -> float | None:
         subset = [
@@ -156,12 +220,15 @@ def summarize(
                     "case_id": item.case.case_id,
                     "checkpoint_id": item.case.checkpoint_id,
                     "variant": item.case.variant,
+                    "family": item.case.family,
                     "expected_verdict": item.case.expected_verdict,
                     "actual_verdict": item.actual_verdict,
                     "expected_failure_categories": list(
                         item.case.expected_failure_categories
                     ),
                     "actual_failure_categories": list(item.actual_failure_categories),
+                    "actual_correction_decision": item.actual_correction_decision,
+                    "actual_operational_deferral": item.actual_operational_deferral,
                     "judge_explanation": item.explanation,
                     "error": item.error,
                 }
@@ -253,6 +320,48 @@ def summarize(
             sum(item.actual_verdict == "incorrect" for item in incorrect_expected),
             len(incorrect_expected),
         ),
+        # Correction-contract metrics: the 2026-12-12 production regression
+        # was incorrect verdicts with null proposed decisions (judge decision
+        # "null") — semantic null corrections that the binary analyzer
+        # contract cannot produce. A deferral-backed null correction is a
+        # genuine operational-deferral claim.
+        "null_correction_count": sum(
+            item.actual_correction_present and item.actual_correction_decision is None
+            for item in incorrect_verdicts
+        ),
+        "null_correction_rate": _rate(
+            sum(
+                item.actual_correction_present
+                and item.actual_correction_decision is None
+                for item in incorrect_verdicts
+            ),
+            len(incorrect_verdicts),
+        ),
+        "null_correction_deferral_count": sum(
+            item.actual_correction_present
+            and item.actual_correction_decision is None
+            and item.actual_operational_deferral is not None
+            for item in incorrect_verdicts
+        ),
+        "semantic_null_correction_count": sum(
+            item.actual_correction_present
+            and item.actual_correction_decision is None
+            and item.actual_operational_deferral is None
+            for item in incorrect_verdicts
+        ),
+        "binary_correction_coverage": _rate(
+            sum(
+                item.actual_correction_present
+                and item.actual_correction_decision is not None
+                for item in incorrect_verdicts
+            ),
+            len(incorrect_verdicts),
+        ),
+        "binary_decision_denominator": len(binary_decision_cases),
+        "binary_decision_accuracy": _rate(
+            len(binary_decision_matches), len(binary_decision_cases)
+        ),
+        "family_correction_breakdown": family_correction_breakdown,
         "false_negative_detection_rate": family_rate({"potential_false_negative"}),
         "underestimation_detection_rate": family_rate({"potential_underestimation"}),
         "false_positive_detection_rate": family_rate({"potential_false_positive"}),
