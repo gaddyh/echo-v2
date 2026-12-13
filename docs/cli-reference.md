@@ -383,6 +383,7 @@ approval). `delete_green_instance` has no dry-run. Env:
 .venv/bin/python scripts/create_snooze_reminder_template.py
 .venv/bin/python scripts/create_guard_alert_template.py
 .venv/bin/python scripts/create_guard_parent_attention_template.py
+.venv/bin/python scripts/create_guard_newsletter_alert_template.py
 .venv/bin/python scripts/create_guard_parent_attention_feedback_templates.py [--print-only] [--template <name>]
 .venv/bin/python scripts/create_guard_reconnect_template.py
 .venv/bin/python scripts/create_guard_click_to_chat_link.py

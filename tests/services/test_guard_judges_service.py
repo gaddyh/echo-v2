@@ -99,6 +99,33 @@ def _service(rows: dict[str, list[dict[str, Any]]]) -> GuardJudgesService:
     )
 
 
+async def test_disagreement_query_classifies_newsletter_decisions() -> None:
+    """The disagreements query must read the newsletter decision from
+    guard_newsletter_assessments (parent_should_know), not fall through to
+    the Exposure columns — newsletter rows would otherwise render as
+    'uncertain'."""
+    rows: dict[str, list[dict[str, Any]]] = {}
+    service = _service(rows)
+    await service.snapshot(period="24h")
+    await service.agreement_matrix(period="24h")
+    factory = service._session_factory
+    assert isinstance(factory, _SessionFactory)
+    queries = factory.session.queries
+    disagreement_sql = [q for q in queries if "j.judge_result->>'verdict' IN" in q]
+    assert disagreement_sql, "disagreements query not issued"
+    sql = disagreement_sql[0]
+    # The newsletter decision branch exists and reads n.parent_should_know.
+    assert "WHEN j.guard_type = 'newsletter' THEN" in sql
+    assert "CASE n.parent_should_know WHEN true THEN 'yes'" in sql
+    # Exactly one newsletter join (no duplicated JOIN).
+    assert sql.count("LEFT JOIN guard_newsletter_assessments AS n") == 1
+    # The agreement-matrix population CTE also classifies newsletter rows.
+    matrix_sql = [q for q in queries if "GROUP BY latest.guard_type" in q]
+    assert matrix_sql
+    assert "WHEN j.guard_type = 'newsletter' THEN" in matrix_sql[0]
+    assert ":newsletter_since" in matrix_sql[0]
+
+
 async def test_snapshot_aggregates_verdicts_operations_and_budget_separately() -> None:
     service = _service(
         {

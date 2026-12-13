@@ -34,6 +34,7 @@ from echo_v2.evals.examples import (
     build_examples,
 )
 from echo_v2.services.guard_exposure_analyzer import ExposureAnalysisError
+from echo_v2.services.guard_newsletter_analyzer import NewsletterAnalysisError
 from echo_v2.services.guard_simple_analyzer import SimpleAnalysisError
 
 __all__ = [
@@ -52,6 +53,7 @@ __all__ = [
     "make_exposure_target",
     "make_judge_target",
     "make_matcher_target",
+    "make_newsletter_target",
     "make_security_target",
     "matcher_case_origin",
     "matcher_examples",
@@ -451,6 +453,27 @@ def legacy_user_message(conversation: SimpleConversation, guard_type: str) -> st
                 for message in conversation.messages
             ],
         }
+    elif guard_type == "newsletter":
+        payload = {
+            "monitored_child": {"user_id": conversation.child_user_id, "role": "child"},
+            "chat": {"type": conversation.chat_type, "id": conversation.chat_id},
+            "window": {
+                "timezone": conversation.timezone,
+                "start": conversation.window_start.isoformat(),
+                "end": conversation.window_end.isoformat(),
+                "truncated": conversation.truncated,
+                "omitted_message_count": conversation.omitted_message_count,
+            },
+            "messages": [
+                {
+                    "id": message.id,
+                    "sender": message.sender,
+                    "text": message.text,
+                    "enrichment_status": message.enrichment_status,
+                }
+                for message in conversation.messages
+            ],
+        }
     else:
         raise ValueError(f"unsupported Guard type: {guard_type}")
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -491,7 +514,11 @@ def override_payload_order(monkeypatch: Any, guard_type: str) -> str:
         module_name = (
             "echo_v2.services.guard_simple_analyzer"
             if guard_type == "security"
-            else "echo_v2.services.guard_exposure_analyzer"
+            else (
+                "echo_v2.services.guard_newsletter_analyzer"
+                if guard_type == "newsletter"
+                else "echo_v2.services.guard_exposure_analyzer"
+            )
         )
         module = import_module(module_name)
         monkeypatch.setattr(
@@ -633,11 +660,12 @@ def _analyzer_model(guard_type: str) -> str:
         or os.environ.get("LLM_MODEL_NAME")
         or "gpt-4.1"
     )
-    specific = (
-        "GUARD_SIMPLE_LLM_MODEL"
-        if guard_type == "security"
-        else "GUARD_EXPOSURE_LLM_MODEL"
-    )
+    if guard_type == "security":
+        specific = "GUARD_SIMPLE_LLM_MODEL"
+    elif guard_type == "newsletter":
+        specific = "GUARD_NEWSLETTER_LLM_MODEL"
+    else:
+        specific = "GUARD_EXPOSURE_LLM_MODEL"
     return os.environ.get(specific) or shared
 
 
@@ -706,7 +734,15 @@ def conversation_from_payload(payload: dict[str, Any]) -> SimpleConversation:
     (``child`` → configured child name + ``is_monitored_child``); other
     role labels pass through as the production fallback vocabulary.
     """
-    child_name = str(payload.get("child_name") or "Shay")
+    chat_type = str(payload.get("chat_type") or "group")
+    if chat_type == "channel":
+        # Production parity for channels: the monitored child's name is
+        # never serialized into a newsletter analyzer input — the
+        # pseudonymous sender vocabulary is used and context omits
+        # monitored_child entirely.
+        child_name = ""
+    else:
+        child_name = str(payload.get("child_name") or "Shay")
     raw_messages = [
         SimpleConversationMessage(
             id=str(message["id"]),
@@ -720,7 +756,7 @@ def conversation_from_payload(payload: dict[str, Any]) -> SimpleConversation:
         child_user_id=str(payload.get("child_user_id") or "gold-child"),
         child_name=child_name,
         chat_id=str(payload.get("chat_id") or "gold-chat"),
-        chat_type=str(payload.get("chat_type") or "group"),
+        chat_type=chat_type,
         connection_id=str(payload.get("connection_id") or "gold-connection"),
         timezone=str(payload.get("timezone") or "Asia/Jerusalem"),
         window_start=EVAL_CLOCK.replace(hour=0, minute=0, second=0, microsecond=0),
@@ -777,6 +813,34 @@ def make_exposure_target(analyzer: Any) -> Any:
         return {
             "significant_exposure": assessment.significant_exposure,
             "category": assessment.category.value if assessment.category else None,
+            "evidence_message_ids": list(assessment.evidence_message_ids),
+            "summary": assessment.summary,
+            "reason": assessment.reason,
+            "model": assessment.model,
+            "prompt_version": assessment.prompt_version,
+            "analyzer_version": assessment.analyzer_version,
+            "latency_ms": run.latency_ms,
+            "prompt_tokens": run.prompt_tokens,
+            "completion_tokens": run.completion_tokens,
+            "total_tokens": run.total_tokens,
+            "error": None,
+        }
+
+    return target
+
+
+def make_newsletter_target(analyzer: Any) -> Any:
+    """Target that invokes only the Newsletter analyzer."""
+
+    async def target(inputs: dict[str, Any]) -> dict[str, Any]:
+        conversation = conversation_from_payload(inputs["conversation"])
+        try:
+            run = await analyzer.analyze_with_raw(conversation)
+        except NewsletterAnalysisError as exc:
+            return {"error": str(exc)}
+        assessment = run.assessment
+        return {
+            "parent_should_know": assessment.parent_should_know,
             "evidence_message_ids": list(assessment.evidence_message_ids),
             "summary": assessment.summary,
             "reason": assessment.reason,

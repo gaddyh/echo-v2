@@ -12,14 +12,17 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from echo_v2.domain.guard_exposure import ExposureAssessment
 from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload
+from echo_v2.domain.guard_newsletter import NewsletterAssessment
 from echo_v2.domain.guard_simple import ChildRole, SafetyAssessment
 from echo_v2.persistence.guard_judge_evaluations import enqueue_guard_judge_job
 from echo_v2.persistence.guard_simple_repositories import (
     BatchCommitOutcome,
     GuardProcessingIntegrityError,
+    NewsletterCommitOutcome,
 )
 from echo_v2.persistence.orm import (
     GuardChatStateRow,
+    GuardNewsletterAssessmentRow,
     GuardSimpleAssessmentRow,
     MessageRow,
 )
@@ -569,6 +572,143 @@ class PostgresGuardSimpleAssessmentRepository:
                 await session.rollback()
                 raise
 
+    async def commit_newsletter_outcome(
+        self,
+        *,
+        child_user_id: str,
+        chat_id: str,
+        assessment: NewsletterAssessment,
+        processed_message_ids: list[str],
+        analyzed_at: datetime,
+        judge_job: GuardJudgeJobPayload | None = None,
+        parent_should_know: bool | None = None,
+    ) -> NewsletterCommitOutcome:
+        """Atomically persist one newsletter analysis-batch outcome.
+
+        Mirrors :meth:`commit_batch_outcome` for the newsletter arm with
+        the same invariants, reusing the shared checkpoint advancement and
+        judge-outbox enqueue: the assessment, its judge job and the
+        processing checkpoint persist in ONE transaction, so a failure
+        anywhere rolls back everything and the retry starts clean.
+        Retryable (media-deferral) batches insert neither a new row nor a
+        new judge job when an assessment with the same window ids and
+        content hash already exists.
+
+        Serialized by the per-(child, chat) advisory lock the worker holds
+        across analysis and persistence.
+        """
+        values = _newsletter_values(assessment)
+        async with self._session_factory() as session:
+            try:
+                state = (
+                    await session.execute(
+                        select(GuardChatStateRow)
+                        .where(
+                            GuardChatStateRow.child_user_id == child_user_id,
+                            GuardChatStateRow.chat_id == chat_id,
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if state is None:
+                    await session.rollback()
+                    return NewsletterCommitOutcome("missing", None, "missing", 0)
+                retry_at_value = assessment.diagnostics.get("next_media_retry_at")
+                if isinstance(retry_at_value, str):
+                    retry_at_value = datetime.fromisoformat(retry_at_value)
+                retry_at = retry_at_value
+                retryable = assessment.diagnostics.get(
+                    "retryable_media_evidence"
+                ) is True and isinstance(retry_at, datetime)
+                if retryable:
+                    assert retry_at is not None
+                    existing_id = await find_existing_newsletter_id(
+                        session,
+                        child_user_id=child_user_id,
+                        chat_id=chat_id,
+                        input_message_ids=list(assessment.input_message_ids),
+                        input_content_hash=assessment.input_content_hash,
+                    )
+                    if existing_id is not None:
+                        newsletter_id = existing_id
+                    else:
+                        newsletter_id = str(
+                            (
+                                await session.execute(
+                                    pg_insert(GuardNewsletterAssessmentRow)
+                                    .values(values)
+                                    .returning(GuardNewsletterAssessmentRow.id)
+                                )
+                            ).scalar_one()
+                        )
+                        if judge_job is not None:
+                            await self._enqueue_judge_job(
+                                session,
+                                child_user_id=child_user_id,
+                                assessment_id=newsletter_id,
+                                judge_job=judge_job,
+                            )
+                    await session.execute(
+                        update(GuardChatStateRow)
+                        .where(
+                            GuardChatStateRow.child_user_id == child_user_id,
+                            GuardChatStateRow.chat_id == chat_id,
+                        )
+                        .values(
+                            next_analysis_at=retry_at,
+                            next_analysis_reason="incomplete_media_evidence",
+                            last_parent_should_know=assessment.parent_should_know,
+                            last_analysis_at=analyzed_at,
+                            updated_at=analyzed_at,
+                        )
+                    )
+                    await session.commit()
+                    return NewsletterCommitOutcome(
+                        "deferred", newsletter_id, "skipped", 0
+                    )
+                newsletter_id = str(
+                    (
+                        await session.execute(
+                            pg_insert(GuardNewsletterAssessmentRow)
+                            .values(values)
+                            .returning(GuardNewsletterAssessmentRow.id)
+                        )
+                    ).scalar_one()
+                )
+                if judge_job is not None:
+                    await self._enqueue_judge_job(
+                        session,
+                        child_user_id=child_user_id,
+                        assessment_id=newsletter_id,
+                        judge_job=judge_job,
+                    )
+                checkpoint_status, remaining = await _advance_checkpoint_in_session(
+                    session,
+                    child_user_id=child_user_id,
+                    chat_id=chat_id,
+                    processed_message_ids=processed_message_ids,
+                    analyzed_at=analyzed_at,
+                    parent_should_know=parent_should_know,
+                )
+                await session.commit()
+                return NewsletterCommitOutcome(
+                    "committed", newsletter_id, checkpoint_status, remaining
+                )
+            except Exception:
+                await session.rollback()
+                raise
+
+    async def get_newsletter(self, assessment_id: str) -> NewsletterAssessment | None:
+        async with self._session_factory() as session:
+            row = (
+                await session.execute(
+                    select(GuardNewsletterAssessmentRow).where(
+                        GuardNewsletterAssessmentRow.id == assessment_id
+                    )
+                )
+            ).scalar_one_or_none()
+            return _to_newsletter_domain(row) if row is not None else None
+
 
 async def _advance_checkpoint_in_session(
     session: AsyncSession,
@@ -691,6 +831,37 @@ async def find_existing_simple_id(
     return str(row_id) if row_id is not None else None
 
 
+async def find_existing_newsletter_id(
+    session: AsyncSession,
+    *,
+    child_user_id: str,
+    chat_id: str,
+    input_message_ids: list[str],
+    input_content_hash: str | None,
+) -> str | None:
+    """The most recent Newsletter assessment of exactly this content, if any.
+
+    Same idempotent media-deferral semantics as
+    :func:`find_existing_simple_id`, for the newsletter arm.
+    """
+    if input_content_hash is None:
+        return None
+    row_id = (
+        await session.execute(
+            select(GuardNewsletterAssessmentRow.id)
+            .where(
+                GuardNewsletterAssessmentRow.child_user_id == child_user_id,
+                GuardNewsletterAssessmentRow.chat_id == chat_id,
+                GuardNewsletterAssessmentRow.input_message_ids == input_message_ids,
+                GuardNewsletterAssessmentRow.input_content_hash == input_content_hash,
+            )
+            .order_by(GuardNewsletterAssessmentRow.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    return str(row_id) if row_id is not None else None
+
+
 def _json_safe_diagnostics(value: Any) -> Any:
     if isinstance(value, datetime):
         return value.isoformat()
@@ -734,6 +905,66 @@ def _to_domain(row: GuardSimpleAssessmentRow) -> SafetyAssessment:
         last_evidence_at=row.last_evidence_at,
         resolved_at=row.resolved_at,
         resolved_by=row.resolved_by,
+    )
+
+
+def _newsletter_values(assessment: NewsletterAssessment) -> dict[str, Any]:
+    values: dict[str, Any] = {
+        "child_user_id": assessment.child_user_id,
+        "connection_id": assessment.connection_id,
+        "chat_id": assessment.chat_id,
+        "chat_type": assessment.chat_type,
+        "chat_name": assessment.chat_name,
+        "timezone": assessment.timezone,
+        "window_start": assessment.window_start,
+        "window_end": assessment.window_end,
+        "parent_should_know": assessment.parent_should_know,
+        "summary": assessment.summary,
+        "reason": assessment.reason,
+        "evidence_message_ids": list(assessment.evidence_message_ids),
+        "input_message_ids": list(assessment.input_message_ids),
+        "input_content_hash": assessment.input_content_hash,
+        "model": assessment.model,
+        "prompt_version": assessment.prompt_version,
+        "analyzer_version": assessment.analyzer_version,
+        "truncated": assessment.truncated,
+        "omitted_message_count": assessment.omitted_message_count,
+        "diagnostics": _json_safe_diagnostics(assessment.diagnostics),
+        "created_at": assessment.created_at or datetime.now(timezone.utc),
+        "first_detected_at": assessment.first_detected_at,
+        "last_evidence_at": assessment.last_evidence_at,
+    }
+    if assessment.id is not None:
+        values["id"] = assessment.id
+    return values
+
+
+def _to_newsletter_domain(row: GuardNewsletterAssessmentRow) -> NewsletterAssessment:
+    return NewsletterAssessment(
+        id=str(row.id),
+        child_user_id=str(row.child_user_id),
+        connection_id=str(row.connection_id),
+        chat_id=row.chat_id,
+        chat_type=row.chat_type,
+        chat_name=row.chat_name,
+        timezone=row.timezone,
+        window_start=row.window_start,
+        window_end=row.window_end,
+        parent_should_know=row.parent_should_know,
+        summary=row.summary,
+        reason=row.reason,
+        evidence_message_ids=tuple(row.evidence_message_ids),
+        input_message_ids=tuple(row.input_message_ids or ()),
+        input_content_hash=row.input_content_hash,
+        model=row.model,
+        prompt_version=row.prompt_version,
+        analyzer_version=row.analyzer_version,
+        truncated=row.truncated,
+        omitted_message_count=row.omitted_message_count,
+        diagnostics=row.diagnostics or {},
+        created_at=row.created_at,
+        first_detected_at=row.first_detected_at,
+        last_evidence_at=row.last_evidence_at,
     )
 
 

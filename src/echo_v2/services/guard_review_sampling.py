@@ -149,6 +149,7 @@ class GuardReviewSamplingService:
         policy: GuardReviewSamplingPolicy,
         security_retention_days: int,
         exposure_retention_days: int,
+        newsletter_retention_days: int | None = None,
         sweep_interval_seconds: float = 3600.0,
         batch_size: int = _SWEEP_BATCH_SIZE,
     ) -> None:
@@ -157,6 +158,13 @@ class GuardReviewSamplingService:
         self._retention_days = {
             "security": security_retention_days,
             "exposure": exposure_retention_days,
+            # The newsletter judge shares the judge-evaluation retention
+            # window by default (single GUARD_JUDGE_RETENTION_DAYS knob).
+            "newsletter": (
+                newsletter_retention_days
+                if newsletter_retention_days is not None
+                else exposure_retention_days
+            ),
         }
         self._sweep_interval_seconds = sweep_interval_seconds
         self._batch_size = batch_size
@@ -230,6 +238,8 @@ class GuardReviewSamplingService:
         params: dict[str, Any] = {
             "security_since": now - timedelta(days=self._retention_days["security"]),
             "exposure_since": now - timedelta(days=self._retention_days["exposure"]),
+            "newsletter_since": now
+            - timedelta(days=self._retention_days["newsletter"]),
             "binary_analyzer_version": _BINARY_ANALYZER_VERSION,
             "limit": limit,
         }

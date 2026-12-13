@@ -69,7 +69,11 @@ _SYNC_LAG_SECONDS = 600
 # NOT notifications. Provider acceptance is the scheduler-recorded
 # ``result.provider_message_id``; no device delivery or read receipts are
 # captured anywhere in Echo.
-_NOTIFICATION_KINDS = ("guard_parent_attention", "guard_exposure_alert")
+_NOTIFICATION_KINDS = (
+    "guard_parent_attention",
+    "guard_exposure_alert",
+    "guard_newsletter_alert",
+)
 _NOTIFICATION_KINDS_SQL = ", ".join(f"'{kind}'" for kind in _NOTIFICATION_KINDS)
 _NOTIFICATION_ACTION_FILTER_SQL = (
     "type IN ('send_bot_message', 'send_whatsapp_message') "
@@ -1775,6 +1779,38 @@ class OpsCenterService:
             """,
             {"since": since},
         )
+        newsletter = await self._one(
+            session,
+            """
+            SELECT count(*) AS committed,
+                   count(*) FILTER (WHERE parent_should_know IS TRUE)
+                       AS parent_should_know_true,
+                   count(*) FILTER (WHERE parent_should_know IS FALSE)
+                       AS parent_should_know_false,
+                   count(*) FILTER (WHERE parent_should_know IS NULL)
+                       AS parent_should_know_null,
+                   percentile_cont(0.5) WITHIN GROUP (ORDER BY
+                       EXTRACT(EPOCH FROM (created_at - window_end)))
+                       AS analysis_delay_p50_s,
+                   percentile_cont(0.95) WITHIN GROUP (ORDER BY
+                       EXTRACT(EPOCH FROM (created_at - window_end)))
+                       AS analysis_delay_p95_s
+              FROM guard_newsletter_assessments
+             WHERE created_at >= :since
+            """,
+            {"since": since},
+        )
+        newsletter_versions = await self._rows(
+            session,
+            """
+            SELECT model, prompt_version, analyzer_version, count(*) AS count
+              FROM guard_newsletter_assessments
+             WHERE created_at >= :since
+             GROUP BY model, prompt_version, analyzer_version
+             ORDER BY count DESC
+            """,
+            {"since": since},
+        )
         security_roles = await self._rows(
             session,
             """
@@ -1813,6 +1849,14 @@ class OpsCenterService:
                        WHEN false THEN 'false' ELSE 'null' END AS decision,
                    model, prompt_version, analyzer_version, count(*) AS count
               FROM guard_exposure_assessments
+             WHERE created_at >= :since
+             GROUP BY 1, 3, model, prompt_version, analyzer_version
+            UNION ALL
+            SELECT date_trunc('day', created_at) AS day, 'newsletter' AS analyzer,
+                   CASE parent_should_know WHEN true THEN 'true'
+                       WHEN false THEN 'false' ELSE 'null' END AS decision,
+                   model, prompt_version, analyzer_version, count(*) AS count
+              FROM guard_newsletter_assessments
              WHERE created_at >= :since
              GROUP BY 1, 3, model, prompt_version, analyzer_version
             UNION ALL
@@ -1865,7 +1909,8 @@ class OpsCenterService:
                        AS latency_p95_ms
               FROM ai_usage_events
              WHERE operation IN ('guard_security', 'guard_exposure',
-                                 'guard_incident_match', 'wfm_analyzer')
+                                 'guard_newsletter', 'guard_incident_match',
+                                 'wfm_analyzer')
                AND created_at >= :since
              GROUP BY operation, status
             """,
@@ -1886,7 +1931,9 @@ class OpsCenterService:
                    percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)
                        AS p95_latency_ms
               FROM ai_usage_events
-             WHERE operation IN ('guard_security', 'guard_exposure', 'wfm_analyzer')
+             WHERE operation IN (
+                   'guard_security', 'guard_exposure', 'guard_newsletter',
+                   'wfm_analyzer')
                AND created_at >= :since
              GROUP BY operation
             """,
@@ -1960,6 +2007,8 @@ class OpsCenterService:
             "security_versions": security_versions,
             "exposure": exposure,
             "exposure_categories": exposure_categories,
+            "newsletter": newsletter,
+            "newsletter_versions": newsletter_versions,
             "security_roles": security_roles,
             "exposure_versions": exposure_versions,
             "decision_trends": decision_trends,
@@ -2018,6 +2067,7 @@ class OpsCenterService:
 
         security_outcomes = await outcome_stats("guard_parent_attention")
         exposure_outcomes = await outcome_stats("guard_exposure_alert")
+        newsletter_outcomes = await outcome_stats("guard_newsletter_alert")
         scheduled_actions = await self._rows(
             session,
             """
@@ -2077,11 +2127,12 @@ class OpsCenterService:
         def _status_count(rows: list[dict[str, Any]], status: str) -> int:
             return sum(row["count"] for row in rows if row["status"] == status)
 
-        all_outcomes = security_outcomes + exposure_outcomes
+        all_outcomes = security_outcomes + exposure_outcomes + newsletter_outcomes
         return {
             "available": True,
             "security_outcomes": security_outcomes,
             "exposure_outcomes": exposure_outcomes,
+            "newsletter_outcomes": newsletter_outcomes,
             "scheduled_actions": scheduled_actions,
             "incidents": incidents,
             "incidents_by_type": incidents_by_type,
@@ -2095,8 +2146,9 @@ class OpsCenterService:
             },
             "notes": (
                 "Metrics count Guard parent notifications only — "
-                "scheduled_actions with kind guard_parent_attention or "
-                "guard_exposure_alert; feedback acknowledgments and other "
+                "scheduled_actions with kind guard_parent_attention, "
+                "guard_exposure_alert or guard_newsletter_alert; feedback "
+                "acknowledgments and other "
                 "bot sends are excluded here but still visible under "
                 "Scheduled send actions. 'sent' means the WhatsApp Business "
                 "API accepted the send (the scheduler records the provider "
@@ -2373,6 +2425,8 @@ class OpsCenterService:
                     SELECT (SELECT count(*) FROM guard_simple_assessments
                              WHERE created_at >= :since)
                          + (SELECT count(*) FROM guard_exposure_assessments
+                             WHERE created_at >= :since)
+                         + (SELECT count(*) FROM guard_newsletter_assessments
                              WHERE created_at >= :since)
                     """
                 ),
@@ -3013,6 +3067,7 @@ class OpsCenterService:
 
         security = await outcome_stats("guard_parent_attention")
         exposure = await outcome_stats("guard_exposure_alert")
+        newsletter = await outcome_stats("guard_newsletter_alert")
         incidents = await self._one(
             session,
             """
@@ -3026,6 +3081,7 @@ class OpsCenterService:
         return {
             "security_outcomes": security,
             "exposure_outcomes": exposure,
+            "newsletter_outcomes": newsletter,
             "incidents": incidents,
         }
 

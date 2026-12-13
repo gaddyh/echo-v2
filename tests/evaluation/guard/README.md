@@ -56,6 +56,16 @@ provenance, stable message IDs, chronological checkpoints, and
 optional Security and/or Exposure expectations per checkpoint. A case
 that is unlabeled for one analyzer is simply never scored for it.
 
+Newsletter cases (`family: newsletter_content`, `chat_type: "channel"`)
+carry `newsletter` checkpoint expectations (a single accepted binary
+decision plus optional required evidence — no child-role labels; a channel
+is one-way and no case may contain child-authored messages or a child
+name). The production Newsletter analyzer runs against them via
+`test_eval_newsletter_analyzer.py` (`eval_newsletter` marker); the
+newsletter judge cases (binary decision flips only — operational nulls are
+backend artifacts and are never judged) run via
+`test_eval_newsletter_judge.py` (`eval_newsletter_judge` marker).
+
 ### Natural-names input adaptation
 
 The canonical Gold stores the monitored child as the `child` sender
@@ -94,8 +104,10 @@ future model or prompt comparisons rather than re-deriving.
 |---|---|---|---|
 | `echo-guard-security` | one example per Security-labeled checkpoint | 75 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/fb698d7a-1164-4119-a6b5-f932818f6ea2) |
 | `echo-guard-exposure` | one example per Exposure-labeled checkpoint | 28 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/99852d76-ea46-4a01-bdce-874f5e94c8e2) |
+| `echo-guard-newsletter` | one example per Newsletter-labeled channel checkpoint | 25 | (created on the next approved sync) |
 | `echo-guard-security-judge` | generated judge cases (all variants) | 324 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/b4ea17d5-08ff-45e4-9545-e559cfcc20a7) |
 | `echo-guard-exposure-judge` | generated judge cases (all variants) | 120 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/275c9da9-7c6b-4966-b7bc-77b40c59619a) |
+| `echo-guard-newsletter-judge` | generated judge cases (binary variants) | 125 | (created on the next approved sync) |
 | `echo-guard-incident-matcher` | self-contained assessment+history examples | 17 | [dataset](https://smith.langchain.com/o/dd83c8de-79fa-5f7e-b2e4-09a25cc5d946/datasets/b2ee7f81-b784-4d29-9585-8c7e9404774d) |
 
 Example counts are the non-restricted (uploadable) projection of the
@@ -186,8 +198,10 @@ Independent suites:
 ```bash
 .venv/bin/python -m pytest tests/evaluation/guard/test_eval_security_analyzer.py -m eval_security -v -s
 .venv/bin/python -m pytest tests/evaluation/guard/test_eval_exposure_analyzer.py -m eval_exposure -v -s
+.venv/bin/python -m pytest tests/evaluation/guard/test_eval_newsletter_analyzer.py -m eval_newsletter -v -s
 .venv/bin/python -m pytest tests/evaluation/guard/test_eval_security_judge.py -m eval_security_judge -v -s
 .venv/bin/python -m pytest tests/evaluation/guard/test_eval_exposure_judge.py -m eval_exposure_judge -v -s
+.venv/bin/python -m pytest tests/evaluation/guard/test_eval_newsletter_judge.py -m eval_newsletter_judge -v -s
 .venv/bin/python -m pytest tests/evaluation/guard/test_eval_incident_matcher.py -m eval_incident_matcher -v -s
 .venv/bin/python -m pytest -m eval_guard -v -s          # everything
 ```
@@ -391,10 +405,12 @@ Standalone suites (per repetition, defaults, non-restricted local Gold):
 |---|---|
 | Security analyzer | 75 |
 | Exposure analyzer | 28 |
+| Newsletter analyzer | 25 |
 | Security judge | 324 |
 | Exposure judge | 120 |
+| Newsletter judge | 125 |
 | Incident matcher | 17 |
-| **Total (all five standalone)** | **564** |
+| **Total (all standalone)** | **714** |
 
 The umbrella `-m eval_guard` selection additionally runs the Incident
 Tracker integration evaluations (`test_incident_tracker_eval.py`,

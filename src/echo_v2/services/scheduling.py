@@ -323,6 +323,7 @@ class SchedulingService:
                 "guard_alert",
                 "guard_parent_attention",
                 "guard_exposure_alert",
+                "guard_newsletter_alert",
             }
             and self._guard_send_validator is not None
         ):
@@ -356,6 +357,7 @@ class SchedulingService:
             if fallback is not None and action.payload.get("kind") in {
                 "guard_parent_attention",
                 "guard_exposure_alert",
+                "guard_newsletter_alert",
             }:
                 # Feedback-enabled v2 alert with an embedded old-template
                 # fallback. Send v2 only while feedback handling (and its

@@ -147,7 +147,7 @@ def build_guard_operations_router(
             raise HTTPException(status_code=503, detail="Guard judges unavailable")
         if period not in GUARD_JUDGE_PERIODS:
             raise HTTPException(status_code=422, detail="invalid time range")
-        if guard_type not in (None, "security", "exposure"):
+        if guard_type not in (None, "security", "exposure", "newsletter"):
             raise HTTPException(status_code=422, detail="invalid guard type")
         if verdict not in (None, "incorrect", "uncertain"):
             raise HTTPException(status_code=422, detail="invalid judge verdict")
@@ -172,7 +172,7 @@ def build_guard_operations_router(
             raise HTTPException(status_code=503, detail="Guard judges unavailable")
         if period not in GUARD_JUDGE_PERIODS:
             raise HTTPException(status_code=422, detail="invalid time range")
-        if guard_type not in (None, "security", "exposure"):
+        if guard_type not in (None, "security", "exposure", "newsletter"):
             raise HTTPException(status_code=422, detail="invalid guard type")
         if verdict not in (None, "correct", "incorrect", "uncertain"):
             raise HTTPException(status_code=422, detail="invalid judge verdict")
@@ -204,7 +204,7 @@ def build_guard_operations_router(
             raise HTTPException(status_code=503, detail="Guard judges unavailable")
         if period not in GUARD_JUDGE_PERIODS:
             raise HTTPException(status_code=422, detail="invalid time range")
-        if guard_type not in (None, "security", "exposure"):
+        if guard_type not in (None, "security", "exposure", "newsletter"):
             raise HTTPException(status_code=422, detail="invalid guard type")
         if verdict not in (None, "correct", "incorrect", "uncertain"):
             raise HTTPException(status_code=422, detail="invalid judge verdict")
@@ -302,7 +302,7 @@ def build_guard_operations_router(
             "excluded",
         ):
             raise HTTPException(status_code=422, detail="invalid sample status")
-        if guard_type not in (None, "security", "exposure"):
+        if guard_type not in (None, "security", "exposure", "newsletter"):
             raise HTTPException(status_code=422, detail="invalid guard type")
         if (before_created_at is None) != (before_id is None):
             raise HTTPException(status_code=422, detail="invalid sample cursor")

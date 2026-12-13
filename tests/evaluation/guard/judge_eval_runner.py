@@ -22,6 +22,7 @@ from echo_v2.evals.evaluators import judge_evaluator
 from echo_v2.evals.experiment_metadata import collect_experiment_metadata
 from echo_v2.services.guard_judge import (
     EXPOSURE_JUDGE_PROMPT_VERSION,
+    NEWSLETTER_JUDGE_PROMPT_VERSION,
     SECURITY_JUDGE_PROMPT_VERSION,
 )
 from tests.evaluation.guard.eval_support import (
@@ -62,7 +63,11 @@ async def run_judge_evaluation(guard_type: str) -> None:
     policy_version = (
         SECURITY_JUDGE_PROMPT_VERSION
         if guard_type == "security"
-        else EXPOSURE_JUDGE_PROMPT_VERSION
+        else (
+            NEWSLETTER_JUDGE_PROMPT_VERSION
+            if guard_type == "newsletter"
+            else EXPOSURE_JUDGE_PROMPT_VERSION
+        )
     )
     payload_order = os.environ.get("GUARD_EVAL_INPUT_ORDER", "optimized")
     serializer_patch = override_judge_payload_order(payload_order)

@@ -16,6 +16,7 @@ from tests.evaluation.guard.eval_support import (
     make_exposure_target,
     make_judge_target,
     make_matcher_target,
+    make_newsletter_target,
     make_security_target,
 )
 
@@ -43,6 +44,15 @@ def _exposure_example() -> dict:
     from echo_v2.evals.examples import exposure_example
 
     return exposure_example(case, checkpoint).inputs
+
+
+def _newsletter_example() -> dict:
+    dataset = load_gold()
+    case = dataset.case("N04_memes_entertainment")
+    checkpoint = case.checkpoints[-1]
+    from echo_v2.evals.examples import newsletter_example
+
+    return newsletter_example(case, checkpoint).inputs
 
 
 class FakeAnalyzer:
@@ -101,6 +111,9 @@ async def test_security_target_never_invokes_other_components(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _forbid(monkeypatch, "echo_v2.services.guard_exposure_analyzer", "ExposureAnalyzer")
+    _forbid(
+        monkeypatch, "echo_v2.services.guard_newsletter_analyzer", "NewsletterAnalyzer"
+    )
     _forbid(monkeypatch, "echo_v2.services.guard_judge", "GuardJudge")
     _forbid(monkeypatch, "echo_v2.services.incident_matcher", "IncidentMatcher")
     analyzer = FakeAnalyzer(
@@ -143,6 +156,35 @@ async def test_exposure_target_never_invokes_other_components(
     )
     target = make_exposure_target(analyzer)
     outputs = await target(_exposure_example())
+    assert outputs["error"] is None
+    assert analyzer.calls == 1
+
+
+async def test_newsletter_target_never_invokes_other_components(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid(
+        monkeypatch, "echo_v2.services.guard_simple_analyzer", "SimpleSafetyAnalyzer"
+    )
+    _forbid(monkeypatch, "echo_v2.services.guard_exposure_analyzer", "ExposureAnalyzer")
+    _forbid(
+        monkeypatch, "echo_v2.services.guard_newsletter_analyzer", "NewsletterAnalyzer"
+    )
+    _forbid(monkeypatch, "echo_v2.services.guard_judge", "GuardJudge")
+    _forbid(monkeypatch, "echo_v2.services.incident_matcher", "IncidentMatcher")
+    analyzer = FakeAnalyzer(
+        {
+            "parent_should_know": False,
+            "evidence_message_ids": (),
+            "summary": "s",
+            "reason": "r",
+            "model": "m",
+            "prompt_version": "v",
+            "analyzer_version": "a",
+        }
+    )
+    target = make_newsletter_target(analyzer)
+    outputs = await target(_newsletter_example())
     assert outputs["error"] is None
     assert analyzer.calls == 1
 
@@ -199,8 +241,10 @@ def test_runner_files_carry_isolation_markers() -> None:
     expected = {
         "test_eval_security_analyzer.py": "eval_security",
         "test_eval_exposure_analyzer.py": "eval_exposure",
+        "test_eval_newsletter_analyzer.py": "eval_newsletter",
         "test_eval_security_judge.py": "eval_security_judge",
         "test_eval_exposure_judge.py": "eval_exposure_judge",
+        "test_eval_newsletter_judge.py": "eval_newsletter_judge",
         "test_eval_incident_matcher.py": "eval_incident_matcher",
     }
     from pathlib import Path

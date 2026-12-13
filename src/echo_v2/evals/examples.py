@@ -33,6 +33,8 @@ __all__ = [
     "DATASET_EXPOSURE",
     "DATASET_EXPOSURE_JUDGE",
     "DATASET_INCIDENT_MATCHER",
+    "DATASET_NEWSLETTER",
+    "DATASET_NEWSLETTER_JUDGE",
     "DATASET_SECURITY",
     "DATASET_SECURITY_JUDGE",
     "EVAL_CLOCK",
@@ -41,6 +43,7 @@ __all__ = [
     "conversation_payload",
     "example_content_hash",
     "exposure_example_key",
+    "newsletter_example_key",
     "restricted_case_ids",
     "security_example_key",
     "with_content_hash",
@@ -48,8 +51,10 @@ __all__ = [
 
 DATASET_SECURITY = "echo-guard-security"
 DATASET_EXPOSURE = "echo-guard-exposure"
+DATASET_NEWSLETTER = "echo-guard-newsletter"
 DATASET_SECURITY_JUDGE = "echo-guard-security-judge"
 DATASET_EXPOSURE_JUDGE = "echo-guard-exposure-judge"
+DATASET_NEWSLETTER_JUDGE = "echo-guard-newsletter-judge"
 DATASET_INCIDENT_MATCHER = "echo-guard-incident-matcher"
 
 # Fixed evaluation clock: keeps prompts byte-stable across runs (prompt
@@ -125,6 +130,10 @@ def security_example_key(case_id: str, checkpoint_id: str) -> str:
 
 def exposure_example_key(case_id: str, checkpoint_id: str) -> str:
     return f"exposure:{case_id}:{checkpoint_id}"
+
+
+def newsletter_example_key(case_id: str, checkpoint_id: str) -> str:
+    return f"newsletter:{case_id}:{checkpoint_id}"
 
 
 def conversation_payload(
@@ -241,6 +250,36 @@ def exposure_example(
     )
 
 
+def newsletter_example(
+    case: CanonicalCase, checkpoint: CanonicalCheckpoint
+) -> schemas.Example:
+    if checkpoint.newsletter is None:
+        raise ValueError(
+            f"{case.case_id}@{checkpoint.after_message_id}: no newsletter label"
+        )
+    example_key = newsletter_example_key(case.case_id, checkpoint.after_message_id)
+    newsletter = checkpoint.newsletter
+    return with_content_hash(
+        schemas.Example(
+            id=_stable_example_id(DATASET_NEWSLETTER, example_key),
+            inputs={
+                "conversation": conversation_payload(
+                    case, checkpoint_prefix(case, checkpoint.after_message_id)
+                )
+            },
+            outputs={
+                "expected_parent_should_know": list(
+                    newsletter.accepted_parent_should_know
+                ),
+                "required_evidence_message_ids": list(
+                    newsletter.required_evidence_message_ids
+                ),
+            },
+            metadata=_base_metadata(case, checkpoint, example_key),
+        )
+    )
+
+
 def restricted_case_ids(dataset: CanonicalGoldDataset) -> tuple[str, ...]:
     """Cases whose origin blocks automatic LangSmith upload."""
     return tuple(
@@ -303,7 +342,7 @@ def build_examples(
     ``"security"`` or ``"exposure"``. Cases without a label for that
     analyzer contribute no examples — unlabeled is never scored.
     """
-    if analyzer not in ("security", "exposure"):
+    if analyzer not in ("security", "exposure", "newsletter"):
         raise ValueError(f"unknown analyzer: {analyzer!r}")
     selector = ExampleFilter(
         case_ids=case_ids,
@@ -311,7 +350,12 @@ def build_examples(
         split=split,
         include_restricted=include_restricted,
     )
-    builder = security_example if analyzer == "security" else exposure_example
+    if analyzer == "security":
+        builder = security_example
+    elif analyzer == "newsletter":
+        builder = newsletter_example
+    else:
+        builder = exposure_example
     examples: list[schemas.Example] = []
     for case in dataset.cases:
         if not selector.matches(case):
@@ -320,6 +364,8 @@ def build_examples(
             if analyzer == "security" and checkpoint.security is not None:
                 examples.append(builder(case, checkpoint))
             if analyzer == "exposure" and checkpoint.exposure is not None:
+                examples.append(builder(case, checkpoint))
+            if analyzer == "newsletter" and checkpoint.newsletter is not None:
                 examples.append(builder(case, checkpoint))
     if not examples:
         raise ValueError(

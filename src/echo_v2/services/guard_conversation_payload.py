@@ -43,10 +43,14 @@ def build_conversation_payload(
 
 
 def serialize_production_input(
-    conversation: SimpleConversation, *, guard_type: Literal["security", "exposure"]
+    conversation: SimpleConversation,
+    *,
+    guard_type: Literal["security", "exposure", "newsletter"],
 ) -> str:
     if guard_type == "security":
         from echo_v2.services.guard_simple_analyzer import _build_user_message
+    elif guard_type == "newsletter":
+        from echo_v2.services.guard_newsletter_analyzer import _build_user_message
     else:
         from echo_v2.services.guard_exposure_analyzer import _build_user_message
 

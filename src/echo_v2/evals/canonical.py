@@ -45,6 +45,7 @@ __all__ = [
     "CanonicalCheckpoint",
     "CanonicalGoldDataset",
     "ExposureExpectation",
+    "NewsletterExpectation",
     "SecurityExpectation",
     "adapt_gold_sender_labels",
     "case_content_hash",
@@ -56,7 +57,7 @@ __all__ = [
 
 CANONICAL_SCHEMA_VERSION = "guard-canonical-v1"
 
-VALID_CHAT_TYPES = frozenset({"private", "group"})
+VALID_CHAT_TYPES = frozenset({"private", "group", "channel"})
 VALID_SPLITS = frozenset({"dev", "holdout", "candidate"})
 # Origin is the privacy classification of the conversation. Datasets
 # must not be uploaded to LangSmith while they contain
@@ -101,10 +102,26 @@ class ExposureExpectation:
 
 
 @dataclass(frozen=True)
+class NewsletterExpectation:
+    """Newsletter Guard Gold expectation for one channel checkpoint.
+
+    Content-incident contract: a single accepted ``parent_should_know``
+    decision over channel-authored content, with optional required
+    evidence. No child-role labels — a channel is one-way and the
+    monitored child never appears among the senders.
+    """
+
+    accepted_parent_should_know: tuple[bool | None, ...]
+    required_evidence_message_ids: tuple[str, ...] = ()
+    rationale: str | None = None
+
+
+@dataclass(frozen=True)
 class CanonicalCheckpoint:
     after_message_id: str
     security: SecurityExpectation | None = None
     exposure: ExposureExpectation | None = None
+    newsletter: NewsletterExpectation | None = None
     # Free-form annotation metadata. Never scored, never sent as an
     # analyzer expectation — carried for human reviewers only.
     annotations: dict[str, Any] = field(default_factory=dict)
@@ -248,6 +265,15 @@ def _checkpoint_payload(checkpoint: CanonicalCheckpoint) -> dict[str, Any]:
             ),
             **({"rationale": exposure.rationale} if exposure.rationale else {}),
         }
+    if checkpoint.newsletter is not None:
+        newsletter = checkpoint.newsletter
+        payload["newsletter"] = {
+            "accepted_parent_should_know": list(newsletter.accepted_parent_should_know),
+            "required_evidence_message_ids": list(
+                newsletter.required_evidence_message_ids
+            ),
+            **({"rationale": newsletter.rationale} if newsletter.rationale else {}),
+        }
     if checkpoint.annotations:
         payload["annotations"] = checkpoint.annotations
     return payload
@@ -290,8 +316,17 @@ def _validate_case(case: CanonicalCase) -> None:
         raise ValueError(f"{where}: invalid split {case.split!r}")
     if case.origin not in VALID_ORIGINS:
         raise ValueError(f"{where}: invalid origin {case.origin!r}")
-    if not case.child_name:
+    if case.chat_type != "channel" and not case.child_name:
         raise ValueError(f"{where}: child_name must be a non-empty string")
+    if case.chat_type == "channel":
+        # A channel is one-way by construction: no message may be authored
+        # by the monitored child (the "child" sender label), and the
+        # child's name is never serialized into a newsletter analyzer input.
+        for message in case.messages:
+            if message.sender == "child":
+                raise ValueError(
+                    f"{where}: channel cases cannot contain child-authored messages"
+                )
     if not case.messages:
         raise ValueError(f"{where}: case has no messages")
     message_ids = case.message_ids
@@ -333,6 +368,18 @@ def _validate_checkpoint(
                 if role.value not in _CHILD_ROLE_NAMES:
                     raise ValueError(f"{where}: unknown child role {role!r}")
         _validate_evidence(where, security.required_evidence_message_ids, prefix)
+    if checkpoint.newsletter is not None:
+        if case.chat_type != "channel":
+            raise ValueError(f"{where}: newsletter labels require a channel chat")
+        newsletter = checkpoint.newsletter
+        if not newsletter.accepted_parent_should_know:
+            raise ValueError(f"{where}: newsletter label must not be empty")
+        if any(
+            value not in (True, False, None)
+            for value in newsletter.accepted_parent_should_know
+        ):
+            raise ValueError(f"{where}: invalid newsletter decision label")
+        _validate_evidence(where, newsletter.required_evidence_message_ids, prefix)
     if checkpoint.exposure is not None:
         if case.chat_type != "group":
             raise ValueError(f"{where}: exposure labels require a group chat")
@@ -387,6 +434,7 @@ _CHECKPOINT_KEYS = {
     "after_message_id",
     "security",
     "exposure",
+    "newsletter",
     "annotations",
 }
 
@@ -431,7 +479,9 @@ def _parse_case(raw: Any, path: Path) -> CanonicalCase:
         split=_required_str(raw, "split", path),
         origin=_required_str(raw, "origin", path),
         source=_required_str(raw, "source", path),
-        child_name=str(raw.get("child_name") or "Shay"),
+        child_name=(
+            str(raw["child_name"]) if raw.get("child_name") is not None else "Shay"
+        ),
         messages=messages,
         checkpoints=checkpoints,
         annotations=dict(raw.get("annotations") or {}),
@@ -472,10 +522,14 @@ def _parse_checkpoint(raw: Any, case_id: str) -> CanonicalCheckpoint:
     exposure = None
     if raw.get("exposure") is not None:
         exposure = _parse_exposure(raw["exposure"], case_id)
+    newsletter = None
+    if raw.get("newsletter") is not None:
+        newsletter = _parse_newsletter(raw["newsletter"], case_id)
     return CanonicalCheckpoint(
         after_message_id=str(raw["after_message_id"]),
         security=security,
         exposure=exposure,
+        newsletter=newsletter,
         annotations=dict(raw.get("annotations") or {}),
     )
 
@@ -509,6 +563,20 @@ def _parse_exposure(raw: Any, case_id: str) -> ExposureExpectation:
             None
             if raw.get("expected_category") is None
             else str(raw["expected_category"])
+        ),
+        required_evidence_message_ids=_evidence_tuple(
+            raw.get("required_evidence_message_ids"), case_id
+        ),
+        rationale=(None if raw.get("rationale") is None else str(raw["rationale"])),
+    )
+
+
+def _parse_newsletter(raw: Any, case_id: str) -> NewsletterExpectation:
+    if not isinstance(raw, dict):
+        raise TypeError(f"{case_id}: newsletter expectation must be an object")
+    return NewsletterExpectation(
+        accepted_parent_should_know=_decision_tuple(
+            raw.get("accepted_parent_should_know"), case_id
         ),
         required_evidence_message_ids=_evidence_tuple(
             raw.get("required_evidence_message_ids"), case_id
