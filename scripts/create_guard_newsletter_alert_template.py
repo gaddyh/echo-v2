@@ -54,7 +54,13 @@ FEEDBACK_YES_BUTTON = "כן"
 FEEDBACK_NO_BUTTON = "לא"
 
 _HEADER = "עדכון על תוכן בערוץ"
-_BODY = "📺 בערוץ וואטסאפ ש{{1}} עוקב אחריו פורסם תוכן הדורש תשומת לב.\n\n{{2}}"
+# Meta rejects templates whose body ends with a variable (subcode
+# 2388299) — the plain fallback closes with the interaction-neutral
+# disclaimer; the v2 template closes with the feedback question.
+_BODY = (
+    "📺 בערוץ וואטסאפ ש{{1}} עוקב אחריו פורסם תוכן הדורש תשומת לב.\n\n{{2}}\n\n"
+    "אין אינדיקציה שהילד/ה נחשף לתוכן או פתח אותו."
+)
 _EXAMPLE = ["שי", "ערוץ הכדורגל: פורסם קישור לערוץ תוכן למבוגרים בלבד."]
 
 __all__ = [
