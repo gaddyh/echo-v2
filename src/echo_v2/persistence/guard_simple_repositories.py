@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from echo_v2.domain.guard import GuardChatState
 from echo_v2.domain.guard_exposure import ExposureAssessment
 from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload
+from echo_v2.domain.guard_newsletter import NewsletterAssessment
 from echo_v2.domain.guard_simple import SafetyAssessment
 from echo_v2.persistence.chat_repositories import InMemoryMessageRepository
 from echo_v2.persistence.guard_repositories import GuardChatStateRepository
@@ -40,6 +41,16 @@ class BatchCommitOutcome:
     remaining_pending: int
 
 
+@dataclass(frozen=True)
+class NewsletterCommitOutcome:
+    """The result of atomically persisting one newsletter batch outcome."""
+
+    status: str
+    newsletter_assessment_id: str | None
+    checkpoint_status: str
+    remaining_pending: int
+
+
 @runtime_checkable
 class GuardSimpleAssessmentCommitRepository(Protocol):
     async def commit_batch_outcome(
@@ -66,6 +77,26 @@ class GuardSimpleAssessmentCommitRepository(Protocol):
         nor a new judge job when an assessment with the same window ids and
         content hash already exists; a materially changed assessment gets a
         new immutable row and a fresh judgment.
+        """
+        ...
+
+    async def commit_newsletter_outcome(
+        self,
+        *,
+        child_user_id: str,
+        chat_id: str,
+        assessment: NewsletterAssessment,
+        processed_message_ids: list[str],
+        analyzed_at: datetime,
+        judge_job: GuardJudgeJobPayload | None = None,
+        parent_should_know: bool | None = None,
+    ) -> NewsletterCommitOutcome:
+        """Atomically persist one newsletter analysis-batch outcome.
+
+        Same invariants as ``commit_batch_outcome`` for the newsletter arm:
+        the assessment, its judge outbox job and the processing checkpoint
+        persist in one transaction; retryable (media-deferral) batches are
+        idempotent on unchanged window ids and content hash.
         """
         ...
 
@@ -314,6 +345,7 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
         self._judge_evaluations = judge_evaluations
         self._messages = messages
         self._exposure_assessments = exposure_assessments
+        self.newsletter_assessments: list[NewsletterAssessment] = []
 
     async def commit_batch_outcome(
         self,
@@ -445,6 +477,103 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
                 return row.id
         return None
 
+    async def commit_newsletter_outcome(
+        self,
+        *,
+        child_user_id: str,
+        chat_id: str,
+        assessment: NewsletterAssessment,
+        processed_message_ids: list[str],
+        analyzed_at: datetime,
+        judge_job: GuardJudgeJobPayload | None = None,
+        parent_should_know: bool | None = None,
+    ) -> NewsletterCommitOutcome:
+        state: GuardChatState | None = await self._state.get(child_user_id, chat_id)
+        if state is None:
+            return NewsletterCommitOutcome("missing", None, "missing", 0)
+        retry_at_value = assessment.diagnostics.get("next_media_retry_at")
+        if isinstance(retry_at_value, str):
+            retry_at_value = datetime.fromisoformat(retry_at_value)
+        retry_at = retry_at_value
+        retryable = assessment.diagnostics.get(
+            "retryable_media_evidence"
+        ) is True and isinstance(retry_at, datetime)
+        if retryable:
+            assert retry_at is not None
+            existing = self._existing_newsletter(child_user_id, chat_id, assessment)
+            if existing is not None:
+                return NewsletterCommitOutcome("deferred", existing, "skipped", 0)
+            newsletter_id = await self._save_newsletter(assessment)
+            deferred = await self._state.defer_analysis(
+                child_user_id,
+                chat_id,
+                state.activity_version,
+                retry_at=retry_at,
+                reason="incomplete_media_evidence",
+                analyzed_at=analyzed_at,
+            )
+            status = "deferred" if deferred else "stale"
+            return NewsletterCommitOutcome(status, newsletter_id, "skipped", 0)
+        before = list(self.newsletter_assessments)
+        try:
+            newsletter_id = await self._save_newsletter(assessment)
+            if judge_job is not None and self._judge_evaluations is not None:
+                await self._judge_evaluations.enqueue(
+                    child_user_id=child_user_id,
+                    assessment_id=newsletter_id,
+                    payload=judge_job,
+                )
+            checkpoint_status, remaining = await self.advance_processing_checkpoint(
+                child_user_id=child_user_id,
+                chat_id=chat_id,
+                processed_message_ids=processed_message_ids,
+                analyzed_at=analyzed_at,
+                parent_should_know=parent_should_know,
+            )
+        except Exception:
+            self.newsletter_assessments[:] = before
+            raise
+        return NewsletterCommitOutcome(
+            "committed", newsletter_id, checkpoint_status, remaining
+        )
+
+    async def get_newsletter(self, assessment_id: str) -> NewsletterAssessment | None:
+        return next(
+            (
+                assessment
+                for assessment in self.newsletter_assessments
+                if assessment.id == assessment_id
+            ),
+            None,
+        )
+
+    def _existing_newsletter(
+        self, child_user_id: str, chat_id: str, assessment: NewsletterAssessment
+    ) -> str | None:
+        for row in reversed(self.newsletter_assessments):
+            if (
+                row.child_user_id == child_user_id
+                and row.chat_id == chat_id
+                and row.input_message_ids == assessment.input_message_ids
+                and row.input_content_hash == assessment.input_content_hash
+                and row.id is not None
+            ):
+                return row.id
+        return None
+
+    async def _save_newsletter(self, assessment: NewsletterAssessment) -> str:
+        newsletter_id = (
+            assessment.id or f"guard-newsletter-{len(self.newsletter_assessments) + 1}"
+        )
+        self.newsletter_assessments.append(
+            replace(
+                assessment,
+                id=newsletter_id,
+                created_at=assessment.created_at or datetime.now(timezone.utc),
+            )
+        )
+        return newsletter_id
+
     async def advance_processing_checkpoint(
         self,
         *,
@@ -551,10 +680,12 @@ def _matches_decision(assessment: SafetyAssessment, decision: str | None) -> boo
 
 
 __all__ = [
+    "BatchCommitOutcome",
     "GuardJudgeJobEnqueuer",
     "GuardProcessingIntegrityError",
     "GuardSimpleAssessmentCommitRepository",
     "GuardSimpleAssessmentRepository",
     "InMemoryGuardSimpleAssessmentCommitRepository",
     "InMemoryGuardSimpleAssessmentRepository",
+    "NewsletterCommitOutcome",
 ]
