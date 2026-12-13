@@ -7,7 +7,6 @@ import json
 import logging
 import time
 from dataclasses import dataclass
-from itertools import pairwise
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -34,7 +33,7 @@ from echo_v2.services.llm_identifiers import (
     short_id_view,
     translate_analyzer_output,
 )
-from echo_v2.services.prompt_cache import CacheableContent, message_boundary_offsets
+from echo_v2.services.prompt_cache import EXPLICIT_CACHE_OPTIONS, breakpoint_text_block
 from echo_v2.services.reporting.ai_usage_recorder import (
     AiUsageRecorder,
     UsageContext,
@@ -327,81 +326,34 @@ def _serialize_judge_request(
     )
 
 
-def _judge_cacheable_content(request: str) -> CacheableContent:
-    """Adapt the judge request for shared prompt caching.
+def _judge_static_prefix_blocks(request: str) -> list[dict[str, Any]] | None:
+    """Split the judge request after the static analyzer policy (B1).
 
-    The judge's serialized request embeds the analyzer's serialized
-    input as a JSON string value under ``production_analyzer_input``.
-    The accumulating message array lives inside that embedded string,
-    not at the top level of the judge request.
+    The serialized request embeds the analyzer input as a JSON string
+    value under ``production_analyzer_input``. The static prefix — the
+    serialized analyzer policy, identical across every request for this
+    guard type — ends where the conversation-specific embedded input
+    begins. The returned two blocks concatenate byte-for-byte to
+    ``request``; the breakpoint on the first block ends the cache write
+    there, so the embedded conversation and analyzer output are never
+    cache-written.
 
-    This adapter computes the embedded input's message boundaries with
-    the shared utility and maps them into byte offsets of the judge
-    request. JSON string escaping is prefix-preserving (each character
-    maps to a fixed escape sequence), so each embedded boundary maps to
-    an exact request offset — never inside an escape sequence — and the
-    judges get incremental message-batch breakpoints like the analyzers.
-    Falls back to the original string when that is not possible.
+    The key marker can only match at the top level of the request:
+    inside the policy and embedded string values every quote is escaped,
+    so the byte sequence cannot occur within either. Returns None when
+    the marker is absent (callers fall back to a plain string, which in
+    explicit mode with zero breakpoints performs no caching).
     """
 
-    def _fallback() -> CacheableContent:
-        return CacheableContent(content=request, request_options={})
-
-    try:
-        payload = json.loads(request)
-        embedded = payload.get("production_analyzer_input")
-        if not isinstance(embedded, str) or not embedded:
-            return _fallback()
-
-        boundaries = message_boundary_offsets(embedded)
-        if boundaries is None:
-            return _fallback()
-
-        # Both markers can only match at the top level of the request:
-        # inside the embedded string every quote is escaped, so neither
-        # byte sequence can occur within it.
-        key_marker = '"production_analyzer_input":"'
-        key_pos = request.find(key_marker)
-        if key_pos < 0:
-            return _fallback()
-        embedded_start = key_pos + len(key_marker)
-
-        output_key_marker = ',"production_analyzer_output":'
-        output_pos = request.find(output_key_marker, key_pos)
-        if output_pos < 0:
-            return _fallback()
-
-        cut_points = {0, output_pos, len(request)}
-        for boundary in boundaries:
-            escaped_prefix = json.dumps(embedded[:boundary], ensure_ascii=False)
-            offset = embedded_start + len(escaped_prefix) - 2
-            if not 0 < offset < len(request):
-                return _fallback()
-            cut_points.add(offset)
-
-        ordered = sorted(cut_points)
-        blocks: list[dict[str, Any]] = []
-        for start, end in pairwise(ordered):
-            text = request[start:end]
-            if not text:
-                return _fallback()
-            blocks.append(
-                {
-                    "type": "text",
-                    "text": text,
-                    "prompt_cache_breakpoint": {"mode": "explicit"},
-                }
-            )
-
-        # Final byte-for-byte validation
-        if "".join(block["text"] for block in blocks) != request:
-            return _fallback()
-        return CacheableContent(
-            content=blocks,
-            request_options={"prompt_cache_options": {"mode": "explicit"}},
-        )
-    except (json.JSONDecodeError, TypeError, ValueError):
-        return _fallback()
+    marker = ',"production_analyzer_input":"'
+    marker_pos = request.find(marker)
+    if marker_pos < 0:
+        return None
+    split = marker_pos + len(marker)
+    return [
+        breakpoint_text_block(request[:split]),
+        {"type": "text", "text": request[split:]},
+    ]
 
 
 def _translated_request(
@@ -680,9 +632,11 @@ class GuardJudge:
         )
         if self._provider == "openai":
             if self._prompt_caching:
-                cached = _judge_cacheable_content(request)
-                user_content: str | list[dict[str, Any]] = cached.content
-                cache_options = cached.request_options
+                blocks = _judge_static_prefix_blocks(request)
+                user_content: str | list[dict[str, Any]] = (
+                    blocks if blocks is not None else request
+                )
+                cache_options = EXPLICIT_CACHE_OPTIONS
             else:
                 user_content = request
                 cache_options = {}

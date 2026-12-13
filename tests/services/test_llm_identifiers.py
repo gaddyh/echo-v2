@@ -9,7 +9,7 @@ import pytest
 from echo_v2.services.guard_judge import (
     GuardJudge,
     SecurityJudgeOutput,
-    _judge_cacheable_content,
+    _judge_static_prefix_blocks,
     _serialize_judge_request,
     _validate_evidence,
 )
@@ -242,16 +242,14 @@ def test_translated_request_keeps_prompt_cache_split_markers() -> None:
         analyzer_output=translated_output,
         analyzer_policy="policy",
     )
-    cached = _judge_cacheable_content(request)
+    blocks = _judge_static_prefix_blocks(request)
 
-    assert cached.request_options == {"prompt_cache_options": {"mode": "explicit"}}
-    texts = [block["text"] for block in cached.content]
-    # Policy + stable metadata prefix, the message array (boundary after
-    # the final message), the embedded window tail, then the analyzer
-    # output — incremental breakpoints inside the escaped input, not a
-    # single breakpoint after the whole analyzer input.
-    assert len(texts) == 4
-    assert '"production_analyzer_input":"' in texts[0]
+    assert blocks is not None
+    texts = [block["text"] for block in blocks]
+    # The static-prefix split: the breakpoint block ends exactly where the
+    # conversation-specific embedded input begins.
+    assert len(texts) == 2
+    assert texts[0].endswith(',"production_analyzer_input":"')
     # The embedded input is JSON-escaped inside the judge request; the
     # short IDs are present and the original UUIDs are absent.
     joined = "".join(texts)

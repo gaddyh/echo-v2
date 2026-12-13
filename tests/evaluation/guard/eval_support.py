@@ -58,6 +58,7 @@ __all__ = [
     "options_from_env",
     "override_judge_payload_order",
     "override_payload_order",
+    "prompt_caching_enabled",
     "remote_examples",
     "summary_metrics_for",
 ]
@@ -223,6 +224,22 @@ def build_openai_eval_client(*, api_key: str | None = None) -> Any:
     )
 
 
+def prompt_caching_enabled() -> bool:
+    """Resolve the production rollout flag for eval-run construction.
+
+    Reuses ``GUARD_PROMPT_CACHING_ENABLED`` (the existing production flag,
+    default off) so an eval arm exercises the exact production request
+    path: caching off (baseline) or the static-prefix cached path
+    (candidate).
+    """
+    return os.environ.get("GUARD_PROMPT_CACHING_ENABLED", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def build_judge(settings: JudgeSettings, *, recorder: Any = None) -> Any:
     """Construct the production GuardJudge with its provider client."""
     from echo_v2.services.guard_judge import GuardJudge
@@ -249,6 +266,7 @@ def build_judge(settings: JudgeSettings, *, recorder: Any = None) -> Any:
         recorder=recorder,
         max_retries=settings.max_retries,
         timeout_seconds=settings.timeout_seconds,
+        prompt_caching=settings.provider == "openai" and prompt_caching_enabled(),
     )
 
 

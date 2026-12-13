@@ -43,6 +43,7 @@ from tests.evaluation.guard.eval_support import (
     make_security_target,
     options_from_env,
     override_payload_order,
+    prompt_caching_enabled,
     summary_metrics_for,
     upload_results_for,
 )
@@ -74,7 +75,9 @@ async def test_security_analyzer_gold(monkeypatch: pytest.MonkeyPatch) -> None:
     examples = load_examples("security", options, client=client)
     model = _model()
     openai_client = build_openai_eval_client()
-    analyzer = SimpleSafetyAnalyzer(client=openai_client, model=model)
+    analyzer = SimpleSafetyAnalyzer(
+        client=openai_client, model=model, prompt_caching=prompt_caching_enabled()
+    )
     results = await aevaluate(
         make_security_target(analyzer),
         data=examples,

@@ -27,7 +27,7 @@ from echo_v2.services.guard_analyzer_budgets import (
     REASONING_MAX_COMPLETION_TOKENS,
 )
 from echo_v2.services.guard_conversation_payload import build_conversation_payload
-from echo_v2.services.prompt_cache import build_cacheable_content
+from echo_v2.services.prompt_cache import EXPLICIT_CACHE_OPTIONS, breakpoint_text_block
 
 if TYPE_CHECKING:
     from echo_v2.services.reporting.ai_usage_recorder import (
@@ -199,19 +199,25 @@ class SimpleSafetyAnalyzer:
             )
 
         serialized_input = _build_user_message(conversation)
+        # Static-prefix caching: one breakpoint at the end of the system
+        # prompt (cross-request stable, provider-probe verified ≥ the
+        # 1,024-token minimum). The user message stays a plain string after
+        # the last breakpoint, so conversation content is never
+        # cache-written.
         if self._prompt_caching:
-            cached = build_cacheable_content(serialized_input)
-            user_content: str | list[dict[str, Any]] = cached.content
-            cache_options = cached.request_options
+            system_content: str | list[dict[str, Any]] = [
+                breakpoint_text_block(_SYSTEM_PROMPT)
+            ]
+            cache_options = EXPLICIT_CACHE_OPTIONS
         else:
-            user_content = serialized_input
+            system_content = _SYSTEM_PROMPT
             cache_options = {}
 
         request_kwargs: dict[str, Any] = {
             "model": self._model,
             "messages": [
-                {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user", "content": user_content},
+                {"role": "system", "content": system_content},
+                {"role": "user", "content": serialized_input},
             ],
             "response_format": SimpleSafetyLLMOutput,
             **cache_options,

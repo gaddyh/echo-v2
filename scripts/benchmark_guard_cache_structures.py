@@ -42,10 +42,6 @@ from echo_v2.services.guard_exposure_analyzer import (
     EXPOSURE_GUARD_PROMPT_VERSION,
     ExposureAnalysisError,
     ExposureAnalyzer,
-    ExposureLLMOutput,
-)
-from echo_v2.services.guard_exposure_analyzer import (
-    _assessment_from_output as exposure_assessment_from_output,
 )
 from echo_v2.services.guard_judge import (
     _EXPOSURE_PROMPT as EXPOSURE_JUDGE_PROMPT,
@@ -57,7 +53,6 @@ from echo_v2.services.guard_judge import (
     GuardJudge,
     _serialize_judge_request,
     _translated_request,
-    _validate_evidence,
 )
 from echo_v2.services.guard_simple_analyzer import (
     _SYSTEM_PROMPT as SECURITY_POLICY,
@@ -67,21 +62,18 @@ from echo_v2.services.guard_simple_analyzer import (
     SIMPLE_GUARD_PROMPT_VERSION,
     SimpleAnalysisError,
     SimpleSafetyAnalyzer,
-    SimpleSafetyLLMOutput,
-)
-from echo_v2.services.guard_simple_analyzer import (
-    _assessment_from_output as security_assessment_from_output,
 )
 from echo_v2.services.guard_simple_worker import _assessment_output
 from echo_v2.services.reporting.pricing_service import PricingService
 
 MODEL = "gpt-6-luna"
 # A = production request path, caching off; P = production request path with
-# prompt_caching=True (the exact `build_cacheable_content` /
-# `_judge_cacheable_content` code that serves production traffic); B/C5/C10/
-# D/D10 = independently reconstructed cache structures (experimental arms —
-# never use them as evidence about production request building).
-VARIANTS = ("A", "P", "B", "C5", "C10", "D", "D10")
+# prompt_caching=True (the exact static-prefix code that serves production
+# traffic). The independently reconstructed cache structures B/C5/C10/D/D10
+# were removed with the dynamic breakpoint machinery (2026-12-13); their
+# recorded findings live in tests/evaluation/guard/BASELINE.md and
+# docs/operations/ai-costs.md.
+VARIANTS = ("A", "P")
 HISTORY_SIZES = (10, 20, 30, 50, 75, 100)
 _DEFAULT_OUTPUT = "/tmp/echo_guard_cache_structures.json"
 
@@ -312,17 +304,6 @@ async def _synthetic_stages(
     ]
 
 
-def _chunk_ranges(length: int, batch_size: int) -> list[tuple[int, int]]:
-    return [
-        (start, min(length, start + batch_size))
-        for start in range(0, length, batch_size)
-    ]
-
-
-def _batch_size(variant: str) -> int:
-    return 5 if variant == "C5" else 10 if variant in {"C10", "D10", "P"} else 1
-
-
 def _synthetic_judge_output(
     guard_type: str, conversation: SimpleConversation
 ) -> dict[str, Any]:
@@ -361,146 +342,13 @@ def _synthetic_judge_output(
     return _assessment_output(assessment, guard_type)
 
 
-def _sections(
-    conversation: SimpleConversation, guard_type: str
-) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
-    payload = json.loads(
-        serialize_production_input(conversation, guard_type=guard_type)
-    )
-    stable = {k: v for k, v in payload.items() if k not in {"messages", "window"}}
-    final: dict[str, Any] = {"window": payload["window"]}
-    return stable, list(payload["messages"]), final
-
-
-def _ranges_append(
-    ranges: list[tuple[int, int]], old_count: int, new_count: int, batch_size: int
-) -> list[tuple[int, int]]:
-    output = list(ranges)
-    cursor = old_count
-    while cursor < new_count:
-        end = min(new_count, cursor + batch_size)
-        output.append((cursor, end))
-        cursor = end
-    return output
-
-
-def _part_message(text: str, mark: bool) -> dict[str, Any]:
-    if not mark:
-        return {"role": "user", "content": text}
-    return {
-        "role": "user",
-        "content": [
-            {
-                "type": "text",
-                "text": text,
-                "prompt_cache_breakpoint": {"mode": "explicit"},
-            }
-        ],
-    }
-
-
-def _cache_messages(
-    conversation: SimpleConversation,
-    guard_type: str,
-    variant: str,
-    *,
-    ranges: list[tuple[int, int]],
-    previous_count: int = 0,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    stable, records, final = _sections(conversation, guard_type)
-    policy = SECURITY_POLICY if guard_type == "security" else EXPOSURE_POLICY
-    messages: list[dict[str, Any]] = [{"role": "system", "content": policy}]
-    messages.append(
-        _part_message(_json({"conversation_metadata": stable}), variant in {"D", "D10"})
-    )
-    previous_end = (
-        next((i for i, (_, end) in enumerate(ranges) if end == previous_count), None)
-        if previous_count
-        else None
-    )
-    current_end = len(ranges) - 1 if ranges else None
-    for i, (begin, end) in enumerate(ranges):
-        key = (
-            "conversation_message" if variant in {"B", "D"} else "conversation_messages"
-        )
-        value = records[begin] if key == "conversation_message" else records[begin:end]
-        mark = variant in {"D", "D10"} and i in {previous_end, current_end}
-        messages.append(_part_message(_json({key: value}), bool(mark)))
-    messages.append(_part_message(_json(final), False))
-    options = (
-        {"prompt_cache_options": {"mode": "explicit"}}
-        if variant in {"D", "D10"}
-        else {}
-    )
-    return messages, options
-
-
-def _judge_messages(
-    conversation: SimpleConversation,
-    guard_type: str,
-    variant: str,
-    analyzer_output: dict[str, Any],
-    *,
-    ranges: list[tuple[int, int]],
-    previous_count: int = 0,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    stable, records, final = _sections(conversation, guard_type)
-    policy = SECURITY_POLICY if guard_type == "security" else EXPOSURE_POLICY
-    system = (
-        SECURITY_JUDGE_PROMPT if guard_type == "security" else EXPOSURE_JUDGE_PROMPT
-    )
-    messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
-    messages.append(
-        _part_message(
-            _json(
-                {
-                    "production_analyzer_policy": policy,
-                    "production_analyzer_metadata": stable,
-                }
-            ),
-            variant in {"D", "D10"},
-        )
-    )
-    previous_end = (
-        next((i for i, (_, end) in enumerate(ranges) if end == previous_count), None)
-        if previous_count
-        else None
-    )
-    current_end = len(ranges) - 1 if ranges else None
-    for i, (begin, end) in enumerate(ranges):
-        key = (
-            "production_analyzer_message"
-            if variant in {"B", "D"}
-            else "production_analyzer_messages"
-        )
-        value = (
-            records[begin]
-            if key == "production_analyzer_message"
-            else records[begin:end]
-        )
-        mark = variant in {"D", "D10"} and i in {previous_end, current_end}
-        messages.append(_part_message(_json({key: value}), bool(mark)))
-    final_payload = dict(final)
-    final_payload["production_analyzer_output"] = analyzer_output
-    messages.append(_part_message(_json(final_payload), False))
-    options = (
-        {"prompt_cache_options": {"mode": "explicit"}}
-        if variant in {"D", "D10"}
-        else {}
-    )
-    return messages, options
-
-
 async def _analyzer_call(
     client: AsyncOpenAI,
     component: str,
     variant: str,
     conversation: SimpleConversation,
-    ranges: list[tuple[int, int]],
-    previous_count: int,
     exact: bool,
     pricing: PricingService,
-    routing_key: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     capture = _UsageCapture()
     if component == "security":
@@ -511,7 +359,6 @@ async def _analyzer_call(
             recorder=capture,
             prompt_caching=variant == "P",
         )
-        schema = SimpleSafetyLLMOutput
     else:
         analyzer = ExposureAnalyzer(
             client,
@@ -520,73 +367,32 @@ async def _analyzer_call(
             recorder=capture,
             prompt_caching=variant == "P",
         )
-        schema = ExposureLLMOutput
     started = time.perf_counter()
     response = None
     assessment = None
     usage = None
     error = None
     try:
-        if variant in {"A", "P"}:
-            run = await analyzer.analyze_with_raw(conversation)
-            assessment = run.assessment
-            saved = capture.payloads[-1] if capture.payloads else None
-            usage = SimpleNamespace(
-                prompt_tokens=saved.prompt_tokens if saved else None,
-                completion_tokens=saved.completion_tokens if saved else None,
-                total_tokens=saved.total_tokens if saved else None,
-                prompt_tokens_details=SimpleNamespace(
-                    cached_tokens=saved.cached_tokens if saved else None,
-                    cache_write_tokens=(
-                        saved.usage_details.get("cache_write_tokens") if saved else None
-                    ),
+        run = await analyzer.analyze_with_raw(conversation)
+        assessment = run.assessment
+        saved = capture.payloads[-1] if capture.payloads else None
+        usage = SimpleNamespace(
+            prompt_tokens=saved.prompt_tokens if saved else None,
+            completion_tokens=saved.completion_tokens if saved else None,
+            total_tokens=saved.total_tokens if saved else None,
+            prompt_tokens_details=SimpleNamespace(
+                cached_tokens=saved.cached_tokens if saved else None,
+                cache_write_tokens=(
+                    saved.usage_details.get("cache_write_tokens") if saved else None
                 ),
-                completion_tokens_details=None,
-            )
-            response = SimpleNamespace(
-                usage=usage,
-                choices=[SimpleNamespace(finish_reason="stop")],
-                service_tier=None,
-            )
-        else:
-            messages, options = _cache_messages(
-                conversation,
-                component,
-                variant,
-                ranges=ranges,
-                previous_count=previous_count,
-            )
-            schema = (
-                SimpleSafetyLLMOutput if component == "security" else ExposureLLMOutput
-            )
-            if routing_key is not None:
-                options["prompt_cache_key"] = routing_key
-            response = await client.chat.completions.parse(
-                model=MODEL,
-                messages=messages,
-                response_format=schema,
-                max_completion_tokens=REASONING_MAX_COMPLETION_TOKENS,
-                **options,
-            )
-            parsed = response.choices[0].message.parsed
-            if not isinstance(parsed, schema):
-                raise ValueError("structured analyzer output missing")
-            if component == "security":
-                assessment = security_assessment_from_output(
-                    parsed,
-                    conversation=conversation,
-                    model=MODEL,
-                    prompt_version=SIMPLE_GUARD_PROMPT_VERSION,
-                    analyzer_version=SIMPLE_GUARD_ANALYZER_VERSION,
-                )
-            else:
-                assessment = exposure_assessment_from_output(
-                    parsed,
-                    conversation=conversation,
-                    model=MODEL,
-                    prompt_version=EXPOSURE_GUARD_PROMPT_VERSION,
-                    analyzer_version=EXPOSURE_GUARD_ANALYZER_VERSION,
-                )
+            ),
+            completion_tokens_details=None,
+        )
+        response = SimpleNamespace(
+            usage=usage,
+            choices=[SimpleNamespace(finish_reason="stop")],
+            service_tier=None,
+        )
     except (
         OpenAIError,
         SimpleAnalysisError,
@@ -629,11 +435,8 @@ async def _judge_call(
     variant: str,
     conversation: SimpleConversation,
     analyzer_output: dict[str, Any],
-    ranges: list[tuple[int, int]],
-    previous_count: int,
     exact: bool,
     pricing: PricingService,
-    routing_key: str | None = None,
 ) -> dict[str, Any]:
     guard_type = component.removesuffix("_judge")
     judge = GuardJudge(
@@ -653,44 +456,18 @@ async def _judge_call(
     usage = None
     error = None
     try:
-        if variant in {"A", "P"}:
-            call_input, call_output = serialized, analyzer_output
-            if variant == "P":
-                # Exact production judge path: short-ID translation first,
-                # then the cached request built inside _call().
-                view, translated_output = _translated_request(
-                    serialized, analyzer_output
-                )
-                call_input, call_output = view.translated_input, translated_output
-            _, usage = await judge._call(call_input, call_output, policy)
-            response = SimpleNamespace(
-                usage=usage,
-                choices=[SimpleNamespace(finish_reason="stop")],
-                service_tier=None,
-            )
-        else:
-            messages, options = _judge_messages(
-                conversation,
-                guard_type,
-                variant,
-                analyzer_output,
-                ranges=ranges,
-                previous_count=previous_count,
-            )
-            if routing_key is not None:
-                options["prompt_cache_key"] = routing_key
-            response = await client.chat.completions.parse(
-                model=MODEL,
-                messages=messages,
-                response_format=judge._output_model,
-                max_completion_tokens=4096,
-                reasoning_effort="medium",
-                **options,
-            )
-            parsed = response.choices[0].message.parsed
-            if not isinstance(parsed, judge._output_model):
-                raise ValueError("structured judge output missing")
-            _validate_evidence(parsed, serialized)
+        call_input, call_output = serialized, analyzer_output
+        if variant == "P":
+            # Exact production judge path: short-ID translation first,
+            # then the cached request built inside _call().
+            view, translated_output = _translated_request(serialized, analyzer_output)
+            call_input, call_output = view.translated_input, translated_output
+        _, usage = await judge._call(call_input, call_output, policy)
+        response = SimpleNamespace(
+            usage=usage,
+            choices=[SimpleNamespace(finish_reason="stop")],
+            service_tier=None,
+        )
     except (
         OpenAIError,
         SimpleAnalysisError,
@@ -741,11 +518,7 @@ async def run_growth(
         stages = await _synthetic_stages(
             run_id=f"{runid}-{variant}-{component}", sizes=sizes
         )
-        ranges: list[tuple[int, int]] = []
-        previous_count = 0
         for conversation, size in zip(stages, sizes, strict=True):
-            batch_size = _batch_size(variant)
-            ranges = _ranges_append(ranges, previous_count, size, batch_size)
             async with semaphore:
                 if component.endswith("_judge"):
                     typ = component.removesuffix("_judge")
@@ -756,8 +529,6 @@ async def run_growth(
                         variant,
                         conversation,
                         output,
-                        ranges,
-                        previous_count,
                         False,
                         pricing,
                     )
@@ -769,8 +540,6 @@ async def run_growth(
                         variant,
                         conversation,
                         output,
-                        ranges,
-                        previous_count,
                         True,
                         pricing,
                     )
@@ -780,8 +549,6 @@ async def run_growth(
                         component,
                         variant,
                         conversation,
-                        ranges,
-                        previous_count,
                         False,
                         pricing,
                     )
@@ -792,14 +559,11 @@ async def run_growth(
                         component,
                         variant,
                         conversation,
-                        ranges,
-                        previous_count,
                         True,
                         pricing,
                     )
                 duplicate["repetition"] = repetition
                 rows.append(duplicate)
-            previous_count = size
 
     sequences = [
         sequence(component, variant, rep)
@@ -974,13 +738,9 @@ async def _run_call_for_variant(
     component: str,
     variant: str,
     conversation: SimpleConversation,
-    previous_count: int,
-    previous_ranges: list[tuple[int, int]],
     exact: bool,
     pricing: PricingService,
-    routing_key: str | None = None,
 ) -> dict[str, Any]:
-    ranges = previous_ranges
     if component.endswith("_judge"):
         guard = component.removesuffix("_judge")
         return await _judge_call(
@@ -989,11 +749,8 @@ async def _run_call_for_variant(
             variant,
             conversation,
             _synthetic_judge_output(guard, conversation),
-            ranges,
-            previous_count,
             exact,
             pricing,
-            routing_key,
         )
     return (
         await _analyzer_call(
@@ -1001,11 +758,8 @@ async def _run_call_for_variant(
             component,
             variant,
             conversation,
-            ranges,
-            previous_count,
             exact,
             pricing,
-            routing_key,
         )
     )[0]
 
@@ -1103,21 +857,10 @@ async def run_invalidators(
             changed = await _conversation_at(
                 builder, child=child, chat=chat, connection=conn, start=start, count=101
             )
-        batch_size = _batch_size(variant)
-        base_ranges = _chunk_ranges(len(base.messages), batch_size)
-        if len(changed.messages) == len(base.messages) + 1:
-            changed_ranges = _ranges_append(
-                base_ranges, len(base.messages), len(changed.messages), batch_size
-            )
-        elif len(changed.messages) == len(base.messages):
-            changed_ranges = base_ranges
-        else:
-            changed_ranges = _chunk_ranges(len(changed.messages), batch_size)
-        previous_count = len(base.messages)
-        for phase, conversation, ranges, previous in (
-            ("before", base, base_ranges, 0),
-            ("invalidated", changed, changed_ranges, previous_count),
-            ("exact_repeat", changed, changed_ranges, previous_count),
+        for phase, conversation in (
+            ("before", base),
+            ("invalidated", changed),
+            ("exact_repeat", changed),
         ):
             async with semaphore:
                 row = await _run_call_for_variant(
@@ -1125,8 +868,6 @@ async def run_invalidators(
                     component,
                     variant,
                     conversation,
-                    previous,
-                    ranges,
                     phase == "exact_repeat",
                     pricing,
                 )
@@ -1554,101 +1295,6 @@ async def run_structure_analysis() -> dict[str, Any]:
     }
 
 
-async def run_routing(
-    args: argparse.Namespace, client: AsyncOpenAI, pricing: PricingService, variant: str
-) -> dict[str, Any]:
-    rows = []
-    semaphore = asyncio.Semaphore(args.concurrency)
-    policies = ("default", "stable_key", "rotating_key")
-
-    async def sequence(component: str, policy: str, repetition: int) -> None:
-        runid = uuid4().hex[:10]
-        builder, _, child, chat, connection, start = await _build_synthetic_run(
-            runid, count=20
-        )
-        before = await _conversation_at(
-            builder,
-            child=child,
-            chat=chat,
-            connection=connection,
-            start=start,
-            count=10,
-        )
-        appended = await _conversation_at(
-            builder,
-            child=child,
-            chat=chat,
-            connection=connection,
-            start=start,
-            count=20,
-        )
-        ranges = _ranges_append([], 0, 20, _batch_size(variant))
-        stable_key = f"synthetic-cache-route-{runid}"
-        first_key = (
-            None
-            if policy == "default"
-            else stable_key
-            if policy == "stable_key"
-            else f"{stable_key}-first"
-        )
-        next_key = (
-            None
-            if policy == "default"
-            else stable_key
-            if policy == "stable_key"
-            else f"{stable_key}-next"
-        )
-        specs = (
-            (
-                "base",
-                before,
-                0,
-                _ranges_append([], 0, 10, _batch_size(variant)),
-                first_key,
-            ),
-            ("appended", appended, 10, ranges, next_key),
-            ("exact_repeat", appended, 10, ranges, next_key),
-        )
-        for phase, conversation, previous_count, prompt_ranges, route_key in specs:
-            async with semaphore:
-                row = await _run_call_for_variant(
-                    client,
-                    component,
-                    variant,
-                    conversation,
-                    previous_count,
-                    prompt_ranges,
-                    phase == "exact_repeat",
-                    pricing,
-                    routing_key=route_key,
-                )
-            row.update(
-                {"repetition": repetition, "routing_policy": policy, "phase": phase}
-            )
-            rows.append(row)
-
-    await asyncio.gather(
-        *(
-            sequence(component, policy, repetition)
-            for component in (
-                "security",
-                "exposure",
-                "security_judge",
-                "exposure_judge",
-            )
-            for policy in policies
-            for repetition in range(1, args.repetitions + 1)
-        )
-    )
-    return {
-        "mode": "routing",
-        "candidate": variant,
-        "model": MODEL,
-        "repetitions": args.repetitions,
-        "rows": rows,
-    }
-
-
 async def run_delays(
     args: argparse.Namespace, client: AsyncOpenAI, pricing: PricingService, variant: str
 ) -> dict[str, Any]:
@@ -1667,17 +1313,9 @@ async def run_delays(
         appended = await _conversation_at(
             builder, child=child, chat=chat, connection=conn, start=start, count=11
         )
-        ranges = _chunk_ranges(11, _batch_size(variant))
         async with semaphore:
             r0 = await _run_call_for_variant(
-                client,
-                component,
-                variant,
-                before,
-                0,
-                _chunk_ranges(10, _batch_size(variant)),
-                False,
-                pricing,
+                client, component, variant, before, False, pricing
             )
         r0.update({"repetition": rep, "delay_seconds": delay, "phase": "before_sleep"})
         rows.append(r0)
@@ -1686,10 +1324,10 @@ async def run_delays(
         observed_delay = time.perf_counter() - sleep_started
         async with semaphore:
             r1 = await _run_call_for_variant(
-                client, component, variant, appended, 10, ranges, False, pricing
+                client, component, variant, appended, False, pricing
             )
             r2 = await _run_call_for_variant(
-                client, component, variant, appended, 10, ranges, True, pricing
+                client, component, variant, appended, True, pricing
             )
         r1.update(
             {
@@ -1735,7 +1373,6 @@ def _summarize_growth_file(path: Path) -> dict[str, Any]:
         "component",
         "variant",
         "scenario",
-        "routing_policy",
         "delay_seconds",
         "history_messages",
         "phase",
@@ -1952,13 +1589,11 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--mode",
-        choices=("growth", "invalidators", "delays", "routing", "structure", "summary"),
+        choices=("growth", "invalidators", "delays", "structure", "summary"),
         required=True,
     )
     parser.add_argument("--input", default=None)
-    parser.add_argument(
-        "--candidate", choices=("A", "P", "B", "C5", "C10", "D", "D10"), default="D"
-    )
+    parser.add_argument("--candidate", choices=("A", "P"), default="P")
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--variants", default=",".join(VARIANTS))
@@ -2009,8 +1644,6 @@ def main() -> None:
                 result = _summarize_growth(await run_growth(args, client, pricing))
             elif args.mode == "invalidators":
                 result = await run_invalidators(args, client, pricing, args.candidate)
-            elif args.mode == "routing":
-                result = await run_routing(args, client, pricing, args.candidate)
             else:
                 result = await run_delays(args, client, pricing, args.candidate)
         finally:

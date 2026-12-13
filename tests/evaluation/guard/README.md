@@ -279,22 +279,26 @@ expectation is identical in both Gold files (the unchanged
 strict-label comparison population); `--compare-results` produces
 per-checkpoint decision transitions between two dump sets.
 
-Run the incremental cache benchmark (synthetic conversation bodies, production
-serializers and model settings; no LangSmith traces or uploads):
+Run the production-path cache benchmark (synthetic conversation bodies,
+production serializers and model settings; no LangSmith traces or
+uploads):
 
 ```bash
 set -a && . ./.env && set +a
 GUARD_SIMPLE_LLM_MODEL=gpt-6-luna GUARD_EXPOSURE_LLM_MODEL=gpt-6-luna \
 GUARD_JUDGE_PROVIDER=openai GUARD_JUDGE_EVAL_MODEL=gpt-6-luna \
 GUARD_JUDGE_EVAL_REASONING_EFFORT=medium LANGSMITH_TRACING=false \
-  .venv/bin/python scripts/benchmark_guard_prompt_cache.py
+  .venv/bin/python scripts/benchmark_guard_cache_structures.py --mode growth
 ```
 
-The benchmark reports provider cache reads/writes by short/medium/long
-incremental steps, cold probes versus follow-ups, list-price savings estimates,
-median/P95 latency, and structural prefix/isolation checks. Cache reads are
-provider-reported prefix tokens; exact GPT-6 Luna tokenizer counts are not
-available offline.
+The benchmark reports provider cache reads/writes by incremental steps,
+cold probes versus follow-ups, list-price savings estimates, median/P95
+latency, and structural prefix/isolation checks. Variant `P` runs the
+exact production request path with prompt caching on; `A` with caching
+off. Cache reads are provider-reported prefix tokens; exact GPT-6 Luna
+tokenizer counts are not available offline. (The earlier
+`benchmark_guard_prompt_cache.py` legacy-vs-optimized benchmark was
+removed 2026-12-13; its findings are recorded in `BASELINE.md`.)
 
 Models keep the production variables: `GUARD_SIMPLE_LLM_MODEL`,
 `GUARD_EXPOSURE_LLM_MODEL`, `GUARD_LLM_MODEL_NAME`, `LLM_MODEL_NAME`;
