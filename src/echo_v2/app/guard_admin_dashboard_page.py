@@ -302,7 +302,7 @@ async function loadJudgeAgreement(){
 }
 function renderJudgeAgreement(data){
   const selected=$('judge-guard-filter').value;
-  const guards=['security','exposure'].filter(name=>!selected||name===selected);
+  const guards=['security','exposure','newsletter'].filter(name=>!selected||name===selected);
   const decisions=['true','false'];
   $('judge-agreement').innerHTML=`<div class="agreement-matrices">${guards.map(guard=>{
     const matrix=data.matrices?.[guard]||{total:0,population:0,cells:[]};
