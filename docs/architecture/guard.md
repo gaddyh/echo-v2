@@ -264,9 +264,12 @@ through the shared Incident Tracker as `alert_type='newsletter'` (same
 NEW/SAME/ESCALATION, 24 h auto-close, recurrence linking; matching key
 (child, channel, alert_type)). Newsletter notifications are
 **interaction-neutral by construction**: the fixed 360dialog template copy
-(`guard_newsletter_alert_he`) never claims the child read, opened, or
-interacted with the content, and the analyzer prompt contractually forbids
-interaction claims in the summary. The tracker is REQUIRED when the
+(`guard_newsletter_alert_he`, plus the feedback-enabled
+`guard_newsletter_alert_he_v2` with כן/לא quick replies under the existing
+v2 feedback-template convention — both submitted via
+`scripts/create_guard_newsletter_alert_template.py`) never claims the child
+read, opened, or interacted with the content, and the analyzer prompt
+contractually forbids interaction claims in the summary. The tracker is REQUIRED when the
 newsletter flag is on — startup fails loudly otherwise (no silent
 assessment processing without alert delivery). Parent feedback
 (`guard_type='newsletter'`), the review loop, the newsletter judge
