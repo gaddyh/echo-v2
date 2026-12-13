@@ -807,9 +807,11 @@ def generate_exposure_judge_cases(
 
 def _newsletter_conversation(
     case: CanonicalCase,
-) -> SimpleConversation:
-    messages, _ = _neutralize_messages("newsletter", case.case_id, case.messages)
-    return SimpleConversation(
+) -> tuple[SimpleConversation, dict[str, str]]:
+    messages, id_mapping = _neutralize_messages(
+        "newsletter", case.case_id, case.messages
+    )
+    conversation = SimpleConversation(
         child_user_id=_opaque_id("child", "newsletter", "shared", "monitored"),
         # Production parity: the child name is never serialized into a
         # newsletter analyzer input (channels are one-way; senders stay
@@ -824,6 +826,7 @@ def _newsletter_conversation(
         monitored_child_role="child",
         messages=messages,
     )
+    return conversation, id_mapping
 
 
 def _newsletter_output(
@@ -873,12 +876,18 @@ def generate_newsletter_judge_cases(
             expected = accepted[0]
             if expected is None:
                 continue
-            conversation = _newsletter_conversation(gold_case)
+            conversation, id_mapping = _newsletter_conversation(gold_case)
             serialized = serialize_production_input(
                 conversation, guard_type="newsletter"
             )
             message_ids = conversation.input_message_ids
-            required_evidence = checkpoint.newsletter.required_evidence_message_ids
+            # Gold evidence ids are original message ids — map them through
+            # the neutralization so the generated analyzer output cites ids
+            # that actually exist in the serialized input.
+            required_evidence = tuple(
+                id_mapping[eid]
+                for eid in checkpoint.newsletter.required_evidence_message_ids
+            )
             evidence = required_evidence if expected is True else ()
             baseline = _newsletter_output(
                 decision=expected,
