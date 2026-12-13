@@ -82,6 +82,8 @@ class ChatIngestionService:
         guard_simple_enabled: bool = False,
         guard_simple_quiet_period_seconds: float = 300.0,
         media_enrichment_service: MediaEnrichmentService | None = None,
+        newsletter_routing_enabled: bool = False,
+        newsletter_quiet_period_seconds: float = 3600.0,
     ) -> None:
         self._ingestion_repo = ingestion_repo
         self._quiet_period = quiet_period_seconds
@@ -93,6 +95,8 @@ class ChatIngestionService:
         self._guard_shadow_enabled = guard_shadow_enabled
         self._guard_simple_enabled = guard_simple_enabled
         self._guard_simple_quiet_period = guard_simple_quiet_period_seconds
+        self._newsletter_routing_enabled = newsletter_routing_enabled
+        self._newsletter_quiet_period = newsletter_quiet_period_seconds
         self._media_enrichment = media_enrichment_service
 
     def set_media_enrichment_service(self, service: MediaEnrichmentService) -> None:
@@ -161,9 +165,23 @@ class ChatIngestionService:
             effective_chat_name = event.sender_name
         analysis_target = AnalysisTarget.GUARD if guard_enabled else AnalysisTarget.WFM
         if guard_enabled and self._guard_simple_enabled:
-            next_analysis_at = message_time + timedelta(
-                seconds=self._guard_simple_quiet_period
+            # Newsletter routing: ``@newsletter`` chats arm on their own
+            # longer quiet period (default 60 minutes — the maximum
+            # analysis delay for one-way channels). The state upsert keeps
+            # the earliest pending deadline (COALESCE), so a later message
+            # never pushes an armed deadline out and the per-message delay
+            # stays bounded by the quiet period. When newsletter routing is
+            # disabled, every chat keeps the existing quiet period and the
+            # behavior is byte-identical to before.
+            quiet_period = (
+                self._newsletter_quiet_period
+                if (
+                    self._newsletter_routing_enabled
+                    and event.chat_id.endswith("@newsletter")
+                )
+                else self._guard_simple_quiet_period
             )
+            next_analysis_at = message_time + timedelta(seconds=quiet_period)
             guard_schedule_reason = "fixed_parent_attention_quiet_period"
         elif guard_enabled:
             previous_decision = (

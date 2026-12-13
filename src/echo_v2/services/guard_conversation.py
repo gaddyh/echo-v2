@@ -219,6 +219,7 @@ class SimpleGuardConversationBuilder:
         max_messages: int = 50,
         max_new_messages: int = 40,
         enrichment_service: MediaEnrichmentService | None = None,
+        newsletter_channel_chat_type: bool = False,
     ) -> None:
         if max_messages < 1:
             raise ValueError("max_messages must be positive")
@@ -230,6 +231,19 @@ class SimpleGuardConversationBuilder:
         self._max_messages = max_messages
         self._max_new_messages = max_new_messages
         self._enrichment = enrichment_service
+        # Newsletter routing: the newsletter processor's builder labels
+        # ``@newsletter`` chats ``"channel"``; every other builder (Security
+        # and every default construction) keeps the historical
+        # ``"private"`` label, so analyzer inputs are byte-identical to
+        # the pre-newsletter behavior whenever the feature is off.
+        self._newsletter_channel_chat_type = newsletter_channel_chat_type
+
+    def _chat_type_for(self, chat_id: str) -> str:
+        if chat_id.endswith("@g.us"):
+            return "group"
+        if chat_id.endswith("@newsletter") and self._newsletter_channel_chat_type:
+            return "channel"
+        return "private"
 
     async def build(
         self,
@@ -253,7 +267,7 @@ class SimpleGuardConversationBuilder:
                 child_user_id=child_user_id,
                 child_name=child_name,
                 chat_id=chat_id,
-                chat_type="group" if chat_id.endswith("@g.us") else "private",
+                chat_type=self._chat_type_for(chat_id),
                 connection_id=connection_id,
                 timezone=zone.key,
                 window_start=observed_at,
@@ -381,7 +395,7 @@ class SimpleGuardConversationBuilder:
             child_user_id=child_user_id,
             child_name=child_name,
             chat_id=chat_id,
-            chat_type="group" if chat_id.endswith("@g.us") else "private",
+            chat_type=self._chat_type_for(chat_id),
             connection_id=connection_id,
             timezone=zone.key,
             window_start=window_start,

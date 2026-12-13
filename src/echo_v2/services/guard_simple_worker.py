@@ -22,6 +22,7 @@ from echo_v2.domain.guard_judge_evaluation import (
     GuardJudgeOutboxJob,
     GuardJudgeVerdict,
 )
+from echo_v2.domain.guard_newsletter import NewsletterAssessment
 from echo_v2.domain.guard_simple import SafetyAssessment, SimpleConversation
 from echo_v2.domain.pipeline_event import PipelineEvent
 from echo_v2.observability.tracing import tracing_client
@@ -37,6 +38,10 @@ from echo_v2.persistence.guard_simple_repositories import (
 from echo_v2.persistence.pipeline_events import PipelineEventRepository
 from echo_v2.services.guard_conversation_payload import serialize_production_input
 from echo_v2.services.guard_judge import GuardJudge
+from echo_v2.services.guard_newsletter_processor import (
+    GuardNewsletterPreparedAnalysis,
+    GuardNewsletterProcessor,
+)
 from echo_v2.services.guard_simple_processor import (
     GuardSimplePreparedAnalysis,
     GuardSimpleProcessor,
@@ -107,6 +112,10 @@ class IncidentEvaluator(Protocol):
         security_assessment: SafetyAssessment | None = None,
     ) -> str: ...
 
+    async def evaluate_newsletter(
+        self, *, assessment: NewsletterAssessment, assessment_id: str
+    ) -> str: ...
+
     async def reconcile_pending(self, *, limit: int) -> int: ...
 
     async def mark_evaluation_failed(
@@ -131,8 +140,10 @@ class GuardSimpleAnalysisWorker:
         pipeline_events: PipelineEventRepository | None = None,
         security_judge: GuardJudge | None = None,
         exposure_judge: GuardJudge | None = None,
+        newsletter_judge: GuardJudge | None = None,
         security_judge_sample_rate: float = 1.0,
         exposure_judge_sample_rate: float = 1.0,
+        newsletter_judge_sample_rate: float = 1.0,
         random_audit_sample_rate: float = 0.05,
         potential_missed_queue_id: str = "",
         disagreement_queue_id: str = "",
@@ -143,6 +154,7 @@ class GuardSimpleAnalysisWorker:
         judge_job_lease_seconds: int = 300,
         judge_retention_days: int = 30,
         chat_lock: GuardChatLock | None = None,
+        newsletter_processor: GuardNewsletterProcessor | None = None,
     ) -> None:
         self._state = state_repo
         self._processor = processor
@@ -156,17 +168,25 @@ class GuardSimpleAnalysisWorker:
         self._excluded = excluded_chat_ids
         self._pipeline_events = pipeline_events
         self._chat_lock = chat_lock
+        # Newsletter routing: ``newsletter_processor=None`` (feature off)
+        # keeps this worker byte-identical to the pre-newsletter behavior —
+        # the routing branch is never taken and newsletters stay on the
+        # Security path exactly as before.
+        self._newsletter_processor = newsletter_processor
         for rate in (
             security_judge_sample_rate,
             exposure_judge_sample_rate,
+            newsletter_judge_sample_rate,
             random_audit_sample_rate,
         ):
             if not 0.0 <= rate <= 1.0:
                 raise ValueError("judge sample rates must be between 0 and 1")
         self._security_judge = security_judge
         self._exposure_judge = exposure_judge
+        self._newsletter_judge = newsletter_judge
         self._security_judge_sample_rate = security_judge_sample_rate
         self._exposure_judge_sample_rate = exposure_judge_sample_rate
+        self._newsletter_judge_sample_rate = newsletter_judge_sample_rate
         self._random_audit_sample_rate = random_audit_sample_rate
         self._potential_missed_queue_id = potential_missed_queue_id
         self._disagreement_queue_id = disagreement_queue_id
@@ -319,6 +339,14 @@ class GuardSimpleAnalysisWorker:
     ) -> str:
         if not chat.connection_id:
             raise ValueError("Baseline B chat has no monitored connection")
+        # Newsletter routing: a deterministic JID-suffix branch, taken only
+        # when the feature is on (a newsletter processor is wired). The
+        # newsletter analyzer REPLACES the Security analysis for channels —
+        # it never runs alongside it.
+        if self._newsletter_processor is not None and chat.chat_id.endswith(
+            "@newsletter"
+        ):
+            return await self._process_newsletter_locked(chat, child_name, started)
         prepared: GuardSimplePreparedAnalysis | None = None
         try:
             prepared = await self._processor.process_with_context(
@@ -539,13 +567,159 @@ class GuardSimpleAnalysisWorker:
             )
         return status
 
+    async def _process_newsletter_locked(
+        self, chat: GuardChatState, child_name: str, started: float
+    ) -> str:
+        """Newsletter routing arm — mirrors ``_process_locked`` for channels.
+
+        Reuses the same worker machinery (per-chat advisory lock, failure
+        backoff, drain, judge outbox, telemetry) with the newsletter
+        processor and commit path. Newsletter must REPLACE the Security
+        analysis for channels, never run alongside it.
+        """
+        assert self._newsletter_processor is not None
+        if not chat.connection_id:
+            raise ValueError("Baseline B chat has no monitored connection")
+        prepared: GuardNewsletterPreparedAnalysis | None = None
+        try:
+            prepared = await self._newsletter_processor.process_with_context(
+                child_user_id=chat.child_user_id,
+                connection_id=chat.connection_id,
+                chat_id=chat.chat_id,
+                child_name=child_name,
+                target_version=chat.activity_version,
+            )
+            if prepared is None:
+                drained = await self._commit.drain_if_no_pending(
+                    chat.child_user_id,
+                    chat.chat_id,
+                    analyzed_at=datetime.now(timezone.utc),
+                )
+                _logger.info(
+                    "newsletter idle drain child_user_id=%s chat_id=%s drained=%s",
+                    chat.child_user_id,
+                    chat.chat_id,
+                    drained,
+                )
+                return "drained" if drained else "idle"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self._record_event(
+                PipelineEvent(
+                    event_name="guard.analysis.failed",
+                    pipeline="guard_analysis",
+                    status="failed",
+                    error_type=type(exc).__name__,
+                    user_id_hash=chat.child_user_id,
+                    chat_id_hash=chat.chat_id,
+                )
+            )
+            raise
+        assert prepared is not None
+        assessment = prepared.newsletter_assessment
+        analysis_ms = (time.perf_counter() - started) * 1000
+        newsletter_judge_job = self._make_judge_job(
+            guard_type="newsletter",
+            judge=self._newsletter_judge,
+            sample_rate=self._newsletter_judge_sample_rate,
+            assessment=assessment,
+            conversation=prepared.newsletter_conversation,
+            sample_key=f"{chat.child_user_id}:{chat.chat_id}:{chat.activity_version}",
+        )
+        _logger.info(
+            "newsletter assessment prepared child_user_id=%s chat_id=%s parent_should_know=%s reason=%s input_count=%d",
+            chat.child_user_id,
+            chat.chat_id,
+            assessment.parent_should_know,
+            assessment.reason,
+            len(assessment.input_message_ids),
+        )
+        outcome = await self._commit.commit_newsletter_outcome(
+            child_user_id=chat.child_user_id,
+            chat_id=chat.chat_id,
+            assessment=assessment,
+            processed_message_ids=list(
+                prepared.newsletter_conversation.pending_message_ids
+            ),
+            analyzed_at=datetime.now(timezone.utc),
+            judge_job=newsletter_judge_job,
+            parent_should_know=assessment.parent_should_know,
+        )
+        status = outcome.status
+        assessment_id = outcome.newsletter_assessment_id
+        if status not in {"committed", "completed", "deferred"}:
+            _logger.info(
+                "Newsletter analysis %s for %s/%s version=%d (not persisted)",
+                status,
+                chat.child_user_id,
+                chat.chat_id,
+                chat.activity_version,
+            )
+            return status
+        _logger.info(
+            "newsletter batch committed child_user_id=%s chat_id=%s status=%s checkpoint=%s remaining=%d",
+            chat.child_user_id,
+            chat.chat_id,
+            status,
+            outcome.checkpoint_status,
+            outcome.remaining_pending,
+        )
+        if (
+            status in {"committed", "completed"}
+            and assessment_id
+            and self._incident_evaluator is not None
+        ):
+            try:
+                await self._incident_evaluator.evaluate_newsletter(
+                    assessment=assessment,
+                    assessment_id=assessment_id,
+                )
+            except Exception as exc:
+                await self._incident_evaluator.mark_evaluation_failed(
+                    assessment_id=assessment_id,
+                    error=str(exc),
+                )
+                raise
+        _logger.info(
+            "Newsletter analysis %s for %s/%s version=%d result=%s parent_should_know=%s",
+            status,
+            chat.child_user_id,
+            chat.chat_id,
+            chat.activity_version,
+            assessment_id,
+            assessment.parent_should_know,
+        )
+        await self._record_event(
+            PipelineEvent(
+                event_name="guard.analysis.completed",
+                pipeline="guard_analysis",
+                status=status,
+                duration_ms=analysis_ms,
+                user_id_hash=chat.child_user_id,
+                chat_id_hash=chat.chat_id,
+                metadata={
+                    "analyzer": "newsletter",
+                    "model": assessment.model,
+                    "chat_type": assessment.chat_type,
+                    "parent_should_know": assessment.parent_should_know,
+                    "input_message_count": len(assessment.input_message_ids),
+                    "empty_context": not assessment.input_message_ids,
+                    "llm_skipped": bool(
+                        (assessment.diagnostics or {}).get("llm_skipped")
+                    ),
+                },
+            )
+        )
+        return status
+
     def _make_judge_job(
         self,
         *,
-        guard_type: Literal["security", "exposure"],
+        guard_type: Literal["security", "exposure", "newsletter"],
         judge: GuardJudge | None,
         sample_rate: float,
-        assessment: SafetyAssessment | ExposureAssessment,
+        assessment: SafetyAssessment | ExposureAssessment | NewsletterAssessment,
         conversation: SimpleConversation,
         sample_key: str,
     ) -> GuardJudgeJobPayload | None:
@@ -558,6 +732,14 @@ class GuardSimpleAnalysisWorker:
             or not _sampled(sample_key, guard_type, sample_rate)
         ):
             return None
+        # Newsletter binary judge contract: operational nulls stay at the
+        # backend boundary and are never enrolled for judgment — only
+        # valid binary analyzer assessments produce judge jobs.
+        if guard_type == "newsletter":
+            if not isinstance(assessment, NewsletterAssessment):
+                raise TypeError("Newsletter judge requires NewsletterAssessment")
+            if assessment.parent_should_know is None:
+                return None
         try:
             serialized_input = serialize_production_input(
                 conversation, guard_type=guard_type
@@ -587,7 +769,11 @@ class GuardSimpleAnalysisWorker:
     async def _dispatch_judge_jobs(self) -> bool:
         if (
             self._judge_evaluations is None
-            or (self._security_judge is None and self._exposure_judge is None)
+            or (
+                self._security_judge is None
+                and self._exposure_judge is None
+                and self._newsletter_judge is None
+            )
             or self._judge_tasks
         ):
             return False
@@ -620,7 +806,11 @@ class GuardSimpleAnalysisWorker:
         judge = (
             self._security_judge
             if job.guard_type == "security"
-            else self._exposure_judge
+            else (
+                self._exposure_judge
+                if job.guard_type == "exposure"
+                else self._newsletter_judge
+            )
         )
         if (
             judge is None
@@ -790,9 +980,9 @@ class GuardSimpleAnalysisWorker:
     ) -> str | None:
         correction = result.expected_correction
         analyzer_decision = (
-            job.analyzer_output["parent_should_know"]
-            if job.guard_type == "security"
-            else job.analyzer_output["significant_exposure"]
+            job.analyzer_output["significant_exposure"]
+            if job.guard_type == "exposure"
+            else job.analyzer_output["parent_should_know"]
         )
         if (
             correction is not None
@@ -950,8 +1140,8 @@ def _sampled(assessment_id: str, guard_type: str, rate: float) -> bool:
 
 
 def _assessment_output(
-    assessment: SafetyAssessment | ExposureAssessment,
-    guard_type: Literal["security", "exposure"],
+    assessment: SafetyAssessment | ExposureAssessment | NewsletterAssessment,
+    guard_type: Literal["security", "exposure", "newsletter"],
 ) -> dict[str, Any]:
     if guard_type == "security":
         if not isinstance(assessment, SafetyAssessment):
@@ -959,6 +1149,19 @@ def _assessment_output(
         return {
             "parent_should_know": assessment.parent_should_know,
             "child_role": assessment.child_role.value,
+            "summary": assessment.summary,
+            "evidence_message_ids": list(assessment.evidence_message_ids),
+            "reason": assessment.reason,
+            "model": assessment.model,
+            "prompt_version": assessment.prompt_version,
+            "analyzer_version": assessment.analyzer_version,
+            "diagnostics": _json_safe(assessment.diagnostics),
+        }
+    if guard_type == "newsletter":
+        if not isinstance(assessment, NewsletterAssessment):
+            raise TypeError("Newsletter judge requires NewsletterAssessment")
+        return {
+            "parent_should_know": assessment.parent_should_know,
             "summary": assessment.summary,
             "evidence_message_ids": list(assessment.evidence_message_ids),
             "reason": assessment.reason,
@@ -994,9 +1197,13 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
-def _production_policy(guard_type: Literal["security", "exposure"]) -> str:
+def _production_policy(
+    guard_type: Literal["security", "exposure", "newsletter"],
+) -> str:
     if guard_type == "security":
         from echo_v2.services.guard_simple_analyzer import _SYSTEM_PROMPT
+    elif guard_type == "newsletter":
+        from echo_v2.services.guard_newsletter_analyzer import _SYSTEM_PROMPT
     else:
         from echo_v2.services.guard_exposure_analyzer import _SYSTEM_PROMPT
     return _SYSTEM_PROMPT
