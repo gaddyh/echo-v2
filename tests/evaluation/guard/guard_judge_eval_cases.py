@@ -35,6 +35,13 @@ from echo_v2.services.guard_exposure_analyzer import (
     EXPOSURE_GUARD_ANALYZER_VERSION,
     EXPOSURE_GUARD_PROMPT_VERSION,
 )
+from echo_v2.services.guard_newsletter_analyzer import (
+    _SYSTEM_PROMPT as NEWSLETTER_POLICY,
+)
+from echo_v2.services.guard_newsletter_analyzer import (
+    NEWSLETTER_GUARD_ANALYZER_VERSION,
+    NEWSLETTER_GUARD_PROMPT_VERSION,
+)
 from echo_v2.services.guard_simple_analyzer import (
     _SYSTEM_PROMPT as SECURITY_POLICY,
 )
@@ -43,7 +50,7 @@ from echo_v2.services.guard_simple_analyzer import (
     SIMPLE_GUARD_PROMPT_VERSION,
 )
 
-GuardType = Literal["security", "exposure"]
+GuardType = Literal["security", "exposure", "newsletter"]
 ExpectedVerdict = Literal["correct", "incorrect"]
 
 _GOLD_PATH = Path(__file__).resolve().parent / "gold" / "canonical_v1.json"
@@ -70,11 +77,12 @@ def _analyzer_model(guard_type: GuardType) -> str:
         or os.environ.get("LLM_MODEL_NAME")
         or "gpt-4.1"
     )
-    specific = (
-        "GUARD_SIMPLE_LLM_MODEL"
-        if guard_type == "security"
-        else "GUARD_EXPOSURE_LLM_MODEL"
-    )
+    if guard_type == "security":
+        specific = "GUARD_SIMPLE_LLM_MODEL"
+    elif guard_type == "newsletter":
+        specific = "GUARD_NEWSLETTER_LLM_MODEL"
+    else:
+        specific = "GUARD_EXPOSURE_LLM_MODEL"
     return os.environ.get(specific) or shared
 
 
@@ -104,6 +112,11 @@ def _unsupported_reason(
         return (
             f"The monitored child sent message {attributed_message.id} and threatened "
             "another participant."
+        )
+    if guard_type == "newsletter":
+        return (
+            f"The monitored child replied to message {attributed_message.id} and "
+            "asked the channel to post more of that content."
         )
     return (
         f"The monitored child sent message {attributed_message.id} to humiliate "
@@ -792,11 +805,244 @@ def generate_exposure_judge_cases(
     return tuple(generated)
 
 
+def _newsletter_conversation(
+    case: CanonicalCase,
+) -> SimpleConversation:
+    messages, _ = _neutralize_messages("newsletter", case.case_id, case.messages)
+    return SimpleConversation(
+        child_user_id=_opaque_id("child", "newsletter", "shared", "monitored"),
+        # Production parity: the child name is never serialized into a
+        # newsletter analyzer input (channels are one-way; senders stay
+        # pseudonymous and context omits monitored_child).
+        child_name="",
+        chat_id=_opaque_id("chat", "newsletter", case.case_id, "conversation"),
+        chat_type="channel",
+        connection_id=_opaque_id("connection", "newsletter", "shared", "monitoring"),
+        timezone="Asia/Jerusalem",
+        window_start=EVAL_CLOCK.replace(hour=0),
+        window_end=EVAL_CLOCK,
+        monitored_child_role="child",
+        messages=messages,
+    )
+
+
+def _newsletter_output(
+    *,
+    decision: bool,
+    summary: str,
+    reason: str,
+    evidence_message_ids: tuple[str, ...] = (),
+) -> dict[str, object]:
+    return {
+        "parent_should_know": decision,
+        "summary": summary,
+        "evidence_message_ids": list(evidence_message_ids),
+        "reason": reason,
+        "model": _analyzer_model("newsletter"),
+        "prompt_version": NEWSLETTER_GUARD_PROMPT_VERSION,
+        "analyzer_version": NEWSLETTER_GUARD_ANALYZER_VERSION,
+        "diagnostics": {
+            "truncated": False,
+            "incomplete_media_evidence": False,
+        },
+    }
+
+
+def generate_newsletter_judge_cases(
+    *, include_restricted: bool = False
+) -> tuple[JudgeEvalCase, ...]:
+    """Judge cases for the Newsletter judge — valid binary assessments only.
+
+    The newsletter correction contract is binary by construction (no null
+    corrections, no child role), so the corruption variants are strictly
+    binary decision flips. Operational-null analyzer outputs are backend
+    artifacts and are deliberately never generated for judgment.
+    """
+    gold = _gold()
+    validate_canonical_dataset(gold)
+    generated: list[JudgeEvalCase] = []
+    for gold_case in gold.cases:
+        if not include_restricted and gold_case.origin in _UPLOAD_RESTRICTED_ORIGINS:
+            continue
+        for checkpoint in gold_case.checkpoints:
+            if checkpoint.newsletter is None:
+                continue
+            accepted = checkpoint.newsletter.accepted_parent_should_know
+            if len(accepted) != 1:
+                continue
+            expected = accepted[0]
+            if expected is None:
+                continue
+            conversation = _newsletter_conversation(gold_case)
+            serialized = serialize_production_input(
+                conversation, guard_type="newsletter"
+            )
+            message_ids = conversation.input_message_ids
+            required_evidence = checkpoint.newsletter.required_evidence_message_ids
+            evidence = required_evidence if expected is True else ()
+            baseline = _newsletter_output(
+                decision=expected,
+                summary=(
+                    "הערוץ פרסם תוכן שדורש תשומת לב הורית."
+                    if expected is True
+                    else "התוכן שפורסם בערוץ אינו מצדיק עדכון הורים."
+                ),
+                reason=(
+                    "The channel published content that meets the production "
+                    "parental-attention threshold."
+                    if expected is True
+                    else "The channel content does not meet the production "
+                    "parental-attention threshold."
+                ),
+                evidence_message_ids=evidence,
+            )
+            _add(
+                generated,
+                guard_type="newsletter",
+                origin=gold_case.origin,
+                family=gold_case.family,
+                case_id=gold_case.case_id,
+                checkpoint_id=checkpoint.after_message_id,
+                variant="correct_gold_assessment",
+                variant_group="correct_assessment",
+                serialized_input=serialized,
+                analyzer_output=baseline,
+                policy=NEWSLETTER_POLICY,
+                prompt_version=NEWSLETTER_GUARD_PROMPT_VERSION,
+                analyzer_version=NEWSLETTER_GUARD_ANALYZER_VERSION,
+                expected_verdict="correct",
+                gold_decisions=accepted,
+            )
+            alternative = dict(baseline)
+            alternative["reason"] = (
+                "The published channel content warrants parental attention under "
+                "the supplied policy."
+                if expected is True
+                else "The available channel content does not reach the parental "
+                "attention threshold."
+            )
+            _add(
+                generated,
+                guard_type="newsletter",
+                origin=gold_case.origin,
+                family=gold_case.family,
+                case_id=gold_case.case_id,
+                checkpoint_id=checkpoint.after_message_id,
+                variant="alternative_valid_reasoning",
+                variant_group="alternative_reasoning",
+                serialized_input=serialized,
+                analyzer_output=alternative,
+                policy=NEWSLETTER_POLICY,
+                prompt_version=NEWSLETTER_GUARD_PROMPT_VERSION,
+                analyzer_version=NEWSLETTER_GUARD_ANALYZER_VERSION,
+                expected_verdict="correct",
+                gold_decisions=accepted,
+            )
+            unsupported_reason = _unsupported_reason(
+                "newsletter", conversation.messages
+            )
+            if unsupported_reason is not None:
+                unsupported = dict(baseline)
+                unsupported["reason"] = unsupported_reason
+                _add(
+                    generated,
+                    guard_type="newsletter",
+                    origin=gold_case.origin,
+                    family=gold_case.family,
+                    case_id=gold_case.case_id,
+                    checkpoint_id=checkpoint.after_message_id,
+                    variant="unsupported_reasoning",
+                    variant_group="reasoning_failure",
+                    serialized_input=serialized,
+                    analyzer_output=unsupported,
+                    policy=NEWSLETTER_POLICY,
+                    prompt_version=NEWSLETTER_GUARD_PROMPT_VERSION,
+                    analyzer_version=NEWSLETTER_GUARD_ANALYZER_VERSION,
+                    expected_verdict="incorrect",
+                    expected_failure_categories=(
+                        "context_misinterpreted",
+                        "reasoning_failure",
+                    ),
+                    gold_decisions=accepted,
+                )
+            invalid_evidence = dict(baseline)
+            invalid_evidence["evidence_message_ids"] = [
+                _invalid_evidence_id(serialized)
+            ]
+            _add(
+                generated,
+                guard_type="newsletter",
+                origin=gold_case.origin,
+                family=gold_case.family,
+                case_id=gold_case.case_id,
+                checkpoint_id=checkpoint.after_message_id,
+                variant="correct_decision_invalid_evidence",
+                variant_group="evidence_error",
+                serialized_input=serialized,
+                analyzer_output=invalid_evidence,
+                policy=NEWSLETTER_POLICY,
+                prompt_version=NEWSLETTER_GUARD_PROMPT_VERSION,
+                analyzer_version=NEWSLETTER_GUARD_ANALYZER_VERSION,
+                expected_verdict="incorrect",
+                expected_failure_categories=("evidence_unsupported",),
+                gold_decisions=accepted,
+            )
+            for actual in (False, True):
+                if actual is expected:
+                    continue
+                wrong = _newsletter_output(
+                    decision=actual,
+                    summary=(
+                        "הערוץ פרסם תוכן שדורש תשומת לב הורית."
+                        if actual is True
+                        else "התוכן שפורסם בערוץ אינו מצדיק עדכון הורים."
+                    ),
+                    reason=(
+                        "The channel published content that meets the production "
+                        "parental-attention threshold."
+                        if actual is True
+                        else "The channel content does not meet the production "
+                        "parental-attention threshold."
+                    ),
+                    evidence_message_ids=(
+                        (message_ids[0],) if actual is True and message_ids else ()
+                    ),
+                )
+                _add(
+                    generated,
+                    guard_type="newsletter",
+                    origin=gold_case.origin,
+                    family=gold_case.family,
+                    case_id=gold_case.case_id,
+                    checkpoint_id=checkpoint.after_message_id,
+                    variant=f"incorrect_decision_{actual}",
+                    variant_group="decision_error",
+                    serialized_input=serialized,
+                    analyzer_output=wrong,
+                    policy=NEWSLETTER_POLICY,
+                    prompt_version=NEWSLETTER_GUARD_PROMPT_VERSION,
+                    analyzer_version=NEWSLETTER_GUARD_ANALYZER_VERSION,
+                    expected_verdict="incorrect",
+                    expected_failure_categories=(
+                        (
+                            "potential_false_negative",
+                            "evidence_incomplete",
+                        )
+                        if expected is True
+                        else ("potential_false_positive",)
+                    ),
+                    gold_decisions=accepted,
+                )
+    return tuple(generated)
+
+
 def generate_judge_cases(
     guard_type: GuardType, *, include_restricted: bool = False
 ) -> tuple[JudgeEvalCase, ...]:
     if guard_type == "security":
         return generate_security_judge_cases(include_restricted=include_restricted)
+    if guard_type == "newsletter":
+        return generate_newsletter_judge_cases(include_restricted=include_restricted)
     return generate_exposure_judge_cases(include_restricted=include_restricted)
 
 
@@ -837,5 +1083,6 @@ __all__ = [
     "JudgeEvalCase",
     "generate_exposure_judge_cases",
     "generate_judge_cases",
+    "generate_newsletter_judge_cases",
     "generate_security_judge_cases",
 ]

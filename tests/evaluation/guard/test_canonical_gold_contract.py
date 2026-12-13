@@ -22,9 +22,10 @@ from tests.evaluation.guard.eval_support import GOLD_PATH, load_gold
 GUARD_DIR = Path(__file__).resolve().parent
 GOLD_DIR = GUARD_DIR / "gold"
 
-EXPECTED_CASE_COUNT = 47
+EXPECTED_CASE_COUNT = 72
 EXPECTED_SECURITY_CHECKPOINTS = 92
 EXPECTED_EXPOSURE_CHECKPOINTS = 39
+EXPECTED_NEWSLETTER_CHECKPOINTS = 25
 EXPECTED_CANDIDATES = 38
 
 # The only labeled checkpoints allowed to carry a non-boolean decision:
@@ -59,6 +60,13 @@ def test_label_semantics_are_explicit() -> None:
     )
     assert security == EXPECTED_SECURITY_CHECKPOINTS
     assert exposure == EXPECTED_EXPOSURE_CHECKPOINTS
+    newsletter = sum(
+        1
+        for case in dataset.cases
+        for checkpoint in case.checkpoints
+        if checkpoint.newsletter is not None
+    )
+    assert newsletter == EXPECTED_NEWSLETTER_CHECKPOINTS
     # The binary analyzer contract removed semantic null: no Security
     # expectation may accept null any more. Operational-null expectations
     # remain valid (missing media defers the conclusion) and stay
@@ -126,6 +134,15 @@ def test_labeled_checkpoints_carry_exactly_one_decision() -> None:
                         case.case_id,
                         checkpoint.after_message_id,
                     )
+            if checkpoint.newsletter is not None:
+                # Binary newsletter contract: strictly true/false — no
+                # operational-null expectations exist for the channel
+                # analyzer (deferrals are backend artifacts, never labeled).
+                decisions = checkpoint.newsletter.accepted_parent_should_know
+                assert decisions in ((True,), (False,)), (
+                    case.case_id,
+                    checkpoint.after_message_id,
+                )
     assert operational_nulls == APPROVED_OPERATIONAL_NULLS
 
 
@@ -174,7 +191,11 @@ def test_checkpoints_are_chronological_with_no_future_leakage() -> None:
             previous = position
             prefix = checkpoint_prefix(case, checkpoint.after_message_id)
             prefix_ids = {message.id for message in prefix}
-            for expectation in (checkpoint.security, checkpoint.exposure):
+            for expectation in (
+                checkpoint.security,
+                checkpoint.exposure,
+                checkpoint.newsletter,
+            ):
                 if expectation is None:
                     continue
                 evidence = expectation.required_evidence_message_ids
@@ -193,6 +214,18 @@ def test_exposure_only_on_group_chats() -> None:
     for case in dataset.cases:
         if any(c.exposure is not None for c in case.checkpoints):
             assert case.chat_type == "group", case.case_id
+
+
+def test_newsletter_labels_only_on_channel_chats() -> None:
+    dataset = load_gold()
+    for case in dataset.cases:
+        if any(c.newsletter is not None for c in case.checkpoints):
+            assert case.chat_type == "channel", case.case_id
+            assert case.family == "newsletter_content", case.case_id
+            # One-way by construction: no child-authored messages and no
+            # child name in the serialized representation.
+            assert all(m.sender != "child" for m in case.messages), case.case_id
+            assert not case.child_name, case.case_id
 
 
 def test_privacy_restricted_cases_are_gated_by_default() -> None:

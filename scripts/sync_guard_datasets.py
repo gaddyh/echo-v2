@@ -39,6 +39,8 @@ from echo_v2.evals.examples import (
     DATASET_EXPOSURE,
     DATASET_EXPOSURE_JUDGE,
     DATASET_INCIDENT_MATCHER,
+    DATASET_NEWSLETTER,
+    DATASET_NEWSLETTER_JUDGE,
     DATASET_SECURITY,
     DATASET_SECURITY_JUDGE,
     build_examples,
@@ -53,8 +55,10 @@ from tests.evaluation.guard.eval_support import (
 DATASETS: dict[str, str] = {
     "security": DATASET_SECURITY,
     "exposure": DATASET_EXPOSURE,
+    "newsletter": DATASET_NEWSLETTER,
     "security-judge": DATASET_SECURITY_JUDGE,
     "exposure-judge": DATASET_EXPOSURE_JUDGE,
+    "newsletter-judge": DATASET_NEWSLETTER_JUDGE,
     "incident-matcher": DATASET_INCIDENT_MATCHER,
 }
 
@@ -84,9 +88,9 @@ def _judge_examples(guard_type: str, allow_real: bool) -> list[schemas.Example]:
 
 
 def _local_examples(name: str, allow_real: bool) -> list[schemas.Example]:
-    if name in ("security", "exposure"):
+    if name in ("security", "exposure", "newsletter"):
         return _analyzer_examples(name, allow_real)
-    if name in ("security-judge", "exposure-judge"):
+    if name in ("security-judge", "exposure-judge", "newsletter-judge"):
         return _judge_examples(name.removesuffix("-judge"), allow_real)
     return matcher_examples(include_restricted=allow_real)
 

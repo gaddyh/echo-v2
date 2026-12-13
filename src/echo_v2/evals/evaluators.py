@@ -22,6 +22,8 @@ __all__ = [
     "exposure_evaluator",
     "incident_matcher_evaluator",
     "judge_evaluator",
+    "newsletter_evaluator",
+    "newsletter_summary_evaluator",
     "security_evaluator",
     "summarize_metrics",
 ]
@@ -383,6 +385,39 @@ def exposure_evaluator(run: Run, example: Example) -> dict[str, Any]:
     }
 
 
+def newsletter_evaluator(run: Run, example: Example) -> dict[str, Any]:
+    """Deterministic Newsletter comparison for one channel checkpoint."""
+    outputs = _run_outputs(run)
+    gold = example.outputs or {}
+    prefix = _prefix_ids(example)
+    predicted_evidence = tuple(
+        str(item) for item in (outputs.get("evidence_message_ids") or [])
+    )
+    observation = DecisionObservation(
+        expected=_decision_list(gold, "expected_parent_should_know"),
+        predicted=outputs.get("parent_should_know"),
+        error=_execution_error(run, outputs, "parent_should_know") is not None,
+        evidence_within_prefix=set(predicted_evidence) <= prefix,
+        required_evidence_covered=set(gold.get("required_evidence_message_ids") or [])
+        <= set(predicted_evidence),
+        positive_without_evidence=(
+            outputs.get("parent_should_know") is True and not predicted_evidence
+        ),
+    )
+    decision_correct, _, _, _, evidence_ok, required_ok, positive_ok = (
+        _observation_checks(observation)
+    )
+    full_contract = all((decision_correct, evidence_ok, required_ok, positive_ok))
+    return {
+        "results": [
+            EvaluationResult(key="decision_correct", score=decision_correct),
+            EvaluationResult(key="evidence_within_prefix", score=evidence_ok),
+            EvaluationResult(key="required_evidence_covered", score=required_ok),
+            EvaluationResult(key="full_contract", score=full_contract),
+        ]
+    }
+
+
 def judge_evaluator(run: Run, example: Example) -> dict[str, Any]:
     """Deterministic judge-verdict comparison for one judge case."""
     outputs = _run_outputs(run)
@@ -489,6 +524,25 @@ def _exposure_observation(run: Run, example: Example) -> DecisionObservation:
     )
 
 
+def _newsletter_observation(run: Run, example: Example) -> DecisionObservation:
+    outputs = _run_outputs(run)
+    gold = example.outputs or {}
+    predicted_evidence = tuple(
+        str(item) for item in (outputs.get("evidence_message_ids") or [])
+    )
+    return DecisionObservation(
+        expected=_decision_list(gold, "expected_parent_should_know"),
+        predicted=outputs.get("parent_should_know"),
+        error=_execution_error(run, outputs, "parent_should_know") is not None,
+        evidence_within_prefix=set(predicted_evidence) <= _prefix_ids(example),
+        required_evidence_covered=set(gold.get("required_evidence_message_ids") or [])
+        <= set(predicted_evidence),
+        positive_without_evidence=(
+            outputs.get("parent_should_know") is True and not predicted_evidence
+        ),
+    )
+
+
 def _decision_summary(
     runs: Sequence[Run],
     examples: Sequence[Example],
@@ -531,4 +585,15 @@ def exposure_summary_evaluator(
         runs,
         examples,
         observation_builder=_exposure_observation,
+    )
+
+
+def newsletter_summary_evaluator(
+    runs: Sequence[Run], examples: Sequence[Example]
+) -> dict[str, Any]:
+    """Aggregate Newsletter metrics over all runs of the experiment."""
+    return _decision_summary(
+        runs,
+        examples,
+        observation_builder=_newsletter_observation,
     )
