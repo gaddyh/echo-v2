@@ -39,6 +39,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from echo_v2.domain.guard_exposure import ExposureAssessment
+from echo_v2.domain.guard_newsletter import NewsletterAssessment
 from echo_v2.domain.guard_parent_feedback import GuardParentFeedback
 from echo_v2.domain.guard_parent_feedback_review import REVIEW_SCHEMA_VERSION
 from echo_v2.domain.guard_simple import (
@@ -61,7 +62,7 @@ from echo_v2.persistence.orm import MessageEnrichmentRow
 from echo_v2.services.guard_conversation import resolve_sender_labels
 from echo_v2.services.guard_conversation_payload import serialize_production_input
 
-GuardType = Literal["security", "exposure"]
+GuardType = Literal["security", "exposure", "newsletter"]
 
 __all__ = [
     "GuardFeedbackReviewContextResolver",
@@ -167,6 +168,14 @@ class RecoveredReviewContext:
     media_enrichments: tuple[dict[str, Any], ...] = ()
 
 
+class NewsletterAssessmentReader(Protocol):
+    """Read-only newsletter assessment lookup (guard-simple repository)."""
+
+    async def get_newsletter(
+        self, assessment_id: str
+    ) -> NewsletterAssessment | None: ...
+
+
 class GuardFeedbackReviewContextResolver:
     """Resolve the original context for one negative-feedback review job."""
 
@@ -178,12 +187,14 @@ class GuardFeedbackReviewContextResolver:
         judge_evaluations: GuardJudgeEvaluationRepository,
         messages: MessageRepository,
         enrichment_reader: LatestEnrichmentReader,
+        newsletter_assessments: NewsletterAssessmentReader | None = None,
     ) -> None:
         self._security = security_assessments
         self._exposure = exposure_assessments
         self._judges = judge_evaluations
         self._messages = messages
         self._enrichments = enrichment_reader
+        self._newsletter = newsletter_assessments
 
     async def resolve(
         self,
@@ -199,11 +210,16 @@ class GuardFeedbackReviewContextResolver:
         context is always returned (with ``completeness`` marking any
         degradation).
         """
-        assessment: SafetyAssessment | ExposureAssessment | None
+        assessment: SafetyAssessment | ExposureAssessment | NewsletterAssessment | None
         if guard_type == "security":
             assessment = (
                 await self._security.get(assessment_id) if assessment_id else None
             )
+        elif guard_type == "newsletter":
+            if self._newsletter is None or not assessment_id:
+                assessment = None
+            else:
+                assessment = await self._newsletter.get_newsletter(assessment_id)
         else:
             assessment = (
                 await self._exposure.get(assessment_id) if assessment_id else None
@@ -321,7 +337,7 @@ class GuardFeedbackReviewContextResolver:
     async def _reconstruct_conversation(
         self,
         *,
-        assessment: SafetyAssessment | ExposureAssessment,
+        assessment: SafetyAssessment | ExposureAssessment | NewsletterAssessment,
         guard_type: GuardType,
         child_user_id: str,
         enrichment_latest: dict[str, dict[str, Any]],
@@ -400,7 +416,8 @@ class GuardFeedbackReviewContextResolver:
 
 
 def _analyzer_output(
-    assessment: SafetyAssessment | ExposureAssessment, guard_type: GuardType
+    assessment: SafetyAssessment | ExposureAssessment | NewsletterAssessment,
+    guard_type: GuardType,
 ) -> dict[str, Any]:
     from echo_v2.services.guard_simple_worker import _assessment_output
 

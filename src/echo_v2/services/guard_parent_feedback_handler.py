@@ -81,7 +81,11 @@ _IN_PROGRESS_POLL_INTERVAL = 0.2
 # Retention sweep cadence (mirrors the judge retention loop's hourly cadence).
 _RETENTION_SWEEP_INTERVAL_SECONDS = 3600.0
 
-_GUARD_KINDS = {"guard_parent_attention", "guard_exposure_alert"}
+_GUARD_KINDS = {
+    "guard_parent_attention",
+    "guard_exposure_alert",
+    "guard_newsletter_alert",
+}
 
 
 class _UserResolver(Protocol):
@@ -303,7 +307,12 @@ class GuardParentFeedbackHandler:
             GuardFeedbackRating.HELPFUL if helpful else GuardFeedbackRating.NOT_HELPFUL
         )
         kind = str(action.payload.get("kind", ""))
-        guard_type = "security" if kind == "guard_parent_attention" else "exposure"
+        if kind == "guard_parent_attention":
+            guard_type = "security"
+        elif kind == "guard_newsletter_alert":
+            guard_type = "newsletter"
+        else:
+            guard_type = "exposure"
         assessment_id = action.payload.get("assessment_id") or action.payload.get(
             "exposure_assessment_id"
         )

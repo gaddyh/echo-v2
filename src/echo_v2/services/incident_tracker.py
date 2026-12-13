@@ -37,6 +37,7 @@ from typing import Any, Protocol
 
 from echo_v2.domain.alerted_incident import AlertedIncident
 from echo_v2.domain.guard_exposure import ExposureAssessment
+from echo_v2.domain.guard_newsletter import NewsletterAssessment
 from echo_v2.domain.guard_simple import SafetyAssessment
 from echo_v2.domain.scheduling import (
     ScheduledAction,
@@ -124,8 +125,11 @@ class IncidentTracker:
         security_template_language: str = "he",
         exposure_template_name: str = "guard_exposure_alert_he",
         exposure_template_language: str = "he",
+        newsletter_template_name: str = "guard_newsletter_alert_he",
+        newsletter_template_language: str = "he",
         security_feedback_template_name: str | None = None,
         exposure_feedback_template_name: str | None = None,
+        newsletter_feedback_template_name: str | None = None,
         close_after_hours: int = 24,
         recurrence_link_window_days: int = 30,
         enabled: bool = False,
@@ -140,8 +144,11 @@ class IncidentTracker:
         self._security_template_language = security_template_language
         self._exposure_template_name = exposure_template_name
         self._exposure_template_language = exposure_template_language
+        self._newsletter_template_name = newsletter_template_name
+        self._newsletter_template_language = newsletter_template_language
         self._security_feedback_template_name = security_feedback_template_name
         self._exposure_feedback_template_name = exposure_feedback_template_name
+        self._newsletter_feedback_template_name = newsletter_feedback_template_name
         self._close_after_hours = close_after_hours
         self._recurrence_link_window_days = recurrence_link_window_days
         self._enabled = enabled
@@ -163,6 +170,36 @@ class IncidentTracker:
             chat_id=assessment.chat_id,
             child_name=assessment.child_name,
             chat_name="",
+            evidence_timestamp=assessment.last_evidence_at,
+        )
+
+    async def evaluate_newsletter(
+        self, *, assessment: NewsletterAssessment, assessment_id: str
+    ) -> str:
+        """Content-incident entry for one-way channel assessments.
+
+        Shares the tracker's matching, deduplication and lifecycle
+        (NEW/SAME/ESCALATION, 24 h auto-close, recurrence linking) with
+        the security arm — one incident stream per (child, channel) under
+        ``alert_type='newsletter'``. The notification copy must stay
+        interaction-neutral: it describes concerning content published in
+        the channel and never claims the child read, opened, or interacted
+        with it.
+        """
+        if not self._enabled:
+            return "disabled"
+        if assessment.parent_should_know is not True:
+            return "not_parent_attention"
+        return await self._evaluate(
+            alert_type="newsletter",
+            assessment_id=assessment_id,
+            summary=assessment.summary,
+            reason=assessment.reason,
+            evidence_message_ids=assessment.evidence_message_ids,
+            child_user_id=assessment.child_user_id,
+            chat_id=assessment.chat_id,
+            child_name=assessment.child_name,
+            chat_name=assessment.chat_name,
             evidence_timestamp=assessment.last_evidence_at,
         )
 
@@ -818,25 +855,28 @@ class IncidentTracker:
         summary: str,
         request_id: str,
     ) -> dict[str, object]:
-        template_name = (
-            self._security_template_name
-            if alert_type == "security"
-            else self._exposure_template_name
-        )
-        template_language = (
-            self._security_template_language
-            if alert_type == "security"
-            else self._exposure_template_language
-        )
-        feedback_template_name = (
-            self._security_feedback_template_name
-            if alert_type == "security"
-            else self._exposure_feedback_template_name
-        )
+        if alert_type == "security":
+            template_name = self._security_template_name
+            template_language = self._security_template_language
+            feedback_template_name = self._security_feedback_template_name
+        elif alert_type == "newsletter":
+            template_name = self._newsletter_template_name
+            template_language = self._newsletter_template_language
+            feedback_template_name = self._newsletter_feedback_template_name
+        else:
+            template_name = self._exposure_template_name
+            template_language = self._exposure_template_language
+            feedback_template_name = self._exposure_feedback_template_name
+        # Newsletter notifications describe concerning content published
+        # in the channel — interaction-neutral by construction: the fixed
+        # copy never claims the child read, opened, or interacted with the
+        # content, and the analyzer's summary is contractually forbidden
+        # from doing so. The channel name prefixes the summary so parents
+        # know which channel posted it (mirrors the exposure pattern).
         body_params = [
             child_name or "הילד/ה",
             f"{chat_name.strip() or 'קבוצה ללא שם'}: {trim_exposure_summary(summary)}"
-            if alert_type == "exposure"
+            if alert_type in ("exposure", "newsletter")
             else summary,
         ]
         if feedback_template_name is not None:
@@ -870,7 +910,11 @@ class IncidentTracker:
                 "kind": (
                     "guard_parent_attention"
                     if alert_type == "security"
-                    else "guard_exposure_alert"
+                    else (
+                        "guard_newsletter_alert"
+                        if alert_type == "newsletter"
+                        else "guard_exposure_alert"
+                    )
                 ),
                 "chat_id": guardian_phone,
                 "guardian_user_id": guardian_user_id,

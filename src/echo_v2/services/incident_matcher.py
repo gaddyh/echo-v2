@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, StrictStr, ValidationError
 
 from echo_v2.domain.ai_usage_event import AiUsageStatus, AiUsageType
 from echo_v2.domain.guard_exposure import ExposureAssessment
+from echo_v2.domain.guard_newsletter import NewsletterAssessment
 from echo_v2.domain.guard_simple import SafetyAssessment
 from echo_v2.observability.tracing import tracing_client
 
@@ -71,6 +72,17 @@ class MatcherAssessment:
 
     @classmethod
     def from_exposure(cls, a: ExposureAssessment) -> MatcherAssessment:
+        return cls(
+            summary=a.summary,
+            reason=a.reason,
+            evidence_message_ids=a.evidence_message_ids,
+            child_user_id=a.child_user_id,
+            chat_id=a.chat_id,
+            created_at=a.created_at or datetime.now(timezone.utc),
+        )
+
+    @classmethod
+    def from_newsletter(cls, a: NewsletterAssessment) -> MatcherAssessment:
         return cls(
             summary=a.summary,
             reason=a.reason,
