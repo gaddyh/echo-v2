@@ -155,32 +155,27 @@ scripts/run_soc_test.sh 3                       # 3 repetitions of the SOC eval,
 Offline comparison of WFM eval result dirs; classifies
 FIXED/REGRESSED/UNSTABLE; exit 1 on NWM→WFM regression. RO-local.
 
-```bash
-.venv/bin/python scripts/benchmark_guard_prompt_cache.py
-```
-Prompt-cache benchmark for analyzers + judges (legacy vs optimized
-payload order). Refuses to run unless `LANGSMITH_TRACING` is false.
-Env: `OPENAI_API_KEY` + Guard model vars (see eval README).
-COST. RO-local (prints JSON report; no uploads).
+(`benchmark_guard_prompt_cache.py` was removed 2026-12-13 with the
+dynamic breakpoint machinery — the legacy vs optimized payload-order
+question it benchmarked was settled 2026-12-08; findings in
+`tests/evaluation/guard/BASELINE.md`.)
 
 ```bash
-.venv/bin/python scripts/benchmark_guard_cache_structures.py --mode {growth,invalidators,delays,routing,structure,summary} \
-  [--candidate {A,P,B,C5,C10,D,D10}] [--repetitions 3] [--concurrency 4] [--variants ...] \
+.venv/bin/python scripts/benchmark_guard_cache_structures.py --mode {growth,invalidators,delays,structure,summary} \
+  [--candidate {A,P}] [--repetitions 3] [--concurrency 4] [--variants ...] \
   [--smoke] [--output /tmp/echo_guard_cache_structures.json]
 ```
 Cache-structure benchmark, model `gpt-6-luna`. Modes `summary` /
 `structure` are offline-only; others COST (real calls). Writes output
-file (MUT-local). Variant `P` runs the exact production
-request-building path with prompt caching on (the only arm valid as
-evidence about production behavior); `A` is the production path with
-caching off; B/C5/C10/D/D10 are independently reconstructed
-experimental structures.
+file (MUT-local). Variant `P` runs the exact production request-building
+path with prompt caching on (the only arm valid as evidence about
+production behavior); `A` is the production path with caching off. The
+independently reconstructed structure arms (B/C5/C10/D/D10) and the
+`routing` mode were removed with the dynamic breakpoint machinery
+(2026-12-13); their recorded findings live in
+`tests/evaluation/guard/BASELINE.md`.
 
 ```bash
-.venv/bin/python scripts/evaluate_guard_cache_structure.py --candidate {B,C5,C10,D,D10,D10P} \
-  [--quality-repetitions 5] [--concurrency 4] [--smoke] [--output /tmp/echo_guard_cache_quality.json]
-.venv/bin/python scripts/evaluate_guard_d10_preserve.py --mode {targeted,growth} --output <path> \
-  [--repetitions 30] [--concurrency 4]
 .venv/bin/python scripts/evaluate_guard_long_day_cache.py [--dataset guard_long_day_sanity.json] \
   [--repetitions 5] [--concurrency 2] [--output /tmp/echo_guard_long_day_sanity.json] [--dry-run]
 .venv/bin/python scripts/evaluate_guard_binary_ab.py

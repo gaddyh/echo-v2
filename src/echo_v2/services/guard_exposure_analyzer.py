@@ -24,7 +24,7 @@ from echo_v2.services.guard_analyzer_budgets import (
     REASONING_MAX_COMPLETION_TOKENS,
 )
 from echo_v2.services.guard_conversation_payload import build_conversation_payload
-from echo_v2.services.prompt_cache import build_cacheable_content
+from echo_v2.services.prompt_cache import EXPLICIT_CACHE_OPTIONS
 
 if TYPE_CHECKING:
     from echo_v2.services.reporting.ai_usage_recorder import AiUsageRecorder
@@ -141,19 +141,19 @@ class ExposureAnalyzer:
             return ExposureAnalysisRun(self._empty_assessment(conversation), "")
 
         serialized_input = _build_user_message(conversation)
-        if self._prompt_caching:
-            cached = build_cacheable_content(serialized_input)
-            user_content: str | list[dict[str, Any]] = cached.content
-            cache_options = cached.request_options
-        else:
-            user_content = serialized_input
-            cache_options = {}
+        # The Exposure static prefix is below the provider's 1,024-token
+        # minimum cacheable length (provider-probe verified: a breakpoint on
+        # this system prompt produces no cache write), and measured
+        # conversation-prefix reuse is below the cache-write breakeven.
+        # Explicit mode with zero breakpoints therefore means no cache
+        # writes and no reads — plain uncached input pricing.
+        cache_options = EXPLICIT_CACHE_OPTIONS if self._prompt_caching else {}
 
         request_kwargs: dict[str, Any] = {
             "model": self._model,
             "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user", "content": user_content},
+                {"role": "user", "content": serialized_input},
             ],
             "response_format": ExposureLLMOutput,
             **cache_options,

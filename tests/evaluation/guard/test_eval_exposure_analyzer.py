@@ -38,6 +38,7 @@ from tests.evaluation.guard.eval_support import (
     make_exposure_target,
     options_from_env,
     override_payload_order,
+    prompt_caching_enabled,
     summary_metrics_for,
     upload_results_for,
 )
@@ -72,7 +73,9 @@ async def test_exposure_analyzer_gold(monkeypatch: pytest.MonkeyPatch) -> None:
     examples = load_examples("exposure", options, client=client)
     model = _model()
     openai_client = build_openai_eval_client()
-    analyzer = ExposureAnalyzer(client=openai_client, model=model)
+    analyzer = ExposureAnalyzer(
+        client=openai_client, model=model, prompt_caching=prompt_caching_enabled()
+    )
     results = await aevaluate(
         make_exposure_target(analyzer),
         data=examples,

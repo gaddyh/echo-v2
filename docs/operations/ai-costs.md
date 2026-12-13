@@ -77,38 +77,45 @@ for where these numbers are rendered).
 - Message history edits/enrichment changes legitimately invalidate the
   suffix — that must invalidate the cache rather than reuse stale input.
 - `GUARD_PROMPT_CACHING_ENABLED` (default `false`) gates the shared
-  explicit-breakpoint utility `build_cacheable_content`
-  (`services/prompt_cache.py`): it splits the serialized production JSON
-  at stable message-array boundaries — after the stable metadata
-  prefix, after every completed batch of 10 messages (including a final
-  exact batch), and after the last message before the changing window
-  suffix — into OpenAI text content blocks with explicit
-  `prompt_cache_breakpoint` annotations, reproducing the original JSON
-  byte-for-byte on concatenation. All four Guard components (Security
-  and Exposure analyzers and judges) derive their breakpoints from the
-  single shared `message_boundary_offsets` computation; the judge uses a
-  component-specific adapter that maps those embedded-input boundaries
-  through JSON-escape-preserving offsets because its payload embeds the
-  analyzer input as a serialized JSON string. When the flag is off,
-  all components send the original string with no caching options
-  (byte-identical to pre-flag behavior).
-- **Permanent regression requirement (2026-12-11)**: cache benchmarks
-  and experiments must exercise the exact production request-building
-  path — variant `P` of `scripts/benchmark_guard_cache_structures.py`
-  runs the real analyzers/judges with `prompt_caching=True`, and the
-  quality script's `D10P` arm routes through
-  `build_cacheable_content` / `_judge_cacheable_content`.
-  Independently reconstructed "equivalent" requests are experimental
-  arms only and must never be used as evidence about production
-  behavior. The offline suite enforces this: the prompt-cache
-  integration tests assert that the blocks each production component
-  sends are byte-identical to the shared utility's output
-  (`tests/services/test_prompt_cache_integration.py`
-  `TestProductionPathUnity`). Provider reference for the explicit API:
-  minimum cacheable prefix 1,024 tokens (GPT-5.6+), reads at 0.1× and
-  writes at 1.25× input price, at most four cache writes per request
-  (the latest breakpoints win) — so incremental growth writes only the
-  newest batch delta.
+  static-prefix helpers (`services/prompt_cache.py`): each component
+  places ONE explicit breakpoint at the end of its cross-request stable
+  prefix, and everything volatile stays after the last breakpoint so it
+  is never cache-written. The Security analyzer sends its system prompt
+  as a single text content block carrying the breakpoint (user message
+  unchanged); the judges split their serialized request into two user
+  content blocks at the `,"production_analyzer_input":"` boundary —
+  the first (judge system prompt + serialized analyzer policy) ends
+  with the breakpoint, and the block texts concatenate byte-for-byte to
+  the original request. The Exposure analyzer's static prefix is below
+  the provider's 1,024-token minimum cacheable length (provider-probe
+  verified: a breakpoint there produces no cache write), and its
+  measured conversation-prefix reuse is below the cache-write
+  breakeven, so it runs in explicit mode with zero breakpoints — no
+  cache writes, no reads, plain uncached input pricing. When the flag
+  is off, all components send the original strings with no caching
+  options (byte-identical to pre-flag behavior). Eligibility of each
+  static prefix was measured with provider probes on gpt-6-luna
+  (2026-12-13): Security system prompt 1,165 tokens, Security judge
+  static prefix 1,839 tokens, Exposure judge static prefix 1,093 tokens
+  (thin margin — re-verify after any prompt-text change), Exposure
+  system prompt ineligible. Record:
+  `tests/evaluation/guard/STATIC_PREFIX_CACHE_EDD_2026-12-13.md`.
+- **Permanent regression requirement (2026-12-11, simplified
+  2026-12-13)**: cache benchmarks and experiments must exercise the
+  exact production request-building path — variant `P` of
+  `scripts/benchmark_guard_cache_structures.py` runs the real
+  analyzers/judges with `prompt_caching=True`. Independently
+  reconstructed "equivalent" requests must never be used as evidence
+  about production behavior (the historical B/C5/C10/D/D10 structure
+  arms were removed; their recorded findings live in
+  `tests/evaluation/guard/BASELINE.md`). The offline suite enforces
+  the production-path shape: the prompt-cache integration tests assert
+  each component's request structure and that cached blocks render
+  byte-identical prompts to the flag-off request
+  (`tests/services/test_prompt_cache_integration.py`). Provider
+  reference for the explicit API: minimum cacheable prefix 1,024 tokens
+  (GPT-5.6+), reads at 0.1× and writes at 1.25× input price, at most
+  four cache writes per request (the latest breakpoints win).
 - Prompt-prefix analysis details and measured caveats live in
   `tests/evaluation/guard/BASELINE.md` (historical measurements — do not
   quote them as permanent guarantees).
