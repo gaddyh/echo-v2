@@ -256,6 +256,9 @@ async def test_provider_failure_is_retried_and_recorded() -> None:
     assert statuses == ["error", "success"]
     contexts = [ctx for ctx, _payload in recorder.recorded]
     assert all(ctx.operation == "guard_newsletter" for ctx in contexts)
+    # Provider-call latency is recorded in the AI usage ledger.
+    durations = [payload.duration_ms for _ctx, payload in recorder.recorded]
+    assert all(d is not None and d > 0 for d in durations)
 
 
 async def test_no_recorder_is_a_noop() -> None:

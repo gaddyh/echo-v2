@@ -212,6 +212,7 @@ class NewsletterAnalyzer:
                     usage=usage,
                     status=AiUsageStatus.SUCCESS,
                     invocation_id=invocation_id,
+                    duration_ms=(time.perf_counter() - started) * 1000,
                 )
                 return NewsletterAnalysisRun(
                     assessment=assessment,
@@ -237,6 +238,7 @@ class NewsletterAnalyzer:
                     status=AiUsageStatus.ERROR,
                     invocation_id=invocation_id,
                     error_type=type(exc).__name__,
+                    duration_ms=(time.perf_counter() - started) * 1000,
                 )
                 _logger.warning(
                     "newsletter analyzer provider failure invocation=%s error=%s",
@@ -258,6 +260,7 @@ class NewsletterAnalyzer:
         status: str,
         invocation_id: Any,
         error_type: str | None = None,
+        duration_ms: float | None = None,
     ) -> None:
         """Record one billable provider attempt. Best-effort, never breaks analysis."""
         if self._recorder is None:
@@ -289,6 +292,7 @@ class NewsletterAnalyzer:
             },
             invocation_id=invocation_id,
             error_type=error_type if status == AiUsageStatus.ERROR else None,
+            duration_ms=duration_ms,
         )
         await self._recorder.record(context, payload)
 

@@ -551,6 +551,12 @@ def build_review_run_payload(
             "parent_should_know"
         )
         decision["child_role"] = context.analyzer_output.get("child_role")
+    elif guard_type == "newsletter":
+        # Content-incident contract: the binary decision only — no
+        # child-role and no exposure category exists on this analyzer.
+        decision["parent_should_know"] = context.analyzer_output.get(
+            "parent_should_know"
+        )
     else:
         decision["significant_exposure"] = context.analyzer_output.get(
             "significant_exposure"

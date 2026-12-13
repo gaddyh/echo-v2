@@ -663,6 +663,10 @@ def create_app() -> FastAPI:
         EXPOSURE_GUARD_PROMPT_VERSION,
         ExposureAnalyzer,
     )
+    from echo_v2.services.guard_newsletter_analyzer import (
+        NEWSLETTER_GUARD_ANALYZER_VERSION,
+        NEWSLETTER_GUARD_PROMPT_VERSION,
+    )
     from echo_v2.services.guard_simple_analyzer import (
         SIMPLE_GUARD_ANALYZER_VERSION,
         SIMPLE_GUARD_PROMPT_VERSION,
@@ -901,7 +905,7 @@ def create_app() -> FastAPI:
             "Guard judge lease increased to %d seconds to cover timeout/retries",
             judge_lease_seconds,
         )
-    if security_judge_enabled or exposure_judge_enabled:
+    if security_judge_enabled or exposure_judge_enabled or newsletter_judge_enabled:
         from echo_v2.services.guard_judge import GuardJudge
 
         judge_client: Any | None = (
@@ -1640,6 +1644,19 @@ def create_app() -> FastAPI:
                 "schedule_seconds": float(
                     os.environ.get("GUARD_SIMPLE_ANALYSIS_POLL_INTERVAL", "10")
                 ),
+                "context_window_messages": int(
+                    os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "50")
+                ),
+                "thresholds": None,
+            },
+            "newsletter": {
+                "enabled": guard_newsletter_analyzer_enabled,
+                "provider": "openai",
+                "model": newsletter_model,
+                "reasoning_effort": None,
+                "prompt_version": NEWSLETTER_GUARD_PROMPT_VERSION,
+                "analyzer_version": NEWSLETTER_GUARD_ANALYZER_VERSION,
+                "schedule_seconds": newsletter_quiet_period_seconds,
                 "context_window_messages": int(
                     os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "50")
                 ),

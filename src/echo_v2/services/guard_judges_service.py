@@ -893,6 +893,9 @@ class GuardJudgesService:
                 CASE WHEN j.guard_type = 'security' THEN
                     CASE a.parent_should_know WHEN true THEN 'yes'
                         WHEN false THEN 'no' ELSE 'uncertain' END
+                    WHEN j.guard_type = 'newsletter' THEN
+                    CASE n.parent_should_know WHEN true THEN 'yes'
+                        WHEN false THEN 'no' ELSE 'uncertain' END
                     ELSE CASE e.significant_exposure WHEN true THEN 'yes'
                         WHEN false THEN 'no' ELSE 'uncertain' END
                 END AS analyzer_decision,

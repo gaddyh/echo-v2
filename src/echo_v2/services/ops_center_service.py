@@ -1931,7 +1931,9 @@ class OpsCenterService:
                    percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)
                        AS p95_latency_ms
               FROM ai_usage_events
-             WHERE operation IN ('guard_security', 'guard_exposure', 'wfm_analyzer')
+             WHERE operation IN (
+                   'guard_security', 'guard_exposure', 'guard_newsletter',
+                   'wfm_analyzer')
                AND created_at >= :since
              GROUP BY operation
             """,
@@ -2065,6 +2067,7 @@ class OpsCenterService:
 
         security_outcomes = await outcome_stats("guard_parent_attention")
         exposure_outcomes = await outcome_stats("guard_exposure_alert")
+        newsletter_outcomes = await outcome_stats("guard_newsletter_alert")
         scheduled_actions = await self._rows(
             session,
             """
@@ -2124,11 +2127,12 @@ class OpsCenterService:
         def _status_count(rows: list[dict[str, Any]], status: str) -> int:
             return sum(row["count"] for row in rows if row["status"] == status)
 
-        all_outcomes = security_outcomes + exposure_outcomes
+        all_outcomes = security_outcomes + exposure_outcomes + newsletter_outcomes
         return {
             "available": True,
             "security_outcomes": security_outcomes,
             "exposure_outcomes": exposure_outcomes,
+            "newsletter_outcomes": newsletter_outcomes,
             "scheduled_actions": scheduled_actions,
             "incidents": incidents,
             "incidents_by_type": incidents_by_type,
@@ -2142,8 +2146,9 @@ class OpsCenterService:
             },
             "notes": (
                 "Metrics count Guard parent notifications only — "
-                "scheduled_actions with kind guard_parent_attention or "
-                "guard_exposure_alert; feedback acknowledgments and other "
+                "scheduled_actions with kind guard_parent_attention, "
+                "guard_exposure_alert or guard_newsletter_alert; feedback "
+                "acknowledgments and other "
                 "bot sends are excluded here but still visible under "
                 "Scheduled send actions. 'sent' means the WhatsApp Business "
                 "API accepted the send (the scheduler records the provider "
@@ -3062,6 +3067,7 @@ class OpsCenterService:
 
         security = await outcome_stats("guard_parent_attention")
         exposure = await outcome_stats("guard_exposure_alert")
+        newsletter = await outcome_stats("guard_newsletter_alert")
         incidents = await self._one(
             session,
             """
@@ -3075,6 +3081,7 @@ class OpsCenterService:
         return {
             "security_outcomes": security,
             "exposure_outcomes": exposure,
+            "newsletter_outcomes": newsletter,
             "incidents": incidents,
         }
 
