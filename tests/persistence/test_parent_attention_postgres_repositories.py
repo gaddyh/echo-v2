@@ -96,6 +96,7 @@ def simple_row() -> SimpleNamespace:
         window_end=NOW,
         parent_should_know=True,
         child_role="target",
+        category="bullying",
         summary="summary",
         reason="reason",
         evidence_message_ids=["m1"],

@@ -12,6 +12,7 @@ from echo_v2.evals.canonical import (
     UPLOAD_RESTRICTED_ORIGINS,
     case_content_hash,
     checkpoint_prefix,
+    load_canonical_gold,
 )
 from echo_v2.evals.examples import (
     build_examples,
@@ -380,3 +381,115 @@ def test_landing_examples_preserve_reviewed_decisions() -> None:
         expectation = boy.checkpoint(after).exposure
         assert expectation is not None
         assert expectation.required_evidence_message_ids == ("m2", "m3")
+
+
+def test_accepted_categories_label_every_positive_and_only_positives() -> None:
+    """Category ground truth covers every Security/Newsletter positive
+    checkpoint and never appears on a non-positive expectation."""
+    dataset = load_gold()
+    for case in dataset.cases:
+        for checkpoint in case.checkpoints:
+            if checkpoint.security is not None:
+                categories = checkpoint.security.accepted_categories
+                if True in checkpoint.security.accepted_parent_should_know:
+                    assert categories, (
+                        f"{case.case_id}@{checkpoint.after_message_id}: "
+                        "positive security checkpoint must carry "
+                        "accepted_categories"
+                    )
+                else:
+                    assert categories is None, (
+                        f"{case.case_id}@{checkpoint.after_message_id}: "
+                        "accepted_categories requires a positive decision"
+                    )
+            if checkpoint.newsletter is not None:
+                categories = checkpoint.newsletter.accepted_categories
+                if True in checkpoint.newsletter.accepted_parent_should_know:
+                    assert categories, (
+                        f"{case.case_id}@{checkpoint.after_message_id}: "
+                        "positive newsletter checkpoint must carry "
+                        "accepted_categories"
+                    )
+                else:
+                    assert categories is None, (
+                        f"{case.case_id}@{checkpoint.after_message_id}: "
+                        "accepted_categories requires a positive decision"
+                    )
+
+
+def test_security_examples_carry_expected_categories() -> None:
+    from echo_v2.evals.examples import security_example
+
+    dataset = load_gold()
+    case = dataset.case("simple_repeated_group_targeting")
+    checkpoint = case.checkpoints[1]
+    assert checkpoint.security is not None
+    example = security_example(case, checkpoint)
+    assert example.outputs is not None
+    assert example.outputs["expected_categories"] == ["bullying"]
+
+
+def test_newsletter_examples_carry_expected_categories() -> None:
+    from echo_v2.evals.examples import newsletter_example
+
+    dataset = load_gold()
+    case = dataset.case("P13_scam_prize_minors")
+    checkpoint = case.checkpoints[-1]
+    assert checkpoint.newsletter is not None
+    example = newsletter_example(case, checkpoint)
+    assert example.outputs is not None
+    assert example.outputs["expected_categories"] == ["scam"]
+
+
+def test_gold_rejects_categories_without_positive_decision(tmp_path) -> None:
+    """A category label on a non-positive expectation is a load error."""
+    import json
+
+    dataset = load_gold()
+    case = dataset.case("simple_meetup_benign")
+    payload = None
+    for raw in json.loads(GOLD_PATH.read_text(encoding="utf-8"))["cases"]:
+        if raw["case_id"] == case.case_id:
+            payload = raw
+            break
+    assert payload is not None
+    for checkpoint in payload["checkpoints"]:
+        if checkpoint.get("security", {}).get("accepted_parent_should_know") == [False]:
+            checkpoint["security"]["accepted_categories"] = ["bullying"]
+            break
+    broken = tmp_path / "broken_gold.json"
+    broken.write_text(
+        json.dumps(
+            {"schema_version": "guard-canonical-v1", "cases": [payload]},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="accepted_categories requires a positive"):
+        load_canonical_gold(broken)
+
+
+def test_gold_rejects_duplicate_or_empty_categories(tmp_path) -> None:
+    import json
+
+    dataset = load_gold()
+    case = dataset.case("threat_monitored_child")
+    payload = next(
+        raw
+        for raw in json.loads(GOLD_PATH.read_text(encoding="utf-8"))["cases"]
+        if raw["case_id"] == case.case_id
+    )
+    for checkpoint in payload["checkpoints"]:
+        if checkpoint.get("security", {}).get("accepted_parent_should_know") == [True]:
+            checkpoint["security"]["accepted_categories"] = ["violence", "violence"]
+            break
+    broken = tmp_path / "broken_gold.json"
+    broken.write_text(
+        json.dumps(
+            {"schema_version": "guard-canonical-v1", "cases": [payload]},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="accepted_categories must be unique"):
+        load_canonical_gold(broken)

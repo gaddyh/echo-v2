@@ -15,6 +15,7 @@ from echo_v2.domain.ai_usage_event import AiUsageStatus, AiUsageType
 from echo_v2.domain.guard_simple import (
     ChildRole,
     SafetyAssessment,
+    SecurityCategory,
     SimpleConversation,
 )
 from echo_v2.observability.sanitizers import (
@@ -36,8 +37,8 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger("echo_v2.services.guard_simple_analyzer")
 
-SIMPLE_GUARD_PROMPT_VERSION = "baseline-b-v8-natural-names"
-SIMPLE_GUARD_ANALYZER_VERSION = "2026-12-12.1"
+SIMPLE_GUARD_PROMPT_VERSION = "baseline-b-v9-categories"
+SIMPLE_GUARD_ANALYZER_VERSION = "2026-12-14.1"
 
 
 class SimpleSafetyLLMOutput(BaseModel):
@@ -45,6 +46,7 @@ class SimpleSafetyLLMOutput(BaseModel):
 
     parent_should_know: StrictBool
     child_role: ChildRole
+    category: SecurityCategory | None
     summary: StrictStr
     evidence_message_ids: list[StrictStr]
     reason: StrictStr
@@ -153,7 +155,26 @@ signals when one explicit or credible safety signal is already sufficient.
 The answer is about whether this current observed conversation is worth a
 parent knowing. If the child identity, supplied context, or model result cannot be
 trusted, the backend records an internal unknown outcome rather than a
-confident decision. Cite only exact message IDs supplied in the conversation.
+confident decision.
+
+When parent_should_know is true, set category to exactly one primary reason
+for the decision: "bullying" (repeated or coordinated humiliation, mockery,
+exclusion, or ostracism of the child), "violence" (threats of physical harm,
+stalking, or coordination of a physical attack on the child), "coercion"
+(blackmail, extortion, intimidation, or threats intended to control the
+child, including threats to publish private or humiliating material),
+"sexual_harm" (sexual solicitation of the child, pressure to share intimate
+images, or distribution of such images), "unsafe_contact" (pressure on the
+child to meet alone or secretly, or contact that puts the child's safety at
+risk), "emotional_distress" (meaningful emotional distress of the child
+evident in the conversation), "boundary_violation" (repeated violations of
+the child's stated boundaries), or "other" (a true decision that fits no
+listed category). Choose the single primary reason; when several apply,
+choose the one that most directly drove the decision. When
+parent_should_know is false, category must be null. The category never
+changes the decision itself.
+
+Cite only exact message IDs supplied in the conversation.
 Write the summary in Hebrew.
 """
 
@@ -391,9 +412,18 @@ def _assessment_from_output(
         )
     if output.parent_should_know is True and not evidence_ids:
         raise SimpleAnalysisError("A true parent_should_know output must cite evidence")
+    if output.parent_should_know is True and output.category is None:
+        raise SimpleAnalysisError(
+            "A true parent_should_know output must include a category"
+        )
+    if output.parent_should_know is not True and output.category is not None:
+        raise SimpleAnalysisError(
+            "A false or unknown parent_should_know output cannot include a category"
+        )
     return SafetyAssessment(
         parent_should_know=output.parent_should_know,
         child_role=output.child_role,
+        category=output.category if output.parent_should_know is True else None,
         summary=output.summary,
         evidence_message_ids=evidence_ids,
         reason=output.reason,

@@ -26,7 +26,7 @@ class AlertedIncident:
     id: str
     child_user_id: str
     chat_id: str
-    alert_type: str  # "security" | "exposure"
+    alert_type: str  # "security" | "exposure" | "newsletter"
     summary: str  # latest issue summary
     severity_summary: str  # highest severity observed
     notified_severity_summary: str | None  # highest severity already notified
@@ -38,3 +38,9 @@ class AlertedIncident:
     notification_version: int  # 1=initial, 2=first escalation, etc.
     created_at: datetime
     updated_at: datetime
+    # Primary harm category of the creating assessment (analyzer category
+    # value; historical rows and unclassified incidents stay null). Never
+    # used for matching or deduplication — telemetry only. Preserved
+    # across SAME/ESCALATION updates; a recurrence record captures the
+    # current assessment's category.
+    category: str | None = None

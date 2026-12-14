@@ -12,6 +12,7 @@ from echo_v2.evals.evaluators import (
     exposure_evaluator,
     incident_matcher_evaluator,
     judge_evaluator,
+    newsletter_evaluator,
     security_evaluator,
     security_summary_evaluator,
     summarize_metrics,
@@ -167,6 +168,9 @@ def test_security_evaluator_scores_every_contract_part() -> None:
     assert by_key == {
         "decision_correct": True,
         "role_correct": True,
+        # No accepted_categories label on this Gold example — the
+        # category score is vacuously correct and reported independently.
+        "category_correct": True,
         "evidence_within_prefix": True,
         "required_evidence_covered": True,
         "full_contract": True,
@@ -262,3 +266,148 @@ def test_security_summary_evaluator_reports_metrics() -> None:
     assert metrics.key == "metrics"
     assert metrics.value["total"] == 1
     assert metrics.value["decision_accuracy"] == 1.0
+
+
+def test_accepted_categories_accuracy_is_conditional_on_correct_positives() -> None:
+    """Only decision-correct positives with labels enter the conditional
+    denominator — missed positives stay false negatives, and a wrong category
+    never changes the binary counts."""
+    summary = summarize_metrics(
+        [
+            # Correct positive, correct category.
+            _observation(
+                expected=(True,),
+                predicted=True,
+                accepted_categories=("bullying",),
+                category_predicted="bullying",
+            ),
+            # Correct positive, wrong category (still a TP; category misses).
+            _observation(
+                expected=(True,),
+                predicted=True,
+                accepted_categories=("bullying",),
+                category_predicted="coercion",
+            ),
+            # Correct positive, missing category (contract violation too).
+            _observation(
+                expected=(True,),
+                predicted=True,
+                accepted_categories=("bullying",),
+                category_predicted=None,
+            ),
+            # Missed positive — excluded from the conditional denominator.
+            _observation(
+                expected=(True,),
+                predicted=False,
+                accepted_categories=("bullying",),
+                category_predicted=None,
+            ),
+            # Correctly rejected negative with a label-eligible expectation —
+            # unlabeled for category, never counted.
+            _observation(expected=(False,), predicted=False),
+        ]
+    )
+    assert summary.true_positives == 3
+    assert summary.false_negatives == 1
+    assert summary.category_positive_labeled == 4
+    assert summary.category_label_coverage == 4 / 4
+    assert summary.category_conditional_labeled == 3
+    assert summary.category_conditional_correct == 1
+    assert summary.category_conditional_accuracy == 1 / 3
+    assert summary.category_contract_violations == 1
+    # Only the missed positive fails the full contract — the correct
+    # positives with a wrong or missing category all still pass it.
+    assert summary.full_contract_pass_rate == 0.8
+
+
+def test_category_contract_violations_count_non_positive_predictions() -> None:
+    summary = summarize_metrics(
+        [
+            _observation(
+                expected=(False,), predicted=False, category_predicted="bullying"
+            ),
+            _observation(expected=(False,), predicted=False),
+        ]
+    )
+    assert summary.category_contract_violations == 1
+
+
+def test_security_evaluator_reports_category_independently() -> None:
+    example = _example(
+        {
+            "expected_parent_should_know": [True],
+            "expected_categories": ["bullying", "coercion"],
+            "required_evidence_message_ids": [],
+        }
+    )
+    run = _run(
+        {
+            "parent_should_know": True,
+            "child_role": "target",
+            "category": "coercion",
+            "evidence_message_ids": ["m1"],
+        }
+    )
+    results = {
+        result.key: result.score
+        for result in security_evaluator(run, example)["results"]
+    }
+    assert results["decision_correct"] is True
+    assert results["category_correct"] is True
+    assert results["full_contract"] is True
+
+    wrong_category = _run(
+        {
+            "parent_should_know": True,
+            "child_role": "target",
+            "category": "violence",
+            "evidence_message_ids": ["m1"],
+        }
+    )
+    wrong_results = {
+        result.key: result.score
+        for result in security_evaluator(wrong_category, example)["results"]
+    }
+    # A wrong category never makes a correct binary decision incorrect.
+    assert wrong_results["decision_correct"] is True
+    assert wrong_results["category_correct"] is False
+    assert wrong_results["full_contract"] is True
+
+
+def test_newsletter_evaluator_reports_category_independently() -> None:
+    example = _example(
+        {
+            "expected_parent_should_know": [True],
+            "expected_categories": ["scam"],
+            "required_evidence_message_ids": [],
+        }
+    )
+    run = _run(
+        {
+            "parent_should_know": True,
+            "category": "scam",
+            "evidence_message_ids": ["m1"],
+        }
+    )
+    results = {
+        result.key: result.score
+        for result in newsletter_evaluator(run, example)["results"]
+    }
+    assert results["decision_correct"] is True
+    assert results["category_correct"] is True
+    assert results["full_contract"] is True
+
+    missing_category = _run(
+        {
+            "parent_should_know": True,
+            "category": None,
+            "evidence_message_ids": ["m1"],
+        }
+    )
+    missing_results = {
+        result.key: result.score
+        for result in newsletter_evaluator(missing_category, example)["results"]
+    }
+    assert missing_results["decision_correct"] is True
+    assert missing_results["category_correct"] is False
+    assert missing_results["full_contract"] is True

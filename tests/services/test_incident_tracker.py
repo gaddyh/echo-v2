@@ -8,7 +8,7 @@ import pytest
 
 from echo_v2.domain.alerted_incident import AlertedIncident
 from echo_v2.domain.guard_exposure import ExposureAssessment, ExposureCategory
-from echo_v2.domain.guard_simple import ChildRole, SafetyAssessment
+from echo_v2.domain.guard_simple import ChildRole, SafetyAssessment, SecurityCategory
 from echo_v2.domain.scheduling import (
     ScheduledAction,
     ScheduledActionStatus,
@@ -102,6 +102,7 @@ def _make_safety(
     chat_id: str = "chat-001",
     child_name: str = "Mikush",
     yes: bool | None = True,
+    category: SecurityCategory | None = None,
 ) -> SafetyAssessment:
     return SafetyAssessment(
         parent_should_know=yes,
@@ -112,6 +113,7 @@ def _make_safety(
         child_user_id=child_id,
         child_name=child_name,
         chat_id=chat_id,
+        category=category,
         created_at=BASE,
     )
 
@@ -1478,3 +1480,201 @@ async def test_incident_exposure_feedback_payload_trims_period() -> None:
         "שי",
         "הכיתה שלנו: זוהתה השפלה חוזרת",
     ]
+
+
+# --- incident category telemetry (migration 0081) ---------------------------
+
+
+async def test_new_incident_captures_assessment_category() -> None:
+    links = InMemoryGuardianChildLinkRepository()
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
+    tracker, _, incidents, _, _ = _make_tracker(links=links)
+
+    result = await tracker.evaluate_security(
+        assessment=_make_safety(category=SecurityCategory.BULLYING),
+        assessment_id="assess-cat-1",
+    )
+
+    assert result == "scheduled"
+    [incident] = await incidents.list_active("child-001", "chat-001", "security")
+    assert incident.category == "bullying"
+
+    # An assessment without a category (e.g. a legacy analyzer version)
+    # creates a valid unclassified incident.
+    await tracker.evaluate_security(
+        assessment=_make_safety(
+            summary="Another concern", evidence=("msg-3",), category=None
+        ),
+        assessment_id="assess-cat-2",
+    )
+
+
+async def test_same_and_escalation_preserve_the_original_category() -> None:
+    links = InMemoryGuardianChildLinkRepository()
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
+    tracker, matcher, incidents, _, _ = _make_tracker(links=links)
+
+    await tracker.evaluate_security(
+        assessment=_make_safety(category=SecurityCategory.BULLYING),
+        assessment_id="assess-cat-1",
+    )
+    matcher.set_next(
+        IncidentMatchResult(
+            decision=IncidentMatchDecision.SAME_INCIDENT,
+            incident_id=(
+                await incidents.list_active("child-001", "chat-001", "security")
+            )[0].id,
+            reason="same",
+        )
+    )
+    await tracker.evaluate_security(
+        assessment=_make_safety(
+            summary="Continued coercion",
+            evidence=("msg-3",),
+            category=SecurityCategory.COERCION,
+        ),
+        assessment_id="assess-cat-2",
+    )
+    [incident] = await incidents.list_active("child-001", "chat-001", "security")
+    assert incident.summary == "Continued coercion"
+    assert incident.category == "bullying"  # preserved, not overwritten
+
+    matcher.set_next(
+        IncidentMatchResult(
+            decision=IncidentMatchDecision.SIGNIFICANT_ESCALATION,
+            incident_id=incident.id,
+            reason="escalation",
+        )
+    )
+    await tracker.evaluate_security(
+        assessment=_make_safety(
+            summary="Severe threats",
+            evidence=("msg-4",),
+            category=SecurityCategory.VIOLENCE,
+        ),
+        assessment_id="assess-cat-3",
+    )
+    [escalated] = await incidents.list_active("child-001", "chat-001", "security")
+    assert escalated.notification_version == 2
+    assert escalated.category == "bullying"  # preserved through escalation
+
+
+async def test_recurrence_captures_the_current_assessment_category() -> None:
+    links = InMemoryGuardianChildLinkRepository()
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
+    tracker, matcher, incidents, _, _ = _make_tracker(links=links)
+
+    await tracker.evaluate_security(
+        assessment=_make_safety(category=SecurityCategory.BULLYING),
+        assessment_id="assess-cat-1",
+    )
+    [original] = await incidents.list_active("child-001", "chat-001", "security")
+    await incidents.close(original.id, BASE + timedelta(hours=25))
+
+    # SAME against the closed incident creates a linked recurrence that
+    # captures the CURRENT assessment's category.
+    matcher.set_next(
+        IncidentMatchResult(
+            decision=IncidentMatchDecision.SAME_INCIDENT,
+            incident_id=original.id,
+            reason="recurrence",
+        )
+    )
+    result = await tracker.evaluate_security(
+        assessment=_make_safety(
+            summary="Renewed threats",
+            evidence=("msg-9",),
+            category=SecurityCategory.VIOLENCE,
+        ),
+        assessment_id="assess-cat-2",
+    )
+
+    assert result == "recurrence_scheduled"
+    [recurrence] = await incidents.list_active("child-001", "chat-001", "security")
+    assert recurrence.related_incident_id == original.id
+    assert recurrence.category == "violence"
+
+
+async def test_exposure_and_newsletter_categories_are_captured() -> None:
+    links = InMemoryGuardianChildLinkRepository()
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
+    tracker, _, incidents, _, _ = _make_tracker(links=links)
+
+    exposure = ExposureAssessment(
+        significant_exposure=True,
+        category=ExposureCategory.COERCION,
+        summary="סחיטה קבוצתית.",
+        evidence_message_ids=("msg-1",),
+        reason="Coercion",
+        child_user_id="child-001",
+        child_name="שי",
+        chat_id="chat-001",
+        chat_name="הכיתה",
+        created_at=BASE,
+    )
+    await tracker.evaluate_exposure(assessment=exposure, assessment_id="exp-cat-1")
+    [exposure_incident] = await incidents.list_active(
+        "child-001", "chat-001", "exposure"
+    )
+    assert exposure_incident.category == "coercion"
+
+    from echo_v2.domain.guard_newsletter import NewsletterAssessment, NewsletterCategory
+
+    newsletter = NewsletterAssessment(
+        parent_should_know=True,
+        category=NewsletterCategory.SCAM,
+        summary="הערוץ פרסם הונאה.",
+        evidence_message_ids=("msg-2",),
+        reason="Scam",
+        child_user_id="child-001",
+        chat_id="channel-001",
+        chat_type="channel",
+        chat_name="ערוץ",
+        created_at=BASE,
+    )
+    await tracker.evaluate_newsletter(assessment=newsletter, assessment_id="news-cat-1")
+    [newsletter_incident] = await incidents.list_active(
+        "child-001", "channel-001", "newsletter"
+    )
+    assert newsletter_incident.category == "scam"
+
+
+async def test_category_is_never_sent_to_the_matcher() -> None:
+    """The category is telemetry only — it never enters matching inputs."""
+    links = InMemoryGuardianChildLinkRepository()
+    await links.upsert_active(
+        guardian_user_id="guardian-001", child_user_id="child-001", now=BASE
+    )
+    tracker, matcher, incidents, _, _ = _make_tracker(links=links)
+    await tracker.evaluate_security(
+        assessment=_make_safety(category=SecurityCategory.COERCION),
+        assessment_id="assess-cat-1",
+    )
+
+    matcher.set_next(
+        IncidentMatchResult(
+            decision=IncidentMatchDecision.SAME_INCIDENT,
+            incident_id=(
+                await incidents.list_active("child-001", "chat-001", "security")
+            )[0].id,
+            reason="same",
+        )
+    )
+    await tracker.evaluate_security(
+        assessment=_make_safety(
+            summary="Another", evidence=("msg-7",), category=SecurityCategory.OTHER
+        ),
+        assessment_id="assess-cat-2",
+    )
+
+    assert matcher.calls, "matcher must have been invoked"
+    _, matcher_assessment, _candidates = matcher.calls[-1]
+    assert not hasattr(matcher_assessment, "category")

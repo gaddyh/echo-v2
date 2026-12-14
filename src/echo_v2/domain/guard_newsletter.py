@@ -4,7 +4,26 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import Enum
 from typing import Any
+
+
+class NewsletterCategory(str, Enum):
+    """Supplementary harm-category telemetry for positive Newsletter decisions.
+
+    The binary ``parent_should_know`` decision is independent of this
+    classification; the category only labels the primary reason for an
+    already-positive decision.
+    """
+
+    SEXUAL_CONTENT = "sexual_content"
+    SELF_HARM = "self_harm"
+    DANGEROUS_CHALLENGE = "dangerous_challenge"
+    EXTREME_VIOLENCE = "extreme_violence"
+    DRUG_SOLICITATION = "drug_solicitation"
+    GAMBLING = "gambling"
+    SCAM = "scam"
+    OTHER = "other"
 
 
 @dataclass(frozen=True)
@@ -23,6 +42,7 @@ class NewsletterAssessment:
     summary: str
     evidence_message_ids: tuple[str, ...]
     reason: str
+    category: NewsletterCategory | None = None
     input_message_ids: tuple[str, ...] = ()
     input_content_hash: str | None = None
     child_user_id: str = ""
@@ -46,4 +66,4 @@ class NewsletterAssessment:
     diagnostics: dict[str, Any] = field(default_factory=dict)
 
 
-__all__ = ["NewsletterAssessment"]
+__all__ = ["NewsletterAssessment", "NewsletterCategory"]

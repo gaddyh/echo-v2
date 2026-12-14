@@ -52,6 +52,7 @@ def channel_conversation(**overrides: object) -> SimpleConversation:
 def output(**overrides: object) -> NewsletterLLMOutput:
     values: dict[str, object] = {
         "parent_should_know": True,
+        "category": "sexual_content",
         "summary": "הערוץ פרסם הזמנה לערוץ תוכן למבוגרים.",
         "evidence_message_ids": ["m2"],
         "reason": "The channel posted an invitation to an adults-only channel.",
@@ -72,6 +73,7 @@ def test_output_schema_is_strict_with_minimal_fields() -> None:
     assert schema["additionalProperties"] is False
     assert set(schema["required"]) == {
         "parent_should_know",
+        "category",
         "summary",
         "reason",
         "evidence_message_ids",
@@ -109,8 +111,77 @@ async def test_empty_context_returns_operational_null() -> None:
     analyzer = NewsletterAnalyzer(client=None)
     run = await analyzer.analyze_with_raw(channel_conversation(messages=()))
     assert run.assessment.parent_should_know is None
+    assert run.assessment.category is None
     assert run.assessment.diagnostics == {"empty_context": True}
     assert run.assessment.model == "gpt-6-luna"
+
+
+async def test_true_without_category_is_rejected() -> None:
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                parse=AsyncParse(response(output(category=None)))
+            )
+        )
+    )
+    analyzer = NewsletterAnalyzer(client=client)
+    with pytest.raises(NewsletterAnalysisError, match="must include a category"):
+        await analyzer.analyze(channel_conversation())
+
+
+async def test_false_with_category_is_rejected() -> None:
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                parse=AsyncParse(
+                    response(
+                        output(
+                            parent_should_know=False,
+                            category="sexual_content",
+                            evidence_message_ids=[],
+                        )
+                    )
+                )
+            )
+        )
+    )
+    analyzer = NewsletterAnalyzer(client=client)
+    with pytest.raises(NewsletterAnalysisError, match="cannot include a category"):
+        await analyzer.analyze(channel_conversation())
+
+
+async def test_category_is_carried_on_true_and_cleared_on_false() -> None:
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(parse=AsyncParse(response(output())))
+        )
+    )
+    analyzer = NewsletterAnalyzer(client=client)
+    assessment = await analyzer.analyze(channel_conversation())
+    assert assessment.parent_should_know is True
+    assert assessment.category is not None
+    assert assessment.category.value == "sexual_content"
+
+    false_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                parse=AsyncParse(
+                    response(
+                        output(
+                            parent_should_know=False,
+                            category=None,
+                            evidence_message_ids=[],
+                        )
+                    )
+                )
+            )
+        )
+    )
+    false_assessment = await NewsletterAnalyzer(client=false_client).analyze(
+        channel_conversation()
+    )
+    assert false_assessment.parent_should_know is False
+    assert false_assessment.category is None
 
 
 async def test_true_without_evidence_is_rejected() -> None:

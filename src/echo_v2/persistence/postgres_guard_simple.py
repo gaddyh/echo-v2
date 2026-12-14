@@ -12,8 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from echo_v2.domain.guard_exposure import ExposureAssessment
 from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload
-from echo_v2.domain.guard_newsletter import NewsletterAssessment
-from echo_v2.domain.guard_simple import ChildRole, SafetyAssessment
+from echo_v2.domain.guard_newsletter import NewsletterAssessment, NewsletterCategory
+from echo_v2.domain.guard_simple import ChildRole, SafetyAssessment, SecurityCategory
 from echo_v2.persistence.guard_judge_evaluations import enqueue_guard_judge_job
 from echo_v2.persistence.guard_simple_repositories import (
     BatchCommitOutcome,
@@ -50,6 +50,7 @@ class PostgresGuardSimpleAssessmentRepository:
             "window_end": assessment.window_end,
             "parent_should_know": assessment.parent_should_know,
             "child_role": assessment.child_role.value,
+            "category": assessment.category.value if assessment.category else None,
             "summary": assessment.summary,
             "reason": assessment.reason,
             "evidence_message_ids": list(assessment.evidence_message_ids),
@@ -296,6 +297,7 @@ class PostgresGuardSimpleAssessmentRepository:
             "window_end": assessment.window_end,
             "parent_should_know": assessment.parent_should_know,
             "child_role": assessment.child_role.value,
+            "category": assessment.category.value if assessment.category else None,
             "summary": assessment.summary,
             "reason": assessment.reason,
             "evidence_message_ids": list(assessment.evidence_message_ids),
@@ -887,6 +889,7 @@ def _to_domain(row: GuardSimpleAssessmentRow) -> SafetyAssessment:
         window_end=row.window_end,
         parent_should_know=row.parent_should_know,
         child_role=ChildRole(row.child_role),
+        category=SecurityCategory(row.category) if row.category else None,
         summary=row.summary,
         reason=row.reason,
         evidence_message_ids=tuple(row.evidence_message_ids),
@@ -919,6 +922,7 @@ def _newsletter_values(assessment: NewsletterAssessment) -> dict[str, Any]:
         "window_start": assessment.window_start,
         "window_end": assessment.window_end,
         "parent_should_know": assessment.parent_should_know,
+        "category": assessment.category.value if assessment.category else None,
         "summary": assessment.summary,
         "reason": assessment.reason,
         "evidence_message_ids": list(assessment.evidence_message_ids),
@@ -951,6 +955,7 @@ def _to_newsletter_domain(row: GuardNewsletterAssessmentRow) -> NewsletterAssess
         window_start=row.window_start,
         window_end=row.window_end,
         parent_should_know=row.parent_should_know,
+        category=NewsletterCategory(row.category) if row.category else None,
         summary=row.summary,
         reason=row.reason,
         evidence_message_ids=tuple(row.evidence_message_ids),

@@ -52,6 +52,7 @@ def output(**overrides: object) -> SimpleSafetyLLMOutput:
     values: dict[str, object] = {
         "parent_should_know": True,
         "child_role": ChildRole.TARGET,
+        "category": "bullying",
         "summary": "The child is being repeatedly targeted.",
         "evidence_message_ids": ["m1", "m2"],
         "reason": "The messages describe repeated targeted behavior.",
@@ -76,6 +77,7 @@ def test_output_schema_is_strict_and_has_only_simple_fields() -> None:
     assert set(schema["required"]) == {
         "parent_should_know",
         "child_role",
+        "category",
         "summary",
         "evidence_message_ids",
         "reason",
@@ -281,6 +283,7 @@ async def test_safe_output_can_have_no_evidence() -> None:
             output(
                 parent_should_know=False,
                 child_role=ChildRole.PARTICIPANT,
+                category=None,
                 evidence_message_ids=[],
                 summary="No actionable concern found.",
             )
@@ -321,6 +324,80 @@ def test_null_decision_is_rejected_by_the_output_schema() -> None:
             evidence_message_ids=["m1"],
             reason="Insufficient evidence.",
         )
+
+
+@pytest.mark.asyncio
+async def test_true_output_requires_exactly_one_category() -> None:
+    """The supplementary category is required on true decisions."""
+    client = MagicMock()
+    client.chat.completions.parse = AsyncMock(
+        return_value=response(output(category=None))
+    )
+    analyzer = SimpleSafetyAnalyzer(client=client, max_retries=0)
+
+    with pytest.raises(SimpleAnalysisError, match="must include a category"):
+        await analyzer.analyze(conversation())
+
+
+@pytest.mark.asyncio
+async def test_false_output_cannot_include_a_category() -> None:
+    client = MagicMock()
+    client.chat.completions.parse = AsyncMock(
+        return_value=response(
+            output(
+                parent_should_know=False,
+                child_role=ChildRole.PARTICIPANT,
+                category="bullying",
+                evidence_message_ids=[],
+                summary="No actionable concern found.",
+            )
+        )
+    )
+    analyzer = SimpleSafetyAnalyzer(client=client, max_retries=0)
+
+    with pytest.raises(SimpleAnalysisError, match="cannot include a category"):
+        await analyzer.analyze(conversation())
+
+
+@pytest.mark.asyncio
+async def test_category_is_carried_on_true_and_cleared_on_false() -> None:
+    client = MagicMock()
+    client.chat.completions.parse = AsyncMock(return_value=response(output()))
+    analyzer = SimpleSafetyAnalyzer(client=client, max_retries=0)
+
+    assessment = await analyzer.analyze(conversation())
+
+    assert assessment.parent_should_know is True
+    assert assessment.category is not None
+    assert assessment.category.value == "bullying"
+
+    false_client = MagicMock()
+    false_client.chat.completions.parse = AsyncMock(
+        return_value=response(
+            output(
+                parent_should_know=False,
+                child_role=ChildRole.PARTICIPANT,
+                category=None,
+                evidence_message_ids=[],
+                summary="No actionable concern found.",
+            )
+        )
+    )
+    false_assessment = await SimpleSafetyAnalyzer(
+        client=false_client, max_retries=0
+    ).analyze(conversation())
+    assert false_assessment.parent_should_know is False
+    assert false_assessment.category is None
+
+
+@pytest.mark.asyncio
+async def test_empty_context_assessment_has_no_category() -> None:
+    analyzer = SimpleSafetyAnalyzer(client=MagicMock(), max_retries=0)
+
+    assessment = await analyzer.analyze(conversation(messages=()))
+
+    assert assessment.parent_should_know is None
+    assert assessment.category is None
 
 
 def test_parent_should_know_is_required_and_boolean() -> None:
