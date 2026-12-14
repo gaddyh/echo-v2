@@ -25,6 +25,7 @@ Unclassified pinned right above the Total row.
 from echo_v2.app.guard_agreement_components import (
     GUARD_AGREEMENT_CSS,
     GUARD_AGREEMENT_JS,
+    GUARD_REVIEW_PANEL_JS,
 )
 
 GUARD_OVERVIEW_PAGE = (
@@ -125,10 +126,11 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 <section id="judge-investigation" class="panel" hidden><div id="judge-investigation-body"></div></section>
 
 <section class="panel" id="candidates">
-<div class="section-head"><h2>What did we learn from investigations?</h2><span class="tiny" id="candidates-meta"></span></div>
-<p class="caption">Human validations from investigation panels become canonical-Gold regression candidates immediately and synchronously. Approval records the decision only — Gold incorporation stays the manual export → PR merge → <code>sync_guard_datasets.py</code> workflow.</p>
+<div class="section-head"><h2>What did we learn from feedback?</h2><span class="tiny" id="candidates-meta"></span></div>
+<p class="caption">Human validations from BOTH feedback sources — investigation panels and blind representative reviews — become canonical-Gold regression candidates immediately and synchronously. Approval records the decision only — Gold incorporation stays the manual export → PR merge → <code>sync_guard_datasets.py</code> workflow. Approving or rejecting a candidate never affects the quality estimates above the estimator.</p>
 <div id="candidate-summary"></div>
 <div class="toolbar"><label for="candidate-guard-filter">Guard</label><select id="candidate-guard-filter"><option value="">All guards</option><option value="security">Security</option><option value="exposure">Exposure</option><option value="newsletter">Newsletter</option></select>
+<label for="candidate-source-filter">Source</label><select id="candidate-source-filter"><option value="">Both sources</option><option value="investigation">Investigation</option><option value="representative">Representative</option></select>
 <label for="candidate-status-filter">Status</label><select id="candidate-status-filter"><option value="">All statuses</option><option value="awaiting_approval">Awaiting approval</option><option value="approved">Approved</option><option value="conflict">Conflicts</option><option value="in_gold">In Gold</option><option value="rejected">Rejected</option><option value="no_candidate">No candidate</option><option value="unavailable">Unavailable</option></select></div>
 <div id="candidate-list"></div>
 <button type="button" class="btn" id="candidate-more" hidden>Load more</button>
@@ -136,9 +138,15 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 </section>
 
 <section class="panel" id="quality">
-<div class="section-head"><h2>How accurate are we?</h2></div>
+<div class="section-head"><h2>How accurate are we?</h2><span class="tiny" id="quality-period"></span></div>
+<p class="caption">Statistically corrected quality against human ground truth, estimated from the stratified representative review sample (blind labels only). Analyzer–judge agreement in “Where might we be wrong?” is never reported as accuracy.</p>
+<div class="toolbar">
+<button type="button" class="btn" id="review-next" title="Open the oldest pending blind review from the FIFO sample queue">Review next sample</button>
+<span class="tiny" id="review-next-meta"></span>
+</div>
 <div id="quality-body"></div>
 </section>
+<section id="quality-review-detail" class="panel" hidden><div id="quality-review-detail-body"></div></section>
 
 <section class="panel" id="value">
 <div class="section-head"><h2>Are we helping parents?</h2><span class="tiny" id="value-period"></span></div>
@@ -154,6 +162,7 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 </main><script>
 """
     + GUARD_AGREEMENT_JS
+    + GUARD_REVIEW_PANEL_JS
     + r"""
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&','<':'<','>':'>','"':'"',"'":'&#39;'}[c]));
 const fmt=v=>v?new Date(v).toLocaleString():'—';
@@ -248,15 +257,86 @@ function renderDetail(overview){
   }
   $('discovery-context').innerHTML=`<div class="counters">${chips.join('')}</div><p class="tiny">Positive assessments are analyzer YES decisions — repeated positives merged into one open incident never create a new incident record. Current-state counts ignore the selected period.</p>`;
 }
-function renderQuality(stats){
-  const s=stats||{};
-  const pending='Awaiting labeled human-review samples and the planned PPI estimator';
-  $('quality-body').innerHTML=`<div class="metrics">
-<div class="metric"><span class="klabel">Precision · 95% CI</span><strong class="na">N/A</strong><span class="ksub">${esc(pending)}</span></div>
-<div class="metric"><span class="klabel">Recall · 95% CI</span><strong class="na">N/A</strong><span class="ksub">${esc(pending)}</span></div>
-<div class="metric"><span class="klabel">Human-reviewed sample</span><strong>${metricValue(s.reviewed)}</strong><span class="ksub">of ${metricValue(s.selected_total)} selected for review</span></div>
-</div>
-<p class="tiny">Production precision and recall require the stratified human-review sample to be fully labeled and the planned PPI estimator; analyzer–judge agreement above is never reported as accuracy. <a href="/debug/guard/admin#review-sampling">Open the human-review queue</a>.</p>`;
+function renderQuality(data){
+  const guards=data?.guards||[];
+  const ci=m=>!m||m.value===null||m.value===undefined?'<span class="na">N/A</span>':`${pct(m.value)} <span class="tiny">[${m.ci_low===null||m.ci_low===undefined?'—':(100*m.ci_low).toFixed(1)}–${m.ci_high===null||m.ci_high===undefined?'—':(100*m.ci_high).toFixed(1)}%]</span>`;
+  const count=m=>!m||m.value===null||m.value===undefined?'<span class="na">N/A</span>':`${num(m.value,1)} <span class="tiny">[${m.ci_low===null||m.ci_low===undefined?'—':(100*m.ci_low).toFixed(1)}–${m.ci_high===null||m.ci_high===undefined?'—':(100*m.ci_high).toFixed(1)}]</span>`;
+  const componentBlock=(name,c)=>{
+    const cm=c.confusion_matrix||{};
+    const direct=c.direct_observed||{};
+    return `<div class="detail"><summary>${esc(name)} — corrected estimates with 95% CI (delta method, logit scale)</summary>
+    <div class="metrics">
+    <div class="metric"><span class="klabel">Precision · 95% CI</span><strong>${ci(c.precision)}</strong><span class="ksub">estimated vs human truth</span></div>
+    <div class="metric"><span class="klabel">Recall · 95% CI</span><strong>${ci(c.recall)}</strong><span class="ksub">estimated vs human truth</span></div>
+    <div class="metric"><span class="klabel">Specificity</span><strong>${ci(c.specificity)}</strong></div>
+    <div class="metric"><span class="klabel">Accuracy</span><strong>${ci(c.accuracy)}</strong></div>
+    <div class="metric"><span class="klabel">FPR</span><strong>${ci(c.false_positive_rate)}</strong></div>
+    <div class="metric"><span class="klabel">FNR</span><strong>${ci(c.false_negative_rate)}</strong></div>
+    <div class="metric"><span class="klabel">F1</span><strong>${ci(c.f1)}</strong></div>
+    </div>
+    <div class="table-wrap"><table class="table"><thead><tr><th scope="col">Estimated confusion matrix</th><th scope="col" class="num">Count · 95% CI</th></tr></thead><tbody>
+    <tr><td>True positive</td><td class="num">${count(cm.true_positive)}</td></tr>
+    <tr><td>False positive</td><td class="num">${count(cm.false_positive)}</td></tr>
+    <tr><td>False negative</td><td class="num">${count(cm.false_negative)}</td></tr>
+    <tr><td>True negative</td><td class="num">${count(cm.true_negative)}</td></tr>
+    <tr><td>Determinable population</td><td class="num">${count(cm.determinable)}</td></tr>
+    </tbody></table></div>
+    <p class="tiny">Direct human-reviewed observations (no correction): ${num(direct.agreement)} agree · ${num(direct.disagreement)} disagree · ${num(direct.insufficient)} insufficient information, over ${num(direct.binary_labels)} binary blind labels. Insufficient-information labels are never counted as false; metrics condition on determinable ground truth.</p></div>`
+  };
+  const statePill=s=>s==='complete'?'<span class="pill ok">complete</span>':s==='preliminary'?'<span class="pill warning">preliminary</span>':'<span class="pill na">unavailable</span>';
+  $('quality-body').innerHTML=guards.length?guards.map(g=>{
+    const cov=g.coverage||{},est=g.estimate||{};
+    const strata=(cov.strata||[]).map(s=>`${s.analyzer_decision}/${s.judge_decision}: ${num(s.census)} (${num(s.reviewed)} reviewed)`).join(' · ')||'—';
+    const exclusions=Object.entries(cov.exclusions_by_reason||{}).map(([reason,count])=>`${num(count)} ${esc(reason)}`).join(', ')||'none';
+    const versions=(cov.version_mix||[]).map(v=>`${num(v.count)} × ${esc(v.analyzer_prompt_version||'?')}/${esc(v.judge_prompt_version||'?')}`).join(', ')||'—';
+    return `<div class="detail" open><summary>${pill(g.guard_type)} quality vs human ground truth ${statePill(cov.state)}</summary>
+    <div class="counters">
+    <div class="chip">Production assessments<b>${num(cov.assessments)}</b></div>
+    <div class="chip">Judged assessments<b>${num(cov.judged_assessments)}</b></div>
+    <div class="chip">Eligible pairs<b>${num(cov.eligible_pairs)}</b></div>
+    <div class="chip">Selected<b>${num(cov.selected)}</b></div>
+    <div class="chip">Reviewed<b>${num(cov.reviewed)}</b></div>
+    <div class="chip">Pending review<b>${num(cov.pending)}</b></div>
+    <div class="chip">Expired<b>${num(cov.expired)}</b></div>
+    <div class="chip">Pre-cutover selected (architecture-restricted)<b>${num(cov.pre_cutover_selected)}</b></div>
+    <div class="chip">Insufficient-information labels<b>${num(cov.insufficient_information_labels)}</b></div>
+    <div class="chip">Excluded for prior exposure (non-response)<b>${num(cov.prior_exposure_excluded)}</b></div>
+    </div>
+    <p class="tiny">Population: eligible binary analyzer–judge pairs (latest judgment per assessment) created since ${esc(new Date(data?.population_since||data?.since).toLocaleString())} — the bounded conversation-window architecture era (≤50-message day-scoped windows, deployed 2026-12-12). The review queue, coverage and estimator share this population. Pre-cutover selections stay in the frame for audit. Operational exclusions (never counted as errors): ${exclusions}.</p>
+    <p class="tiny">Strata (analyzer/judge, census — reviewed): ${strata}. Version mix: ${versions}.</p>
+    ${est.assumption?`<p class="caption">${esc(est.assumption)}</p>`:''}
+    ${componentBlock('Analyzer',est.analyzer||{})}
+    ${componentBlock('Judge',est.judge||{})}
+    </div>`
+  }).join(''):'<p class="empty">Quality estimates are unavailable.</p>';
+}
+async function loadQualityEstimates(seq){
+  const r=await fetch('/api/debug/guard/admin/quality-estimates?period='+$('judge-period').value);
+  if(!r.ok){if(seq===statsSeq)renderQuality(null);return}
+  const d=await r.json();
+  if(seq!==statsSeq)return;
+  renderQuality(d);
+}
+async function reviewNextSample(){
+  const meta=$('review-next-meta');if(meta)meta.textContent='';
+  const r=await fetch('/api/debug/guard/admin/review-samples?status=selected&limit=1');
+  if(!r.ok){if(meta)meta.textContent='Review queue unavailable.';return}
+  const d=await r.json();
+  const next=(d.items||[])[0];
+  if(!next){if(meta)meta.textContent='No pending blind reviews — the sample queue is fully reviewed.';return}
+  const panel=$('quality-review-detail');panel.hidden=false;
+  $('quality-review-detail-body').innerHTML='<p class="empty">Loading sample…</p>';
+  panel.scrollIntoView({behavior:'smooth',block:'start'});
+  const detail=await fetch('/api/debug/guard/admin/review-samples/'+encodeURIComponent(next.sample_id));
+  if(detail.status===404){$('quality-review-detail-body').innerHTML='<p class="empty">Sample unavailable for review.</p>';return}
+  if(!detail.ok){$('quality-review-detail-body').innerHTML=unavailable('representative review sample');return}
+  // Immediate recalculation contract: a submitted label derives the
+  // regression candidate synchronously (shown in the label status) and
+  // refreshes the quality estimates and candidate list (computation on
+  // read — no worker, no cache).
+  guardReviewRenderDetail(await detail.json(),$('quality-review-detail-body'),()=>{
+    const stats=++statsSeq;loadQualityEstimates(stats);refreshRegressionCandidates();
+  });
 }
 function renderValue(overview,ops){
   const feedback=overview.sections?.feedback||{},latency=overview.sections?.latency||{};
@@ -303,6 +383,7 @@ function renderPeriodBadges(){
   const label=periodLabel();
   $('discovery-period').textContent=label;
   $('uncertainty-period').textContent=label;
+  $('quality-period').textContent=label;
   $('value-period').textContent=label;
   $('economics-period').textContent=label;
 }
@@ -352,10 +433,11 @@ async function loadRegressionCandidates(append=false){
   // or auto-refresh) captures its sequence; responses from a superseded
   // load are discarded so old results never overwrite newer ones.
   const seq=++candidateLoadSeq;
-  if(!append){candidateFilters={guard_type:$('candidate-guard-filter').value,status:$('candidate-status-filter').value};candidateCursor=null;candidateItems=[]}
+  if(!append){candidateFilters={guard_type:$('candidate-guard-filter').value,status:$('candidate-status-filter').value,source:$('candidate-source-filter').value};candidateCursor=null;candidateItems=[]}
   const q=new URLSearchParams({limit:50});
   if(candidateFilters.guard_type)q.set('guard_type',candidateFilters.guard_type);
   if(candidateFilters.status)q.set('status',candidateFilters.status);
+  if(candidateFilters.source)q.set('source',candidateFilters.source);
   if(append&&candidateCursor){q.set('before_reviewed_at',candidateCursor.reviewed_at);q.set('before_evaluation_id',candidateCursor.evaluation_id)}
   const r=await fetch('/api/debug/guard/admin/regression-candidates?'+q);
   if(seq!==candidateLoadSeq)return;
@@ -366,13 +448,15 @@ async function loadRegressionCandidates(append=false){
   candidateCursor=d.next_cursor;
   candidateDecisionsEnabled=d.decisions_enabled!==false;
   const s=d.summary||{};
-  $('candidate-summary').innerHTML=`<div class="counters"><div class="chip">Awaiting approval<b>${num(s.awaiting_approval)}</b></div><div class="chip">Approved<b>${num(s.approved)}</b></div><div class="chip">Conflicts / requires clarification<b>${num(s.conflicts)}</b></div><div class="chip">Already represented in Gold<b>${num(s.in_gold)}</b></div><div class="chip">Rejected or unavailable<b>${num(s.rejected_or_unavailable)}</b></div></div>`;
+  const bySource=s.by_source||{};
+  $('candidate-summary').innerHTML=`<div class="counters"><div class="chip">Awaiting approval<b>${num(s.awaiting_approval)}</b></div><div class="chip">Approved<b>${num(s.approved)}</b></div><div class="chip">Conflicts / requires clarification<b>${num(s.conflicts)}</b></div><div class="chip">Already represented in Gold<b>${num(s.in_gold)}</b></div><div class="chip">Rejected or unavailable<b>${num(s.rejected_or_unavailable)}</b></div><div class="chip">From investigations<b>${num(bySource.investigation)}</b></div><div class="chip">From representative reviews<b>${num(bySource.representative)}</b></div></div>`;
   const rows=candidateItems.map(x=>{
     const statusHtml=CANDIDATE_STATUS_PILLS[x.status]||esc(x.status);
+    const sourceHtml=(x.sources||[x.source]).map(source=>source==='representative'?'<span class="pill exposure">representative</span>':'<span class="pill security">investigation</span>').join(' ');
     const actions=x.human_ground_truth?(candidateDecisionsEnabled?`<button type="button" class="btn" data-candidate-decision="approved" data-evaluation-id="${esc(x.evaluation_id)}">Approve</button> <button type="button" class="btn" data-candidate-decision="rejected" data-evaluation-id="${esc(x.evaluation_id)}">Reject</button>`:'<span class="tiny">decisions disabled pending retention approval</span>'):'';
-    return `<tr class="clickable" data-judge-evaluation-id="${esc(x.evaluation_id)}" title="Open the investigation panel for this validation"><td>${fmt(x.reviewed_at)}</td><td>${pill(x.guard_type)}</td><td>${cell(x.analyzer_decision)}</td><td>${cell(x.judge_decision)}</td><td>${candidateGroundTruthText(x.human_ground_truth)}</td><td>${(x.failure_categories||[]).map(esc).join(', ')||'—'}</td><td>${statusHtml}${x.status_reason?`<div class="tiny">${esc(x.status_reason)}</div>`:''}</td><td>${actions}</td></tr>`
+    return `<tr class="clickable" data-judge-evaluation-id="${esc(x.evaluation_id)}" title="Open the investigation panel for this validation"><td>${fmt(x.reviewed_at)}</td><td>${pill(x.guard_type)}</td><td>${sourceHtml}</td><td>${cell(x.analyzer_decision)}</td><td>${cell(x.judge_decision)}</td><td>${candidateGroundTruthText(x.human_ground_truth)}</td><td>${(x.failure_categories||[]).map(esc).join(', ')||'—'}</td><td>${statusHtml}${x.status_reason?`<div class="tiny">${esc(x.status_reason)}</div>`:''}</td><td>${actions}</td></tr>`
   });
-  $('candidate-list').innerHTML=rows.length?table(['Reviewed at','Guard','Analyzer decision','Judge decision','Human ground truth','Failure category','Status','Actions'],rows,{tall:true}):'<p class="empty">No regression candidates match these filters.</p>';
+  $('candidate-list').innerHTML=rows.length?table(['Reviewed at','Guard','Source','Analyzer decision','Judge decision','Human ground truth','Failure category','Status','Actions'],rows,{tall:true}):'<p class="empty">No regression candidates match these filters.</p>';
   $('candidate-more').hidden=!candidateCursor;
   const gold=d.gold_source||{};
   $('candidates-footnote').textContent=gold.available?`Gold-membership statuses are indicative — derived from the deployed canonical Gold file (sha256 ${String(gold.sha256||'').slice(0,12)}…), which may lag the repository. The export/merge flow is authoritative.`:'Gold-membership statuses are unavailable (no readable canonical Gold file) — never treated as in-Gold without verification.';
@@ -416,7 +500,7 @@ async function loadIncidents(filters,append=false){
 async function loadAll(){
   const seq=++overviewSeq,stats=++statsSeq;
   renderPeriodBadges();
-  await Promise.all([loadOverview(seq),loadOpsSnapshot(seq),loadJudgeAgreement(),loadReviewStats(stats),loadRegressionCandidates()]);
+  await Promise.all([loadOverview(seq),loadOpsSnapshot(seq),loadJudgeAgreement(),loadQualityEstimates(stats),loadRegressionCandidates()]);
   if(seq!==overviewSeq)return;
   renderHero(state.overviewSnapshot||{sections:{}},state.opsSnapshot||{sections:{}});
   $('clock').textContent='generated '+new Date(state.overviewSnapshot?.generated_at||Date.now()).toLocaleTimeString();
@@ -425,6 +509,9 @@ document.addEventListener('click',e=>{
   const decision=e.target.closest('[data-candidate-decision]');
   if(decision){decideRegressionCandidate(decision.dataset.evaluationId,decision.dataset.candidateDecision);return}
   if(handleAgreementClick(e))return;
+  if(handleGuardReviewClick(e))return;
+  const reviewNext=e.target.closest('#review-next');
+  if(reviewNext){reviewNextSample();return}
   const sortHead=e.target.closest('[data-category-sort]');
   if(sortHead){setCategorySort(sortHead.dataset.categorySort);return}
   const drill=e.target.closest('[data-incident-drill]');
@@ -438,9 +525,11 @@ document.addEventListener('click',e=>{
 });
 $('refresh').onclick=loadAll;
 $('pause').onclick=()=>{state.paused=!state.paused;$('pause').textContent=state.paused?'Resume auto':'Pause auto';$('clock').textContent=state.paused?'auto-refresh paused':''};
-bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();loadReviewStats(stats)});
+guardReviewBindClose(()=>{$('quality-review-detail').hidden=true});
+bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();loadQualityEstimates(stats)});
 $('judge-period').onchange=()=>{$('incident-browser').hidden=true;loadAll()};
 $('candidate-guard-filter').onchange=()=>loadRegressionCandidates();
+$('candidate-source-filter').onchange=()=>loadRegressionCandidates();
 $('candidate-status-filter').onchange=()=>loadRegressionCandidates();
 loadAll();
 setInterval(()=>{if(!state.paused)loadAll()},60000);

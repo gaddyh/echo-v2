@@ -1758,6 +1758,14 @@ def create_app() -> FastAPI:
         ).lower()
         in ("1", "true", "yes"),
     )
+    from echo_v2.services.guard_quality_estimation import (
+        GuardQualityEstimationService,
+    )
+
+    guard_quality_estimation_service = GuardQualityEstimationService(
+        session_factory=repos.session_factory,
+        sampling=guard_review_sampling_service,
+    )
     ops_health_rules = OpsHealthRules(ops_center_settings)
     ops_error_view = OpsErrorView(
         session_factory=repos.session_factory,
@@ -1779,6 +1787,7 @@ def create_app() -> FastAPI:
         guard_review_sampling=guard_review_sampling_service,
         guard_overview_service=guard_overview_service,
         guard_regression_candidates=guard_regression_candidates_service,
+        guard_quality_estimation=guard_quality_estimation_service,
     )
     guard_demo_router = build_guard_demo_router(live_compare=guard_live_compare)
 

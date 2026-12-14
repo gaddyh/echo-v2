@@ -72,6 +72,26 @@ _TRANSIENT_EXCLUSION_REASONS = (
     "execution_failure",
 )
 
+# Production cutover of the bounded conversation-window architecture
+# (PR #189: GUARD_SIMPLE_MESSAGE_CAP 100 → 50, day-scoped bounded batches
+# with per-chat locking): 2026-12-12 03:27:59.995813 UTC, verified from the
+# migration-0079 backfill stamp (every pre-deploy message was stamped
+# guard_processed_at = NOW() in the deploy transaction; the deploy ran 63
+# seconds after the merge). The bounded-window change did NOT bump analyzer
+# versions — Security 2026-12-11.1 / Exposure 2026-12-10.1 were live at
+# the cutover and natural names (PR #190) bumped both to 2026-12-12.1
+# later that day — so analyzer_version alone cannot identify bounded-window
+# assessments. Message counts are never used as the criterion either (a
+# pre-cutover window can also carry ≤ 50 messages by chance); eligibility
+# is the evaluation creation time against the cutover. Frame rows are never
+# deleted or resampled: pre-cutover selections stay in the frame for
+# audit, but the default review queue and the estimation population are
+# restricted to post-cutover units so the queue, the sampling coverage and
+# the estimator share one eligible population.
+GUARD_BOUNDED_WINDOW_CUTOVER = datetime(
+    2026, 12, 12, 3, 27, 59, 995813, tzinfo=timezone.utc
+)
+
 
 @dataclass(frozen=True)
 class GuardReviewSamplingPolicy:
@@ -429,9 +449,12 @@ class GuardReviewSamplingService:
     ) -> list[dict[str, Any]]:
         """Target population for estimation: latest judgment per assessment, THEN eligibility.
 
-        This is the executable population contract for the future
-        estimator (PR3). It mirrors the agreement-matrix semantics
-        exactly, computed from the persistent frame:
+        This is the executable population contract for the estimator. It
+        mirrors the agreement-matrix semantics exactly, computed from the
+        persistent frame, restricted to the bounded conversation-window
+        architecture era (``GUARD_BOUNDED_WINDOW_CUTOVER``) — the same
+        eligible population as the default review queue and the sampling
+        coverage:
 
         - Units are judged evaluations; for each assessment the LATEST
           frame row (by ``evaluation_created_at DESC, id DESC``) is the
@@ -448,6 +471,12 @@ class GuardReviewSamplingService:
           current unit is unlabeled is non-response, not a substituted
           observation from a superseded evaluation. Superseded labels
           stay in the frame for audit only.
+        - Pre-cutover units (created before the bounded-window
+          architecture went to production) are excluded from this
+          population: their frame rows and any labels are preserved for
+          audit, never deleted or resampled — they are simply not part
+          of the default estimation population of the current
+          architecture.
         - Window filters use ``evaluation_created_at`` (the judged
           evaluation's creation — the same field the matrix windows on),
           NOT the frame-row persistence timestamps. For windows within
@@ -468,6 +497,9 @@ class GuardReviewSamplingService:
                     """
                     SELECT sample_id, evaluation_id, assessment_id, guard_type,
                            analyzer_decision, judge_decision,
+                           analyzer_model, analyzer_prompt_version,
+                           analyzer_version, judge_model,
+                           judge_prompt_version,
                            inclusion_probability, sampling_policy_version,
                            status, human_label, exclusion_reason,
                            evaluation_created_at, selection_decided_at,
@@ -477,7 +509,11 @@ class GuardReviewSamplingService:
                                s.evaluation_id::text AS evaluation_id,
                                s.assessment_id::text AS assessment_id,
                                s.guard_type, s.analyzer_decision,
-                               s.judge_decision, s.inclusion_probability,
+                               s.judge_decision, s.analyzer_model,
+                               s.analyzer_prompt_version,
+                               s.analyzer_version, s.judge_model,
+                               s.judge_prompt_version,
+                               s.inclusion_probability,
                                s.sampling_policy_version, s.status,
                                s.human_label, s.exclusion_reason,
                                s.evaluation_created_at,
@@ -490,6 +526,8 @@ class GuardReviewSamplingService:
                         FROM guard_review_samples AS s
                         WHERE s.guard_type = :guard_type
                           AND s.evaluation_created_at >= :since
+                          AND s.evaluation_created_at
+                              >= :architecture_cutover
                           AND (CAST(:until AS timestamptz) IS NULL
                                OR s.evaluation_created_at < :until)
                     ) AS ranked
@@ -497,7 +535,12 @@ class GuardReviewSamplingService:
                     ORDER BY ranked.evaluation_created_at, ranked.sample_id
                     """
                 ),
-                {"guard_type": guard_type, "since": since, "until": until},
+                {
+                    "guard_type": guard_type,
+                    "since": since,
+                    "until": until,
+                    "architecture_cutover": GUARD_BOUNDED_WINDOW_CUTOVER,
+                },
             )
             return [dict(row) for row in result.mappings().all()]
 
@@ -514,6 +557,12 @@ class GuardReviewSamplingService:
     ) -> dict[str, Any]:
         """FIFO queue ordered by the original evaluation creation time.
 
+        Restricted to the bounded conversation-window architecture era
+        (``GUARD_BOUNDED_WINDOW_CUTOVER``): pre-cutover selections stay in
+        the frame (preserved, never resampled) but never enter the default
+        review queue — the queue, the sampling coverage and the estimator
+        share one eligible population.
+
         Pending (``selected``) items never expose analyzer/judge
         decisions, models, or the stratum — the representative review is
         blind until the initial label is submitted.
@@ -523,6 +572,7 @@ class GuardReviewSamplingService:
         clauses = [
             "(CAST(:guard_type AS text) IS NULL OR guard_type = :guard_type)",
             "(CAST(:status AS text) IS NULL OR status = :status)",
+            "evaluation_created_at >= :architecture_cutover",
             (
                 "(CAST(:before_created_at AS timestamptz) IS NULL OR "
                 "(evaluation_created_at, id) > (:before_created_at, "
@@ -545,6 +595,7 @@ class GuardReviewSamplingService:
                 {
                     "guard_type": guard_type,
                     "status": status,
+                    "architecture_cutover": GUARD_BOUNDED_WINDOW_CUTOVER,
                     "before_created_at": before_created_at,
                     "before_id": before_id,
                     "limit": limit + 1,
@@ -590,13 +641,24 @@ class GuardReviewSamplingService:
         }
 
     async def stats(self) -> dict[str, Any]:
+        """Frame counters over the eligible (post-cutover) population.
+
+        The queue, coverage and estimator share the eligible population, so
+        the primary counters exclude pre-cutover rows; the pre-cutover
+        breakdown is reported alongside (historical selections are
+        preserved in the frame — never deleted or resampled).
+        """
         async with self._session_factory() as session:
             result = await session.execute(
                 text(
                     "SELECT status, coalesce(human_label, '') AS label, "
+                    "(evaluation_created_at < :architecture_cutover) "
+                    "AS pre_cutover, "
                     "count(*) AS count FROM guard_review_samples "
-                    "GROUP BY status, coalesce(human_label, '')"
-                )
+                    "GROUP BY status, coalesce(human_label, ''), "
+                    "(evaluation_created_at < :architecture_cutover)"
+                ),
+                {"architecture_cutover": GUARD_BOUNDED_WINDOW_CUTOVER},
             )
             rows = [dict(row) for row in result.mappings().all()]
         counters: dict[str, int] = {
@@ -607,6 +669,9 @@ class GuardReviewSamplingService:
             "expired": 0,
             "not_selected": 0,
             "excluded": 0,
+            "pre_cutover_selected_pending": 0,
+            "pre_cutover_reviewed": 0,
+            "pre_cutover_expired": 0,
         }
         for row in rows:
             status, label, count = (
@@ -614,6 +679,14 @@ class GuardReviewSamplingService:
                 row["label"],
                 int(row["count"]),
             )
+            if row["pre_cutover"]:
+                if status == "selected":
+                    counters["pre_cutover_selected_pending"] += count
+                elif status == "reviewed":
+                    counters["pre_cutover_reviewed"] += count
+                elif status == "expired":
+                    counters["pre_cutover_expired"] += count
+                continue
             if status == "selected":
                 counters["selected_pending"] += count
             elif status == "reviewed":
@@ -633,6 +706,13 @@ class GuardReviewSamplingService:
             counters["selected_pending"] + reviewed + counters["expired"]
         )
         counters["reviewed"] = reviewed
+        # Architecture restriction reporting: how many selected samples
+        # remain eligible, and how many historical selections it excludes.
+        counters["pre_cutover_selected_total"] = (
+            counters["pre_cutover_selected_pending"]
+            + counters["pre_cutover_reviewed"]
+            + counters["pre_cutover_expired"]
+        )
         return counters
 
     async def sample_detail(
@@ -813,6 +893,29 @@ class GuardReviewSamplingService:
             ),
             "label_history": history,
             "evaluation_id": str(row.evaluation_id),
+            # Revealed-model explanations (post-label only): the persisted
+            # assessment-time outputs — the reviewer judges the conversation
+            # blind first, then sees why the models decided as they did.
+            "agreement_stratum": (
+                f"{row.analyzer_decision}/{row.judge_decision}"
+                if row.analyzer_decision is not None and row.judge_decision is not None
+                else None
+            ),
+            "analyzer_reason": (
+                (evaluation.analyzer_output or {}).get("reason")
+                if evaluation is not None
+                else None
+            ),
+            "judge_correction": (
+                (evaluation.judge_result or {}).get("expected_correction")
+                if evaluation is not None
+                else None
+            ),
+            "judge_failure_categories": (
+                (evaluation.judge_result or {}).get("failure_categories") or []
+                if evaluation is not None
+                else []
+            ),
         }
         if evaluation is not None:
             payload["serialized_input"] = evaluation.serialized_input

@@ -384,13 +384,14 @@ When editing `src/echo_v2/app/static/privacy.html`:
 4. Archived versions are served at
    `GET /guard/privacy/versions/{version}`.
 
-## Stratified representative human-review sampling (data collection)
+## Stratified representative human-review sampling
 
 Collects statistically valid human labels across the four analyzer–judge
-agreement strata (Security and Exposure separately) for future
-production quality estimation (e.g. stratified PPI — the estimator
-itself is planned, not implemented). PostgreSQL is the single source of
-truth for labels and corrections; Ops Center is the review interface.
+agreement strata (all three Guard types) for production quality
+estimation (the stratified PPI-equivalent estimator — see the next
+section). PostgreSQL is the single source of truth for labels and
+corrections; the Ops Center AI Quality tab and the Guard Overview
+"How accurate are we?" section share the review interface.
 
 - Feature flag: `GUARD_REVIEW_SAMPLING_ENABLED` (default `false` — when
   off, no sampling rows are written and the review queue stays empty).
@@ -411,17 +412,30 @@ truth for labels and corrections; Ops Center is the review interface.
   unprocessed population (coverage is audited, never assumed).
 - **Population contract (PR3 estimation semantics)**: the target
   population is the LATEST judgment per assessment, THEN eligibility —
-  exactly the agreement-matrix order of operations. The service exposes
-  it as `GuardReviewSamplingService.population_projection(guard_type,
+  exactly the agreement-matrix order of operations — restricted to the
+  current bounded conversation-window architecture era
+  (`GUARD_BOUNDED_WINDOW_CUTOVER`, `guard_review_sampling.py`: the
+  production deploy of PR #189, verified from the migration-0079
+  backfill stamp at 2026-12-12 03:27:59.995813 UTC; the bounded-window
+  change did not bump analyzer versions, so evaluation creation time
+  against the cutover — never message counts — is the criterion). The
+  service exposes it as `GuardReviewSamplingService.population_projection(guard_type,
   since, until)`, which returns one unit per assessment (latest frame
-  row, eligible only) with its own frozen inclusion probability and
-  policy version, plus the current human label. Superseded rows (older
-  judgments for the same assessment, including labeled ones) are NOT
-  returned and their labels are NOT transferred to the current unit —
-  an assessment whose current unit is unlabeled is non-response, never
-  a substituted observation from a superseded evaluation. Superseded
-  labels stay in the frame for audit only. The projection's per-stratum
-  counts reproduce the displayed matrix population (verified by tests).
+  row, eligible only, post-cutover) with its own frozen inclusion
+  probability and policy version, plus the current human label and the
+  recorded analyzer/judge model and version metadata. The default
+  review queue (`queue()`), the sampling coverage and the estimator all
+  use this one eligible population. Superseded rows (older judgments
+  for the same assessment, including labeled ones) are NOT returned and
+  their labels are NOT transferred to the current unit — an assessment
+  whose current unit is unlabeled is non-response, never a substituted
+  observation from a superseded evaluation. Superseded labels stay in
+  the frame for audit only. Pre-cutover selections are likewise
+  preserved in the frame — never deleted or resampled — and reported
+  as excluded (`pre_cutover_selected`); they never enter the default
+  review queue or the estimation population. The projection's
+  per-stratum counts reproduce the displayed matrix population for
+  post-cutover windows (verified by tests).
   Residual caveat: the matrix ranks same-assessment judgments by
   (created_at, updated_at, id) while the projection uses
   (evaluation_created_at, id) — same-assessment evaluations are
@@ -443,34 +457,96 @@ truth for labels and corrections; Ops Center is the review interface.
   sweep lag between evaluation completion and decision persistence is
   visible and must never be conflated with the population window.
 - Labels: blind review in the Ops Center "Representative human review"
-  panel (AI Quality tab) — the conversation renders first; analyzer and
+  panel (AI Quality tab) and the Guard Overview "How accurate are we?"
+  review entry point (both share one frontend implementation and the
+  same backend endpoints) — the conversation renders first; analyzer and
   judge decisions, models, and the stratum stay hidden until the initial
-  label (`true`/`false`/`insufficient_information`) is submitted.
-  Labels and corrections are append-only
+  label (`true`/`false`/`insufficient_information`) is submitted; the
+  revealed payload then shows both model decisions, their explanations
+  and the agreement stratum. Labels and corrections are append-only
   `guard_judge_review_events` rows (sample-keyed
   `representative_review` events — they survive evaluation retention),
   with the latest-label projection on the sample row used for
   estimation. Ad hoc `human_review` events can never become
-  representative observations (DB-level CHECK). Pending samples whose
-  evaluation was deleted by the judge retention sweep expire — a review
-  outcome, not a reversal of selection; expired samples stay in selected
-  totals and are never replaced.
-- Regression candidates: exported DIRECTLY from PostgreSQL by
-  `scripts/export_guard_feedback_candidates.py --representative`
-  (labels from `guard_review_samples`, conversations from
-  `guard_judge_evaluations` byte-exact snapshots), reusing the existing
-  candidate validation, fingerprint deduplication, conflict reporting
-  and canonical merge (admission into canonical Gold stays a manual
-  human decision). No LangSmith intermediary is used for
-  representative reviews; the parent-feedback and judge annotation
-  queue workflows are unchanged. Candidates require the conversation,
-  so samples whose evaluation has aged out of
-  `GUARD_JUDGE_RETENTION_DAYS` are reported as unexportable — retention
-  is never extended.
+  representative observations (DB-level CHECK). A label recorded after
+  the reviewer saw model outputs for the same conversation (evaluation-
+  keyed investigation events on the same assessment predating the
+  current label) is EXCLUDED from the blind estimation population as
+  non-response — reported in coverage, never changing the sampling
+  population or inclusion probabilities; it still becomes a regression
+  candidate. Pending samples whose evaluation was deleted by the judge
+  retention sweep expire — a review outcome, not a reversal of
+  selection; expired samples stay in selected totals and are never
+  replaced.
+- Regression candidates: every valid representative label derives its
+  decision-only candidate immediately (derive-on-read — the label
+  response carries the candidate outcome); approval and export go
+  through the ONE shared candidate lifecycle (see the investigation
+  feedback loop section). There is no unapproved export path.
 - Privacy: sample rows and representative events carry no conversation
   content and no child identifiers; after evaluation deletion (30-day
   retention or account cascade) they are de-identified metadata
   (retention matrix in `docs/privacy-launch-readiness.md`).
+
+## Guard production quality estimation (stratified, PPI-equivalent)
+
+`GuardQualityEstimationService`
+(`services/guard_quality_estimation.py`) estimates analyzer and judge
+decision quality against human ground truth from the representative
+sample — computed on read (no worker, queue or materialized statistics
+table), exposed at `GET /api/debug/guard/admin/quality-estimates`
+(admin-gated; period + optional analyzer/judge prompt-version filters)
+and rendered in the Guard Overview "How accurate are we?" section.
+
+- **Formulation**: with categorical predictions (the analyzer and judge
+  decisions) observed on the full population, strata formed by the four
+  agreement cells, and constant within-cell inclusion probability,
+  prediction-powered inference reduces to the classical
+  post-stratified estimator: the estimated confusion counts are the
+  census cell counts times the within-cell blind label proportions
+  (`N̂(component=c, H=h) = Σ_cells M(cell)·θ̂(h|cell)`). Both the
+  analyzer and the judge confusion matrices come from the same
+  4×(true/false/insufficient) table; ratio metrics (precision, recall,
+  specificity, accuracy, FPR, FNR, F1) are computed from jointly
+  estimated confusion quantities via the delta method over the
+  independent per-cell multinomial covariances.
+- **Insufficient information** is a label category, never converted to
+  false: binary metrics condition on determinable ground truth; the
+  population-level insufficient-information count is estimated and
+  reported separately.
+- **Confidence intervals**: within-cell multinomial variance with a
+  finite-population correction `1 − r/M` (jointly covering the FF
+  Bernoulli selection and review non-response); `r = M` (complete
+  review of a census cell) is exact with zero variance; small-sample
+  variance smoothing (Jeffreys `(n+0.5)/(r+1.5)` on the variance only)
+  keeps a never-fully-agreed cell from fabricating certainty; metric
+  intervals use the logit scale inside (0,1) with a clamped-Wald
+  boundary fallback; count intervals are Wald clamped at 0. Monte-Carlo
+  coverage under the stated assumptions is verified by tests
+  (`tests/services/test_guard_quality_estimation.py`).
+- **Assumptions** (surfaced with the results): hash selection treated
+  as Bernoulli; reviewed units representative within stratum (MAR
+  within cell — required whenever review is incomplete; a partially
+  completed FIFO queue is not by itself representative); labels are
+  fixed unit attributes; blinding (exposed labels are non-response).
+- **States**: `unavailable` (no blind labels — nothing fabricated),
+  `preliminary` (partial review, MAR assumption stated) and `complete`
+  (no pending selected samples in the window). Undefined metrics stay
+  undefined.
+- **Population**: eligible binary analyzer–judge pairs (latest
+  judgment per assessment, then eligibility) created in the window AND
+  after the bounded-window architecture cutover — the same eligible
+  population as the review queue and coverage (see the population
+  contract above). The coverage funnel additionally reports all
+  production assessments, judged assessments, selected/reviewed/pending/
+  expired counts, insufficient-information labels, prior-exposure
+  exclusions, per-stratum selected/reviewed counts, the exclusion-reason
+  breakdown (operational exclusions are reported separately from
+  semantic classification errors) and the analyzer/judge version mix.
+  No claim is made about the populations above the funnel (the judge
+  stage's inclusion probability is config, not a per-row recorded
+  fact); version-specific estimation requires explicit version filters,
+  and mixed-version results carry a caveat.
 
 ## Guard parent feedback review loop (LangSmith annotation queue)
 
@@ -533,25 +609,36 @@ candidates → `scripts/sync_guard_datasets.py` (the only sync mechanism).
   (`feedback_changed`) and nothing is auto-interpreted as an analyzer
   correctness label.
 
-## Guard investigation feedback loop (regression candidates)
+## Guard feedback loops (regression candidates)
 
-Closes the investigation quality loop: human validation submitted from the
-shared investigation panel (`guard_judge_review_events` rows with
-`event_type='human_review'`) → immediate, synchronous, deterministic
-regression-candidate derivation → approval in the Guard Overview
-"Feedback & Regression Candidates" section → canonical Gold via the
-existing export → PR merge → `scripts/sync_guard_datasets.py` flow. No
-worker, queue or cron; PostgreSQL is the source of truth.
+Closes the feedback quality loops — ONE candidate lifecycle for BOTH
+feedback sources: human validation submitted from the shared
+investigation panel (`guard_judge_review_events` rows with
+`event_type='human_review'`) AND valid representative review labels
+(`guard_review_samples`, decision-only binary ground truth) → immediate,
+synchronous, deterministic regression-candidate derivation → approval in
+the Guard Overview "What did we learn from feedback?" section → canonical
+Gold via the existing export → PR merge → `scripts/sync_guard_datasets.py`
+flow. No worker, queue or cron; PostgreSQL is the source of truth. The
+review entry point determines the source automatically — the
+administrator never chooses whether a label is intended for PPI or
+regression; every valid representative label enters the quality
+estimates AND becomes a regression candidate, and investigation labels
+are regression candidates only.
 
 - **Derive + decisions table**: candidates are derived on read from the
-  review events, the exact persisted evaluation snapshots (byte-exact
-  `serialized_input`, sanitized via
+  review events, the representative labels, the exact persisted
+  evaluation snapshots (byte-exact `serialized_input`, sanitized via
   `sanitize_conversation_snapshot`) and the canonical Gold file — nothing
   derivable is persisted. Only approve/reject dispositions are persisted:
   `guard_regression_candidate_decisions` (migration `0082`), uniquely keyed
   by (conversation fingerprint, guard type) so Security, Exposure and
   Newsletter labels for the same conversation never overwrite each other
-  and are never contradictions.
+  and are never contradictions. Source attribution (`investigation` /
+  `representative`) is derived, never persisted separately: identities
+  supported by both sources collapse to one row listing both sources,
+  and cross-source label disagreement is a `conflict` requiring explicit
+  reconciliation (approval fails closed).
 - **Ground truth** (`GuardRegressionCandidatesService`): resolved purely
   from the latest review event — explicit event ground truth (required
   for `both_incorrect`, an authoritative correction otherwise) wins;
@@ -560,12 +647,15 @@ worker, queue or cron; PostgreSQL is the source of truth.
   the judge-verdict-correct fallback). Endorsed-side auxiliary labels are
   carried only when they explicitly exist in the persisted output
   (Exposure `category` on positive decisions, Security `child_role`,
-  Newsletter decision-only). Operational nulls never become semantic
+  Newsletter decision-only). Representative annotations establish binary
+  ground truth only — no category, child role or evidence correctness is
+  inferred from them. Operational nulls never become semantic
   labels — a null analyzer decision or deferral-backed null correction
   yields no scored candidate (reason `operational_null`). Review events
   may carry an explicit `ground_truth` JSONB payload (CHECK-constrained
   to objects with a `decision` key); corrections flow exclusively
-  through new review events — approvals never carry ground truth.
+  through new review events (a representative label correction on the
+  sample) — approvals never carry ground truth.
 - **Candidate statuses** (derived + disposition + Gold): `awaiting_approval`,
   `approved`, `conflict` (superseded approval, contradictory human ground
   truths for one (fingerprint, guard type), or Gold carrying the
@@ -582,16 +672,21 @@ worker, queue or cron; PostgreSQL is the source of truth.
   repo-relative default, content-hash labeled and cached); a missing or
   stale deployed file degrades them to "unknown" — never fabricated.
   The export script remains the authoritative Gold gate.
-- **Export**: `scripts/export_guard_feedback_candidates.py
-  --investigation` (dry-run default) reads approved dispositions and
-  strictly re-verifies each approval against the latest review event
-  while the evaluation lives — superseded or conflicting approvals are
+- **Export**: `scripts/export_guard_feedback_candidates.py --candidates`
+  (dry-run default) reads approved dispositions from BOTH feedback
+  sources — there is no unapproved export path — and strictly
+  re-verifies each approval while its label source lives (the latest
+  `human_review` event for investigation approvals, the current
+  `guard_review_samples` label for representative approvals —
+  representative labels survive evaluation retention, so post-expiry
+  corrections still supersede). Superseded or conflicting approvals are
   excluded and reported, never silently exported. Approved candidates
-  whose evaluation aged out export from the case snapshot stored at
+  whose evidence aged out export from the case snapshot stored at
   approval time (explicitly reported). Same-fingerprint approvals for
   different guard types merge into one canonical multi-expectation case
-  (the canonical multi-label conversation structure). Candidates are
-  `family: investigation_feedback`, `split: candidate`, `origin:
+  (the canonical multi-label conversation structure). Candidates carry
+  the source-appropriate family (`investigation_feedback` /
+  `representative_sampling`), `split: candidate`, `origin:
   real_pseudonymized`. Unapproved candidates expire with their
   evaluation (events cascade; nothing is persisted to track them).
 - **Privacy**: approved dispositions carry the sanitized, human-approved
@@ -600,12 +695,15 @@ worker, queue or cron; PostgreSQL is the source of truth.
   (`docs/privacy-launch-readiness.md`): pseudonymized (never anonymous)
   content, retained until Gold incorporation/dismissal, child-account
   cascade (`child_user_id` FK), created only by an explicit approve
-  action. **`GUARD_REGRESSION_CANDIDATES_ENABLED` (default `false`)** gates
-  the approve/reject decision endpoints until that retention extension is
-  explicitly approved; derivation, listing and export verification stay
-  available with the flag off. Exported canonical cases carry no
-  production identifiers — annotations exclude evaluation and reviewer
-  UUIDs (the repository is externally visible). Investigation feedback is
-  selection-biased by construction — candidates only; it never enters
-  representative sampling or PPI (the DB CHECK on
-  `guard_judge_review_events` already enforces the separation).
+  action (from either feedback source). **`GUARD_REGRESSION_CANDIDATES_ENABLED`
+  (default `false`)** gates the approve/reject decision endpoints until that
+  retention extension is explicitly approved; derivation, listing and
+  export verification stay available with the flag off. Exported
+  canonical cases carry no production identifiers — annotations exclude
+  evaluation, sample and reviewer UUIDs (the repository is externally
+  visible). Investigation feedback is selection-biased by construction —
+  candidates only; it never enters representative sampling or the
+  quality estimator (the DB CHECK on `guard_judge_review_events` already
+  enforces the separation), and approving or rejecting a regression
+  candidate has no effect on the estimator (it never reads the
+  decisions table).

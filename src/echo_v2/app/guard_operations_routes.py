@@ -29,6 +29,7 @@ from echo_v2.services.guard_overview_service import (
     GUARD_OVERVIEW_PERIODS,
     GuardOverviewService,
 )
+from echo_v2.services.guard_quality_estimation import GuardQualityEstimationService
 from echo_v2.services.guard_regression_candidates import (
     GuardRegressionCandidatesService,
 )
@@ -111,6 +112,7 @@ def build_guard_operations_router(
     guard_review_sampling: GuardReviewSamplingService | None = None,
     guard_overview_service: GuardOverviewService | None = None,
     guard_regression_candidates: GuardRegressionCandidatesService | None = None,
+    guard_quality_estimation: GuardQualityEstimationService | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -409,6 +411,7 @@ def build_guard_operations_router(
         wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
         guard_type: str | None = Query(default=None),
         status: str | None = Query(default=None),
+        source: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=100),
         before_reviewed_at: datetime | None = None,
         before_evaluation_id: UUID | None = None,
@@ -431,12 +434,15 @@ def build_guard_operations_router(
             "unavailable",
         ):
             raise HTTPException(status_code=422, detail="invalid candidate status")
+        if source not in (None, "investigation", "representative"):
+            raise HTTPException(status_code=422, detail="invalid candidate source")
         if (before_reviewed_at is None) != (before_evaluation_id is None):
             raise HTTPException(status_code=422, detail="invalid candidate cursor")
         try:
             result = await guard_regression_candidates.list_candidates(
                 guard_type=guard_type,
                 status=status,
+                source=source,
                 limit=limit,
                 before_reviewed_at=before_reviewed_at,
                 before_evaluation_id=(
@@ -569,6 +575,56 @@ def build_guard_operations_router(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if result is None:
             raise HTTPException(status_code=404, detail="sample unavailable for review")
+        # Synchronous candidate outcome: the representative label derives
+        # its regression-candidate state immediately, and any approval the
+        # new label superseded is durably invalidated (the same contract as
+        # the investigation review route). Estimates are computed on read —
+        # the caller refreshes them from the quality-estimates endpoint.
+        candidate = None
+        evaluation_id = result.get("evaluation_id")
+        if guard_regression_candidates is not None and evaluation_id:
+            candidate = await guard_regression_candidates.process_submission(
+                evaluation_id
+            )
+        return JSONResponse(
+            content=jsonable_encoder({**result, "candidate": candidate}),
+            headers=_headers(),
+        )
+
+    @router.get("/api/debug/guard/admin/quality-estimates")
+    async def admin_quality_estimates(
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+        period: str = Query(default=GUARD_OVERVIEW_DEFAULT_PERIOD),
+        guard_type: str | None = Query(default=None),
+        analyzer_prompt_version: str | None = Query(default=None, max_length=80),
+        judge_prompt_version: str | None = Query(default=None, max_length=80),
+    ) -> JSONResponse:
+        """Stratified (PPI-equivalent) production quality estimates.
+
+        Read-only, computed on read from the representative sampling frame
+        and labels. Population: eligible binary analyzer–judge pairs
+        (latest judgment per assessment, then eligibility) created in the
+        window — the coverage funnel reports the populations above it and
+        the estimator never claims them.
+        """
+        await _require_admin(wls)
+        if guard_quality_estimation is None:
+            raise HTTPException(
+                status_code=503, detail="quality estimation unavailable"
+            )
+        if period not in GUARD_OVERVIEW_PERIODS:
+            raise HTTPException(status_code=422, detail="invalid period")
+        if guard_type not in (None, "security", "exposure", "newsletter"):
+            raise HTTPException(status_code=422, detail="invalid guard type")
+        try:
+            result = await guard_quality_estimation.estimates(
+                period=period,
+                guard_type=guard_type,
+                analyzer_prompt_version=analyzer_prompt_version or None,
+                judge_prompt_version=judge_prompt_version or None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return JSONResponse(content=jsonable_encoder(result), headers=_headers())
 
     @router.get("/api/debug/guard/admin/ai-executions")

@@ -464,9 +464,10 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
     assert result.returncode == 0, result.stderr
     startup = (
         "bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();"
-        "loadReviewStats(stats)});\n"
+        "loadQualityEstimates(stats)});\n"
         "$('judge-period').onchange=()=>{$('incident-browser').hidden=true;loadAll()};\n"
         "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"
+        "$('candidate-source-filter').onchange=()=>loadRegressionCandidates();\n"
         "$('candidate-status-filter').onchange=()=>loadRegressionCandidates();\n"
         "loadAll();\n"
         "setInterval(()=>{if(!state.paused)loadAll()},60000);"
@@ -668,13 +669,44 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
     if (!detail.includes('Open incidents (current)') || !detail.includes('data-status="open"')) {
       throw new Error('open incidents must stay a current-state drill-down');
     }
-    renderQuality({selected_total: 12, reviewed: 5, selected_pending: 7, expired: 0});
+    renderQuality({period: 'all', since: '2026-11-14T00:00:00+00:00', population_since: '2026-12-12T03:27:59+00:00', guards: [
+      {guard_type: 'security', coverage: {
+        assessments: 40, judged_assessments: 33, eligible_pairs: 30, selected: 12, reviewed: 5, pending: 7, expired: 0,
+        pre_cutover_selected: 103, insufficient_information_labels: 1, prior_exposure_excluded: 0,
+        exclusions_by_reason: {judge_null_correction: 2}, state: 'preliminary',
+        strata: [{analyzer_decision: 'true', judge_decision: 'true', census: 2, selected: 2, reviewed: 1, blind_labels: 1}],
+        version_mix: [{analyzer_prompt_version: 'baseline-b-v7-binary', judge_prompt_version: 'guard-security-judge-v5', count: 30}],
+        sampling_policy_versions: ['stratified-v1:ff=0.05:seed=echo-guard-review-sampling-v1']},
+       estimate: {state: 'estimated', assumption: 'Partial review assumption text.', blind_labels: 5, blind_binary_labels: 4,
+        analyzer: {precision: {value: 0.9, ci_low: 0.75, ci_high: 0.97}, recall: {value: null, ci_low: null, ci_high: null}, specificity: {value: null, ci_low: null, ci_high: null}, accuracy: {value: null, ci_low: null, ci_high: null}, false_positive_rate: {value: null, ci_low: null, ci_high: null}, false_negative_rate: {value: null, ci_low: null, ci_high: null}, f1: {value: null, ci_low: null, ci_high: null},
+          confusion_matrix: {true_positive: {value: 3, ci_low: 2, ci_high: 4}, false_positive: {value: null, ci_low: null, ci_high: null}, false_negative: {value: null, ci_low: null, ci_high: null}, true_negative: {value: null, ci_low: null, ci_high: null}, determinable: {value: null, ci_low: null, ci_high: null}},
+          direct_observed: {agreement: 4, disagreement: 1, insufficient: 1, binary_labels: 5}},
+        judge: {precision: {value: null, ci_low: null, ci_high: null}, recall: {value: null, ci_low: null, ci_high: null}, specificity: {value: null, ci_low: null, ci_high: null}, accuracy: {value: null, ci_low: null, ci_high: null}, false_positive_rate: {value: null, ci_low: null, ci_high: null}, false_negative_rate: {value: null, ci_low: null, ci_high: null}, f1: {value: null, ci_low: null, ci_high: null},
+          confusion_matrix: {true_positive: {value: null, ci_low: null, ci_high: null}, false_positive: {value: null, ci_low: null, ci_high: null}, false_negative: {value: null, ci_low: null, ci_high: null}, true_negative: {value: null, ci_low: null, ci_high: null}, determinable: {value: null, ci_low: null, ci_high: null}},
+          direct_observed: {agreement: 3, disagreement: 2, insufficient: 1, binary_labels: 5}},
+        insufficient_information: {value: 1, ci_low: 0, ci_high: 3}}}
+    ]});
     const quality = elements.get('quality-body').innerHTML;
-    if (!quality.includes('Precision') || !quality.includes('Recall') || !quality.includes('N/A')) {
-      throw new Error('precision and recall must render as unavailable, never agreement as accuracy');
+    if (!quality.includes('Precision') || !quality.includes('Recall')) {
+      throw new Error('precision and recall must render');
     }
-    if (!quality.includes('>5<') || !quality.includes('review-sampling')) {
-      throw new Error('human-reviewed sample count and the review-queue link must render');
+    if (!quality.includes('90.0%') || !quality.includes('75.0') || !quality.includes('97.0')) {
+      throw new Error('the corrected precision estimate with its 95% CI must render');
+    }
+    if (!quality.includes('N/A')) {
+      throw new Error('unavailable metrics (unreviewed cells) must render N/A, never fabricated');
+    }
+    if (!quality.includes('bounded conversation-window architecture') || !quality.includes('2026-12-12')) {
+      throw new Error('the estimated population must be labeled with the architecture restriction');
+    }
+    if (!quality.includes('103') || !quality.includes('architecture-restricted')) {
+      throw new Error('pre-cutover excluded selections must be reported');
+    }
+    if (!quality.includes('Direct human-reviewed observations') || !quality.includes('corrected estimates')) {
+      throw new Error('raw agreement, direct observations and corrected estimates must be distinguished');
+    }
+    if (!quality.includes('judge_null_correction')) {
+      throw new Error('operational exclusions must be reported separately from classification errors');
     }
     renderValue(
       {sections: {feedback: {available: true, helpful: 2, not_helpful: 1, helpful_share: 0.6667, feedback_eligible_sent: 0, feedback_rated: 0, response_rate: null}, latency: {available: true, p50_s: null, p95_s: null, notified_incidents: 0}}},

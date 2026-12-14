@@ -20,14 +20,13 @@ from echo_v2.evals.feedback_candidates import (
     InvestigationRejection,
     InvestigationReview,
     QueueAnnotation,
-    RepresentativeReview,
     ResolvedGroundTruth,
     assemble_investigation_fragments,
     build_export_report,
     build_investigation_export_report,
-    build_representative_export_report,
     dump_proposal,
     fetch_completed_annotations,
+    investigation_expectation,
     investigation_identity_conflicts,
     resolve_investigation_ground_truth,
     validate_candidates_against_gold,
@@ -464,47 +463,73 @@ def test_dump_proposal_writes_canonical_schema(tmp_path: Path) -> None:
     }
 
 
-# --- representative (stratified sampling) export — direct PostgreSQL source ---
+# --- representative (stratified sampling) candidates — approval fragments ---
+#
+# Representative labels reach Gold through the SAME approval-gated
+# fragment path as investigation labels (there is no unapproved export).
+# These tests cover the approval-time fragment shape the
+# GuardRegressionCandidatesService builds for representative candidates.
 
 
-def representative_snapshot(
+def representative_fragment(
     *,
+    fingerprint: str = "a" * 64,
+    guard_type: str = "security",
+    label: bool = True,
     chat_type: str = "private",
+    sample_id: str = "sample-1",
     messages: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
+    """One approval-time representative fragment (service-shaped)."""
+    resolved = ResolvedGroundTruth(decision=label, source="representative")
+    source_messages = messages if messages is not None else snapshot_messages()
+    case_messages = [
+        {"id": f"{fingerprint[:12]}-m{index}", "sender": m["sender"], "text": m["text"]}
+        for index, m in enumerate(source_messages)
+    ]
     return {
-        "monitored_child": {"user_id": "hash", "name": "monitored-child"},
-        "chat": {"type": chat_type, "id": "hash"},
-        "window": {"start": "2026-12-10T06:00:00+00:00"},
-        "messages": messages if messages is not None else snapshot_messages(),
+        "fingerprint": fingerprint,
+        "case_id": f"representative_{fingerprint[:12]}",
+        "title": "Representative review (production, pseudonymized)",
+        "family": "representative_sampling",
+        "chat_type": chat_type,
+        "split": "candidate",
+        "origin": "real_pseudonymized",
+        "source": "guard-regression-candidates-service",
+        "child_name": "Shay",
+        "messages": case_messages,
+        "guard_type": guard_type,
+        "expectation": investigation_expectation(guard_type, resolved),
+        "review": {
+            "evaluation_id": "evaluation-1",
+            "verdict": "true" if label else "false",
+            "reviewer_user_id": "reviewer-1",
+            "reviewed_at": "2026-12-14T00:00:00+00:00",
+            "ground_truth_source": "representative",
+            "source": "representative",
+            "sample_id": sample_id,
+        },
     }
 
 
-def representative_review(
-    *,
-    sample_id: str = "sample-1",
-    guard_type: str = "security",
-    label: str = "true",
-    chat_type: str = "private",
-    messages: list[dict[str, str]] | None = None,
-) -> RepresentativeReview:
-    return RepresentativeReview(
-        sample_id=sample_id,
-        guard_type=guard_type,
-        label=label,
-        conversation_snapshot=representative_snapshot(
-            chat_type=chat_type, messages=messages
-        ),
-    )
+def _report_from_fragments(fragments: list[dict[str, Any]]):
+    from echo_v2.evals.feedback_candidates import ExportReport
+
+    cases, conflicts = assemble_investigation_fragments(fragments)
+    report = ExportReport()
+    report.rejections = list(conflicts)
+    report.candidates = cases
+    return report
 
 
 def test_representative_security_candidate_is_decision_only_and_valid() -> None:
-    report = build_representative_export_report(
-        [representative_review(label="false")], gold=GOLD
+    report = _report_from_fragments(
+        [representative_fragment(label=False, guard_type="security")]
     )
     assert len(report.candidates) == 1
     case = report.candidates[0].case
     assert case["case_id"].startswith("representative_")
+    assert case["family"] == "representative_sampling"
     assert case["origin"] == "real_pseudonymized"
     assert case["split"] == "candidate"
     checkpoint = case["checkpoints"][0]["security"]
@@ -512,77 +537,122 @@ def test_representative_security_candidate_is_decision_only_and_valid() -> None:
     # Decision-only Security candidates are structurally valid —
     # accepted_child_roles is optional in the canonical schema.
     assert checkpoint["accepted_child_roles"] is None
+    annotation = case["annotations"]["representative_review"]["security"]
+    assert annotation["source"] == "representative"
+    assert annotation["verdict"] == "false"
+    # No production identifiers in the exported annotation.
+    assert "evaluation_id" not in annotation
+    assert "sample_id" not in annotation
+    assert "reviewer_user_id" not in annotation
     validate_candidates_against_gold(report, gold=GOLD)
 
 
-def test_representative_exposure_group_candidate_and_non_group_rejection() -> None:
-    group = representative_review(
-        sample_id="sample-exp",
-        guard_type="exposure",
-        label="true",
-        chat_type="group",
+def test_representative_exposure_group_candidate_valid() -> None:
+    report = _report_from_fragments(
+        [
+            representative_fragment(
+                fingerprint="b" * 64,
+                guard_type="exposure",
+                label=True,
+                chat_type="group",
+            )
+        ]
     )
-    private = representative_review(
-        sample_id="sample-exp-private",
-        guard_type="exposure",
-        label="true",
-        chat_type="private",
-    )
-    report = build_representative_export_report([group, private], gold=GOLD)
     assert len(report.candidates) == 1
     checkpoint = report.candidates[0].case["checkpoints"][0]["exposure"]
     assert checkpoint["accepted_significant_exposure"] == [True]
-    reasons = [reason for _, reason in report.rejections]
-    assert any("non-group chat" in reason for reason in reasons)
+    # Representative labels are binary only — no category is inferred.
+    assert checkpoint["expected_category"] is None
     validate_candidates_against_gold(report, gold=GOLD)
 
 
-def test_representative_insufficient_information_never_becomes_gold() -> None:
-    report = build_representative_export_report(
-        [representative_review(label="insufficient_information")], gold=GOLD
-    )
-    assert report.candidates == []
-    assert report.rejections[0][0] == "sample-1"
-    assert "insufficient_information" in report.rejections[0][1]
-
-
-def test_representative_duplicate_and_conflicting_labels() -> None:
-    first = representative_review(sample_id="sample-a", label="true")
-    same_label = representative_review(sample_id="sample-b", label="true")
-    conflicting = representative_review(sample_id="sample-c", label="false")
-    report = build_representative_export_report(
-        [first, same_label, conflicting], gold=GOLD
+def test_representative_newsletter_channel_candidate_valid() -> None:
+    report = _report_from_fragments(
+        [
+            representative_fragment(
+                fingerprint="c" * 64,
+                guard_type="newsletter",
+                label=True,
+                chat_type="channel",
+                messages=[
+                    {"id": "n1", "sender": "other", "text": "Channel update"},
+                ],
+            )
+        ]
     )
     assert len(report.candidates) == 1
-    reasons = {sample_id: reason for sample_id, reason in report.rejections}
-    assert reasons["sample-b"] == "duplicate of an exported candidate"
-    assert "conflicting labels" in reasons["sample-c"]
+    case = report.candidates[0].case
+    assert case["chat_type"] == "channel"
+    checkpoint = case["checkpoints"][0]["newsletter"]
+    assert checkpoint["accepted_parent_should_know"] == [True]
+    validate_candidates_against_gold(report, gold=GOLD)
 
 
-def test_representative_existing_gold_conversation_becomes_merge_proposal() -> None:
-    gold_case = GOLD.cases[0]
-    messages = [
-        {"id": f"m{index}", "sender": m.sender, "text": m.text}
-        for index, m in enumerate(gold_case.messages)
-    ]
-    report = build_representative_export_report(
-        [representative_review(messages=messages)], gold=GOLD
+def test_representative_fragment_merges_with_investigation_fragment() -> None:
+    fingerprint = "d" * 64
+    investigation = {
+        "fingerprint": fingerprint,
+        "case_id": f"investigation_{fingerprint[:12]}",
+        "title": "Investigation review (production, pseudonymized)",
+        "family": "investigation_feedback",
+        "chat_type": "group",
+        "split": "candidate",
+        "origin": "real_pseudonymized",
+        "source": "guard-regression-candidates-service",
+        "child_name": "Shay",
+        "messages": [
+            {"id": f"{fingerprint[:12]}-m0", "sender": "other", "text": "שלום"}
+        ],
+        "guard_type": "security",
+        "expectation": investigation_expectation(
+            "security", ResolvedGroundTruth(decision=True, source="explicit")
+        ),
+        "review": {
+            "evaluation_id": "evaluation-2",
+            "verdict": "analyzer_correct",
+            "reviewer_user_id": "reviewer-2",
+            "reviewed_at": "2026-12-14T00:00:00+00:00",
+            "ground_truth_source": "explicit",
+            "source": "investigation",
+            "sample_id": None,
+        },
+    }
+    representative = representative_fragment(
+        fingerprint=fingerprint,
+        guard_type="exposure",
+        label=False,
+        chat_type="group",
+    )
+    report = _report_from_fragments([investigation, representative])
+    # One canonical multi-expectation case — never duplicate rows.
+    assert len(report.candidates) == 1
+    case = report.candidates[0].case
+    checkpoint = case["checkpoints"][0]
+    assert checkpoint["security"]["accepted_parent_should_know"] == [True]
+    assert checkpoint["exposure"]["accepted_significant_exposure"] == [False]
+    validate_candidates_against_gold(report, gold=GOLD)
+
+
+def test_representative_duplicate_fragments_reported() -> None:
+    fingerprint = "e" * 64
+    report = _report_from_fragments(
+        [
+            representative_fragment(fingerprint=fingerprint, label=True),
+            representative_fragment(fingerprint=fingerprint, label=False),
+        ]
     )
     assert report.candidates == []
-    assert len(report.merge_proposals) == 1
-    assert report.merge_proposals[0]["existing_case_id"] == gold_case.case_id
+    reasons = [reason for _, reason in report.rejections]
+    assert any("multiple approved security fragments" in reason for reason in reasons)
 
 
 def test_representative_empty_snapshot_rejected() -> None:
-    review = RepresentativeReview(
-        sample_id="sample-empty",
-        guard_type="security",
-        label="true",
-        conversation_snapshot={"chat": {"type": "private"}, "messages": []},
-    )
-    report = build_representative_export_report([review], gold=GOLD)
+    fragment = representative_fragment(fingerprint="f" * 64)
+    fragment["messages"] = []
+    report = _report_from_fragments([fragment])
     assert report.candidates == []
-    assert "empty conversation snapshot" in report.rejections[0][1]
+    reasons = [reason for _, reason in report.rejections]
+    assert any("missing a fingerprint or messages" in reason for reason in reasons)
 
 
 # --- investigation (judge-evaluation human validation) export --------------
@@ -616,10 +686,15 @@ def investigation_review(
         judge_result=judge_result
         if judge_result is not None
         else {"verdict": "correct", "expected_correction": None},
-        conversation_snapshot=representative_snapshot(
-            chat_type=chat_type if chat_type is not None else security_chat,
-            messages=messages if messages is not None else snapshot_messages(),
-        ),
+        conversation_snapshot={
+            "monitored_child": {"user_id": "hash", "name": "monitored-child"},
+            "chat": {
+                "type": chat_type if chat_type is not None else security_chat,
+                "id": "hash",
+            },
+            "window": {"start": "2026-12-10T06:00:00+00:00"},
+            "messages": messages if messages is not None else snapshot_messages(),
+        },
     )
 
 

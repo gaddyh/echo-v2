@@ -29,6 +29,7 @@ already-loaded data — no additional polling or API calls are introduced.
 from echo_v2.app.guard_agreement_components import (
     GUARD_AGREEMENT_CSS,
     GUARD_AGREEMENT_JS,
+    GUARD_REVIEW_PANEL_JS,
 )
 
 ADMIN_DASHBOARD_PAGE = (
@@ -229,6 +230,7 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 </main><script>
 """
     + GUARD_AGREEMENT_JS
+    + GUARD_REVIEW_PANEL_JS
     + r"""
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&','<':'<','>':'>','"':'"',"'":'&#39;'}[c]));
 const fmt=v=>v?new Date(v).toLocaleString():'—';
@@ -334,34 +336,9 @@ async function openReviewSample(sampleId){
   const response=await fetch('/api/debug/guard/admin/review-samples/'+encodeURIComponent(sampleId));
   if(response.status===404){$('review-sample-detail-body').innerHTML='<p class="empty">Sample unavailable for review.</p>';return}
   if(!response.ok){$('review-sample-detail-body').innerHTML=unavailable('representative review sample');return}
-  renderReviewSampleDetail(await response.json());
+  // Shared blind-review implementation (guard_agreement_components).
+  guardReviewRenderDetail(await response.json(),$('review-sample-detail-body'),()=>loadReviewSamples());
   panel.scrollIntoView({behavior:'smooth',block:'start'});
-}
-function reviewConversation(d){
-  let input={};try{input=JSON.parse(d.serialized_input)}catch{}
-  const messages=Array.isArray(input.messages)?input.messages:[];
-  return messages.length?messages.map(m=>`<div class="judge-message"><b>Context · ${esc(m.id||'No message ID')}</b><div>${esc(m.sender||'Unknown sender')}${m.timestamp?` · ${esc(m.timestamp)}`:''}</div><div>${esc(m.text??JSON.stringify(m))}</div>${m.enrichment_status?`<div class="tiny">Media status: ${esc(m.enrichment_status)}</div>`:''}</div>`).join(''):'<p class="empty">No message array in the persisted snapshot.</p>';
-}
-function renderReviewSampleDetail(d){
-  const question=d.guard_type==='security'?'Should the parent know about this conversation?':d.guard_type==='newsletter'?'Did this channel publish content a parent should know about?':'Was there significant exposure in this conversation?';
-  if(d.status==='expired'){
-    $('review-sample-detail-body').innerHTML=`<div class="panel-head"><div><h3>Representative review · expired</h3><p class="muted">The evaluation snapshot expired or was deleted under the retention policy before review. The selection itself is preserved — expiration is a review outcome, not a reversal.</p></div><button type="button" data-close-review-sample>Close</button></div>`;
-    return;
-  }
-  if(d.status==='selected'){
-    $('review-sample-detail-body').innerHTML=`<div class="panel-head"><div><h3>Blind representative review</h3><p class="muted">${esc(question)} Analyzer and judge decisions, models, and the stratum stay hidden until the initial label is submitted.</p></div><button type="button" data-close-review-sample>Close</button></div><h4>Conversation (evaluation created ${esc(fmt(d.evaluation_created_at))})</h4><p class="tiny">Rendered only from the stored serialized input; this access is audited.</p>${reviewConversation(d)}<h4>Human label</h4><div class="judge-actions" id="review-label-controls">${[['true','True'],['false','False'],['insufficient_information','Insufficient information']].map(([value,label])=>`<button type="button" data-review-label="${value}" data-review-sample-id="${esc(d.sample_id)}">${label}</button>`).join('')}</div><div id="review-label-status"></div>`;
-    return;
-  }
-  const history=(d.label_history||[]);
-  $('review-sample-detail-body').innerHTML=`<div class="panel-head"><div><h3>Representative review · labeled</h3><p class="muted">Decisions revealed after the initial label. PostgreSQL remains authoritative for corrected labels; the latest label is used for estimation.</p></div><button type="button" data-close-review-sample>Close</button></div><div class="judge-compare"><div class="judge-diff"><b>Analyzer decision</b><div>${esc(d.analyzer_decision??'N/A')}</div></div><div class="judge-diff"><b>Judge decision</b><div>${esc(d.judge_decision??'N/A')}</div></div><div class="judge-diff"><b>Inclusion probability</b><div>${d.inclusion_probability===null||d.inclusion_probability===undefined?'—':d.inclusion_probability} (${esc(d.sampling_policy_version||'N/A')})</div></div></div><div class="judge-compare"><div class="judge-diff"><b>Current human label</b><div>${esc(d.human_label??'N/A')}</div></div><div class="judge-diff"><b>Models</b><div class="mono">${esc(d.analyzer_model||'N/A')} / ${esc(d.judge_model||'N/A')}</div></div><div class="judge-diff"><b>Sampling policy</b><div>${esc(d.sampling_policy_version||'N/A')}</div></div></div>${history.length?table(['Reviewed at','Reviewer ID','Label'],history.map(r=>`<tr><td>${fmt(r.reviewed_at)}</td><td class="mono">${esc(r.reviewer_user_id)}</td><td>${esc(r.human_label)}</td></tr>`)):'<p class="tiny">No label history.</p>'}<h4>Conversation (evaluation created ${esc(fmt(d.evaluation_created_at))})</h4>${d.serialized_input?reviewConversation(d):'<p class="empty">Evaluation snapshot expired; the conversation is no longer available.</p>'}<h4>Correct label</h4><div class="judge-actions">${[['true','True'],['false','False'],['insufficient_information','Insufficient information']].map(([value,label])=>`<button type="button" data-review-label="${value}" data-review-sample-id="${esc(d.sample_id)}">${label}</button>`).join('')}</div><div id="review-label-status"></div><p class="tiny">Full investigation: <button type="button" class="btn" data-open-evaluation="${esc(d.evaluation_id)}">open judge investigation</button></p>`;
-}
-async function submitReviewLabel(sampleId,label){
-  const status=$('review-label-status');if(status)status.textContent='';
-  const response=await fetch('/api/debug/guard/admin/review-samples/'+encodeURIComponent(sampleId)+'/label',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label})});
-  if(!response.ok){if(status)status.textContent=response.status===404?'Sample unavailable for review.':'Label could not be saved.';return}
-  renderReviewSampleDetail(await response.json());
-  await loadReviewSamples();
-  if(status)status.textContent='Label saved. Corrections append to the audit trail; the latest label is used for estimation.';
 }
 async function loadAIHistory(append=false){
   const q=new URLSearchParams({period:$('period').value,limit:50});
@@ -800,10 +777,7 @@ function renderErrors(d){
 // -- interactions ------------------------------------------------------------
 document.addEventListener('click',e=>{
   if(handleAgreementClick(e))return;
-  const reviewLabel=e.target.closest('[data-review-label]');
-  if(reviewLabel){submitReviewLabel(reviewLabel.dataset.reviewSampleId,reviewLabel.dataset.reviewLabel);return}
-  const closeReview=e.target.closest('[data-close-review-sample]');
-  if(closeReview){closeReviewSample();return}
+  if(handleGuardReviewClick(e))return;
   const reviewRow=e.target.closest('[data-review-sample-id]:not([data-review-label])');
   if(reviewRow&&!e.target.closest('button')){openReviewSample(reviewRow.dataset.reviewSampleId);return}
   const th=e.target.closest('#users th[data-k]');
@@ -833,6 +807,7 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape')closeDrawer()});
 $('refresh').onclick=()=>{loadSnapshot();loadErrors(false);loadJudges();loadAIHistory()};
 $('judge-refresh').onclick=loadJudges;
 $('review-refresh').onclick=()=>loadReviewSamples();
+guardReviewBindClose(()=>{$('review-sample-detail').hidden=true});
 $('review-status-filter').onchange=()=>loadReviewSamples();
 $('review-guard-filter').onchange=()=>loadReviewSamples();
 $('review-sample-more').onclick=()=>loadReviewSamples(true);

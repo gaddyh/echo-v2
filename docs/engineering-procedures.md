@@ -122,8 +122,11 @@ Rules:
   standard evaluation harness.
 - Offline regression results are not estimates of production accuracy.
 - Analyzer–judge agreement is not human ground truth (judges are
-  themselves models under evaluation).
-- PPI (Prediction-Powered Inference) is planned, not implemented.
+  themselves models under evaluation); the stratified
+  PPI-equivalent estimator (`GuardQualityEstimationService`) estimates
+  production quality against blind human labels — its assumptions are
+  documented with its results and its populations never generalize
+  beyond the eligible sampled population.
 
 ## Dataset management
 
@@ -242,12 +245,9 @@ guarantees — record measurements in dated docs (e.g.
 The following are planned changes. Do not document or treat them as
 existing behavior:
 
-- **PPI estimator** — Prediction-Powered Inference; planned only. The
-  stratified human-review *data collection* it will consume IS
-  implemented (migration `0078`, `GuardReviewSamplingService`, blind
-  Ops Center review, direct PostgreSQL candidate export via
-  `scripts/export_guard_feedback_candidates.py --representative`);
-  no precision/recall/confidence-interval estimation exists yet.
+- (none — the PPI estimator and the unified feedback-candidate lifecycle
+  are implemented; see `docs/architecture/guard.md` → "Guard production
+  quality estimation" and "Guard feedback loops".)
 
 ## Recently completed behavior changes
 

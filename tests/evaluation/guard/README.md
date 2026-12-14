@@ -5,22 +5,23 @@ Gold set and LangSmith datasets. Every evaluation runs the actual
 production components — no evaluation-specific prompts or simplified
 analyzer behavior.
 
-## Representative review candidates (direct PostgreSQL export)
+## Representative review candidates (approval-gated, like every source)
 
-`scripts/export_guard_feedback_candidates.py --representative` turns
-labeled stratified review samples into canonical-schema candidate
-proposals — the same validation, fingerprint deduplication, conflict
-reporting and manual-merge admission as the parent-feedback export, but
-sourced entirely from PostgreSQL (`guard_review_samples` labels +
-`guard_judge_evaluations` byte-exact conversation snapshots; no
-LangSmith queue intermediary, so label corrections are picked up on
-re-export). `insufficient_information` labels never become Gold
-expectations; Security candidates are decision-only (`accepted_child_roles`
-optional); Exposure candidates must be group chats. Samples whose
-evaluation has aged out of `GUARD_JUDGE_RETENTION_DAYS` are reported as
-unexportable (retention is never extended). See
-`docs/architecture/guard.md` → Stratified representative human-review
-sampling.
+Representative review labels become canonical-schema candidates through
+the SAME approval-gated lifecycle as investigation validations — there
+is no unapproved export path. Every valid representative label
+immediately derives its decision-only regression candidate (visible in
+the Guard Overview "What did we learn from feedback?" section with
+`representative` source attribution); after approval,
+`scripts/export_guard_feedback_candidates.py --candidates` exports it
+with the shared validation, fingerprint deduplication, conflict
+reporting and manual-merge admission (sourced entirely from PostgreSQL;
+representative approvals are re-verified against the CURRENT
+`guard_review_samples` label, which survives evaluation retention).
+`insufficient_information` labels never become Gold expectations;
+Security and Newsletter candidates are decision-only; Exposure
+candidates must be group chats and Newsletter candidates channel
+chats. See `docs/architecture/guard.md` → Guard feedback loops.
 
 ## Architecture
 
@@ -524,20 +525,27 @@ decides expected behavior, and only approved examples enter scored
 datasets (merged into the canonical fixtures — or, post-migration, the
 LangSmith dataset — with provenance retained).
 
-Investigation-sourced candidates (`--investigation` export mode):
-every human validation from the judge-evaluation investigation panels is
-turned — synchronously, deterministically, without LLM calls — into a
-canonical-schema candidate identified by (conversation fingerprint, guard
-type). Ground truth resolves from the latest review event (explicit event
-ground truth wins; otherwise `analyzer_correct` endorses the analyzer
-output, `judge_correct` endorses the judge's `expected_correction`;
-operational nulls never become semantic labels). Approvals are recorded in
+Feedback-sourced candidates (`--candidates` export mode, BOTH sources):
+every human validation from the judge-evaluation investigation panels
+and every valid representative review label is turned — synchronously,
+deterministically, without LLM calls — into a canonical-schema
+candidate identified by (conversation fingerprint, guard type), with
+source attribution (`investigation` / `representative`; identities
+supported by both sources collapse to one row, cross-source
+disagreement is a conflict that fails closed). Investigation ground
+truth resolves from the latest review event (explicit event ground
+truth wins; otherwise `analyzer_correct` endorses the analyzer output,
+`judge_correct` endorses the judge's `expected_correction`; operational
+nulls never become semantic labels); representative annotations
+establish binary ground truth only. Approvals are recorded in
 `guard_regression_candidate_decisions` (labeling-version bound) and
-re-verified at export — superseded or conflicting approvals are excluded
-and reported; approved-then-expired candidates export from the stored
-approval-time snapshot. Same-fingerprint approvals for different guard
-types merge into one multi-expectation case. Investigation feedback is
-selection-biased and never enters representative sampling or PPI. See
+re-verified at export — superseded or conflicting approvals are
+excluded and reported; approved-then-expired candidates export from the
+stored approval-time snapshot. Same-fingerprint approvals for different
+guard types merge into one multi-expectation case. Investigation
+feedback is selection-biased and never enters representative sampling
+or quality estimation; approving or rejecting a candidate never affects
+the estimator. See
 `docs/architecture/guard.md` → "Guard investigation feedback loop".
 
 ## Privacy
