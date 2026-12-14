@@ -1,13 +1,14 @@
 """Guard Overview — product-level read-only reporting for the Guard subsystem.
 
 Complements the Operations Center (infrastructure health) with the product
-questions: what Guard discovered, what it might have missed, what value
-parents received. This service only aggregates what no existing API
-provides; notification delivery, cost and health metrics are reused from
-the Operations Center snapshot, and analyzer–judge agreement from the
-judge services. Grouped SELECTs only, no writes; every section is isolated
-(a failing section returns ``{"available": false, "error": ...}`` like the
-Ops Center snapshot) and the snapshot is cached ~15 s.
+questions: what Guard discovered, where its decisions may be wrong, how
+accurate it is, whether it helps parents, and how efficiently it runs. This
+service only aggregates what no existing API provides; notification delivery,
+cost and health metrics are reused from the Operations Center snapshot, and
+analyzer–judge agreement from the judge services. Grouped SELECTs only, no
+writes; every section is isolated (a failing section returns
+``{"available": false, "error": ...}`` like the Ops Center snapshot) and the
+snapshot is cached ~15 s.
 
 Semantic boundaries this service deliberately preserves:
 
@@ -19,9 +20,19 @@ Semantic boundaries this service deliberately preserves:
   positive assessments matched to an open incident (SAME) never create a
   row, recurrences are separate linked rows, escalations bump
   ``notification_version`` on the same row.
-- Assessment-level positive decisions are reported separately so incidents
-  and analyzer positives are never conflated.
-- "Cumulative" counts retained rows only (incidents are deleted only by
+- The consolidated category table counts unique incident records grouped by
+  analyzer (``alert_type``) and the persisted ``category`` recorded when the
+  incident was created. Categories are never recomputed, inferred from
+  summaries, or backfilled; historical rows with a null category report as
+  Unclassified, and ``Other`` (an analyzer judgment) stays distinct from
+  Unclassified. Presentation rows consolidate analyzer categories whose
+  meanings are compatible (e.g. Security ``violence`` and Newsletter
+  ``extreme_violence`` both present as Violence); the original analyzer
+  category is preserved in every drill-down.
+- Assessment-level positive decisions are reported separately (collapsed
+  detail on the page) so incidents and analyzer positives are never
+  conflated.
+- "All time" counts retained rows only (incidents are deleted only by
   account deletion cascade); all-time history beyond retained rows is
   not claimed.
 - Notification "sent" is WhatsApp Business API acceptance (provider message
@@ -39,6 +50,9 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from echo_v2.domain.guard_exposure import ExposureCategory
+from echo_v2.domain.guard_newsletter import NewsletterCategory
+from echo_v2.domain.guard_simple import SecurityCategory
 from echo_v2.services.ops_center_service import (
     _NOTIFICATION_ACTION_FILTER_SQL,
     _NOTIFICATION_SENT_SQL,
@@ -46,17 +60,131 @@ from echo_v2.services.ops_center_service import (
 )
 
 __all__ = [
+    "GUARD_OVERVIEW_CATEGORY_GROUPS",
+    "GUARD_OVERVIEW_CATEGORY_VALUES",
     "GUARD_OVERVIEW_PERIODS",
     "GuardOverviewService",
 ]
 
 _logger = logging.getLogger("echo_v2.services.guard_overview_service")
 
-# Same period vocabulary and boundary semantics as the Guard judge
-# services and the Ops Center snapshot ("today" = UTC calendar day, the
-# rest rolling windows).
-GUARD_OVERVIEW_PERIODS = ("today", "24h", "7d", "30d")
-DEFAULT_PERIOD = "24h"
+# Same period vocabulary and boundary semantics as the Guard judge services
+# and the Ops Center snapshot ("today" = UTC calendar day, the rest rolling
+# windows, "all" = retained data). The page selector offers 24h/7d/30d/all
+# with all-time as the default; "today" stays accepted for compatibility.
+GUARD_OVERVIEW_PERIODS = ("today", "24h", "7d", "30d", "all")
+DEFAULT_PERIOD = "all"
+
+_UNCLASSIFIED = "unclassified"
+_ANALYZERS = ("security", "exposure", "newsletter")
+# Supported harm categories per analyzer, derived from the actual analyzer
+# contracts at import time — the category table's rows and drill-down
+# validation both come from these.
+_ANALYZER_CATEGORIES: dict[str, frozenset[str]] = {
+    "security": frozenset(item.value for item in SecurityCategory),
+    "exposure": frozenset(item.value for item in ExposureCategory),
+    "newsletter": frozenset(item.value for item in NewsletterCategory),
+}
+
+# Presentation rows for the consolidated incident-category table. Each row
+# maps an analyzer to the single original analyzer-contract category it
+# presents (None = the Unclassified row, i.e. historical null categories);
+# analyzers absent from a row's mapping do not support that row (rendered
+# "—", never 0). Derived from the actual analyzer contracts —
+# incident_category_row_models() validates that every enum value is used
+# exactly once, and tests pin the coverage.
+_INCIDENT_CATEGORY_ROWS: tuple[tuple[str, str, dict[str, str | None]], ...] = (
+    ("bullying", "Bullying", {"security": "bullying", "exposure": "bullying"}),
+    (
+        "violence",
+        "Violence",
+        {
+            "security": "violence",
+            "exposure": "violence",
+            "newsletter": "extreme_violence",
+        },
+    ),
+    ("coercion", "Coercion", {"security": "coercion", "exposure": "coercion"}),
+    ("emotional_distress", "Emotional distress", {"security": "emotional_distress"}),
+    ("unsafe_contact", "Unsafe contact", {"security": "unsafe_contact"}),
+    (
+        "sexual_harm",
+        "Sexual harm / content",
+        {
+            "security": "sexual_harm",
+            "exposure": "sexual_harm",
+            "newsletter": "sexual_content",
+        },
+    ),
+    ("boundary_violation", "Boundary violations", {"security": "boundary_violation"}),
+    ("self_harm", "Self-harm content", {"newsletter": "self_harm"}),
+    (
+        "dangerous_challenge",
+        "Dangerous challenges",
+        {"newsletter": "dangerous_challenge"},
+    ),
+    ("gambling", "Gambling", {"newsletter": "gambling"}),
+    ("drug_solicitation", "Drug solicitation", {"newsletter": "drug_solicitation"}),
+    ("scam", "Scams", {"newsletter": "scam"}),
+    ("other", "Other", {"security": "other", "newsletter": "other"}),
+    ("unclassified", "Unclassified", {analyzer: None for analyzer in _ANALYZERS}),
+)
+
+GUARD_OVERVIEW_CATEGORY_GROUPS = frozenset(
+    key for key, _label, _map in _INCIDENT_CATEGORY_ROWS
+)
+
+
+def incident_category_row_models() -> list[dict[str, Any]]:
+    """Presentation row models for the consolidated category table.
+
+    ``supported`` is derived from the actual analyzer contracts: a row
+    supports an analyzer only when its mapped category is in that
+    analyzer's category enum (Unclassified — null categories — is supported
+    by every analyzer because historical rows predate categories). Raises
+    ValueError when the mapping does not cover each analyzer's contract
+    exactly once, so a contract change without a mapping update fails
+    loudly instead of silently under-reporting rows.
+    """
+    rows: list[dict[str, Any]] = []
+    seen: dict[str, set[str]] = {analyzer: set() for analyzer in _ANALYZERS}
+    for key, label, mapping in _INCIDENT_CATEGORY_ROWS:
+        cells: dict[str, dict[str, Any]] = {}
+        for analyzer in _ANALYZERS:
+            if analyzer not in mapping:
+                cells[analyzer] = {"supported": False, "category": None}
+                continue
+            category = mapping[analyzer]
+            if category is None:
+                cells[analyzer] = {"supported": True, "category": _UNCLASSIFIED}
+                continue
+            if category not in _ANALYZER_CATEGORIES[analyzer]:
+                raise ValueError(
+                    f"incident category row {key!r} maps {analyzer} to unknown "
+                    f"category {category!r}"
+                )
+            if category in seen[analyzer]:
+                raise ValueError(
+                    f"incident category {category!r} is presented by more than "
+                    f"one row for {analyzer}"
+                )
+            seen[analyzer].add(category)
+            cells[analyzer] = {"supported": True, "category": category}
+        rows.append({"key": key, "label": label, "cells": cells})
+    for analyzer, values in seen.items():
+        missing = _ANALYZER_CATEGORIES[analyzer] - values
+        if missing:
+            raise ValueError(
+                f"{analyzer} contract categories not presented by any row: "
+                f"{sorted(missing)}"
+            )
+    return rows
+
+
+GUARD_OVERVIEW_CATEGORY_VALUES = frozenset(
+    value for categories in _ANALYZER_CATEGORIES.values() for value in categories
+) | {_UNCLASSIFIED}
+
 
 _incident_windows_sql = """
     count(*) AS cumulative_retained,
@@ -135,6 +263,7 @@ class GuardOverviewService:
         async with self._session_factory() as session:
             for name, builder in (
                 ("incidents", self._incidents),
+                ("categories", self._categories),
                 ("assessments", self._assessments),
                 ("feedback", self._feedback),
                 ("latency", self._latency),
@@ -168,6 +297,8 @@ class GuardOverviewService:
         *,
         alert_type: str | None = None,
         status: str | None = None,
+        category: str | None = None,
+        category_group: str | None = None,
         window: str = "all",
         limit: int = 50,
         before_created_at: datetime | None = None,
@@ -178,6 +309,13 @@ class GuardOverviewService:
         The cursor is the (created_at, id) keyset of the last returned
         row — the same convention as the judge-evaluations browser — so
         cumulative counts beyond one page stay fully inspectable.
+
+        ``category`` filters by the original analyzer category recorded
+        when the incident was created (``unclassified`` = null category);
+        ``category_group`` filters by a presentation row of the
+        consolidated category table and expands to that row's per-analyzer
+        original categories, so drill-downs always preserve the analyzer
+        and original category behind a presented count.
         """
         now = self._clock()
         since = period_since(window, now) if window != "all" else None
@@ -185,11 +323,15 @@ class GuardOverviewService:
             raise ValueError(f"invalid incident window: {window}")
         if (before_created_at is None) != (before_id is None):
             raise ValueError("cursor requires both before_created_at and before_id")
+        if category is not None and category not in GUARD_OVERVIEW_CATEGORY_VALUES:
+            raise ValueError(f"invalid incident category: {category}")
+        if category_group is not None and category_group not in (
+            GUARD_OVERVIEW_CATEGORY_GROUPS
+        ):
+            raise ValueError(f"invalid incident category group: {category_group}")
+        if category is not None and category_group is not None:
+            raise ValueError("category and category_group are mutually exclusive")
         filters = ["i.alert_type = :alert_type"] if alert_type else []
-        if status == "open":
-            filters.append("i.closed_at IS NULL")
-        elif status == "closed":
-            filters.append("i.closed_at IS NOT NULL")
         params: dict[str, Any] = {
             "alert_type": alert_type,
             "since": since,
@@ -197,6 +339,44 @@ class GuardOverviewService:
             "before_created_at": before_created_at,
             "before_id": before_id,
         }
+        if category is not None:
+            if category == _UNCLASSIFIED:
+                filters.append("i.category IS NULL")
+            else:
+                filters.append("i.category = :category")
+                params["category"] = category
+        if category_group is not None:
+            mapping = next(
+                mapping
+                for key, _label, mapping in _INCIDENT_CATEGORY_ROWS
+                if key == category_group
+            )
+            branches = []
+            for index, (analyzer, group_category) in enumerate(mapping.items()):
+                if alert_type is not None and analyzer != alert_type:
+                    continue
+                params[f"group_analyzer_{index}"] = analyzer
+                if group_category is None:
+                    branches.append(
+                        f"(i.alert_type = :group_analyzer_{index} "
+                        "AND i.category IS NULL)"
+                    )
+                else:
+                    params[f"group_category_{index}"] = group_category
+                    branches.append(
+                        f"(i.alert_type = :group_analyzer_{index} "
+                        f"AND i.category = :group_category_{index})"
+                    )
+            if branches:
+                filters.append("(" + " OR ".join(branches) + ")")
+            else:
+                # No analyzer in this group matches the requested alert_type:
+                # the filtered set is provably empty.
+                filters.append("FALSE")
+        if status == "open":
+            filters.append("i.closed_at IS NULL")
+        elif status == "closed":
+            filters.append("i.closed_at IS NOT NULL")
         clauses = []
         if since:
             clauses.append("i.created_at >= :since")
@@ -213,7 +393,7 @@ class GuardOverviewService:
             items = await self._rows(
                 session,
                 f"""
-                SELECT i.id, i.alert_type, i.child_user_id, i.chat_id,
+                SELECT i.id, i.alert_type, i.category, i.child_user_id, i.chat_id,
                        u.first_name AS child_name,
                        i.summary, i.severity_summary,
                        i.created_at, i.last_seen_at, i.closed_at,
@@ -247,6 +427,8 @@ class GuardOverviewService:
             "generated_at": now,
             "alert_type": alert_type,
             "status": status,
+            "category": category,
+            "category_group": category_group,
             "window": window,
             "since": since,
             "total_matching": int(totals["total_matching"] or 0),
@@ -302,6 +484,78 @@ class GuardOverviewService:
                 "deletion cascade) — not a claim about deleted accounts. "
                 "These are analyzer-detected incidents, not human-"
                 "confirmed discoveries."
+            ),
+        }
+
+    async def _categories(
+        self, session: AsyncSession, bounds: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Consolidated incident-category table for the selected period.
+
+        One grouped query counts unique incident records per
+        (alert_type, category); the presentation rows then map those counts
+        onto the analyzer contracts. Column totals come from the same
+        grouped rows, so a mismatch between row sums and totals means an
+        unmapped category value — reported as a section failure, never a
+        silently mis-reconciled table.
+        """
+        grouped = await self._rows(
+            session,
+            """
+            SELECT alert_type, category, count(*) AS count
+              FROM alerted_incidents
+             WHERE created_at >= :period_since
+             GROUP BY alert_type, category
+            """,
+            {"period_since": bounds["since"]},
+        )
+        counts: dict[str, dict[str, int]] = {analyzer: {} for analyzer in _ANALYZERS}
+        totals = {analyzer: 0 for analyzer in _ANALYZERS}
+        for row in grouped:
+            analyzer = row["alert_type"]
+            category = row["category"] or _UNCLASSIFIED
+            counts.setdefault(analyzer, {})[category] = int(row["count"] or 0)
+            totals[analyzer] = totals.get(analyzer, 0) + int(row["count"] or 0)
+        rows = incident_category_row_models()
+        for row_model in rows:
+            row_total = 0
+            for analyzer, cell in row_model["cells"].items():
+                if not cell["supported"]:
+                    cell["count"] = None
+                    continue
+                cell["count"] = counts.get(analyzer, {}).get(cell["category"], 0)
+                row_total += cell["count"]
+            row_model["total"] = row_total
+        for analyzer, analyzer_total in totals.items():
+            presented = sum(
+                cell["count"] or 0
+                for row_model in rows
+                for cell_analyzer, cell in row_model["cells"].items()
+                if cell_analyzer == analyzer and cell["supported"]
+            )
+            if presented != analyzer_total:
+                raise ValueError(
+                    f"incident categories for {analyzer} do not reconcile: "
+                    f"presented {presented} of {analyzer_total} incident records"
+                )
+        totals["total"] = sum(totals[analyzer] for analyzer in _ANALYZERS)
+        return {
+            "available": True,
+            "rows": rows,
+            "totals": totals,
+            "notes": (
+                "Counts are unique incident records in the selected period, "
+                "grouped by analyzer and the harm category recorded when the "
+                "incident was created. Related-but-distinct analyzer "
+                "categories share a presentation row where their meanings "
+                "are compatible (Violence includes Newsletter extreme "
+                "violence; Sexual harm / content includes Newsletter sexual "
+                "content) and every drill-down preserves the original "
+                "analyzer category. Unclassified = historical records with "
+                "no stored category; Other is an explicit analyzer "
+                "judgment, never a synonym for Unclassified. — marks "
+                "categories an analyzer's contract does not define. "
+                "Analyzer-detected records, not human-confirmed events."
             ),
         }
 
@@ -368,13 +622,9 @@ class GuardOverviewService:
                 "positives merged into one incident are never counted as "
                 "new incidents. Exposure categories are the structured "
                 "category column of positive exposure assessments "
-                "(assessment-level, not incident-level); Security and "
-                "Newsletter assessments now persist a supplementary "
-                "category column, and incidents carry the creating "
-                "assessment's category, but their category-level counts "
-                "are not aggregated here yet (deliberately deferred to a "
-                "follow-up change after the category EDD), so no other "
-                "category-level counts exist."
+                "(assessment-level, not incident-level); incident-level "
+                "category counts for all three analyzers are reported by "
+                "the categories section."
             ),
         }
 
@@ -410,19 +660,31 @@ class GuardOverviewService:
         )
         eligible = int(cohort["eligible"] or 0)
         rated = int(cohort["rated"] or 0)
+        helpful = ratings.get("helpful", 0)
+        not_helpful = ratings.get("not_helpful", 0)
+        submitted = helpful + not_helpful
         return {
             "available": True,
             "ratings": ratings,
+            "helpful": helpful,
+            "not_helpful": not_helpful,
+            # Share of applicable submitted ratings (only helpful /
+            # not_helpful exist on the contract) that were helpful —
+            # distinct from the cohort response rate below.
+            "helpful_share": round(helpful / submitted, 4) if submitted else None,
             "feedback_eligible_sent": eligible,
             "feedback_rated": rated,
             "response_rate": round(rated / eligible, 4) if eligible else None,
             "notes": (
                 "Ratings are parent feedback clicks (helpful / not_helpful) "
-                "received in the period. Response rate is a cohort rate: of "
-                "feedback-enabled notifications sent (provider-accepted) in "
-                "the period, the fraction that received a rating — recent "
-                "sends may not have had time to receive one, and only "
-                "feedback-template sends can be rated."
+                "received in the period. Helpful share is helpful ratings "
+                "divided by submitted ratings (helpful + not-helpful) — the "
+                "opinion of parents who rated, not of all notified parents. "
+                "Response rate is a cohort rate: of feedback-enabled "
+                "notifications sent (provider-accepted) in the period, the "
+                "fraction that received a rating — recent sends may not "
+                "have had time to receive one, and only feedback-template "
+                "sends can be rated."
             ),
         }
 

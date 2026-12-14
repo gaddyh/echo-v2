@@ -24,6 +24,8 @@ from echo_v2.services.guard_overview_service import (
     DEFAULT_PERIOD as GUARD_OVERVIEW_DEFAULT_PERIOD,
 )
 from echo_v2.services.guard_overview_service import (
+    GUARD_OVERVIEW_CATEGORY_GROUPS,
+    GUARD_OVERVIEW_CATEGORY_VALUES,
     GUARD_OVERVIEW_PERIODS,
     GuardOverviewService,
 )
@@ -132,6 +134,8 @@ def build_guard_operations_router(
         wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
         alert_type: str | None = Query(default=None),
         status: str | None = Query(default=None),
+        category: str | None = Query(default=None, max_length=40),
+        category_group: str | None = Query(default=None, max_length=40),
         window: str = Query(default="all"),
         limit: int = Query(default=50, ge=1, le=100),
         before_created_at: datetime | None = None,
@@ -146,11 +150,21 @@ def build_guard_operations_router(
             raise HTTPException(status_code=422, detail="invalid incident status")
         if window not in ("today", "24h", "7d", "30d", "all"):
             raise HTTPException(status_code=422, detail="invalid incident window")
+        if category is not None and category not in (GUARD_OVERVIEW_CATEGORY_VALUES):
+            raise HTTPException(status_code=422, detail="invalid incident category")
+        if category_group is not None and category_group not in (
+            GUARD_OVERVIEW_CATEGORY_GROUPS
+        ):
+            raise HTTPException(
+                status_code=422, detail="invalid incident category group"
+            )
         if (before_created_at is None) != (before_id is None):
             raise HTTPException(status_code=422, detail="invalid incident cursor")
         result = await guard_overview_service.list_incidents(
             alert_type=alert_type,
             status=status,
+            category=category,
+            category_group=category_group,
             window=window,
             limit=limit,
             before_created_at=before_created_at,

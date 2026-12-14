@@ -3,8 +3,9 @@
 Uses the fake-session pattern from test_guard_judges_service: SQL-substring
 dispatch, no database. The unique-incident-vs-repeated-assessment semantics
 (an ``alerted_incidents`` row per incident record, never per positive
-assessment) and the fixed Today/7d/30d/Cumulative window boundaries are
-verified at the query level here and end-to-end against Postgres in
+assessment), the consolidated incident-category table, and the fixed
+Today/7d/30d/Cumulative window boundaries are verified at the query level
+here and end-to-end against Postgres in
 tests/persistence/test_postgres_guard_overview.py.
 """
 
@@ -12,10 +13,18 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
-from echo_v2.services.guard_overview_service import GuardOverviewService
+from echo_v2.domain.guard_exposure import ExposureCategory
+from echo_v2.domain.guard_newsletter import NewsletterCategory
+from echo_v2.domain.guard_simple import SecurityCategory
+from echo_v2.services import guard_overview_service
+from echo_v2.services.guard_overview_service import (
+    GuardOverviewService,
+    incident_category_row_models,
+)
 
 _NOW = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
 _TODAY_SINCE = datetime(2026, 12, 14, 0, 0, 0, tzinfo=timezone.utc)
@@ -87,6 +96,7 @@ _ONE_ROW_DEFAULTS: dict[str, list[dict[str, Any]]] = {
     "feedback_cohort": [{"eligible": 0, "rated": 0}],
     "latency": [{"p50_s": None, "p95_s": None, "notified_incidents": 0}],
     "incident_count": [{"total_matching": 0}],
+    "incident_categories": [],
 }
 
 
@@ -106,6 +116,8 @@ class _Session:
             key = "incident_list"
         elif "WITH first_sends" in sql:
             key = "latency"
+        elif "GROUP BY alert_type, category" in sql:
+            key = "incident_categories"
         elif "GROUP BY alert_type" in sql:
             key = "incidents_by_type"
         elif "FROM alerted_incidents" in sql:
@@ -283,7 +295,145 @@ async def test_overview_period_boundary_is_utc_midnight_for_today() -> None:
 async def test_overview_invalid_period_falls_back_to_default() -> None:
     service, _maker = _service({})
     result = await service.overview(period="15m")
-    assert result["period"] == "24h"
+    assert result["period"] == "all"
+
+
+async def test_overview_all_time_period_filters_by_epoch() -> None:
+    service, maker = _service({"incidents_totals": [_incident_row()]})
+    result = await service.overview(period="all")
+    assert result["period"] == "all"
+    incident_params = next(
+        p
+        for p in maker.sessions[0].params
+        if p and p.get("today_since") == _TODAY_SINCE
+    )
+    # All time = retained data: the period window starts at the epoch so
+    # every retained incident row falls inside it.
+    assert incident_params["period_since"] == datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def test_incident_category_rows_cover_analyzer_contracts() -> None:
+    rows = incident_category_row_models()
+    labels = [row["label"] for row in rows]
+    assert len(rows) == 14
+    # "Other" (an explicit analyzer judgment) stays distinct from
+    # "Unclassified" (historical null categories).
+    assert "Other" in labels and "Unclassified" in labels
+    by_label = {row["label"]: row for row in rows}
+    # Compatible-but-distinct categories share a presentation row and the
+    # original analyzer category is preserved per cell.
+    assert by_label["Violence"]["cells"]["newsletter"]["category"] == (
+        "extreme_violence"
+    )
+    assert by_label["Sexual harm / content"]["cells"]["newsletter"]["category"] == (
+        "sexual_content"
+    )
+    assert by_label["Sexual harm / content"]["cells"]["security"]["category"] == (
+        "sexual_harm"
+    )
+    # Unclassified is supported by every analyzer (null categories).
+    for analyzer in ("security", "exposure", "newsletter"):
+        assert by_label["Unclassified"]["cells"][analyzer] == {
+            "supported": True,
+            "category": "unclassified",
+        }
+    # Every analyzer contract category is presented exactly once, and
+    # unsupported cells never fabricate a category.
+    presented = {analyzer: [] for analyzer in ("security", "exposure", "newsletter")}
+    for row in rows:
+        for analyzer, cell_data in row["cells"].items():
+            if cell_data["supported"]:
+                presented[analyzer].append(cell_data["category"])
+    for analyzer, enum in (
+        ("security", SecurityCategory),
+        ("exposure", ExposureCategory),
+        ("newsletter", NewsletterCategory),
+    ):
+        contract = {item.value for item in enum}
+        assert set(presented[analyzer]) == contract | {"unclassified"}
+        assert len(presented[analyzer]) == len(contract) + 1
+    # Newsletter does not support Bullying; Security does not support Scams.
+    assert by_label["Bullying"]["cells"]["newsletter"]["supported"] is False
+    assert by_label["Scams"]["cells"]["security"]["supported"] is False
+
+
+def test_incident_category_row_models_reject_drifted_mapping() -> None:
+    # A mapping that leaves a contract category unpresented must fail
+    # loudly instead of silently under-reporting rows.
+    broken = (("bullying", "Bullying", {"security": "bullying"}),)
+    with (
+        patch.object(guard_overview_service, "_INCIDENT_CATEGORY_ROWS", broken),
+        pytest.raises(ValueError, match="not presented by any row"),
+    ):
+        guard_overview_service.incident_category_row_models()
+
+
+async def test_overview_categories_aggregate_and_reconcile() -> None:
+    service, _maker = _service(
+        {
+            "incident_categories": [
+                {"alert_type": "security", "category": "bullying", "count": 5},
+                {"alert_type": "security", "category": "other", "count": 1},
+                {"alert_type": "exposure", "category": "bullying", "count": 4},
+                {"alert_type": "exposure", "category": None, "count": 5},
+                {
+                    "alert_type": "newsletter",
+                    "category": "extreme_violence",
+                    "count": 2,
+                },
+            ],
+        }
+    )
+    result = await service.overview(period="7d")
+    categories = result["sections"]["categories"]
+    assert categories["available"] is True
+    rows = {row["label"]: row for row in categories["rows"]}
+    assert rows["Bullying"]["cells"]["security"]["count"] == 5
+    assert rows["Bullying"]["cells"]["exposure"]["count"] == 4
+    # Supported with no matching incidents reports a legitimate 0.
+    assert rows["Bullying"]["cells"]["security"]["supported"] is True
+    # Unsupported analyzers report None (rendered "—"), never 0.
+    assert rows["Bullying"]["cells"]["newsletter"] == {
+        "supported": False,
+        "category": None,
+        "count": None,
+    }
+    # Grouped presentation rows keep the original category per cell.
+    assert rows["Violence"]["cells"]["newsletter"]["count"] == 2
+    assert rows["Violence"]["cells"]["security"]["count"] == 0
+    # Other and Unclassified stay distinct measures.
+    assert rows["Other"]["cells"]["security"]["count"] == 1
+    assert rows["Unclassified"]["cells"]["exposure"]["count"] == 5
+    assert rows["Unclassified"]["total"] == 5
+    # Row totals and column totals reconcile with the incident population.
+    assert categories["totals"] == {
+        "security": 6,
+        "exposure": 9,
+        "newsletter": 2,
+        "total": 17,
+    }
+    for row in categories["rows"]:
+        assert row["total"] == sum(cell["count"] or 0 for cell in row["cells"].values())
+    assert (
+        sum(row["total"] for row in categories["rows"]) == categories["totals"]["total"]
+    )
+
+
+async def test_overview_categories_unmapped_value_fails_section() -> None:
+    service, _maker = _service(
+        {
+            "incident_categories": [
+                {"alert_type": "security", "category": "not_a_category", "count": 3},
+            ],
+        }
+    )
+    result = await service.overview(period="7d")
+    categories = result["sections"]["categories"]
+    # A category value outside the presentation mapping is a reconciliation
+    # failure — reported unavailable, never silently dropped.
+    assert categories["available"] is False
+    assert categories["error"] == "ValueError"
+    assert result["sections"]["incidents"]["available"] is True
 
 
 async def test_overview_counts_incident_rows_never_assessment_rows() -> None:
@@ -480,3 +630,129 @@ async def test_list_incidents_cursor_requires_both_parts() -> None:
         await service.list_incidents(before_created_at=_NOW)
     with pytest.raises(ValueError, match="cursor requires both"):
         await service.list_incidents(before_id="incident-1")
+
+
+async def test_list_incidents_category_filters() -> None:
+    service, maker = _service(
+        {"incident_list": [], "incident_count": [{"total_matching": 0}]}
+    )
+    with pytest.raises(ValueError, match="invalid incident category"):
+        await service.list_incidents(category="not_a_category")
+    with pytest.raises(ValueError, match="invalid incident category group"):
+        await service.list_incidents(category_group="not_a_group")
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        await service.list_incidents(category="bullying", category_group="bullying")
+    await service.list_incidents(
+        alert_type="security", category="bullying", window="7d"
+    )
+    session = maker.sessions[0]
+    assert "i.category = :category" in session.queries[0]
+    assert session.params[0]["category"] == "bullying"
+    assert session.params[0]["alert_type"] == "security"
+
+
+async def test_list_incidents_unclassified_category_filters_nulls() -> None:
+    service, maker = _service(
+        {"incident_list": [], "incident_count": [{"total_matching": 0}]}
+    )
+    await service.list_incidents(category="unclassified", window="all")
+    session = maker.sessions[0]
+    assert "i.category IS NULL" in session.queries[0]
+    assert "category" not in session.params[0]
+
+
+async def test_list_incidents_category_group_expands_analyzer_categories() -> None:
+    service, maker = _service(
+        {"incident_list": [], "incident_count": [{"total_matching": 0}]}
+    )
+    await service.list_incidents(category_group="violence", window="all")
+    session = maker.sessions[0]
+    sql = session.queries[0]
+    # The Violence presentation row drills into each analyzer's original
+    # category (newsletter groups extreme_violence under Violence).
+    assert (
+        "(i.alert_type = :group_analyzer_0 AND i.category = :group_category_0)" in sql
+    )
+    assert (
+        "(i.alert_type = :group_analyzer_1 AND i.category = :group_category_1)" in sql
+    )
+    assert (
+        "(i.alert_type = :group_analyzer_2 AND i.category = :group_category_2)" in sql
+    )
+    assert " OR " in sql
+    assert session.params[0]["group_analyzer_0"] == "security"
+    assert session.params[0]["group_category_0"] == "violence"
+    assert session.params[0]["group_analyzer_2"] == "newsletter"
+    assert session.params[0]["group_category_2"] == "extreme_violence"
+    count_sql = next(q for q in session.queries if "total_matching" in q)
+    assert "i.category IS NULL" not in count_sql
+
+
+async def test_list_incidents_category_group_nulls_and_empty_cross() -> None:
+    service, maker = _service(
+        {"incident_list": [], "incident_count": [{"total_matching": 0}]}
+    )
+    # The Unclassified group filters null categories across analyzers.
+    await service.list_incidents(category_group="unclassified", window="all")
+    sql = maker.sessions[0].queries[0]
+    assert "AND i.category IS NULL)" in sql
+    # A group with no cell for the requested analyzer is provably empty.
+    await service.list_incidents(alert_type="newsletter", category_group="bullying")
+    sql2 = maker.sessions[1].queries[0]
+    assert " FALSE" in sql2
+
+
+async def test_list_incidents_returns_original_category_per_row() -> None:
+    row = {
+        "id": "incident-1",
+        "alert_type": "security",
+        "category": "bullying",
+        "child_user_id": "child-1",
+        "chat_id": "chat-1",
+        "child_name": "Shay",
+        "summary": "summary",
+        "severity_summary": "summary",
+        "created_at": _NOW,
+        "last_seen_at": _NOW,
+        "closed_at": None,
+        "related_incident_id": None,
+        "notification_version": 1,
+        "assessment_count": 1,
+        "evidence_count": 1,
+    }
+    service, _maker = _service(
+        {"incident_list": [row], "incident_count": [{"total_matching": 1}]}
+    )
+    result = await service.list_incidents(window="all", category="bullying")
+    assert result["items"][0]["category"] == "bullying"
+    assert result["category"] == "bullying"
+
+
+async def test_overview_feedback_helpful_share_and_response_rate() -> None:
+    service, _maker = _service(
+        {
+            "feedback_ratings": [
+                {"rating": "helpful", "count": 2},
+                {"rating": "not_helpful", "count": 1},
+            ],
+            "feedback_cohort": [{"eligible": 10, "rated": 3}],
+        }
+    )
+    result = await service.overview(period="7d")
+    feedback = result["sections"]["feedback"]
+    assert feedback["helpful"] == 2
+    assert feedback["not_helpful"] == 1
+    # Helpful share is the share of submitted ratings, distinct from the
+    # cohort response rate.
+    assert feedback["helpful_share"] == pytest.approx(0.6667)
+    assert feedback["response_rate"] == pytest.approx(0.3)
+
+
+async def test_overview_feedback_zero_ratings_is_not_a_helpful_share() -> None:
+    service, _maker = _service({"feedback_cohort": [{"eligible": 0, "rated": 0}]})
+    result = await service.overview(period="7d")
+    feedback = result["sections"]["feedback"]
+    assert feedback["available"] is True
+    assert feedback["helpful_share"] is None
+    assert feedback["response_rate"] is None
+    assert feedback["helpful"] == 0 and feedback["not_helpful"] == 0
