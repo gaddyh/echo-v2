@@ -17,6 +17,7 @@ import subprocess
 import pytest
 
 from echo_v2.app.guard_admin_dashboard_page import ADMIN_DASHBOARD_PAGE
+from echo_v2.app.guard_agreement_components import GUARD_AGREEMENT_CSS
 from echo_v2.app.guard_overview_page import GUARD_OVERVIEW_PAGE
 from echo_v2.persistence.waiting_list_tokens import InMemoryWaitingListSessionRepository
 from echo_v2.services.waiting_list_token_service import WaitingListTokenService
@@ -176,6 +177,15 @@ def test_operations_center_links_to_guard_overview() -> None:
     # Discoverable navigation between the two dashboards, both ways.
     assert 'href="/debug/guard/overview"' in ADMIN_DASHBOARD_PAGE
     assert 'href="/debug/guard/admin"' in GUARD_OVERVIEW_PAGE
+
+
+def test_pages_embed_shared_agreement_css_inside_style_element() -> None:
+    # The shared agreement CSS must be embedded inside the page's <style>
+    # element; concatenating it after </style> renders raw CSS as visible
+    # page text and leaves the agreement matrices unstyled.
+    for page in (GUARD_OVERVIEW_PAGE, ADMIN_DASHBOARD_PAGE):
+        style = page.split("<style>", 1)[1].split("</style>", 1)[0]
+        assert GUARD_AGREEMENT_CSS in style
 
 
 async def test_guard_overview_page_serves_product_dashboard() -> None:
