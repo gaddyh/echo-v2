@@ -28,8 +28,12 @@ from echo_v2.evals.feedback_candidates import (
     build_representative_export_report,
     dump_proposal,
     fetch_completed_annotations,
+    investigation_identity_conflicts,
     resolve_investigation_ground_truth,
     validate_candidates_against_gold,
+)
+from echo_v2.services.guard_parent_feedback_review_payload import (
+    snapshot_content_fingerprint,
 )
 from tests.evaluation.guard.eval_support import GOLD_PATH
 
@@ -632,8 +636,12 @@ def test_investigation_analyzer_correct_carries_endorsed_labels() -> None:
     assert security["accepted_child_roles"] == ["bystander"]
     assert "exposure" not in case["checkpoints"][0]
     annotation = case["annotations"]["investigation_review"]["security"]
-    assert annotation["evaluation_id"] == "eval-1"
+    assert annotation["verdict"] == "analyzer_correct"
     assert annotation["ground_truth_source"] == "analyzer"
+    # Exported annotations carry no production identifiers (the
+    # repository is externally visible).
+    assert "evaluation_id" not in annotation
+    assert "reviewer_user_id" not in annotation
     validate_candidates_against_gold(report, gold=GOLD)
 
 
@@ -1052,3 +1060,145 @@ def test_assemble_fragments_missing_fields_reported() -> None:
     assert len(cases) == 1
     assert len(conflicts) == 1
     assert "missing a fingerprint" in conflicts[0][1]
+
+
+# --- production snapshot format (natural names / context.chat_type) --------
+
+
+def test_snapshot_chat_type_reads_both_format_generations() -> None:
+    from echo_v2.services.guard_parent_feedback_review_payload import (
+        snapshot_chat_type,
+    )
+
+    legacy = {"chat": {"type": "group"}, "messages": []}
+    natural_names = {
+        "context": {"chat_type": "group", "monitored_child": "Shay"},
+        "messages": [],
+    }
+    assert snapshot_chat_type(legacy) == "group"
+    assert snapshot_chat_type(natural_names) == "group"
+    assert snapshot_chat_type({"messages": []}) is None
+
+
+def test_investigation_export_supports_natural_names_snapshots() -> None:
+    """Current production snapshots carry context.chat_type, not chat.type.
+
+    The builder consumes the sanitized snapshot exactly as the service and
+    the export script produce it (sanitization pseudonymizes natural-name
+    senders); the chat type must be read from ``context.chat_type``.
+    """
+    from echo_v2.services.guard_parent_feedback_review_payload import (
+        sanitize_conversation_snapshot,
+    )
+
+    review = InvestigationReview(
+        evaluation_id="eval-nn",
+        guard_type="exposure",
+        verdict="analyzer_correct",
+        reviewer_user_id="reviewer-1",
+        reviewed_at="2026-12-14T10:00:00+00:00",
+        explicit_ground_truth=None,
+        analyzer_output={"significant_exposure": True, "category": "bullying"},
+        judge_result={"verdict": "correct"},
+        conversation_snapshot=sanitize_conversation_snapshot(
+            {
+                "context": {"chat_type": "group", "monitored_child": "Shay"},
+                "window": {"start": "2026-12-14T00:00:00+00:00"},
+                "messages": [
+                    {
+                        "id": "message-1",
+                        "sender": "אמא של שי",
+                        "text": "בוא הביתה",
+                        "is_monitored_child": False,
+                    },
+                    {
+                        "id": "message-2",
+                        "sender": "שי",
+                        "text": "עוד חמש דקות",
+                        "is_monitored_child": True,
+                    },
+                ],
+            }
+        ),
+    )
+    report = build_investigation_export_report([review], gold=GOLD)
+    assert len(report.candidates) == 1
+    case = report.candidates[0].case
+    # The chat type is read from context.chat_type; senders are
+    # pseudonymized by the shared sanitization before reaching the builder.
+    assert case["chat_type"] == "group"
+    assert {message["sender"] for message in case["messages"]} == {"other", "child"}
+    exposure = case["checkpoints"][0]["exposure"]
+    assert exposure["accepted_significant_exposure"] == [True]
+    assert exposure["expected_category"] == "bullying"
+    validate_candidates_against_gold(report, gold=GOLD)
+
+
+def test_investigation_identity_conflicts_shared_semantics() -> None:
+    """One definition of identity conflicts for every consumer path."""
+    base = {
+        "verdict": "analyzer_correct",
+        "reviewer_user_id": "reviewer-1",
+        "reviewed_at": "2026-12-14T10:00:00+00:00",
+        "explicit_ground_truth": None,
+        "judge_result": {},
+        "conversation_snapshot": {
+            "chat": {"type": "group"},
+            "messages": [{"id": "m1", "sender": "other", "text": "hi"}],
+        },
+    }
+    agreeing = [
+        InvestigationReview(
+            evaluation_id="eval-a",
+            guard_type="security",
+            analyzer_output={"parent_should_know": True},
+            **base,
+        ),
+        InvestigationReview(
+            evaluation_id="eval-b",
+            guard_type="security",
+            analyzer_output={"parent_should_know": True},
+            **base,
+        ),
+    ]
+    assert investigation_identity_conflicts(agreeing) == set()
+    conflicting = agreeing + [
+        InvestigationReview(
+            evaluation_id="eval-c",
+            guard_type="security",
+            analyzer_output={"parent_should_know": False},
+            **base,
+        )
+    ]
+    fingerprint = snapshot_content_fingerprint(base["conversation_snapshot"])
+    assert investigation_identity_conflicts(conflicting) == {(fingerprint, "security")}
+    # Different guard types on the same conversation never conflict.
+    different_guard = [
+        InvestigationReview(
+            evaluation_id="eval-d",
+            guard_type="exposure",
+            analyzer_output={"significant_exposure": False},
+            **base,
+        )
+    ]
+    assert investigation_identity_conflicts(agreeing + different_guard) == set()
+    # Rejections (no resolvable ground truth) never conflict.
+    rejected = [
+        InvestigationReview(
+            evaluation_id="eval-e",
+            guard_type="security",
+            analyzer_output={"parent_should_know": True},
+            **{**base, "verdict": "insufficient_information"},
+        )
+    ]
+    assert investigation_identity_conflicts(rejected + agreeing) == set()
+
+
+def test_assembled_cases_strip_production_identifiers() -> None:
+    fragment = investigation_fragment()
+    fragment["review"]["evaluation_id"] = "eval-1"
+    fragment["review"]["reviewer_user_id"] = "reviewer-1"
+    cases, conflicts = assemble_investigation_fragments([fragment])
+    assert not conflicts
+    annotation = cases[0].case["annotations"]["investigation_review"]["security"]
+    assert set(annotation) == {"verdict", "reviewed_at", "ground_truth_source"}

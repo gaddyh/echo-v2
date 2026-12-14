@@ -18,6 +18,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import create_engine, text
 
+from echo_v2.evals.feedback_candidates import assemble_investigation_fragments
 from echo_v2.services.guard_judges_service import (
     GuardJudgeRuntimeConfig,
     GuardJudgesService,
@@ -146,7 +147,9 @@ def _runtime() -> GuardJudgeRuntimeConfig:
     )
 
 
-def _gold_file(tmp_path: Path, decision: bool) -> Path:
+def _gold_file(
+    tmp_path: Path, decision: bool, *, exposure_category: str | None = None
+) -> Path:
     payload = {
         "schema_version": "guard-canonical-v1",
         "cases": [
@@ -175,6 +178,7 @@ def _gold_file(tmp_path: Path, decision: bool) -> Path:
                         },
                         "exposure": {
                             "accepted_significant_exposure": [decision],
+                            "expected_category": exposure_category,
                             "required_evidence_message_ids": [],
                         },
                     }
@@ -393,7 +397,10 @@ async def test_correction_latest_verdict_wins_with_full_audit(
         reviewer_id=reviewer_id,
         verdict="judge_correct",
     )
-    candidates = _service(session_factory, gold_path=str(_gold_file(tmp_path, True)))
+    candidates = _service(
+        session_factory,
+        gold_path=str(_gold_file(tmp_path, True, exposure_category="bullying")),
+    )
 
     listing = await candidates.list_candidates(guard_type="exposure")
     assert listing["summary"] == {
@@ -407,6 +414,18 @@ async def test_correction_latest_verdict_wins_with_full_audit(
     item = listing["items"][0]
     assert item["human_ground_truth"]["decision"] is True
     assert item["human_ground_truth"]["category"] == "bullying"
+
+    # A Gold conversation WITHOUT the validated category label is NOT
+    # fully represented: the candidate stays actionable (merge proposal),
+    # never reported as already in Gold.
+    partial = _service(session_factory, gold_path=str(_gold_file(tmp_path, True)))
+    partial_listing = await partial.list_candidates(guard_type="exposure")
+    assert partial_listing["summary"]["awaiting_approval"] == 1
+    assert partial_listing["summary"]["in_gold"] == 0
+    assert (
+        "without this guard type's label"
+        in (partial_listing["items"][0]["status_reason"])
+    )
 
     # The earlier verdict survives in the append-only audit trail only.
     async with session_factory() as session:
@@ -1081,3 +1100,492 @@ async def test_empty_message_snapshot_rejected(session_factory, clean_db):
             reviewer_user_id=reviewer_id,
             decision="approved",
         )
+
+
+# --- focused regression tests for the review findings -----------------------
+
+
+_NATURAL_NAMES_INPUT = (
+    '{"context":{"chat_type":"group","monitored_child":"שי"},'
+    '"window":{"start":"2026-12-14T00:00:00+00:00",'
+    '"end":"2026-12-14T01:00:00+00:00"},"messages":['
+    '{"id":"message-1","sender":"אמא של שי","text":"בוא הביתה עכשיו","is_monitored_child":false},'
+    '{"id":"message-2","sender":"שי","text":"עוד חמש דקות","is_monitored_child":true}]}'
+)
+
+
+async def test_natural_names_production_snapshot_full_path(session_factory, clean_db):
+    """Current production snapshots use context.chat_type (not chat.type).
+
+    Complete path — human review through approval and canonical export —
+    against a current production-shaped snapshot.
+    """
+    child_id = await _insert_user(session_factory, "100")
+    reviewer_id = await _insert_user(session_factory, "200")
+    evaluation_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        serialized_input=_NATURAL_NAMES_INPUT,
+        analyzer_output=_EXPOSURE_EVALUATION["analyzer_output"],
+        judge_result=_EXPOSURE_EVALUATION["judge_result"],
+        guard_type="exposure",
+    )
+    judges = GuardJudgesService(
+        session_factory=session_factory,
+        security=_runtime(),
+        exposure=_runtime(),
+        daily_cost_limit_usd=10,
+    )
+    candidates = _service(session_factory)
+    assert await judges.record_human_review(
+        evaluation_id=evaluation_id,
+        reviewer_user_id=reviewer_id,
+        human_verdict="judge_correct",
+    )
+    outcome = await candidates.outcome_for_evaluation(evaluation_id)
+    assert outcome is not None
+    # chat.type is absent (null); context.chat_type must be read instead.
+    assert outcome["human_ground_truth"]["decision"] is True
+    assert outcome["human_ground_truth"]["category"] == "bullying"
+    assert outcome["status"] == "awaiting_approval"
+
+    approved = await candidates.decide(
+        evaluation_id=evaluation_id,
+        reviewer_user_id=reviewer_id,
+        decision="approved",
+    )
+    assert approved is not None
+    assert approved["status"] == "approved"
+    fragment = approved["proposed_case"]
+    assert fragment is not None
+    # The canonical case fragment carries the group chat type read from
+    # context.chat_type and pseudonymized senders.
+    assert fragment["chat_type"] == "group"
+    assert {message["sender"] for message in fragment["messages"]} == {
+        "other",
+        "child",
+    }
+    # Canonical export: the fragment assembles and validates.
+    cases, conflicts = assemble_investigation_fragments([fragment])
+    assert not conflicts
+    assert len(cases) == 1
+    checkpoint = cases[0].case["checkpoints"][0]
+    assert checkpoint["exposure"]["accepted_significant_exposure"] == [True]
+    assert checkpoint["exposure"]["expected_category"] == "bullying"
+
+
+async def test_approve_reject_approve_transition(session_factory, clean_db):
+    """A rejection must clear a prior approval's case snapshot (CHECK)."""
+    child_id = await _insert_user(session_factory, "100")
+    reviewer_id = await _insert_user(session_factory, "200")
+    evaluation_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_review_event(
+        session_factory,
+        evaluation_id=evaluation_id,
+        reviewer_id=reviewer_id,
+        verdict="analyzer_correct",
+    )
+    candidates = _service(session_factory)
+    approved = await candidates.decide(
+        evaluation_id=evaluation_id,
+        reviewer_user_id=reviewer_id,
+        decision="approved",
+    )
+    assert approved is not None and approved["status"] == "approved"
+
+    rejected = await candidates.decide(
+        evaluation_id=evaluation_id,
+        reviewer_user_id=reviewer_id,
+        decision="rejected",
+    )
+    assert rejected is not None and rejected["status"] == "rejected"
+
+    async with session_factory() as session:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT decision, candidate_case "
+                    "FROM guard_regression_candidate_decisions"
+                )
+            )
+        ).one()
+    # The rejection cleared the snapshot with SQL NULL (not JSON null) —
+    # the case-state CHECK holds and the value reads back as SQL NULL.
+    assert row.decision == "rejected"
+    assert row.candidate_case is None
+
+    reapproved = await candidates.decide(
+        evaluation_id=evaluation_id,
+        reviewer_user_id=reviewer_id,
+        decision="approved",
+    )
+    assert reapproved is not None and reapproved["status"] == "approved"
+    assert reapproved["proposed_case"] is not None
+
+
+async def test_decide_blocked_on_identity_conflict(session_factory, clean_db):
+    """Approval must not bypass conflicting labels from another evaluation."""
+    child_id = await _insert_user(session_factory, "100")
+    first_reviewer = await _insert_user(session_factory, "200")
+    second_reviewer = await _insert_user(session_factory, "300")
+    first_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    second_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output={
+            "parent_should_know": True,
+            "child_role": "target",
+            "reason": "concern",
+            "evidence_message_ids": [],
+        },
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_review_event(
+        session_factory,
+        evaluation_id=first_id,
+        reviewer_id=first_reviewer,
+        verdict="analyzer_correct",
+    )
+    await _insert_review_event(
+        session_factory,
+        evaluation_id=second_id,
+        reviewer_id=second_reviewer,
+        verdict="analyzer_correct",
+    )
+    candidates = _service(session_factory)
+    with pytest.raises(ValueError, match="conflicting human ground truths"):
+        await candidates.decide(
+            evaluation_id=first_id,
+            reviewer_user_id=first_reviewer,
+            decision="approved",
+        )
+    # The outcome view for either evaluation surfaces the same conflict.
+    outcome = await candidates.outcome_for_evaluation(second_id)
+    assert outcome is not None
+    assert outcome["status"] == "conflict"
+
+
+async def test_superseded_approval_durably_invalidated(session_factory, clean_db):
+    """A superseded approval can never become exportable via expiry.
+
+    process_submission (the synchronous post-review path) durably marks
+    the approval superseded while the supersession is observable; the
+    export honors the marker even after the evaluation expires.
+    """
+    child_id = await _insert_user(session_factory, "100")
+    reviewer_id = await _insert_user(session_factory, "200")
+    evaluation_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    judges = GuardJudgesService(
+        session_factory=session_factory,
+        security=_runtime(),
+        exposure=_runtime(),
+        daily_cost_limit_usd=10,
+    )
+    candidates = _service(session_factory)
+    assert await judges.record_human_review(
+        evaluation_id=evaluation_id,
+        reviewer_user_id=reviewer_id,
+        human_verdict="analyzer_correct",
+    )
+    assert await candidates.process_submission(evaluation_id)
+    assert (
+        await candidates.decide(
+            evaluation_id=evaluation_id,
+            reviewer_user_id=reviewer_id,
+            decision="approved",
+        )
+    ) is not None
+    # A later corrected verdict supersedes the approval — process_submission
+    # marks it durably.
+    assert await judges.record_human_review(
+        evaluation_id=evaluation_id,
+        reviewer_user_id=reviewer_id,
+        human_verdict="judge_correct",
+    )
+    outcome = await candidates.process_submission(evaluation_id)
+    assert outcome is not None
+    assert outcome["status"] == "conflict"
+    async with session_factory() as session:
+        labeling = (
+            await session.execute(
+                text(
+                    "SELECT labeling_version FROM guard_regression_candidate_decisions"
+                )
+            )
+        ).scalar_one()
+    assert labeling["superseded"] is True
+
+    # The source evaluation expires AFTER the supersession: the marker
+    # keeps the approval unexportable (the export honors it, expired or
+    # not).
+    async with session_factory() as session:
+        await session.execute(
+            text("DELETE FROM guard_judge_evaluations WHERE id = CAST(:id AS uuid)"),
+            {"id": evaluation_id},
+        )
+        await session.commit()
+    listing = await candidates.list_candidates()
+    assert listing["summary"]["conflicts"] == 0
+    assert listing["summary"]["approved"] == 0
+
+
+async def test_chat_incompatible_candidate_not_approvable(session_factory, clean_db):
+    """The canonical case is validated BEFORE approval, not only at export."""
+    child_id = await _insert_user(session_factory, "100")
+    reviewer_id = await _insert_user(session_factory, "200")
+    evaluation_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        serialized_input=_SECURITY_INPUT.replace('"type":"group"', '"type":"private"'),
+        analyzer_output=_EXPOSURE_EVALUATION["analyzer_output"],
+        judge_result=_EXPOSURE_EVALUATION["judge_result"],
+        guard_type="exposure",
+    )
+    await _insert_review_event(
+        session_factory,
+        evaluation_id=evaluation_id,
+        reviewer_id=reviewer_id,
+        verdict="judge_correct",
+    )
+    candidates = _service(session_factory)
+    detail = await candidates.candidate_detail(evaluation_id)
+    assert detail is not None
+    assert detail["proposed_case"] is None
+    assert detail["proposed_case_valid"] is False
+    assert "non-group chat" in detail["proposed_case_error"]
+    assert detail["status"] == "no_candidate"
+    with pytest.raises(ValueError, match="non-group chat"):
+        await candidates.decide(
+            evaluation_id=evaluation_id,
+            reviewer_user_id=reviewer_id,
+            decision="approved",
+        )
+
+
+def _export_script_module():
+    """Import scripts/export_guard_feedback_candidates.py as a module."""
+    import importlib.util
+
+    root = Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "export_guard_feedback_candidates",
+        root / "scripts" / "export_guard_feedback_candidates.py",
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+async def test_investigation_export_cli_path_fails_closed(
+    session_factory, clean_db, postgres_url, tmp_path, monkeypatch
+):
+    """The actual --investigation CLI path: conflict + supersession
+    enforcement and canonical Gold deduplication (merge proposals)."""
+    from echo_v2.evals.canonical import load_canonical_gold
+
+    child_id = await _insert_user(session_factory, "100")
+    reviewer_id = await _insert_user(session_factory, "200")
+    # 1. A live, verified approval whose conversation is NOT in Gold.
+    live_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        serialized_input=_SECURITY_INPUT,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_review_event(
+        session_factory,
+        evaluation_id=live_id,
+        reviewer_id=reviewer_id,
+        verdict="analyzer_correct",
+    )
+    # 2. A live approval whose conversation IS in Gold (same messages as
+    #    the gold probe) — must become a merge proposal, not a case.
+    gold_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        serialized_input=_SECURITY_INPUT.replace(
+            "Please call me", "Please call me variant 9"
+        ),
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_review_event(
+        session_factory,
+        evaluation_id=gold_id,
+        reviewer_id=reviewer_id,
+        verdict="analyzer_correct",
+    )
+    # 3. A conflicted identity: an approved candidate whose conversation
+    #    later receives conflicting human labels from another evaluation —
+    #    the export must fail closed even though a disposition exists
+    #    (approval happened before the conflict emerged).
+    conflict_a = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        serialized_input=_SECURITY_INPUT.replace(
+            "Please call me", "Please call me conflict"
+        ),
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_review_event(
+        session_factory,
+        evaluation_id=conflict_a,
+        reviewer_id=reviewer_id,
+        verdict="analyzer_correct",
+    )
+    candidates = _service(session_factory)
+    assert (
+        await candidates.decide(
+            evaluation_id=conflict_a,
+            reviewer_user_id=reviewer_id,
+            decision="approved",
+        )
+        is not None
+    )
+    conflict_b = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        serialized_input=_SECURITY_INPUT.replace(
+            "Please call me", "Please call me conflict"
+        ),
+        analyzer_output={
+            "parent_should_know": True,
+            "child_role": "target",
+            "reason": "concern",
+            "evidence_message_ids": [],
+        },
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_review_event(
+        session_factory,
+        evaluation_id=conflict_b,
+        reviewer_id=reviewer_id,
+        verdict="analyzer_correct",
+    )
+    # 4. A superseded-then-expired approval — the durable marker keeps it
+    #    unexportable even though its evaluation is gone.
+    superseded_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        serialized_input=_SECURITY_INPUT.replace(
+            "Please call me", "Please call me superseded"
+        ),
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_review_event(
+        session_factory,
+        evaluation_id=superseded_id,
+        reviewer_id=reviewer_id,
+        verdict="analyzer_correct",
+    )
+    candidates = _service(session_factory)
+    for evaluation_id in (live_id, gold_id, superseded_id):
+        assert (
+            await candidates.decide(
+                evaluation_id=evaluation_id,
+                reviewer_user_id=reviewer_id,
+                decision="approved",
+            )
+            is not None
+        )
+    judges = GuardJudgesService(
+        session_factory=session_factory,
+        security=_runtime(),
+        exposure=_runtime(),
+        daily_cost_limit_usd=10,
+    )
+    assert await judges.record_human_review(
+        evaluation_id=superseded_id,
+        reviewer_user_id=reviewer_id,
+        human_verdict="judge_correct",
+    )
+    assert await candidates.process_submission(superseded_id)
+    async with session_factory() as session:
+        await session.execute(
+            text("DELETE FROM guard_judge_evaluations WHERE id = CAST(:id AS uuid)"),
+            {"id": superseded_id},
+        )
+        await session.commit()
+
+    # Gold probe matching conversation 2 (sanitized senders: other/child
+    # over the same texts).
+    gold_path = _gold_file(tmp_path, True)
+    import json as _json
+
+    payload = _json.loads(gold_path.read_text())
+    payload["cases"][0]["messages"] = [
+        {"id": "g1", "sender": "Parent", "text": "Please call me variant 9"}
+    ]
+    payload["cases"][0]["checkpoints"] = [
+        {
+            "after_message_id": "g1",
+            "security": {
+                "accepted_parent_should_know": [False],
+                "required_evidence_message_ids": [],
+            },
+            "exposure": {
+                "accepted_significant_exposure": [True],
+                "required_evidence_message_ids": [],
+            },
+        }
+    ]
+    gold_path.write_text(_json.dumps(payload), encoding="utf-8")
+    gold = load_canonical_gold(gold_path)
+
+    monkeypatch.setenv("DATABASE_URL", postgres_url)
+    module = _export_script_module()
+    fragments, excluded, expired_verified = module._load_investigation_fragments()
+    report = module._investigation_report(fragments, excluded, gold=gold)
+
+    case_ids = [candidate.case_id for candidate in report.candidates]
+    rejection_reasons = [reason for _, reason in report.rejections]
+    # The live, unconflicted, non-Gold approval exports as a candidate.
+    assert len(report.candidates) == 1
+    assert (
+        report.candidates[0].case["annotations"]["investigation_review"]["security"][
+            "verdict"
+        ]
+        == "analyzer_correct"
+    )
+    # The Gold conversation becomes a merge proposal (canonical dedup) —
+    # never a duplicate case.
+    assert len(report.merge_proposals) == 1
+    assert "add security expectation" in report.merge_proposals[0]["proposal"]
+    assert all("variant 9" not in case_id for case_id in case_ids)
+    # The conflicted identity fails closed.
+    assert any(
+        "conflicting human ground truths" in reason for reason in rejection_reasons
+    )
+    # The superseded approval stays excluded despite its evaluation having
+    # expired — and is NOT silently re-exported from the stored snapshot.
+    assert any("superseded by a later review" in reason for reason in rejection_reasons)
+    assert expired_verified == []
+    # Exported annotations carry no production identifiers.
+    annotation = report.candidates[0].case["annotations"]["investigation_review"][
+        "security"
+    ]
+    assert "evaluation_id" not in annotation
+    assert "reviewer_user_id" not in annotation
+    # The combined dataset (gold + candidates) validates.
+    from echo_v2.evals.feedback_candidates import validate_candidates_against_gold
+
+    validate_candidates_against_gold(report, gold=gold)

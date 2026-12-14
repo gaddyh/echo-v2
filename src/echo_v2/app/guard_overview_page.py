@@ -337,7 +337,7 @@ async function loadReviewStats(seq){
   renderQuality(d.stats||{});
 }
 let candidateFilters=null,candidateCursor=null,candidateItems=[];
-let candidateSeq=0;
+let candidateSeq=0,candidateLoadSeq=0,candidateDecisionsEnabled=true;
 const CANDIDATE_STATUS_PILLS={awaiting_approval:'<span class="pill warning">awaiting approval</span>',approved:'<span class="pill ok">approved</span>',conflict:'<span class="pill critical">conflict</span>',in_gold:'<span class="pill good">in Gold</span>',rejected:'<span class="pill closed">rejected</span>',no_candidate:'<span class="pill na">no candidate</span>',unavailable:'<span class="pill na">unavailable</span>'};
 function candidateGroundTruthText(gt){
   if(!gt)return '<span class="na">—</span>';
@@ -348,21 +348,28 @@ function candidateGroundTruthText(gt){
   return parts.join(' · ')
 }
 async function loadRegressionCandidates(append=false){
+  // Stale-response guard: every load (filter change, pagination, decision
+  // or auto-refresh) captures its sequence; responses from a superseded
+  // load are discarded so old results never overwrite newer ones.
+  const seq=++candidateLoadSeq;
   if(!append){candidateFilters={guard_type:$('candidate-guard-filter').value,status:$('candidate-status-filter').value};candidateCursor=null;candidateItems=[]}
   const q=new URLSearchParams({limit:50});
   if(candidateFilters.guard_type)q.set('guard_type',candidateFilters.guard_type);
   if(candidateFilters.status)q.set('status',candidateFilters.status);
   if(append&&candidateCursor){q.set('before_reviewed_at',candidateCursor.reviewed_at);q.set('before_evaluation_id',candidateCursor.evaluation_id)}
   const r=await fetch('/api/debug/guard/admin/regression-candidates?'+q);
+  if(seq!==candidateLoadSeq)return;
   if(!r.ok){$('candidate-list').innerHTML=unavailable('regression candidates');$('candidate-summary').innerHTML='';return}
   const d=await r.json();
+  if(seq!==candidateLoadSeq)return;
   candidateItems=append?candidateItems.concat(d.items||[]):(d.items||[]);
   candidateCursor=d.next_cursor;
+  candidateDecisionsEnabled=d.decisions_enabled!==false;
   const s=d.summary||{};
   $('candidate-summary').innerHTML=`<div class="counters"><div class="chip">Awaiting approval<b>${num(s.awaiting_approval)}</b></div><div class="chip">Approved<b>${num(s.approved)}</b></div><div class="chip">Conflicts / requires clarification<b>${num(s.conflicts)}</b></div><div class="chip">Already represented in Gold<b>${num(s.in_gold)}</b></div><div class="chip">Rejected or unavailable<b>${num(s.rejected_or_unavailable)}</b></div></div>`;
   const rows=candidateItems.map(x=>{
     const statusHtml=CANDIDATE_STATUS_PILLS[x.status]||esc(x.status);
-    const actions=x.human_ground_truth?`<button type="button" class="btn" data-candidate-decision="approved" data-evaluation-id="${esc(x.evaluation_id)}">Approve</button> <button type="button" class="btn" data-candidate-decision="rejected" data-evaluation-id="${esc(x.evaluation_id)}">Reject</button>`:'';
+    const actions=x.human_ground_truth?(candidateDecisionsEnabled?`<button type="button" class="btn" data-candidate-decision="approved" data-evaluation-id="${esc(x.evaluation_id)}">Approve</button> <button type="button" class="btn" data-candidate-decision="rejected" data-evaluation-id="${esc(x.evaluation_id)}">Reject</button>`:'<span class="tiny">decisions disabled pending retention approval</span>'):'';
     return `<tr class="clickable" data-judge-evaluation-id="${esc(x.evaluation_id)}" title="Open the investigation panel for this validation"><td>${fmt(x.reviewed_at)}</td><td>${pill(x.guard_type)}</td><td>${cell(x.analyzer_decision)}</td><td>${cell(x.judge_decision)}</td><td>${candidateGroundTruthText(x.human_ground_truth)}</td><td>${(x.failure_categories||[]).map(esc).join(', ')||'—'}</td><td>${statusHtml}${x.status_reason?`<div class="tiny">${esc(x.status_reason)}</div>`:''}</td><td>${actions}</td></tr>`
   });
   $('candidate-list').innerHTML=rows.length?table(['Reviewed at','Guard','Analyzer decision','Judge decision','Human ground truth','Failure category','Status','Actions'],rows,{tall:true}):'<p class="empty">No regression candidates match these filters.</p>';

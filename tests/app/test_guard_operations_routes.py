@@ -218,6 +218,7 @@ class FakeRegressionCandidatesService:
     def __init__(self) -> None:
         self.calls: list[dict[str, object]] = []
         self.payload: dict[str, object] = {}
+        self.decisions_enabled = True
 
     async def outcome_for_evaluation(self, evaluation_id: str):
         self.calls.append(
@@ -243,6 +244,12 @@ class FakeRegressionCandidatesService:
             "fingerprint": "abc123",
             "disposition": None,
         }
+
+    async def process_submission(self, evaluation_id: str):
+        self.calls.append(
+            {"method": "process_submission", "evaluation_id": evaluation_id}
+        )
+        return await self.outcome_for_evaluation(evaluation_id)
 
     async def list_candidates(self, **kwargs):
         self.calls.append({"method": "list_candidates", **kwargs})
@@ -1658,6 +1665,17 @@ async def test_regression_candidate_endpoints_are_admin_only_and_validate() -> N
             json={"decision": "approved", "note": "verified"},
             cookies={"wls": admin_session},
         )
+        candidates.decisions_enabled = False
+        disabled_decision = await client.post(
+            f"/api/debug/guard/admin/regression-candidates/{evaluation_id}/decision",
+            json={"decision": "approved"},
+            cookies={"wls": admin_session},
+        )
+        disabled_listing = await client.get(
+            "/api/debug/guard/admin/regression-candidates",
+            cookies={"wls": admin_session},
+        )
+        candidates.decisions_enabled = True
         invalid_decision = await client.post(
             f"/api/debug/guard/admin/regression-candidates/{evaluation_id}/decision",
             json={"decision": "maybe"},
@@ -1696,6 +1714,11 @@ async def test_regression_candidate_endpoints_are_admin_only_and_validate() -> N
     assert denied_decision.status_code == 401
     assert decision.status_code == 200
     assert decision.json()["status"] == "approved"
+    # Privacy gate: decisions disabled pending retention approval → 503,
+    # and the listing reports decisions_enabled so the UI hides actions.
+    assert disabled_decision.status_code == 503
+    assert "retention approval" in disabled_decision.json()["detail"]
+    assert disabled_listing.json()["decisions_enabled"] is False
     assert invalid_decision.status_code == 422
     assert rejected_decision.status_code == 422
     assert "without ground truth" in rejected_decision.json()["detail"]

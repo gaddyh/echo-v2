@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
@@ -146,17 +147,23 @@ def _load_investigation_fragments() -> tuple[
 ]:
     """Read approved investigation candidates from PostgreSQL (source of truth).
 
-    Strictly re-verifies each approval against the latest review event while
-    the evaluation lives (superseded approvals are excluded and reported);
-    approved candidates whose evaluation has aged out export from the stored
-    approval-time case snapshot (reported, not silent). Returns the verified
-    fragments, the excluded approval reports, and the expired-verified
-    case ids.
+    Fails closed on unresolved conflicts using the SAME shared identity and
+    conflict semantics as the listing and approval paths
+    (``investigation_identity_conflicts``): an approval whose candidate
+    identity carries conflicting human ground truths — from any evaluation —
+    is excluded and reported, never silently exported. Durable supersession
+    markers (written synchronously when a later review changes an approved
+    labeling version) are honored, so a superseded approval can never become
+    exportable again through later evaluation/event expiry. Live
+    evaluations are strictly re-verified against the latest review event;
+    approved candidates whose evaluation has aged out export from the
+    stored approval-time case snapshot (reported, not silent).
     """
     import json as _json
 
     import psycopg
 
+    from echo_v2.evals.feedback_candidates import investigation_identity_conflicts
     from echo_v2.services.guard_parent_feedback_review_payload import (
         sanitize_conversation_snapshot,
     )
@@ -174,13 +181,79 @@ def _load_investigation_fragments() -> tuple[
     excluded: list[str] = []
     expired_verified: list[str] = []
     with psycopg.connect(url) as conn, conn.cursor() as cur:
+        # Every latest human review event joined with its evaluation — the
+        # full derivation input, so identity conflicts cannot be bypassed
+        # by approving (or exporting) through a single evaluation.
+        cur.execute(
+            """
+            WITH latest AS (
+                SELECT DISTINCT ON (evaluation_id)
+                    evaluation_id, human_verdict, ground_truth,
+                    reviewer_user_id, created_at
+                FROM guard_judge_review_events
+                WHERE event_type = 'human_review'
+                ORDER BY evaluation_id, created_at DESC
+            )
+            SELECT l.evaluation_id::text, l.human_verdict, l.ground_truth,
+                   l.reviewer_user_id::text, l.created_at,
+                   j.guard_type, j.analyzer_output, j.judge_result,
+                   j.serialized_input
+            FROM latest l
+            JOIN guard_judge_evaluations j ON j.id = l.evaluation_id
+            """
+        )
+        all_reviews: list[InvestigationReview] = []
+        for (
+            evaluation_id,
+            human_verdict,
+            ground_truth,
+            reviewer_user_id,
+            reviewed_at,
+            guard_type,
+            analyzer_output,
+            judge_result,
+            serialized_input,
+        ) in cur.fetchall():
+            try:
+                snapshot = sanitize_conversation_snapshot(_json.loads(serialized_input))
+            except (TypeError, ValueError):
+                continue
+            all_reviews.append(
+                InvestigationReview(
+                    evaluation_id=str(evaluation_id),
+                    guard_type=str(guard_type),
+                    verdict=str(human_verdict),
+                    reviewer_user_id=str(reviewer_user_id),
+                    reviewed_at=reviewed_at.isoformat(),
+                    explicit_ground_truth=(
+                        dict(ground_truth) if ground_truth else None
+                    ),
+                    analyzer_output=dict(analyzer_output or {}),
+                    judge_result=dict(judge_result or {}),
+                    conversation_snapshot=snapshot,
+                )
+            )
+        conflicts = investigation_identity_conflicts(all_reviews)
+
         cur.execute(_APPROVED_QUERY)
-        for _fingerprint, guard_type, _labeling, candidate_case in cur.fetchall():
+        for fingerprint, guard_type, labeling, candidate_case in cur.fetchall():
             fragment = candidate_case
             if not isinstance(fragment, dict):
                 excluded.append("approved disposition without a case snapshot")
                 continue
             case_id = str(fragment.get("case_id"))
+            if (labeling or {}).get("superseded"):
+                excluded.append(
+                    f"{case_id}: approval superseded by a later review "
+                    "(marked at submission time) — re-approval required"
+                )
+                continue
+            if (fingerprint, guard_type) in conflicts:
+                excluded.append(
+                    f"{case_id}: candidate identity has conflicting human "
+                    "ground truths across evaluations — resolve manually"
+                )
+                continue
             evaluation_id = (fragment.get("review") or {}).get("evaluation_id")
             if not evaluation_id:
                 excluded.append(f"{case_id}: fragment has no evaluation reference")
@@ -193,8 +266,8 @@ def _load_investigation_fragments() -> tuple[
             evaluation = cur.fetchone()
             if evaluation is None:
                 # The evaluation aged out of retention; events cascade with
-                # it, so nothing can have superseded the approval after
-                # expiry — export the stored, approval-time snapshot.
+                # it. Supersession was durably marked at submission time, so
+                # an unmarked approval exports its stored snapshot.
                 expired_verified.append(case_id)
                 fragments.append(fragment)
                 continue
@@ -253,12 +326,47 @@ def _load_investigation_fragments() -> tuple[
 def _investigation_report(
     fragments: list[dict[str, Any]],
     excluded: list[str],
+    *,
+    gold: Any,
 ) -> ExportReport:
+    """Assemble approved fragments and apply the canonical Gold dedup.
+
+    Reuses the canonical fingerprint deduplication and merge-proposal
+    logic: conversations already present in canonical Gold become merge
+    proposals (never duplicate cases), exactly like the other export
+    sources. Structural dataset validation alone is applied afterwards by
+    the caller via ``validate_candidates_against_gold``.
+    """
+    from echo_v2.evals.feedback_candidates import _gold_fingerprint_map
+
     cases, conflicts = assemble_investigation_fragments(fragments)
+    gold_fingerprints = _gold_fingerprint_map(gold)
     report = ExportReport()
-    report.candidates = cases
     report.rejections = [("excluded-approval", reason) for reason in excluded]
     report.rejections.extend(conflicts)
+    for candidate in cases:
+        if candidate.fingerprint in gold_fingerprints:
+            guard_types = [
+                key
+                for key in ("security", "exposure", "newsletter")
+                if key in candidate.case["checkpoints"][0]
+            ]
+            for guard_type in guard_types:
+                report.merge_proposals.append(
+                    {
+                        "existing_case_id": gold_fingerprints[candidate.fingerprint],
+                        "run_id": candidate.case_id,
+                        "proposal": (
+                            f"add {guard_type} expectation "
+                            + json.dumps(
+                                candidate.case["checkpoints"][0][guard_type],
+                                ensure_ascii=False,
+                            )
+                        ),
+                    }
+                )
+            continue
+        report.candidates.append(candidate)
     return report
 
 
@@ -308,7 +416,7 @@ def main() -> None:
     gold = load_canonical_gold(GOLD_PATH)
     if args.investigation:
         fragments, excluded, expired_verified = _load_investigation_fragments()
-        report = _investigation_report(fragments, excluded)
+        report = _investigation_report(fragments, excluded, gold=gold)
         print("Investigation regression-candidate Gold export")
         print(
             "approved candidates verified live: "

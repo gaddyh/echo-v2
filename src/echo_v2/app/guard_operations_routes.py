@@ -385,11 +385,14 @@ def build_guard_operations_router(
                 status_code=404,
                 detail="evaluation snapshot unavailable (expired or deleted)",
             )
-        # Synchronous candidate outcome: the derived regression-candidate
-        # state for this evaluation immediately after the submission.
+        # Synchronous candidate outcome: derive the regression-candidate
+        # state for this evaluation immediately after the submission, and
+        # durably invalidate any approval the new event superseded (so a
+        # superseded approval can never become exportable again through
+        # later evaluation expiry).
         candidate = None
         if guard_regression_candidates is not None:
-            candidate = await guard_regression_candidates.outcome_for_evaluation(
+            candidate = await guard_regression_candidates.process_submission(
                 str(evaluation_id)
             )
         return JSONResponse(
@@ -442,6 +445,7 @@ def build_guard_operations_router(
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        result["decisions_enabled"] = guard_regression_candidates.decisions_enabled
         return JSONResponse(content=jsonable_encoder(result), headers=_headers())
 
     @router.get("/api/debug/guard/admin/regression-candidates/{evaluation_id}")
@@ -473,6 +477,14 @@ def build_guard_operations_router(
         if guard_regression_candidates is None:
             raise HTTPException(
                 status_code=503, detail="regression candidates unavailable"
+            )
+        if not guard_regression_candidates.decisions_enabled:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "regression candidate decisions are disabled pending "
+                    "retention approval (GUARD_REGRESSION_CANDIDATES_ENABLED)"
+                ),
             )
         try:
             result = await guard_regression_candidates.decide(

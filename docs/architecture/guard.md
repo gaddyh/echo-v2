@@ -600,7 +600,12 @@ worker, queue or cron; PostgreSQL is the source of truth.
   (`docs/privacy-launch-readiness.md`): pseudonymized (never anonymous)
   content, retained until Gold incorporation/dismissal, child-account
   cascade (`child_user_id` FK), created only by an explicit approve
-  action. Investigation feedback is selection-biased by construction —
-  candidates only; it never enters representative sampling or PPI (the
-  DB CHECK on `guard_judge_review_events` already enforces the
-  separation).
+  action. **`GUARD_REGRESSION_CANDIDATES_ENABLED` (default `false`)** gates
+  the approve/reject decision endpoints until that retention extension is
+  explicitly approved; derivation, listing and export verification stay
+  available with the flag off. Exported canonical cases carry no
+  production identifiers — annotations exclude evaluation and reviewer
+  UUIDs (the repository is externally visible). Investigation feedback is
+  selection-biased by construction — candidates only; it never enters
+  representative sampling or PPI (the DB CHECK on
+  `guard_judge_review_events` already enforces the separation).

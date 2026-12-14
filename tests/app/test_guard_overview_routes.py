@@ -861,6 +861,38 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
       if (!elements.get('incident-list').innerHTML.includes('fresh-inc')) {
         throw new Error('the newest incident response must win');
       }
+      // Stale-response guard: a superseded regression-candidate response
+      // (filter change, pagination, decision or auto-refresh) is discarded
+      // instead of rendering over the newer one.
+      let releaseStale;
+      const staleGate = new Promise(resolve => {releaseStale = resolve;});
+      let candidateCalls = 0;
+      globalThis.fetch = async url => {
+        if (!String(url).includes('regression-candidates')) {
+          return {ok: true, json: async () => ({})};
+        }
+        candidateCalls += 1;
+        if (candidateCalls === 1) {
+          await staleGate;
+          return {ok: true, json: async () => ({summary: {awaiting_approval: 1, approved: 0, conflicts: 0, in_gold: 0, rejected_or_unavailable: 0}, gold_source: {available: true, sha256: 'x', path: 'p'}, decisions_enabled: true, items: [{evaluation_id: 'stale-cand', guard_type: 'security', status: 'awaiting_approval', reviewed_at: '2026-12-14T10:00:00Z', human_ground_truth: {decision: true}}], next_cursor: null})};
+        }
+        return {ok: true, json: async () => ({summary: {awaiting_approval: 2, approved: 0, conflicts: 0, in_gold: 0, rejected_or_unavailable: 0}, gold_source: {available: true, sha256: 'x', path: 'p'}, decisions_enabled: true, items: [{evaluation_id: 'fresh-cand', guard_type: 'security', status: 'awaiting_approval', reviewed_at: '2026-12-14T11:00:00Z', human_ground_truth: {decision: false}}], next_cursor: null})};
+      };
+      const staleCandidates = loadRegressionCandidates();
+      await Promise.resolve();
+      await loadRegressionCandidates();
+      releaseStale();
+      await staleCandidates;
+      const candidateHtml = elements.get('candidate-list').innerHTML;
+      if (candidateHtml.includes('stale-cand')) {
+        throw new Error('a superseded regression-candidate response must be discarded');
+      }
+      if (!candidateHtml.includes('fresh-cand')) {
+        throw new Error('the newest regression-candidate response must win');
+      }
+      if (!elements.get('candidate-summary').innerHTML.includes('>2<')) {
+        throw new Error('the newest regression-candidate summary counts must win');
+      }
     })().catch(error => {console.error(error); process.exitCode = 1});
     """
 

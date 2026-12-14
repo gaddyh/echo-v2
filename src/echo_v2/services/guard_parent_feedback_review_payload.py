@@ -71,6 +71,7 @@ __all__ = [
     "RecoveredReviewContext",
     "build_review_run_payload",
     "sanitize_conversation_snapshot",
+    "snapshot_chat_type",
 ]
 
 _logger = logging.getLogger("echo_v2.services.guard_parent_feedback_review")
@@ -658,3 +659,20 @@ def snapshot_content_fingerprint(serialized_input: dict[str, Any]) -> str:
             if isinstance(message, dict):
                 parts.append(f"{message.get('sender', '')}|{message.get('text', '')}")
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+def snapshot_chat_type(serialized_input: dict[str, Any]) -> str | None:
+    """Read a conversation snapshot's chat type across format generations.
+
+    Legacy role-label snapshots carry ``chat.type``; current natural-names
+    production snapshots carry ``context.chat_type`` (see
+    ``build_review_run_payload`` and the shared investigation panel, which
+    read both the same way). Returns ``None`` when neither is present.
+    """
+    chat = serialized_input.get("chat")
+    if isinstance(chat, dict) and chat.get("type"):
+        return str(chat["type"])
+    context = serialized_input.get("context")
+    if isinstance(context, dict) and context.get("chat_type"):
+        return str(context["chat_type"])
+    return None

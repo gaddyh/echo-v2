@@ -39,6 +39,7 @@ from echo_v2.evals.canonical import (
     validate_canonical_dataset,
 )
 from echo_v2.services.guard_parent_feedback_review_payload import (
+    snapshot_chat_type,
     snapshot_content_fingerprint,
 )
 
@@ -57,6 +58,7 @@ __all__ = [
     "dump_proposal",
     "fetch_completed_annotations",
     "investigation_expectation",
+    "investigation_identity_conflicts",
     "resolve_investigation_ground_truth",
     "validate_candidates_against_gold",
     "validate_explicit_ground_truth",
@@ -922,6 +924,33 @@ def validate_explicit_ground_truth(
     return None
 
 
+def investigation_identity_conflicts(
+    reviews: list[InvestigationReview],
+) -> set[tuple[str, str]]:
+    """Candidate identities whose human ground truths conflict.
+
+    The effective candidate identity is (conversation fingerprint, guard
+    type). When separate evaluations of one identity carry different
+    resolved human ground truths (decision / category / child role), the
+    identity is conflicted: listing, approval and export must all fail
+    closed on it — one shared definition so no path can bypass the
+    others. Rejections (no resolvable ground truth) never conflict.
+    """
+    labels: dict[tuple[str, str], set[tuple[bool | None, str | None, str | None]]] = {}
+    for review in reviews:
+        resolved = resolve_investigation_ground_truth(review)
+        if isinstance(resolved, InvestigationRejection):
+            continue
+        key = (
+            snapshot_content_fingerprint(review.conversation_snapshot),
+            review.guard_type,
+        )
+        labels.setdefault(key, set()).add(
+            (resolved.decision, resolved.category, resolved.child_role)
+        )
+    return {key for key, distinct in labels.items() if len(distinct) > 1}
+
+
 def investigation_expectation(
     guard_type: str, resolved: ResolvedGroundTruth
 ) -> dict[str, Any]:
@@ -1002,8 +1031,7 @@ def build_investigation_export_report(
 
     for fingerprint, entries in grouped.items():
         chat_types = {
-            (review.conversation_snapshot.get("chat") or {}).get("type")
-            for review, _ in entries
+            snapshot_chat_type(review.conversation_snapshot) for review, _ in entries
         }
         if len(chat_types) > 1:
             for review, _ in entries:
@@ -1059,10 +1087,11 @@ def build_investigation_export_report(
                     conflict = True
                 continue
             expectations[review.guard_type] = expectation
+            # Exported annotations carry no production identifiers
+            # (evaluation/reviewer UUIDs) — the repository is externally
+            # visible; provenance beyond labels stays in PostgreSQL.
             annotations[review.guard_type] = {
-                "evaluation_id": review.evaluation_id,
                 "verdict": review.verdict,
-                "reviewer_user_id": review.reviewer_user_id,
                 "reviewed_at": review.reviewed_at,
                 "ground_truth_source": resolved.source,
             }
@@ -1209,7 +1238,15 @@ def assemble_investigation_fragments(
                 conflicted = True
                 continue
             expectations[guard_type] = expectation
-            reviews[guard_type] = fragment.get("review") or {}
+            # Exported annotations carry no production identifiers — the
+            # stored fragment keeps them for re-verification, the
+            # repository-bound proposal does not.
+            review_meta = fragment.get("review") or {}
+            reviews[guard_type] = {
+                key: review_meta[key]
+                for key in ("verdict", "reviewed_at", "ground_truth_source")
+                if key in review_meta
+            }
             if base is None:
                 base = fragment
         if base is None or not expectations:

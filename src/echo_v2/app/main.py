@@ -1753,6 +1753,10 @@ def create_app() -> FastAPI:
 
     guard_regression_candidates_service = GuardRegressionCandidatesService(
         session_factory=repos.session_factory,
+        decisions_enabled=os.environ.get(
+            "GUARD_REGRESSION_CANDIDATES_ENABLED", ""
+        ).lower()
+        in ("1", "true", "yes"),
     )
     ops_health_rules = OpsHealthRules(ops_center_settings)
     ops_error_view = OpsErrorView(
