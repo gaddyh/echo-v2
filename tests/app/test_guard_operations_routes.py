@@ -256,6 +256,7 @@ def _client(
     error_view: FakeErrorView | None = None,
     judges: FakeGuardJudgesService | None = None,
     review_sampling: object | None = None,
+    overview: object | None = None,
 ) -> AsyncClient:
     app = FastAPI()
     app.include_router(
@@ -268,6 +269,7 @@ def _client(
             ops_error_view=error_view,
             guard_judges_service=judges,
             guard_review_sampling=review_sampling,  # type: ignore[arg-type]
+            guard_overview_service=overview,  # type: ignore[arg-type]
         )
     )
     return AsyncClient(transport=ASGITransport(app=app), base_url="https://test")

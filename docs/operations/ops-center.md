@@ -1,10 +1,57 @@
 # Operations Center & Admin Dashboards — Operations
 
 Read this document when working on: the Ops Center service, Guard admin
+dashboards (Operations Center, Guard Overview), Guard health dashboard, ops
+digests, judge-agreement matrices, or when performing production
+operational investigations through these surfaces. For AI-cost metric
+semantics, see `docs/operations/ai-costs.md`.
 dashboard, Guard health dashboard, ops digests, judge-agreement matrices,
 or when performing production operational investigations through these
 surfaces. For AI-cost metric semantics, see
 `docs/operations/ai-costs.md`.
+
+## Guard Overview (product dashboard)
+
+- `GuardOverviewService` (`services/guard_overview_service.py`) is a
+  read-only, section-isolated product snapshot (grouped SELECTs, ~15 s
+  cache) exposed at `GET /api/debug/guard/admin/overview?period=today|24h|7d|30d`
+  and rendered by `GET /debug/guard/overview` (same admin `wls` auth as
+  the Operations Center). It answers five product questions — what Guard
+  discovered, what it might have missed, actual AI quality, value to
+  parents, health & economics — while infrastructure diagnostics stay in
+  the Operations Center.
+- Sections (`available`-isolated like the ops snapshot): `incidents`
+  (unique incident records — `alerted_incidents` rows, never positive
+  assessments — with FIXED windows Today (UTC calendar day) / rolling 7d
+  / rolling 30d / cumulative retained rows, plus per-analyzer breakdown,
+  recurrences, escalations and open counts), `assessments`
+  (assessment-level YES decisions and structured Exposure categories,
+  kept visually separate from incident counts), `feedback` (parent
+  helpful/not_helpful ratings plus a cohort response rate over
+  feedback-enabled provider-accepted sends), and `latency`
+  (incident creation → first provider-accepted notification, p50/p95).
+- Drill-down: `GET /api/debug/guard/admin/overview/incidents?alert_type=
+  &status=open|closed&window=today|24h|7d|30d|all&limit=` lists incident
+  records (Incident Tracker records — not necessarily globally unique
+  real-world events; security and exposure streams are independent),
+  cursor-paginated by the `(created_at, id)` keyset (`before_created_at` +
+  `before_id`, both or neither — the judge-evaluations convention) so
+  cumulative counts beyond one page stay inspectable. Stale responses from
+  a superseded reporting period are discarded client-side, never mixed.
+- The page composes existing APIs rather than duplicating them:
+  notification delivery, AI costs and health gauges come from the
+  Operations Center snapshot API (which additionally accepts the `today`
+  period — UTC calendar day — matching the judge-service period
+  vocabulary), agreement matrices from `/judge-agreement`, and
+  representative-review stats from `/review-samples`. Missing metrics
+  (production precision/recall until PPI lands, device delivery/reads)
+  render explicit unavailable states, never fabricated zeros.
+- The agreement matrices, evaluations drill-down and investigation panel
+  are ONE shared implementation (`app/guard_agreement_components.py`:
+  `GUARD_AGREEMENT_CSS`/`GUARD_AGREEMENT_JS` with the same element ids and
+  API endpoints) embedded by both the Operations Center dashboard and the
+  Guard Overview page — never fork it per page.
+
 
 ## Operations Center
 
@@ -12,6 +59,9 @@ surfaces. For AI-cost metric semantics, see
   read-only snapshot (grouped SELECTs only, no writes; cached ~15 s)
   exposed at `GET /api/debug/guard/admin?period=...&provider=...&worker_id=...&user_id=...`
   and rendered by the admin dashboard page at `GET /debug/guard/admin`.
+  Supported periods: `15m`, `1h`, `24h` (default), `7d`, `30d` (rolling)
+  and `today` (UTC calendar day; used by the Guard Overview page — the
+  Operations Center UI does not offer it).
 - The admin dashboard page groups its diagnostics into four in-page tabs —
   System Health, AI Quality, Costs & Performance, Errors & Incidents —
   below the global summary band and "Attention required" panel. Legacy

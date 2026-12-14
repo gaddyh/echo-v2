@@ -1742,6 +1742,11 @@ def create_app() -> FastAPI:
         security_retention_days=judge_retention_days,
         exposure_retention_days=judge_retention_days,
     )
+    from echo_v2.services.guard_overview_service import GuardOverviewService
+
+    guard_overview_service = GuardOverviewService(
+        session_factory=repos.session_factory,
+    )
     ops_health_rules = OpsHealthRules(ops_center_settings)
     ops_error_view = OpsErrorView(
         session_factory=repos.session_factory,
@@ -1761,6 +1766,7 @@ def create_app() -> FastAPI:
         ops_error_view=ops_error_view,
         guard_judges_service=guard_judges_service,
         guard_review_sampling=guard_review_sampling_service,
+        guard_overview_service=guard_overview_service,
     )
     guard_demo_router = build_guard_demo_router(live_compare=guard_live_compare)
 
