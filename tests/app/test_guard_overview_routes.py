@@ -736,6 +736,30 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
     }
     state.opsSnapshot = {sections: {notifications: {summary: {sent: 5}}}};
     (async () => {
+      // A non-empty matrix drill-down uses the shared table options contract.
+      document.getElementById('judge-period').value = '24h';
+      let judgeRequest;
+      globalThis.fetch = async url => {
+        judgeRequest = new URL(String(url), 'https://example.com');
+        return {ok: true, json: async () => ({items: [{
+          evaluation_id: 'eval-1', assessment_id: 'assessment-1',
+          guard_type: 'exposure', analyzer_decision: 'false', judge_decision: 'true',
+          verdict: 'incorrect', status: 'completed', failure_categories: [],
+          created_at: '2026-12-14T10:00:00Z'
+        }], next_cursor: null})};
+      };
+      await loadJudgeEvaluations({guard_type: 'exposure', analyzer_decision: 'false', judge_decision: 'true'});
+      const judgeList = elements.get('judge-evaluation-list').innerHTML;
+      if (!judgeList.includes('data-judge-evaluation-id="eval-1"') || !judgeList.includes('assessment-1')) {
+        throw new Error('matrix drill-down must render returned evaluation rows');
+      }
+      if (judgeRequest.searchParams.get('period') !== '24h' ||
+          judgeRequest.searchParams.get('guard_type') !== 'exposure' ||
+          judgeRequest.searchParams.get('analyzer_decision') !== 'false' ||
+          judgeRequest.searchParams.get('judge_decision') !== 'true') {
+        throw new Error('matrix drill-down must preserve the selected filters');
+      }
+      document.getElementById('judge-period').value = 'all';
       let requests = [];
       let page = 0;
       globalThis.fetch = async url => {
