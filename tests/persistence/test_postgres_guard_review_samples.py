@@ -1278,3 +1278,53 @@ async def test_bounded_window_cutover_restricts_queue_and_projection(
     assert len(frame_after) == 2
     for row in frame_after:
         assert row["selection_decided_at"] == decided_before[row["evaluation_id"]]
+
+
+async def test_queue_excludes_superseded_evaluations(session_factory, clean_db):
+    """The default review queue uses the population_projection
+    eligibility semantics: latest frame row per assessment — annotation
+    effort is never spent on superseded evaluations."""
+    child_id, connection_id = await _seed_user_and_connection(session_factory)
+    now = datetime.now(timezone.utc)
+    assessment_id = str(uuid.uuid4())
+    older = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        assessment_id=assessment_id,
+        analyzer_decision=True,
+        judge_result=_judge_result("correct"),
+        created_at=now - timedelta(hours=3),
+        judge_prompt_version="judge-v1",
+    )
+    newer = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        assessment_id=assessment_id,
+        analyzer_decision=False,
+        judge_result=_judge_result("incorrect", correction_decision=False),
+        created_at=now - timedelta(hours=1),
+        judge_prompt_version="judge-v2",
+    )
+    service = _sampling_service(session_factory, ff_rate=1.0)
+    assert await service.sweep() == 2
+    frame = {
+        row["evaluation_id"]: row["sample_id"]
+        for row in await _frame_rows(session_factory)
+    }
+    queue = await service.queue()
+    queued = {item["sample_id"] for item in queue["items"]}
+    # Only the LATEST judgment per assessment is reviewable — the
+    # superseded evaluation never consumes annotation effort.
+    assert frame[newer] in queued
+    assert frame[older] not in queued
+    # Stats use the same eligibility: one pending unit, not two.
+    stats = await service.stats()
+    assert stats["selected_pending"] == 1
+    assert stats["selected_total"] == 1
+    # The projection agrees (the population contract).
+    projection = await service.population_projection(
+        guard_type="security", since=GUARD_BOUNDED_WINDOW_CUTOVER
+    )
+    assert [row["evaluation_id"] for row in projection] == [newer]

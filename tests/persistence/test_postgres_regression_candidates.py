@@ -2455,3 +2455,112 @@ async def test_enrichment_after_approval_requires_reapproval(
     assert reapproved["proposed_case"]["expectation"]["accepted_categories"] == [
         "bullying"
     ]
+
+
+async def test_label_and_supersession_commit_atomically(session_factory, clean_db):
+    """A representative label correction and the durable invalidation of
+    the approval it supersedes commit in ONE transaction: a crash
+    between them can never leave an un-marked superseded approval, and
+    the invalidating UPDATE never clobbers a concurrent re-approval
+    (optimistic labeling-version guard)."""
+    child_id = await _insert_user(session_factory, "100")
+    reviewer_id = await _insert_user(session_factory, "200")
+    evaluation_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    sample_id = await _insert_reviewed_sample(
+        session_factory,
+        evaluation_id=evaluation_id,
+        reviewer_id=reviewer_id,
+        label="true",
+    )
+    candidates = _service(session_factory)
+    sampling = _sampling_service_stub(session_factory)
+    approved = await candidates.decide(
+        evaluation_id=evaluation_id,
+        reviewer_user_id=reviewer_id,
+        decision="approved",
+    )
+    assert approved is not None and approved["status"] == "approved"
+
+    # A crashing correction: the label event is written, then the
+    # transaction is rolled back BEFORE the reconciliation could run —
+    # nothing may persist.
+    async with sampling.session_factory() as session:
+        partial = await sampling.record_label(
+            sample_id=sample_id,
+            reviewer_user_id=reviewer_id,
+            label="false",
+            session=session,
+        )
+        assert partial is not None and partial["human_label"] == "false"
+        await session.rollback()
+    listing = await candidates.list_candidates()
+    assert listing["items"][0]["status"] == "approved"
+    async with session_factory() as session:
+        events = (
+            await session.execute(
+                text(
+                    "SELECT count(*) FROM guard_judge_review_events "
+                    "WHERE sample_id = CAST(:id AS uuid)"
+                ),
+                {"id": sample_id},
+            )
+        ).scalar_one()
+    assert events == 1
+
+    # The committed path: label + reconciliation land together.
+    async with sampling.session_factory() as session:
+        result = await sampling.record_label(
+            sample_id=sample_id,
+            reviewer_user_id=reviewer_id,
+            label="false",
+            session=session,
+        )
+        assert result is not None
+        outcome = await candidates.process_submission(evaluation_id, session=session)
+        await session.commit()
+    assert outcome is not None
+    assert outcome["status"] == "conflict"
+    assert "re-approval required" in outcome["status_reason"]
+
+    # Optimistic guard: a stale invalidation — one that read the OLD,
+    # superseded labeling version before a concurrent re-approval landed —
+    # matches zero rows and never clobbers the fresh approval.
+    fingerprint = outcome["fingerprint"]
+    superseded_version = (await candidates._dispositions())[
+        (fingerprint, "security")
+    ].labeling_version
+    assert superseded_version.get("superseded") is True
+    reapproved = await candidates.decide(
+        evaluation_id=evaluation_id,
+        reviewer_user_id=reviewer_id,
+        decision="approved",
+    )
+    assert reapproved is not None and reapproved["status"] == "approved"
+    async with session_factory() as session:
+        stale_update = await session.execute(
+            text(
+                "UPDATE guard_regression_candidate_decisions "
+                "SET labeling_version = CAST(:labeling_version AS jsonb), "
+                "updated_at = :now "
+                "WHERE fingerprint = :fingerprint AND guard_type = :guard_type "
+                "AND labeling_version = CAST(:expected AS jsonb)"
+            ),
+            {
+                "labeling_version": json.dumps(superseded_version),
+                "now": datetime.now(timezone.utc),
+                "fingerprint": fingerprint,
+                "guard_type": "security",
+                "expected": json.dumps(superseded_version),
+            },
+        )
+        await session.commit()
+    assert stale_update.rowcount == 0
+    fresh = await candidates._dispositions()
+    assert (
+        fresh[(fingerprint, "security")].labeling_version.get("superseded") is not True
+    )

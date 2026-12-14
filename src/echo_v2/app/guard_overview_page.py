@@ -283,7 +283,7 @@ function renderQuality(data){
     </tbody></table></div>
     <p class="tiny">Direct human-reviewed observations (no correction): ${num(direct.agreement)} agree · ${num(direct.disagreement)} disagree · ${num(direct.insufficient)} insufficient information, over ${num(direct.binary_labels)} binary blind labels. Insufficient-information labels are never counted as false; metrics condition on determinable ground truth.</p></div>`
   };
-  const statePill=s=>s==='complete'?'<span class="pill ok">complete</span>':s==='preliminary'?'<span class="pill warning">preliminary</span>':'<span class="pill na">unavailable</span>';
+  const statePill=s=>s==='complete'?'<span class="pill ok">complete</span>':s==='preliminary'?'<span class="pill warning">preliminary</span>':s==='unsupported'?'<span class="pill critical">unsupported</span>':'<span class="pill na">unavailable</span>';
   $('quality-body').innerHTML=guards.length?guards.map(g=>{
     const cov=g.coverage||{},est=g.estimate||{};
     const strata=(cov.strata||[]).map(s=>`${s.analyzer_decision}/${s.judge_decision}: ${num(s.census)} (${num(s.reviewed)} reviewed)`).join(' · ')||'—';
@@ -293,17 +293,20 @@ function renderQuality(data){
     <div class="counters">
     <div class="chip">Production assessments<b>${num(cov.assessments)}</b></div>
     <div class="chip">Judged assessments<b>${num(cov.judged_assessments)}</b></div>
-    <div class="chip">Eligible pairs<b>${num(cov.eligible_pairs)}</b></div>
+    <div class="chip">Eligible pairs (frame)<b>${num(cov.eligible_pairs)}</b></div>
+    <div class="chip">Eligible population (live)<b>${num(cov.eligible_population)}</b></div>
+    <div class="chip">Missing from frame (sweep lag)<b>${num(cov.frame_missing)}</b></div>
     <div class="chip">Selected<b>${num(cov.selected)}</b></div>
     <div class="chip">Reviewed<b>${num(cov.reviewed)}</b></div>
     <div class="chip">Pending review<b>${num(cov.pending)}</b></div>
     <div class="chip">Expired<b>${num(cov.expired)}</b></div>
     <div class="chip">Pre-cutover selected (architecture-restricted)<b>${num(cov.pre_cutover_selected)}</b></div>
     <div class="chip">Insufficient-information labels<b>${num(cov.insufficient_information_labels)}</b></div>
+    <div class="chip">Post-reveal corrections (estimator keeps the blind label)<b>${num(cov.corrected_labels)}</b></div>
     <div class="chip">Excluded for prior exposure (non-response)<b>${num(cov.prior_exposure_excluded)}</b></div>
     </div>
-    <p class="tiny">Population: eligible binary analyzer–judge pairs (latest judgment per assessment) created since ${esc(new Date(data?.population_since||data?.since).toLocaleString())} — the bounded conversation-window architecture era (≤50-message day-scoped windows, deployed 2026-12-12). The review queue, coverage and estimator share this population. Pre-cutover selections stay in the frame for audit. Operational exclusions (never counted as errors): ${exclusions}.</p>
-    <p class="tiny">Strata (analyzer/judge, census — reviewed): ${strata}. Version mix: ${versions}.</p>
+    <p class="tiny">Population: eligible binary analyzer–judge pairs (latest judgment per assessment) created since ${esc(new Date(data?.population_since||data?.since).toLocaleString())} — the bounded conversation-window architecture era (≤50-message day-scoped windows, deployed 2026-12-12). The review queue, coverage and estimator share this population. Pre-cutover selections stay in the frame for audit; superseded evaluations never enter the queue. Operational exclusions (never counted as errors): ${exclusions}.</p>
+    <p class="tiny">Strata (analyzer/judge, census — reviewed): ${strata}. Version mix: ${versions}. Sampling policies: ${(cov.sampling_policy_versions||[]).map(esc).join(', ')||'—'}.</p>
     ${est.assumption?`<p class="caption">${esc(est.assumption)}</p>`:''}
     ${componentBlock('Analyzer',est.analyzer||{})}
     ${componentBlock('Judge',est.judge||{})}

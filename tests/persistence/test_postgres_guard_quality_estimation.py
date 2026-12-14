@@ -593,3 +593,297 @@ async def test_auxiliary_labels_never_touch_the_binary_estimator(
     # conversation content.
     assert "category" not in guard["estimate"]
     assert "child_role" not in guard["estimate"]
+
+
+async def test_post_reveal_correction_preserves_initial_blind_label(
+    session_factory,
+    clean_db,
+):
+    """A correction submitted after the reveal is non-blind: the estimator
+    preserves the INITIAL blind annotation (never silently replacing it),
+    reports the correction in coverage, and regression candidates may use
+    the corrected label."""
+    child_id, connection_id = await _seed_user_and_connection(session_factory)
+    reviewer_id = await _seed_reviewer(session_factory)
+    now = datetime.now(timezone.utc)
+    _evaluation_id, _ = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        analyzer_decision=True,
+        judge_result=_judge_result("correct"),
+        created_at=now - timedelta(hours=2),
+    )
+    sampling = _sampling_service(session_factory)
+    assert await sampling.sweep() == 1
+    sample_id = (await _frame_rows(session_factory))[0]["sample_id"]
+    # Initial blind label: true.
+    first = await sampling.record_label(
+        sample_id=sample_id, reviewer_user_id=reviewer_id, label="true"
+    )
+    assert first is not None and first["status"] == "reviewed"
+    # The reveal happened (decisions + explanations are now visible to the
+    # reviewer); the correction is submitted AFTER it.
+    corrected = await sampling.record_label(
+        sample_id=sample_id, reviewer_user_id=reviewer_id, label="false"
+    )
+    assert corrected is not None and corrected["human_label"] == "false"
+
+    result = await _estimation_service(session_factory).estimates(period="all")
+    guard = await _security_guard(result)
+    coverage = guard["coverage"]
+    assert coverage["corrected_labels"] == 1
+    # The estimator keeps the INITIAL blind annotation: analyzer=true,
+    # human=true → true_positive=1 (a silent replacement would have made
+    # it a false_positive).
+    analyzer = guard["estimate"]["analyzer"]
+    assert analyzer["confusion_matrix"]["true_positive"]["value"] == 1.0
+    assert analyzer["confusion_matrix"]["false_positive"]["value"] == 0.0
+    # Regression candidates use the corrected latest label.
+    from echo_v2.services.guard_regression_candidates import (
+        GuardRegressionCandidatesService,
+    )
+
+    candidates = GuardRegressionCandidatesService(session_factory=session_factory)
+    listing = await candidates.list_candidates()
+    assert listing["items"][0]["human_ground_truth"]["decision"] is False
+
+
+async def test_exposure_measured_against_initial_label(
+    session_factory,
+    clean_db,
+):
+    """Prior exposure is evaluated against the INITIAL (blind) label event:
+    an investigation-surface view AFTER the initial label does not
+    invalidate it; a view BEFORE it still excludes the unit."""
+    child_id, connection_id = await _seed_user_and_connection(session_factory)
+    reviewer_id = await _seed_reviewer(session_factory)
+    now = datetime.now(timezone.utc)
+    evaluation_id, _ = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        analyzer_decision=False,
+        judge_result=_judge_result("incorrect", correction_decision=False),
+        created_at=now - timedelta(hours=2),
+    )
+    sampling = _sampling_service(session_factory)
+    assert await sampling.sweep() == 1
+    sample_id = (await _frame_rows(session_factory))[0]["sample_id"]
+    # Blind initial label first.
+    await sampling.record_label(
+        sample_id=sample_id, reviewer_user_id=reviewer_id, label="false"
+    )
+    # An investigation-surface view AFTER the initial label (the reviewer
+    # compared notes with the investigation panel): must NOT exclude the
+    # blind annotation.
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO guard_judge_review_events ("
+                "evaluation_id, reviewer_user_id, event_type, created_at) "
+                "VALUES (CAST(:evaluation_id AS uuid), "
+                "CAST(:reviewer_id AS uuid), 'snapshot_viewed', :created_at)"
+            ),
+            {
+                "evaluation_id": evaluation_id,
+                "reviewer_id": reviewer_id,
+                "created_at": now + timedelta(minutes=30),
+            },
+        )
+        await session.commit()
+    result = await _estimation_service(session_factory).estimates(period="all")
+    guard = await _security_guard(result)
+    assert guard["coverage"]["prior_exposure_excluded"] == 0
+    assert guard["estimate"]["blind_labels"] == 1
+
+    # A view BEFORE the initial label excludes it (non-response).
+    second_id, _ = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        analyzer_decision=False,
+        judge_result=_judge_result("incorrect", correction_decision=False),
+        created_at=now - timedelta(minutes=30),
+    )
+    assert await sampling.sweep() == 1
+    second_sample = next(
+        row["sample_id"]
+        for row in await _frame_rows(session_factory)
+        if row["evaluation_id"] == second_id
+    )
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO guard_judge_review_events ("
+                "evaluation_id, reviewer_user_id, event_type, created_at) "
+                "VALUES (CAST(:evaluation_id AS uuid), "
+                "CAST(:reviewer_id AS uuid), 'snapshot_viewed', :created_at)"
+            ),
+            {
+                "evaluation_id": second_id,
+                "reviewer_id": reviewer_id,
+                "created_at": now - timedelta(minutes=20),
+            },
+        )
+        await session.commit()
+    await sampling.record_label(
+        sample_id=second_sample, reviewer_user_id=reviewer_id, label="false"
+    )
+    result = await _estimation_service(session_factory).estimates(period="all")
+    guard = await _security_guard(result)
+    assert guard["coverage"]["prior_exposure_excluded"] == 1
+    assert guard["estimate"]["blind_labels"] == 1
+
+
+async def test_frame_reconciliation_reports_missing_units(
+    session_factory,
+    clean_db,
+):
+    """Eligible judge evaluations missing from the sampling frame are
+    reconciled and reported — an incomplete frame is never presented as a
+    complete population, and frame_missing keeps the state preliminary."""
+    child_id, connection_id = await _seed_user_and_connection(session_factory)
+    now = datetime.now(timezone.utc)
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        analyzer_decision=True,
+        judge_result=_judge_result("correct"),
+        created_at=now - timedelta(hours=2),
+    )
+    sampling = _sampling_service(session_factory)
+    assert await sampling.sweep() == 1
+    # A second eligible evaluation the sweep has NOT yet recorded
+    # (inserted after the sweep ran — sweep lag).
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        analyzer_decision=False,
+        judge_result=_judge_result("incorrect", correction_decision=False),
+        created_at=now - timedelta(hours=1),
+    )
+    service = _estimation_service(session_factory)
+    result = await service.estimates(period="all")
+    guard = await _security_guard(result)
+    coverage = guard["coverage"]
+    assert coverage["eligible_population"] == 2
+    assert coverage["frame_missing"] == 1
+    assert coverage["eligible_pairs"] == 1
+    # An incomplete frame is never a complete population: no blind labels
+    # yet → unavailable; with labels it would stay preliminary.
+    assert coverage["state"] == "unavailable"
+    assert guard["estimate"]["state"] == "unavailable"
+    # After the sweep catches up, the frame is complete again.
+    assert await sampling.sweep() == 1
+    result = await service.estimates(period="all")
+    guard = await _security_guard(result)
+    assert guard["coverage"]["frame_missing"] == 0
+    assert guard["coverage"]["eligible_population"] == 2
+
+
+async def test_mixed_sampling_policies_mark_estimate_unsupported(
+    session_factory,
+    clean_db,
+):
+    """Mixed inclusion probabilities within one stratum violate the
+    constant-within-stratum assumption — the estimates are explicitly
+    unsupported, never silently presented."""
+    child_id, connection_id = await _seed_user_and_connection(session_factory)
+    reviewer_id = await _seed_reviewer(session_factory)
+    now = datetime.now(timezone.utc)
+    for index in range(2):
+        await _insert_paired_evaluation(
+            session_factory,
+            child_id=child_id,
+            connection_id=connection_id,
+            analyzer_decision=False,
+            judge_result=_judge_result("incorrect", correction_decision=False),
+            created_at=now - timedelta(hours=2, minutes=index),
+        )
+    sampling = _sampling_service(session_factory)
+    assert await sampling.sweep() == 2
+    # Rewrite one frame row to a different sampling policy (simulating a
+    # historical policy change inside the same stratum).
+    rows = await _frame_rows(session_factory)
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "UPDATE guard_review_samples "
+                "SET sampling_policy_version = 'stratified-v1:ff=0.10:seed=old' "
+                "WHERE id = CAST(:sample_id AS uuid)"
+            ),
+            {"sample_id": rows[0]["sample_id"]},
+        )
+        await session.commit()
+    for row in rows:
+        await sampling.record_label(
+            sample_id=row["sample_id"], reviewer_user_id=reviewer_id, label="false"
+        )
+    result = await _estimation_service(session_factory).estimates(period="all")
+    guard = await _security_guard(result)
+    assert guard["coverage"]["state"] == "unsupported"
+    assert guard["estimate"]["state"] == "unsupported"
+    assert guard["estimate"]["mixed_policy_strata"] == ["false/false"]
+    assert "constant-within-stratum" in guard["estimate"]["assumption"]
+    analyzer = guard["estimate"]["analyzer"]
+    assert analyzer["precision"]["value"] is None
+    assert analyzer["confusion_matrix"]["true_negative"]["value"] is None
+    # The frame policy mix is reported for diagnosis.
+    assert len(guard["coverage"]["sampling_policy_versions"]) == 2
+
+
+async def test_drained_queue_with_nonresponse_is_not_statistically_complete(
+    session_factory,
+    clean_db,
+):
+    """A drained review queue is not statistical completeness: expired and
+    prior-exposure-excluded units remain non-response, keeping the state
+    preliminary; only zero non-response completes."""
+    child_id, connection_id = await _seed_user_and_connection(session_factory)
+    reviewer_id = await _seed_reviewer(session_factory)
+    now = datetime.now(timezone.utc)
+    keep_id, _ = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        analyzer_decision=False,
+        judge_result=_judge_result("incorrect", correction_decision=False),
+        created_at=now - timedelta(hours=3),
+    )
+    expire_id, _ = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        analyzer_decision=False,
+        judge_result=_judge_result("incorrect", correction_decision=False),
+        created_at=now - timedelta(hours=2),
+    )
+    sampling = _sampling_service(session_factory)
+    assert await sampling.sweep() == 2
+    rows = {
+        row["evaluation_id"]: row["sample_id"]
+        for row in await _frame_rows(session_factory)
+    }
+    # Review one unit; delete the other unit's evaluation so the retention
+    # sweep expires it (permanent non-response).
+    await sampling.record_label(
+        sample_id=rows[keep_id], reviewer_user_id=reviewer_id, label="false"
+    )
+    async with session_factory() as session:
+        await session.execute(
+            text("DELETE FROM guard_judge_evaluations WHERE id = CAST(:id AS uuid)"),
+            {"id": expire_id},
+        )
+        await session.commit()
+    result = await _estimation_service(session_factory).estimates(period="all")
+    guard = await _security_guard(result)
+    coverage = guard["coverage"]
+    # No pending samples remain — the queue is drained...
+    assert coverage["pending"] == 0
+    assert coverage["expired"] == 1
+    # ...but expired units are permanent non-response: NOT complete.
+    assert coverage["state"] == "preliminary"
+    assert "non-response" in guard["estimate"]["assumption"]

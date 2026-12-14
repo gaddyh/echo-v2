@@ -192,6 +192,13 @@ class GuardReviewSamplingService:
         self._sweep_interval_seconds = sweep_interval_seconds
         self._batch_size = batch_size
 
+    @property
+    def session_factory(self) -> async_sessionmaker[AsyncSession]:
+        """The shared session factory (for caller-owned transactions that
+        must atomically combine a label with the regression-candidate
+        reconciliation it triggers)."""
+        return self._session_factory
+
     async def run_loop(self) -> None:  # pragma: no cover - lifecycle loop
         while True:
             try:
@@ -561,10 +568,14 @@ class GuardReviewSamplingService:
         """FIFO queue ordered by the original evaluation creation time.
 
         Restricted to the bounded conversation-window architecture era
-        (``GUARD_BOUNDED_WINDOW_CUTOVER``): pre-cutover selections stay in
-        the frame (preserved, never resampled) but never enter the default
-        review queue — the queue, the sampling coverage and the estimator
-        share one eligible population.
+        (``GUARD_BOUNDED_WINDOW_CUTOVER``) AND the same
+        latest-evaluation-per-assessment eligibility semantics as
+        ``population_projection`` (latest frame row per assessment within
+        the post-cutover era, then status): pre-cutover selections stay
+        in the frame (preserved, never resampled) and superseded
+        evaluations never consume annotation effort — the queue, the
+        sampling coverage and the estimator share one eligible
+        population.
 
         Pending (``selected``) items never expose analyzer/judge
         decisions, models, or the stratum — the representative review is
@@ -572,10 +583,24 @@ class GuardReviewSamplingService:
         """
         await self.expire_missing_evaluations()
         limit = min(max(limit, 1), 100)
+        # Same eligibility semantics as population_projection: latest frame
+        # row per assessment (within the post-cutover era), then the status
+        # filters — superseded evaluations never consume annotation effort.
         clauses = [
             "(CAST(:guard_type AS text) IS NULL OR guard_type = :guard_type)",
             "(CAST(:status AS text) IS NULL OR status = :status)",
             "evaluation_created_at >= :architecture_cutover",
+            (
+                "id IN ("
+                "  SELECT id FROM ("
+                "    SELECT id, row_number() OVER ("
+                "      PARTITION BY assessment_id"
+                "      ORDER BY evaluation_created_at DESC, id DESC) AS rn"
+                "    FROM guard_review_samples"
+                "    WHERE evaluation_created_at >= :architecture_cutover"
+                "  ) ranked WHERE ranked.rn = 1"
+                ")"
+            ),
             (
                 "(CAST(:before_created_at AS timestamptz) IS NULL OR "
                 "(evaluation_created_at, id) > (:before_created_at, "
@@ -644,22 +669,43 @@ class GuardReviewSamplingService:
         }
 
     async def stats(self) -> dict[str, Any]:
-        """Frame counters over the eligible (post-cutover) population.
+        """Frame counters over the eligible population.
 
-        The queue, coverage and estimator share the eligible population, so
-        the primary counters exclude pre-cutover rows; the pre-cutover
-        breakdown is reported alongside (historical selections are
-        preserved in the frame — never deleted or resampled).
+        The queue, coverage and estimator share the eligible population —
+        latest frame row per assessment within the post-cutover era (the
+        ``population_projection`` semantics) — so the primary counters
+        exclude pre-cutover rows and superseded evaluations; the
+        pre-cutover breakdown is reported alongside (historical selections
+        are preserved in the frame — never deleted or resampled).
         """
         async with self._session_factory() as session:
             result = await session.execute(
                 text(
-                    "SELECT status, coalesce(human_label, '') AS label, "
-                    "(evaluation_created_at < :architecture_cutover) "
-                    "AS pre_cutover, "
-                    "count(*) AS count FROM guard_review_samples "
-                    "GROUP BY status, coalesce(human_label, ''), "
-                    "(evaluation_created_at < :architecture_cutover)"
+                    """
+                    WITH eligible AS (
+                        SELECT id, status, human_label FROM (
+                            SELECT s.id, s.status, s.human_label,
+                                   row_number() OVER (
+                                       PARTITION BY s.assessment_id
+                                       ORDER BY s.evaluation_created_at DESC,
+                                                s.id DESC
+                                   ) AS rn
+                            FROM guard_review_samples s
+                            WHERE s.evaluation_created_at
+                                  >= :architecture_cutover
+                        ) ranked WHERE ranked.rn = 1
+                    )
+                    SELECT TRUE AS pre_cutover, status,
+                           coalesce(human_label, '') AS label, count(*) AS count
+                    FROM guard_review_samples
+                    WHERE evaluation_created_at < :architecture_cutover
+                    GROUP BY status, coalesce(human_label, '')
+                    UNION ALL
+                    SELECT FALSE, status, coalesce(human_label, ''),
+                           count(*)
+                    FROM eligible
+                    GROUP BY status, coalesce(human_label, '')
+                    """
                 ),
                 {"architecture_cutover": GUARD_BOUNDED_WINDOW_CUTOVER},
             )
@@ -784,6 +830,7 @@ class GuardReviewSamplingService:
         label: str,
         category: str | None = None,
         child_role: str | None = None,
+        session: AsyncSession | None = None,
     ) -> dict[str, Any] | None:
         """Append a representative_review event + update the projection.
 
@@ -795,65 +842,114 @@ class GuardReviewSamplingService:
         ``child_role``, Exposure/Newsletter ``category``) are explicitly
         human-validated supplementary labels collected blind; the binary
         decision in ``human_verdict`` stays the only estimation input.
+
+        Pass ``session`` to run inside a caller-owned transaction (no
+        commit/rollback here) so the label and the regression-candidate
+        reconciliation it triggers commit atomically — a crash between
+        the two can never leave a superseded approval un-marked.
         """
         if label not in _LABELS:
             raise ValueError("invalid human label")
         payload = self._auxiliary_payload(category, child_role)
         now = datetime.now(timezone.utc)
-        async with self._session_factory() as session:
-            row = (
-                await session.execute(
-                    select(GuardReviewSampleRow)
-                    .where(GuardReviewSampleRow.id == UUID(sample_id))
-                    .with_for_update()
-                )
-            ).scalar_one_or_none()
-            if row is None or row.status in ("not_selected", "excluded"):
-                await session.rollback()
-                return None
-            if payload:
-                error = validate_representative_auxiliary_labels(
-                    row.guard_type, label, category, child_role
-                )
-                if error is not None:
-                    await session.rollback()
-                    raise ValueError(error)
-            if row.status == "expired":
-                await session.rollback()
-                return {"sample_id": sample_id, "status": "expired"}
-            evaluation = (
-                await session.execute(
-                    select(GuardJudgeEvaluationRow).where(
-                        GuardJudgeEvaluationRow.id == row.evaluation_id
-                    )
-                )
-            ).scalar_one_or_none()
-            if evaluation is None:
-                # The conversation is gone under the retention policy —
-                # a blind re-review is impossible; the label is final.
-                await session.rollback()
-                return {"sample_id": sample_id, "status": "expired"}
-            event = GuardJudgeReviewEventRow(
-                evaluation_id=None,
-                sample_id=row.id,
+        if session is not None:
+            return await self._record_label(
+                session,
+                sample_id=sample_id,
                 reviewer_user_id=reviewer_user_id,
-                event_type="representative_review",
-                human_verdict=label,
+                label=label,
+                payload=payload,
+                now=now,
+                commit=False,
             )
-            if payload is not None:
-                # SQLAlchemy's JSONB bind serializes None to JSON null (not
-                # SQL NULL), which the ground-truth CHECK rejects — only set
-                # the attribute when an auxiliary payload exists.
-                event.ground_truth = payload
-            session.add(event)
-            row.human_label = label
-            row.reviewer_user_id = reviewer_user_id
-            row.reviewed_at = now
-            row.status = "reviewed"
-            row.updated_at = now
-            history = await self._label_history(session, str(row.id))
+        async with self._session_factory() as own:
+            return await self._record_label(
+                own,
+                sample_id=sample_id,
+                reviewer_user_id=reviewer_user_id,
+                label=label,
+                payload=payload,
+                now=now,
+                commit=True,
+            )
+
+    async def _record_label(
+        self,
+        session: AsyncSession,
+        *,
+        sample_id: str,
+        reviewer_user_id: str,
+        label: str,
+        payload: dict[str, Any] | None,
+        now: datetime,
+        commit: bool,
+    ) -> dict[str, Any] | None:
+        async def _discard() -> None:
+            return None
+
+        if commit:
+            rollback = session.rollback
+        else:
+            # A caller-owned transaction: no rollback on early exits (the
+            # caller decides; nothing has been written).
+            rollback = _discard
+        row = (
+            await session.execute(
+                select(GuardReviewSampleRow)
+                .where(GuardReviewSampleRow.id == UUID(sample_id))
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if row is None or row.status in ("not_selected", "excluded"):
+            await rollback()
+            return None
+        if payload:
+            error = validate_representative_auxiliary_labels(
+                row.guard_type,
+                label,
+                payload.get("category"),
+                payload.get("child_role"),
+            )
+            if error is not None:
+                await rollback()
+                raise ValueError(error)
+        if row.status == "expired":
+            await rollback()
+            return {"sample_id": sample_id, "status": "expired"}
+        evaluation = (
+            await session.execute(
+                select(GuardJudgeEvaluationRow).where(
+                    GuardJudgeEvaluationRow.id == row.evaluation_id
+                )
+            )
+        ).scalar_one_or_none()
+        if evaluation is None:
+            # The conversation is gone under the retention policy —
+            # a blind re-review is impossible; the label is final.
+            await rollback()
+            return {"sample_id": sample_id, "status": "expired"}
+        event = GuardJudgeReviewEventRow(
+            evaluation_id=None,
+            sample_id=row.id,
+            reviewer_user_id=reviewer_user_id,
+            event_type="representative_review",
+            human_verdict=label,
+        )
+        if payload is not None:
+            # SQLAlchemy's JSONB bind serializes None to JSON null (not
+            # SQL NULL), which the ground-truth CHECK rejects — only set
+            # the attribute when an auxiliary payload exists.
+            event.ground_truth = payload
+        session.add(event)
+        row.human_label = label
+        row.reviewer_user_id = reviewer_user_id
+        row.reviewed_at = now
+        row.status = "reviewed"
+        row.updated_at = now
+        history = await self._label_history(session, str(row.id))
+        if commit:
             await session.commit()
-            return self._revealed_payload(row, evaluation, history)
+        return self._revealed_payload(row, evaluation, history)
 
     @staticmethod
     def _auxiliary_payload(

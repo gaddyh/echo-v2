@@ -245,7 +245,7 @@ class FakeRegressionCandidatesService:
             "disposition": None,
         }
 
-    async def process_submission(self, evaluation_id: str):
+    async def process_submission(self, evaluation_id: str, *, session=None):
         self.calls.append(
             {"method": "process_submission", "evaluation_id": evaluation_id}
         )
@@ -372,6 +372,27 @@ def _client(
     return AsyncClient(transport=ASGITransport(app=app), base_url="https://test")
 
 
+class _FakeSession:
+    async def __aenter__(self):  # type: ignore[no-untyped-def]
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+    async def commit(self) -> None:
+        return None
+
+    async def rollback(self) -> None:
+        return None
+
+
+class _FakeSessionFactory:
+    """Minimal async session factory for route-level fakes."""
+
+    def __call__(self) -> _FakeSession:
+        return _FakeSession()
+
+
 class FakeReviewSamplingService:
     """Static representative-sampling service for route-level tests."""
 
@@ -379,6 +400,10 @@ class FakeReviewSamplingService:
         self.queue_calls: list[dict[str, object]] = []
         self.detail_calls: list[dict[str, object]] = []
         self.label_calls: list[dict[str, object]] = []
+        # A minimal async context-manager session factory so the route's
+        # atomic label+reconciliation transaction can run against the
+        # fakes (no real database).
+        self.session_factory = _FakeSessionFactory()
         self.queue_payload = {
             "items": [
                 {

@@ -97,6 +97,10 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from echo_v2.services.guard_judges_service import (
+    _BINARY_ANALYZER_VERSION,
+    _PAIRED_EVALUATIONS_CTE,
+)
 from echo_v2.services.guard_review_sampling import (
     GUARD_BOUNDED_WINDOW_CUTOVER,
     GuardReviewSamplingService,
@@ -128,9 +132,14 @@ class StratumObservations:
 
     ``census`` is the exact eligible-pair count M for the cell in the
     estimation window. ``selected`` is the frame count of decided
-    selections. ``blind_labels`` are the label counts used for estimation
-    (blind only — exposed labels are already excluded); ``all_labels`` are
-    every recorded label for the cell (coverage reporting).
+    selections. ``blind_labels`` are the INITIAL (blind) label counts of
+    non-exposed reviewed units used for estimation (one per unit); a
+    correction submitted after the reveal never replaces the blind
+    annotation. ``all_labels`` is the recorded-label ENVELOPE — every
+    label recorded for the cell's reviewed units (initial AND latest),
+    so a corrected unit contributes two entries; it carries no
+    estimation role beyond keeping the blind observations a subset of
+    the recorded labels.
     """
 
     analyzer_decision: bool
@@ -145,12 +154,12 @@ class StratumObservations:
             raise ValueError("census and selected must be non-negative")
         if len(self.blind_labels) != 3 or len(self.all_labels) != 3:
             raise ValueError("label counts must have one entry per label")
+        if sum(self.blind_labels) > self.census:
+            raise ValueError("blind labels cannot exceed the cell census")
         if any(
             blind > every for blind, every in zip(self.blind_labels, self.all_labels)
         ):
             raise ValueError("blind labels cannot exceed all labels")
-        if sum(self.all_labels) > self.census:
-            raise ValueError("reviewed labels cannot exceed the cell census")
 
 
 @dataclass(frozen=True)
@@ -550,15 +559,20 @@ def estimate_to_dict(estimate: Estimate) -> dict[str, Any]:
 
 _GUARD_TYPES = ("security", "exposure", "newsletter")
 _ASSUMPTION_PRELIMINARY = (
-    "Partial review: reviewed units are assumed representative within each "
-    "stratum (missing-at-random within cell). A partially completed FIFO "
-    "review queue is not by itself a representative subset — this "
-    "assumption is required for the intervals."
+    "Review incomplete or permanent non-response present (pending "
+    "samples, expired samples, prior-exposure-excluded labels, "
+    "post-reveal corrections, or eligible evaluations the sampling "
+    "frame has not yet recorded): reviewed units are assumed "
+    "representative within each stratum (missing-at-random within "
+    "cell). A drained review queue is not by itself a complete "
+    "observation — this assumption is required for the intervals."
 )
 _ASSUMPTION_COMPLETE = (
-    "All selected samples in the window are reviewed or expired; expired "
-    "samples are permanent non-response. Estimates over fully reviewed "
-    "census cells are exact (zero-width intervals)."
+    "Statistically complete: every selected sample in the window is a "
+    "reviewed blind observation (no pending, expired or "
+    "prior-exposure-excluded units) and the frame covers the eligible "
+    "population. Estimates over fully reviewed census cells are exact "
+    "(zero-width intervals)."
 )
 _ASSUMPTION_UNAVAILABLE = (
     "No blind human labels in the window — estimates are never fabricated."
@@ -568,6 +582,9 @@ _ASSUMPTION_UNAVAILABLE = (
 # written when an operator opens an evaluation or validates it from the
 # shared investigation panel. Representative-surface views always carry a
 # sample_id, so they are never misread as prior model-output exposure.
+# Exposure is evaluated against the INITIAL (blind) label event: a
+# correction submitted after the reveal is non-blind by construction, so
+# only the first annotation can be a blind observation.
 _EXPOSURE_QUERY = """
 SELECT s.id::text AS sample_id,
        EXISTS (
@@ -577,13 +594,45 @@ SELECT s.id::text AS sample_id,
              AND e.sample_id IS NULL
              AND e.event_type IN ('snapshot_viewed', 'human_review')
              AND e.created_at < (
-                 SELECT max(r.created_at) FROM guard_judge_review_events r
+                 SELECT min(r.created_at) FROM guard_judge_review_events r
                  WHERE r.sample_id = s.id
                    AND r.event_type = 'representative_review'
              )
        ) AS exposed
 FROM guard_review_samples s
 WHERE s.id = ANY(CAST(:sample_ids AS uuid[]))
+"""
+
+# The INITIAL (blind) label per sample: the first representative_review
+# event. Corrections submitted after the reveal are non-blind; the
+# estimator preserves the initial blind annotation (regression
+# candidates use the corrected latest label).
+_INITIAL_LABEL_QUERY = """
+SELECT DISTINCT ON (sample_id)
+       sample_id::text AS sample_id, human_verdict, created_at
+FROM guard_judge_review_events
+WHERE event_type = 'representative_review'
+  AND sample_id = ANY(CAST(:sample_ids AS uuid[]))
+ORDER BY sample_id, created_at ASC
+"""
+
+# Frame-vs-population reconciliation: the live eligible population
+# (agreement-matrix semantics — latest judgment per assessment, then
+# eligibility) within the estimation window, and how many of its units
+# the sampling frame has not yet recorded (sweep lag). An incomplete
+# frame is never presented as a complete population.
+_FRAME_RECONCILIATION_QUERY = """
+SELECT count(*) AS eligible,
+       count(*) FILTER (
+           WHERE NOT EXISTS (
+               SELECT 1 FROM guard_review_samples s WHERE s.evaluation_id = latest.id
+           )
+       ) AS frame_missing
+FROM latest
+WHERE latest.guard_type = :guard_type
+  AND latest.created_at >= :population_since
+  AND (CAST(:until AS timestamptz) IS NULL OR latest.created_at < :until)
+  AND latest.exclusion_reason IS NULL
 """
 
 _EXCLUDED_QUERY = """
@@ -693,6 +742,10 @@ class GuardQualityEstimationService:
             "architecture_cutover": GUARD_BOUNDED_WINDOW_CUTOVER,
         }
         guard_types = [guard_type] if guard_type else list(_GUARD_TYPES)
+        # Same frame maintenance the review queue performs on every read:
+        # selected samples whose evaluation was deleted under retention
+        # expire here too, so the estimator never counts them as pending.
+        await self._sampling.expire_missing_evaluations()
         async with self._session_factory() as session:
             assessments = (
                 (await session.execute(text(_ASSESSMENTS_QUERY), query_params))
@@ -761,12 +814,17 @@ class GuardQualityEstimationService:
             for unit in units
             if unit["status"] == "reviewed" and unit["human_label"]
         ]
+        initial_labels = await self._initial_labels(
+            [unit["sample_id"] for unit in reviewed]
+        )
         exposed = await self._exposed_sample_ids(
             [unit["sample_id"] for unit in reviewed]
         )
         strata: dict[tuple[bool, bool], dict[str, Any]] = {}
         version_mix: dict[tuple[str, str, str, str, str], int] = {}
         policy_versions: set[str] = set()
+        cell_policies: dict[tuple[bool, bool], set[str]] = {}
+        corrected_labels = 0
         for unit in units:
             analyzer = str(unit["analyzer_decision"]) == "true"
             judge = str(unit["judge_decision"]) == "true"
@@ -780,6 +838,11 @@ class GuardQualityEstimationService:
                     "selected": 0,
                     "reviewed": 0,
                     "labels": {"true": 0, "false": 0, "insufficient_information": 0},
+                    "envelope": {
+                        "true": 0,
+                        "false": 0,
+                        "insufficient_information": 0,
+                    },
                     "blind_labels": {
                         "true": 0,
                         "false": 0,
@@ -794,11 +857,24 @@ class GuardQualityEstimationService:
                 label = str(unit["human_label"])
                 cell["reviewed"] += 1
                 cell["labels"][label] += 1
+                # Estimation uses the INITIAL (blind) annotation: a
+                # correction submitted after the reveal is non-blind and
+                # must never silently replace the blind ground truth.
+                initial = initial_labels.get(unit["sample_id"])
+                if initial is not None and initial != label:
+                    corrected_labels += 1
+                estimation_label = initial if initial is not None else label
+                # The envelope covers every label recorded for the unit
+                # (initial AND latest), keeping the blind observations a
+                # subset of the recorded labels.
+                for recorded in {estimation_label, label}:
+                    cell["envelope"][recorded] += 1
                 if unit["sample_id"] not in exposed:
-                    cell["blind_labels"][label] += 1
+                    cell["blind_labels"][estimation_label] += 1
             policy = unit["sampling_policy_version"]
             if policy:
                 policy_versions.add(str(policy))
+                cell_policies.setdefault(key, set()).add(str(policy))
             mix_key = (
                 str(unit["analyzer_model"]),
                 str(unit["analyzer_prompt_version"]),
@@ -819,9 +895,9 @@ class GuardQualityEstimationService:
                     cell["blind_labels"]["insufficient_information"],
                 ),
                 all_labels=(
-                    cell["labels"]["true"],
-                    cell["labels"]["false"],
-                    cell["labels"]["insufficient_information"],
+                    cell["envelope"]["true"],
+                    cell["envelope"]["false"],
+                    cell["envelope"]["insufficient_information"],
                 ),
             )
             for cell in strata.values()
@@ -831,9 +907,28 @@ class GuardQualityEstimationService:
         expired = sum(1 for unit in units if unit["status"] == "expired")
         blind_binary = estimate.blind_binary_labels
         blind_all = estimate.blind_labels
-        if blind_all == 0:
+        reconciliation = await self._frame_reconciliation(
+            guard_type, population_since, until
+        )
+        frame_missing = reconciliation["frame_missing"]
+        # Constant-within-stratum inclusion probability: mixed sampling
+        # policies inside one stratum violate the estimator's design
+        # assumption (the within-cell weights no longer cancel) — such
+        # estimates are explicitly unsupported, never silently presented.
+        mixed_cells = sorted(
+            f"{'true' if analyzer else 'false'}/{'true' if judge else 'false'}"
+            for (analyzer, judge), policies in cell_policies.items()
+            if len(policies) > 1
+        )
+        if mixed_cells:
+            state = "unsupported"
+        elif blind_all == 0:
             state = "unavailable"
-        elif pending == 0:
+        elif pending == 0 and expired == 0 and frame_missing == 0:
+            # Statistically complete: every selected unit is a reviewed
+            # blind observation, no non-response (expired or
+            # prior-exposure-excluded units keep the estimate out of this
+            # state) and the frame covers the eligible population.
             state = "complete"
         else:
             state = "preliminary"
@@ -850,6 +945,8 @@ class GuardQualityEstimationService:
                 "assessments": assessments,
                 "judged_assessments": judged_assessments,
                 "eligible_pairs": estimate.population_census,
+                "eligible_population": reconciliation["eligible"],
+                "frame_missing": frame_missing,
                 "selected": selected_total,
                 "reviewed": reviewed_total,
                 "pending": pending,
@@ -861,10 +958,8 @@ class GuardQualityEstimationService:
                 "insufficient_information_labels": sum(
                     cell["labels"]["insufficient_information"] for cell in cells
                 ),
-                "prior_exposure_excluded": sum(
-                    sum(cell["labels"].values()) for cell in cells
-                )
-                - blind_all,
+                "corrected_labels": corrected_labels,
+                "prior_exposure_excluded": reviewed_total - blind_all,
                 "exclusions_by_reason": exclusions,
                 "strata": [
                     {
@@ -894,18 +989,44 @@ class GuardQualityEstimationService:
                 "state": state,
             },
             "estimate": {
-                "state": "unavailable" if blind_all == 0 else "estimated",
+                "state": (
+                    "unsupported"
+                    if mixed_cells
+                    else "unavailable"
+                    if blind_all == 0
+                    else "estimated"
+                ),
                 "assumption": {
+                    "unsupported": (
+                        "Mixed sampling policies inside the "
+                        f"{', '.join(mixed_cells)} stratum/strata violate the "
+                        "constant-within-stratum inclusion-probability "
+                        "assumption — these estimates are explicitly "
+                        "unsupported and are not presented. Reconcile the "
+                        "policy versions (or estimate per policy window) "
+                        "before relying on stratified estimates."
+                    ),
                     "unavailable": _ASSUMPTION_UNAVAILABLE,
                     "preliminary": _ASSUMPTION_PRELIMINARY,
                     "complete": _ASSUMPTION_COMPLETE,
                 }[state],
+                "mixed_policy_strata": mixed_cells,
                 "blind_labels": blind_all,
                 "blind_binary_labels": blind_binary,
-                "analyzer": _component_to_dict(estimate.analyzer),
-                "judge": _component_to_dict(estimate.judge),
-                "insufficient_information": estimate_to_dict(
-                    estimate.insufficient_information
+                "analyzer": (
+                    _component_to_dict(estimate.analyzer)
+                    if not mixed_cells
+                    else _unavailable_component()
+                ),
+                "judge": (
+                    _component_to_dict(estimate.judge)
+                    if not mixed_cells
+                    else _unavailable_component()
+                ),
+                "insufficient_information": (
+                    estimate_to_dict(estimate.insufficient_information)
+                    if not mixed_cells
+                    else estimate_to_dict(Estimate(None, None, None))
                 ),
             },
         }
@@ -924,6 +1045,68 @@ class GuardQualityEstimationService:
                 .all()
             )
         return {str(row["sample_id"]) for row in rows if row["exposed"]}
+
+    async def _initial_labels(self, sample_ids: list[str]) -> dict[str, str]:
+        """The INITIAL (blind) label per sample.
+
+        The first ``representative_review`` event is the only annotation
+        that can be blind — corrections are submitted after the reveal.
+        The estimator preserves it; regression candidates use the
+        corrected latest label.
+        """
+        if not sample_ids:
+            return {}
+        async with self._session_factory() as session:
+            rows = (
+                (
+                    await session.execute(
+                        text(_INITIAL_LABEL_QUERY), {"sample_ids": sample_ids}
+                    )
+                )
+                .mappings()
+                .all()
+            )
+        return {str(row["sample_id"]): str(row["human_verdict"]) for row in rows}
+
+    async def _frame_reconciliation(
+        self, guard_type: str, population_since: datetime, until: datetime | None
+    ) -> dict[str, int]:
+        """Live eligible population vs the sampling frame.
+
+        The live population uses the agreement-matrix semantics (latest
+        judgment per assessment, then eligibility) over the estimation
+        window; ``frame_missing`` counts its units the sampling frame has
+        not yet recorded (sweep lag). An incomplete frame is never
+        presented as a complete population — the reconciliation is
+        reported with the coverage. Beyond evaluation retention the
+        frame is a documented superset of the live population (deleted
+        evaluations keep their frame rows), so the two counts may
+        legitimately diverge there.
+        """
+        since_params = {
+            "security_since": population_since,
+            "exposure_since": population_since,
+            "newsletter_since": population_since,
+            "binary_analyzer_version": _BINARY_ANALYZER_VERSION,
+            "guard_type": guard_type,
+            "population_since": population_since,
+            "until": until,
+        }
+        async with self._session_factory() as session:
+            row = (
+                (
+                    await session.execute(
+                        text(_PAIRED_EVALUATIONS_CTE + _FRAME_RECONCILIATION_QUERY),
+                        since_params,
+                    )
+                )
+                .mappings()
+                .one()
+            )
+        return {
+            "eligible": int(row["eligible"]),
+            "frame_missing": int(row["frame_missing"]),
+        }
 
     async def _exclusion_reasons(
         self, guard_type: str, since: datetime, until: datetime | None
@@ -988,5 +1171,35 @@ def _component_to_dict(component: ComponentQualityEstimate) -> dict[str, Any]:
             "disagreement": component.direct_observed_disagreement,
             "insufficient": component.direct_observed_insufficient,
             "binary_labels": component.binary_labels,
+        },
+    }
+
+
+def _unavailable_component() -> dict[str, Any]:
+    empty = estimate_to_dict(Estimate(None, None, None))
+
+    def _empty_confusion() -> dict[str, Any]:
+        return {
+            "true_positive": empty,
+            "false_positive": empty,
+            "false_negative": empty,
+            "true_negative": empty,
+            "determinable": empty,
+        }
+
+    return {
+        "precision": empty,
+        "recall": empty,
+        "specificity": empty,
+        "accuracy": empty,
+        "false_positive_rate": empty,
+        "false_negative_rate": empty,
+        "f1": empty,
+        "confusion_matrix": _empty_confusion(),
+        "direct_observed": {
+            "agreement": 0,
+            "disagreement": 0,
+            "insufficient": 0,
+            "binary_labels": 0,
         },
     }

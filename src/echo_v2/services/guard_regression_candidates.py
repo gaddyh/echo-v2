@@ -197,7 +197,9 @@ class GuardRegressionCandidatesService:
             target, dispositions, gold, identity_conflicts=conflicts
         )
 
-    async def process_submission(self, evaluation_id: str) -> dict[str, Any] | None:
+    async def process_submission(
+        self, evaluation_id: str, *, session: AsyncSession | None = None
+    ) -> dict[str, Any] | None:
         """Synchronous post-submission processing: outcome + reconciliation.
 
         Derives the identity state after a new review event and durably
@@ -207,13 +209,21 @@ class GuardRegressionCandidatesService:
         again merely because its source evaluation or review events later
         expired — the invalidation is persisted while the supersession is
         observable.
+
+        Pass ``session`` to run inside a caller-owned transaction (no
+        commit here) so the label and this invalidation commit atomically
+        — a crash between them can never leave a superseded approval
+        un-marked. The invalidating UPDATE is guarded by the labeling
+        version it read (optimistic concurrency): a concurrently
+        re-approved disposition is never clobbered by a stale
+        supersession marker.
         """
-        derived = await self._derive()
+        derived = await self._derive(session=session)
         target = self._find(derived, evaluation_id)
         if target is None:
             return None
         if target.fingerprint:
-            dispositions = await self._dispositions()
+            dispositions = await self._dispositions(session=session)
             disposition = dispositions.get((target.fingerprint, target.guard_type))
             if (
                 disposition is not None
@@ -228,22 +238,42 @@ class GuardRegressionCandidatesService:
                     "superseded": True,
                     "superseded_by_event": target.review_event_id,
                 }
-                async with self._session_factory() as session:
-                    await session.execute(
+
+                async def _invalidate(active: AsyncSession) -> None:
+                    await active.execute(
                         text(
                             "UPDATE guard_regression_candidate_decisions "
                             "SET labeling_version = CAST(:labeling_version AS jsonb), "
                             "updated_at = :now "
-                            "WHERE fingerprint = :fingerprint AND guard_type = :guard_type"
+                            "WHERE fingerprint = :fingerprint "
+                            "AND guard_type = :guard_type "
+                            "AND labeling_version = CAST(:expected AS jsonb)"
                         ),
                         {
                             "labeling_version": json.dumps(labeling_version),
                             "now": datetime.now(timezone.utc),
                             "fingerprint": disposition.fingerprint,
                             "guard_type": disposition.guard_type,
+                            "expected": json.dumps(disposition.labeling_version),
                         },
                     )
-                    await session.commit()
+
+                if session is not None:
+                    await _invalidate(session)
+                else:
+                    async with self._session_factory() as own:
+                        await _invalidate(own)
+                        await own.commit()
+        if session is not None:
+            derived = await self._derive(session=session)
+            target = self._find(derived, evaluation_id)
+            if target is None:
+                return None
+            dispositions = await self._dispositions(session=session)
+            conflicts = self._identity_conflicts(derived)
+            return self._candidate_view(
+                target, dispositions, self._load_gold()[0], identity_conflicts=conflicts
+            )
         return await self.outcome_for_evaluation(evaluation_id)
 
     async def list_candidates(
@@ -435,7 +465,12 @@ class GuardRegressionCandidatesService:
     # Derivation
     # ------------------------------------------------------------------
 
-    async def _derive(self, *, evaluation_id: str | None = None) -> list[_Derived]:
+    async def _derive(
+        self,
+        *,
+        evaluation_id: str | None = None,
+        session: AsyncSession | None = None,
+    ) -> list[_Derived]:
         """Derive the latest-review candidate state per evaluation.
 
         Two feedback sources share one lifecycle: investigation human
@@ -443,6 +478,8 @@ class GuardRegressionCandidatesService:
         labels (``guard_review_samples``). Both are derived per
         evaluation with the same identity, conflict and approval
         semantics — the source is attribution, never a separate path.
+        Pass ``session`` to read through a caller-owned (uncommitted)
+        transaction.
         """
         query = """
         WITH latest AS (
@@ -468,9 +505,10 @@ class GuardRegressionCandidatesService:
         if evaluation_id is not None:
             query += " WHERE l.evaluation_id = CAST(:evaluation_id AS uuid)"
             params["evaluation_id"] = evaluation_id
-        async with self._session_factory() as session:
-            rows = (await session.execute(text(query), params)).mappings().all()
-            derived = [self._derive_one(row) for row in rows]
+
+        async def _run(active: AsyncSession) -> list[_Derived]:
+            rows = (await active.execute(text(query), params)).mappings().all()
+            collected = [self._derive_one(row) for row in rows]
             representative_query = """
             SELECT s.id::text AS sample_id,
                    s.evaluation_id::text AS evaluation_id,
@@ -503,17 +541,22 @@ class GuardRegressionCandidatesService:
                 representative_params["evaluation_id"] = evaluation_id
             representative_rows = (
                 (
-                    await session.execute(
+                    await active.execute(
                         text(representative_query), representative_params
                     )
                 )
                 .mappings()
                 .all()
             )
-            derived.extend(
+            collected.extend(
                 self._derive_representative_one(row) for row in representative_rows
             )
-            return self._with_effective_labels(derived)
+            return self._with_effective_labels(collected)
+
+        if session is not None:
+            return await _run(session)
+        async with self._session_factory() as own:
+            return await _run(own)
 
     @staticmethod
     def _with_effective_labels(
@@ -1076,11 +1119,13 @@ class GuardRegressionCandidatesService:
     # Persistence reads / Gold loading
     # ------------------------------------------------------------------
 
-    async def _dispositions(self) -> dict[tuple[str, str], _Disposition]:
-        async with self._session_factory() as session:
+    async def _dispositions(
+        self, *, session: AsyncSession | None = None
+    ) -> dict[tuple[str, str], _Disposition]:
+        async def _run(active: AsyncSession) -> dict[tuple[str, str], _Disposition]:
             rows = (
                 (
-                    await session.execute(
+                    await active.execute(
                         text(
                             "SELECT fingerprint, guard_type, decision, "
                             "labeling_version, decided_by, decided_at, note "
@@ -1103,6 +1148,11 @@ class GuardRegressionCandidatesService:
                 )
                 for row in rows
             }
+
+        if session is not None:
+            return await _run(session)
+        async with self._session_factory() as own:
+            return await _run(own)
 
     def _load_gold(self) -> tuple[CanonicalGoldDataset | None, dict[str, Any]]:
         source: dict[str, Any] = {

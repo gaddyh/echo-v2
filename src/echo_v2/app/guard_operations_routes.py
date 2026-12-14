@@ -579,29 +579,40 @@ def build_guard_operations_router(
         reviewer_user_id = await _require_admin(wls)
         if guard_review_sampling is None:
             raise HTTPException(status_code=503, detail="review sampling unavailable")
+        candidate = None
         try:
-            result = await guard_review_sampling.record_label(
-                sample_id=str(sample_id),
-                reviewer_user_id=reviewer_user_id,
-                label=body.label,
-                category=body.category,
-                child_role=body.child_role,
-            )
+            # ONE transaction: the label, its append-only event, the
+            # projection update AND the regression-candidate reconciliation
+            # (including the durable invalidation of any approval the new
+            # label supersedes) commit atomically — a crash or concurrent
+            # request can never leave a recorded label with an un-marked
+            # superseded approval.
+            async with guard_review_sampling.session_factory() as session:
+                result = await guard_review_sampling.record_label(
+                    sample_id=str(sample_id),
+                    reviewer_user_id=reviewer_user_id,
+                    label=body.label,
+                    category=body.category,
+                    child_role=body.child_role,
+                    session=session,
+                )
+                evaluation_id = (result or {}).get("evaluation_id")
+                if (
+                    guard_regression_candidates is not None
+                    and evaluation_id
+                    and result is not None
+                    and result.get("status") != "expired"
+                ):
+                    candidate = await guard_regression_candidates.process_submission(
+                        evaluation_id, session=session
+                    )
+                await session.commit()
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if result is None:
             raise HTTPException(status_code=404, detail="sample unavailable for review")
-        # Synchronous candidate outcome: the representative label derives
-        # its regression-candidate state immediately, and any approval the
-        # new label superseded is durably invalidated (the same contract as
-        # the investigation review route). Estimates are computed on read —
-        # the caller refreshes them from the quality-estimates endpoint.
-        candidate = None
-        evaluation_id = result.get("evaluation_id")
-        if guard_regression_candidates is not None and evaluation_id:
-            candidate = await guard_regression_candidates.process_submission(
-                evaluation_id
-            )
+        # Estimates are computed on read — the caller refreshes them from
+        # the quality-estimates endpoint.
         return JSONResponse(
             content=jsonable_encoder({**result, "candidate": candidate}),
             headers=_headers(),

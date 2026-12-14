@@ -424,8 +424,11 @@ corrections; the Ops Center AI Quality tab and the Guard Overview
   row, eligible only, post-cutover) with its own frozen inclusion
   probability and policy version, plus the current human label and the
   recorded analyzer/judge model and version metadata. The default
-  review queue (`queue()`), the sampling coverage and the estimator all
-  use this one eligible population. Superseded rows (older judgments
+  review queue (`queue()` — latest frame row per assessment within the
+  post-cutover era, then the status filters; `stats()` counts the same
+  eligible population), the sampling coverage and the estimator all use
+  this one eligible population, so annotation effort is never spent on
+  superseded evaluations. Superseded rows (older judgments
   for the same assessment, including labeled ones) are NOT returned and
   their labels are NOT transferred to the current unit — an assessment
   whose current unit is unlabeled is non-response, never a substituted
@@ -539,9 +542,36 @@ and rendered in the Guard Overview "How accurate are we?" section.
   completed FIFO queue is not by itself representative); labels are
   fixed unit attributes; blinding (exposed labels are non-response).
 - **States**: `unavailable` (no blind labels — nothing fabricated),
-  `preliminary` (partial review, MAR assumption stated) and `complete`
-  (no pending selected samples in the window). Undefined metrics stay
-  undefined.
+  `preliminary` (review incomplete OR permanent non-response present —
+  pending samples, expired samples, prior-exposure-excluded labels,
+  post-reveal corrections, or eligible evaluations the sampling frame
+  has not yet recorded; the MAR-within-stratum assumption is stated)
+  and `complete` (every selected unit is a reviewed blind observation
+  with no non-response and the frame covers the eligible population).
+  A drained review queue is NOT statistical completeness: expired and
+  prior-exposure-excluded samples remain non-response. Undefined
+  metrics stay undefined.
+- **Blind-label semantics**: the estimator uses the INITIAL (first)
+  `representative_review` label — the only annotation that can be
+  blind, because the reveal happens with the initial label and every
+  correction is submitted after it. A post-reveal correction never
+  silently replaces the blind ground truth; it is reported in coverage
+  (`corrected_labels`) and used by regression candidates. Prior
+  exposure is likewise evaluated against the initial label's event
+  time (an investigation-surface view after the initial label does not
+  invalidate it).
+- **Frame reconciliation**: the coverage reconciles the frame against
+  the live eligible population (agreement-matrix semantics over the
+  window) and reports `frame_missing` (eligible evaluations the sweep
+  has not yet recorded — sweep lag). An incomplete frame is never
+  presented as a complete population; beyond evaluation retention the
+  frame is a documented superset of the live population.
+- **Constant-within-stratum validation**: mixed sampling policies
+  (inclusion probabilities) inside one stratum violate the estimator's
+  design assumption — such estimates are explicitly `unsupported`
+  (never silently presented), with the affected strata and policy
+  versions reported for diagnosis. Homogeneous-policy windows estimate
+  normally.
 - **Population**: eligible binary analyzer–judge pairs (latest
   judgment per assessment, then eligibility) created in the window AND
   after the bounded-window architecture cutover — the same eligible
@@ -634,6 +664,18 @@ administrator never chooses whether a label is intended for PPI or
 regression; every valid representative label enters the quality
 estimates AND becomes a regression candidate, and investigation labels
 are regression candidates only.
+
+- **Crash and concurrency safety**: a representative label and the
+  regression-candidate reconciliation it triggers (including the
+  durable invalidation of any approval the label supersedes) run in
+  ONE database transaction (the route passes a caller-owned session
+  through `record_label` and `process_submission`) — a crash between
+  them can never leave a recorded label with an un-marked superseded
+  approval. The invalidating UPDATE is guarded by the labeling version
+  it read (optimistic concurrency): a concurrently re-approved
+  disposition is never clobbered by a stale supersession marker, and
+  simultaneous label writes on one sample are serialized by the
+  sample-row lock.
 
 - **Derive + decisions table**: candidates are derived on read from the
   review events, the representative labels, the exact persisted
