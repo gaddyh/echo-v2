@@ -14,34 +14,53 @@ surfaces. For AI-cost metric semantics, see
 
 - `GuardOverviewService` (`services/guard_overview_service.py`) is a
   read-only, section-isolated product snapshot (grouped SELECTs, ~15 s
-  cache) exposed at `GET /api/debug/guard/admin/overview?period=today|24h|7d|30d`
-  and rendered by `GET /debug/guard/overview` (same admin `wls` auth as
-  the Operations Center). It answers five product questions — what Guard
-  discovered, what it might have missed, actual AI quality, value to
-  parents, health & economics — while infrastructure diagnostics stay in
-  the Operations Center.
+  cache) exposed at `GET /api/debug/guard/admin/overview?period=today|24h|7d|30d|all`
+  (default `all` = retained data) and rendered by
+  `GET /debug/guard/overview` (same admin `wls` auth as
+  the Operations Center). One reporting-period selector on the page
+  (24h / 7d / 30d / all-time, all-time default) drives every
+  period-dependent metric; current-state metrics (monitored children,
+  operational health) are labeled separately. It answers five product
+  questions — what Guard discovered, where its decisions may be wrong,
+  how accurate it is, value to parents, efficiency — while
+  infrastructure diagnostics stay in the Operations Center.
 - Sections (`available`-isolated like the ops snapshot): `incidents`
   (unique incident records — `alerted_incidents` rows, never positive
   assessments — with FIXED windows Today (UTC calendar day) / rolling 7d
   / rolling 30d / cumulative retained rows, plus per-analyzer breakdown,
-  recurrences, escalations and open counts), `assessments`
-  (assessment-level YES decisions and structured Exposure categories,
-  kept visually separate from incident counts), `feedback` (parent
-  helpful/not_helpful ratings plus a cohort response rate over
+  recurrences, escalations and open counts), `categories` (the
+  consolidated incident-category table: unique incident records grouped
+  by analyzer and the persisted `category` recorded at creation,
+  presented on rows derived from the analyzer contracts —
+  `incident_category_row_models()` validates that every contract
+  category is presented exactly once and fails the section loudly on
+  unmapped values, so row and column totals always reconcile with the
+  incident population; `Other` (an analyzer judgment) stays distinct
+  from `Unclassified` (historical null categories), and compatible
+  categories share a row only with the original preserved in
+  drill-down), `assessments` (assessment-level YES decisions and
+  structured Exposure categories, kept visually separate from incident
+  counts), `feedback` (parent helpful/not_helpful ratings, the helpful
+  share of submitted ratings, and a cohort response rate over
   feedback-enabled provider-accepted sends), and `latency`
   (incident creation → first provider-accepted notification, p50/p95).
 - Drill-down: `GET /api/debug/guard/admin/overview/incidents?alert_type=
-  &status=open|closed&window=today|24h|7d|30d|all&limit=` lists incident
-  records (Incident Tracker records — not necessarily globally unique
-  real-world events; security and exposure streams are independent),
-  cursor-paginated by the `(created_at, id)` keyset (`before_created_at` +
-  `before_id`, both or neither — the judge-evaluations convention) so
-  cumulative counts beyond one page stay inspectable. Stale responses from
-  a superseded reporting period are discarded client-side, never mixed.
+  &status=open|closed&category=&category_group=&window=today|24h|7d|30d|all&limit=`
+  lists incident records (Incident Tracker records — not necessarily
+  globally unique real-world events; security and exposure streams are
+  independent), cursor-paginated by the `(created_at, id)` keyset
+  (`before_created_at` + `before_id`, both or neither — the
+  judge-evaluations convention) so cumulative counts beyond one page
+  stay inspectable. `category` filters by the original analyzer
+  category (`unclassified` = null); `category_group` filters by a
+  presentation row and expands to that row's per-analyzer original
+  categories, so drill-downs always preserve the analyzer and original
+  category behind a presented count. Stale responses from a superseded
+  reporting period are discarded client-side, never mixed.
 - The page composes existing APIs rather than duplicating them:
   notification delivery, AI costs and health gauges come from the
-  Operations Center snapshot API (which additionally accepts the `today`
-  period — UTC calendar day — matching the judge-service period
+  Operations Center snapshot API (which additionally accepts the
+  `today` and `all` periods, matching the judge-service period
   vocabulary), agreement matrices from `/judge-agreement`, and
   representative-review stats from `/review-samples`. Missing metrics
   (production precision/recall until PPI lands, device delivery/reads)
@@ -59,9 +78,10 @@ surfaces. For AI-cost metric semantics, see
   read-only snapshot (grouped SELECTs only, no writes; cached ~15 s)
   exposed at `GET /api/debug/guard/admin?period=...&provider=...&worker_id=...&user_id=...`
   and rendered by the admin dashboard page at `GET /debug/guard/admin`.
-  Supported periods: `15m`, `1h`, `24h` (default), `7d`, `30d` (rolling)
-  and `today` (UTC calendar day; used by the Guard Overview page — the
-  Operations Center UI does not offer it).
+  Supported periods: `15m`, `1h`, `24h` (default), `7d`, `30d` (rolling),
+  `today` (UTC calendar day) and `all` (retained data) — the latter two
+  are accepted for the Guard Overview page; the Operations Center UI
+  offers only the rolling periods.
 - The admin dashboard page groups its diagnostics into four in-page tabs —
   System Health, AI Quality, Costs & Performance, Errors & Incidents —
   below the global summary band and "Attention required" panel. Legacy

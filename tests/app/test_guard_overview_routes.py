@@ -117,9 +117,67 @@ class FakeGuardOverviewService:
                         }
                     },
                 },
+                "categories": {
+                    "available": True,
+                    "rows": [
+                        {
+                            "key": "bullying",
+                            "label": "Bullying",
+                            "cells": {
+                                "security": {
+                                    "supported": True,
+                                    "category": "bullying",
+                                    "count": 2,
+                                },
+                                "exposure": {
+                                    "supported": True,
+                                    "category": "bullying",
+                                    "count": 1,
+                                },
+                                "newsletter": {
+                                    "supported": False,
+                                    "category": None,
+                                    "count": None,
+                                },
+                            },
+                            "total": 3,
+                        },
+                        {
+                            "key": "unclassified",
+                            "label": "Unclassified",
+                            "cells": {
+                                "security": {
+                                    "supported": True,
+                                    "category": "unclassified",
+                                    "count": 0,
+                                },
+                                "exposure": {
+                                    "supported": True,
+                                    "category": "unclassified",
+                                    "count": 0,
+                                },
+                                "newsletter": {
+                                    "supported": True,
+                                    "category": "unclassified",
+                                    "count": 0,
+                                },
+                            },
+                            "total": 0,
+                        },
+                    ],
+                    "totals": {
+                        "security": 2,
+                        "exposure": 1,
+                        "newsletter": 0,
+                        "total": 3,
+                    },
+                },
                 "feedback": {
                     "available": True,
                     "ratings": {"helpful": 1},
+                    "helpful": 1,
+                    "not_helpful": 0,
+                    "helpful_share": 1.0,
                     "feedback_eligible_sent": 2,
                     "feedback_rated": 1,
                     "response_rate": 0.5,
@@ -143,6 +201,8 @@ class FakeGuardOverviewService:
             "generated_at": "2026-12-14T12:00:00+00:00",
             "alert_type": kwargs.get("alert_type"),
             "status": kwargs.get("status"),
+            "category": kwargs.get("category"),
+            "category_group": kwargs.get("category_group"),
             "window": kwargs.get("window", "all"),
             "since": None,
             "total_matching": 1,
@@ -151,6 +211,7 @@ class FakeGuardOverviewService:
                 {
                     "id": "inc-1",
                     "alert_type": "security",
+                    "category": "bullying",
                     "child_user_id": "child-1",
                     "chat_id": "c@c.us",
                     "child_name": "Shay",
@@ -228,6 +289,11 @@ async def test_guard_overview_requires_admin_and_returns_snapshot() -> None:
             params={"period": "today"},
             cookies={"wls": admin_session},
         )
+        all_time = await client.get(
+            "/api/debug/guard/admin/overview",
+            params={"period": "all"},
+            cookies={"wls": admin_session},
+        )
         non_admin = await client.get(
             "/api/debug/guard/admin/overview", cookies={"wls": guardian_session}
         )
@@ -250,7 +316,10 @@ async def test_guard_overview_requires_admin_and_returns_snapshot() -> None:
         ]
         == 0
     )
-    assert overview.overview_calls == [{"period": "today"}]
+    # All time is the default reporting period of the product dashboard.
+    assert all_time.status_code == 200
+    assert all_time.json()["period"] == "all"
+    assert overview.overview_calls == [{"period": "today"}, {"period": "all"}]
     assert non_admin.status_code == 401
     assert bad_period.status_code == 422
     assert unwired.status_code == 503
@@ -267,7 +336,25 @@ async def test_guard_overview_incidents_drilldown_validates_and_filters() -> Non
     ) as client:
         ok = await client.get(
             "/api/debug/guard/admin/overview/incidents",
-            params={"alert_type": "newsletter", "window": "7d", "status": "open"},
+            params={
+                "alert_type": "newsletter",
+                "window": "7d",
+                "status": "open",
+            },
+            cookies={"wls": admin_session},
+        )
+        ok_category = await client.get(
+            "/api/debug/guard/admin/overview/incidents",
+            params={
+                "alert_type": "security",
+                "category": "bullying",
+                "window": "all",
+            },
+            cookies={"wls": admin_session},
+        )
+        ok_group = await client.get(
+            "/api/debug/guard/admin/overview/incidents",
+            params={"category_group": "violence", "window": "all"},
             cookies={"wls": admin_session},
         )
         unauthorized = await client.get("/api/debug/guard/admin/overview/incidents")
@@ -286,6 +373,16 @@ async def test_guard_overview_incidents_drilldown_validates_and_filters() -> Non
             params={"window": "15m"},
             cookies={"wls": admin_session},
         )
+        bad_category = await client.get(
+            "/api/debug/guard/admin/overview/incidents",
+            params={"category": "not_a_category"},
+            cookies={"wls": admin_session},
+        )
+        bad_group = await client.get(
+            "/api/debug/guard/admin/overview/incidents",
+            params={"category_group": "not_a_group"},
+            cookies={"wls": admin_session},
+        )
 
     assert ok.status_code == 200
     assert ok.json()["total_matching"] == 1
@@ -294,16 +391,43 @@ async def test_guard_overview_incidents_drilldown_validates_and_filters() -> Non
         {
             "alert_type": "newsletter",
             "status": "open",
+            "category": None,
+            "category_group": None,
             "window": "7d",
             "limit": 50,
             "before_created_at": None,
             "before_id": None,
-        }
+        },
+        {
+            "alert_type": "security",
+            "status": None,
+            "category": "bullying",
+            "category_group": None,
+            "window": "all",
+            "limit": 50,
+            "before_created_at": None,
+            "before_id": None,
+        },
+        {
+            "alert_type": None,
+            "status": None,
+            "category": None,
+            "category_group": "violence",
+            "window": "all",
+            "limit": 50,
+            "before_created_at": None,
+            "before_id": None,
+        },
     ]
+    # The drill-down preserves the original analyzer category per row.
+    assert ok_category.json()["items"][0]["category"] == "bullying"
+    assert ok_group.json()["category_group"] == "violence"
     assert unauthorized.status_code == 401
     assert bad_type.status_code == 422
     assert bad_status.status_code == 422
     assert bad_window.status_code == 422
+    assert bad_category.status_code == 422
+    assert bad_group.status_code == 422
 
 
 def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
@@ -322,7 +446,7 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
     startup = (
         "bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();"
         "loadReviewStats(stats)});\n"
-        "$('judge-period').onchange=loadAll;\n"
+        "$('judge-period').onchange=()=>{$('incident-browser').hidden=true;loadAll()};\n"
         "loadAll();\n"
         "setInterval(()=>{if(!state.paused)loadAll()},60000);"
     )
@@ -352,80 +476,139 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
     globalThis.clearTimeout = () => 0;
     """
     render = """
-    renderIncidents({available: true, totals: {
-      cumulative_retained: 3, period: 1, today: 1, last_7d: 2, last_30d: 3,
-      open: 2, recurrences: 1, re_notified: 1,
-    }, by_type: {
-      security: {cumulative_retained: 2, period: 1, today: 1, last_7d: 1, last_30d: 2, open: 1, recurrences: 0, re_notified: 1},
-      exposure: {cumulative_retained: 1, period: 0, today: 0, last_7d: 1, last_30d: 1, open: 0, recurrences: 1, re_notified: 0},
-      newsletter: {cumulative_retained: 0, period: 0, today: 0, last_7d: 0, last_30d: 0, open: 0, recurrences: 0, re_notified: 0},
-    }});
-    const kpis = elements.get('discovery-kpis').innerHTML;
-    const incidentTable = elements.get('incidents-by-analyzer').innerHTML;
-    if (!incidentTable.includes('data-incident-drill data-alert-type="security" data-window="7d"') ||
-        !incidentTable.includes('data-incident-drill data-window="all"')) {
-      throw new Error('incident counts are not clickable drill-downs per window');
+    document.getElementById('judge-period').value = 'all';
+    renderCategories({available: true,
+      rows: [
+        {key: 'bullying', label: 'Bullying', total: 3, cells: {
+          security: {supported: true, category: 'bullying', count: 2},
+          exposure: {supported: true, category: 'bullying', count: 1},
+          newsletter: {supported: false, category: null, count: null}}},
+        {key: 'violence', label: 'Violence', total: 1, cells: {
+          security: {supported: true, category: 'violence', count: 0},
+          exposure: {supported: true, category: 'violence', count: 0},
+          newsletter: {supported: true, category: 'extreme_violence', count: 1}}},
+        {key: 'unclassified', label: 'Unclassified', total: 0, cells: {
+          security: {supported: true, category: 'unclassified', count: 0},
+          exposure: {supported: true, category: 'unclassified', count: 0},
+          newsletter: {supported: true, category: 'unclassified', count: 0}}},
+      ],
+      totals: {security: 2, exposure: 1, newsletter: 1, total: 4}});
+    const cat = elements.get('category-table').innerHTML;
+    if (!cat.includes('data-incident-drill data-window="all" data-alert-type="security" data-category="bullying"')) {
+      throw new Error('supported cells must drill down by analyzer + original category + period');
     }
-    if (!incidentTable.includes('class="count-link zero"')) {
-      throw new Error('a legitimate zero must render as a zero, not N/A');
+    if (!cat.includes('data-incident-drill data-window="all" data-category-group="bullying"')) {
+      throw new Error('row totals must drill down by category group');
     }
-    if (!kpis.includes('Cumulative (retained)')) {
-      throw new Error('cumulative must be labeled as retained rows');
+    if (!cat.includes('Violence') || !cat.includes('extreme_violence')) {
+      throw new Error('presentation rows keep labels and the original category tooltip');
     }
-    if (!kpis.includes('data-status="open"') || !incidentTable.includes('data-status="open"')) {
-      throw new Error('open counts must drill into open incidents only (status=open)');
+    if (!cat.includes('&#x2014;') && !cat.includes('—')) {
+      throw new Error('unsupported analyzer cells must render as an em dash');
     }
-    renderAssessments({available: true, security: {period: 1, today: 1, last_7d: 1, last_30d: 2, cumulative_retained: 4}, exposure: {period: 0, today: 0, last_7d: 1, last_30d: 1, cumulative_retained: 2}, newsletter: {period: 0, today: 0, last_7d: 0, last_30d: 0, cumulative_retained: 1}, exposure_categories: {bullying: {today: 1, last_7d: 1, last_30d: 1, cumulative_retained: 2}}}, {available: true, totals: {recurrences: 1, re_notified: 1}});
-    const context = elements.get('discovery-context').innerHTML;
-    const categories = elements.get('exposure-categories').innerHTML;
-    if (!context.includes('not incident counts') || !context.includes('Recurrences (linked, retained)')) {
-      throw new Error('assessment positives must stay visually separate from incidents');
+    if (cat.includes('data-alert-type="newsletter" data-category="bullying"')) {
+      throw new Error('unsupported cells must never be clickable');
     }
-    if (!context.includes('>4</td>') || !categories.includes('>2</td>')) {
-      throw new Error('nonzero cumulative assessment and category counts must render their values');
+    if (!cat.includes('class="count-link zero"')) {
+      throw new Error('a supported category with zero incidents must render as 0');
     }
-    if (context.includes('N/A') && context.includes('positive assessments</td><td class="num"><span class="na">')) {
-      throw new Error('cumulative assessment column must not render N/A');
+    if (!cat.includes('Unclassified')) {
+      throw new Error('Unclassified must be a distinct row');
     }
-    renderQuality({selected_total: 3, reviewed: 1, selected_pending: 2, expired: 0});
+    renderHero(
+      {sections: {incidents: {available: true, totals: {period: 4}}}},
+      {sections: {notifications: {available: true, summary: {sent: 7}}, overview: {available: true, monitored_users: 9, connected_users: 8}}}
+    );
+    const hero = elements.get('hero-kpis').innerHTML;
+    if (!hero.includes('Monitored children') || !hero.includes('Incident records detected') || !hero.includes('Parent notifications sent')) {
+      throw new Error('hero must show the three product-level metrics');
+    }
+    if (!hero.includes('>9<') || !hero.includes('>4<') || !hero.includes('>7<')) {
+      throw new Error('hero metrics must render their values');
+    }
+    if (!hero.includes('current') || !hero.includes('all time')) {
+      throw new Error('current-state and period metrics must be labeled distinctly');
+    }
+    renderDetail({sections: {incidents: {available: true, totals: {open: 2, recurrences: 1, re_notified: 1}}}});
+    const detail = elements.get('discovery-context').innerHTML;
+    if (!detail.includes('Open incidents (current)') || !detail.includes('data-status="open"')) {
+      throw new Error('open incidents must stay a current-state drill-down');
+    }
+    renderQuality({selected_total: 12, reviewed: 5, selected_pending: 7, expired: 0});
     const quality = elements.get('quality-body').innerHTML;
-    if (!quality.includes('not yet available') ||
-        !quality.includes('not ground truth') ||
-        !quality.includes('Human-labeled')) {
-      throw new Error('quality section must show the unavailable state, not agreement as accuracy');
+    if (!quality.includes('Precision') || !quality.includes('Recall') || !quality.includes('N/A')) {
+      throw new Error('precision and recall must render as unavailable, never agreement as accuracy');
+    }
+    if (!quality.includes('>5<') || !quality.includes('review-sampling')) {
+      throw new Error('human-reviewed sample count and the review-queue link must render');
     }
     renderValue(
-      {sections: {incidents: {available: true, totals: {period: 2}}, feedback: {available: true, ratings: {helpful: 1}, feedback_eligible_sent: 0, feedback_rated: 0, response_rate: null}, latency: {available: true, p50_s: null, p95_s: null, notified_incidents: 0}}},
+      {sections: {feedback: {available: true, helpful: 2, not_helpful: 1, helpful_share: 0.6667, feedback_eligible_sent: 0, feedback_rated: 0, response_rate: null}, latency: {available: true, p50_s: null, p95_s: null, notified_incidents: 0}}},
       {sections: {notifications: {available: true, summary: {sent: 4, scheduled: 1, failed: 0, skipped: 0}}}}
     );
     const value = elements.get('value-body').innerHTML;
-    if (!value.includes('Feedback: helpful') || !value.includes('N/A')) {
-      throw new Error('feedback counts must render and missing response rate must be N/A');
+    if (!value.includes('Parent notifications sent') || !value.includes('Helpful feedback') || !value.includes('Not-helpful feedback')) {
+      throw new Error('parent-value metrics must render');
+    }
+    if (!value.includes('66.7%') || !value.includes('Marked helpful')) {
+      throw new Error('helpful share must render as a percentage of submitted ratings');
+    }
+    if (!value.includes('Feedback response rate') || !value.includes('N/A')) {
+      throw new Error('zero-denominator response rate must be N/A');
     }
     renderValue(
-      {sections: {incidents: {available: false}, feedback: {available: true, ratings: {}, feedback_eligible_sent: 2, feedback_rated: 1, response_rate: 0.5}, latency: {available: true, p50_s: 1800, p95_s: 2400, notified_incidents: 1}}},
+      {sections: {feedback: {available: false}, latency: {available: false}}},
       {sections: {}}
     );
     const value2 = elements.get('value-body').innerHTML;
-    if (!value2.includes('50.0%') || !value2.includes('Incidents detected') || !value2.includes('N/A')) {
-      throw new Error('unavailable incident count must render N/A, never a fabricated value');
+    if (!value2.includes('N/A') || value2.includes('100.0%')) {
+      throw new Error('unavailable feedback must render N/A, never a fabricated percentage');
     }
     renderEconomics({sections: {
-      ai_costs: {available: true, monitored_users: 2, overview: {total_cost_usd: 1.5}, cost_per_monitored_user_usd: 0.75},
-      overview: {available: true, notifications_failed_period: 0, messages_failed_exhausted: null, messages_pending_processing: 3, overdue_guard_chats: 0},
-    }});
+      ai_costs: {available: true, monitored_users: 2, overview: {total_cost_usd: 1.5}, cost_per_monitored_user_usd: 0.004},
+      overview: {available: true, monitored_users: 2, connected_users: 2},
+    }, health: {status: 'healthy', issues: []}});
     const economics = elements.get('economics-body').innerHTML;
     if (!economics.includes('/debug/guard/admin')) {
-      throw new Error('health and economics must link to the Operations Center');
+      throw new Error('efficiency section must link to the Operations Center');
     }
     if (economics.includes('NaN')) {
       throw new Error('currency rendering must never produce NaN');
     }
-    if (!economics.includes('$1.50') || !economics.includes('$0.75')) {
-      throw new Error('currency values must render as formatted USD');
+    if (!economics.includes('$1.50') || !economics.includes('$0.0040')) {
+      throw new Error('currency values must render as formatted USD with small-value precision');
     }
-    if (!economics.includes('N/A') || economics.includes('exhausted)</span><strong>0</strong>')) {
-      throw new Error('missing telemetry must stay N/A, never zero');
+    if (!economics.includes('Operational issues') || !economics.includes('None')) {
+      throw new Error('a healthy state must render when no issues exist and health data is available');
+    }
+    if (!economics.includes('Current monitoring health') || !economics.includes('2 of 2 connected')) {
+      throw new Error('current monitoring health must render');
+    }
+    renderEconomics({sections: {
+      ai_costs: {available: false}, overview: {available: false},
+    }});
+    const economics2 = elements.get('economics-body').innerHTML;
+    if (!economics2.includes('unavailable')) {
+      throw new Error('missing health information must not report the system as healthy');
+    }
+    renderEconomics({sections: {ai_costs: {available: true, monitored_users: 2, overview: {total_cost_usd: 1.5}, cost_per_monitored_user_usd: 0.75}, overview: {available: true, monitored_users: 2, connected_users: 1}}, health: {status: 'warning', issues: [{severity: 'warning', category: 'inbox_backlog_aging', subsystem: 'ingestion', message: 'WAHA inbox backlog oldest message is 2h old.'}]}});
+    const economics3 = elements.get('economics-body').innerHTML;
+    if (!economics3.includes('1 issues require attention') && !economics3.includes('1</strong>')) {
+      throw new Error('existing issues must render as a concise warning');
+    }
+    // Agreement matrices: shared implementation renders all three guards
+    // side by side with an unchanged guard filter.
+    renderJudgeAgreement({period: 'all', matrices: {
+      security: {total: 4, population: 5, cells: [{analyzer_decision: 'true', judge_decision: 'true', count: 2, percent: 0.5, sample_selected: 1, sample_reviewed: 1}]},
+      exposure: {total: 0, population: 0, cells: []},
+      newsletter: {total: 0, population: 0, cells: []},
+    }});
+    const agreement = elements.get('judge-agreement').innerHTML;
+    if ((agreement.match(/class="agreement-matrix"/g) || []).length !== 3) {
+      throw new Error('all three agreement matrices must render side by side');
+    }
+    if (!agreement.includes('disagreement')) {
+      throw new Error('disagreement cells must stay visually distinctive');
     }
     state.opsSnapshot = {sections: {notifications: {summary: {sent: 5}}}};
     (async () => {
@@ -436,34 +619,41 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
         if (String(url).includes('/overview/incidents')) {
           page += 1;
           const items = page === 1 ? [
-            {id: 'inc-1', alert_type: 'security', child_name: 'Shay', created_at: '2026-12-14T10:00:00Z',
+            {id: 'inc-1', alert_type: 'security', category: 'bullying', child_name: 'Shay', created_at: '2026-12-14T10:00:00Z',
              last_seen_at: '2026-12-14T10:00:00Z', closed_at: null, related_incident_id: null,
              notification_version: 1, assessment_count: 2, evidence_count: 3, summary: 's'},
-            {id: 'inc-2', alert_type: 'security', child_name: 'Shay', created_at: '2026-12-14T09:00:00Z',
+            {id: 'inc-2', alert_type: 'security', category: null, child_name: 'Shay', created_at: '2026-12-14T09:00:00Z',
              last_seen_at: '2026-12-14T09:00:00Z', closed_at: null, related_incident_id: null,
              notification_version: 1, assessment_count: 1, evidence_count: 1, summary: 's'}
           ] : [
-            {id: 'inc-3', alert_type: 'security', child_name: 'Shay', created_at: '2026-12-14T08:00:00Z',
+            {id: 'inc-3', alert_type: 'security', category: null, child_name: 'Shay', created_at: '2026-12-14T08:00:00Z',
              last_seen_at: '2026-12-14T08:00:00Z', closed_at: null, related_incident_id: null,
              notification_version: 1, assessment_count: 1, evidence_count: 1, summary: 's'}
           ];
-          return {ok: true, json: async () => ({window: 'all', total_matching: 3, next_cursor: page === 1 ? {created_at: '2026-12-14T09:00:00Z', id: 'inc-2'} : null, items})};
+          return {ok: true, json: async () => ({window: 'all', alert_type: 'security', category: 'bullying', total_matching: 3, next_cursor: page === 1 ? {created_at: '2026-12-14T09:00:00Z', id: 'inc-2'} : null, items})};
         }
         if (String(url).includes('judge-agreement')) {
-          return {ok: true, json: async () => ({period: '24h', matrices: {}})};
+          return {ok: true, json: async () => ({period: 'all', matrices: {}})};
         }
         throw new Error('unexpected fetch ' + url);
       };
       // Drill-down with pagination: two pages, cursor params on the second.
-      await loadIncidents({alert_type: 'security', window: 'all', status: 'open'});
-      if (!requests[0].includes('status=open')) {
-        throw new Error('open drill-down must pass status=open to the API');
+      await loadIncidents({alert_type: 'security', category: 'bullying', window: 'all'});
+      if (!requests[0].includes('category=bullying')) {
+        throw new Error('category drill-down must pass the original category to the API');
+      }
+      const title = elements.get('incident-title').textContent;
+      if (!title.includes('category: bullying')) {
+        throw new Error('the drill-down title must state the category filter');
+      }
+      const listHtml = elements.get('incident-list').innerHTML;
+      if (!listHtml.includes('Unclassified')) {
+        throw new Error('null-category rows must render as Unclassified in the drill-down');
       }
       if (elements.get('incident-more').hidden) {
         throw new Error('load-more must be visible when a next page exists');
       }
-      if (!elements.get('incident-list').innerHTML.includes('inc-2') ||
-          elements.get('incident-list').innerHTML.includes('inc-3')) {
+      if (!listHtml.includes('inc-2') || listHtml.includes('inc-3')) {
         throw new Error('first page must render only its items');
       }
       await loadIncidents(null, true);
@@ -480,6 +670,13 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
       if (!elements.get('incident-meta').textContent.includes('showing 3')) {
         throw new Error('meta must report the number of shown items');
       }
+      // Click wiring: a category-group cell opens the group drill-down.
+      const drillElement = {dataset: {alertType: null, category: null, categoryGroup: 'violence', window: '7d', status: null}};
+      listeners.click({target: {closest: (selector) => selector === '[data-incident-drill]' ? drillElement : null}});
+      for (let flush = 0; flush < 10; flush++) await Promise.resolve();
+      if (!requests[2].includes('category_group=violence') || !requests[2].includes('window=7d')) {
+        throw new Error('group cells must drill down preserving the group and selected period');
+      }
       // Stale-response guard: an agreement response for a foreign period is
       // discarded instead of rendering over the current one.
       document.getElementById('judge-agreement');
@@ -488,6 +685,23 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
       await loadJudgeAgreement();
       if (elements.get('judge-agreement').innerHTML !== 'current-period-matrices') {
         throw new Error('stale agreement response must be discarded');
+      }
+      // Stale-response guard: a superseded incident drill-down response is
+      // discarded instead of rendering over the newer one.
+      globalThis.fetch = async url => {
+        if (String(url).includes('alert_type=security')) {
+          return {ok: true, json: async () => ({window: 'all', alert_type: 'security', total_matching: 99, next_cursor: null, items: [{id: 'stale-inc', alert_type: 'security', created_at: '2026-12-14T07:00:00Z', last_seen_at: '2026-12-14T07:00:00Z', summary: 's'}]})};
+        }
+        return {ok: true, json: async () => ({window: 'all', alert_type: 'exposure', total_matching: 1, next_cursor: null, items: [{id: 'fresh-inc', alert_type: 'exposure', created_at: '2026-12-14T06:00:00Z', last_seen_at: '2026-12-14T06:00:00Z', summary: 's'}]})};
+      };
+      const staleLoad = loadIncidents({alert_type: 'security', window: 'all'});
+      await loadIncidents({alert_type: 'exposure', window: 'all'});
+      await staleLoad;
+      if (elements.get('incident-list').innerHTML.includes('stale-inc')) {
+        throw new Error('stale incident response must be discarded');
+      }
+      if (!elements.get('incident-list').innerHTML.includes('fresh-inc')) {
+        throw new Error('the newest incident response must win');
       }
     })().catch(error => {console.error(error); process.exitCode = 1});
     """

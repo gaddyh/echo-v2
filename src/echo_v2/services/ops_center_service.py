@@ -42,6 +42,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from echo_v2.services.reporting.pricing_service import PricingService
 
 __all__ = [
+    "PERIOD_ALL",
     "PERIOD_SECONDS",
     "PERIOD_TODAY",
     "SUPPORTED_PERIODS",
@@ -65,13 +66,21 @@ DEFAULT_PERIOD = "24h"
 # one period selector with judge reporting. Rolling periods stay
 # second-based; nothing else about windowed sections changes.
 PERIOD_TODAY = "today"
-SUPPORTED_PERIODS = frozenset(PERIOD_SECONDS) | {PERIOD_TODAY}
+# "all" is the retained-data window: it aggregates everything still stored
+# (rows are deleted only by retention/cleanup), not a claim about deleted
+# history. Product-facing dashboards use it as "All time"; the Operations
+# Center page itself keeps its rolling-period selector unchanged.
+PERIOD_ALL = "all"
+SUPPORTED_PERIODS = frozenset(PERIOD_SECONDS) | {PERIOD_TODAY, PERIOD_ALL}
+_ALL_TIME_SINCE = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 def period_since(period: str, now: datetime) -> datetime:
     """Start of the reporting window for a snapshot period."""
     if period == PERIOD_TODAY:
         return datetime.combine(now.date(), time.min, tzinfo=timezone.utc)
+    if period == PERIOD_ALL:
+        return _ALL_TIME_SINCE
     return now - timedelta(
         seconds=PERIOD_SECONDS.get(period, PERIOD_SECONDS[DEFAULT_PERIOD])
     )
@@ -361,11 +370,13 @@ class OpsCenterService:
     ) -> dict[str, Any]:
         now = self._clock()
         since = period_since(period, now)
-        seconds = (
+        seconds: int | None = (
             int((now - since).total_seconds())
             if period == PERIOD_TODAY
             else PERIOD_SECONDS.get(period, PERIOD_SECONDS[DEFAULT_PERIOD])
         )
+        if period == PERIOD_ALL:
+            seconds = None
         sections: dict[str, Any] = {}
 
         async with self._session_factory() as session:

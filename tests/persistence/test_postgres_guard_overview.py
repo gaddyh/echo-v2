@@ -75,23 +75,26 @@ async def _insert_incident(
     notification_version: int = 1,
     assessment_ids: list[str] | None = None,
     evidence_ids: list[str] | None = None,
+    category: str | None = None,
 ) -> None:
     await _exec(
         session_factory,
         """
         INSERT INTO alerted_incidents (id, child_user_id, chat_id, alert_type,
-            summary, severity_summary, notified_severity_summary,
+            category, summary, severity_summary, notified_severity_summary,
             evidence_message_ids, assessment_ids, last_seen_at, closed_at,
             related_incident_id, notification_version, created_at, updated_at)
-        VALUES (:id, :child, :chat, :alert_type, 'summary', 'summary',
-                'summary', CAST(:evidence AS jsonb), CAST(:assessments AS jsonb),
-                :at, :closed, :related, :version, :at, :at)
+        VALUES (:id, :child, :chat, :alert_type, :category, 'summary',
+                'summary', 'summary', CAST(:evidence AS jsonb),
+                CAST(:assessments AS jsonb), :at, :closed, :related, :version,
+                :at, :at)
         """,
         {
             "id": incident_id,
             "child": child,
             "chat": "c@c.us",
             "alert_type": alert_type,
+            "category": category,
             "evidence": json.dumps(evidence_ids or []),
             "assessments": json.dumps(assessment_ids or []),
             "at": created_at,
@@ -479,6 +482,9 @@ async def test_feedback_cohort_and_incident_notification_latency(
     feedback = result["sections"]["feedback"]
     assert feedback["available"] is True
     assert feedback["ratings"] == {"helpful": 1}
+    assert feedback["helpful"] == 1 and feedback["not_helpful"] == 0
+    # Helpful share: 100% of the one submitted rating.
+    assert feedback["helpful_share"] == 1.0
     # Cohort: 2 feedback-enabled provider-accepted sends, 1 rated.
     assert feedback["feedback_eligible_sent"] == 2
     assert feedback["feedback_rated"] == 1
@@ -489,6 +495,163 @@ async def test_feedback_cohort_and_incident_notification_latency(
     assert latency["notified_incidents"] == 1
     assert latency["p50_s"] == pytest.approx(1800.0)
     assert latency["p95_s"] == pytest.approx(1800.0)
+
+
+async def test_category_table_counts_unique_incidents_and_reconciles(
+    session_factory, clean_db
+) -> None:
+    child = await _insert_user(session_factory, "+972500000105", "Tali")
+    conn = await _insert_connection(session_factory, child)
+    # Two positive assessments (SAME match) merged into ONE security
+    # bullying incident: the category table must count 1 record, not 2.
+    await _insert_incident(
+        session_factory,
+        incident_id="inc-bullying",
+        child=child,
+        alert_type="security",
+        created_at=NOW - timedelta(hours=2),
+        category="bullying",
+        assessment_ids=[
+            "11111111-1111-1111-1111-111111111111",
+            "22222222-2222-2222-2222-222222222222",
+        ],
+    )
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO guard_simple_assessments (id, child_user_id, connection_id,
+            chat_id, chat_type, timezone, window_start, window_end,
+            parent_should_know, child_role, summary, reason,
+            evidence_message_ids, input_message_ids, model, prompt_version,
+            analyzer_version, diagnostics, category, created_at)
+        VALUES ('11111111-1111-1111-1111-111111111111', :child, :conn,
+                'c@c.us', 'private', 'Asia/Jerusalem', :ws, :we, TRUE,
+                'target', 's', 'r', '["m1"]', '[]', 'gpt-5.6-luna', 'pv',
+                'av', '{}', 'bullying', :at),
+               ('22222222-2222-2222-2222-222222222222', :child, :conn,
+                'c@c.us', 'private', 'Asia/Jerusalem', :ws, :we, TRUE,
+                'target', 's', 'r', '["m2"]', '[]', 'gpt-5.6-luna', 'pv',
+                'av', '{}', 'bullying', :at)
+        """,
+        {
+            "child": child,
+            "conn": conn,
+            "ws": NOW - timedelta(hours=3),
+            "we": NOW - timedelta(hours=2),
+            "at": NOW - timedelta(hours=2),
+        },
+    )
+    # Other analyzer/category combinations across periods.
+    await _insert_incident(
+        session_factory,
+        incident_id="inc-exposure-bullying",
+        child=child,
+        alert_type="exposure",
+        created_at=NOW - timedelta(days=3),
+        category="bullying",
+    )
+    await _insert_incident(
+        session_factory,
+        incident_id="inc-newsletter-violence",
+        child=child,
+        alert_type="newsletter",
+        created_at=NOW - timedelta(days=4),
+        category="extreme_violence",
+    )
+    # Other (explicit analyzer judgment) vs Unclassified (historical null).
+    await _insert_incident(
+        session_factory,
+        incident_id="inc-security-other",
+        child=child,
+        alert_type="security",
+        created_at=NOW - timedelta(days=5),
+        category="other",
+    )
+    await _insert_incident(
+        session_factory,
+        incident_id="inc-historical-null",
+        child=child,
+        alert_type="security",
+        created_at=NOW - timedelta(days=40),
+        closed_at=NOW - timedelta(days=39),
+    )
+    await _insert_incident(
+        session_factory,
+        incident_id="inc-newsletter-null",
+        child=child,
+        alert_type="newsletter",
+        created_at=NOW - timedelta(days=6),
+    )
+
+    service = _service(session_factory)
+    result = await service.overview(period="all")
+
+    categories = result["sections"]["categories"]
+    assert categories["available"] is True
+    rows = {row["label"]: row for row in categories["rows"]}
+
+    # Unique incident records, never repeated-assessment inflation.
+    assert rows["Bullying"]["cells"]["security"]["count"] == 1
+    assert rows["Bullying"]["cells"]["exposure"]["count"] == 1
+    assert rows["Bullying"]["cells"]["newsletter"]["supported"] is False
+    assert rows["Bullying"]["cells"]["newsletter"]["count"] is None
+    # Grouped presentation: newsletter extreme_violence presents as Violence.
+    assert rows["Violence"]["cells"]["newsletter"]["count"] == 1
+    # Other and Unclassified stay distinct.
+    assert rows["Other"]["cells"]["security"]["count"] == 1
+    assert rows["Other"]["total"] == 1
+    assert rows["Unclassified"]["cells"]["security"]["count"] == 1
+    assert rows["Unclassified"]["cells"]["newsletter"]["count"] == 1
+    assert rows["Unclassified"]["total"] == 2
+    # Supported categories with zero incidents report 0, not N/A.
+    assert rows["Coercion"]["cells"]["security"]["count"] == 0
+    assert rows["Coercion"]["cells"]["security"]["supported"] is True
+    # Column totals reconcile with the incident population.
+    assert categories["totals"] == {
+        "security": 3,
+        "exposure": 1,
+        "newsletter": 2,
+        "total": 6,
+    }
+    for row in categories["rows"]:
+        assert row["total"] == sum(cell["count"] or 0 for cell in row["cells"].values())
+
+    # Rolling period: only the last-7-days incidents remain.
+    rolling = await service.overview(period="7d")
+    rolling_rows = {
+        row["label"]: row for row in rolling["sections"]["categories"]["rows"]
+    }
+    assert rolling_rows["Bullying"]["cells"]["security"]["count"] == 1
+    assert rolling_rows["Bullying"]["cells"]["exposure"]["count"] == 1
+    assert rolling_rows["Violence"]["cells"]["newsletter"]["count"] == 1
+    assert rolling_rows["Other"]["cells"]["security"]["count"] == 1
+    assert rolling_rows["Unclassified"]["cells"]["security"]["count"] == 0
+    assert rolling_rows["Unclassified"]["cells"]["newsletter"]["count"] == 1
+    assert rolling["sections"]["categories"]["totals"] == {
+        "security": 2,
+        "exposure": 1,
+        "newsletter": 2,
+        "total": 5,
+    }
+
+    # Drill-down: analyzer + original category + period preserved.
+    bullying = await service.list_incidents(
+        alert_type="security", category="bullying", window="all"
+    )
+    assert [item["id"] for item in bullying["items"]] == ["inc-bullying"]
+    assert bullying["items"][0]["category"] == "bullying"
+    # Drill-down: the Violence group expands to the newsletter category.
+    violence = await service.list_incidents(category_group="violence", window="all")
+    assert [item["id"] for item in violence["items"]] == ["inc-newsletter-violence"]
+    # Drill-down: Unclassified filters historical null categories.
+    unclassified = await service.list_incidents(category="unclassified", window="all")
+    assert sorted(item["id"] for item in unclassified["items"]) == [
+        "inc-historical-null",
+        "inc-newsletter-null",
+    ]
+    # Drill-down: rolling window excludes the 40-day-old unclassified record.
+    unclassified_7d = await service.list_incidents(category="unclassified", window="7d")
+    assert [item["id"] for item in unclassified_7d["items"]] == ["inc-newsletter-null"]
 
 
 async def test_incident_drilldown_paginates_beyond_one_page(

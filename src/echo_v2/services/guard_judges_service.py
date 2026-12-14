@@ -16,7 +16,9 @@ from echo_v2.persistence.orm import (
     GuardJudgeReviewEventRow,
 )
 
-GUARD_JUDGE_PERIODS = {"today", "24h", "7d", "30d"}
+# "all" aggregates every retained evaluation snapshot; the per-guard
+# snapshot_retention_days still caps how far back any matrix can reach.
+GUARD_JUDGE_PERIODS = {"today", "24h", "7d", "30d", "all"}
 _MATRIX_DECISIONS = ("true", "false")
 _EXCLUSION_DECISION_ORDER = ("true", "false", "null")
 _BINARY_ANALYZER_VERSION = "2026-12-10.1"
@@ -855,6 +857,9 @@ class GuardJudgesService:
     def _since(period: str, now: datetime) -> datetime:
         if period == "today":
             return datetime.combine(now.date(), time.min, tzinfo=timezone.utc)
+        if period == "all":
+            # Retained-data window; the caller caps it by retention anyway.
+            return datetime(1970, 1, 1, tzinfo=timezone.utc)
         return now - timedelta(
             hours=24 if period == "24h" else 24 * (7 if period == "7d" else 30)
         )
