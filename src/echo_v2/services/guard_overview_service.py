@@ -71,7 +71,8 @@ _logger = logging.getLogger("echo_v2.services.guard_overview_service")
 # Same period vocabulary and boundary semantics as the Guard judge services
 # and the Ops Center snapshot ("today" = UTC calendar day, the rest rolling
 # windows, "all" = retained data). The page selector offers 24h/7d/30d/all
-# with all-time as the default; "today" stays accepted for compatibility.
+# with last-24-hours as the default ("today" stays accepted for
+# compatibility; an API call without an explicit period keeps "all").
 GUARD_OVERVIEW_PERIODS = ("today", "24h", "7d", "30d", "all")
 DEFAULT_PERIOD = "all"
 

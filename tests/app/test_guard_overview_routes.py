@@ -274,6 +274,16 @@ async def test_guard_overview_page_serves_product_dashboard() -> None:
         assert forbidden not in lowered
 
 
+def test_guard_overview_page_defaults_to_last_24_hours() -> None:
+    # The reporting-period selector defaults to the last 24 hours; all
+    # period options stay available and all-time is no longer preselected.
+    selector = GUARD_OVERVIEW_PAGE.split("<select", 1)[1].split("</select>", 1)[0]
+    assert '<option value="24h" selected>Last 24 hours</option>' in selector
+    assert 'value="all" selected' not in selector
+    for option in ('value="7d"', 'value="30d"', 'value="all"'):
+        assert option in selector
+
+
 async def test_guard_overview_requires_admin_and_returns_snapshot() -> None:
     sessions = InMemoryWaitingListSessionRepository()
     tokens = WaitingListTokenService(sessions)
@@ -316,7 +326,8 @@ async def test_guard_overview_requires_admin_and_returns_snapshot() -> None:
         ]
         == 0
     )
-    # All time is the default reporting period of the product dashboard.
+    # All time stays an accepted reporting period (the API default when no
+    # period is passed); the page selector itself now defaults to 24h.
     assert all_time.status_code == 200
     assert all_time.json()["period"] == "all"
     assert overview.overview_calls == [{"period": "today"}, {"period": "all"}]
@@ -515,6 +526,119 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
     if (!cat.includes('Unclassified')) {
       throw new Error('Unclassified must be a distinct row');
     }
+    // Dynamic category sorting: default Security descending with Exposure,
+    // Newsletter then name tie-breakers; Unclassified stays pinned right
+    // above the Total row regardless of the active sort.
+    const sortedRows = {available: true, rows: [
+      {key: 'bullying', label: 'Bullying', total: 6, cells: {
+        security: {supported: true, category: 'bullying', count: 1},
+        exposure: {supported: true, category: 'bullying', count: 5},
+        newsletter: {supported: false, category: null, count: null}}},
+      {key: 'coercion', label: 'Coercion', total: 5, cells: {
+        security: {supported: true, category: 'coercion', count: 3},
+        exposure: {supported: true, category: 'coercion', count: 2},
+        newsletter: {supported: false, category: null, count: null}}},
+      {key: 'violence', label: 'Violence', total: 4, cells: {
+        security: {supported: true, category: 'violence', count: 3},
+        exposure: {supported: true, category: 'violence', count: 0},
+        newsletter: {supported: true, category: 'extreme_violence', count: 1}}},
+      {key: 'scam', label: 'Scams', total: 4, cells: {
+        security: {supported: false, category: null, count: null},
+        exposure: {supported: false, category: null, count: null},
+        newsletter: {supported: true, category: 'scam', count: 4}}},
+      {key: 'self_harm', label: 'Self-harm content', total: 2, cells: {
+        security: {supported: false, category: null, count: null},
+        exposure: {supported: false, category: null, count: null},
+        newsletter: {supported: true, category: 'self_harm', count: 2}}},
+      {key: 'unclassified', label: 'Unclassified', total: 27, cells: {
+        security: {supported: true, category: 'unclassified', count: 9},
+        exposure: {supported: true, category: 'unclassified', count: 9},
+        newsletter: {supported: true, category: 'unclassified', count: 9}}},
+    ], totals: {security: 16, exposure: 16, newsletter: 16, total: 48}};
+    const orderOf = (html, labels) => {
+      const positions = labels.map(l => html.indexOf('>' + l + '<'));
+      if (positions.some(p => p < 0)) {
+        throw new Error('missing category row: ' + labels.join(' < '));
+      }
+      for (let i = 1; i < positions.length; i += 1) {
+        if (positions[i - 1] >= positions[i]) {
+          throw new Error('category row order mismatch: expected ' + labels.join(' < '));
+        }
+      }
+    };
+    const clickSort = column => listeners.click(
+      {target: {closest: selector => selector === '[data-category-sort]' ? {dataset: {categorySort: column}} : null}}
+    );
+    renderCategories(sortedRows);
+    let sorted = elements.get('category-table').innerHTML;
+    orderOf(sorted, ['Coercion', 'Violence', 'Bullying', 'Scams', 'Self-harm content', 'Unclassified']);
+    if (sorted.indexOf('>Unclassified<') >= sorted.indexOf('<b>Total</b>')) {
+      throw new Error('Unclassified must stay pinned immediately before the Total row');
+    }
+    if (!sorted.includes('data-category-sort="security" title="Sort by Security" aria-sort="descending"')) {
+      throw new Error('the default sort must be Security descending with a visible indicator');
+    }
+    if (!sorted.includes('Security<span class="sort-ind" aria-hidden="true">▾') ||
+        !sorted.includes('Exposure<span class="sort-ind off"')) {
+      throw new Error('only the active sort column may show the direction indicator');
+    }
+    if (!sorted.includes('>27<') || !sorted.includes('>48<') || !sorted.includes('data-category-group="bullying"')) {
+      throw new Error('sorting must not change counts, totals or drill-down attributes');
+    }
+    state.overviewSnapshot = {sections: {categories: sortedRows}};
+    clickSort('exposure');
+    sorted = elements.get('category-table').innerHTML;
+    orderOf(sorted, ['Bullying', 'Coercion', 'Violence', 'Scams', 'Self-harm content', 'Unclassified']);
+    if (!sorted.includes('data-category-sort="exposure" title="Sort by Exposure" aria-sort="descending"')) {
+      throw new Error('clicking a new header must switch to that column, descending');
+    }
+    clickSort('exposure');
+    sorted = elements.get('category-table').innerHTML;
+    orderOf(sorted, ['Scams', 'Self-harm content', 'Violence', 'Coercion', 'Bullying', 'Unclassified']);
+    if (!sorted.includes('data-category-sort="exposure" title="Sort by Exposure" aria-sort="ascending"') ||
+        !sorted.includes('Exposure<span class="sort-ind" aria-hidden="true">▴')) {
+      throw new Error('clicking the same header again must toggle to ascending');
+    }
+    clickSort('newsletter');
+    sorted = elements.get('category-table').innerHTML;
+    orderOf(sorted, ['Scams', 'Self-harm content', 'Violence', 'Coercion', 'Bullying', 'Unclassified']);
+    clickSort('total');
+    sorted = elements.get('category-table').innerHTML;
+    orderOf(sorted, ['Bullying', 'Coercion', 'Violence', 'Scams', 'Self-harm content', 'Unclassified']);
+    if (sorted.indexOf('>Unclassified<') >= sorted.indexOf('<b>Total</b>')) {
+      throw new Error('Unclassified must stay pinned before the Total row for any sort');
+    }
+    // Refresh / period change: row order recalculates from the new data
+    // while preserving the selected sort (total, descending).
+    const refreshedRows = {available: true, rows: [
+      {key: 'gambling', label: 'Gambling', total: 3, cells: {
+        security: {supported: false, category: null, count: null},
+        exposure: {supported: false, category: null, count: null},
+        newsletter: {supported: true, category: 'gambling', count: 3}}},
+      {key: 'bullying', label: 'Bullying', total: 1, cells: {
+        security: {supported: true, category: 'bullying', count: 1},
+        exposure: {supported: true, category: 'bullying', count: 0},
+        newsletter: {supported: false, category: null, count: null}}},
+      {key: 'unclassified', label: 'Unclassified', total: 0, cells: {
+        security: {supported: true, category: 'unclassified', count: 0},
+        exposure: {supported: true, category: 'unclassified', count: 0},
+        newsletter: {supported: true, category: 'unclassified', count: 0}}},
+    ], totals: {security: 1, exposure: 0, newsletter: 3, total: 4}};
+    state.overviewSnapshot = {sections: {categories: refreshedRows}};
+    renderCategories(refreshedRows);
+    let refreshed = elements.get('category-table').innerHTML;
+    orderOf(refreshed, ['Gambling', 'Bullying', 'Unclassified']);
+    if (!refreshed.includes('data-category-sort="total" title="Sort by Total" aria-sort="descending"')) {
+      throw new Error('a refresh must preserve the selected sort preference');
+    }
+    document.getElementById('judge-period').value = '30d';
+    renderCategories(refreshedRows);
+    refreshed = elements.get('category-table').innerHTML;
+    orderOf(refreshed, ['Gambling', 'Bullying', 'Unclassified']);
+    if (!refreshed.includes('data-window="30d"')) {
+      throw new Error('a period change must re-render drill-downs for the new period');
+    }
+    document.getElementById('judge-period').value = 'all';
     renderHero(
       {sections: {incidents: {available: true, totals: {period: 4}}}},
       {sections: {notifications: {available: true, summary: {sent: 7}}, overview: {available: true, monitored_users: 9, connected_users: 8}}}
