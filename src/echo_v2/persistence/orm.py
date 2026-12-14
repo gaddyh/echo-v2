@@ -1439,6 +1439,11 @@ class GuardJudgeReviewEventRow(Base):
     # Explicit human ground truth on human_review events (required for
     # both_incorrect; authoritative over verdict-derived labels). Only
     # human_review events may carry it, as an object with a decision key.
+    # representative_review events carry the OPTIONAL auxiliary labels
+    # collected during the blind representative review (Security category
+    # + child_role, Exposure/Newsletter category) as an object WITHOUT a
+    # decision key — the binary decision stays in human_verdict, so the
+    # estimator (strictly binary) never reads the auxiliary payload.
     ground_truth: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
@@ -1456,9 +1461,13 @@ class GuardJudgeReviewEventRow(Base):
             name="guard_judge_review_events_payload_check",
         ),
         CheckConstraint(
-            "(event_type <> 'human_review' AND ground_truth IS NULL) OR "
+            "(event_type NOT IN ('human_review', 'representative_review') "
+            "AND ground_truth IS NULL) OR "
             "(event_type = 'human_review' AND (ground_truth IS NULL OR "
-            "(jsonb_typeof(ground_truth) = 'object' AND ground_truth ? 'decision')))",
+            "(jsonb_typeof(ground_truth) = 'object' AND ground_truth ? 'decision'))) OR "
+            "(event_type = 'representative_review' AND (ground_truth IS NULL OR "
+            "(jsonb_typeof(ground_truth) = 'object' "
+            "AND NOT (ground_truth ? 'decision'))))",
             name="guard_judge_review_events_ground_truth_check",
         ),
         Index(

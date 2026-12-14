@@ -29,6 +29,7 @@ from echo_v2.services.guard_overview_service import (
     GUARD_OVERVIEW_PERIODS,
     GuardOverviewService,
 )
+from echo_v2.services.guard_quality_estimation import GuardQualityEstimationService
 from echo_v2.services.guard_regression_candidates import (
     GuardRegressionCandidatesService,
 )
@@ -52,7 +53,10 @@ class GuardGroundTruthRequest(BaseModel):
 
     Required for ``both_incorrect``; for the other verdicts an
     authoritative correction recorded as a new review event (the only
-    correction path — approvals never carry ground truth).
+    correction path — approvals never carry ground truth). The auxiliary
+    labels follow the analyzer contracts: the harm ``category`` (all
+    three guard types, positive decisions only) and the Security-only
+    ``child_role``.
     """
 
     decision: bool
@@ -84,7 +88,18 @@ class GuardRegressionCandidateDecisionRequest(BaseModel):
 
 
 class GuardReviewSampleLabelRequest(BaseModel):
+    """A blind representative review label.
+
+    The binary ``label`` is the only estimation input (PPI stays strictly
+    binary). The OPTIONAL auxiliary labels — Security ``category`` +
+    ``child_role``, Exposure/Newsletter ``category`` — are explicitly
+    human-validated supplementary labels captured before the reveal; they
+    feed regression candidates only, never the quality estimates.
+    """
+
     label: Literal["true", "false", "insufficient_information"]
+    category: str | None = None
+    child_role: str | None = None
 
 
 def _headers() -> dict[str, str]:
@@ -111,6 +126,7 @@ def build_guard_operations_router(
     guard_review_sampling: GuardReviewSamplingService | None = None,
     guard_overview_service: GuardOverviewService | None = None,
     guard_regression_candidates: GuardRegressionCandidatesService | None = None,
+    guard_quality_estimation: GuardQualityEstimationService | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -409,6 +425,7 @@ def build_guard_operations_router(
         wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
         guard_type: str | None = Query(default=None),
         status: str | None = Query(default=None),
+        source: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=100),
         before_reviewed_at: datetime | None = None,
         before_evaluation_id: UUID | None = None,
@@ -431,12 +448,15 @@ def build_guard_operations_router(
             "unavailable",
         ):
             raise HTTPException(status_code=422, detail="invalid candidate status")
+        if source not in (None, "investigation", "representative"):
+            raise HTTPException(status_code=422, detail="invalid candidate source")
         if (before_reviewed_at is None) != (before_evaluation_id is None):
             raise HTTPException(status_code=422, detail="invalid candidate cursor")
         try:
             result = await guard_regression_candidates.list_candidates(
                 guard_type=guard_type,
                 status=status,
+                source=source,
                 limit=limit,
                 before_reviewed_at=before_reviewed_at,
                 before_evaluation_id=(
@@ -559,16 +579,79 @@ def build_guard_operations_router(
         reviewer_user_id = await _require_admin(wls)
         if guard_review_sampling is None:
             raise HTTPException(status_code=503, detail="review sampling unavailable")
+        candidate = None
         try:
-            result = await guard_review_sampling.record_label(
-                sample_id=str(sample_id),
-                reviewer_user_id=reviewer_user_id,
-                label=body.label,
-            )
+            # ONE transaction: the label, its append-only event, the
+            # projection update AND the regression-candidate reconciliation
+            # (including the durable invalidation of any approval the new
+            # label supersedes) commit atomically — a crash or concurrent
+            # request can never leave a recorded label with an un-marked
+            # superseded approval.
+            async with guard_review_sampling.session_factory() as session:
+                result = await guard_review_sampling.record_label(
+                    sample_id=str(sample_id),
+                    reviewer_user_id=reviewer_user_id,
+                    label=body.label,
+                    category=body.category,
+                    child_role=body.child_role,
+                    session=session,
+                )
+                evaluation_id = (result or {}).get("evaluation_id")
+                if (
+                    guard_regression_candidates is not None
+                    and evaluation_id
+                    and result is not None
+                    and result.get("status") != "expired"
+                ):
+                    candidate = await guard_regression_candidates.process_submission(
+                        evaluation_id, session=session
+                    )
+                await session.commit()
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if result is None:
             raise HTTPException(status_code=404, detail="sample unavailable for review")
+        # Estimates are computed on read — the caller refreshes them from
+        # the quality-estimates endpoint.
+        return JSONResponse(
+            content=jsonable_encoder({**result, "candidate": candidate}),
+            headers=_headers(),
+        )
+
+    @router.get("/api/debug/guard/admin/quality-estimates")
+    async def admin_quality_estimates(
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+        period: str = Query(default=GUARD_OVERVIEW_DEFAULT_PERIOD),
+        guard_type: str | None = Query(default=None),
+        analyzer_prompt_version: str | None = Query(default=None, max_length=80),
+        judge_prompt_version: str | None = Query(default=None, max_length=80),
+    ) -> JSONResponse:
+        """Stratified (PPI-equivalent) production quality estimates.
+
+        Read-only, computed on read from the representative sampling frame
+        and labels. Population: eligible binary analyzer–judge pairs
+        (latest judgment per assessment, then eligibility) created in the
+        window — the coverage funnel reports the populations above it and
+        the estimator never claims them.
+        """
+        await _require_admin(wls)
+        if guard_quality_estimation is None:
+            raise HTTPException(
+                status_code=503, detail="quality estimation unavailable"
+            )
+        if period not in GUARD_OVERVIEW_PERIODS:
+            raise HTTPException(status_code=422, detail="invalid period")
+        if guard_type not in (None, "security", "exposure", "newsletter"):
+            raise HTTPException(status_code=422, detail="invalid guard type")
+        try:
+            result = await guard_quality_estimation.estimates(
+                period=period,
+                guard_type=guard_type,
+                analyzer_prompt_version=analyzer_prompt_version or None,
+                judge_prompt_version=judge_prompt_version or None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return JSONResponse(content=jsonable_encoder(result), headers=_headers())
 
     @router.get("/api/debug/guard/admin/ai-executions")

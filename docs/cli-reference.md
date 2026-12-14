@@ -224,33 +224,29 @@ overwrites `human_reviewed`; skips `real_pseudonymized` unless
 
 ```bash
 .venv/bin/python scripts/export_guard_feedback_candidates.py [--queue-id <id>] [--output <path>] [--limit N]
-.venv/bin/python scripts/export_guard_feedback_candidates.py --representative [--output <path>]
-.venv/bin/python scripts/export_guard_feedback_candidates.py --investigation [--output <path>]
+.venv/bin/python scripts/export_guard_feedback_candidates.py --candidates [--output <path>]
 ```
 Exports completed parent-feedback annotations as canonical-schema
 candidate proposals. Dry-run default (prints); `--output` writes a
 local file. RO remote. Env: `LANGSMITH_API_KEY`,
 `GUARD_PARENT_FEEDBACK_ANNOTATION_QUEUE_ID`.
 
-`--representative` exports stratified representative review samples
-directly from PostgreSQL (`DATABASE_URL`; labels from
-`guard_review_samples`, conversations from `guard_judge_evaluations`
-byte-exact snapshots) — no LangSmith queue involved; label corrections
-are picked up automatically on re-export. Prints reviewed samples that
-are no longer exportable because their conversation expired under
-`GUARD_JUDGE_RETENTION_DAYS` (retention is never extended).
-
-`--investigation` exports APPROVED investigation regression candidates
-(human validations from the judge-evaluation investigation panels)
-directly from PostgreSQL (`DATABASE_URL`; approvals from
-`guard_regression_candidate_decisions`, keyed by conversation fingerprint
-and guard type). Approvals are strictly re-verified against the latest
-review event while the evaluation lives — superseded or conflicting
-approvals are excluded and reported, never silently exported;
-approved-then-expired candidates export from the stored approval-time
-case snapshot (explicitly reported). Same-fingerprint approvals for
-different guard types merge into one canonical multi-expectation case.
-Read-only; candidates never enter representative sampling or PPI.
+`--candidates` exports APPROVED regression candidates from BOTH
+feedback sources (investigation human validations and representative
+review labels) directly from PostgreSQL (`DATABASE_URL`; approvals from
+`guard_regression_candidate_decisions`, keyed by conversation
+fingerprint and guard type) — there is no unapproved export path.
+Approvals are strictly re-verified while their label source lives (the
+latest `human_review` event for investigation approvals, the current
+`guard_review_samples` label for representative approvals —
+representative labels survive evaluation retention, so post-expiry
+corrections still supersede) — superseded or conflicting approvals are
+excluded and reported, never silently exported; approved-then-expired
+candidates export from the stored approval-time case snapshot
+(explicitly reported). Same-fingerprint approvals for different guard
+types merge into one canonical multi-expectation case. Read-only;
+candidates never enter representative sampling or quality estimation,
+and approving/rejecting a candidate never affects the estimator.
 
 ```bash
 .venv/bin/python scripts/remove_guard_feedback_review_run.py --run-id <id> [--queue-id <id>]

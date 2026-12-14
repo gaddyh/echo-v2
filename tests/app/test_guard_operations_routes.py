@@ -245,7 +245,7 @@ class FakeRegressionCandidatesService:
             "disposition": None,
         }
 
-    async def process_submission(self, evaluation_id: str):
+    async def process_submission(self, evaluation_id: str, *, session=None):
         self.calls.append(
             {"method": "process_submission", "evaluation_id": evaluation_id}
         )
@@ -351,6 +351,7 @@ def _client(
     review_sampling: object | None = None,
     overview: object | None = None,
     candidates: object | None = None,
+    estimation: object | None = None,
 ) -> AsyncClient:
     app = FastAPI()
     app.include_router(
@@ -365,9 +366,31 @@ def _client(
             guard_review_sampling=review_sampling,  # type: ignore[arg-type]
             guard_overview_service=overview,  # type: ignore[arg-type]
             guard_regression_candidates=candidates,  # type: ignore[arg-type]
+            guard_quality_estimation=estimation,  # type: ignore[arg-type]
         )
     )
     return AsyncClient(transport=ASGITransport(app=app), base_url="https://test")
+
+
+class _FakeSession:
+    async def __aenter__(self):  # type: ignore[no-untyped-def]
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+    async def commit(self) -> None:
+        return None
+
+    async def rollback(self) -> None:
+        return None
+
+
+class _FakeSessionFactory:
+    """Minimal async session factory for route-level fakes."""
+
+    def __call__(self) -> _FakeSession:
+        return _FakeSession()
 
 
 class FakeReviewSamplingService:
@@ -377,6 +400,10 @@ class FakeReviewSamplingService:
         self.queue_calls: list[dict[str, object]] = []
         self.detail_calls: list[dict[str, object]] = []
         self.label_calls: list[dict[str, object]] = []
+        # A minimal async context-manager session factory so the route's
+        # atomic label+reconciliation transaction can run against the
+        # fakes (no real database).
+        self.session_factory = _FakeSessionFactory()
         self.queue_payload = {
             "items": [
                 {
@@ -437,10 +464,147 @@ class FakeReviewSamplingService:
         return self.reveal_payload
 
 
+class FakeQualityEstimationService:
+    """Static quality-estimation service for route-level tests."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+        self.payload: dict[str, object] = {
+            "period": "24h",
+            "since": "2026-12-13T12:00:00+00:00",
+            "population_since": "2026-12-12T03:27:59+00:00",
+            "guard_type": None,
+            "guards": [
+                {
+                    "guard_type": "security",
+                    "coverage": {"eligible_pairs": 5, "state": "unavailable"},
+                    "estimate": {"state": "unavailable", "analyzer": {}, "judge": {}},
+                }
+            ],
+        }
+
+    async def estimates(self, **kwargs):
+        self.calls.append(kwargs)
+        return {**self.payload, "period": kwargs.get("period", "24h")}
+
+
+async def test_quality_estimates_route_auth_and_validation() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    session_id, _ = await tokens.issue(user_id="admin")
+    estimation = FakeQualityEstimationService()
+    service = FakeOperationsService()
+    async with _client(
+        service,
+        tokens,
+        admin_user_ids={"admin"},
+        ops_snapshot=FakeOpsSnapshot(),
+        estimation=estimation,
+    ) as client:
+        unauthorized = await client.get("/api/debug/guard/admin/quality-estimates")
+        ok = await client.get(
+            "/api/debug/guard/admin/quality-estimates",
+            cookies={"wls": session_id},
+        )
+        bad_period = await client.get(
+            "/api/debug/guard/admin/quality-estimates?period=bogus",
+            cookies={"wls": session_id},
+        )
+        bad_guard = await client.get(
+            "/api/debug/guard/admin/quality-estimates?guard_type=bogus",
+            cookies={"wls": session_id},
+        )
+        filtered = await client.get(
+            "/api/debug/guard/admin/quality-estimates?period=7d"
+            "&guard_type=security&analyzer_prompt_version=baseline-b-v7-binary"
+            "&judge_prompt_version=guard-security-judge-v5",
+            cookies={"wls": session_id},
+        )
+
+    assert unauthorized.status_code == 401
+    assert ok.status_code == 200
+    assert ok.json()["guards"][0]["guard_type"] == "security"
+    assert bad_period.status_code == 422
+    assert bad_guard.status_code == 422
+    assert filtered.status_code == 200
+    # The default period is the Guard Overview default (all time).
+    assert estimation.calls[0]["period"] == "all"
+    assert estimation.calls[-1]["period"] == "7d"
+    assert estimation.calls[-1]["guard_type"] == "security"
+    assert estimation.calls[-1]["analyzer_prompt_version"] == "baseline-b-v7-binary"
+    assert estimation.calls[-1]["judge_prompt_version"] == "guard-security-judge-v5"
+
+
+async def test_review_label_returns_candidate_outcome() -> None:
+    """A representative label submission returns the synchronous
+    regression-candidate outcome (immediate-recalculation contract)."""
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    session_id, _ = await tokens.issue(user_id="admin")
+    sampling = FakeReviewSamplingService()
+    sampling.reveal_payload = {
+        **sampling.reveal_payload,
+        "evaluation_id": "00000000-0000-0000-0000-000000000001",
+    }
+    candidates = FakeRegressionCandidatesService()
+    service = FakeOperationsService()
+    async with _client(
+        service,
+        tokens,
+        admin_user_ids={"admin"},
+        ops_snapshot=FakeOpsSnapshot(),
+        review_sampling=sampling,
+        candidates=candidates,
+    ) as client:
+        response = await client.post(
+            "/api/debug/guard/admin/review-samples/11111111-1111-1111-1111-111111111111/label",
+            json={"label": "true"},
+            cookies={"wls": session_id},
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "reviewed"
+    assert body["candidate"]["status"] == "awaiting_approval"
+    assert body["candidate"]["human_ground_truth"]["decision"] is True
+    assert any(
+        call.get("method") == "process_submission"
+        and call.get("evaluation_id") == "00000000-0000-0000-0000-000000000001"
+        for call in candidates.calls
+    )
+
+
+async def test_regression_candidates_source_filter_passthrough() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    session_id, _ = await tokens.issue(user_id="admin")
+    candidates = FakeRegressionCandidatesService()
+    service = FakeOperationsService()
+    async with _client(
+        service,
+        tokens,
+        admin_user_ids={"admin"},
+        ops_snapshot=FakeOpsSnapshot(),
+        candidates=candidates,
+    ) as client:
+        ok = await client.get(
+            "/api/debug/guard/admin/regression-candidates?source=representative",
+            cookies={"wls": session_id},
+        )
+        bad = await client.get(
+            "/api/debug/guard/admin/regression-candidates?source=bogus",
+            cookies={"wls": session_id},
+        )
+
+    assert ok.status_code == 200
+    assert bad.status_code == 422
+    assert candidates.calls[-1]["source"] == "representative"
+
+
 async def test_operations_route_requires_session_and_serializes_activity() -> None:
     sessions = InMemoryWaitingListSessionRepository()
     tokens = WaitingListTokenService(sessions)
-    session_id, _ = await tokens.issue(user_id="guardian")
+    session_id, _ = await tokens.issue(user_id="admin")
     service = FakeOperationsService()
     async with _client(service, tokens) as client:
         unauthorized = await client.get("/api/debug/guard/operations")
@@ -615,7 +779,7 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
         !sampleStats.includes('Selected · total')) {
       throw new Error('representative review queue or stats did not render');
     }
-    renderReviewSampleDetail({sample_id: 'sample-1', guard_type: 'security', status: 'selected', evaluation_created_at: '2026-12-10T00:00:00+00:00', serialized_input: JSON.stringify({chat: {type: 'private'}, messages: [{id: 'm1', sender: 'Parent', text: 'Please call me'}]})});
+    guardReviewRenderDetail({sample_id: 'sample-1', guard_type: 'security', status: 'selected', evaluation_created_at: '2026-12-10T00:00:00+00:00', serialized_input: JSON.stringify({chat: {type: 'private'}, messages: [{id: 'm1', sender: 'Parent', text: 'Please call me'}]})}, $('review-sample-detail-body'), null);
     const blind = elements.get('review-sample-detail-body').innerHTML;
     if (!blind.includes('Blind representative review') ||
         !blind.includes('data-review-label="true"') ||
@@ -623,7 +787,23 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
         blind.includes('Analyzer decision')) {
       throw new Error('blind representative review did not render the conversation with label controls only');
     }
-    renderReviewSampleDetail({sample_id: 'sample-2', guard_type: 'exposure', status: 'reviewed', evaluation_created_at: '2026-12-09T00:00:00+00:00', analyzer_decision: 'true', judge_decision: 'false', analyzer_model: 'a', judge_model: 'j', inclusion_probability: 1, sampling_policy_version: 'stratified-v1:ff=1.0', human_label: 'true', reviewed_at: '2026-12-10T01:00:00+00:00', label_history: [{human_label: 'true', reviewer_user_id: 'admin', reviewed_at: '2026-12-10T01:00:00+00:00'}], evaluation_id: 'evaluation-2', serialized_input: '{}'});
+    // Optional auxiliary labels are offered BEFORE the reveal, scoped to
+    // the guard type's contract (Security: category + child role).
+    if (!blind.includes('Optional auxiliary labels') ||
+        !blind.includes('data-review-aux-category') ||
+        !blind.includes('data-review-aux-child-role') ||
+        !blind.includes('regression candidates only')) {
+      throw new Error('blind review must offer the optional auxiliary labels before the reveal');
+    }
+    if (!blind.includes('<option value="bullying"') || !blind.includes('<option value="target"')) {
+      throw new Error('auxiliary selects must carry the Security category and child-role options');
+    }
+    guardReviewRenderDetail({sample_id: 'sample-1b', guard_type: 'newsletter', status: 'selected', evaluation_created_at: '2026-12-10T00:00:00+00:00', serialized_input: '{}'}, $('review-sample-detail-body'), null);
+    const newsletterBlind = elements.get('review-sample-detail-body').innerHTML;
+    if (newsletterBlind.includes('data-review-aux-child-role') || !newsletterBlind.includes('data-review-aux-category')) {
+      throw new Error('newsletter auxiliary labels are category-only');
+    }
+    guardReviewRenderDetail({sample_id: 'sample-2', guard_type: 'exposure', status: 'reviewed', evaluation_created_at: '2026-12-09T00:00:00+00:00', analyzer_decision: 'true', judge_decision: 'false', analyzer_model: 'a', judge_model: 'j', inclusion_probability: 1, sampling_policy_version: 'stratified-v1:ff=1.0', human_label: 'true', reviewed_at: '2026-12-10T01:00:00+00:00', auxiliary_labels: {category: 'bullying'}, label_history: [{human_label: 'true', reviewer_user_id: 'admin', reviewed_at: '2026-12-10T01:00:00+00:00', auxiliary_labels: {category: 'bullying'}}], evaluation_id: 'evaluation-2', serialized_input: '{}'}, $('review-sample-detail-body'), null);
     const reveal = elements.get('review-sample-detail-body').innerHTML;
     if (!reveal.includes('Representative review · labeled') ||
         !reveal.includes('Analyzer decision') ||
@@ -632,7 +812,10 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
         !reveal.includes('PostgreSQL remains authoritative for corrected labels')) {
       throw new Error('revealed representative review did not render decisions, policy, or history');
     }
-    renderReviewSampleDetail({sample_id: 'sample-3', status: 'expired'});
+    if (!reveal.includes('Auxiliary labels') || !reveal.includes('category bullying')) {
+      throw new Error('the current auxiliary labels must render after the reveal');
+    }
+    guardReviewRenderDetail({sample_id: 'sample-3', status: 'expired'}, $('review-sample-detail-body'), null);
     const expired = elements.get('review-sample-detail-body').innerHTML;
     if (!expired.includes('expired') || !expired.includes('not a reversal')) {
       throw new Error('expired representative review did not explain that expiration is a review outcome');
@@ -1841,3 +2024,29 @@ async def test_operations_route_forwards_analyzer_filter() -> None:
 
     assert response.status_code == 200
     assert service.calls[0]["analyzer"] == "security"
+
+
+async def test_review_label_passes_auxiliary_labels() -> None:
+    """The blind-label route forwards the optional auxiliary labels to the
+    sampling service (validated there against the analyzer contracts)."""
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    session_id, _ = await tokens.issue(user_id="admin")
+    sampling = FakeReviewSamplingService()
+    service = FakeOperationsService()
+    async with _client(
+        service,
+        tokens,
+        admin_user_ids={"admin"},
+        ops_snapshot=FakeOpsSnapshot(),
+        review_sampling=sampling,
+    ) as client:
+        response = await client.post(
+            "/api/debug/guard/admin/review-samples/11111111-1111-1111-1111-111111111111/label",
+            json={"label": "true", "category": "bullying", "child_role": "target"},
+            cookies={"wls": session_id},
+        )
+
+    assert response.status_code == 200
+    assert sampling.label_calls[-1]["category"] == "bullying"
+    assert sampling.label_calls[-1]["child_role"] == "target"

@@ -15,7 +15,7 @@ parent alerts, consent), Waiting-for-me analysis, morning digests, and
 a waiting-list mini web app. Python 3.13 / FastAPI / PostgreSQL
 (Alembic) / OpenAI-Gemini-Modal providers, deployed on Render.
 Migrations: `src/echo_v2/persistence/alembic/versions/` (head
-`0079_guard_message_processed`; revision IDs ≠ filenames in places).
+`0083_representative_auxiliary`; revision IDs ≠ filenames in places).
 
 ## Source-of-truth hierarchy
 
@@ -70,9 +70,13 @@ Migrations: `src/echo_v2/persistence/alembic/versions/` (head
   (`docs/operations/ai-costs.md`).
 - Production is read-only by default and mutations require explicit
   approval (below).
-- Distinguish implemented from planned functionality. Planned (NOT
-  implemented): PPI (Prediction-Powered Inference) pipeline
-  (`docs/engineering-procedures.md` → Planned work). Semantic-null
+- Distinguish implemented from planned functionality. Implemented: the
+  stratified representative human-review sampling, the stratified
+  PPI-equivalent quality estimator (`GuardQualityEstimationService` —
+  computed on read, rendered in Guard Overview "How accurate are we?"),
+  and the unified two-source regression-candidate lifecycle
+  (`docs/architecture/guard.md` → Guard production quality estimation /
+  Guard feedback loops). Semantic-null
   removal is implemented (binary analyzer LLM contracts), as is the
   previous-day assessment context removal (current-day-only analyzer
   inputs, `baseline-b-v7-current-day`).

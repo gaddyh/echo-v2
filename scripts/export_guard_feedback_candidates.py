@@ -13,32 +13,29 @@ writes the proposal file (canonical JSON, ``split=candidate``,
 gates). Never mutates canonical Gold, never syncs to LangSmith — after a
 human merges approved candidates, use ``scripts/sync_guard_datasets.py``.
 
-``--representative`` switches the source to the stratified representative
-review samples collected in Ops Center: PostgreSQL is the single source
-of truth for labels and corrections (``guard_review_samples`` joined to
-``guard_judge_evaluations`` for the byte-exact conversation snapshot,
-read from ``DATABASE_URL``), so label corrections are picked up
-automatically on re-export — no LangSmith intermediary. Candidates
-require the conversation, so samples whose evaluation has aged out of
-``GUARD_JUDGE_RETENTION_DAYS`` are reported as unexportable (retention
-is never extended).
-
-``--investigation`` switches the source to APPROVED investigation
-regression candidates (human validations from the judge-evaluation
-investigation panels). Approval binds to the effective labeling version,
-so the export strictly re-verifies each approval against the latest
-review event while the evaluation lives — superseded or conflicting
-approvals are excluded and reported, never silently exported. Approved
-candidates whose evaluation has aged out export from the case snapshot
-stored at approval time (explicitly reported). Same-fingerprint
-approvals for different guard types merge into one canonical
-multi-expectation case. Investigation feedback is selection-biased; these
-candidates never enter representative sampling or PPI.
+``--candidates`` switches the source to APPROVED regression candidates
+from PostgreSQL (``DATABASE_URL``) — ONE lifecycle for both feedback
+sources: investigation human validations and representative review
+labels. Only candidates approved in the Guard Overview "Feedback &
+Regression Candidates" section are exportable; there is no export path
+that bypasses the approval mechanism. Approval binds to the effective
+labeling version, so the export strictly re-verifies each approval while
+its label source lives (the latest ``human_review`` event for
+investigation candidates, the current ``guard_review_samples`` label for
+representative candidates — representative labels survive evaluation
+retention, so post-expiry corrections still supersede) — superseded or
+conflicting approvals are excluded and reported, never silently
+exported. Approved candidates whose conversation evidence has aged out
+export from the case snapshot stored at approval time (explicitly
+reported). Same-fingerprint approvals for different guard types merge
+into one canonical multi-expectation case. Representative labels
+establish binary ground truth only; investigation feedback is
+selection-biased. Neither ever enters PPI — approving or rejecting a
+regression candidate has no effect on quality estimation.
 
 Usage:
     .venv/bin/python scripts/export_guard_feedback_candidates.py [--output PATH]
-    .venv/bin/python scripts/export_guard_feedback_candidates.py --representative [--output PATH]
-    .venv/bin/python scripts/export_guard_feedback_candidates.py --investigation [--output PATH]
+    .venv/bin/python scripts/export_guard_feedback_candidates.py --candidates [--output PATH]
 """
 
 from __future__ import annotations
@@ -65,26 +62,22 @@ from echo_v2.evals.feedback_candidates import (
     ExportReport,
     InvestigationRejection,
     InvestigationReview,
-    RepresentativeReview,
+    ResolvedGroundTruth,
     assemble_investigation_fragments,
     build_export_report,
-    build_representative_export_report,
     dump_proposal,
     fetch_completed_annotations,
     investigation_expectation,
+    merge_ground_truths,
     resolve_investigation_ground_truth,
+    resolve_representative_ground_truth,
     validate_candidates_against_gold,
+)
+from echo_v2.services.guard_parent_feedback_review_payload import (
+    snapshot_content_fingerprint,
 )
 
 GOLD_PATH = ROOT / "tests/evaluation/guard/gold/canonical_v1.json"
-
-_REVIEW_QUERY = (
-    "SELECT s.id::text AS sample_id, s.guard_type, s.human_label, "
-    "j.serialized_input "
-    "FROM guard_review_samples s "
-    "LEFT JOIN guard_judge_evaluations j ON j.id = s.evaluation_id "
-    "WHERE s.status = 'reviewed' AND s.human_label IS NOT NULL"
-)
 
 _APPROVED_QUERY = (
     "SELECT d.fingerprint, d.guard_type, d.labeling_version, d.candidate_case "
@@ -94,12 +87,25 @@ _APPROVED_QUERY = (
 )
 
 
-def _load_representative_reviews() -> tuple[list[RepresentativeReview], list[str]]:
-    """Read labeled samples + conversations from PostgreSQL (source of truth).
+def _load_candidate_fragments() -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """Read approved regression candidates from PostgreSQL (source of truth).
 
-    Returns the exportable reviews and the ids of reviewed samples whose
-    evaluation has expired under the retention window (unexportable —
-    reported, never fabricated or replaced).
+    One export path for BOTH feedback sources (investigation validations
+    and representative labels) — there is no unapproved export. Fails
+    closed on unresolved conflicts using the shared identity semantics
+    across BOTH sources: an approval whose candidate identity carries
+    conflicting human ground truths — from any evaluation or sample — is
+    excluded and reported, never silently exported. Durable supersession
+    markers (written synchronously when a later label changes an approved
+    labeling version) are honored, so a superseded approval can never
+    become exportable again through later evaluation/event expiry. Live
+    label sources are strictly re-verified: investigation approvals
+    against the latest ``human_review`` event while the evaluation lives,
+    representative approvals against the current
+    ``guard_review_samples`` label (which survives evaluation retention,
+    so post-expiry corrections still supersede). Approved candidates
+    whose evidence has aged out export from the stored approval-time
+    case snapshot (reported, not silent).
     """
     import json as _json
 
@@ -112,66 +118,7 @@ def _load_representative_reviews() -> tuple[list[RepresentativeReview], list[str
     url = os.environ.get("DATABASE_URL", "")
     if not url:
         print(
-            "ERROR: DATABASE_URL is not set — the representative export "
-            "reads labels and conversations from PostgreSQL.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    url = url.replace("postgresql+psycopg://", "postgresql://")
-    reviews: list[RepresentativeReview] = []
-    expired: list[str] = []
-    with psycopg.connect(url) as conn, conn.cursor() as cur:
-        cur.execute(_REVIEW_QUERY)
-        for sample_id, guard_type, label, serialized_input in cur.fetchall():
-            if not serialized_input:
-                expired.append(str(sample_id))
-                continue
-            try:
-                snapshot = _json.loads(serialized_input)
-            except (TypeError, ValueError):
-                expired.append(str(sample_id))
-                continue
-            reviews.append(
-                RepresentativeReview(
-                    sample_id=str(sample_id),
-                    guard_type=str(guard_type),
-                    label=str(label),
-                    conversation_snapshot=sanitize_conversation_snapshot(snapshot),
-                )
-            )
-    return reviews, expired
-
-
-def _load_investigation_fragments() -> tuple[
-    list[dict[str, Any]], list[str], list[str]
-]:
-    """Read approved investigation candidates from PostgreSQL (source of truth).
-
-    Fails closed on unresolved conflicts using the SAME shared identity and
-    conflict semantics as the listing and approval paths
-    (``investigation_identity_conflicts``): an approval whose candidate
-    identity carries conflicting human ground truths — from any evaluation —
-    is excluded and reported, never silently exported. Durable supersession
-    markers (written synchronously when a later review changes an approved
-    labeling version) are honored, so a superseded approval can never become
-    exportable again through later evaluation/event expiry. Live
-    evaluations are strictly re-verified against the latest review event;
-    approved candidates whose evaluation has aged out export from the
-    stored approval-time case snapshot (reported, not silent).
-    """
-    import json as _json
-
-    import psycopg
-
-    from echo_v2.evals.feedback_candidates import investigation_identity_conflicts
-    from echo_v2.services.guard_parent_feedback_review_payload import (
-        sanitize_conversation_snapshot,
-    )
-
-    url = os.environ.get("DATABASE_URL", "")
-    if not url:
-        print(
-            "ERROR: DATABASE_URL is not set — the investigation export reads "
+            "ERROR: DATABASE_URL is not set — the candidates export reads "
             "approved candidates from PostgreSQL.",
             file=sys.stderr,
         )
@@ -233,7 +180,71 @@ def _load_investigation_fragments() -> tuple[
                     conversation_snapshot=snapshot,
                 )
             )
-        conflicts = investigation_identity_conflicts(all_reviews)
+        # Cross-source identity reconciliation: representative binary
+        # labels (with their optional auxiliary payloads) are ground
+        # truths for their (fingerprint, guard type) identity, MERGED
+        # with the investigation ground truths — a missing auxiliary
+        # label is never a contradiction; only merge failures (different
+        # decisions, or two different explicitly-assigned auxiliary
+        # values) fail the identity closed (never silently exported).
+        labels: dict[tuple[str, str], list[ResolvedGroundTruth]] = {}
+        for review in all_reviews:
+            resolved = resolve_investigation_ground_truth(review)
+            if isinstance(resolved, InvestigationRejection):
+                continue
+            fingerprint = snapshot_content_fingerprint(review.conversation_snapshot)
+            labels.setdefault((fingerprint, review.guard_type), []).append(resolved)
+        representative_labels: dict[str, ResolvedGroundTruth] = {}
+        cur.execute(
+            """
+            SELECT s.id::text, s.guard_type, s.human_label, j.serialized_input,
+                   aux.ground_truth
+            FROM guard_review_samples s
+            LEFT JOIN guard_judge_evaluations j ON j.id = s.evaluation_id
+            LEFT JOIN LATERAL (
+                SELECT e.ground_truth
+                FROM guard_judge_review_events e
+                WHERE e.sample_id = s.id
+                  AND e.event_type = 'representative_review'
+                ORDER BY e.created_at DESC
+                LIMIT 1
+            ) aux ON TRUE
+            WHERE s.status = 'reviewed' AND s.human_label IS NOT NULL
+            """
+        )
+        for (
+            sample_id,
+            guard_type,
+            human_label,
+            serialized_input,
+            auxiliary,
+        ) in cur.fetchall():
+            resolved = resolve_representative_ground_truth(
+                str(guard_type),
+                str(human_label),
+                dict(auxiliary) if auxiliary else None,
+            )
+            if isinstance(resolved, InvestigationRejection):
+                continue
+            # The label survives evaluation retention (the sample row and
+            # its events persist); identity grouping additionally needs a
+            # loadable conversation snapshot for the fingerprint.
+            if not serialized_input:
+                representative_labels[str(sample_id)] = resolved
+                continue
+            try:
+                snapshot = sanitize_conversation_snapshot(_json.loads(serialized_input))
+            except (TypeError, ValueError):
+                representative_labels[str(sample_id)] = resolved
+                continue
+            fingerprint = snapshot_content_fingerprint(snapshot)
+            labels.setdefault((fingerprint, str(guard_type)), []).append(resolved)
+            representative_labels[str(sample_id)] = resolved
+        conflicts: set[tuple[str, str]] = set()
+        for key, items in labels.items():
+            merged, _provenance = merge_ground_truths(items)
+            if isinstance(merged, InvestigationRejection):
+                conflicts.add(key)
 
         cur.execute(_APPROVED_QUERY)
         for fingerprint, guard_type, labeling, candidate_case in cur.fetchall():
@@ -251,12 +262,76 @@ def _load_investigation_fragments() -> tuple[
             if (fingerprint, guard_type) in conflicts:
                 excluded.append(
                     f"{case_id}: candidate identity has conflicting human "
-                    "ground truths across evaluations — resolve manually"
+                    "ground truths across feedback sources — resolve manually"
                 )
                 continue
-            evaluation_id = (fragment.get("review") or {}).get("evaluation_id")
+            review_meta = fragment.get("review") or {}
+            evaluation_id = review_meta.get("evaluation_id")
             if not evaluation_id:
                 excluded.append(f"{case_id}: fragment has no evaluation reference")
+                continue
+            # The approval binds to the identity's EFFECTIVE (merged) labels:
+            # both feedback sources, reconciled with the shared merge
+            # semantics (missing auxiliary labels are not contradictions).
+            identity_items = labels.get((str(fingerprint), str(guard_type)), [])
+            effective, _provenance = (
+                merge_ground_truths(identity_items) if identity_items else (None, None)
+            )
+            if isinstance(effective, InvestigationRejection):
+                # Defensive: conflicted identities were excluded above.
+                continue
+            if review_meta.get("source") == "representative":
+                # Representative approvals re-verify against the identity's
+                # effective labels — the sample's own label (which survives
+                # evaluation retention) anchors verification when no
+                # loadable identity labels remain.
+                sample_id = review_meta.get("sample_id")
+                if not sample_id:
+                    excluded.append(
+                        f"{case_id}: representative fragment has no sample reference"
+                    )
+                    continue
+                if effective is None:
+                    cur.execute(
+                        """
+                        SELECT s.human_label, s.guard_type, aux.ground_truth
+                        FROM guard_review_samples s
+                        LEFT JOIN LATERAL (
+                            SELECT e.ground_truth
+                            FROM guard_judge_review_events e
+                            WHERE e.sample_id = s.id
+                              AND e.event_type = 'representative_review'
+                            ORDER BY e.created_at DESC
+                            LIMIT 1
+                        ) aux ON TRUE
+                        WHERE s.id = %s
+                        """,
+                        (sample_id,),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        expired_verified.append(case_id)
+                        fragments.append(fragment)
+                        continue
+                    current = resolve_representative_ground_truth(
+                        str(row[1]), str(row[0]), dict(row[2]) if row[2] else None
+                    )
+                    if isinstance(current, InvestigationRejection):
+                        excluded.append(
+                            f"{case_id}: approval superseded — the current "
+                            "representative label no longer yields a candidate"
+                        )
+                        continue
+                    effective = current
+                if investigation_expectation(str(guard_type), effective) != (
+                    fragment.get("expectation")
+                ):
+                    excluded.append(
+                        f"{case_id}: approval superseded — the effective "
+                        "labels changed; re-approval required"
+                    )
+                    continue
+                fragments.append(fragment)
                 continue
             cur.execute(
                 "SELECT guard_type, analyzer_output, judge_result, serialized_input "
@@ -271,59 +346,25 @@ def _load_investigation_fragments() -> tuple[
                 expired_verified.append(case_id)
                 fragments.append(fragment)
                 continue
-            cur.execute(
-                "SELECT human_verdict, ground_truth, reviewer_user_id::text, "
-                "created_at FROM guard_judge_review_events "
-                "WHERE event_type = 'human_review' AND evaluation_id = %s "
-                "ORDER BY created_at DESC LIMIT 1",
-                (evaluation_id,),
-            )
-            event = cur.fetchone()
-            if event is None:
-                excluded.append(
-                    f"{case_id}: evaluation exists but its review events are "
-                    "gone — resolve manually"
-                )
-                continue
-            human_verdict, ground_truth, reviewer_user_id, reviewed_at = event
-            try:
-                snapshot = sanitize_conversation_snapshot(_json.loads(evaluation[3]))
-            except (TypeError, ValueError):
-                excluded.append(
-                    f"{case_id}: evaluation snapshot unparseable — resolve manually"
-                )
-                continue
-            review = InvestigationReview(
-                evaluation_id=str(evaluation_id),
-                guard_type=str(guard_type),
-                verdict=str(human_verdict),
-                reviewer_user_id=str(reviewer_user_id),
-                reviewed_at=reviewed_at.isoformat(),
-                explicit_ground_truth=dict(ground_truth) if ground_truth else None,
-                analyzer_output=dict(evaluation[1] or {}),
-                judge_result=dict(evaluation[2] or {}),
-                conversation_snapshot=snapshot,
-            )
-            resolved = resolve_investigation_ground_truth(review)
-            if isinstance(resolved, InvestigationRejection):
+            if effective is None:
                 excluded.append(
                     f"{case_id}: approval superseded — the latest review no "
-                    f"longer yields a candidate ({resolved.reason})"
+                    "longer yields a candidate"
                 )
                 continue
-            if investigation_expectation(str(guard_type), resolved) != fragment.get(
+            if investigation_expectation(str(guard_type), effective) != fragment.get(
                 "expectation"
             ):
                 excluded.append(
-                    f"{case_id}: approval superseded — the latest review changed "
-                    "the ground truth; re-approval required"
+                    f"{case_id}: approval superseded — the effective labels "
+                    "changed; re-approval required"
                 )
                 continue
             fragments.append(fragment)
     return fragments, excluded, expired_verified
 
 
-def _investigation_report(
+def _candidate_report(
     fragments: list[dict[str, Any]],
     excluded: list[str],
     *,
@@ -378,21 +419,14 @@ def main() -> None:
         help="Annotation queue ID (default: GUARD_PARENT_FEEDBACK_ANNOTATION_QUEUE_ID)",
     )
     parser.add_argument(
-        "--representative",
+        "--candidates",
         action="store_true",
-        help="Export stratified representative review samples directly from "
-        "PostgreSQL (DATABASE_URL) instead of parent-feedback reviews; "
-        "labels and corrections come from guard_review_samples, so "
-        "corrections are included on re-export.",
-    )
-    parser.add_argument(
-        "--investigation",
-        action="store_true",
-        help="Export APPROVED investigation regression candidates (human "
-        "validations from judge-evaluation investigation panels) directly "
-        "from PostgreSQL (DATABASE_URL). Superseded approvals are excluded "
-        "and reported; approved-then-expired candidates export from the "
-        "stored approval-time snapshot.",
+        help="Export APPROVED regression candidates (BOTH feedback sources: "
+        "investigation validations and representative review labels) directly "
+        "from PostgreSQL (DATABASE_URL). Superseded or conflicting approvals "
+        "are excluded and reported; approved-then-expired candidates export "
+        "from the stored approval-time snapshot. There is no unapproved "
+        "export path.",
     )
     parser.add_argument(
         "--output",
@@ -405,43 +439,31 @@ def main() -> None:
     args = parser.parse_args()
 
     load_dotenv(ROOT / ".env")
-    if not args.representative and not args.investigation and not args.queue_id:
+    if not args.candidates and not args.queue_id:
         print(
             "ERROR: queue id missing — set "
-            "GUARD_PARENT_FEEDBACK_ANNOTATION_QUEUE_ID or pass --queue-id",
+            "GUARD_PARENT_FEEDBACK_ANNOTATION_QUEUE_ID or pass --queue-id "
+            "(or use --candidates for approved regression candidates)",
             file=sys.stderr,
         )
         sys.exit(1)
 
     gold = load_canonical_gold(GOLD_PATH)
-    if args.investigation:
-        fragments, excluded, expired_verified = _load_investigation_fragments()
-        report = _investigation_report(fragments, excluded, gold=gold)
-        print("Investigation regression-candidate Gold export")
+    if args.candidates:
+        fragments, excluded, expired_verified = _load_candidate_fragments()
+        report = _candidate_report(fragments, excluded, gold=gold)
+        print("Approved regression-candidate Gold export (both feedback sources)")
         print(
             "approved candidates verified live: "
             f"{max(len(fragments) - len(expired_verified), 0)}"
         )
         print(
-            "approved candidates exported from stored snapshots (evaluation "
+            "approved candidates exported from stored snapshots (evidence "
             "expired — verified against the approval-time labeling version "
             f"only): {len(expired_verified)}"
         )
         for case_id in expired_verified:
             print(f"  expired-verified {case_id}")
-    elif args.representative:
-        reviews, expired = _load_representative_reviews()
-        report = build_representative_export_report(reviews, gold=gold)
-        print("Representative review Gold candidate export")
-        print(f"labeled PostgreSQL samples reviewed: {len(reviews)}")
-        # Retention boundary: reviewed samples whose conversation is gone
-        # keep their statistical label but cannot become candidates.
-        print(
-            f"reviewed samples no longer exportable (conversation expired "
-            f"under retention): {len(expired)}"
-        )
-        for sample_id in expired:
-            print(f"  unexportable {sample_id}")
     else:
         client = Client(api_key=os.environ.get("LANGSMITH_API_KEY", ""))
         annotations = asyncio.run(

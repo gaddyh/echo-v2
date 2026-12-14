@@ -31,6 +31,7 @@ pytestmark = pytest.mark.asyncio
 
 _REV_0081 = "0081_analyzer_categories"
 _REV_0082 = "0082_investigation_candidates"
+_REV_0083 = "0083_representative_auxiliary"
 
 
 async def test_migration_0082_up_and_down(postgres_url) -> None:
@@ -409,6 +410,7 @@ async def test_correction_latest_verdict_wins_with_full_audit(
         "conflicts": 0,
         "in_gold": 1,
         "rejected_or_unavailable": 0,
+        "by_source": {"investigation": 1, "representative": 0},
     }
     assert len(listing["items"]) == 1
     item = listing["items"][0]
@@ -680,6 +682,7 @@ async def test_approved_candidate_survives_evaluation_deletion(
         "conflicts": 0,
         "in_gold": 0,
         "rejected_or_unavailable": 0,
+        "by_source": {"investigation": 0, "representative": 0},
     }
     async with session_factory() as session:
         rows = (
@@ -953,6 +956,453 @@ async def test_representative_sampling_stays_isolated(session_factory, clean_db)
     listing = await _service(session_factory).list_candidates()
     assert listing["summary"]["awaiting_approval"] == 1
     assert all(item["verdict"] != "true" for item in listing["items"])
+
+
+async def _insert_reviewed_sample(
+    session_factory,
+    *,
+    evaluation_id: str,
+    reviewer_id: str,
+    label: str,
+    guard_type: str = "security",
+    analyzer_decision: str = "false",
+    judge_decision: str = "true",
+    reviewed_at: datetime | None = None,
+    auxiliary_labels: dict[str, Any] | None = None,
+) -> str:
+    """Insert a reviewed representative sample + its label event.
+
+    Mirrors what ``GuardReviewSamplingService.record_label`` persists:
+    the append-only ``representative_review`` event and the latest-label
+    projection on the sample row.
+    """
+    reviewed_at = reviewed_at or datetime.now(timezone.utc)
+    sample_id = str(uuid4())
+    auxiliary = json.dumps(auxiliary_labels) if auxiliary_labels is not None else None
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                """
+                INSERT INTO guard_review_samples (
+                    id, evaluation_id, assessment_id, guard_type,
+                    analyzer_decision, judge_decision,
+                    analyzer_model, analyzer_prompt_version, analyzer_version,
+                    judge_prompt_version, inclusion_probability,
+                    sampling_policy_version, status, selection_decided_at,
+                    evaluation_created_at, human_label, reviewer_user_id,
+                    reviewed_at
+                ) VALUES (
+                    CAST(:sample_id AS uuid), CAST(:evaluation_id AS uuid),
+                    (SELECT assessment_id FROM guard_judge_evaluations
+                      WHERE id = CAST(:evaluation_id AS uuid)),
+                    :guard_type, :analyzer_decision, :judge_decision,
+                    'm', 'p', 'v', 'jp', 1.0, 'stratified-v1:test',
+                    'reviewed', :reviewed_at, :reviewed_at, :label,
+                    CAST(:reviewer_id AS uuid), :reviewed_at
+                )
+                """
+            ),
+            {
+                "sample_id": sample_id,
+                "evaluation_id": evaluation_id,
+                "guard_type": guard_type,
+                "analyzer_decision": analyzer_decision,
+                "judge_decision": judge_decision,
+                "reviewed_at": reviewed_at,
+                "label": label,
+                "reviewer_id": reviewer_id,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO guard_judge_review_events (
+                    sample_id, reviewer_user_id, event_type, human_verdict,
+                    ground_truth, created_at
+                ) VALUES (
+                    CAST(:sample_id AS uuid), CAST(:reviewer_id AS uuid),
+                    'representative_review', :label,
+                    CAST(:auxiliary AS jsonb), :reviewed_at
+                )
+                """
+            ),
+            {
+                "sample_id": sample_id,
+                "reviewer_id": reviewer_id,
+                "label": label,
+                "auxiliary": auxiliary,
+                "reviewed_at": reviewed_at,
+            },
+        )
+        await session.commit()
+    return sample_id
+
+
+_CHANNEL_INPUT = (
+    '{"chat":{"type":"channel"},'
+    '"window":{"start":"2026-12-01T00:00:00+00:00",'
+    '"end":"2026-12-01T01:00:00+00:00"},"messages":'
+    '[{"id":"message-1","sender":"Channel","text":"Community update"}]}'
+)
+
+
+async def test_representative_label_becomes_candidate(session_factory, clean_db):
+    """A valid representative label immediately derives a decision-only
+    candidate with representative source attribution."""
+    child_id = await _insert_user(session_factory, "100")
+    reviewer_id = await _insert_user(session_factory, "200")
+    evaluation_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_reviewed_sample(
+        session_factory,
+        evaluation_id=evaluation_id,
+        reviewer_id=reviewer_id,
+        label="true",
+    )
+    candidates = _service(session_factory)
+    listing = await candidates.list_candidates()
+    assert listing["summary"]["by_source"] == {
+        "investigation": 0,
+        "representative": 1,
+    }
+    assert len(listing["items"]) == 1
+    item = listing["items"][0]
+    assert item["source"] == "representative"
+    assert item["sources"] == ["representative"]
+    assert item["status"] == "awaiting_approval"
+    # Decision-only ground truth: no child role inferred from the label.
+    assert item["human_ground_truth"] == {
+        "decision": True,
+        "category": None,
+        "child_role": None,
+        "source": "representative",
+        "provenance": {},
+    }
+    assert item["verdict"] == "true"
+    # Source filter narrows and validates.
+    representative = await candidates.list_candidates(source="representative")
+    assert len(representative["items"]) == 1
+    investigation = await candidates.list_candidates(source="investigation")
+    assert investigation["items"] == []
+    with pytest.raises(ValueError, match="invalid candidate source"):
+        await candidates.list_candidates(source="bogus")
+
+
+async def test_representative_insufficient_information_no_candidate(
+    session_factory,
+    clean_db,
+):
+    child_id = await _insert_user(session_factory, "100")
+    reviewer_id = await _insert_user(session_factory, "200")
+    evaluation_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_reviewed_sample(
+        session_factory,
+        evaluation_id=evaluation_id,
+        reviewer_id=reviewer_id,
+        label="insufficient_information",
+    )
+    listing = await _service(session_factory).list_candidates()
+    assert listing["summary"]["rejected_or_unavailable"] == 1
+    assert listing["items"][0]["status"] == "no_candidate"
+    assert "insufficient_information" in listing["items"][0]["status_reason"]
+
+
+async def test_cross_source_same_conversation_one_row_both_sources(
+    session_factory,
+    clean_db,
+):
+    """Both sources supporting one identity collapse to one row listing
+    every source — never duplicate candidates."""
+    child_id = await _insert_user(session_factory, "100")
+    reviewer_id = await _insert_user(session_factory, "200")
+    investigation_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_review_event(
+        session_factory,
+        evaluation_id=investigation_id,
+        reviewer_id=reviewer_id,
+        verdict="analyzer_correct",
+    )
+    representative_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_reviewed_sample(
+        session_factory,
+        evaluation_id=representative_id,
+        reviewer_id=reviewer_id,
+        label="false",
+        reviewed_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+    )
+    listing = await _service(session_factory).list_candidates()
+    assert len(listing["items"]) == 1
+    item = listing["items"][0]
+    assert item["sources"] == ["investigation", "representative"]
+    assert listing["summary"]["by_source"] == {
+        "investigation": 1,
+        "representative": 1,
+    }
+    # Both source filters find the shared row.
+    representative = await _service(session_factory).list_candidates(
+        source="representative"
+    )
+    assert len(representative["items"]) == 1
+
+
+async def test_cross_source_conflicting_labels_fail_closed(
+    session_factory,
+    clean_db,
+):
+    """Representative and investigation labels disagreeing for one
+    (fingerprint, guard type) identity is a conflict requiring explicit
+    reconciliation; approval fails closed."""
+    child_id = await _insert_user(session_factory, "100")
+    reviewer_id = await _insert_user(session_factory, "200")
+    investigation_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_review_event(
+        session_factory,
+        evaluation_id=investigation_id,
+        reviewer_id=reviewer_id,
+        verdict="analyzer_correct",
+    )
+    representative_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_reviewed_sample(
+        session_factory,
+        evaluation_id=representative_id,
+        reviewer_id=reviewer_id,
+        label="true",
+    )
+    candidates = _service(session_factory)
+    listing = await candidates.list_candidates()
+    assert listing["summary"]["conflicts"] == 1
+    assert all(item["status"] == "conflict" for item in listing["items"])
+    with pytest.raises(ValueError, match="conflicting human ground truths"):
+        await candidates.decide(
+            evaluation_id=representative_id,
+            reviewer_user_id=reviewer_id,
+            decision="approved",
+        )
+
+
+async def test_representative_correction_supersedes_approval(
+    session_factory,
+    clean_db,
+):
+    """A representative label correction invalidates the bound approval
+    (durable supersession) and requires re-approval."""
+    child_id = await _insert_user(session_factory, "100")
+    reviewer_id = await _insert_user(session_factory, "200")
+    evaluation_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    sample_id = await _insert_reviewed_sample(
+        session_factory,
+        evaluation_id=evaluation_id,
+        reviewer_id=reviewer_id,
+        label="false",
+    )
+    candidates = _service(session_factory)
+    approved = await candidates.decide(
+        evaluation_id=evaluation_id,
+        reviewer_user_id=reviewer_id,
+        decision="approved",
+    )
+    assert approved is not None
+    assert approved["status"] == "approved"
+    assert approved["source"] == "representative"
+    async with session_factory() as session:
+        labeling = (
+            await session.execute(
+                text(
+                    "SELECT labeling_version FROM "
+                    "guard_regression_candidate_decisions "
+                    "WHERE fingerprint = :fingerprint AND guard_type = 'security'"
+                ),
+                {"fingerprint": approved["fingerprint"]},
+            )
+        ).scalar_one()
+    assert labeling["sample_id"] == sample_id
+    assert labeling["source"] == "representative"
+    # Label correction: a new append-only event + updated projection.
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                """
+                INSERT INTO guard_judge_review_events (
+                    sample_id, reviewer_user_id, event_type, human_verdict
+                ) VALUES (
+                    CAST(:sample_id AS uuid), CAST(:reviewer_id AS uuid),
+                    'representative_review', 'true'
+                )
+                """
+            ),
+            {"sample_id": sample_id, "reviewer_id": reviewer_id},
+        )
+        await session.execute(
+            text(
+                "UPDATE guard_review_samples SET human_label = 'true', "
+                "reviewed_at = :reviewed_at WHERE id = CAST(:sample_id AS uuid)"
+            ),
+            {
+                "sample_id": sample_id,
+                "reviewed_at": datetime.now(timezone.utc) + timedelta(minutes=1),
+            },
+        )
+        await session.commit()
+    outcome = await candidates.process_submission(evaluation_id)
+    assert outcome is not None
+    assert outcome["status"] == "conflict"
+    assert "re-approval required" in outcome["status_reason"]
+    # Re-approval with the corrected label is possible after resolution.
+    reapproved = await candidates.decide(
+        evaluation_id=evaluation_id,
+        reviewer_user_id=reviewer_id,
+        decision="approved",
+    )
+    assert reapproved is not None
+    assert reapproved["status"] == "approved"
+    assert reapproved["human_ground_truth"]["decision"] is True
+
+
+async def test_decisions_never_mutate_representative_labels(
+    session_factory,
+    clean_db,
+):
+    """Approval writes only the disposition; the representative label and
+    its append-only audit trail are untouched."""
+    child_id = await _insert_user(session_factory, "100")
+    reviewer_id = await _insert_user(session_factory, "200")
+    evaluation_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    sample_id = await _insert_reviewed_sample(
+        session_factory,
+        evaluation_id=evaluation_id,
+        reviewer_id=reviewer_id,
+        label="true",
+    )
+    candidates = _service(session_factory)
+    assert (
+        await candidates.decide(
+            evaluation_id=evaluation_id,
+            reviewer_user_id=reviewer_id,
+            decision="rejected",
+            note="not a candidate",
+        )
+        is not None
+    )
+    async with session_factory() as session:
+        sample = (
+            await session.execute(
+                text(
+                    "SELECT human_label, reviewer_user_id::text, reviewed_at "
+                    "FROM guard_review_samples WHERE id = CAST(:id AS uuid)"
+                ),
+                {"id": sample_id},
+            )
+        ).one()
+        events = (
+            await session.execute(
+                text(
+                    "SELECT count(*) FROM guard_judge_review_events "
+                    "WHERE sample_id = CAST(:id AS uuid)"
+                ),
+                {"id": sample_id},
+            )
+        ).scalar_one()
+    assert sample.human_label == "true"
+    assert events == 1
+
+
+async def test_newsletter_representative_candidate_channel_only(
+    session_factory,
+    clean_db,
+):
+    child_id = await _insert_user(session_factory, "100")
+    reviewer_id = await _insert_user(session_factory, "200")
+    channel_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        serialized_input=_CHANNEL_INPUT,
+        guard_type="newsletter",
+        analyzer_output={"parent_should_know": True, "reason": "update"},
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_reviewed_sample(
+        session_factory,
+        evaluation_id=channel_id,
+        reviewer_id=reviewer_id,
+        label="true",
+        guard_type="newsletter",
+    )
+    group_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        serialized_input=_SECURITY_INPUT.replace(
+            "Please call me", "Please call me newsletter group"
+        ),
+        guard_type="newsletter",
+        analyzer_output={"parent_should_know": True, "reason": "update"},
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_reviewed_sample(
+        session_factory,
+        evaluation_id=group_id,
+        reviewer_id=reviewer_id,
+        label="true",
+        guard_type="newsletter",
+    )
+    candidates = _service(session_factory)
+    listing = await candidates.list_candidates(guard_type="newsletter")
+    by_id = {item["evaluation_id"]: item for item in listing["items"]}
+    assert by_id[channel_id]["status"] == "awaiting_approval"
+    assert by_id[channel_id]["human_ground_truth"]["decision"] is True
+    assert "non-channel" in by_id[group_id]["status_reason"]
+    # The channel candidate approves with a decision-only expectation.
+    approved = await candidates.decide(
+        evaluation_id=channel_id,
+        reviewer_user_id=reviewer_id,
+        decision="approved",
+    )
+    assert approved is not None
+    expectation = approved["proposed_case"]["expectation"]
+    assert expectation == {
+        "accepted_parent_should_know": [True],
+        "accepted_categories": None,
+        "required_evidence_message_ids": [],
+        "rationale": None,
+    }
 
 
 async def test_listing_validation_errors(session_factory, clean_db):
@@ -1395,7 +1845,7 @@ def _export_script_module():
 async def test_investigation_export_cli_path_fails_closed(
     session_factory, clean_db, postgres_url, tmp_path, monkeypatch
 ):
-    """The actual --investigation CLI path: conflict + supersession
+    """The actual --candidates CLI path: conflict + supersession
     enforcement and canonical Gold deduplication (merge proposals)."""
     from echo_v2.evals.canonical import load_canonical_gold
 
@@ -1553,8 +2003,8 @@ async def test_investigation_export_cli_path_fails_closed(
 
     monkeypatch.setenv("DATABASE_URL", postgres_url)
     module = _export_script_module()
-    fragments, excluded, expired_verified = module._load_investigation_fragments()
-    report = module._investigation_report(fragments, excluded, gold=gold)
+    fragments, excluded, expired_verified = module._load_candidate_fragments()
+    report = module._candidate_report(fragments, excluded, gold=gold)
 
     case_ids = [candidate.case_id for candidate in report.candidates]
     rejection_reasons = [reason for _, reason in report.rejections]
@@ -1589,3 +2039,528 @@ async def test_investigation_export_cli_path_fails_closed(
     from echo_v2.evals.feedback_candidates import validate_candidates_against_gold
 
     validate_candidates_against_gold(report, gold=gold)
+
+
+async def test_representative_export_cli_path_verifies_current_label(
+    session_factory, clean_db, postgres_url, tmp_path, monkeypatch
+):
+    """The --candidates CLI path re-verifies representative approvals
+    against the CURRENT sample label; a corrected label supersedes the
+    approval and is excluded, never silently exported."""
+    child_id = await _insert_user(session_factory, "100")
+    reviewer_id = await _insert_user(session_factory, "200")
+    evaluation_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    sample_id = await _insert_reviewed_sample(
+        session_factory,
+        evaluation_id=evaluation_id,
+        reviewer_id=reviewer_id,
+        label="true",
+    )
+    candidates = _service(session_factory)
+    approved = await candidates.decide(
+        evaluation_id=evaluation_id,
+        reviewer_user_id=reviewer_id,
+        decision="approved",
+    )
+    assert approved is not None
+    # A Gold probe that does NOT share the candidate's conversation (the
+    # candidate must export as a case, not a merge proposal).
+    gold_path = _gold_file(tmp_path, True)
+    payload = json.loads(gold_path.read_text())
+    payload["cases"][0]["messages"] = [
+        {"id": "g1", "sender": "Parent", "text": "Unrelated gold conversation"}
+    ]
+    payload["cases"][0]["checkpoints"] = [
+        {
+            "after_message_id": "g1",
+            "security": {
+                "accepted_parent_should_know": [True],
+                "required_evidence_message_ids": [],
+            },
+            "exposure": {
+                "accepted_significant_exposure": [True],
+                "required_evidence_message_ids": [],
+            },
+        }
+    ]
+    gold_path.write_text(json.dumps(payload), encoding="utf-8")
+    from echo_v2.evals.canonical import load_canonical_gold
+
+    gold = load_canonical_gold(gold_path)
+
+    monkeypatch.setenv("DATABASE_URL", postgres_url)
+    module = _export_script_module()
+    fragments, excluded, _expired = module._load_candidate_fragments()
+    report = module._candidate_report(fragments, excluded, gold=gold)
+    assert len(report.candidates) == 1
+    case = report.candidates[0].case
+    assert case["family"] == "representative_sampling"
+    annotation = case["annotations"]["representative_review"]["security"]
+    assert annotation["source"] == "representative"
+    assert annotation["verdict"] == "true"
+    assert case["checkpoints"][0]["security"]["accepted_parent_should_know"] == [True]
+
+    # Label correction after approval: the current label no longer matches
+    # the approved expectation — the export fails closed.
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                """
+                INSERT INTO guard_judge_review_events (
+                    sample_id, reviewer_user_id, event_type, human_verdict
+                ) VALUES (
+                    CAST(:sample_id AS uuid), CAST(:reviewer_id AS uuid),
+                    'representative_review', 'false'
+                )
+                """
+            ),
+            {"sample_id": sample_id, "reviewer_id": reviewer_id},
+        )
+        await session.execute(
+            text(
+                "UPDATE guard_review_samples SET human_label = 'false' "
+                "WHERE id = CAST(:sample_id AS uuid)"
+            ),
+            {"sample_id": sample_id},
+        )
+        await session.commit()
+    fragments, excluded, _expired = module._load_candidate_fragments()
+    report = module._candidate_report(fragments, excluded, gold=gold)
+    assert report.candidates == []
+    assert any("effective labels changed" in reason for _, reason in report.rejections)
+
+
+async def test_migration_0083_up_and_down(postgres_url) -> None:
+    """The auxiliary-label CHECK migrates both ways."""
+    from echo_v2.persistence.db import _sync_url
+
+    scratch = f"echo_migration_{uuid4().hex[:12]}"
+    server_url = postgres_url.rsplit("/", 1)[0] + "/test"
+    admin = create_engine(server_url, isolation_level="AUTOCOMMIT")
+    try:
+        with admin.connect() as conn:
+            conn.exec_driver_sql(f'DROP DATABASE IF EXISTS "{scratch}"')
+            conn.exec_driver_sql(f'CREATE DATABASE "{scratch}"')
+    finally:
+        admin.dispose()
+    sync_url = _sync_url(postgres_url.rsplit("/", 1)[0] + "/" + scratch)
+
+    from alembic import command
+    from alembic.config import Config
+
+    ini = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "echo_v2"
+        / "persistence"
+        / "alembic"
+        / "alembic.ini"
+    )
+
+    def _run(fn, revision: str) -> None:
+        import os
+
+        cfg = Config(str(ini))
+        cfg.set_main_option("sqlalchemy.url", sync_url)
+        saved = os.environ.get("DATABASE_URL")
+        os.environ["DATABASE_URL"] = ""
+        try:
+            fn(cfg, revision)
+        finally:
+            if saved is not None:
+                os.environ["DATABASE_URL"] = saved
+            else:
+                os.environ.pop("DATABASE_URL", None)
+
+    def _constraint() -> str:
+        engine = create_engine(sync_url)
+        try:
+            with engine.begin() as conn:
+                return conn.exec_driver_sql(
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                    "WHERE conname = 'guard_judge_review_events_ground_truth_check'"
+                ).scalar_one()
+        finally:
+            engine.dispose()
+
+    try:
+        _run(command.upgrade, _REV_0082)
+        before = _constraint()
+        assert "representative_review" not in before
+        assert "human_review" in before
+        _run(command.upgrade, _REV_0083)
+        after = _constraint()
+        # representative_review events may carry an auxiliary object without
+        # a decision key; human_review events keep the decision pairing.
+        assert "representative_review" in after
+        assert "(NOT (ground_truth ? 'decision'::text))" in after
+        _run(command.downgrade, _REV_0082)
+        reverted = _constraint()
+        assert reverted == before
+    finally:
+        admin2 = create_engine(server_url, isolation_level="AUTOCOMMIT")
+        with admin2.connect() as conn:
+            conn.exec_driver_sql(
+                f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                f"WHERE datname = '{scratch}' AND pid <> pg_backend_pid()"
+            )
+            conn.exec_driver_sql(f'DROP DATABASE IF EXISTS "{scratch}"')
+        admin2.dispose()
+
+
+async def test_representative_label_with_auxiliary_labels(session_factory, clean_db):
+    """Auxiliary labels ride the same event workflow: validated on
+    submission, append-only in history, and carried into the derived
+    candidate — while the estimator stays binary."""
+    child_id = await _insert_user(session_factory, "100")
+    reviewer_id = await _insert_user(session_factory, "200")
+    evaluation_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output={
+            "parent_should_know": True,
+            "child_role": "target",
+            "category": "bullying",
+        },
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    sample_id = await _insert_reviewed_sample(
+        session_factory,
+        evaluation_id=evaluation_id,
+        reviewer_id=reviewer_id,
+        label="true",
+    )
+    # The stored event carries no auxiliary payload yet.
+    sampling = _sampling_service_stub(session_factory)
+    with pytest.raises(ValueError, match="categories label positive decisions"):
+        await sampling.record_label(
+            sample_id=sample_id,
+            reviewer_user_id=reviewer_id,
+            label="false",
+            category="bullying",
+        )
+    revealed = await sampling.record_label(
+        sample_id=sample_id,
+        reviewer_user_id=reviewer_id,
+        label="true",
+        category="coercion",
+        child_role="bystander",
+    )
+    assert revealed is not None
+    assert revealed["auxiliary_labels"] == {
+        "category": "coercion",
+        "child_role": "bystander",
+    }
+    assert revealed["label_history"][0]["auxiliary_labels"] == {
+        "category": "coercion",
+        "child_role": "bystander",
+    }
+    candidates = _service(session_factory)
+    listing = await candidates.list_candidates()
+    item = listing["items"][0]
+    assert item["human_ground_truth"]["category"] == "coercion"
+    assert item["human_ground_truth"]["child_role"] == "bystander"
+    assert item["human_ground_truth"]["provenance"] == {
+        "category": "representative",
+        "child_role": "representative",
+    }
+    approved = await candidates.decide(
+        evaluation_id=evaluation_id,
+        reviewer_user_id=reviewer_id,
+        decision="approved",
+    )
+    assert approved is not None
+    expectation = approved["proposed_case"]["expectation"]
+    assert expectation["accepted_categories"] == ["coercion"]
+    assert expectation["accepted_child_roles"] == ["bystander"]
+
+
+def _sampling_service_stub(session_factory):
+    from echo_v2.services.guard_review_sampling import (
+        GuardReviewSamplingPolicy,
+        GuardReviewSamplingService,
+    )
+
+    return GuardReviewSamplingService(
+        session_factory=session_factory,
+        policy=GuardReviewSamplingPolicy(ff_rate=1.0),
+        security_retention_days=30,
+        exposure_retention_days=30,
+    )
+
+
+async def test_cross_source_enrichment_one_candidate(session_factory, clean_db):
+    """A representative decision-only label and a compatible
+    investigation label with auxiliary values merge into ONE enriched
+    candidate — missing auxiliary labels are not contradictions."""
+    child_id = await _insert_user(session_factory, "100")
+    reviewer_id = await _insert_user(session_factory, "200")
+    investigation_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_review_event(
+        session_factory,
+        evaluation_id=investigation_id,
+        reviewer_id=reviewer_id,
+        verdict="both_incorrect",
+        ground_truth={"decision": True, "category": "bullying"},
+    )
+    representative_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_reviewed_sample(
+        session_factory,
+        evaluation_id=representative_id,
+        reviewer_id=reviewer_id,
+        label="true",
+        reviewed_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+    )
+    listing = await _service(session_factory).list_candidates()
+    assert len(listing["items"]) == 1
+    item = listing["items"][0]
+    assert item["sources"] == ["investigation", "representative"]
+    assert item["status"] == "awaiting_approval"
+    # The enriched ground truth: decision from both, category from the
+    # investigation, with field-level provenance preserved.
+    assert item["human_ground_truth"]["decision"] is True
+    assert item["human_ground_truth"]["category"] == "bullying"
+    assert item["human_ground_truth"]["provenance"] == {"category": "explicit"}
+    assert listing["summary"]["conflicts"] == 0
+    # The enriched candidate approves with the category expectation.
+    approved = await _service(session_factory).decide(
+        evaluation_id=representative_id,
+        reviewer_user_id=reviewer_id,
+        decision="approved",
+    )
+    assert approved is not None
+    assert approved["status"] == "approved"
+    assert approved["proposed_case"]["expectation"]["accepted_categories"] == [
+        "bullying"
+    ]
+
+
+async def test_cross_source_explicit_category_conflict_fails_closed(
+    session_factory,
+    clean_db,
+):
+    """Two different explicitly-assigned categories for one identity are a
+    conflict requiring reconciliation — compatible decisions do not save
+    them."""
+    child_id = await _insert_user(session_factory, "100")
+    reviewer_id = await _insert_user(session_factory, "200")
+    investigation_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_review_event(
+        session_factory,
+        evaluation_id=investigation_id,
+        reviewer_id=reviewer_id,
+        verdict="both_incorrect",
+        ground_truth={"decision": True, "category": "violence"},
+    )
+    representative_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_reviewed_sample(
+        session_factory,
+        evaluation_id=representative_id,
+        reviewer_id=reviewer_id,
+        label="true",
+        auxiliary_labels={"category": "bullying"},
+    )
+    candidates = _service(session_factory)
+    listing = await candidates.list_candidates()
+    assert listing["summary"]["conflicts"] == 1
+    assert all(item["status"] == "conflict" for item in listing["items"])
+    with pytest.raises(ValueError, match="conflicting human ground truths"):
+        await candidates.decide(
+            evaluation_id=representative_id,
+            reviewer_user_id=reviewer_id,
+            decision="approved",
+        )
+
+
+async def test_enrichment_after_approval_requires_reapproval(
+    session_factory,
+    clean_db,
+):
+    """Approval binds to the effective labeling version: a later
+    compatible enrichment (auxiliary label added by the other source)
+    supersedes the approval and requires re-approval."""
+    child_id = await _insert_user(session_factory, "100")
+    reviewer_id = await _insert_user(session_factory, "200")
+    representative_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_reviewed_sample(
+        session_factory,
+        evaluation_id=representative_id,
+        reviewer_id=reviewer_id,
+        label="true",
+    )
+    candidates = _service(session_factory)
+    approved = await candidates.decide(
+        evaluation_id=representative_id,
+        reviewer_user_id=reviewer_id,
+        decision="approved",
+    )
+    assert approved is not None and approved["status"] == "approved"
+    # A compatible investigation label with a category enriches the
+    # identity AFTER the approval.
+    investigation_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    await _insert_review_event(
+        session_factory,
+        evaluation_id=investigation_id,
+        reviewer_id=reviewer_id,
+        verdict="both_incorrect",
+        ground_truth={"decision": True, "category": "bullying"},
+        created_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+    )
+    outcome = await candidates.process_submission(investigation_id)
+    assert outcome is not None
+    assert outcome["status"] == "conflict"
+    assert "re-approval required" in outcome["status_reason"]
+    # Re-approval binds to the enriched effective labels.
+    reapproved = await candidates.decide(
+        evaluation_id=investigation_id,
+        reviewer_user_id=reviewer_id,
+        decision="approved",
+    )
+    assert reapproved is not None and reapproved["status"] == "approved"
+    assert reapproved["proposed_case"]["expectation"]["accepted_categories"] == [
+        "bullying"
+    ]
+
+
+async def test_label_and_supersession_commit_atomically(session_factory, clean_db):
+    """A representative label correction and the durable invalidation of
+    the approval it supersedes commit in ONE transaction: a crash
+    between them can never leave an un-marked superseded approval, and
+    the invalidating UPDATE never clobbers a concurrent re-approval
+    (optimistic labeling-version guard)."""
+    child_id = await _insert_user(session_factory, "100")
+    reviewer_id = await _insert_user(session_factory, "200")
+    evaluation_id = await _insert_evaluation(
+        session_factory,
+        child_id=child_id,
+        analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+        judge_result=_SECURITY_EVALUATION["judge_result"],
+    )
+    sample_id = await _insert_reviewed_sample(
+        session_factory,
+        evaluation_id=evaluation_id,
+        reviewer_id=reviewer_id,
+        label="true",
+    )
+    candidates = _service(session_factory)
+    sampling = _sampling_service_stub(session_factory)
+    approved = await candidates.decide(
+        evaluation_id=evaluation_id,
+        reviewer_user_id=reviewer_id,
+        decision="approved",
+    )
+    assert approved is not None and approved["status"] == "approved"
+
+    # A crashing correction: the label event is written, then the
+    # transaction is rolled back BEFORE the reconciliation could run —
+    # nothing may persist.
+    async with sampling.session_factory() as session:
+        partial = await sampling.record_label(
+            sample_id=sample_id,
+            reviewer_user_id=reviewer_id,
+            label="false",
+            session=session,
+        )
+        assert partial is not None and partial["human_label"] == "false"
+        await session.rollback()
+    listing = await candidates.list_candidates()
+    assert listing["items"][0]["status"] == "approved"
+    async with session_factory() as session:
+        events = (
+            await session.execute(
+                text(
+                    "SELECT count(*) FROM guard_judge_review_events "
+                    "WHERE sample_id = CAST(:id AS uuid)"
+                ),
+                {"id": sample_id},
+            )
+        ).scalar_one()
+    assert events == 1
+
+    # The committed path: label + reconciliation land together.
+    async with sampling.session_factory() as session:
+        result = await sampling.record_label(
+            sample_id=sample_id,
+            reviewer_user_id=reviewer_id,
+            label="false",
+            session=session,
+        )
+        assert result is not None
+        outcome = await candidates.process_submission(evaluation_id, session=session)
+        await session.commit()
+    assert outcome is not None
+    assert outcome["status"] == "conflict"
+    assert "re-approval required" in outcome["status_reason"]
+
+    # Optimistic guard: a stale invalidation — one that read the OLD,
+    # superseded labeling version before a concurrent re-approval landed —
+    # matches zero rows and never clobbers the fresh approval.
+    fingerprint = outcome["fingerprint"]
+    superseded_version = (await candidates._dispositions())[
+        (fingerprint, "security")
+    ].labeling_version
+    assert superseded_version.get("superseded") is True
+    reapproved = await candidates.decide(
+        evaluation_id=evaluation_id,
+        reviewer_user_id=reviewer_id,
+        decision="approved",
+    )
+    assert reapproved is not None and reapproved["status"] == "approved"
+    async with session_factory() as session:
+        stale_update = await session.execute(
+            text(
+                "UPDATE guard_regression_candidate_decisions "
+                "SET labeling_version = CAST(:labeling_version AS jsonb), "
+                "updated_at = :now "
+                "WHERE fingerprint = :fingerprint AND guard_type = :guard_type "
+                "AND labeling_version = CAST(:expected AS jsonb)"
+            ),
+            {
+                "labeling_version": json.dumps(superseded_version),
+                "now": datetime.now(timezone.utc),
+                "fingerprint": fingerprint,
+                "guard_type": "security",
+                "expected": json.dumps(superseded_version),
+            },
+        )
+        await session.commit()
+    assert stale_update.rowcount == 0
+    fresh = await candidates._dispositions()
+    assert (
+        fresh[(fingerprint, "security")].labeling_version.get("superseded") is not True
+    )

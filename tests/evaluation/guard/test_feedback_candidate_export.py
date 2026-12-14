@@ -20,14 +20,13 @@ from echo_v2.evals.feedback_candidates import (
     InvestigationRejection,
     InvestigationReview,
     QueueAnnotation,
-    RepresentativeReview,
     ResolvedGroundTruth,
     assemble_investigation_fragments,
     build_export_report,
     build_investigation_export_report,
-    build_representative_export_report,
     dump_proposal,
     fetch_completed_annotations,
+    investigation_expectation,
     investigation_identity_conflicts,
     resolve_investigation_ground_truth,
     validate_candidates_against_gold,
@@ -464,47 +463,73 @@ def test_dump_proposal_writes_canonical_schema(tmp_path: Path) -> None:
     }
 
 
-# --- representative (stratified sampling) export — direct PostgreSQL source ---
+# --- representative (stratified sampling) candidates — approval fragments ---
+#
+# Representative labels reach Gold through the SAME approval-gated
+# fragment path as investigation labels (there is no unapproved export).
+# These tests cover the approval-time fragment shape the
+# GuardRegressionCandidatesService builds for representative candidates.
 
 
-def representative_snapshot(
+def representative_fragment(
     *,
+    fingerprint: str = "a" * 64,
+    guard_type: str = "security",
+    label: bool = True,
     chat_type: str = "private",
+    sample_id: str = "sample-1",
     messages: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
+    """One approval-time representative fragment (service-shaped)."""
+    resolved = ResolvedGroundTruth(decision=label, source="representative")
+    source_messages = messages if messages is not None else snapshot_messages()
+    case_messages = [
+        {"id": f"{fingerprint[:12]}-m{index}", "sender": m["sender"], "text": m["text"]}
+        for index, m in enumerate(source_messages)
+    ]
     return {
-        "monitored_child": {"user_id": "hash", "name": "monitored-child"},
-        "chat": {"type": chat_type, "id": "hash"},
-        "window": {"start": "2026-12-10T06:00:00+00:00"},
-        "messages": messages if messages is not None else snapshot_messages(),
+        "fingerprint": fingerprint,
+        "case_id": f"representative_{fingerprint[:12]}",
+        "title": "Representative review (production, pseudonymized)",
+        "family": "representative_sampling",
+        "chat_type": chat_type,
+        "split": "candidate",
+        "origin": "real_pseudonymized",
+        "source": "guard-regression-candidates-service",
+        "child_name": "Shay",
+        "messages": case_messages,
+        "guard_type": guard_type,
+        "expectation": investigation_expectation(guard_type, resolved),
+        "review": {
+            "evaluation_id": "evaluation-1",
+            "verdict": "true" if label else "false",
+            "reviewer_user_id": "reviewer-1",
+            "reviewed_at": "2026-12-14T00:00:00+00:00",
+            "ground_truth_source": "representative",
+            "source": "representative",
+            "sample_id": sample_id,
+        },
     }
 
 
-def representative_review(
-    *,
-    sample_id: str = "sample-1",
-    guard_type: str = "security",
-    label: str = "true",
-    chat_type: str = "private",
-    messages: list[dict[str, str]] | None = None,
-) -> RepresentativeReview:
-    return RepresentativeReview(
-        sample_id=sample_id,
-        guard_type=guard_type,
-        label=label,
-        conversation_snapshot=representative_snapshot(
-            chat_type=chat_type, messages=messages
-        ),
-    )
+def _report_from_fragments(fragments: list[dict[str, Any]]):
+    from echo_v2.evals.feedback_candidates import ExportReport
+
+    cases, conflicts = assemble_investigation_fragments(fragments)
+    report = ExportReport()
+    report.rejections = list(conflicts)
+    report.candidates = cases
+    return report
 
 
 def test_representative_security_candidate_is_decision_only_and_valid() -> None:
-    report = build_representative_export_report(
-        [representative_review(label="false")], gold=GOLD
+    report = _report_from_fragments(
+        [representative_fragment(label=False, guard_type="security")]
     )
     assert len(report.candidates) == 1
     case = report.candidates[0].case
     assert case["case_id"].startswith("representative_")
+    assert case["family"] == "representative_sampling"
     assert case["origin"] == "real_pseudonymized"
     assert case["split"] == "candidate"
     checkpoint = case["checkpoints"][0]["security"]
@@ -512,77 +537,122 @@ def test_representative_security_candidate_is_decision_only_and_valid() -> None:
     # Decision-only Security candidates are structurally valid —
     # accepted_child_roles is optional in the canonical schema.
     assert checkpoint["accepted_child_roles"] is None
+    annotation = case["annotations"]["representative_review"]["security"]
+    assert annotation["source"] == "representative"
+    assert annotation["verdict"] == "false"
+    # No production identifiers in the exported annotation.
+    assert "evaluation_id" not in annotation
+    assert "sample_id" not in annotation
+    assert "reviewer_user_id" not in annotation
     validate_candidates_against_gold(report, gold=GOLD)
 
 
-def test_representative_exposure_group_candidate_and_non_group_rejection() -> None:
-    group = representative_review(
-        sample_id="sample-exp",
-        guard_type="exposure",
-        label="true",
-        chat_type="group",
+def test_representative_exposure_group_candidate_valid() -> None:
+    report = _report_from_fragments(
+        [
+            representative_fragment(
+                fingerprint="b" * 64,
+                guard_type="exposure",
+                label=True,
+                chat_type="group",
+            )
+        ]
     )
-    private = representative_review(
-        sample_id="sample-exp-private",
-        guard_type="exposure",
-        label="true",
-        chat_type="private",
-    )
-    report = build_representative_export_report([group, private], gold=GOLD)
     assert len(report.candidates) == 1
     checkpoint = report.candidates[0].case["checkpoints"][0]["exposure"]
     assert checkpoint["accepted_significant_exposure"] == [True]
-    reasons = [reason for _, reason in report.rejections]
-    assert any("non-group chat" in reason for reason in reasons)
+    # Representative labels are binary only — no category is inferred.
+    assert checkpoint["expected_category"] is None
     validate_candidates_against_gold(report, gold=GOLD)
 
 
-def test_representative_insufficient_information_never_becomes_gold() -> None:
-    report = build_representative_export_report(
-        [representative_review(label="insufficient_information")], gold=GOLD
-    )
-    assert report.candidates == []
-    assert report.rejections[0][0] == "sample-1"
-    assert "insufficient_information" in report.rejections[0][1]
-
-
-def test_representative_duplicate_and_conflicting_labels() -> None:
-    first = representative_review(sample_id="sample-a", label="true")
-    same_label = representative_review(sample_id="sample-b", label="true")
-    conflicting = representative_review(sample_id="sample-c", label="false")
-    report = build_representative_export_report(
-        [first, same_label, conflicting], gold=GOLD
+def test_representative_newsletter_channel_candidate_valid() -> None:
+    report = _report_from_fragments(
+        [
+            representative_fragment(
+                fingerprint="c" * 64,
+                guard_type="newsletter",
+                label=True,
+                chat_type="channel",
+                messages=[
+                    {"id": "n1", "sender": "other", "text": "Channel update"},
+                ],
+            )
+        ]
     )
     assert len(report.candidates) == 1
-    reasons = {sample_id: reason for sample_id, reason in report.rejections}
-    assert reasons["sample-b"] == "duplicate of an exported candidate"
-    assert "conflicting labels" in reasons["sample-c"]
+    case = report.candidates[0].case
+    assert case["chat_type"] == "channel"
+    checkpoint = case["checkpoints"][0]["newsletter"]
+    assert checkpoint["accepted_parent_should_know"] == [True]
+    validate_candidates_against_gold(report, gold=GOLD)
 
 
-def test_representative_existing_gold_conversation_becomes_merge_proposal() -> None:
-    gold_case = GOLD.cases[0]
-    messages = [
-        {"id": f"m{index}", "sender": m.sender, "text": m.text}
-        for index, m in enumerate(gold_case.messages)
-    ]
-    report = build_representative_export_report(
-        [representative_review(messages=messages)], gold=GOLD
+def test_representative_fragment_merges_with_investigation_fragment() -> None:
+    fingerprint = "d" * 64
+    investigation = {
+        "fingerprint": fingerprint,
+        "case_id": f"investigation_{fingerprint[:12]}",
+        "title": "Investigation review (production, pseudonymized)",
+        "family": "investigation_feedback",
+        "chat_type": "group",
+        "split": "candidate",
+        "origin": "real_pseudonymized",
+        "source": "guard-regression-candidates-service",
+        "child_name": "Shay",
+        "messages": [
+            {"id": f"{fingerprint[:12]}-m0", "sender": "other", "text": "שלום"}
+        ],
+        "guard_type": "security",
+        "expectation": investigation_expectation(
+            "security", ResolvedGroundTruth(decision=True, source="explicit")
+        ),
+        "review": {
+            "evaluation_id": "evaluation-2",
+            "verdict": "analyzer_correct",
+            "reviewer_user_id": "reviewer-2",
+            "reviewed_at": "2026-12-14T00:00:00+00:00",
+            "ground_truth_source": "explicit",
+            "source": "investigation",
+            "sample_id": None,
+        },
+    }
+    representative = representative_fragment(
+        fingerprint=fingerprint,
+        guard_type="exposure",
+        label=False,
+        chat_type="group",
+    )
+    report = _report_from_fragments([investigation, representative])
+    # One canonical multi-expectation case — never duplicate rows.
+    assert len(report.candidates) == 1
+    case = report.candidates[0].case
+    checkpoint = case["checkpoints"][0]
+    assert checkpoint["security"]["accepted_parent_should_know"] == [True]
+    assert checkpoint["exposure"]["accepted_significant_exposure"] == [False]
+    validate_candidates_against_gold(report, gold=GOLD)
+
+
+def test_representative_duplicate_fragments_reported() -> None:
+    fingerprint = "e" * 64
+    report = _report_from_fragments(
+        [
+            representative_fragment(fingerprint=fingerprint, label=True),
+            representative_fragment(fingerprint=fingerprint, label=False),
+        ]
     )
     assert report.candidates == []
-    assert len(report.merge_proposals) == 1
-    assert report.merge_proposals[0]["existing_case_id"] == gold_case.case_id
+    reasons = [reason for _, reason in report.rejections]
+    assert any("multiple approved security fragments" in reason for reason in reasons)
 
 
 def test_representative_empty_snapshot_rejected() -> None:
-    review = RepresentativeReview(
-        sample_id="sample-empty",
-        guard_type="security",
-        label="true",
-        conversation_snapshot={"chat": {"type": "private"}, "messages": []},
-    )
-    report = build_representative_export_report([review], gold=GOLD)
+    fragment = representative_fragment(fingerprint="f" * 64)
+    fragment["messages"] = []
+    report = _report_from_fragments([fragment])
     assert report.candidates == []
-    assert "empty conversation snapshot" in report.rejections[0][1]
+    reasons = [reason for _, reason in report.rejections]
+    assert any("missing a fingerprint or messages" in reason for reason in reasons)
 
 
 # --- investigation (judge-evaluation human validation) export --------------
@@ -616,10 +686,15 @@ def investigation_review(
         judge_result=judge_result
         if judge_result is not None
         else {"verdict": "correct", "expected_correction": None},
-        conversation_snapshot=representative_snapshot(
-            chat_type=chat_type if chat_type is not None else security_chat,
-            messages=messages if messages is not None else snapshot_messages(),
-        ),
+        conversation_snapshot={
+            "monitored_child": {"user_id": "hash", "name": "monitored-child"},
+            "chat": {
+                "type": chat_type if chat_type is not None else security_chat,
+                "id": "hash",
+            },
+            "window": {"start": "2026-12-10T06:00:00+00:00"},
+            "messages": messages if messages is not None else snapshot_messages(),
+        },
     )
 
 
@@ -1202,3 +1277,241 @@ def test_assembled_cases_strip_production_identifiers() -> None:
     assert not conflicts
     annotation = cases[0].case["annotations"]["investigation_review"]["security"]
     assert set(annotation) == {"verdict", "reviewed_at", "ground_truth_source"}
+
+
+# --- auxiliary-label contracts and cross-source merge semantics ------------
+
+
+def test_explicit_ground_truth_supports_all_analyzer_category_contracts() -> None:
+    from echo_v2.evals.feedback_candidates import _explicit_ground_truth
+
+    security = _explicit_ground_truth(
+        "security",
+        {"decision": True, "category": "bullying", "child_role": "target"},
+    )
+    assert isinstance(security, ResolvedGroundTruth)
+    assert (security.decision, security.category, security.child_role) == (
+        True,
+        "bullying",
+        "target",
+    )
+    exposure = _explicit_ground_truth(
+        "exposure", {"decision": True, "category": "sexual_harm"}
+    )
+    assert isinstance(exposure, ResolvedGroundTruth)
+    assert exposure.category == "sexual_harm"
+    newsletter = _explicit_ground_truth(
+        "newsletter", {"decision": True, "category": "scam"}
+    )
+    assert isinstance(newsletter, ResolvedGroundTruth)
+    assert newsletter.category == "scam"
+    # Out-of-contract values are rejected, never silently dropped.
+    for guard_type, payload in (
+        ("security", {"decision": True, "category": "not_a_category"}),
+        ("exposure", {"decision": True, "category": "scam"}),
+        ("newsletter", {"decision": True, "category": "bullying"}),
+        ("security", {"decision": True, "child_role": "not_a_role"}),
+        ("newsletter", {"decision": True, "child_role": "target"}),
+        ("exposure", {"decision": True, "child_role": "target"}),
+        ("security", {"decision": False, "category": "bullying"}),
+    ):
+        rejected = _explicit_ground_truth(guard_type, payload)
+        assert isinstance(rejected, InvestigationRejection), (guard_type, payload)
+
+
+def test_endorsed_outputs_carry_categories_for_all_guard_types() -> None:
+    analyzer = resolve_investigation_ground_truth(
+        investigation_review(
+            guard_type="security",
+            analyzer_output={
+                "parent_should_know": True,
+                "category": "violence",
+                "child_role": "participant",
+            },
+        )
+    )
+    assert isinstance(analyzer, ResolvedGroundTruth)
+    assert (analyzer.category, analyzer.child_role) == ("violence", "participant")
+    judge = resolve_investigation_ground_truth(
+        investigation_review(
+            guard_type="newsletter",
+            verdict="judge_correct",
+            analyzer_output={"parent_should_know": True, "category": "gambling"},
+            judge_result={
+                "verdict": "incorrect",
+                "expected_correction": {
+                    "decision": True,
+                    "category": "scam",
+                    "evidence_message_ids": [],
+                },
+            },
+        )
+    )
+    assert isinstance(judge, ResolvedGroundTruth)
+    assert judge.category == "scam"
+    assert judge.source == "judge_correction"
+    # Out-of-contract or negative-decision categories never become labels.
+    dropped = resolve_investigation_ground_truth(
+        investigation_review(
+            guard_type="security",
+            analyzer_output={"parent_should_know": True, "category": "scam"},
+        )
+    )
+    assert isinstance(dropped, ResolvedGroundTruth)
+    assert dropped.category is None
+
+
+def test_resolve_representative_ground_truth_auxiliary_contracts() -> None:
+    from echo_v2.evals.feedback_candidates import (
+        resolve_representative_ground_truth,
+        validate_representative_auxiliary_labels,
+    )
+
+    security = resolve_representative_ground_truth(
+        "security", "true", {"category": "coercion", "child_role": "bystander"}
+    )
+    assert isinstance(security, ResolvedGroundTruth)
+    assert (security.decision, security.category, security.child_role) == (
+        True,
+        "coercion",
+        "bystander",
+    )
+    assert security.source == "representative"
+    newsletter = resolve_representative_ground_truth(
+        "newsletter", "true", {"category": "self_harm"}
+    )
+    assert isinstance(newsletter, ResolvedGroundTruth)
+    assert newsletter.category == "self_harm"
+    binary_only = resolve_representative_ground_truth("exposure", "false", None)
+    assert isinstance(binary_only, ResolvedGroundTruth)
+    assert (binary_only.decision, binary_only.category) == (False, None)
+    for guard_type, label, auxiliary in (
+        ("security", "true", {"category": "scam"}),
+        ("exposure", "true", {"category": "gambling"}),
+        ("newsletter", "true", {"category": "bullying"}),
+        ("security", "false", {"category": "bullying"}),
+        ("exposure", "true", {"child_role": "target"}),
+        ("security", "true", {"child_role": "not_a_role"}),
+        ("security", "insufficient_information", {"category": "bullying"}),
+    ):
+        rejected = resolve_representative_ground_truth(guard_type, label, auxiliary)
+        assert isinstance(rejected, InvestigationRejection), (
+            guard_type,
+            label,
+            auxiliary,
+        )
+    # The API validator mirrors the resolver; absent labels are valid.
+    assert (
+        validate_representative_auxiliary_labels("security", "true", None, None) is None
+    )
+    assert (
+        validate_representative_auxiliary_labels(
+            "security", "true", "bullying", "target"
+        )
+        is None
+    )
+    error = validate_representative_auxiliary_labels("exposure", "true", None, "target")
+    assert error is not None and "child role" in error
+
+
+def test_merge_ground_truths_missing_auxiliary_is_not_a_contradiction() -> None:
+    from echo_v2.evals.feedback_candidates import merge_ground_truths
+
+    representative = ResolvedGroundTruth(decision=True, source="representative")
+    investigation = ResolvedGroundTruth(
+        decision=True, category="bullying", child_role="target", source="explicit"
+    )
+    merged, provenance = merge_ground_truths([representative, investigation])
+    assert isinstance(merged, ResolvedGroundTruth)
+    assert (merged.decision, merged.category, merged.child_role) == (
+        True,
+        "bullying",
+        "target",
+    )
+    assert provenance == {"category": "explicit", "child_role": "explicit"}
+    # A single label keeps its own source and provenance.
+    single, single_provenance = merge_ground_truths([investigation])
+    assert single is investigation
+    assert single_provenance == {
+        "category": "explicit",
+        "child_role": "explicit",
+    }
+
+
+def test_merge_ground_truths_rejects_explicit_conflicts() -> None:
+    from echo_v2.evals.feedback_candidates import merge_ground_truths
+
+    decision_conflict, _ = merge_ground_truths(
+        [
+            ResolvedGroundTruth(decision=True, source="representative"),
+            ResolvedGroundTruth(decision=False, source="explicit"),
+        ]
+    )
+    assert isinstance(decision_conflict, InvestigationRejection)
+    assert "conflicting decisions" in decision_conflict.reason
+    category_conflict, _ = merge_ground_truths(
+        [
+            ResolvedGroundTruth(decision=True, category="bullying"),
+            ResolvedGroundTruth(decision=True, category="violence"),
+        ]
+    )
+    assert isinstance(category_conflict, InvestigationRejection)
+    assert "conflicting category" in category_conflict.reason
+    role_conflict, _ = merge_ground_truths(
+        [
+            ResolvedGroundTruth(decision=True, child_role="target"),
+            ResolvedGroundTruth(decision=True, child_role="bystander"),
+        ]
+    )
+    assert isinstance(role_conflict, InvestigationRejection)
+    assert "conflicting child_role" in role_conflict.reason
+
+
+def test_identity_conflicts_use_merge_semantics() -> None:
+    snapshot = {"chat": {"type": "private"}, "messages": snapshot_messages()}
+    compatible = [
+        investigation_review(
+            evaluation_id="eval-a",
+            verdict="both_incorrect",
+            explicit_ground_truth={"decision": True, "category": "bullying"},
+            messages=snapshot["messages"],
+        ),
+    ]
+    # A representative true (decision-only) on the same conversation is a
+    # compatible enrichment, not a conflict — handled via merge_ground_truths
+    # over both sources in the service; here the pure investigation side
+    # stays non-conflicting for the enriched pair.
+    assert investigation_identity_conflicts(compatible) == set()
+    conflicting = [
+        investigation_review(
+            evaluation_id="eval-b",
+            verdict="both_incorrect",
+            explicit_ground_truth={"decision": True, "category": "bullying"},
+            messages=snapshot["messages"],
+        ),
+        investigation_review(
+            evaluation_id="eval-c",
+            verdict="both_incorrect",
+            explicit_ground_truth={"decision": True, "category": "violence"},
+            messages=snapshot["messages"],
+        ),
+    ]
+    conflicts = investigation_identity_conflicts(conflicting)
+    assert len(conflicts) == 1
+
+
+def test_investigation_expectation_carries_categories() -> None:
+    security = investigation_expectation(
+        "security",
+        ResolvedGroundTruth(decision=True, category="coercion", child_role="target"),
+    )
+    assert security["accepted_categories"] == ["coercion"]
+    assert security["accepted_child_roles"] == ["target"]
+    newsletter = investigation_expectation(
+        "newsletter", ResolvedGroundTruth(decision=True, category="scam")
+    )
+    assert newsletter["accepted_categories"] == ["scam"]
+    decision_only = investigation_expectation(
+        "newsletter", ResolvedGroundTruth(decision=False)
+    )
+    assert decision_only["accepted_categories"] is None

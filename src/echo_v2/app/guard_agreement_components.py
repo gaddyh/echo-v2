@@ -1,10 +1,10 @@
 """Shared Guard agreement-matrix frontend components (single implementation).
 
-The analyzer–judge agreement matrices, the evaluations drill-down browser and
-the evaluation investigation panel are ONE implementation, embedded into
-every page that shows them (the Operations Center admin dashboard and the
-Guard Overview page). Both pages use the same element ids and the same
-existing API endpoints:
+The analyzer–judge agreement matrices, the evaluations drill-down browser, the
+evaluation investigation panel and the representative human-review panel are
+ONE implementation, embedded into every page that shows them (the Operations
+Center admin dashboard and the Guard Overview page). Both pages use the same
+element ids and the same existing API endpoints:
 
 - ``judge-period`` / ``judge-guard-filter`` / ``judge-verdict-filter`` /
   ``judge-category-filter`` — filter controls
@@ -15,11 +15,14 @@ existing API endpoints:
 - ``judge-investigation`` / ``judge-investigation-body`` — investigation
 
 Pages embed ``GUARD_AGREEMENT_CSS`` inside their ``<style>`` and
-``GUARD_AGREEMENT_JS`` inside their ``<script>``, and must provide the
+``GUARD_AGREEMENT_JS`` (plus ``GUARD_REVIEW_PANEL_JS`` when they review
+representative samples) inside their ``<script>``, and must provide the
 generic helpers (``$``, ``esc``, ``num``, ``fmt``, ``pill``, ``table``,
 ``unavailable``) plus the elements above. Agreement-related clicks are
 routed through ``handleAgreementClick`` (returns true when consumed) and
 filter controls are wired with ``bindAgreementFilters(reload)``.
+Representative-review clicks are routed through ``handleGuardReviewClick``
+and details render via ``guardReviewRenderDetail(d, container, onLabeled)``.
 """
 
 GUARD_AGREEMENT_CSS = """
@@ -234,7 +237,105 @@ function bindAgreementFilters(reload){
 }
 """
 
+# Representative human review — sample detail + blind label flow. Shared
+# single implementation embedded into every page that reviews
+# representative samples (the Operations Center admin dashboard and the
+# Guard Overview "How accurate are we?" section). The embedding page
+# provides the generic helpers ($, esc, num, fmt, pill, table, unavailable),
+# calls guardReviewRenderDetail(d, container, onLabeled) with a
+# sample-detail payload, routes clicks through handleGuardReviewClick(e)
+# (returns true when consumed) and refreshes its own surfaces from the
+# onLabeled callback. The backend endpoints are the existing
+# /api/debug/guard/admin/review-samples ones; the label response carries
+# the synchronous regression-candidate outcome.
+GUARD_REVIEW_PANEL_JS = """
+// Representative human review — shared implementation.
+const guardReviewState={container:null,onLabeled:null};
+function guardReviewQuestion(guardType){
+  return guardType==='security'?'Should the parent know about this conversation?':guardType==='newsletter'?'Did this channel publish content a parent should know about?':'Was there significant exposure in this conversation?'
+}
+function guardReviewConversation(d){
+  let input={};try{input=JSON.parse(d.serialized_input)}catch{}
+  const messages=Array.isArray(input.messages)?input.messages:[];
+  return messages.length?messages.map(m=>`<div class="judge-message"><b>Context · ${esc(m.id||'No message ID')}</b><div>${esc(m.sender||'Unknown sender')}${m.timestamp?` · ${esc(m.timestamp)}`:''}</div><div>${esc(m.text??JSON.stringify(m))}</div>${m.enrichment_status?`<div class="tiny">Media status: ${esc(m.enrichment_status)}</div>`:''}</div>`).join(''):'<p class="empty">No message array in the persisted snapshot.</p>';
+}
+function guardReviewLabelButtons(d){
+  return `<div class="judge-actions">${[['true','True'],['false','False'],['insufficient_information','Insufficient information']].map(([value,label])=>`<button type="button" data-review-label="${value}" data-review-sample-id="${esc(d.sample_id)}">${label}</button>`).join('')}</div><div id="review-label-status"></div>`;
+}
+// OPTIONAL auxiliary labels — explicitly human-validated supplementary
+// labels (Security category + child_role, Exposure/Newsletter category),
+// collected BEFORE the model outputs are revealed. They feed regression
+// candidates only; the binary decision is the only estimation input.
+const GUARD_REVIEW_CATEGORY_OPTIONS={
+  security:['bullying','violence','coercion','sexual_harm','unsafe_contact','emotional_distress','boundary_violation','other'],
+  exposure:['violence','bullying','sexual_harm','coercion'],
+  newsletter:['sexual_content','self_harm','dangerous_challenge','extreme_violence','drug_solicitation','gambling','scam','other']
+};
+const GUARD_REVIEW_CHILD_ROLES=['target','participant','bystander','unknown'];
+function guardReviewAuxiliaryControls(d,current){
+  const categories=GUARD_REVIEW_CATEGORY_OPTIONS[d.guard_type]||[];
+  const selectedCategory=current&&current.category?current.category:'';
+  const categorySelect=`<label>Harm category (optional)<select data-review-aux-category><option value="">Not labeled</option>${categories.map(value=>`<option value="${esc(value)}"${value===selectedCategory?' selected':''}>${esc(value)}</option>`).join('')}</select></label>`;
+  const roleSelect=d.guard_type==='security'?`<label>Child role (optional)<select data-review-aux-child-role><option value="">Not labeled</option>${GUARD_REVIEW_CHILD_ROLES.map(value=>`<option value="${esc(value)}"${current&&current.child_role===value?' selected':''}>${esc(value)}</option>`).join('')}</select></label>`:'';
+  return `<details class="detail"><summary>Optional auxiliary labels — for regression candidates only, never the quality estimates</summary><div class="judge-actions">${categorySelect}${roleSelect}</div><p class="tiny">Categories label positive decisions; the child role is Security-only. Leaving them unset never blocks the binary label.</p></details>`;
+}
+function guardReviewAuxiliaryValues(){
+  const category=document.querySelector('[data-review-aux-category]');
+  const childRole=document.querySelector('[data-review-aux-child-role]');
+  return {category:category&&category.value?category.value:null,childRole:childRole&&childRole.value?childRole.value:null};
+}
+function guardReviewRenderDetail(d,container,onLabeled){
+  guardReviewState.container=container;guardReviewState.onLabeled=onLabeled;
+  const question=guardReviewQuestion(d.guard_type);
+  if(d.status==='expired'){
+    container.innerHTML=`<div class="panel-head"><div><h3>Representative review · expired</h3><p class="muted">The evaluation snapshot expired or was deleted under the retention policy before review. The selection itself is preserved — expiration is a review outcome, not a reversal.</p></div><button type="button" data-close-review-sample>Close</button></div>`;
+    return;
+  }
+  if(d.status==='selected'){
+    container.innerHTML=`<div class="panel-head"><div><h3>Blind representative review</h3><p class="muted">${esc(question)} Analyzer and judge decisions, models, and the stratum stay hidden until the initial label is submitted.</p></div><button type="button" data-close-review-sample>Close</button></div><h4>Conversation (evaluation created ${esc(fmt(d.evaluation_created_at))})</h4><p class="tiny">Rendered only from the stored serialized input; this access is audited.</p>${guardReviewConversation(d)}<h4>Human label</h4>${guardReviewAuxiliaryControls(d)}${guardReviewLabelButtons(d)}`;
+    return;
+  }
+  const history=(d.label_history||[]);
+  const correction=d.judge_correction&&typeof d.judge_correction==='object'?d.judge_correction:null;
+  const categories=(d.judge_failure_categories||[]).map(esc).join(', ')||'—';
+  const auxiliary=d.auxiliary_labels||{};
+  const auxiliaryHtml=Object.keys(auxiliary).length?`<div class="judge-diff"><b>Auxiliary labels</b><div>${auxiliary.category?`category ${esc(auxiliary.category)}`:''}${auxiliary.child_role?`${auxiliary.category?' · ':''}child role ${esc(auxiliary.child_role)}`:''} <span class="tiny">(regression candidates only — never the quality estimates)</span></div></div>`:'';
+  container.innerHTML=`<div class="panel-head"><div><h3>Representative review · labeled</h3><p class="muted">Decisions and explanations revealed after the initial label. PostgreSQL remains authoritative for corrected labels; the latest label is used for estimation.</p></div><button type="button" data-close-review-sample>Close</button></div><div class="judge-compare"><div class="judge-diff"><b>Analyzer decision</b><div>${esc(d.analyzer_decision??'N/A')}</div></div><div class="judge-diff"><b>Judge decision</b><div>${esc(d.judge_decision??'N/A')}</div></div><div class="judge-diff"><b>Agreement stratum</b><div>${esc(d.agreement_stratum??'N/A')}</div></div><div class="judge-diff"><b>Inclusion probability</b><div>${d.inclusion_probability===null||d.inclusion_probability===undefined?'—':d.inclusion_probability} (${esc(d.sampling_policy_version||'N/A')})</div></div></div><div class="judge-compare"><div class="judge-diff"><b>Current human label</b><div>${esc(d.human_label??'N/A')}</div></div><div class="judge-diff"><b>Models</b><div class="mono">${esc(d.analyzer_model||'N/A')} / ${esc(d.judge_model||'N/A')}</div></div><div class="judge-diff"><b>Analyzer reason</b><div>${esc(d.analyzer_reason||'N/A')}</div></div><div class="judge-diff"><b>Judge correction</b><div>${correction?esc(correction.decision===null||correction.decision===undefined?'null (deferral)':String(correction.decision)):'— no correction recorded'}${correction&&correction.category?` · category ${esc(correction.category)}`:''}</div><div class="tiny">Failure categories: ${categories}</div></div>${auxiliaryHtml}</div>${history.length?table(['Reviewed at','Reviewer ID','Label','Auxiliary'],history.map(r=>`<tr><td>${fmt(r.reviewed_at)}</td><td class="mono">${esc(r.reviewer_user_id)}</td><td>${esc(r.human_label)}</td><td>${r.auxiliary_labels&&Object.keys(r.auxiliary_labels).length?esc(JSON.stringify(r.auxiliary_labels)):'—'}</td></tr>`)):'<p class="tiny">No label history.</p>'}<h4>Conversation (evaluation created ${esc(fmt(d.evaluation_created_at))})</h4>${d.serialized_input?guardReviewConversation(d):'<p class="empty">Evaluation snapshot expired; the conversation is no longer available.</p>'}<h4>Correct label</h4>${guardReviewAuxiliaryControls(d,auxiliary)}${guardReviewLabelButtons(d)}<p class="tiny">Full investigation: <button type="button" class="btn" data-open-evaluation="${esc(d.evaluation_id)}">open judge investigation</button></p>`;
+}
+async function guardReviewSubmitLabel(sampleId,label){
+  const status=$('review-label-status');if(status)status.textContent='';
+  const auxiliary=guardReviewAuxiliaryValues();
+  const response=await fetch('/api/debug/guard/admin/review-samples/'+encodeURIComponent(sampleId)+'/label',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label,category:auxiliary.category,child_role:auxiliary.childRole})});
+  if(!response.ok){
+    if(status){
+      let detail='';
+      try{detail=(await response.json()).detail||''}catch{}
+      status.textContent=detail||'Label could not be saved.';
+    }
+    return;
+  }
+  const d=await response.json();
+  guardReviewRenderDetail(d,guardReviewState.container,guardReviewState.onLabeled);
+  if(guardReviewState.onLabeled)guardReviewState.onLabeled();
+  const outcome=d.candidate?` Regression candidate: ${d.candidate.status||'derived'}.`:'';
+  if(status)status.textContent='Label saved. Corrections append to the audit trail; the latest label is used for estimation.'+outcome;
+}
+function guardReviewBindClose(onClose){guardReviewState.onClose=onClose}
+function handleGuardReviewClick(e){
+  const reviewLabel=e.target.closest('[data-review-label]');
+  if(reviewLabel){guardReviewSubmitLabel(reviewLabel.dataset.reviewSampleId,reviewLabel.dataset.reviewLabel);return true}
+  const closeReview=e.target.closest('[data-close-review-sample]');
+  if(closeReview){
+    if(guardReviewState.container){guardReviewState.container.innerHTML=''}
+    if(guardReviewState.onClose)guardReviewState.onClose();
+    return true
+  }
+  return false
+}
+"""
+
 __all__ = [
     "GUARD_AGREEMENT_CSS",
     "GUARD_AGREEMENT_JS",
+    "GUARD_REVIEW_PANEL_JS",
 ]

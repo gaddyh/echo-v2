@@ -179,7 +179,13 @@ surfaces. For AI-cost metric semantics, see
   observations (DB-level check). Rendered as the "Representative human
   review" panel in the AI Quality tab of the admin dashboard; driven by
   the hourly `GuardReviewSamplingService` sweep, enabled only via
-  `GUARD_REVIEW_SAMPLING_ENABLED` (default `false`).
+  `GUARD_REVIEW_SAMPLING_ENABLED` (default `false`). The queue,
+  coverage and estimator population is restricted to the bounded
+  conversation-window architecture era
+  (`GUARD_BOUNDED_WINDOW_CUTOVER`, 2026-12-12 03:27:59 UTC — verified
+  from the migration-0079 backfill stamp; pre-cutover selections stay
+  in the frame for audit and are reported as `pre_cutover_*` counters,
+  never deleted or resampled).
 - `/judge-agreement` renders binary 2×2 matrices (Security and
   Exposure) per guard type with per-cell counts/percentages plus, since
   the stratified review sampling rollout, per-cell selected/reviewed

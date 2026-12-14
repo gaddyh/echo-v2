@@ -1,34 +1,47 @@
-"""Investigation-derived canonical Gold regression candidates.
+"""Feedback-derived canonical Gold regression candidates.
 
-Completes the investigation feedback loop: every human validation submitted
-from the shared investigation panel (``guard_judge_review_events`` rows with
-``event_type='human_review'``) is turned — synchronously and deterministically,
-with no LLM calls — into an actionable regression candidate for canonical
-Gold, manageable from the Guard Overview page.
+Completes the feedback loops: every human validation submitted from the
+shared investigation panel (``guard_judge_review_events`` rows with
+``event_type='human_review'``) AND every valid representative review label
+(``guard_review_samples`` rows recorded blind in the stratified sample) is
+turned — synchronously and deterministically, with no LLM calls — into an
+actionable regression candidate for canonical Gold, manageable from the
+Guard Overview page.
 
 Architecture (derive + decisions table):
 
-* Candidates are **derived on read** from the review events, the exact
-  persisted evaluation snapshots (byte-exact ``serialized_input``, sanitized)
-  and the canonical Gold file. Nothing derivable is persisted.
+* Candidates are **derived on read** from the review events, the
+  representative labels, the exact persisted evaluation snapshots
+  (byte-exact ``serialized_input``, sanitized) and the canonical Gold
+  file. Nothing derivable is persisted.
 * Only genuinely non-derivable human decisions are persisted:
   ``guard_regression_candidate_decisions`` approve/reject dispositions keyed
   by conversation fingerprint AND guard type (labels for different guard
-  types never overwrite each other and are never contradictions).
+  types never overwrite each other and are never contradictions). One
+  candidate lifecycle and one approval mechanism serve BOTH feedback
+  sources — source is attribution, never a separate path.
+* Representative annotations establish binary ground truth only — no
+  category, child role or evidence correctness is inferred from them,
+  and representative labels are never modified by approval, rejection or
+  label enrichment.
 * Approval binds to the effective labeling version — a later correction
-  surfaces as ``conflict`` and requires re-approval before the candidate can
-  be exported. Approval snapshots the sanitized canonical case fragment so
-  the export works after the evaluation snapshot expires (the disposition
-  row is child-account-cascaded; pseudonymized, never anonymous — see the
-  retention matrix in ``docs/privacy-launch-readiness.md``).
+  (from either source) surfaces as ``conflict`` and requires re-approval
+  before the candidate can be exported. Approval snapshots the sanitized
+  canonical case fragment so the export works after the evaluation
+  snapshot expires (the disposition row is child-account-cascaded;
+  pseudonymized, never anonymous — see the retention matrix in
+  ``docs/privacy-launch-readiness.md``).
 * Gold-membership statuses read the deployed ``canonical_v1.json``
   read-only (content-hash labeled, cached) and are indicative only; the
   export script remains the authoritative gate. A missing/unreadable file
   degrades Gold-dependent checks to "unknown" — never fabricated.
-* Selection-biased by construction (admins open specific investigations):
-  candidates only. Never a representative observation
+* Selection-biased feedback (investigations open specific evaluations) and
+  representative labels share the candidate lifecycle, but only
+  representative labels enter quality estimation — investigation
+  feedback never becomes a representative observation
   (``guard_review_samples`` / PPI stay untouched — the DB CHECK on
-  ``guard_judge_review_events`` already enforces the separation).
+  ``guard_judge_review_events`` already enforces the separation), and
+  regression approval or rejection never affects the estimator.
 """
 
 from __future__ import annotations
@@ -37,7 +50,7 @@ import hashlib
 import json
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -55,11 +68,14 @@ from echo_v2.evals.canonical import (
     load_canonical_gold,
 )
 from echo_v2.evals.feedback_candidates import (
+    InvestigationRejection,
     InvestigationReview,
     ResolvedGroundTruth,
     assemble_investigation_fragments,
     investigation_expectation,
+    merge_ground_truths,
     resolve_investigation_ground_truth,
+    resolve_representative_ground_truth,
 )
 from echo_v2.persistence.orm import GuardRegressionCandidateDecisionRow
 from echo_v2.services.guard_parent_feedback_review_payload import (
@@ -94,7 +110,15 @@ _DEFAULT_GOLD_PATH = (
 
 @dataclass(frozen=True)
 class _Derived:
-    """One derived candidate (or non-candidate outcome) per evaluation."""
+    """One derived candidate (or non-candidate outcome) per evaluation.
+
+    ``source`` records the feedback surface that produced the label:
+    ``investigation`` (a ``human_review`` event from the shared
+    investigation panel) or ``representative`` (a blind label from the
+    stratified representative sample). ``review_event_id`` is the id of
+    the labeling reference — the review event for investigation items,
+    the sample row for representative items (``sample_id``).
+    """
 
     evaluation_id: str
     assessment_id: str
@@ -112,6 +136,12 @@ class _Derived:
     judge_decision: bool | None
     failure_categories: list[str]
     snapshot: dict[str, Any]
+    source: str = "investigation"
+    sample_id: str | None = None
+    # Per-field provenance of the identity-merged auxiliary labels
+    # ({"category": "investigation", ...}) — which feedback source
+    # contributed each explicitly assigned label.
+    label_provenance: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -167,7 +197,9 @@ class GuardRegressionCandidatesService:
             target, dispositions, gold, identity_conflicts=conflicts
         )
 
-    async def process_submission(self, evaluation_id: str) -> dict[str, Any] | None:
+    async def process_submission(
+        self, evaluation_id: str, *, session: AsyncSession | None = None
+    ) -> dict[str, Any] | None:
         """Synchronous post-submission processing: outcome + reconciliation.
 
         Derives the identity state after a new review event and durably
@@ -177,13 +209,21 @@ class GuardRegressionCandidatesService:
         again merely because its source evaluation or review events later
         expired — the invalidation is persisted while the supersession is
         observable.
+
+        Pass ``session`` to run inside a caller-owned transaction (no
+        commit here) so the label and this invalidation commit atomically
+        — a crash between them can never leave a superseded approval
+        un-marked. The invalidating UPDATE is guarded by the labeling
+        version it read (optimistic concurrency): a concurrently
+        re-approved disposition is never clobbered by a stale
+        supersession marker.
         """
-        derived = await self._derive()
+        derived = await self._derive(session=session)
         target = self._find(derived, evaluation_id)
         if target is None:
             return None
         if target.fingerprint:
-            dispositions = await self._dispositions()
+            dispositions = await self._dispositions(session=session)
             disposition = dispositions.get((target.fingerprint, target.guard_type))
             if (
                 disposition is not None
@@ -198,22 +238,42 @@ class GuardRegressionCandidatesService:
                     "superseded": True,
                     "superseded_by_event": target.review_event_id,
                 }
-                async with self._session_factory() as session:
-                    await session.execute(
+
+                async def _invalidate(active: AsyncSession) -> None:
+                    await active.execute(
                         text(
                             "UPDATE guard_regression_candidate_decisions "
                             "SET labeling_version = CAST(:labeling_version AS jsonb), "
                             "updated_at = :now "
-                            "WHERE fingerprint = :fingerprint AND guard_type = :guard_type"
+                            "WHERE fingerprint = :fingerprint "
+                            "AND guard_type = :guard_type "
+                            "AND labeling_version = CAST(:expected AS jsonb)"
                         ),
                         {
                             "labeling_version": json.dumps(labeling_version),
                             "now": datetime.now(timezone.utc),
                             "fingerprint": disposition.fingerprint,
                             "guard_type": disposition.guard_type,
+                            "expected": json.dumps(disposition.labeling_version),
                         },
                     )
-                    await session.commit()
+
+                if session is not None:
+                    await _invalidate(session)
+                else:
+                    async with self._session_factory() as own:
+                        await _invalidate(own)
+                        await own.commit()
+        if session is not None:
+            derived = await self._derive(session=session)
+            target = self._find(derived, evaluation_id)
+            if target is None:
+                return None
+            dispositions = await self._dispositions(session=session)
+            conflicts = self._identity_conflicts(derived)
+            return self._candidate_view(
+                target, dispositions, self._load_gold()[0], identity_conflicts=conflicts
+            )
         return await self.outcome_for_evaluation(evaluation_id)
 
     async def list_candidates(
@@ -221,6 +281,7 @@ class GuardRegressionCandidatesService:
         *,
         guard_type: str | None = None,
         status: str | None = None,
+        source: str | None = None,
         limit: int = 50,
         before_reviewed_at: datetime | None = None,
         before_evaluation_id: str | None = None,
@@ -230,6 +291,8 @@ class GuardRegressionCandidatesService:
             raise ValueError(f"invalid guard type: {guard_type}")
         if status is not None and status not in _STATUSES:
             raise ValueError(f"invalid candidate status: {status}")
+        if source is not None and source not in ("investigation", "representative"):
+            raise ValueError(f"invalid candidate source: {source}")
         if (before_reviewed_at is None) != (before_evaluation_id is None):
             raise ValueError(
                 "cursor requires both before_reviewed_at and before_evaluation_id"
@@ -248,6 +311,8 @@ class GuardRegressionCandidatesService:
             views = [view for view in views if view["guard_type"] == guard_type]
         if status is not None:
             views = [view for view in views if view["status"] == status]
+        if source is not None:
+            views = [view for view in views if source in view["sources"]]
         views.sort(
             key=lambda view: (view["reviewed_at"], view["evaluation_id"]), reverse=True
         )
@@ -353,6 +418,9 @@ class GuardRegressionCandidatesService:
             "child_role": target.ground_truth.child_role,
             "review_event_id": target.review_event_id,
             "reviewed_at": target.reviewed_at.isoformat(),
+            "source": target.source,
+            "sample_id": target.sample_id,
+            "provenance": target.label_provenance,
         }
         # SQLAlchemy's JSONB bind serializes None to JSON null (not SQL
         # NULL), which the case-state CHECK rejects — bind SQL NULL for
@@ -397,8 +465,22 @@ class GuardRegressionCandidatesService:
     # Derivation
     # ------------------------------------------------------------------
 
-    async def _derive(self, *, evaluation_id: str | None = None) -> list[_Derived]:
-        """Derive the latest-review candidate state per evaluation."""
+    async def _derive(
+        self,
+        *,
+        evaluation_id: str | None = None,
+        session: AsyncSession | None = None,
+    ) -> list[_Derived]:
+        """Derive the latest-review candidate state per evaluation.
+
+        Two feedback sources share one lifecycle: investigation human
+        validations (``human_review`` events) and representative review
+        labels (``guard_review_samples``). Both are derived per
+        evaluation with the same identity, conflict and approval
+        semantics — the source is attribution, never a separate path.
+        Pass ``session`` to read through a caller-owned (uncommitted)
+        transaction.
+        """
         query = """
         WITH latest AS (
             SELECT DISTINCT ON (evaluation_id)
@@ -423,9 +505,174 @@ class GuardRegressionCandidatesService:
         if evaluation_id is not None:
             query += " WHERE l.evaluation_id = CAST(:evaluation_id AS uuid)"
             params["evaluation_id"] = evaluation_id
-        async with self._session_factory() as session:
-            rows = (await session.execute(text(query), params)).mappings().all()
-            return [self._derive_one(row) for row in rows]
+
+        async def _run(active: AsyncSession) -> list[_Derived]:
+            rows = (await active.execute(text(query), params)).mappings().all()
+            collected = [self._derive_one(row) for row in rows]
+            representative_query = """
+            SELECT s.id::text AS sample_id,
+                   s.evaluation_id::text AS evaluation_id,
+                   s.assessment_id::text AS assessment_id,
+                   s.guard_type, s.human_label,
+                   s.analyzer_decision AS frame_analyzer_decision,
+                   s.judge_decision AS frame_judge_decision,
+                   s.reviewer_user_id::text AS reviewer_user_id,
+                   s.reviewed_at,
+                   j.child_user_id::text AS child_user_id,
+                   j.judge_result, j.serialized_input,
+                   aux.ground_truth AS auxiliary_labels
+            FROM guard_review_samples s
+            JOIN guard_judge_evaluations j ON j.id = s.evaluation_id
+            LEFT JOIN LATERAL (
+                SELECT e.ground_truth
+                FROM guard_judge_review_events e
+                WHERE e.sample_id = s.id
+                  AND e.event_type = 'representative_review'
+                ORDER BY e.created_at DESC
+                LIMIT 1
+            ) aux ON TRUE
+            WHERE s.status = 'reviewed' AND s.human_label IS NOT NULL
+            """
+            representative_params: dict[str, Any] = {}
+            if evaluation_id is not None:
+                representative_query += (
+                    " AND s.evaluation_id = CAST(:evaluation_id AS uuid)"
+                )
+                representative_params["evaluation_id"] = evaluation_id
+            representative_rows = (
+                (
+                    await active.execute(
+                        text(representative_query), representative_params
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            collected.extend(
+                self._derive_representative_one(row) for row in representative_rows
+            )
+            return self._with_effective_labels(collected)
+
+        if session is not None:
+            return await _run(session)
+        async with self._session_factory() as own:
+            return await _run(own)
+
+    @staticmethod
+    def _with_effective_labels(
+        derived: list[_Derived],
+    ) -> list[_Derived]:
+        """Apply the identity-merged effective ground truths.
+
+        Cross-source reconciliation: a MISSING auxiliary label is never a
+        contradiction — every item of one (fingerprint, guard type)
+        identity carries the MERGED effective labels (decision must agree;
+        auxiliary fields take the explicitly assigned value, with field
+        provenance recording which source contributed it). Identities
+        whose labels cannot merge (different decisions or two different
+        explicitly-assigned auxiliary values) keep each item's own labels
+        and are conflicted via ``_identity_conflicts``.
+        """
+        by_identity: dict[tuple[str, str], list[_Derived]] = {}
+        for item in derived:
+            if item.fingerprint and item.ground_truth is not None:
+                by_identity.setdefault((item.fingerprint, item.guard_type), []).append(
+                    item
+                )
+        merged: dict[tuple[str, str], tuple[ResolvedGroundTruth, dict[str, str]]] = {}
+        for key, items in by_identity.items():
+            outcome, provenance = merge_ground_truths(
+                [item.ground_truth for item in items if item.ground_truth is not None]
+            )
+            if not isinstance(outcome, InvestigationRejection):
+                merged[key] = (outcome, provenance or {})
+        effective: list[_Derived] = []
+        for item in derived:
+            key = (item.fingerprint, item.guard_type)
+            entry = merged.get(key) if item.fingerprint else None
+            if entry is None:
+                effective.append(item)
+                continue
+            outcome, provenance = entry
+            effective.append(
+                replace(item, ground_truth=outcome, label_provenance=provenance)
+            )
+        return effective
+
+    def _derive_representative_one(self, row: Any) -> _Derived:
+        """Derive one candidate from a representative review label.
+
+        Representative annotations establish binary ground truth, with
+        OPTIONAL explicitly human-validated auxiliary labels (Security
+        ``category`` + ``child_role``, Exposure/Newsletter ``category``)
+        captured blind — never inferred from model outputs.
+        ``insufficient_information`` labels never become Gold
+        expectations. The label is never modified by this derivation.
+        """
+        guard_type = str(row["guard_type"])
+        label = str(row["human_label"])
+        judge_result = dict(row["judge_result"] or {})
+        common: dict[str, Any] = {
+            "evaluation_id": str(row["evaluation_id"]),
+            "assessment_id": str(row["assessment_id"]),
+            "child_user_id": str(row["child_user_id"]),
+            "guard_type": guard_type,
+            "verdict": label,
+            "reviewer_user_id": str(row["reviewer_user_id"]),
+            "reviewed_at": row["reviewed_at"],
+            "review_event_id": str(row["sample_id"]),
+            "analyzer_decision": _decision_bool(row["frame_analyzer_decision"]),
+            "judge_decision": _decision_bool(row["frame_judge_decision"]),
+            "failure_categories": [
+                str(category)
+                for category in (judge_result.get("failure_categories") or [])
+            ],
+            "source": "representative",
+            "sample_id": str(row["sample_id"]),
+        }
+        try:
+            snapshot = json.loads(str(row["serialized_input"]))
+            if not isinstance(snapshot, dict):
+                raise TypeError("serialized input is not an object")
+            sanitized = sanitize_conversation_snapshot(snapshot)
+        except (TypeError, ValueError):
+            return _Derived(
+                **common,
+                fingerprint="",
+                chat_type=None,
+                ground_truth=None,
+                reason="unavailable: evaluation snapshot missing or unparseable",
+                snapshot={},
+            )
+        chat_type = snapshot_chat_type(sanitized)
+        messages = [m for m in (sanitized.get("messages") or []) if isinstance(m, dict)]
+        ground_truth: ResolvedGroundTruth | None = None
+        reason: str | None = None
+        fingerprint = snapshot_content_fingerprint(sanitized)
+        auxiliary = row["auxiliary_labels"]
+        resolved = resolve_representative_ground_truth(
+            guard_type, label, dict(auxiliary) if auxiliary else None
+        )
+        if isinstance(resolved, InvestigationRejection):
+            reason = resolved.reason
+        elif not messages:
+            reason = "empty conversation snapshot"
+        else:
+            ground_truth = resolved
+            if guard_type == "exposure" and chat_type != "group":
+                ground_truth = None
+                reason = f"exposure candidate in non-group chat ({chat_type})"
+            elif guard_type == "newsletter" and chat_type != "channel":
+                ground_truth = None
+                reason = f"newsletter candidate in non-channel chat ({chat_type})"
+        return _Derived(
+            **common,
+            fingerprint=fingerprint,
+            chat_type=chat_type,
+            ground_truth=ground_truth,
+            reason=reason,
+            snapshot=sanitized,
+        )
 
     def _derive_one(self, row: Any) -> _Derived:
         guard_type = str(row["guard_type"])
@@ -546,6 +793,9 @@ class GuardRegressionCandidatesService:
             "reviewed_at": item.reviewed_at.isoformat(),
             "reviewer_user_id": item.reviewer_user_id,
             "verdict": item.verdict,
+            "source": item.source,
+            "sources": [item.source],
+            "sample_id": item.sample_id,
             "analyzer_decision": _decision_text(item.analyzer_decision),
             "judge_decision": _decision_text(item.judge_decision),
             "failure_categories": item.failure_categories,
@@ -561,6 +811,7 @@ class GuardRegressionCandidatesService:
                 "category": item.ground_truth.category,
                 "child_role": item.ground_truth.child_role,
                 "source": item.ground_truth.source,
+                "provenance": item.label_provenance or {},
             }
         disposition = (
             dispositions.get((item.fingerprint, item.guard_type))
@@ -703,32 +954,36 @@ class GuardRegressionCandidatesService:
     def _identity_conflicts(derived: list[_Derived]) -> set[tuple[str, str]]:
         """(fingerprint, guard type) identities with conflicting labels.
 
-        Same semantics as the shared pure
-        ``investigation_identity_conflicts`` — one definition so listing,
-        detail, approval and export all fail closed identically.
+        Same semantics as the shared pure ``merge_ground_truths`` — one
+        definition so listing, detail, approval and export all fail closed
+        identically. A conflict is a merge failure: different decisions,
+        or two different explicitly-assigned values for the same
+        auxiliary field. A MISSING auxiliary label is never a
+        contradiction.
         """
-        labels: dict[
-            tuple[str, str], set[tuple[bool | None, str | None, str | None]]
-        ] = {}
+        by_identity: dict[tuple[str, str], list[ResolvedGroundTruth]] = {}
         for item in derived:
             if not item.fingerprint or item.ground_truth is None:
                 continue
             key = (item.fingerprint, item.guard_type)
-            labels.setdefault(key, set()).add(
-                (
-                    item.ground_truth.decision,
-                    item.ground_truth.category,
-                    item.ground_truth.child_role,
-                )
-            )
-        return {key for key, distinct in labels.items() if len(distinct) > 1}
+            by_identity.setdefault(key, []).append(item.ground_truth)
+        conflicts: set[tuple[str, str]] = set()
+        for key, items in by_identity.items():
+            merged, _provenance = merge_ground_truths(items)
+            if isinstance(merged, InvestigationRejection):
+                conflicts.add(key)
+        return conflicts
 
     @staticmethod
     def _find(derived: list[_Derived], evaluation_id: str) -> _Derived | None:
-        for item in derived:
-            if item.evaluation_id == evaluation_id:
-                return item
-        return None
+        matches = [item for item in derived if item.evaluation_id == evaluation_id]
+        if not matches:
+            return None
+        # Deterministic latest-label selection: an evaluation carrying both
+        # an investigation validation and a representative label resolves
+        # to the most recently recorded one (identity-conflict semantics
+        # arbitrate actual disagreements).
+        return max(matches, key=lambda item: (item.reviewed_at, item.review_event_id))
 
     def _validate_fragment(self, fragment: dict[str, Any]) -> str | None:
         """Validate the proposed canonical case via the shared export path.
@@ -754,24 +1009,34 @@ class GuardRegressionCandidatesService:
 
         Conflict statuses are computed by ``_candidate_view`` from the
         shared identity-conflict semantics; this pass only deduplicates.
+        Identities supported by BOTH feedback sources keep one row and
+        list every supporting source (never duplicated rows).
         """
         by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        sources_by_key: dict[tuple[str, str], set[str]] = {}
         for view in views:
             if not view["fingerprint"]:
                 # Unparseable snapshots keep their own per-evaluation row.
                 by_key[(view["evaluation_id"], view["guard_type"])] = view
                 continue
             key = (view["fingerprint"], view["guard_type"])
+            sources_by_key.setdefault(key, set()).update(view["sources"])
             prior = by_key.get(key)
             if prior is None or view["reviewed_at"] > prior["reviewed_at"]:
                 by_key[key] = view
+        for key, view in by_key.items():
+            if view["fingerprint"]:
+                view["sources"] = sorted(sources_by_key[key])
         return list(by_key.values())
 
     @staticmethod
-    def _summary(views: list[dict[str, Any]]) -> dict[str, int]:
+    def _summary(views: list[dict[str, Any]]) -> dict[str, Any]:
         counts = {status: 0 for status in _STATUSES}
+        by_source = {"investigation": 0, "representative": 0}
         for view in views:
             counts[view["status"]] = counts.get(view["status"], 0) + 1
+            for source in view["sources"]:
+                by_source[source] = by_source.get(source, 0) + 1
         return {
             "awaiting_approval": counts["awaiting_approval"],
             "approved": counts["approved"],
@@ -780,6 +1045,7 @@ class GuardRegressionCandidatesService:
             "rejected_or_unavailable": (
                 counts["rejected"] + counts["no_candidate"] + counts["unavailable"]
             ),
+            "by_source": by_source,
         }
 
     # ------------------------------------------------------------------
@@ -791,6 +1057,9 @@ class GuardRegressionCandidatesService:
 
         Export merges same-fingerprint fragments into one multi-expectation
         canonical case (the canonical multi-label conversation structure).
+        Provenance follows the source of the effective label: investigation
+        fragments keep the ``investigation_feedback`` family, representative
+        fragments the ``representative_sampling`` family.
         """
         if item.ground_truth is None or not item.fingerprint:
             return None
@@ -811,11 +1080,19 @@ class GuardRegressionCandidatesService:
             }
             for m in messages
         ]
+        if item.source == "representative":
+            case_id = f"representative_{item.fingerprint[:12]}"
+            family = "representative_sampling"
+            title = "Representative review (production, pseudonymized)"
+        else:
+            case_id = f"investigation_{item.fingerprint[:12]}"
+            family = "investigation_feedback"
+            title = "Investigation review (production, pseudonymized)"
         return {
             "fingerprint": item.fingerprint,
-            "case_id": f"investigation_{item.fingerprint[:12]}",
-            "title": "Investigation review (production, pseudonymized)",
-            "family": "investigation_feedback",
+            "case_id": case_id,
+            "title": title,
+            "family": family,
             "chat_type": item.chat_type,
             "split": "candidate",
             "origin": "real_pseudonymized",
@@ -832,6 +1109,9 @@ class GuardRegressionCandidatesService:
                 "reviewer_user_id": item.reviewer_user_id,
                 "reviewed_at": item.reviewed_at.isoformat(),
                 "ground_truth_source": item.ground_truth.source,
+                "source": item.source,
+                "sample_id": item.sample_id,
+                "provenance": item.label_provenance,
             },
         }
 
@@ -839,11 +1119,13 @@ class GuardRegressionCandidatesService:
     # Persistence reads / Gold loading
     # ------------------------------------------------------------------
 
-    async def _dispositions(self) -> dict[tuple[str, str], _Disposition]:
-        async with self._session_factory() as session:
+    async def _dispositions(
+        self, *, session: AsyncSession | None = None
+    ) -> dict[tuple[str, str], _Disposition]:
+        async def _run(active: AsyncSession) -> dict[tuple[str, str], _Disposition]:
             rows = (
                 (
-                    await session.execute(
+                    await active.execute(
                         text(
                             "SELECT fingerprint, guard_type, decision, "
                             "labeling_version, decided_by, decided_at, note "
@@ -866,6 +1148,11 @@ class GuardRegressionCandidatesService:
                 )
                 for row in rows
             }
+
+        if session is not None:
+            return await _run(session)
+        async with self._session_factory() as own:
+            return await _run(own)
 
     def _load_gold(self) -> tuple[CanonicalGoldDataset | None, dict[str, Any]]:
         source: dict[str, Any] = {
@@ -897,4 +1184,13 @@ def _decision_text(value: Any) -> str | None:
         return "true"
     if value is False:
         return "false"
+    return None
+
+
+def _decision_bool(value: Any) -> bool | None:
+    """Frame text decision ('true'/'false') → bool."""
+    if value == "true":
+        return True
+    if value == "false":
+        return False
     return None

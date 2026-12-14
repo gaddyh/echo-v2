@@ -23,6 +23,7 @@ from echo_v2.services.guard_judges_service import (
     GuardJudgesService,
 )
 from echo_v2.services.guard_review_sampling import (
+    GUARD_BOUNDED_WINDOW_CUTOVER,
     GuardReviewSamplingPolicy,
     GuardReviewSamplingService,
 )
@@ -1215,3 +1216,115 @@ async def test_sweep_processes_transient_exclusions_once_per_sweep(
     assert frame_after[pending_ids[0]]["status"] == "selected"
     assert frame_after[pending_ids[0]]["selection_decided_at"] is not None
     assert len(frame_after) == batch + 3
+
+
+async def test_bounded_window_cutover_restricts_queue_and_projection(
+    session_factory, clean_db
+) -> None:
+    """The default review queue and the estimation population are
+    restricted to the bounded conversation-window architecture era;
+    pre-cutover selections stay in the frame (preserved, never
+    resampled) and are reported separately."""
+    child_id, connection_id = await _seed_user_and_connection(session_factory)
+    now = datetime.now(timezone.utc)
+    pre_cutover = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        assessment_id=str(uuid.uuid4()),
+        analyzer_decision=True,
+        judge_result=_judge_result("correct"),
+        created_at=GUARD_BOUNDED_WINDOW_CUTOVER - timedelta(days=2),
+    )
+    post_cutover = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        assessment_id=str(uuid.uuid4()),
+        analyzer_decision=False,
+        judge_result=_judge_result("incorrect", correction_decision=False),
+        created_at=now - timedelta(hours=1),
+    )
+    service = _sampling_service(session_factory, ff_rate=1.0)
+    # The sweep covers the whole retention window: BOTH evaluations get
+    # frame rows (the historical selection is preserved, not deleted).
+    assert await service.sweep() == 2
+
+    queue = await service.queue()
+    frame = {
+        row["evaluation_id"]: row["sample_id"]
+        for row in await _frame_rows(session_factory)
+    }
+    assert [item["sample_id"] for item in queue["items"]] == [frame[post_cutover]]
+    assert frame[pre_cutover] not in {item["sample_id"] for item in queue["items"]}
+    projection = await service.population_projection(
+        guard_type="security", since=GUARD_BOUNDED_WINDOW_CUTOVER - timedelta(days=3)
+    )
+    assert [row["evaluation_id"] for row in projection] == [post_cutover]
+
+    stats = await service.stats()
+    assert stats["selected_pending"] == 1
+    assert stats["pre_cutover_selected_pending"] == 1
+    assert stats["pre_cutover_selected_total"] == 1
+    assert stats["selected_total"] == 1
+
+    # Frame preservation: re-sweep never re-decides or removes rows.
+    decided_before = {
+        row["evaluation_id"]: row["selection_decided_at"]
+        for row in await _frame_rows(session_factory)
+    }
+    assert await service.sweep() == 0
+    frame_after = await _frame_rows(session_factory)
+    assert len(frame_after) == 2
+    for row in frame_after:
+        assert row["selection_decided_at"] == decided_before[row["evaluation_id"]]
+
+
+async def test_queue_excludes_superseded_evaluations(session_factory, clean_db):
+    """The default review queue uses the population_projection
+    eligibility semantics: latest frame row per assessment — annotation
+    effort is never spent on superseded evaluations."""
+    child_id, connection_id = await _seed_user_and_connection(session_factory)
+    now = datetime.now(timezone.utc)
+    assessment_id = str(uuid.uuid4())
+    older = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        assessment_id=assessment_id,
+        analyzer_decision=True,
+        judge_result=_judge_result("correct"),
+        created_at=now - timedelta(hours=3),
+        judge_prompt_version="judge-v1",
+    )
+    newer = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        assessment_id=assessment_id,
+        analyzer_decision=False,
+        judge_result=_judge_result("incorrect", correction_decision=False),
+        created_at=now - timedelta(hours=1),
+        judge_prompt_version="judge-v2",
+    )
+    service = _sampling_service(session_factory, ff_rate=1.0)
+    assert await service.sweep() == 2
+    frame = {
+        row["evaluation_id"]: row["sample_id"]
+        for row in await _frame_rows(session_factory)
+    }
+    queue = await service.queue()
+    queued = {item["sample_id"] for item in queue["items"]}
+    # Only the LATEST judgment per assessment is reviewable — the
+    # superseded evaluation never consumes annotation effort.
+    assert frame[newer] in queued
+    assert frame[older] not in queued
+    # Stats use the same eligibility: one pending unit, not two.
+    stats = await service.stats()
+    assert stats["selected_pending"] == 1
+    assert stats["selected_total"] == 1
+    # The projection agrees (the population contract).
+    projection = await service.population_projection(
+        guard_type="security", since=GUARD_BOUNDED_WINDOW_CUTOVER
+    )
+    assert [row["evaluation_id"] for row in projection] == [newer]

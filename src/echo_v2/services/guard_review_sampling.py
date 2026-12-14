@@ -44,6 +44,9 @@ from sqlalchemy import CursorResult, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from echo_v2.evals.feedback_candidates import (
+    validate_representative_auxiliary_labels,
+)
 from echo_v2.persistence.orm import (
     GuardJudgeEvaluationRow,
     GuardJudgeReviewEventRow,
@@ -70,6 +73,26 @@ _TRANSIENT_EXCLUSION_REASONS = (
     "judgment_pending",
     "judgment_not_completed",
     "execution_failure",
+)
+
+# Production cutover of the bounded conversation-window architecture
+# (PR #189: GUARD_SIMPLE_MESSAGE_CAP 100 → 50, day-scoped bounded batches
+# with per-chat locking): 2026-12-12 03:27:59.995813 UTC, verified from the
+# migration-0079 backfill stamp (every pre-deploy message was stamped
+# guard_processed_at = NOW() in the deploy transaction; the deploy ran 63
+# seconds after the merge). The bounded-window change did NOT bump analyzer
+# versions — Security 2026-12-11.1 / Exposure 2026-12-10.1 were live at
+# the cutover and natural names (PR #190) bumped both to 2026-12-12.1
+# later that day — so analyzer_version alone cannot identify bounded-window
+# assessments. Message counts are never used as the criterion either (a
+# pre-cutover window can also carry ≤ 50 messages by chance); eligibility
+# is the evaluation creation time against the cutover. Frame rows are never
+# deleted or resampled: pre-cutover selections stay in the frame for
+# audit, but the default review queue and the estimation population are
+# restricted to post-cutover units so the queue, the sampling coverage and
+# the estimator share one eligible population.
+GUARD_BOUNDED_WINDOW_CUTOVER = datetime(
+    2026, 12, 12, 3, 27, 59, 995813, tzinfo=timezone.utc
 )
 
 
@@ -168,6 +191,13 @@ class GuardReviewSamplingService:
         }
         self._sweep_interval_seconds = sweep_interval_seconds
         self._batch_size = batch_size
+
+    @property
+    def session_factory(self) -> async_sessionmaker[AsyncSession]:
+        """The shared session factory (for caller-owned transactions that
+        must atomically combine a label with the regression-candidate
+        reconciliation it triggers)."""
+        return self._session_factory
 
     async def run_loop(self) -> None:  # pragma: no cover - lifecycle loop
         while True:
@@ -429,9 +459,12 @@ class GuardReviewSamplingService:
     ) -> list[dict[str, Any]]:
         """Target population for estimation: latest judgment per assessment, THEN eligibility.
 
-        This is the executable population contract for the future
-        estimator (PR3). It mirrors the agreement-matrix semantics
-        exactly, computed from the persistent frame:
+        This is the executable population contract for the estimator. It
+        mirrors the agreement-matrix semantics exactly, computed from the
+        persistent frame, restricted to the bounded conversation-window
+        architecture era (``GUARD_BOUNDED_WINDOW_CUTOVER``) — the same
+        eligible population as the default review queue and the sampling
+        coverage:
 
         - Units are judged evaluations; for each assessment the LATEST
           frame row (by ``evaluation_created_at DESC, id DESC``) is the
@@ -448,6 +481,12 @@ class GuardReviewSamplingService:
           current unit is unlabeled is non-response, not a substituted
           observation from a superseded evaluation. Superseded labels
           stay in the frame for audit only.
+        - Pre-cutover units (created before the bounded-window
+          architecture went to production) are excluded from this
+          population: their frame rows and any labels are preserved for
+          audit, never deleted or resampled — they are simply not part
+          of the default estimation population of the current
+          architecture.
         - Window filters use ``evaluation_created_at`` (the judged
           evaluation's creation — the same field the matrix windows on),
           NOT the frame-row persistence timestamps. For windows within
@@ -468,6 +507,9 @@ class GuardReviewSamplingService:
                     """
                     SELECT sample_id, evaluation_id, assessment_id, guard_type,
                            analyzer_decision, judge_decision,
+                           analyzer_model, analyzer_prompt_version,
+                           analyzer_version, judge_model,
+                           judge_prompt_version,
                            inclusion_probability, sampling_policy_version,
                            status, human_label, exclusion_reason,
                            evaluation_created_at, selection_decided_at,
@@ -477,7 +519,11 @@ class GuardReviewSamplingService:
                                s.evaluation_id::text AS evaluation_id,
                                s.assessment_id::text AS assessment_id,
                                s.guard_type, s.analyzer_decision,
-                               s.judge_decision, s.inclusion_probability,
+                               s.judge_decision, s.analyzer_model,
+                               s.analyzer_prompt_version,
+                               s.analyzer_version, s.judge_model,
+                               s.judge_prompt_version,
+                               s.inclusion_probability,
                                s.sampling_policy_version, s.status,
                                s.human_label, s.exclusion_reason,
                                s.evaluation_created_at,
@@ -490,6 +536,8 @@ class GuardReviewSamplingService:
                         FROM guard_review_samples AS s
                         WHERE s.guard_type = :guard_type
                           AND s.evaluation_created_at >= :since
+                          AND s.evaluation_created_at
+                              >= :architecture_cutover
                           AND (CAST(:until AS timestamptz) IS NULL
                                OR s.evaluation_created_at < :until)
                     ) AS ranked
@@ -497,7 +545,12 @@ class GuardReviewSamplingService:
                     ORDER BY ranked.evaluation_created_at, ranked.sample_id
                     """
                 ),
-                {"guard_type": guard_type, "since": since, "until": until},
+                {
+                    "guard_type": guard_type,
+                    "since": since,
+                    "until": until,
+                    "architecture_cutover": GUARD_BOUNDED_WINDOW_CUTOVER,
+                },
             )
             return [dict(row) for row in result.mappings().all()]
 
@@ -514,15 +567,40 @@ class GuardReviewSamplingService:
     ) -> dict[str, Any]:
         """FIFO queue ordered by the original evaluation creation time.
 
+        Restricted to the bounded conversation-window architecture era
+        (``GUARD_BOUNDED_WINDOW_CUTOVER``) AND the same
+        latest-evaluation-per-assessment eligibility semantics as
+        ``population_projection`` (latest frame row per assessment within
+        the post-cutover era, then status): pre-cutover selections stay
+        in the frame (preserved, never resampled) and superseded
+        evaluations never consume annotation effort — the queue, the
+        sampling coverage and the estimator share one eligible
+        population.
+
         Pending (``selected``) items never expose analyzer/judge
         decisions, models, or the stratum — the representative review is
         blind until the initial label is submitted.
         """
         await self.expire_missing_evaluations()
         limit = min(max(limit, 1), 100)
+        # Same eligibility semantics as population_projection: latest frame
+        # row per assessment (within the post-cutover era), then the status
+        # filters — superseded evaluations never consume annotation effort.
         clauses = [
             "(CAST(:guard_type AS text) IS NULL OR guard_type = :guard_type)",
             "(CAST(:status AS text) IS NULL OR status = :status)",
+            "evaluation_created_at >= :architecture_cutover",
+            (
+                "id IN ("
+                "  SELECT id FROM ("
+                "    SELECT id, row_number() OVER ("
+                "      PARTITION BY assessment_id"
+                "      ORDER BY evaluation_created_at DESC, id DESC) AS rn"
+                "    FROM guard_review_samples"
+                "    WHERE evaluation_created_at >= :architecture_cutover"
+                "  ) ranked WHERE ranked.rn = 1"
+                ")"
+            ),
             (
                 "(CAST(:before_created_at AS timestamptz) IS NULL OR "
                 "(evaluation_created_at, id) > (:before_created_at, "
@@ -545,6 +623,7 @@ class GuardReviewSamplingService:
                 {
                     "guard_type": guard_type,
                     "status": status,
+                    "architecture_cutover": GUARD_BOUNDED_WINDOW_CUTOVER,
                     "before_created_at": before_created_at,
                     "before_id": before_id,
                     "limit": limit + 1,
@@ -590,13 +669,45 @@ class GuardReviewSamplingService:
         }
 
     async def stats(self) -> dict[str, Any]:
+        """Frame counters over the eligible population.
+
+        The queue, coverage and estimator share the eligible population —
+        latest frame row per assessment within the post-cutover era (the
+        ``population_projection`` semantics) — so the primary counters
+        exclude pre-cutover rows and superseded evaluations; the
+        pre-cutover breakdown is reported alongside (historical selections
+        are preserved in the frame — never deleted or resampled).
+        """
         async with self._session_factory() as session:
             result = await session.execute(
                 text(
-                    "SELECT status, coalesce(human_label, '') AS label, "
-                    "count(*) AS count FROM guard_review_samples "
-                    "GROUP BY status, coalesce(human_label, '')"
-                )
+                    """
+                    WITH eligible AS (
+                        SELECT id, status, human_label FROM (
+                            SELECT s.id, s.status, s.human_label,
+                                   row_number() OVER (
+                                       PARTITION BY s.assessment_id
+                                       ORDER BY s.evaluation_created_at DESC,
+                                                s.id DESC
+                                   ) AS rn
+                            FROM guard_review_samples s
+                            WHERE s.evaluation_created_at
+                                  >= :architecture_cutover
+                        ) ranked WHERE ranked.rn = 1
+                    )
+                    SELECT TRUE AS pre_cutover, status,
+                           coalesce(human_label, '') AS label, count(*) AS count
+                    FROM guard_review_samples
+                    WHERE evaluation_created_at < :architecture_cutover
+                    GROUP BY status, coalesce(human_label, '')
+                    UNION ALL
+                    SELECT FALSE, status, coalesce(human_label, ''),
+                           count(*)
+                    FROM eligible
+                    GROUP BY status, coalesce(human_label, '')
+                    """
+                ),
+                {"architecture_cutover": GUARD_BOUNDED_WINDOW_CUTOVER},
             )
             rows = [dict(row) for row in result.mappings().all()]
         counters: dict[str, int] = {
@@ -607,6 +718,9 @@ class GuardReviewSamplingService:
             "expired": 0,
             "not_selected": 0,
             "excluded": 0,
+            "pre_cutover_selected_pending": 0,
+            "pre_cutover_reviewed": 0,
+            "pre_cutover_expired": 0,
         }
         for row in rows:
             status, label, count = (
@@ -614,6 +728,14 @@ class GuardReviewSamplingService:
                 row["label"],
                 int(row["count"]),
             )
+            if row["pre_cutover"]:
+                if status == "selected":
+                    counters["pre_cutover_selected_pending"] += count
+                elif status == "reviewed":
+                    counters["pre_cutover_reviewed"] += count
+                elif status == "expired":
+                    counters["pre_cutover_expired"] += count
+                continue
             if status == "selected":
                 counters["selected_pending"] += count
             elif status == "reviewed":
@@ -633,6 +755,13 @@ class GuardReviewSamplingService:
             counters["selected_pending"] + reviewed + counters["expired"]
         )
         counters["reviewed"] = reviewed
+        # Architecture restriction reporting: how many selected samples
+        # remain eligible, and how many historical selections it excludes.
+        counters["pre_cutover_selected_total"] = (
+            counters["pre_cutover_selected_pending"]
+            + counters["pre_cutover_reviewed"]
+            + counters["pre_cutover_expired"]
+        )
         return counters
 
     async def sample_detail(
@@ -699,60 +828,140 @@ class GuardReviewSamplingService:
         sample_id: str,
         reviewer_user_id: str,
         label: str,
+        category: str | None = None,
+        child_role: str | None = None,
+        session: AsyncSession | None = None,
     ) -> dict[str, Any] | None:
         """Append a representative_review event + update the projection.
 
         One transaction: the append-only event preserves the previous
-        label, reviewer, and timestamp (permanent audit trail —
-        sample-keyed events survive evaluation retention); the sample row
-        carries the latest valid label used for estimation.
+        label, reviewer, timestamp and auxiliary-label payload (permanent
+        audit trail — sample-keyed events survive evaluation retention);
+        the sample row carries the latest valid label used for
+        estimation. The OPTIONAL auxiliary labels (Security ``category`` +
+        ``child_role``, Exposure/Newsletter ``category``) are explicitly
+        human-validated supplementary labels collected blind; the binary
+        decision in ``human_verdict`` stays the only estimation input.
+
+        Pass ``session`` to run inside a caller-owned transaction (no
+        commit/rollback here) so the label and the regression-candidate
+        reconciliation it triggers commit atomically — a crash between
+        the two can never leave a superseded approval un-marked.
         """
         if label not in _LABELS:
             raise ValueError("invalid human label")
+        payload = self._auxiliary_payload(category, child_role)
         now = datetime.now(timezone.utc)
-        async with self._session_factory() as session:
-            row = (
-                await session.execute(
-                    select(GuardReviewSampleRow)
-                    .where(GuardReviewSampleRow.id == UUID(sample_id))
-                    .with_for_update()
-                )
-            ).scalar_one_or_none()
-            if row is None or row.status in ("not_selected", "excluded"):
-                await session.rollback()
-                return None
-            if row.status == "expired":
-                await session.rollback()
-                return {"sample_id": sample_id, "status": "expired"}
-            evaluation = (
-                await session.execute(
-                    select(GuardJudgeEvaluationRow).where(
-                        GuardJudgeEvaluationRow.id == row.evaluation_id
-                    )
-                )
-            ).scalar_one_or_none()
-            if evaluation is None:
-                # The conversation is gone under the retention policy —
-                # a blind re-review is impossible; the label is final.
-                await session.rollback()
-                return {"sample_id": sample_id, "status": "expired"}
-            session.add(
-                GuardJudgeReviewEventRow(
-                    evaluation_id=None,
-                    sample_id=row.id,
-                    reviewer_user_id=reviewer_user_id,
-                    event_type="representative_review",
-                    human_verdict=label,
+        if session is not None:
+            return await self._record_label(
+                session,
+                sample_id=sample_id,
+                reviewer_user_id=reviewer_user_id,
+                label=label,
+                payload=payload,
+                now=now,
+                commit=False,
+            )
+        async with self._session_factory() as own:
+            return await self._record_label(
+                own,
+                sample_id=sample_id,
+                reviewer_user_id=reviewer_user_id,
+                label=label,
+                payload=payload,
+                now=now,
+                commit=True,
+            )
+
+    async def _record_label(
+        self,
+        session: AsyncSession,
+        *,
+        sample_id: str,
+        reviewer_user_id: str,
+        label: str,
+        payload: dict[str, Any] | None,
+        now: datetime,
+        commit: bool,
+    ) -> dict[str, Any] | None:
+        async def _discard() -> None:
+            return None
+
+        if commit:
+            rollback = session.rollback
+        else:
+            # A caller-owned transaction: no rollback on early exits (the
+            # caller decides; nothing has been written).
+            rollback = _discard
+        row = (
+            await session.execute(
+                select(GuardReviewSampleRow)
+                .where(GuardReviewSampleRow.id == UUID(sample_id))
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if row is None or row.status in ("not_selected", "excluded"):
+            await rollback()
+            return None
+        if payload:
+            error = validate_representative_auxiliary_labels(
+                row.guard_type,
+                label,
+                payload.get("category"),
+                payload.get("child_role"),
+            )
+            if error is not None:
+                await rollback()
+                raise ValueError(error)
+        if row.status == "expired":
+            await rollback()
+            return {"sample_id": sample_id, "status": "expired"}
+        evaluation = (
+            await session.execute(
+                select(GuardJudgeEvaluationRow).where(
+                    GuardJudgeEvaluationRow.id == row.evaluation_id
                 )
             )
-            row.human_label = label
-            row.reviewer_user_id = reviewer_user_id
-            row.reviewed_at = now
-            row.status = "reviewed"
-            row.updated_at = now
-            history = await self._label_history(session, str(row.id))
+        ).scalar_one_or_none()
+        if evaluation is None:
+            # The conversation is gone under the retention policy —
+            # a blind re-review is impossible; the label is final.
+            await rollback()
+            return {"sample_id": sample_id, "status": "expired"}
+        event = GuardJudgeReviewEventRow(
+            evaluation_id=None,
+            sample_id=row.id,
+            reviewer_user_id=reviewer_user_id,
+            event_type="representative_review",
+            human_verdict=label,
+        )
+        if payload is not None:
+            # SQLAlchemy's JSONB bind serializes None to JSON null (not
+            # SQL NULL), which the ground-truth CHECK rejects — only set
+            # the attribute when an auxiliary payload exists.
+            event.ground_truth = payload
+        session.add(event)
+        row.human_label = label
+        row.reviewer_user_id = reviewer_user_id
+        row.reviewed_at = now
+        row.status = "reviewed"
+        row.updated_at = now
+        history = await self._label_history(session, str(row.id))
+        if commit:
             await session.commit()
-            return self._revealed_payload(row, evaluation, history)
+        return self._revealed_payload(row, evaluation, history)
+
+    @staticmethod
+    def _auxiliary_payload(
+        category: str | None, child_role: str | None
+    ) -> dict[str, Any] | None:
+        """The auxiliary-label event payload (NULL when none supplied)."""
+        payload: dict[str, Any] = {}
+        if category is not None:
+            payload["category"] = category
+        if child_role is not None:
+            payload["child_role"] = child_role
+        return payload or None
 
     async def _label_history(
         self, session: AsyncSession, sample_id: str
@@ -760,7 +969,7 @@ class GuardReviewSamplingService:
         result = await session.execute(
             text(
                 "SELECT human_verdict, reviewer_user_id::text AS reviewer_user_id, "
-                "created_at FROM guard_judge_review_events "
+                "created_at, ground_truth FROM guard_judge_review_events "
                 "WHERE sample_id = CAST(:sample_id AS uuid) "
                 "AND event_type = 'representative_review' "
                 "ORDER BY created_at DESC"
@@ -772,6 +981,7 @@ class GuardReviewSamplingService:
                 "human_label": row["human_verdict"],
                 "reviewer_user_id": row["reviewer_user_id"],
                 "reviewed_at": row["created_at"].isoformat(),
+                "auxiliary_labels": dict(row["ground_truth"] or {}),
             }
             for row in result.mappings().all()
         ]
@@ -813,6 +1023,33 @@ class GuardReviewSamplingService:
             ),
             "label_history": history,
             "evaluation_id": str(row.evaluation_id),
+            # Current auxiliary labels (latest event's payload — optional,
+            # blind-collected, decision-independent supplementary labels
+            # for regression candidates; the estimator never reads them).
+            "auxiliary_labels": (history[0]["auxiliary_labels"] if history else {}),
+            # Revealed-model explanations (post-label only): the persisted
+            # assessment-time outputs — the reviewer judges the conversation
+            # blind first, then sees why the models decided as they did.
+            "agreement_stratum": (
+                f"{row.analyzer_decision}/{row.judge_decision}"
+                if row.analyzer_decision is not None and row.judge_decision is not None
+                else None
+            ),
+            "analyzer_reason": (
+                (evaluation.analyzer_output or {}).get("reason")
+                if evaluation is not None
+                else None
+            ),
+            "judge_correction": (
+                (evaluation.judge_result or {}).get("expected_correction")
+                if evaluation is not None
+                else None
+            ),
+            "judge_failure_categories": (
+                (evaluation.judge_result or {}).get("failure_categories") or []
+                if evaluation is not None
+                else []
+            ),
         }
         if evaluation is not None:
             payload["serialized_input"] = evaluation.serialized_input
