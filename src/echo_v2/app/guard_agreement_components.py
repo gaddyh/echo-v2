@@ -57,7 +57,12 @@ function judgeFilterParams(){
 async function loadJudgeAgreement(){
   const response=await fetch('/api/debug/guard/admin/judge-agreement?'+judgeFilterParams());
   if(!response.ok){$('judge-agreement').innerHTML=unavailable('Analyzer–Judge Agreement');return}
-  renderJudgeAgreement(await response.json());
+  const data=await response.json();
+  // Stale-response guard: if the selected period changed while this
+  // response was in flight, discard it instead of rendering a foreign
+  // period over the current one (the response echoes its period).
+  if(data.period!==undefined&&String(data.period)!==$('judge-period').value)return;
+  renderJudgeAgreement(data);
 }
 function renderJudgeAgreement(data){
   const selected=$('judge-guard-filter').value;

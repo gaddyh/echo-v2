@@ -275,19 +275,20 @@ async def test_incident_counts_are_unique_records_not_assessments(
     assert assessments["security"]["today"] == 2
     assert assessments["security"]["last_7d"] == 3
     assert assessments["security"]["last_30d"] == 3
-    assert assessments["security"]["cumulative"] == 4
+    assert assessments["security"]["cumulative_retained"] == 4
     assert assessments["exposure"]["today"] == 1
-    assert assessments["exposure"]["cumulative"] == 2
+    assert assessments["exposure"]["cumulative_retained"] == 2
     assert assessments["exposure_categories"]["bullying"] == {
         "period": 1,
         "today": 1,
         "last_7d": 1,
         "last_30d": 1,
-        "cumulative": 1,
+        "cumulative_retained": 1,
     }
+    assert assessments["exposure_categories"]["violence"]["cumulative_retained"] == 1
     assert assessments["exposure_categories"]["violence"]["last_30d"] == 1
     assert assessments["exposure_categories"]["violence"]["last_7d"] == 0
-    assert assessments["newsletter"]["cumulative"] == 0
+    assert assessments["newsletter"]["cumulative_retained"] == 0
 
     # Drill-down: today's security incidents are exactly the one record.
     listed = await service.list_incidents(alert_type="security", window="today")
@@ -329,7 +330,7 @@ async def test_empty_database_returns_legitimate_zero_not_unavailable(
     assert incidents["totals"]["today"] == 0
     assert incidents["by_type"] == {}
     assessments = result["sections"]["assessments"]
-    assert assessments["security"]["cumulative"] == 0
+    assert assessments["security"]["cumulative_retained"] == 0
     assert assessments["exposure_categories"] == {}
     # No feedback-enabled sends: the response rate is unavailable (None),
     # never a fabricated 0%.
@@ -488,3 +489,43 @@ async def test_feedback_cohort_and_incident_notification_latency(
     assert latency["notified_incidents"] == 1
     assert latency["p50_s"] == pytest.approx(1800.0)
     assert latency["p95_s"] == pytest.approx(1800.0)
+
+
+async def test_incident_drilldown_paginates_beyond_one_page(
+    session_factory, clean_db
+) -> None:
+    child = await _insert_user(session_factory, "+972500000104", "Roni")
+    # Five incidents with distinct creation times (ties broken by id DESC).
+    for index in range(5):
+        await _insert_incident(
+            session_factory,
+            incident_id=f"inc-page-{index}",
+            child=child,
+            alert_type="security",
+            created_at=NOW - timedelta(hours=index),
+        )
+    service = _service(session_factory)
+    first = await service.list_incidents(window="all", limit=2)
+    assert [item["id"] for item in first["items"]] == ["inc-page-0", "inc-page-1"]
+    assert first["next_cursor"] is not None
+    assert first["total_matching"] == 5  # whole set, not rows after the cursor
+
+    second = await service.list_incidents(
+        window="all",
+        limit=2,
+        before_created_at=first["next_cursor"]["created_at"],
+        before_id=first["next_cursor"]["id"],
+    )
+    assert [item["id"] for item in second["items"]] == ["inc-page-2", "inc-page-3"]
+    assert second["total_matching"] == 5
+
+    third = await service.list_incidents(
+        window="all",
+        limit=2,
+        before_created_at=second["next_cursor"]["created_at"],
+        before_id=second["next_cursor"]["id"],
+    )
+    assert [item["id"] for item in third["items"]] == ["inc-page-4"]
+    assert third["next_cursor"] is None
+    seen = {item["id"] for page in (first, second, third) for item in page["items"]}
+    assert seen == {f"inc-page-{index}" for index in range(5)}

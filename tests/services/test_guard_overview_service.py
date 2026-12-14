@@ -10,7 +10,7 @@ tests/persistence/test_postgres_guard_overview.py.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -186,7 +186,7 @@ def _positive_row(**overrides: Any) -> dict[str, Any]:
         "today": 0,
         "last_7d": 0,
         "last_30d": 0,
-        "cumulative": 0,
+        "cumulative_retained": 0,
     }
     row.update(overrides)
     return row
@@ -215,12 +215,18 @@ async def test_overview_counts_incident_rows_by_analyzer_with_fixed_windows() ->
                 {"alert_type": "exposure", **_incident_row(cumulative_retained=2)},
                 {"alert_type": "newsletter", **_incident_row(cumulative_retained=1)},
             ],
-            "security_positives": [_positive_row(cumulative=9, today=3)],
-            "exposure_positives": [_positive_row(cumulative=4)],
-            "newsletter_positives": [_positive_row(cumulative=2)],
+            "security_positives": [_positive_row(cumulative_retained=9, today=3)],
+            "exposure_positives": [_positive_row(cumulative_retained=4)],
+            "newsletter_positives": [_positive_row(cumulative_retained=2)],
             "exposure_categories": [
-                {"category": "bullying", **_positive_row(today=2, cumulative=3)},
-                {"category": "violence", **_positive_row(cumulative=1)},
+                {
+                    "category": "bullying",
+                    **_positive_row(today=2, cumulative_retained=3),
+                },
+                {
+                    "category": "violence",
+                    **_positive_row(cumulative_retained=1),
+                },
             ],
             "feedback_ratings": [
                 {"rating": "helpful", "count": 2},
@@ -246,8 +252,9 @@ async def test_overview_counts_incident_rows_by_analyzer_with_fixed_windows() ->
     assert set(incidents["by_type"]) == {"security", "exposure", "newsletter"}
     assert incidents["by_type"]["security"]["cumulative_retained"] == 3
     assessments = result["sections"]["assessments"]
-    assert assessments["security"]["cumulative"] == 9
+    assert assessments["security"]["cumulative_retained"] == 9
     assert assessments["exposure_categories"]["bullying"]["today"] == 2
+    assert assessments["exposure_categories"]["bullying"]["cumulative_retained"] == 3
     assert result["sections"]["feedback"]["response_rate"] == pytest.approx(0.3)
     latency = result["sections"]["latency"]
     assert latency["p50_s"] == 65.0 and latency["p95_s"] == 300.0
@@ -374,7 +381,7 @@ async def test_list_incidents_validates_window_and_applies_filters() -> None:
     assert "i.closed_at IS NULL" in session.queries[0]
     assert session.params[0]["alert_type"] == "newsletter"
     assert session.params[0]["since"] == _TODAY_SINCE
-    assert session.params[0]["limit"] == 100  # clamped to the maximum
+    assert session.params[0]["limit"] == 101  # clamped max (100) + lookahead
     assert "ORDER BY i.created_at DESC" in session.queries[0]
 
 
@@ -403,3 +410,73 @@ async def test_list_incidents_returns_rows_and_total() -> None:
     assert result["items"][0]["assessment_count"] == 3
     assert result["window"] == "all"
     assert result["since"] is None
+
+
+async def test_list_incidents_paginates_by_cursor_with_stable_total() -> None:
+    rows = [
+        {
+            "id": "incident-newest",
+            "alert_type": "security",
+            "child_user_id": "child-1",
+            "chat_id": "chat-1",
+            "child_name": "Shay",
+            "summary": "s",
+            "severity_summary": "s",
+            "created_at": _NOW,
+            "last_seen_at": _NOW,
+            "closed_at": None,
+            "related_incident_id": None,
+            "notification_version": 1,
+            "assessment_count": 1,
+            "evidence_count": 1,
+        },
+        {
+            "id": "incident-second",
+            "alert_type": "security",
+            "child_user_id": "child-1",
+            "chat_id": "chat-1",
+            "child_name": "Shay",
+            "summary": "s",
+            "severity_summary": "s",
+            "created_at": _NOW - timedelta(hours=1),
+            "last_seen_at": _NOW,
+            "closed_at": None,
+            "related_incident_id": None,
+            "notification_version": 1,
+            "assessment_count": 1,
+            "evidence_count": 1,
+        },
+    ]
+    service, maker = _service(
+        {"incident_list": rows, "incident_count": [{"total_matching": 7}]}
+    )
+    result = await service.list_incidents(window="all", limit=1)
+    # One extra row is fetched to detect the next page; only the first is
+    # returned, and the cursor is the last returned row's keyset.
+    assert [item["id"] for item in result["items"]] == ["incident-newest"]
+    assert result["next_cursor"] == {"created_at": _NOW, "id": "incident-newest"}
+    # total_matching counts the whole filtered set, never rows after the cursor.
+    assert result["total_matching"] == 7
+    session = maker.sessions[0]
+    assert "ORDER BY i.created_at DESC, i.id DESC" in session.queries[0]
+    count_sql = next(q for q in session.queries if "total_matching" in q)
+    assert "(i.created_at, i.id) <" not in count_sql
+
+    second = await service.list_incidents(
+        window="all", limit=1, before_created_at=_NOW, before_id="incident-newest"
+    )
+    assert second["total_matching"] == 7
+    assert (
+        "(i.created_at, i.id) < (:before_created_at, :before_id)"
+        in maker.sessions[1].queries[0]
+    )
+    assert maker.sessions[1].params[0]["before_created_at"] == _NOW
+    assert maker.sessions[1].params[0]["before_id"] == "incident-newest"
+
+
+async def test_list_incidents_cursor_requires_both_parts() -> None:
+    service, _maker = _service({})
+    with pytest.raises(ValueError, match="cursor requires both"):
+        await service.list_incidents(before_created_at=_NOW)
+    with pytest.raises(ValueError, match="cursor requires both"):
+        await service.list_incidents(before_id="incident-1")

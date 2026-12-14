@@ -33,7 +33,11 @@ surfaces. For AI-cost metric semantics, see
 - Drill-down: `GET /api/debug/guard/admin/overview/incidents?alert_type=
   &status=open|closed&window=today|24h|7d|30d|all&limit=` lists incident
   records (Incident Tracker records — not necessarily globally unique
-  real-world events; security and exposure streams are independent).
+  real-world events; security and exposure streams are independent),
+  cursor-paginated by the `(created_at, id)` keyset (`before_created_at` +
+  `before_id`, both or neither — the judge-evaluations convention) so
+  cumulative counts beyond one page stay inspectable. Stale responses from
+  a superseded reporting period are discarded client-side, never mixed.
 - The page composes existing APIs rather than duplicating them:
   notification delivery, AI costs and health gauges come from the
   Operations Center snapshot API (which additionally accepts the `today`

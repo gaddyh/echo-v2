@@ -134,6 +134,8 @@ def build_guard_operations_router(
         status: str | None = Query(default=None),
         window: str = Query(default="all"),
         limit: int = Query(default=50, ge=1, le=100),
+        before_created_at: datetime | None = None,
+        before_id: str | None = Query(default=None, max_length=64),
     ) -> JSONResponse:
         await _require_admin(wls)
         if guard_overview_service is None:
@@ -144,11 +146,15 @@ def build_guard_operations_router(
             raise HTTPException(status_code=422, detail="invalid incident status")
         if window not in ("today", "24h", "7d", "30d", "all"):
             raise HTTPException(status_code=422, detail="invalid incident window")
+        if (before_created_at is None) != (before_id is None):
+            raise HTTPException(status_code=422, detail="invalid incident cursor")
         result = await guard_overview_service.list_incidents(
             alert_type=alert_type,
             status=status,
             window=window,
             limit=limit,
+            before_created_at=before_created_at,
+            before_id=before_id,
         )
         return JSONResponse(content=jsonable_encoder(result), headers=_headers())
 

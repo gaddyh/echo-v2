@@ -46,6 +46,8 @@ h3{font-size:.86rem;margin-bottom:6px}
 .top{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:12px;flex-wrap:wrap}
 .controls{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .controls select,.controls input,.controls button,.toolbar select,.toolbar input{border:1px solid #cbd5dc;border-radius:8px;background:#fff;padding:7px 10px;font:inherit;font-size:.84rem;color:#17202a}
+.controls a.btn-link{border:1px solid #cbd5dc;border-radius:8px;background:#fff;padding:7px 10px;font:inherit;font-size:.84rem;color:#17202a;text-decoration:none;cursor:pointer}
+.controls a.btn-link:hover{border-color:#7aa6d8}
 .controls button,.btn{cursor:pointer}
 .controls button.active{background:#2a78d0;color:#fff;border-color:#2a78d0}
 .tabs{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 14px}
@@ -150,6 +152,7 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 <input id="user" placeholder="User UUID" size="26" title="Server-side narrow by user id">
 <button id="refresh" title="Refresh now">Refresh</button>
 <button id="pause" title="Pause / resume auto-refresh (30s)">Pause auto</button>
+<a class="btn-link" href="/debug/guard/overview" title="Product dashboard — discovery, possible misses, quality, value, economics">Guard Overview</a>
 <span class="tiny" id="clock"></span>
 </div></header>
 

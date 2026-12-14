@@ -101,7 +101,7 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 <p class="muted">Assessment-level counts from the structured exposure category field. Incidents are not categorized (no category exists on incident records or the Security / Newsletter contracts), so these are deliberately not incident counts.</p>
 <div id="exposure-categories"></div>
 <p class="tiny" id="discovery-notes"></p>
-<section class="panel" id="incident-browser" hidden><div class="panel-head"><h3 id="incident-title">Incidents</h3><button type="button" class="btn" id="incident-close">Close</button></div><div id="incident-list"></div><p class="tiny" id="incident-meta"></p></section>
+<section class="panel" id="incident-browser" hidden><div class="panel-head"><h3 id="incident-title">Incidents</h3><div style="display:flex;gap:8px"><button type="button" class="btn" id="incident-more" hidden>Load more</button><button type="button" class="btn" id="incident-close">Close</button></div></div><div id="incident-list"></div><p class="tiny" id="incident-meta"></p></section>
 </section>
 
 <section class="panel" id="missed"><h2>What Guard might have missed</h2>
@@ -138,6 +138,7 @@ const usd=v=>v===null||v===undefined?'<span class="na">N/A</span>':'$'+Number(v)
 const pct=v=>v===null||v===undefined?'<span class="na">N/A</span>':(100*v).toFixed(1)+'%';
 const pill=(v,label)=>v===null||v===undefined?'<span class="pill na">N/A</span>':`<span class="pill ${esc(v)}">${esc(label||v)}</span>`;
 const cell=v=>v===null||v===undefined?'<span class="na">N/A</span>':esc(v);
+const cardValue=v=>v===null||v===undefined?'<span class="na">N/A</span>':(typeof v==='number'?v.toLocaleString():v);
 const dur=v=>v===null||v===undefined?'<span class="na">N/A</span>':ago(new Date(Date.now()-v*1000).toISOString()).replace(' ago','');
 const NUM_HEADERS=new Set(['Today','7 days','30 days','Cumulative','Open','Assessments','Evidence','Notified v']);
 function table(headers,rows){return rows.length?`<div class="table-wrap"><table class="table"><thead><tr>${headers.map(h=>`<th scope="col"${NUM_HEADERS.has(h)?' class="num"':''}>${esc(h)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`:'<p class="empty">No rows.</p>'}
@@ -147,17 +148,17 @@ let state={paused:false,overviewSnapshot:null,opsSnapshot:null};
 const ANALYZERS=[['security','Security'],['exposure','Exposure'],['newsletter','Newsletter']];
 const WINDOWS=[['today','Today'],['last_7d','7 days'],['last_30d','30 days'],['cumulative_retained','Cumulative']];
 const DRILL_WINDOWS={today:'today',last_7d:'7d',last_30d:'30d',cumulative_retained:'all'};
-function countLink(count,alertType,windowKey){
+function countLink(count,alertType,windowKey,status){
   const zero=count===0;
-  return `<button type="button" class="count-link${zero?' zero':''}"${zero?' disabled':''} data-incident-drill${alertType?` data-alert-type="${alertType}"`:''} data-window="${DRILL_WINDOWS[windowKey]}" title="${zero?'No incident records':'List these incidents'}">${count.toLocaleString()}</button>`;
+  return `<button type="button" class="count-link${zero?' zero':''}"${zero?' disabled':''} data-incident-drill${alertType?` data-alert-type="${alertType}"`:''}${status?` data-status="${status}"`:''} data-window="${DRILL_WINDOWS[windowKey]}" title="${zero?'No incident records':status==='open'?'List open incidents':'List these incidents'}">${count.toLocaleString()}</button>`;
 }
 function renderIncidents(section){
   if(!section.available){$('discovery-kpis').innerHTML='';$('incidents-by-analyzer').innerHTML=unavailable('incident discovery');return}
   const totals=section.totals||{};
-  $('discovery-kpis').innerHTML=WINDOWS.map(([key,label])=>`<div class="kpi"><span class="klabel">${label==='Cumulative'?'Cumulative (retained)':label}</span><strong>${countLink(totals[key]||0,null,key)}</strong><span class="ksub">${label==='Today'?'UTC calendar day':label==='Cumulative'?'incident records':'rolling window'}</span></div>`).join('')+`<div class="kpi"><span class="klabel">Open now</span><strong>${countLink(totals.open||0,null,'cumulative_retained')}</strong><span class="ksub">not auto-closed after 24h</span></div>`;
+  $('discovery-kpis').innerHTML=WINDOWS.map(([key,label])=>`<div class="kpi"><span class="klabel">${label==='Cumulative'?'Cumulative (retained)':label}</span><strong>${countLink(totals[key]||0,null,key)}</strong><span class="ksub">${label==='Today'?'UTC calendar day':label==='Cumulative'?'incident records':'rolling window'}</span></div>`).join('')+`<div class="kpi"><span class="klabel">Open now</span><strong>${countLink(totals.open||0,null,'cumulative_retained','open')}</strong><span class="ksub">not auto-closed after 24h</span></div>`;
   const byType=section.by_type||{};
-  const rows=ANALYZERS.map(([key,label])=>`<tr><td>${label}</td>${WINDOWS.map(([w])=>`<td class="num">${countLink((byType[key]||{})[w]||0,key,w)}</td>`).join('')}<td class="num">${countLink((byType[key]||{}).open||0,key,'cumulative_retained')}</td></tr>`);
-  rows.push(`<tr><td><b>All incidents</b></td>${WINDOWS.map(([w])=>`<td class="num">${countLink(totals[w]||0,null,w)}</td>`).join('')}<td class="num">${countLink(totals.open||0,null,'cumulative_retained')}</td></tr>`);
+  const rows=ANALYZERS.map(([key,label])=>`<tr><td>${label}</td>${WINDOWS.map(([w])=>`<td class="num">${countLink((byType[key]||{})[w]||0,key,w)}</td>`).join('')}<td class="num">${countLink((byType[key]||{}).open||0,key,'cumulative_retained','open')}</td></tr>`);
+  rows.push(`<tr><td><b>All incidents</b></td>${WINDOWS.map(([w])=>`<td class="num">${countLink(totals[w]||0,null,w)}</td>`).join('')}<td class="num">${countLink(totals.open||0,null,'cumulative_retained','open')}</td></tr>`);
   $('incidents-by-analyzer').innerHTML=table(['Incidents by analyzer','Today','7 days','30 days','Cumulative','Open'],rows);
   $('discovery-notes').textContent=section.notes||'';
 }
@@ -202,7 +203,7 @@ function renderValue(overview,ops){
     ['Feedback: helpful',feedback.available?(ratings.helpful||0):null,'parent clicks'],
     ['Feedback: not helpful',feedback.available?(ratings.not_helpful||0):null,'parent clicks'],
   ];
-  $('value-body').innerHTML=`<div class="grid">${cards.map(([label,value,sub])=>`<div class="card${label==='Failed sends'?' bad':''}"><span>${esc(label)}</span><strong>${value===null||value===undefined?'<span class="na">N/A</span>':Number(value).toLocaleString()}</strong><span>${esc(sub)}</span></div>`).join('')}
+  $('value-body').innerHTML=`<div class="grid">${cards.map(([label,value,sub])=>`<div class="card${label==='Failed sends'?' bad':''}"><span>${esc(label)}</span><strong>${cardValue(value)}</strong><span>${esc(sub)}</span></div>`).join('')}
 <div class="card"><span>Feedback response rate</span><strong>${feedback.available?pct(feedback.response_rate):'<span class="na">N/A</span>'}</strong><span>${feedback.available?`${num(feedback.feedback_rated)} of ${num(feedback.feedback_eligible_sent)} feedback-enabled sends`:'unavailable'}</span></div>
 <div class="card"><span>Incident → first notification</span><strong>${latency.available?dur(latency.p50_s):'<span class="na">N/A</span>'}</strong><span>${latency.available?`p50 · p95 ${dur(latency.p95_s)} · ${num(latency.notified_incidents)} notified incidents`:'unavailable'}</span></div>
 </div>
@@ -220,60 +221,83 @@ function renderEconomics(ops){
     ['Messages pending processing',ov.available?ov.messages_pending_processing:null,'current'],
     ['Guard chats overdue',ov.available?ov.overdue_guard_chats:null,'current'],
   ];
-  $('economics-body').innerHTML=`<div class="grid">${cards.map(([label,value,sub])=>{const warn=(label.includes('failed')||label.includes('overdue')||label.includes('pending'))&&value;return `<div class="card${warn?' warn':''}"><span>${esc(label)}</span><strong>${value===null||value===undefined?'<span class="na">N/A</span>':Number(value).toLocaleString()}</strong><span>${esc(sub)}</span></div>`}).join('')}</div>
+  $('economics-body').innerHTML=`<div class="grid">${cards.map(([label,value,sub])=>{const warn=(label.includes('failed')||label.includes('overdue')||label.includes('pending'))&&value;return `<div class="card${warn?' warn':''}"><span>${esc(label)}</span><strong>${cardValue(value)}</strong><span>${esc(sub)}</span></div>`}).join('')}</div>
 <p class="tiny"><a href="/debug/guard/admin#notifications">Notification diagnostics</a> · <a href="/debug/guard/admin#ai-cost-panel">Costs & performance</a> · <a href="/debug/guard/admin#users">Per-user monitoring health</a></p>`;
 }
-async function loadOverview(){
+// Stale-response guards: every loader captures the sequence of the load that
+// started it and discards its render when a newer period/filter/drill-down
+// superseded it, so responses from different reporting periods are never
+// mixed. The agreement matrices guard themselves on the echoed period.
+let overviewSeq=0,statsSeq=0,incidentSeq=0;
+async function loadOverview(seq){
   const r=await fetch('/api/debug/guard/admin/overview?period='+$('judge-period').value);
-  if(!r.ok){$('sub').textContent=r.status===401?'Admin access denied':'Overview failed ('+r.status+')';return}
-  state.overviewSnapshot=await r.json();
-  const incidents=state.overviewSnapshot.sections?.incidents||{available:false};
+  if(!r.ok){if(seq===overviewSeq)$('sub').textContent=r.status===401?'Admin access denied':'Overview failed ('+r.status+')';return}
+  const d=await r.json();
+  if(seq!==overviewSeq)return;
+  state.overviewSnapshot=d;
+  const incidents=d.sections?.incidents||{available:false};
   renderIncidents(incidents);
-  renderAssessments(state.overviewSnapshot.sections?.assessments||{available:false},incidents);
-  renderValue(state.overviewSnapshot,state.opsSnapshot||{sections:{}});
+  renderAssessments(d.sections?.assessments||{available:false},incidents);
+  renderValue(d,state.opsSnapshot||{sections:{}});
   $('sub').textContent=`Product snapshot · ${$('judge-period').selectedOptions[0].text}`;
 }
-async function loadOpsSnapshot(){
+async function loadOpsSnapshot(seq){
   const r=await fetch('/api/debug/guard/admin?period='+$('judge-period').value);
-  if(!r.ok){renderValue(state.overviewSnapshot||{sections:{}},{sections:{}});renderEconomics({sections:{}});return}
-  state.opsSnapshot=await r.json();
-  renderValue(state.overviewSnapshot||{sections:{}},state.opsSnapshot);
-  renderEconomics(state.opsSnapshot);
-}
-async function loadReviewStats(){
-  const r=await fetch('/api/debug/guard/admin/review-samples?limit=1');
-  if(!r.ok){renderQuality(null);return}
-  const d=await r.json();renderQuality(d.stats||{});
-}
-async function loadIncidents(filters){
-  const q=new URLSearchParams({window:filters.window||'all',limit:50});
-  if(filters.alert_type)q.set('alert_type',filters.alert_type);
-  if(filters.status)q.set('status',filters.status);
-  const r=await fetch('/api/debug/guard/admin/overview/incidents?'+q);
-  if(!r.ok){$('incident-list').innerHTML=unavailable('incident list');return}
+  if(!r.ok){if(seq!==overviewSeq)return;renderValue(state.overviewSnapshot||{sections:{}},{sections:{}});renderEconomics({sections:{}});return}
   const d=await r.json();
-  $('incident-title').textContent=`Incidents${filters.alert_type?' · '+filters.alert_type:''}${filters.status?' · '+filters.status:''} · ${d.window==='all'?'all retained':d.window}`;
+  if(seq!==overviewSeq)return;
+  state.opsSnapshot=d;
+  renderValue(state.overviewSnapshot||{sections:{}},d);
+  renderEconomics(d);
+}
+async function loadReviewStats(seq){
+  const r=await fetch('/api/debug/guard/admin/review-samples?limit=1');
+  if(!r.ok){if(seq===statsSeq)renderQuality(null);return}
+  const d=await r.json();
+  if(seq!==statsSeq)return;
+  renderQuality(d.stats||{});
+}
+let incidentFilters=null,incidentCursor=null,incidentItems=[];
+async function loadIncidents(filters,append=false){
+  if(!append){incidentFilters=filters;incidentCursor=null;incidentItems=[];incidentSeq++}
+  const active=incidentFilters||{},seq=incidentSeq;
+  const q=new URLSearchParams({window:active.window||'all',limit:50});
+  if(active.alert_type)q.set('alert_type',active.alert_type);
+  if(active.status)q.set('status',active.status);
+  if(append&&incidentCursor){q.set('before_created_at',incidentCursor.created_at);q.set('before_id',incidentCursor.id)}
+  const r=await fetch('/api/debug/guard/admin/overview/incidents?'+q);
+  if(!r.ok){if(!append&&seq===incidentSeq)$('incident-list').innerHTML=unavailable('incident list');return}
+  const d=await r.json();
+  if(seq!==incidentSeq)return;
+  incidentItems=append?incidentItems.concat(d.items||[]):(d.items||[]);
+  incidentCursor=d.next_cursor;
+  $('incident-title').textContent=`Incidents${active.alert_type?' · '+active.alert_type:''}${active.status?' · '+active.status:''} · ${d.window==='all'?'all retained':d.window}`;
   $('incident-browser').hidden=false;
-  const rows=(d.items||[]).map(x=>`<tr><td>${fmt(x.created_at)}</td><td>${pill(x.alert_type)}</td><td>${cell(x.child_name)}</td><td>${pill(x.closed_at?'closed':'open')}</td><td class="num">${num(x.notification_version)}</td><td>${x.related_incident_id?'recurrence':'—'}</td><td class="num">${num(x.assessment_count)}</td><td class="num">${num(x.evidence_count)}</td><td>${ago(x.last_seen_at)||'—'}</td><td class="summary" title="${esc(x.summary)}">${esc(x.summary)}</td></tr>`);
-  $('incident-list').innerHTML=rows.length?table(['Created','Type','Child','Status','Notified v','Recurrence','Assessments','Evidence','Last seen','Summary'],rows):'<p class="empty">No incident records match.</p>';
-  $('incident-meta').textContent=`${d.total_matching} matching incident record(s); showing newest ${rows.length}. Counts are unique incident records, not assessments.`;
-  $('incident-browser').scrollIntoView({behavior:'smooth',block:'nearest'});
+  const rows=incidentItems.map(x=>`<tr><td>${fmt(x.created_at)}</td><td class="mono" title="${esc(x.id)}">${esc(String(x.id||'').slice(0,8))}</td><td>${pill(x.alert_type)}</td><td>${cell(x.child_name)}</td><td>${pill(x.closed_at?'closed':'open')}</td><td class="num">${num(x.notification_version)}</td><td>${x.related_incident_id?'recurrence':'—'}</td><td class="num">${num(x.assessment_count)}</td><td class="num">${num(x.evidence_count)}</td><td>${ago(x.last_seen_at)||'—'}</td><td class="summary" title="${esc(x.summary)}">${esc(x.summary)}</td></tr>`);
+  $('incident-list').innerHTML=rows.length?table(['Created','ID','Type','Child','Status','Notified v','Recurrence','Assessments','Evidence','Last seen','Summary'],rows):'<p class="empty">No incident records match.</p>';
+  $('incident-more').hidden=!incidentCursor;
+  $('incident-meta').textContent=`${d.total_matching} matching incident record(s); showing ${incidentItems.length}. Counts are unique incident records, not assessments.`;
+  if(!append)$('incident-browser').scrollIntoView({behavior:'smooth',block:'nearest'});
 }
 async function loadAll(){
-  await Promise.all([loadOverview(),loadOpsSnapshot(),loadJudgeAgreement(),loadReviewStats()]);
+  const seq=++overviewSeq,stats=++statsSeq;
+  await Promise.all([loadOverview(seq),loadOpsSnapshot(seq),loadJudgeAgreement(),loadReviewStats(stats)]);
+  if(seq!==overviewSeq)return;
   renderValue(state.overviewSnapshot||{sections:{}},state.opsSnapshot||{sections:{}});
   $('clock').textContent='generated '+new Date(state.overviewSnapshot?.generated_at||Date.now()).toLocaleTimeString();
 }
 document.addEventListener('click',e=>{
   if(handleAgreementClick(e))return;
   const drill=e.target.closest('[data-incident-drill]');
-  if(drill){loadIncidents({alert_type:drill.dataset.alertType||null,window:drill.dataset.window});return}
+  if(drill){loadIncidents({alert_type:drill.dataset.alertType||null,window:drill.dataset.window,status:drill.dataset.status||null});return}
+  const moreIncidents=e.target.closest('#incident-more');
+  if(moreIncidents){loadIncidents(null,true);return}
   const closeIncidents=e.target.closest('#incident-close');
   if(closeIncidents){$('incident-browser').hidden=true;return}
 });
 $('refresh').onclick=loadAll;
 $('pause').onclick=()=>{state.paused=!state.paused;$('pause').textContent=state.paused?'Resume auto':'Pause auto';$('clock').textContent=state.paused?'auto-refresh paused':''};
-bindAgreementFilters(()=>{loadJudgeAgreement();loadReviewStats()});
+bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();loadReviewStats(stats)});
 $('judge-period').onchange=loadAll;
 loadAll();
 setInterval(()=>{if(!state.paused)loadAll()},60000);

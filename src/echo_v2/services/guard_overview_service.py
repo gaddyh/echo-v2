@@ -170,12 +170,21 @@ class GuardOverviewService:
         status: str | None = None,
         window: str = "all",
         limit: int = 50,
+        before_created_at: datetime | None = None,
+        before_id: str | None = None,
     ) -> dict[str, Any]:
-        """Read-only incident drill-down (newest first)."""
+        """Read-only incident drill-down (newest first, cursor-paginated).
+
+        The cursor is the (created_at, id) keyset of the last returned
+        row — the same convention as the judge-evaluations browser — so
+        cumulative counts beyond one page stay fully inspectable.
+        """
         now = self._clock()
         since = period_since(window, now) if window != "all" else None
         if window not in ("today", "24h", "7d", "30d", "all"):
             raise ValueError(f"invalid incident window: {window}")
+        if (before_created_at is None) != (before_id is None):
+            raise ValueError("cursor requires both before_created_at and before_id")
         filters = ["i.alert_type = :alert_type"] if alert_type else []
         if status == "open":
             filters.append("i.closed_at IS NULL")
@@ -185,13 +194,22 @@ class GuardOverviewService:
             "alert_type": alert_type,
             "since": since,
             "limit": min(max(limit, 1), 100),
+            "before_created_at": before_created_at,
+            "before_id": before_id,
         }
         clauses = []
         if since:
             clauses.append("i.created_at >= :since")
         clauses.extend(filters)
+        # The cursor applies only to the page query — total_matching always
+        # counts the whole filtered set, never "rows after the cursor".
+        count_where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        if before_created_at is not None:
+            clauses.append("(i.created_at, i.id) < (:before_created_at, :before_id)")
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         async with self._session_factory() as session:
+            # Fetch one extra row to detect further pages without a second
+            # count-aware query per page.
             items = await self._rows(
                 session,
                 f"""
@@ -205,20 +223,26 @@ class GuardOverviewService:
                   FROM alerted_incidents i
                   LEFT JOIN users u ON u.id = i.child_user_id::uuid
                  {where}
-                 ORDER BY i.created_at DESC
+                 ORDER BY i.created_at DESC, i.id DESC
                  LIMIT :limit
                 """,
-                params,
+                {**params, "limit": params["limit"] + 1},
             )
             totals = await self._one(
                 session,
                 f"""
                 SELECT count(*) AS total_matching
                   FROM alerted_incidents i
-                 {where}
+                 {count_where}
                 """,
                 params,
             )
+        has_more = len(items) > params["limit"]
+        items = items[: params["limit"]]
+        next_cursor = None
+        if has_more and items:
+            last = items[-1]
+            next_cursor = {"created_at": last["created_at"], "id": last["id"]}
         return {
             "generated_at": now,
             "alert_type": alert_type,
@@ -227,6 +251,7 @@ class GuardOverviewService:
             "since": since,
             "total_matching": int(totals["total_matching"] or 0),
             "items": items,
+            "next_cursor": next_cursor,
         }
 
     # -- sections -------------------------------------------------------------
@@ -298,7 +323,7 @@ class GuardOverviewService:
                                AS last_7d,
                            count(*) FILTER (WHERE created_at >= :month_since)
                                AS last_30d,
-                           count(*) AS cumulative
+                           count(*) AS cumulative_retained
                       FROM {table}
                      WHERE {column} IS TRUE
                     """,
@@ -321,7 +346,7 @@ class GuardOverviewService:
                    count(*) FILTER (WHERE created_at >= :today_since) AS today,
                    count(*) FILTER (WHERE created_at >= :week_since) AS last_7d,
                    count(*) FILTER (WHERE created_at >= :month_since) AS last_30d,
-                   count(*) AS cumulative
+                   count(*) AS cumulative_retained
               FROM guard_exposure_assessments
              WHERE significant_exposure IS TRUE AND category IS NOT NULL
              GROUP BY category
