@@ -212,6 +212,99 @@ class FakeGuardJudgesService:
         return not self.payload.get("deleted")
 
 
+class FakeRegressionCandidatesService:
+    """Static regression-candidates service for route-level tests."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+        self.payload: dict[str, object] = {}
+        self.decisions_enabled = True
+
+    async def outcome_for_evaluation(self, evaluation_id: str):
+        self.calls.append(
+            {"method": "outcome_for_evaluation", "evaluation_id": evaluation_id}
+        )
+        return {
+            "evaluation_id": evaluation_id,
+            "guard_type": "security",
+            "status": "awaiting_approval",
+            "status_reason": None,
+            "human_ground_truth": {
+                "decision": True,
+                "category": None,
+                "child_role": None,
+                "source": "judge_correction",
+            },
+            "verdict": "judge_correct",
+            "reviewed_at": "2026-12-14T10:00:00+00:00",
+            "reviewer_user_id": "admin",
+            "analyzer_decision": "false",
+            "judge_decision": "true",
+            "failure_categories": ["potential_false_negative"],
+            "fingerprint": "abc123",
+            "disposition": None,
+        }
+
+    async def process_submission(self, evaluation_id: str):
+        self.calls.append(
+            {"method": "process_submission", "evaluation_id": evaluation_id}
+        )
+        return await self.outcome_for_evaluation(evaluation_id)
+
+    async def list_candidates(self, **kwargs):
+        self.calls.append({"method": "list_candidates", **kwargs})
+        if self.payload.get("error"):
+            raise ValueError("invalid candidate status: bogus")
+        return {
+            "summary": {
+                "awaiting_approval": 1,
+                "approved": 0,
+                "conflicts": 0,
+                "in_gold": 0,
+                "rejected_or_unavailable": 0,
+            },
+            "gold_source": {
+                "available": True,
+                "sha256": "deadbeef",
+                "path": "tests/evaluation/guard/gold/canonical_v1.json",
+            },
+            "items": [
+                {
+                    "evaluation_id": "00000000-0000-0000-0000-000000000001",
+                    "guard_type": "security",
+                    "status": "awaiting_approval",
+                    "reviewed_at": "2026-12-14T10:00:00+00:00",
+                }
+            ],
+            "next_cursor": None,
+        }
+
+    async def candidate_detail(self, evaluation_id: str):
+        self.calls.append(
+            {"method": "candidate_detail", "evaluation_id": evaluation_id}
+        )
+        if self.payload.get("missing"):
+            return None
+        return {
+            "evaluation_id": evaluation_id,
+            "guard_type": "security",
+            "status": "approved",
+            "proposed_case": {"case_id": "investigation_abc"},
+        }
+
+    async def decide(self, **kwargs):
+        self.calls.append({"method": "decide", **kwargs})
+        if self.payload.get("decide_error"):
+            raise ValueError("cannot decide a candidate without ground truth: none")
+        if self.payload.get("missing"):
+            return None
+        return {
+            "evaluation_id": kwargs["evaluation_id"],
+            "guard_type": "security",
+            "status": kwargs["decision"],
+        }
+
+
 class FakeErrorView:
     def __init__(self) -> None:
         self.calls: list[dict[str, object]] = []
@@ -257,6 +350,7 @@ def _client(
     judges: FakeGuardJudgesService | None = None,
     review_sampling: object | None = None,
     overview: object | None = None,
+    candidates: object | None = None,
 ) -> AsyncClient:
     app = FastAPI()
     app.include_router(
@@ -270,6 +364,7 @@ def _client(
             guard_judges_service=judges,
             guard_review_sampling=review_sampling,  # type: ignore[arg-type]
             guard_overview_service=overview,  # type: ignore[arg-type]
+            guard_regression_candidates=candidates,  # type: ignore[arg-type]
         )
     )
     return AsyncClient(transport=ASGITransport(app=app), base_url="https://test")
@@ -928,9 +1023,15 @@ async def test_judge_evaluation_investigation_and_human_review_are_admin_only() 
     admin_session, _ = await tokens.issue(user_id="admin")
     guardian_session, _ = await tokens.issue(user_id="guardian")
     judges = FakeGuardJudgesService()
+    candidates = FakeRegressionCandidatesService()
     evaluation_id = "00000000-0000-0000-0000-000000000001"
     async with _client(
-        FakeOperationsService(), tokens, {"admin"}, FakeOpsSnapshot(), judges=judges
+        FakeOperationsService(),
+        tokens,
+        {"admin"},
+        FakeOpsSnapshot(),
+        judges=judges,
+        candidates=candidates,
     ) as client:
         denied_list = await client.get(
             "/api/debug/guard/admin/judge-evaluations",
@@ -964,6 +1065,23 @@ async def test_judge_evaluation_investigation_and_human_review_are_admin_only() 
             json={"verdict": "proven_correct"},
             cookies={"wls": admin_session},
         )
+        both_incorrect_without_ground_truth = await client.post(
+            f"/api/debug/guard/admin/judge-evaluations/{evaluation_id}/review",
+            json={"verdict": "both_incorrect"},
+            cookies={"wls": admin_session},
+        )
+        both_incorrect_with_ground_truth = await client.post(
+            f"/api/debug/guard/admin/judge-evaluations/{evaluation_id}/review",
+            json={
+                "verdict": "both_incorrect",
+                "ground_truth": {"decision": True, "child_role": "target"},
+            },
+            cookies={"wls": admin_session},
+        )
+        denied_candidates = await client.get(
+            "/api/debug/guard/admin/regression-candidates",
+            cookies={"wls": guardian_session},
+        )
         judges.payload["deleted"] = True
         deleted = await client.get(
             f"/api/debug/guard/admin/judge-evaluations/{evaluation_id}",
@@ -981,7 +1099,25 @@ async def test_judge_evaluation_investigation_and_human_review_are_admin_only() 
     )
     assert review.status_code == 200
     assert review.json()["human_verdict"] == "judge_correct"
+    # The submission outcome includes the synchronous candidate state.
+    assert review.json()["candidate"]["status"] == "awaiting_approval"
+    assert review.json()["candidate"]["human_ground_truth"]["decision"] is True
     assert invalid_review.status_code == 422
+    assert both_incorrect_without_ground_truth.status_code == 422
+    assert both_incorrect_with_ground_truth.status_code == 200
+    assert (
+        both_incorrect_with_ground_truth.json()["candidate"]["human_ground_truth"][
+            "decision"
+        ]
+        is True
+    )
+    assert any(
+        call.get("ground_truth")
+        == {"decision": True, "category": None, "child_role": "target"}
+        for call in judges.calls
+        if call.get("method") == "record_human_review"
+    )
+    assert denied_candidates.status_code == 401
     assert deleted.status_code == 404
     assert any(
         call.get("reviewer_user_id") == "admin"
@@ -1471,6 +1607,157 @@ async def test_judge_human_review_returns_404_for_expired_evaluation() -> None:
     assert response.json()["detail"] == (
         "evaluation snapshot unavailable (expired or deleted)"
     )
+
+
+async def test_regression_candidate_endpoints_are_admin_only_and_validate() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    guardian_session, _ = await tokens.issue(user_id="guardian")
+    candidates = FakeRegressionCandidatesService()
+    evaluation_id = "00000000-0000-0000-0000-000000000001"
+    async with _client(
+        FakeOperationsService(),
+        tokens,
+        {"admin"},
+        FakeOpsSnapshot(),
+        candidates=candidates,
+    ) as client:
+        denied_list = await client.get(
+            "/api/debug/guard/admin/regression-candidates",
+            cookies={"wls": guardian_session},
+        )
+        listed = await client.get(
+            "/api/debug/guard/admin/regression-candidates",
+            params={"guard_type": "security", "status": "awaiting_approval"},
+            cookies={"wls": admin_session},
+        )
+        invalid_guard = await client.get(
+            "/api/debug/guard/admin/regression-candidates",
+            params={"guard_type": "bogus"},
+            cookies={"wls": admin_session},
+        )
+        invalid_status = await client.get(
+            "/api/debug/guard/admin/regression-candidates",
+            params={"status": "bogus"},
+            cookies={"wls": admin_session},
+        )
+        bad_cursor = await client.get(
+            "/api/debug/guard/admin/regression-candidates"
+            "?before_reviewed_at=2026-12-01T00:00:00Z",
+            cookies={"wls": admin_session},
+        )
+        denied_detail = await client.get(
+            f"/api/debug/guard/admin/regression-candidates/{evaluation_id}",
+            cookies={"wls": guardian_session},
+        )
+        detail = await client.get(
+            f"/api/debug/guard/admin/regression-candidates/{evaluation_id}",
+            cookies={"wls": admin_session},
+        )
+        denied_decision = await client.post(
+            f"/api/debug/guard/admin/regression-candidates/{evaluation_id}/decision",
+            json={"decision": "approved"},
+            cookies={"wls": guardian_session},
+        )
+        decision = await client.post(
+            f"/api/debug/guard/admin/regression-candidates/{evaluation_id}/decision",
+            json={"decision": "approved", "note": "verified"},
+            cookies={"wls": admin_session},
+        )
+        candidates.decisions_enabled = False
+        disabled_decision = await client.post(
+            f"/api/debug/guard/admin/regression-candidates/{evaluation_id}/decision",
+            json={"decision": "approved"},
+            cookies={"wls": admin_session},
+        )
+        disabled_listing = await client.get(
+            "/api/debug/guard/admin/regression-candidates",
+            cookies={"wls": admin_session},
+        )
+        candidates.decisions_enabled = True
+        invalid_decision = await client.post(
+            f"/api/debug/guard/admin/regression-candidates/{evaluation_id}/decision",
+            json={"decision": "maybe"},
+            cookies={"wls": admin_session},
+        )
+        candidates.payload["decide_error"] = True
+        rejected_decision = await client.post(
+            f"/api/debug/guard/admin/regression-candidates/{evaluation_id}/decision",
+            json={"decision": "approved"},
+            cookies={"wls": admin_session},
+        )
+        candidates.payload["decide_error"] = False
+        candidates.payload["missing"] = True
+        missing_decision = await client.post(
+            f"/api/debug/guard/admin/regression-candidates/{evaluation_id}/decision",
+            json={"decision": "approved"},
+            cookies={"wls": admin_session},
+        )
+        missing_detail = await client.get(
+            f"/api/debug/guard/admin/regression-candidates/{evaluation_id}",
+            cookies={"wls": admin_session},
+        )
+
+    assert denied_list.status_code == 401
+    assert listed.status_code == 200
+    assert listed.json()["summary"]["awaiting_approval"] == 1
+    assert listed.json()["gold_source"]["available"] is True
+    assert listed.json()["items"][0]["status"] == "awaiting_approval"
+    assert listed.json()["next_cursor"] is None
+    assert invalid_guard.status_code == 422
+    assert invalid_status.status_code == 422
+    assert bad_cursor.status_code == 422
+    assert denied_detail.status_code == 401
+    assert detail.status_code == 200
+    assert detail.json()["proposed_case"]["case_id"] == "investigation_abc"
+    assert denied_decision.status_code == 401
+    assert decision.status_code == 200
+    assert decision.json()["status"] == "approved"
+    # Privacy gate: decisions disabled pending retention approval → 503,
+    # and the listing reports decisions_enabled so the UI hides actions.
+    assert disabled_decision.status_code == 503
+    assert "retention approval" in disabled_decision.json()["detail"]
+    assert disabled_listing.json()["decisions_enabled"] is False
+    assert invalid_decision.status_code == 422
+    assert rejected_decision.status_code == 422
+    assert "without ground truth" in rejected_decision.json()["detail"]
+    assert missing_decision.status_code == 404
+    assert missing_detail.status_code == 404
+
+
+async def test_regression_candidates_unavailable_without_service() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    async with _client(
+        FakeOperationsService(), tokens, {"admin"}, FakeOpsSnapshot()
+    ) as client:
+        response = await client.get(
+            "/api/debug/guard/admin/regression-candidates",
+            cookies={"wls": admin_session},
+        )
+
+    assert response.status_code == 503
+
+
+async def test_review_response_survives_without_candidates_service() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    judges = FakeGuardJudgesService()
+    evaluation_id = "00000000-0000-0000-0000-000000000001"
+    async with _client(
+        FakeOperationsService(), tokens, {"admin"}, FakeOpsSnapshot(), judges=judges
+    ) as client:
+        response = await client.post(
+            f"/api/debug/guard/admin/judge-evaluations/{evaluation_id}/review",
+            json={"verdict": "judge_correct"},
+            cookies={"wls": admin_session},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["candidate"] is None
 
 
 async def test_ai_execution_history_rejects_invalid_period_status_and_cursor() -> None:

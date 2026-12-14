@@ -10,7 +10,7 @@ from uuid import UUID
 from fastapi import APIRouter, Cookie, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from echo_v2.app.guard_admin_dashboard_page import ADMIN_DASHBOARD_PAGE
 from echo_v2.app.guard_operations_page import GUARD_ACTIVITY_PAGE
@@ -29,6 +29,9 @@ from echo_v2.services.guard_overview_service import (
     GUARD_OVERVIEW_PERIODS,
     GuardOverviewService,
 )
+from echo_v2.services.guard_regression_candidates import (
+    GuardRegressionCandidatesService,
+)
 from echo_v2.services.guard_review_sampling import GuardReviewSamplingService
 from echo_v2.services.guard_simple_telemetry_service import GuardSimpleTelemetryService
 from echo_v2.services.ops_center_service import (
@@ -44,6 +47,19 @@ from echo_v2.services.waiting_list_token_service import WaitingListTokenService
 _SESSION_COOKIE = "wls"
 
 
+class GuardGroundTruthRequest(BaseModel):
+    """Explicit human ground truth on a review event.
+
+    Required for ``both_incorrect``; for the other verdicts an
+    authoritative correction recorded as a new review event (the only
+    correction path — approvals never carry ground truth).
+    """
+
+    decision: bool
+    category: str | None = None
+    child_role: str | None = None
+
+
 class GuardJudgeHumanReviewRequest(BaseModel):
     verdict: Literal[
         "analyzer_correct",
@@ -51,6 +67,20 @@ class GuardJudgeHumanReviewRequest(BaseModel):
         "both_incorrect",
         "insufficient_information",
     ]
+    ground_truth: GuardGroundTruthRequest | None = None
+
+    @model_validator(mode="after")
+    def _validate_ground_truth_pairing(self) -> GuardJudgeHumanReviewRequest:
+        if self.verdict == "both_incorrect" and self.ground_truth is None:
+            raise ValueError("both_incorrect requires explicit ground truth")
+        if self.verdict == "insufficient_information" and self.ground_truth is not None:
+            raise ValueError("insufficient_information carries no ground truth")
+        return self
+
+
+class GuardRegressionCandidateDecisionRequest(BaseModel):
+    decision: Literal["approved", "rejected"]
+    note: str | None = None
 
 
 class GuardReviewSampleLabelRequest(BaseModel):
@@ -80,6 +110,7 @@ def build_guard_operations_router(
     guard_judges_service: GuardJudgesService | None = None,
     guard_review_sampling: GuardReviewSamplingService | None = None,
     guard_overview_service: GuardOverviewService | None = None,
+    guard_regression_candidates: GuardRegressionCandidatesService | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -338,20 +369,137 @@ def build_guard_operations_router(
         reviewer_user_id = await _require_admin(wls)
         if guard_judges_service is None:
             raise HTTPException(status_code=503, detail="Guard judges unavailable")
-        saved = await guard_judges_service.record_human_review(
-            evaluation_id=str(evaluation_id),
-            reviewer_user_id=reviewer_user_id,
-            human_verdict=body.verdict,
-        )
+        try:
+            saved = await guard_judges_service.record_human_review(
+                evaluation_id=str(evaluation_id),
+                reviewer_user_id=reviewer_user_id,
+                human_verdict=body.verdict,
+                ground_truth=(
+                    body.ground_truth.model_dump() if body.ground_truth else None
+                ),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         if not saved:
             raise HTTPException(
                 status_code=404,
                 detail="evaluation snapshot unavailable (expired or deleted)",
             )
+        # Synchronous candidate outcome: derive the regression-candidate
+        # state for this evaluation immediately after the submission, and
+        # durably invalidate any approval the new event superseded (so a
+        # superseded approval can never become exportable again through
+        # later evaluation expiry).
+        candidate = None
+        if guard_regression_candidates is not None:
+            candidate = await guard_regression_candidates.process_submission(
+                str(evaluation_id)
+            )
         return JSONResponse(
-            content={"saved": True, "human_verdict": body.verdict},
+            content={
+                "saved": True,
+                "human_verdict": body.verdict,
+                "candidate": candidate,
+            },
             headers=_headers(),
         )
+
+    @router.get("/api/debug/guard/admin/regression-candidates")
+    async def admin_regression_candidates(
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+        guard_type: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=100),
+        before_reviewed_at: datetime | None = None,
+        before_evaluation_id: UUID | None = None,
+    ) -> JSONResponse:
+        await _require_admin(wls)
+        if guard_regression_candidates is None:
+            raise HTTPException(
+                status_code=503, detail="regression candidates unavailable"
+            )
+        if guard_type not in (None, "security", "exposure", "newsletter"):
+            raise HTTPException(status_code=422, detail="invalid guard type")
+        if status not in (
+            None,
+            "awaiting_approval",
+            "approved",
+            "conflict",
+            "in_gold",
+            "rejected",
+            "no_candidate",
+            "unavailable",
+        ):
+            raise HTTPException(status_code=422, detail="invalid candidate status")
+        if (before_reviewed_at is None) != (before_evaluation_id is None):
+            raise HTTPException(status_code=422, detail="invalid candidate cursor")
+        try:
+            result = await guard_regression_candidates.list_candidates(
+                guard_type=guard_type,
+                status=status,
+                limit=limit,
+                before_reviewed_at=before_reviewed_at,
+                before_evaluation_id=(
+                    str(before_evaluation_id) if before_evaluation_id else None
+                ),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        result["decisions_enabled"] = guard_regression_candidates.decisions_enabled
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
+
+    @router.get("/api/debug/guard/admin/regression-candidates/{evaluation_id}")
+    async def admin_regression_candidate_detail(
+        evaluation_id: UUID,
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+    ) -> JSONResponse:
+        await _require_admin(wls)
+        if guard_regression_candidates is None:
+            raise HTTPException(
+                status_code=503, detail="regression candidates unavailable"
+            )
+        result = await guard_regression_candidates.candidate_detail(str(evaluation_id))
+        if result is None:
+            raise HTTPException(
+                status_code=404, detail="candidate unavailable (expired or deleted)"
+            )
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
+
+    @router.post(
+        "/api/debug/guard/admin/regression-candidates/{evaluation_id}/decision"
+    )
+    async def admin_regression_candidate_decision(
+        evaluation_id: UUID,
+        body: GuardRegressionCandidateDecisionRequest,
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+    ) -> JSONResponse:
+        reviewer_user_id = await _require_admin(wls)
+        if guard_regression_candidates is None:
+            raise HTTPException(
+                status_code=503, detail="regression candidates unavailable"
+            )
+        if not guard_regression_candidates.decisions_enabled:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "regression candidate decisions are disabled pending "
+                    "retention approval (GUARD_REGRESSION_CANDIDATES_ENABLED)"
+                ),
+            )
+        try:
+            result = await guard_regression_candidates.decide(
+                evaluation_id=str(evaluation_id),
+                reviewer_user_id=reviewer_user_id,
+                decision=body.decision,
+                note=body.note,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if result is None:
+            raise HTTPException(
+                status_code=404, detail="candidate unavailable (expired or deleted)"
+            )
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
 
     @router.get("/api/debug/guard/admin/review-samples")
     async def admin_review_samples(

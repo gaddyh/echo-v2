@@ -1,0 +1,900 @@
+"""Investigation-derived canonical Gold regression candidates.
+
+Completes the investigation feedback loop: every human validation submitted
+from the shared investigation panel (``guard_judge_review_events`` rows with
+``event_type='human_review'``) is turned — synchronously and deterministically,
+with no LLM calls — into an actionable regression candidate for canonical
+Gold, manageable from the Guard Overview page.
+
+Architecture (derive + decisions table):
+
+* Candidates are **derived on read** from the review events, the exact
+  persisted evaluation snapshots (byte-exact ``serialized_input``, sanitized)
+  and the canonical Gold file. Nothing derivable is persisted.
+* Only genuinely non-derivable human decisions are persisted:
+  ``guard_regression_candidate_decisions`` approve/reject dispositions keyed
+  by conversation fingerprint AND guard type (labels for different guard
+  types never overwrite each other and are never contradictions).
+* Approval binds to the effective labeling version — a later correction
+  surfaces as ``conflict`` and requires re-approval before the candidate can
+  be exported. Approval snapshots the sanitized canonical case fragment so
+  the export works after the evaluation snapshot expires (the disposition
+  row is child-account-cascaded; pseudonymized, never anonymous — see the
+  retention matrix in ``docs/privacy-launch-readiness.md``).
+* Gold-membership statuses read the deployed ``canonical_v1.json``
+  read-only (content-hash labeled, cached) and are indicative only; the
+  export script remains the authoritative gate. A missing/unreadable file
+  degrades Gold-dependent checks to "unknown" — never fabricated.
+* Selection-biased by construction (admins open specific investigations):
+  candidates only. Never a representative observation
+  (``guard_review_samples`` / PPI stay untouched — the DB CHECK on
+  ``guard_judge_review_events`` already enforces the separation).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import null as sa_null
+from sqlalchemy import text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from echo_v2.evals.canonical import (
+    CanonicalGoldDataset,
+    _parse_case,
+    _validate_case,
+    load_canonical_gold,
+)
+from echo_v2.evals.feedback_candidates import (
+    InvestigationReview,
+    ResolvedGroundTruth,
+    assemble_investigation_fragments,
+    investigation_expectation,
+    resolve_investigation_ground_truth,
+)
+from echo_v2.persistence.orm import GuardRegressionCandidateDecisionRow
+from echo_v2.services.guard_parent_feedback_review_payload import (
+    sanitize_conversation_snapshot,
+    snapshot_chat_type,
+    snapshot_content_fingerprint,
+)
+
+__all__ = ["GuardRegressionCandidatesService"]
+
+_logger = logging.getLogger("echo_v2.services.guard_regression_candidates")
+
+_STATUSES = (
+    "awaiting_approval",
+    "approved",
+    "conflict",
+    "in_gold",
+    "rejected",
+    "no_candidate",
+    "unavailable",
+)
+_GUARD_TYPES = ("security", "exposure", "newsletter")
+_DEFAULT_GOLD_PATH = (
+    Path(__file__).resolve().parents[3]
+    / "tests"
+    / "evaluation"
+    / "guard"
+    / "gold"
+    / "canonical_v1.json"
+)
+
+
+@dataclass(frozen=True)
+class _Derived:
+    """One derived candidate (or non-candidate outcome) per evaluation."""
+
+    evaluation_id: str
+    assessment_id: str
+    child_user_id: str
+    guard_type: str
+    fingerprint: str
+    chat_type: str | None
+    verdict: str
+    reviewer_user_id: str
+    reviewed_at: datetime
+    review_event_id: str
+    ground_truth: ResolvedGroundTruth | None
+    reason: str | None
+    analyzer_decision: bool | None
+    judge_decision: bool | None
+    failure_categories: list[str]
+    snapshot: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class _Disposition:
+    """The persisted approve/reject decision for one candidate identity."""
+
+    fingerprint: str
+    guard_type: str
+    decision: str
+    labeling_version: dict[str, Any]
+    decided_by: str
+    decided_at: datetime
+    note: str | None
+
+
+class GuardRegressionCandidatesService:
+    def __init__(
+        self,
+        *,
+        session_factory: async_sessionmaker[AsyncSession],
+        gold_path: str | None = None,
+        decisions_enabled: bool = True,
+    ) -> None:
+        self._session_factory = session_factory
+        configured = gold_path or os.environ.get("GUARD_CANONICAL_GOLD_PATH", "")
+        self._gold_path = Path(configured) if configured else _DEFAULT_GOLD_PATH
+        self._gold_cache: tuple[str, CanonicalGoldDataset | None] | None = None
+        # Privacy gate: approving a candidate persists the sanitized case
+        # snapshot beyond evaluation retention — disabled until the
+        # retention-matrix extension is explicitly approved (see
+        # docs/privacy-launch-readiness.md; derivation stays available).
+        self.decisions_enabled = decisions_enabled
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    async def outcome_for_evaluation(self, evaluation_id: str) -> dict[str, Any] | None:
+        """The current candidate outcome for one evaluation (post-submit).
+
+        Identity-aware: conflicts with another evaluation of the same
+        (fingerprint, guard type) surface as ``conflict`` here, not only in
+        the listing.
+        """
+        derived = await self._derive()
+        target = self._find(derived, evaluation_id)
+        if target is None:
+            return None
+        gold, _gold_source = self._load_gold()
+        dispositions = await self._dispositions()
+        conflicts = self._identity_conflicts(derived)
+        return self._candidate_view(
+            target, dispositions, gold, identity_conflicts=conflicts
+        )
+
+    async def process_submission(self, evaluation_id: str) -> dict[str, Any] | None:
+        """Synchronous post-submission processing: outcome + reconciliation.
+
+        Derives the identity state after a new review event and durably
+        invalidates any approval whose bound labeling version the new event
+        superseded (``labeling_version.superseded``). This closes the
+        expiry hole: a superseded approval can never become exportable
+        again merely because its source evaluation or review events later
+        expired — the invalidation is persisted while the supersession is
+        observable.
+        """
+        derived = await self._derive()
+        target = self._find(derived, evaluation_id)
+        if target is None:
+            return None
+        if target.fingerprint:
+            dispositions = await self._dispositions()
+            disposition = dispositions.get((target.fingerprint, target.guard_type))
+            if (
+                disposition is not None
+                and disposition.decision == "approved"
+                and (
+                    target.ground_truth is None
+                    or not self._labels_match(disposition, target.ground_truth)
+                )
+            ):
+                labeling_version = {
+                    **disposition.labeling_version,
+                    "superseded": True,
+                    "superseded_by_event": target.review_event_id,
+                }
+                async with self._session_factory() as session:
+                    await session.execute(
+                        text(
+                            "UPDATE guard_regression_candidate_decisions "
+                            "SET labeling_version = CAST(:labeling_version AS jsonb), "
+                            "updated_at = :now "
+                            "WHERE fingerprint = :fingerprint AND guard_type = :guard_type"
+                        ),
+                        {
+                            "labeling_version": json.dumps(labeling_version),
+                            "now": datetime.now(timezone.utc),
+                            "fingerprint": disposition.fingerprint,
+                            "guard_type": disposition.guard_type,
+                        },
+                    )
+                    await session.commit()
+        return await self.outcome_for_evaluation(evaluation_id)
+
+    async def list_candidates(
+        self,
+        *,
+        guard_type: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+        before_reviewed_at: datetime | None = None,
+        before_evaluation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Derived candidates (newest first) with global summary counts."""
+        if guard_type is not None and guard_type not in _GUARD_TYPES:
+            raise ValueError(f"invalid guard type: {guard_type}")
+        if status is not None and status not in _STATUSES:
+            raise ValueError(f"invalid candidate status: {status}")
+        if (before_reviewed_at is None) != (before_evaluation_id is None):
+            raise ValueError(
+                "cursor requires both before_reviewed_at and before_evaluation_id"
+            )
+        derived = await self._derive()
+        gold, gold_source = self._load_gold()
+        dispositions = await self._dispositions()
+        conflicts = self._identity_conflicts(derived)
+        views = [
+            self._candidate_view(item, dispositions, gold, identity_conflicts=conflicts)
+            for item in derived
+        ]
+        views = self._collapse_by_identity(views)
+        summary = self._summary(views)
+        if guard_type is not None:
+            views = [view for view in views if view["guard_type"] == guard_type]
+        if status is not None:
+            views = [view for view in views if view["status"] == status]
+        views.sort(
+            key=lambda view: (view["reviewed_at"], view["evaluation_id"]), reverse=True
+        )
+        if before_reviewed_at is not None and before_evaluation_id is not None:
+            cursor_key = (before_reviewed_at.isoformat(), before_evaluation_id)
+            views = [
+                view
+                for view in views
+                if (view["reviewed_at"], view["evaluation_id"]) < cursor_key
+            ]
+        bounded = max(1, min(limit, 100))
+        page = views[: bounded + 1]
+        has_more = len(page) > bounded
+        items = page[:bounded]
+        cursor = None
+        if has_more:
+            items = page[:bounded]
+            last = items[-1]
+            cursor = {
+                "reviewed_at": last["reviewed_at"],
+                "evaluation_id": last["evaluation_id"],
+            }
+        return {
+            "summary": summary,
+            "gold_source": gold_source,
+            "items": items,
+            "next_cursor": cursor,
+        }
+
+    async def candidate_detail(self, evaluation_id: str) -> dict[str, Any] | None:
+        derived = await self._derive()
+        target = self._find(derived, evaluation_id)
+        if target is None:
+            return None
+        gold, gold_source = self._load_gold()
+        dispositions = await self._dispositions()
+        conflicts = self._identity_conflicts(derived)
+        view = self._candidate_view(
+            target, dispositions, gold, identity_conflicts=conflicts
+        )
+        view["gold_source"] = gold_source
+        fragment = self._case_fragment(target)
+        view["proposed_case"] = fragment
+        if fragment is None:
+            view["proposed_case_valid"] = False
+            view["proposed_case_error"] = target.reason
+        else:
+            error = self._validate_fragment(fragment)
+            view["proposed_case_valid"] = error is None
+            view["proposed_case_error"] = error
+        return view
+
+    async def decide(
+        self,
+        *,
+        evaluation_id: str,
+        reviewer_user_id: str,
+        decision: str,
+        note: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Record an approve/reject disposition for a candidate.
+
+        Approval binds to the effective labeling version (a changed version
+        requires re-approval) and snapshots the sanitized canonical case
+        fragment — validated through the same shared builder + canonical
+        validation the exporter uses, BEFORE the approval is recorded. No
+        ground truth is accepted here — corrections flow exclusively
+        through new review events. Fails closed on unresolved identity
+        conflicts: an approval can never bypass conflicting human labels
+        associated with another evaluation of the same candidate identity.
+        """
+        if decision not in ("approved", "rejected"):
+            raise ValueError("decision must be approved or rejected")
+        if not self.decisions_enabled:
+            raise RuntimeError(
+                "regression candidate decisions are disabled pending retention "
+                "approval (GUARD_REGRESSION_CANDIDATES_ENABLED)"
+            )
+        derived = await self._derive()
+        target = self._find(derived, evaluation_id)
+        if target is None:
+            return None
+        if target.ground_truth is None:
+            raise ValueError(
+                "cannot decide a candidate without ground truth: "
+                + (target.reason or "")
+            )
+        if (target.fingerprint, target.guard_type) in self._identity_conflicts(derived):
+            raise ValueError(
+                "cannot decide a candidate with conflicting human ground truths "
+                "for the same conversation fingerprint — resolve the conflict first"
+            )
+        case_fragment = self._case_fragment(target) if decision == "approved" else None
+        if case_fragment is not None:
+            error = self._validate_fragment(case_fragment)
+            if error is not None:
+                raise ValueError(f"the proposed canonical case is invalid: {error}")
+        now = datetime.now(timezone.utc)
+        labeling_version = {
+            "verdict": target.verdict,
+            "decision": target.ground_truth.decision,
+            "category": target.ground_truth.category,
+            "child_role": target.ground_truth.child_role,
+            "review_event_id": target.review_event_id,
+            "reviewed_at": target.reviewed_at.isoformat(),
+        }
+        # SQLAlchemy's JSONB bind serializes None to JSON null (not SQL
+        # NULL), which the case-state CHECK rejects — bind SQL NULL for
+        # rejections and CLEAR any prior approval's snapshot on the
+        # approve → reject transition.
+        values: dict[str, Any] = {
+            "fingerprint": target.fingerprint,
+            "guard_type": target.guard_type,
+            "decision": decision,
+            "labeling_version": labeling_version,
+            "child_user_id": UUID(target.child_user_id),
+            "decided_by": UUID(reviewer_user_id),
+            "decided_at": now,
+            "note": note,
+        }
+        updates: dict[str, Any] = {
+            "decision": decision,
+            "labeling_version": labeling_version,
+            "decided_by": UUID(reviewer_user_id),
+            "decided_at": now,
+            "note": note,
+            "updated_at": now,
+        }
+        if case_fragment is not None:
+            values["candidate_case"] = case_fragment
+            updates["candidate_case"] = case_fragment
+        else:
+            updates["candidate_case"] = sa_null()
+        async with self._session_factory() as session:
+            await session.execute(
+                pg_insert(GuardRegressionCandidateDecisionRow)
+                .values(**values)
+                .on_conflict_do_update(
+                    constraint="guard_regression_candidate_decisions_identity_key",
+                    set_=updates,
+                )
+            )
+            await session.commit()
+        return await self.candidate_detail(evaluation_id)
+
+    # ------------------------------------------------------------------
+    # Derivation
+    # ------------------------------------------------------------------
+
+    async def _derive(self, *, evaluation_id: str | None = None) -> list[_Derived]:
+        """Derive the latest-review candidate state per evaluation."""
+        query = """
+        WITH latest AS (
+            SELECT DISTINCT ON (evaluation_id)
+                id AS review_event_id,
+                evaluation_id, human_verdict, ground_truth,
+                reviewer_user_id, created_at AS reviewed_at
+            FROM guard_judge_review_events
+            WHERE event_type = 'human_review'
+            ORDER BY evaluation_id, created_at DESC
+        )
+        SELECT l.review_event_id::text AS review_event_id,
+               l.evaluation_id::text AS evaluation_id,
+               l.human_verdict, l.ground_truth,
+               l.reviewer_user_id::text AS reviewer_user_id, l.reviewed_at,
+               j.guard_type, j.assessment_id::text AS assessment_id,
+               j.child_user_id::text AS child_user_id,
+               j.analyzer_output, j.judge_result, j.serialized_input
+        FROM latest l
+        JOIN guard_judge_evaluations j ON j.id = l.evaluation_id
+        """
+        params: dict[str, Any] = {}
+        if evaluation_id is not None:
+            query += " WHERE l.evaluation_id = CAST(:evaluation_id AS uuid)"
+            params["evaluation_id"] = evaluation_id
+        async with self._session_factory() as session:
+            rows = (await session.execute(text(query), params)).mappings().all()
+            return [self._derive_one(row) for row in rows]
+
+    def _derive_one(self, row: Any) -> _Derived:
+        guard_type = str(row["guard_type"])
+        verdict = str(row["human_verdict"])
+        analyzer_output = dict(row["analyzer_output"] or {})
+        judge_result = dict(row["judge_result"] or {})
+        common = {
+            "evaluation_id": str(row["evaluation_id"]),
+            "assessment_id": str(row["assessment_id"]),
+            "child_user_id": str(row["child_user_id"]),
+            "guard_type": guard_type,
+            "verdict": verdict,
+            "reviewer_user_id": str(row["reviewer_user_id"]),
+            "reviewed_at": row["reviewed_at"],
+            "review_event_id": str(row["review_event_id"]),
+            "analyzer_decision": analyzer_output.get(
+                "significant_exposure"
+                if guard_type == "exposure"
+                else "parent_should_know"
+            ),
+            "failure_categories": [
+                str(category)
+                for category in (judge_result.get("failure_categories") or [])
+            ],
+        }
+        try:
+            snapshot = json.loads(str(row["serialized_input"]))
+            if not isinstance(snapshot, dict):
+                raise TypeError("serialized input is not an object")
+            sanitized = sanitize_conversation_snapshot(snapshot)
+        except (TypeError, ValueError):
+            return _Derived(
+                **common,
+                fingerprint="",
+                chat_type=None,
+                ground_truth=None,
+                reason="unavailable: evaluation snapshot missing or unparseable",
+                judge_decision=None,
+                snapshot={},
+            )
+        review = InvestigationReview(
+            evaluation_id=common["evaluation_id"],
+            guard_type=guard_type,
+            verdict=verdict,
+            reviewer_user_id=common["reviewer_user_id"],
+            reviewed_at=common["reviewed_at"].isoformat(),
+            explicit_ground_truth=(
+                dict(row["ground_truth"]) if row["ground_truth"] else None
+            ),
+            analyzer_output=analyzer_output,
+            judge_result=judge_result,
+            conversation_snapshot=sanitized,
+        )
+        resolved = resolve_investigation_ground_truth(review)
+        ground_truth: ResolvedGroundTruth | None
+        reason: str | None
+        if isinstance(resolved, ResolvedGroundTruth):
+            ground_truth = resolved
+            reason = None
+        else:
+            ground_truth = None
+            reason = resolved.reason
+        chat_type = snapshot_chat_type(sanitized)
+        messages = [m for m in (sanitized.get("messages") or []) if isinstance(m, dict)]
+        if ground_truth is not None and not messages:
+            ground_truth = None
+            reason = "empty conversation snapshot"
+        if (
+            ground_truth is not None
+            and guard_type == "exposure"
+            and chat_type != "group"
+        ):
+            ground_truth = None
+            reason = f"exposure candidate in non-group chat ({chat_type})"
+        if (
+            ground_truth is not None
+            and guard_type == "newsletter"
+            and chat_type != "channel"
+        ):
+            ground_truth = None
+            reason = f"newsletter candidate in non-channel chat ({chat_type})"
+        correction = judge_result.get("expected_correction")
+        judge_decision = (
+            correction.get("decision")
+            if isinstance(correction, dict)
+            else (
+                common["analyzer_decision"]
+                if judge_result.get("verdict") == "correct"
+                else None
+            )
+        )
+        return _Derived(
+            **common,
+            fingerprint=snapshot_content_fingerprint(sanitized),
+            chat_type=chat_type,
+            ground_truth=ground_truth,
+            reason=reason,
+            judge_decision=judge_decision,
+            snapshot=sanitized,
+        )
+
+    # ------------------------------------------------------------------
+    # Status computation
+    # ------------------------------------------------------------------
+
+    def _candidate_view(
+        self,
+        item: _Derived,
+        dispositions: dict[tuple[str, str], _Disposition],
+        gold: CanonicalGoldDataset | None,
+        *,
+        identity_conflicts: set[tuple[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        view: dict[str, Any] = {
+            "evaluation_id": item.evaluation_id,
+            "assessment_id": item.assessment_id,
+            "guard_type": item.guard_type,
+            "reviewed_at": item.reviewed_at.isoformat(),
+            "reviewer_user_id": item.reviewer_user_id,
+            "verdict": item.verdict,
+            "analyzer_decision": _decision_text(item.analyzer_decision),
+            "judge_decision": _decision_text(item.judge_decision),
+            "failure_categories": item.failure_categories,
+            "fingerprint": item.fingerprint,
+            "status_reason": item.reason,
+            "human_ground_truth": None,
+            "status": "no_candidate",
+            "disposition": None,
+        }
+        if item.ground_truth is not None:
+            view["human_ground_truth"] = {
+                "decision": item.ground_truth.decision,
+                "category": item.ground_truth.category,
+                "child_role": item.ground_truth.child_role,
+                "source": item.ground_truth.source,
+            }
+        disposition = (
+            dispositions.get((item.fingerprint, item.guard_type))
+            if item.fingerprint
+            else None
+        )
+        if disposition is not None:
+            view["disposition"] = {
+                "decision": disposition.decision,
+                "decided_by": disposition.decided_by,
+                "decided_at": disposition.decided_at.isoformat(),
+                "note": disposition.note,
+            }
+        if item.ground_truth is None or not item.fingerprint:
+            view["status"] = "unavailable" if not item.fingerprint else "no_candidate"
+            return view
+        # Shared conflict semantics: any evaluation of this identity with
+        # conflicting human ground truths fails every path closed.
+        if identity_conflicts is None:
+            identity_conflicts = set()
+        if (item.fingerprint, item.guard_type) in identity_conflicts:
+            view["status"] = "conflict"
+            view["status_reason"] = (
+                "same conversation has conflicting human ground truths for "
+                "this guard type — resolve manually"
+            )
+            return view
+        gold_status = self._gold_status(item, gold)
+        if gold_status == "conflict":
+            view["status"] = "conflict"
+            view["status_reason"] = (
+                "conversation already in Gold with a different accepted "
+                "decision or validated label"
+            )
+            return view
+        if gold_status == "partial":
+            view["status_reason"] = (
+                "conversation already in Gold without this guard type's "
+                "label — the export will propose a merge"
+            )
+        if disposition is None:
+            view["status"] = (
+                "in_gold" if gold_status == "in_gold" else "awaiting_approval"
+            )
+            return view
+        if disposition.labeling_version.get("superseded"):
+            view["status"] = "conflict"
+            view["status_reason"] = (
+                "approved labeling version superseded by a later review — "
+                "re-approval required"
+            )
+            return view
+        labels_match = self._labels_match(disposition, item.ground_truth)
+        if disposition.decision == "rejected":
+            view["status"] = "rejected" if labels_match else "awaiting_approval"
+            return view
+        if not labels_match:
+            view["status"] = "conflict"
+            view["status_reason"] = (
+                "approved labeling version superseded by a later review — "
+                "re-approval required"
+            )
+            return view
+        view["status"] = "in_gold" if gold_status == "in_gold" else "approved"
+        return view
+
+    @staticmethod
+    def _labels_match(
+        disposition: _Disposition, ground_truth: ResolvedGroundTruth
+    ) -> bool:
+        approved = disposition.labeling_version
+        return (
+            approved.get("decision") == ground_truth.decision
+            and approved.get("category") == ground_truth.category
+            and approved.get("child_role") == ground_truth.child_role
+        )
+
+    def _gold_status(
+        self, item: _Derived, gold: CanonicalGoldDataset | None
+    ) -> str | None:
+        """Indicative Gold-membership check (see the module docstring).
+
+        ``in_gold`` requires the conversation to be in Gold AND fully
+        represented for this guard type: the LAST checkpoint carrying that
+        guard type's expectation must accept the candidate's decision and
+        carry every auxiliary label the candidate validates (Exposure
+        category, Security child role). A conversation in Gold without the
+        guard type's expectation — or missing an explicitly validated
+        auxiliary label — is ``partial``: not "already represented"
+        (the label adds value; the export proposes a merge), never a
+        conflict. A contradicting decision or label is ``conflict``.
+        """
+        if gold is None or not item.fingerprint or item.ground_truth is None:
+            return None
+        for case in gold.cases:
+            fingerprint = snapshot_content_fingerprint(
+                {
+                    "messages": [
+                        {"sender": message.sender, "text": message.text}
+                        for message in case.messages
+                    ]
+                }
+            )
+            if fingerprint != item.fingerprint:
+                continue
+            expectation = None
+            for checkpoint in case.checkpoints:
+                guard_expectation = getattr(checkpoint, item.guard_type)
+                if guard_expectation is not None:
+                    expectation = guard_expectation
+            if expectation is None:
+                return "partial"
+            accepted = (
+                expectation.accepted_significant_exposure
+                if item.guard_type == "exposure"
+                else expectation.accepted_parent_should_know
+            )
+            if item.ground_truth.decision not in accepted:
+                return "conflict"
+            if item.guard_type == "exposure":
+                gold_category = expectation.expected_category
+                if item.ground_truth.category is not None:
+                    if gold_category is None:
+                        return "partial"
+                    if gold_category != item.ground_truth.category:
+                        return "conflict"
+            if item.guard_type == "security":
+                gold_roles = expectation.accepted_child_roles
+                if item.ground_truth.child_role is not None:
+                    if gold_roles is None:
+                        return "partial"
+                    if item.ground_truth.child_role not in [
+                        role.value for role in gold_roles
+                    ]:
+                        return "conflict"
+            return "in_gold"
+        return None
+
+    @staticmethod
+    def _identity_conflicts(derived: list[_Derived]) -> set[tuple[str, str]]:
+        """(fingerprint, guard type) identities with conflicting labels.
+
+        Same semantics as the shared pure
+        ``investigation_identity_conflicts`` — one definition so listing,
+        detail, approval and export all fail closed identically.
+        """
+        labels: dict[
+            tuple[str, str], set[tuple[bool | None, str | None, str | None]]
+        ] = {}
+        for item in derived:
+            if not item.fingerprint or item.ground_truth is None:
+                continue
+            key = (item.fingerprint, item.guard_type)
+            labels.setdefault(key, set()).add(
+                (
+                    item.ground_truth.decision,
+                    item.ground_truth.category,
+                    item.ground_truth.child_role,
+                )
+            )
+        return {key for key, distinct in labels.items() if len(distinct) > 1}
+
+    @staticmethod
+    def _find(derived: list[_Derived], evaluation_id: str) -> _Derived | None:
+        for item in derived:
+            if item.evaluation_id == evaluation_id:
+                return item
+        return None
+
+    def _validate_fragment(self, fragment: dict[str, Any]) -> str | None:
+        """Validate the proposed canonical case via the shared export path.
+
+        Builds the canonical case with the same fragment assembler the
+        exporter uses and runs the per-case canonical validation — the
+        identical gate the CLI applies, so an invalid case can never be
+        approved and only discovered unexportable later.
+        """
+        cases, _conflicts = assemble_investigation_fragments([fragment])
+        if not cases:
+            return "the candidate fragment could not be assembled into a case"
+        try:
+            _validate_case(_parse_case(cases[0].case, Path("<regression-candidate>")))
+        except (TypeError, ValueError) as exc:
+            return str(exc)
+        return None
+
+    def _collapse_by_identity(
+        self, views: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """One row per (fingerprint, guard type), latest review first.
+
+        Conflict statuses are computed by ``_candidate_view`` from the
+        shared identity-conflict semantics; this pass only deduplicates.
+        """
+        by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        for view in views:
+            if not view["fingerprint"]:
+                # Unparseable snapshots keep their own per-evaluation row.
+                by_key[(view["evaluation_id"], view["guard_type"])] = view
+                continue
+            key = (view["fingerprint"], view["guard_type"])
+            prior = by_key.get(key)
+            if prior is None or view["reviewed_at"] > prior["reviewed_at"]:
+                by_key[key] = view
+        return list(by_key.values())
+
+    @staticmethod
+    def _summary(views: list[dict[str, Any]]) -> dict[str, int]:
+        counts = {status: 0 for status in _STATUSES}
+        for view in views:
+            counts[view["status"]] = counts.get(view["status"], 0) + 1
+        return {
+            "awaiting_approval": counts["awaiting_approval"],
+            "approved": counts["approved"],
+            "conflicts": counts["conflict"],
+            "in_gold": counts["in_gold"],
+            "rejected_or_unavailable": (
+                counts["rejected"] + counts["no_candidate"] + counts["unavailable"]
+            ),
+        }
+
+    # ------------------------------------------------------------------
+    # Case fragments (approval snapshots / detail preview)
+    # ------------------------------------------------------------------
+
+    def _case_fragment(self, item: _Derived) -> dict[str, Any] | None:
+        """The sanitized canonical case fragment for one candidate identity.
+
+        Export merges same-fingerprint fragments into one multi-expectation
+        canonical case (the canonical multi-label conversation structure).
+        """
+        if item.ground_truth is None or not item.fingerprint:
+            return None
+        messages = [
+            m for m in (item.snapshot.get("messages") or []) if isinstance(m, dict)
+        ]
+        if not messages:
+            return None
+        id_map = {
+            str(m.get("id")): f"{item.fingerprint[:12]}-m{index}"
+            for index, m in enumerate(messages)
+        }
+        candidate_messages = [
+            {
+                "id": id_map[str(m.get("id"))],
+                "sender": str(m.get("sender", "")),
+                "text": str(m.get("text", "")),
+            }
+            for m in messages
+        ]
+        return {
+            "fingerprint": item.fingerprint,
+            "case_id": f"investigation_{item.fingerprint[:12]}",
+            "title": "Investigation review (production, pseudonymized)",
+            "family": "investigation_feedback",
+            "chat_type": item.chat_type,
+            "split": "candidate",
+            "origin": "real_pseudonymized",
+            "source": "guard-regression-candidates-service",
+            "child_name": "Shay",
+            "messages": candidate_messages,
+            "guard_type": item.guard_type,
+            "expectation": investigation_expectation(
+                item.guard_type, item.ground_truth
+            ),
+            "review": {
+                "evaluation_id": item.evaluation_id,
+                "verdict": item.verdict,
+                "reviewer_user_id": item.reviewer_user_id,
+                "reviewed_at": item.reviewed_at.isoformat(),
+                "ground_truth_source": item.ground_truth.source,
+            },
+        }
+
+    # ------------------------------------------------------------------
+    # Persistence reads / Gold loading
+    # ------------------------------------------------------------------
+
+    async def _dispositions(self) -> dict[tuple[str, str], _Disposition]:
+        async with self._session_factory() as session:
+            rows = (
+                (
+                    await session.execute(
+                        text(
+                            "SELECT fingerprint, guard_type, decision, "
+                            "labeling_version, decided_by, decided_at, note "
+                            "FROM guard_regression_candidate_decisions"
+                        )
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            return {
+                (row["fingerprint"], row["guard_type"]): _Disposition(
+                    fingerprint=row["fingerprint"],
+                    guard_type=row["guard_type"],
+                    decision=row["decision"],
+                    labeling_version=dict(row["labeling_version"] or {}),
+                    decided_by=str(row["decided_by"]),
+                    decided_at=row["decided_at"],
+                    note=row["note"],
+                )
+                for row in rows
+            }
+
+    def _load_gold(self) -> tuple[CanonicalGoldDataset | None, dict[str, Any]]:
+        source: dict[str, Any] = {
+            "available": False,
+            "sha256": None,
+            "path": str(self._gold_path),
+        }
+        try:
+            raw = self._gold_path.read_bytes()
+        except OSError:
+            return None, source
+        digest = hashlib.sha256(raw).hexdigest()
+        if self._gold_cache is not None and self._gold_cache[0] == digest:
+            return self._gold_cache[1], {**source, "available": True, "sha256": digest}
+        try:
+            gold = load_canonical_gold(self._gold_path)
+        except (OSError, ValueError, TypeError) as exc:
+            _logger.warning(
+                "canonical Gold unavailable for candidate statuses: %s",
+                type(exc).__name__,
+            )
+            gold = None
+        self._gold_cache = (digest, gold)
+        return gold, {**source, "available": gold is not None, "sha256": digest}
+
+
+def _decision_text(value: Any) -> str | None:
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    return None

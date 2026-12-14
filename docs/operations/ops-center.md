@@ -79,6 +79,16 @@ surfaces. For AI-cost metric semantics, see
   `GUARD_AGREEMENT_CSS`/`GUARD_AGREEMENT_JS` with the same element ids and
   API endpoints) embedded by both the Operations Center dashboard and the
   Guard Overview page — never fork it per page.
+- The shared investigation panel's human-validation area includes an
+  explicit ground-truth editor: required for "Both incorrect" (a 422
+  response re-opens the form with the reason), and an optional
+  authoritative correction for the other verdicts — recorded on the review
+  event itself (the only correction path). Submissions return the
+  synchronous regression-candidate outcome (status, ground truth, reason),
+  rendered in the panel and, on Guard Overview, followed by a refresh of
+  the "Feedback & Regression Candidates" section (candidate management
+  lives on Guard Overview only; see
+  `docs/architecture/guard.md` → "Guard investigation feedback loop").
 
 
 ## Operations Center

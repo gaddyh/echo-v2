@@ -532,3 +532,80 @@ candidates → `scripts/sync_guard_datasets.py` (the only sync mechanism).
   review job: the run exposes the updated effective rating
   (`feedback_changed`) and nothing is auto-interpreted as an analyzer
   correctness label.
+
+## Guard investigation feedback loop (regression candidates)
+
+Closes the investigation quality loop: human validation submitted from the
+shared investigation panel (`guard_judge_review_events` rows with
+`event_type='human_review'`) → immediate, synchronous, deterministic
+regression-candidate derivation → approval in the Guard Overview
+"Feedback & Regression Candidates" section → canonical Gold via the
+existing export → PR merge → `scripts/sync_guard_datasets.py` flow. No
+worker, queue or cron; PostgreSQL is the source of truth.
+
+- **Derive + decisions table**: candidates are derived on read from the
+  review events, the exact persisted evaluation snapshots (byte-exact
+  `serialized_input`, sanitized via
+  `sanitize_conversation_snapshot`) and the canonical Gold file — nothing
+  derivable is persisted. Only approve/reject dispositions are persisted:
+  `guard_regression_candidate_decisions` (migration `0082`), uniquely keyed
+  by (conversation fingerprint, guard type) so Security, Exposure and
+  Newsletter labels for the same conversation never overwrite each other
+  and are never contradictions.
+- **Ground truth** (`GuardRegressionCandidatesService`): resolved purely
+  from the latest review event — explicit event ground truth (required
+  for `both_incorrect`, an authoritative correction otherwise) wins;
+  otherwise `analyzer_correct` endorses the analyzer output and
+  `judge_correct` endorses the judge's `expected_correction` (including
+  the judge-verdict-correct fallback). Endorsed-side auxiliary labels are
+  carried only when they explicitly exist in the persisted output
+  (Exposure `category` on positive decisions, Security `child_role`,
+  Newsletter decision-only). Operational nulls never become semantic
+  labels — a null analyzer decision or deferral-backed null correction
+  yields no scored candidate (reason `operational_null`). Review events
+  may carry an explicit `ground_truth` JSONB payload (CHECK-constrained
+  to objects with a `decision` key); corrections flow exclusively
+  through new review events — approvals never carry ground truth.
+- **Candidate statuses** (derived + disposition + Gold): `awaiting_approval`,
+  `approved`, `conflict` (superseded approval, contradictory human ground
+  truths for one (fingerprint, guard type), or Gold carrying the
+  conversation with a different accepted decision), `in_gold`
+  (indicative — see below), `rejected`, `no_candidate`
+  (`insufficient_information` / `operational_null`), `unavailable`
+  (unparseable snapshot). Approval binds to the effective labeling
+  version: a changed ground truth requires re-approval before export;
+  Gold is never silently rewritten. Summary counts and the candidate
+  table live in the Guard Overview section; rows open the existing
+  shared investigation panel.
+- **Gold-membership statuses are indicative**: they read the deployed
+  `canonical_v1.json` read-only (`GUARD_CANONICAL_GOLD_PATH` or the
+  repo-relative default, content-hash labeled and cached); a missing or
+  stale deployed file degrades them to "unknown" — never fabricated.
+  The export script remains the authoritative Gold gate.
+- **Export**: `scripts/export_guard_feedback_candidates.py
+  --investigation` (dry-run default) reads approved dispositions and
+  strictly re-verifies each approval against the latest review event
+  while the evaluation lives — superseded or conflicting approvals are
+  excluded and reported, never silently exported. Approved candidates
+  whose evaluation aged out export from the case snapshot stored at
+  approval time (explicitly reported). Same-fingerprint approvals for
+  different guard types merge into one canonical multi-expectation case
+  (the canonical multi-label conversation structure). Candidates are
+  `family: investigation_feedback`, `split: candidate`, `origin:
+  real_pseudonymized`. Unapproved candidates expire with their
+  evaluation (events cascade; nothing is persisted to track them).
+- **Privacy**: approved dispositions carry the sanitized, human-approved
+  canonical case snapshot so the export works after evaluation retention —
+  covered by an explicit retention-matrix row
+  (`docs/privacy-launch-readiness.md`): pseudonymized (never anonymous)
+  content, retained until Gold incorporation/dismissal, child-account
+  cascade (`child_user_id` FK), created only by an explicit approve
+  action. **`GUARD_REGRESSION_CANDIDATES_ENABLED` (default `false`)** gates
+  the approve/reject decision endpoints until that retention extension is
+  explicitly approved; derivation, listing and export verification stay
+  available with the flag off. Exported canonical cases carry no
+  production identifiers — annotations exclude evaluation and reviewer
+  UUIDs (the repository is externally visible). Investigation feedback is
+  selection-biased by construction — candidates only; it never enters
+  representative sampling or PPI (the DB CHECK on
+  `guard_judge_review_events` already enforces the separation).

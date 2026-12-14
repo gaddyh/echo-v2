@@ -11,6 +11,7 @@ from uuid import UUID
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from echo_v2.evals.feedback_candidates import validate_explicit_ground_truth
 from echo_v2.persistence.orm import (
     GuardJudgeEvaluationRow,
     GuardJudgeReviewEventRow,
@@ -753,7 +754,7 @@ class GuardJudgesService:
                 session,
                 """
                 SELECT reviewer_user_id::text AS reviewer_user_id,
-                       human_verdict, created_at
+                       human_verdict, ground_truth, created_at
                 FROM guard_judge_review_events
                 WHERE evaluation_id = :evaluation_id
                   AND event_type = 'human_review'
@@ -815,7 +816,19 @@ class GuardJudgesService:
         evaluation_id: str,
         reviewer_user_id: str,
         human_verdict: str,
+        ground_truth: dict[str, Any] | None = None,
     ) -> bool:
+        """Append an immutable human_review event with optional ground truth.
+
+        ``ground_truth`` is the explicit human ground truth for the event —
+        required for ``both_incorrect`` and, for the other verdicts, an
+        authoritative correction recorded as a new review event (the only
+        correction path; approvals never carry ground truth). It is
+        validated against the evaluation's guard type: strictly a
+        true/false decision, Exposure ``category`` (positive decisions
+        only, contract values), Security ``child_role`` (enum values), and
+        nothing for Newsletter.
+        """
         if human_verdict not in {
             "analyzer_correct",
             "judge_correct",
@@ -823,6 +836,10 @@ class GuardJudgesService:
             "insufficient_information",
         }:
             raise ValueError("invalid human verdict")
+        if human_verdict == "insufficient_information" and ground_truth is not None:
+            raise ValueError("insufficient_information carries no ground truth")
+        if human_verdict == "both_incorrect" and not ground_truth:
+            raise ValueError("both_incorrect requires explicit human ground truth")
         async with self._session_factory() as session:
             row = (
                 await session.execute(
@@ -842,14 +859,23 @@ class GuardJudgesService:
             ):
                 await session.rollback()
                 return False
-            session.add(
-                GuardJudgeReviewEventRow(
-                    evaluation_id=evaluation_id,
-                    reviewer_user_id=reviewer_user_id,
-                    event_type="human_review",
-                    human_verdict=human_verdict,
-                )
+            if ground_truth is not None:
+                error = validate_explicit_ground_truth(row.guard_type, ground_truth)
+                if error is not None:
+                    await session.rollback()
+                    raise ValueError(error)
+            # SQLAlchemy's JSONB bind serializes None to JSON null (not SQL
+            # NULL), which the ground-truth CHECK rejects — only set the
+            # attribute when there is a payload.
+            event = GuardJudgeReviewEventRow(
+                evaluation_id=evaluation_id,
+                reviewer_user_id=reviewer_user_id,
+                event_type="human_review",
+                human_verdict=human_verdict,
             )
+            if ground_truth is not None:
+                event.ground_truth = ground_truth
+            session.add(event)
             await session.commit()
             return True
 

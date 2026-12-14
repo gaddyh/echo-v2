@@ -1747,6 +1747,17 @@ def create_app() -> FastAPI:
     guard_overview_service = GuardOverviewService(
         session_factory=repos.session_factory,
     )
+    from echo_v2.services.guard_regression_candidates import (
+        GuardRegressionCandidatesService,
+    )
+
+    guard_regression_candidates_service = GuardRegressionCandidatesService(
+        session_factory=repos.session_factory,
+        decisions_enabled=os.environ.get(
+            "GUARD_REGRESSION_CANDIDATES_ENABLED", ""
+        ).lower()
+        in ("1", "true", "yes"),
+    )
     ops_health_rules = OpsHealthRules(ops_center_settings)
     ops_error_view = OpsErrorView(
         session_factory=repos.session_factory,
@@ -1767,6 +1778,7 @@ def create_app() -> FastAPI:
         guard_judges_service=guard_judges_service,
         guard_review_sampling=guard_review_sampling_service,
         guard_overview_service=guard_overview_service,
+        guard_regression_candidates=guard_regression_candidates_service,
     )
     guard_demo_router = build_guard_demo_router(live_compare=guard_live_compare)
 

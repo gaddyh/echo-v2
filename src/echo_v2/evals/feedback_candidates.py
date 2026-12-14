@@ -25,11 +25,13 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
+from echo_v2.domain.guard_exposure import ExposureCategory
 from echo_v2.domain.guard_parent_feedback_review import REVIEW_SCHEMA_VERSION
+from echo_v2.domain.guard_simple import ChildRole
 from echo_v2.evals.canonical import (
     CANONICAL_SCHEMA_VERSION,
     CanonicalGoldDataset,
@@ -37,19 +39,29 @@ from echo_v2.evals.canonical import (
     validate_canonical_dataset,
 )
 from echo_v2.services.guard_parent_feedback_review_payload import (
+    snapshot_chat_type,
     snapshot_content_fingerprint,
 )
 
 __all__ = [
     "ExportLangSmithClient",
     "ExportReport",
+    "InvestigationRejection",
+    "InvestigationReview",
     "QueueAnnotation",
     "RepresentativeReview",
+    "ResolvedGroundTruth",
+    "assemble_investigation_fragments",
     "build_export_report",
+    "build_investigation_export_report",
     "build_representative_export_report",
     "dump_proposal",
     "fetch_completed_annotations",
+    "investigation_expectation",
+    "investigation_identity_conflicts",
+    "resolve_investigation_ground_truth",
     "validate_candidates_against_gold",
+    "validate_explicit_ground_truth",
 ]
 
 REVIEW_RUN_NAME = "guard-parent-feedback-review"
@@ -699,3 +711,581 @@ def build_representative_export_report(
         report.candidates.append(candidate)
         candidate_fingerprints[fingerprint] = candidate
     return report
+
+
+# --- investigation (judge-evaluation human validation) source --------------
+#
+# Human verdicts submitted from the shared investigation panel
+# (``guard_judge_review_events`` rows with ``event_type='human_review'``)
+# resolved against the exact persisted analyzer output and judge correction.
+# Selection-biased by construction (admins open specific investigations) —
+# candidates only; never a representative observation (see
+# ``GuardReviewSamplingService``) and never a PPI input.
+
+INVESTIGATION_VERDICTS = (
+    "analyzer_correct",
+    "judge_correct",
+    "both_incorrect",
+    "insufficient_information",
+)
+_INVESTIGATION_FAMILY = "investigation_feedback"
+_INVESTIGATION_SOURCE = "scripts/export_guard_feedback_candidates.py --investigation"
+_CHILD_ROLES = frozenset(role.value for role in ChildRole)
+_EXPOSURE_CATEGORIES = frozenset(category.value for category in ExposureCategory)
+
+
+@dataclass(frozen=True)
+class ResolvedGroundTruth:
+    """Effective human ground truth for one investigation review.
+
+    ``source`` records what established the labels: ``explicit`` (the human
+    supplied ground truth on the review event), ``analyzer`` (the endorsed
+    analyzer output), ``judge_correction`` (the endorsed judge
+    expected_correction) or ``judge_endorsement`` (the judge verdict was
+    ``correct``, so the judge's position is the analyzer decision).
+    """
+
+    decision: bool
+    category: str | None = None
+    child_role: str | None = None
+    source: str = ""
+
+
+@dataclass(frozen=True)
+class InvestigationRejection:
+    """Why an investigation review cannot become a scored candidate."""
+
+    reason: str
+
+
+@dataclass(frozen=True)
+class InvestigationReview:
+    """One investigation human validation resolved from PostgreSQL.
+
+    ``verdict`` is the LATEST ``human_review`` verdict for the evaluation and
+    ``explicit_ground_truth`` is that event's explicit human ground truth
+    (``None`` unless supplied — required for ``both_incorrect``).
+    ``analyzer_output`` / ``judge_result`` are the persisted assessment-time
+    outputs; ``conversation_snapshot`` is the deserialized, sanitized
+    evaluation ``serialized_input``.
+    """
+
+    evaluation_id: str
+    guard_type: str
+    verdict: str
+    reviewer_user_id: str
+    reviewed_at: str
+    explicit_ground_truth: dict[str, Any] | None
+    analyzer_output: dict[str, Any]
+    judge_result: dict[str, Any]
+    conversation_snapshot: dict[str, Any]
+
+
+def _explicit_ground_truth(
+    guard_type: str, ground_truth: dict[str, Any]
+) -> ResolvedGroundTruth | InvestigationRejection:
+    decision = ground_truth.get("decision")
+    if decision not in (True, False):
+        return InvestigationRejection(
+            "both_incorrect requires an explicit true/false decision"
+        )
+    category = ground_truth.get("category")
+    child_role = ground_truth.get("child_role")
+    if guard_type == "exposure":
+        if category is None:
+            return ResolvedGroundTruth(decision=decision, source="explicit")
+        if decision is not True or category not in _EXPOSURE_CATEGORIES:
+            return InvestigationRejection(
+                f"invalid explicit exposure category {category!r} "
+                "(categories label positive decisions and must follow the contract)"
+            )
+        return ResolvedGroundTruth(
+            decision=decision, category=category, source="explicit"
+        )
+    if guard_type == "security":
+        if child_role is None:
+            return ResolvedGroundTruth(decision=decision, source="explicit")
+        if child_role not in _CHILD_ROLES:
+            return InvestigationRejection(f"invalid explicit child role {child_role!r}")
+        return ResolvedGroundTruth(
+            decision=decision, child_role=child_role, source="explicit"
+        )
+    # Newsletter: decision-only contract (no category, no child role).
+    if category is not None or child_role is not None:
+        return InvestigationRejection(
+            "newsletter ground truth carries no category or child role"
+        )
+    return ResolvedGroundTruth(decision=decision, source="explicit")
+
+
+def _from_analyzer(
+    guard_type: str, analyzer_output: dict[str, Any]
+) -> ResolvedGroundTruth | InvestigationRejection:
+    decision = analyzer_output.get(
+        "significant_exposure" if guard_type == "exposure" else "parent_should_know"
+    )
+    if decision not in (True, False):
+        return InvestigationRejection(
+            "operational null: the analyzer produced no valid binary decision — "
+            "handled by the operational telemetry paths, never a Gold label"
+        )
+    category = (
+        analyzer_output.get("category")
+        if guard_type == "exposure" and decision is True
+        else None
+    )
+    child_role = analyzer_output.get("child_role") if guard_type == "security" else None
+    return ResolvedGroundTruth(
+        decision=decision,
+        category=category if category in _EXPOSURE_CATEGORIES else None,
+        child_role=child_role if child_role in _CHILD_ROLES else None,
+        source="analyzer",
+    )
+
+
+def _from_judge(
+    guard_type: str,
+    analyzer_output: dict[str, Any],
+    judge_result: dict[str, Any],
+) -> ResolvedGroundTruth | InvestigationRejection:
+    correction = judge_result.get("expected_correction")
+    if isinstance(correction, dict):
+        decision = correction.get("decision")
+        if decision not in (True, False):
+            return InvestigationRejection(
+                "operational null: the judge correction defers the decision — "
+                "never a Gold label"
+            )
+        category = (
+            correction.get("category")
+            if guard_type == "exposure" and decision is True
+            else None
+        )
+        child_role = correction.get("child_role") if guard_type == "security" else None
+        return ResolvedGroundTruth(
+            decision=decision,
+            category=category if category in _EXPOSURE_CATEGORIES else None,
+            child_role=child_role if child_role in _CHILD_ROLES else None,
+            source="judge_correction",
+        )
+    resolved = _from_analyzer(guard_type, analyzer_output)
+    if isinstance(resolved, InvestigationRejection):
+        return resolved
+    return replace(resolved, source="judge_endorsement")
+
+
+def resolve_investigation_ground_truth(
+    review: InvestigationReview,
+) -> ResolvedGroundTruth | InvestigationRejection:
+    """Resolve the effective human ground truth for one investigation review.
+
+    Explicit event ground truth is authoritative when present; otherwise the
+    verdict endorses the analyzer output (``analyzer_correct``) or the judge's
+    expected correction (``judge_correct`` — including the judge-verdict-
+    correct fallback, where the judge's position IS the analyzer decision).
+    Operational nulls never become semantic labels.
+    """
+    if review.verdict not in INVESTIGATION_VERDICTS:
+        return InvestigationRejection(f"unknown human verdict {review.verdict!r}")
+    if review.verdict == "insufficient_information":
+        return InvestigationRejection(
+            "insufficient_information — never a Gold expectation"
+        )
+    if isinstance(review.explicit_ground_truth, dict):
+        resolved = _explicit_ground_truth(
+            review.guard_type, review.explicit_ground_truth
+        )
+        if not isinstance(resolved, InvestigationRejection):
+            return resolved
+        # An invalid explicit payload is never silently downgraded to a
+        # derived label — the human's correction is authoritative or nothing.
+        if review.verdict == "both_incorrect":
+            return resolved
+    if review.verdict == "analyzer_correct":
+        return _from_analyzer(review.guard_type, review.analyzer_output)
+    if review.verdict == "judge_correct":
+        return _from_judge(
+            review.guard_type, review.analyzer_output, review.judge_result
+        )
+    return InvestigationRejection("both_incorrect requires explicit human ground truth")
+
+
+def validate_explicit_ground_truth(
+    guard_type: str, ground_truth: dict[str, Any]
+) -> str | None:
+    """Validate an explicit human ground-truth payload for a guard type.
+
+    Returns a human-readable error for the API surface (422), or ``None``
+    when the payload is a valid authoritative correction.
+    """
+    resolved = _explicit_ground_truth(guard_type, ground_truth)
+    if isinstance(resolved, InvestigationRejection):
+        return resolved.reason
+    return None
+
+
+def investigation_identity_conflicts(
+    reviews: list[InvestigationReview],
+) -> set[tuple[str, str]]:
+    """Candidate identities whose human ground truths conflict.
+
+    The effective candidate identity is (conversation fingerprint, guard
+    type). When separate evaluations of one identity carry different
+    resolved human ground truths (decision / category / child role), the
+    identity is conflicted: listing, approval and export must all fail
+    closed on it — one shared definition so no path can bypass the
+    others. Rejections (no resolvable ground truth) never conflict.
+    """
+    labels: dict[tuple[str, str], set[tuple[bool | None, str | None, str | None]]] = {}
+    for review in reviews:
+        resolved = resolve_investigation_ground_truth(review)
+        if isinstance(resolved, InvestigationRejection):
+            continue
+        key = (
+            snapshot_content_fingerprint(review.conversation_snapshot),
+            review.guard_type,
+        )
+        labels.setdefault(key, set()).add(
+            (resolved.decision, resolved.category, resolved.child_role)
+        )
+    return {key for key, distinct in labels.items() if len(distinct) > 1}
+
+
+def investigation_expectation(
+    guard_type: str, resolved: ResolvedGroundTruth
+) -> dict[str, Any]:
+    if guard_type == "security":
+        return {
+            "accepted_parent_should_know": [resolved.decision],
+            "accepted_child_roles": [resolved.child_role]
+            if resolved.child_role
+            else None,
+            "required_evidence_message_ids": [],
+            "rationale": None,
+        }
+    if guard_type == "exposure":
+        return {
+            "accepted_significant_exposure": [resolved.decision],
+            "expected_category": resolved.category,
+            "required_evidence_message_ids": [],
+            "rationale": None,
+        }
+    return {
+        "accepted_parent_should_know": [resolved.decision],
+        "required_evidence_message_ids": [],
+        "rationale": None,
+    }
+
+
+def _gold_fingerprint_map(gold: CanonicalGoldDataset) -> dict[str, str]:
+    fingerprints: dict[str, str] = {}
+    for gold_case in gold.cases:
+        fingerprint = snapshot_content_fingerprint(
+            {
+                "messages": [
+                    {"sender": m.sender, "text": m.text} for m in gold_case.messages
+                ]
+            }
+        )
+        fingerprints[fingerprint] = gold_case.case_id
+    return fingerprints
+
+
+def build_investigation_export_report(
+    reviews: list[InvestigationReview],
+    *,
+    gold: CanonicalGoldDataset,
+) -> ExportReport:
+    """Build canonical candidates from investigation human validations.
+
+    Candidates are identified by conversation fingerprint AND guard type —
+    labels for different guard types never overwrite each other and are never
+    contradictions; the export reuses the canonical multi-label structure by
+    merging same-fingerprint guard-type labels into one case with one
+    multi-expectation checkpoint. Conflicting labels for the same
+    (fingerprint, guard type), or snapshots of the same fingerprint with
+    disagreeing chat types, are reported — never auto-merged. Conversations
+    already in canonical Gold become merge proposals.
+    """
+    report = ExportReport()
+    gold_fingerprints = _gold_fingerprint_map(gold)
+    grouped: dict[str, list[tuple[InvestigationReview, ResolvedGroundTruth]]] = {}
+    for review in reviews:
+        resolved = resolve_investigation_ground_truth(review)
+        if isinstance(resolved, InvestigationRejection):
+            report.rejections.append((review.evaluation_id, resolved.reason))
+            continue
+        messages = [
+            m
+            for m in (review.conversation_snapshot.get("messages") or [])
+            if isinstance(m, dict)
+        ]
+        if not messages:
+            report.rejections.append(
+                (review.evaluation_id, "empty conversation snapshot")
+            )
+            continue
+        grouped.setdefault(
+            snapshot_content_fingerprint(review.conversation_snapshot), []
+        ).append((review, resolved))
+
+    for fingerprint, entries in grouped.items():
+        chat_types = {
+            snapshot_chat_type(review.conversation_snapshot) for review, _ in entries
+        }
+        if len(chat_types) > 1:
+            for review, _ in entries:
+                report.rejections.append(
+                    (
+                        review.evaluation_id,
+                        "conversation fingerprint maps to conflicting chat types "
+                        + ", ".join(sorted(str(t) for t in chat_types))
+                        + " — resolve manually",
+                    )
+                )
+            continue
+        chat_type = next(iter(chat_types))
+        expectations: dict[str, dict[str, Any]] = {}
+        annotations: dict[str, Any] = {}
+        conflict = False
+        for review, resolved in sorted(
+            entries, key=lambda entry: (entry[0].reviewed_at, entry[0].evaluation_id)
+        ):
+            if review.guard_type == "exposure" and chat_type != "group":
+                report.rejections.append(
+                    (
+                        review.evaluation_id,
+                        f"exposure candidate in non-group chat ({chat_type})",
+                    )
+                )
+                continue
+            if review.guard_type == "newsletter" and chat_type != "channel":
+                report.rejections.append(
+                    (
+                        review.evaluation_id,
+                        f"newsletter candidate in non-channel chat ({chat_type})",
+                    )
+                )
+                continue
+            expectation = investigation_expectation(review.guard_type, resolved)
+            prior = expectations.get(review.guard_type)
+            if prior is not None:
+                if prior == expectation:
+                    report.rejections.append(
+                        (review.evaluation_id, "duplicate of an exported candidate")
+                    )
+                else:
+                    report.rejections.append(
+                        (
+                            review.evaluation_id,
+                            (
+                                f"conflicting {review.guard_type} labels for the "
+                                "same conversation fingerprint"
+                            ),
+                        )
+                    )
+                    conflict = True
+                continue
+            expectations[review.guard_type] = expectation
+            # Exported annotations carry no production identifiers
+            # (evaluation/reviewer UUIDs) — the repository is externally
+            # visible; provenance beyond labels stays in PostgreSQL.
+            annotations[review.guard_type] = {
+                "verdict": review.verdict,
+                "reviewed_at": review.reviewed_at,
+                "ground_truth_source": resolved.source,
+            }
+        if not expectations:
+            continue
+        existing_case_id = gold_fingerprints.get(fingerprint)
+        if existing_case_id is not None:
+            for guard_type, expectation in sorted(expectations.items()):
+                report.merge_proposals.append(
+                    {
+                        "existing_case_id": existing_case_id,
+                        "run_id": next(
+                            review.evaluation_id
+                            for review, _ in entries
+                            if review.guard_type == guard_type
+                        ),
+                        "proposal": (
+                            f"add {guard_type} expectation "
+                            f"{json.dumps(expectation, ensure_ascii=False)}"
+                        ),
+                    }
+                )
+            continue
+        if conflict:
+            # The conflicting entry above is reported; the surviving labels
+            # must not silently promote alongside an unresolved dispute.
+            continue
+        messages = [
+            m
+            for m in (entries[0][0].conversation_snapshot.get("messages") or [])
+            if isinstance(m, dict)
+        ]
+        id_map = {
+            str(m.get("id")): f"{fingerprint[:12]}-m{index}"
+            for index, m in enumerate(messages)
+        }
+        candidate_messages = [
+            {
+                "id": id_map[str(m.get("id"))],
+                "sender": str(m.get("sender", "")),
+                "text": str(m.get("text", "")),
+            }
+            for m in messages
+        ]
+        case_payload: dict[str, Any] = {
+            "case_id": f"investigation_{fingerprint[:12]}",
+            "title": "Investigation review (production, pseudonymized)",
+            "family": _INVESTIGATION_FAMILY,
+            "chat_type": chat_type,
+            "split": "candidate",
+            "origin": "real_pseudonymized",
+            "source": _INVESTIGATION_SOURCE,
+            "child_name": "Shay",
+            "annotations": {"investigation_review": annotations},
+            "messages": candidate_messages,
+            "checkpoints": [
+                {
+                    "after_message_id": candidate_messages[-1]["id"],
+                    **expectations,
+                }
+            ],
+        }
+        candidate = CandidateCase(
+            case_id=case_payload["case_id"],
+            fingerprint=fingerprint,
+            case=case_payload,
+        )
+        report.candidates.append(candidate)
+    return report
+
+
+def assemble_investigation_fragments(
+    fragments: list[dict[str, Any]],
+) -> tuple[list[CandidateCase], list[tuple[str, str]]]:
+    """Merge approved case fragments into canonical cases.
+
+    Each fragment is an approval-time snapshot for one (fingerprint, guard
+    type) identity produced by ``GuardRegressionCandidatesService``; the
+    export merges same-fingerprint fragments into ONE canonical case whose
+    single checkpoint carries every approved guard type's expectation (the
+    canonical multi-label conversation structure). Conflicting labels for
+    the same (fingerprint, guard type), or fragments of the same fingerprint
+    with disagreeing chat types, are reported — never merged.
+    """
+    cases: list[CandidateCase] = []
+    conflicts: list[tuple[str, str]] = []
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for fragment in fragments:
+        fingerprint = str(fragment.get("fingerprint") or "")
+        if not fingerprint or not isinstance(fragment.get("messages"), list):
+            conflicts.append(
+                (
+                    str(fragment.get("case_id") or "unknown"),
+                    "fragment is missing a fingerprint or messages",
+                )
+            )
+            continue
+        grouped.setdefault(fingerprint, []).append(fragment)
+
+    for fingerprint, group in grouped.items():
+        chat_types = {fragment.get("chat_type") for fragment in group}
+        if len(chat_types) > 1:
+            for fragment in group:
+                conflicts.append(
+                    (
+                        str(fragment.get("case_id")),
+                        "conversation fingerprint maps to conflicting chat types "
+                        + ", ".join(sorted(str(t) for t in chat_types))
+                        + " — resolve manually",
+                    )
+                )
+            continue
+        expectations: dict[str, dict[str, Any]] = {}
+        reviews: dict[str, Any] = {}
+        base: dict[str, Any] | None = None
+        conflicted = False
+        for fragment in sorted(group, key=lambda item: str(item.get("case_id") or "")):
+            guard_type = str(fragment.get("guard_type"))
+            expectation = fragment.get("expectation")
+            if not isinstance(expectation, dict) or guard_type not in (
+                "security",
+                "exposure",
+                "newsletter",
+            ):
+                conflicts.append(
+                    (
+                        str(fragment.get("case_id")),
+                        f"fragment has no valid {guard_type!r} expectation",
+                    )
+                )
+                conflicted = True
+                continue
+            prior = expectations.get(guard_type)
+            if prior is not None:
+                conflicts.append(
+                    (
+                        str(fragment.get("case_id")),
+                        (
+                            f"multiple approved {guard_type} fragments for one "
+                            "conversation fingerprint"
+                        ),
+                    )
+                )
+                conflicted = True
+                continue
+            expectations[guard_type] = expectation
+            # Exported annotations carry no production identifiers — the
+            # stored fragment keeps them for re-verification, the
+            # repository-bound proposal does not.
+            review_meta = fragment.get("review") or {}
+            reviews[guard_type] = {
+                key: review_meta[key]
+                for key in ("verdict", "reviewed_at", "ground_truth_source")
+                if key in review_meta
+            }
+            if base is None:
+                base = fragment
+        if base is None or not expectations:
+            continue
+        if conflicted:
+            # Conflicts are reported; surviving labels never silently
+            # promote alongside an unresolved dispute.
+            continue
+        messages = [
+            {
+                "id": str(m.get("id")),
+                "sender": str(m.get("sender", "")),
+                "text": str(m.get("text", "")),
+            }
+            for m in base["messages"]
+            if isinstance(m, dict)
+        ]
+        cases.append(
+            CandidateCase(
+                case_id=str(base.get("case_id")),
+                fingerprint=fingerprint,
+                case={
+                    "case_id": base.get("case_id"),
+                    "title": base.get("title"),
+                    "family": base.get("family"),
+                    "chat_type": base.get("chat_type"),
+                    "split": base.get("split"),
+                    "origin": base.get("origin"),
+                    "source": base.get("source"),
+                    "child_name": base.get("child_name"),
+                    "annotations": {"investigation_review": reviews},
+                    "messages": messages,
+                    "checkpoints": [
+                        {
+                            "after_message_id": messages[-1]["id"],
+                            **expectations,
+                        }
+                    ],
+                },
+            )
+        )
+    return cases, conflicts
