@@ -76,11 +76,10 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .toolbar select{border:1px solid #cbd5dc;border-radius:8px;background:#fff;padding:6px 10px;font:inherit;font-size:.82rem}
 .btn{border:1px solid #cbd5dc;border-radius:8px;background:#fff;padding:6px 10px;font:inherit;cursor:pointer}
 .muted a,.tiny a{color:#2a78d0}
-</style>
 """
     + GUARD_AGREEMENT_CSS
     + r"""
-</head><body>
+</style></head><body>
 <main class="wrap">
 <header class="top"><div><h1>Echo Guard Overview</h1><p class="muted" id="sub">Loading product snapshot…</p></div>
 <div class="controls">
