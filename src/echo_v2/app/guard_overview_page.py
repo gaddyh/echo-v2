@@ -124,6 +124,17 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 <section id="judge-evaluation-browser" class="panel" hidden><div class="section-head"><h3 id="judge-evaluation-title">Filtered evaluations</h3><button type="button" class="btn" id="judge-evaluation-close">Close</button></div><div id="judge-evaluation-list"></div><button type="button" class="btn" id="judge-evaluation-more" hidden>Load more</button></section>
 <section id="judge-investigation" class="panel" hidden><div id="judge-investigation-body"></div></section>
 
+<section class="panel" id="candidates">
+<div class="section-head"><h2>What did we learn from investigations?</h2><span class="tiny" id="candidates-meta"></span></div>
+<p class="caption">Human validations from investigation panels become canonical-Gold regression candidates immediately and synchronously. Approval records the decision only — Gold incorporation stays the manual export → PR merge → <code>sync_guard_datasets.py</code> workflow.</p>
+<div id="candidate-summary"></div>
+<div class="toolbar"><label for="candidate-guard-filter">Guard</label><select id="candidate-guard-filter"><option value="">All guards</option><option value="security">Security</option><option value="exposure">Exposure</option><option value="newsletter">Newsletter</option></select>
+<label for="candidate-status-filter">Status</label><select id="candidate-status-filter"><option value="">All statuses</option><option value="awaiting_approval">Awaiting approval</option><option value="approved">Approved</option><option value="conflict">Conflicts</option><option value="in_gold">In Gold</option><option value="rejected">Rejected</option><option value="no_candidate">No candidate</option><option value="unavailable">Unavailable</option></select></div>
+<div id="candidate-list"></div>
+<button type="button" class="btn" id="candidate-more" hidden>Load more</button>
+<p class="tiny" id="candidates-footnote"></p>
+</section>
+
 <section class="panel" id="quality">
 <div class="section-head"><h2>How accurate are we?</h2></div>
 <div id="quality-body"></div>
@@ -325,6 +336,51 @@ async function loadReviewStats(seq){
   if(seq!==statsSeq)return;
   renderQuality(d.stats||{});
 }
+let candidateFilters=null,candidateCursor=null,candidateItems=[];
+let candidateSeq=0;
+const CANDIDATE_STATUS_PILLS={awaiting_approval:'<span class="pill warning">awaiting approval</span>',approved:'<span class="pill ok">approved</span>',conflict:'<span class="pill critical">conflict</span>',in_gold:'<span class="pill good">in Gold</span>',rejected:'<span class="pill closed">rejected</span>',no_candidate:'<span class="pill na">no candidate</span>',unavailable:'<span class="pill na">unavailable</span>'};
+function candidateGroundTruthText(gt){
+  if(!gt)return '<span class="na">—</span>';
+  const parts=[esc(String(gt.decision))];
+  if(gt.category)parts.push('category '+esc(gt.category));
+  if(gt.child_role)parts.push('child role '+esc(gt.child_role));
+  if(gt.source)parts.push('<span class="tiny">('+esc(gt.source)+')</span>');
+  return parts.join(' · ')
+}
+async function loadRegressionCandidates(append=false){
+  if(!append){candidateFilters={guard_type:$('candidate-guard-filter').value,status:$('candidate-status-filter').value};candidateCursor=null;candidateItems=[]}
+  const q=new URLSearchParams({limit:50});
+  if(candidateFilters.guard_type)q.set('guard_type',candidateFilters.guard_type);
+  if(candidateFilters.status)q.set('status',candidateFilters.status);
+  if(append&&candidateCursor){q.set('before_reviewed_at',candidateCursor.reviewed_at);q.set('before_evaluation_id',candidateCursor.evaluation_id)}
+  const r=await fetch('/api/debug/guard/admin/regression-candidates?'+q);
+  if(!r.ok){$('candidate-list').innerHTML=unavailable('regression candidates');$('candidate-summary').innerHTML='';return}
+  const d=await r.json();
+  candidateItems=append?candidateItems.concat(d.items||[]):(d.items||[]);
+  candidateCursor=d.next_cursor;
+  const s=d.summary||{};
+  $('candidate-summary').innerHTML=`<div class="counters"><div class="chip">Awaiting approval<b>${num(s.awaiting_approval)}</b></div><div class="chip">Approved<b>${num(s.approved)}</b></div><div class="chip">Conflicts / requires clarification<b>${num(s.conflicts)}</b></div><div class="chip">Already represented in Gold<b>${num(s.in_gold)}</b></div><div class="chip">Rejected or unavailable<b>${num(s.rejected_or_unavailable)}</b></div></div>`;
+  const rows=candidateItems.map(x=>{
+    const statusHtml=CANDIDATE_STATUS_PILLS[x.status]||esc(x.status);
+    const actions=x.human_ground_truth?`<button type="button" class="btn" data-candidate-decision="approved" data-evaluation-id="${esc(x.evaluation_id)}">Approve</button> <button type="button" class="btn" data-candidate-decision="rejected" data-evaluation-id="${esc(x.evaluation_id)}">Reject</button>`:'';
+    return `<tr class="clickable" data-judge-evaluation-id="${esc(x.evaluation_id)}" title="Open the investigation panel for this validation"><td>${fmt(x.reviewed_at)}</td><td>${pill(x.guard_type)}</td><td>${cell(x.analyzer_decision)}</td><td>${cell(x.judge_decision)}</td><td>${candidateGroundTruthText(x.human_ground_truth)}</td><td>${(x.failure_categories||[]).map(esc).join(', ')||'—'}</td><td>${statusHtml}${x.status_reason?`<div class="tiny">${esc(x.status_reason)}</div>`:''}</td><td>${actions}</td></tr>`
+  });
+  $('candidate-list').innerHTML=rows.length?table(['Reviewed at','Guard','Analyzer decision','Judge decision','Human ground truth','Failure category','Status','Actions'],rows,{tall:true}):'<p class="empty">No regression candidates match these filters.</p>';
+  $('candidate-more').hidden=!candidateCursor;
+  const gold=d.gold_source||{};
+  $('candidates-footnote').textContent=gold.available?`Gold-membership statuses are indicative — derived from the deployed canonical Gold file (sha256 ${String(gold.sha256||'').slice(0,12)}…), which may lag the repository. The export/merge flow is authoritative.`:'Gold-membership statuses are unavailable (no readable canonical Gold file) — never treated as in-Gold without verification.';
+  $('candidates-meta').textContent=`${candidateItems.length} candidate(s) shown`;
+}
+function refreshRegressionCandidates(){
+  const seq=++candidateSeq;
+  loadRegressionCandidates().then(()=>{if(seq===candidateSeq)$('candidates-meta').textContent+=` · refreshed ${new Date().toLocaleTimeString()}`});
+}
+async function decideRegressionCandidate(evaluationId,decision){
+  const r=await fetch('/api/debug/guard/admin/regression-candidates/'+encodeURIComponent(evaluationId)+'/decision',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({decision})});
+  if(!r.ok){let detail='Decision could not be saved.';try{detail=(await r.json()).detail||detail}catch{}$('candidates-meta').textContent=detail;return}
+  await loadRegressionCandidates();
+  $('candidates-meta').textContent=decision==='approved'?'Candidate approved for promotion — not yet in Gold; merge it via the export workflow.':'Candidate rejected.';
+}
 let incidentFilters=null,incidentCursor=null,incidentItems=[];
 const categoryLabel=v=>String(v||'').replace(/_/g,' ');
 async function loadIncidents(filters,append=false){
@@ -353,12 +409,14 @@ async function loadIncidents(filters,append=false){
 async function loadAll(){
   const seq=++overviewSeq,stats=++statsSeq;
   renderPeriodBadges();
-  await Promise.all([loadOverview(seq),loadOpsSnapshot(seq),loadJudgeAgreement(),loadReviewStats(stats)]);
+  await Promise.all([loadOverview(seq),loadOpsSnapshot(seq),loadJudgeAgreement(),loadReviewStats(stats),loadRegressionCandidates()]);
   if(seq!==overviewSeq)return;
   renderHero(state.overviewSnapshot||{sections:{}},state.opsSnapshot||{sections:{}});
   $('clock').textContent='generated '+new Date(state.overviewSnapshot?.generated_at||Date.now()).toLocaleTimeString();
 }
 document.addEventListener('click',e=>{
+  const decision=e.target.closest('[data-candidate-decision]');
+  if(decision){decideRegressionCandidate(decision.dataset.evaluationId,decision.dataset.candidateDecision);return}
   if(handleAgreementClick(e))return;
   const sortHead=e.target.closest('[data-category-sort]');
   if(sortHead){setCategorySort(sortHead.dataset.categorySort);return}
@@ -368,11 +426,15 @@ document.addEventListener('click',e=>{
   if(moreIncidents){loadIncidents(null,true);return}
   const closeIncidents=e.target.closest('#incident-close');
   if(closeIncidents){$('incident-browser').hidden=true;return}
+  const moreCandidates=e.target.closest('#candidate-more');
+  if(moreCandidates){loadRegressionCandidates(true);return}
 });
 $('refresh').onclick=loadAll;
 $('pause').onclick=()=>{state.paused=!state.paused;$('pause').textContent=state.paused?'Resume auto':'Pause auto';$('clock').textContent=state.paused?'auto-refresh paused':''};
 bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();loadReviewStats(stats)});
 $('judge-period').onchange=()=>{$('incident-browser').hidden=true;loadAll()};
+$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();
+$('candidate-status-filter').onchange=()=>loadRegressionCandidates();
 loadAll();
 setInterval(()=>{if(!state.paused)loadAll()},60000);
 </script></body></html>"""

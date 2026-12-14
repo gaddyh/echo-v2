@@ -512,17 +512,33 @@ incident recurrence, and security/exposure independence. The
 Incident Tracker integration tests (`test_incident_tracker_eval.py`,
 `test_incident_tracker_e2e.py`) are preserved unchanged.
 
-## Production feedback → Gold (future loop)
+## Production feedback → Gold
 
-Planned quality loop (not implemented in this PR): production
-assessment → parent feedback (`guard_parent_feedback`) or judge
-finding (annotation queues / `guard_judge_review_events`) → human
-review → approved canonical Gold example → regression evaluation.
-Parent feedback and judge findings are *signals*, never automatic
-Gold labels; human review decides expected behavior, and only
-approved examples enter scored datasets. Approved examples will be
-added by editing the canonical fixtures (or, post-migration, the
-LangSmith dataset) with provenance retained.
+Quality loop (implemented): production assessment → parent feedback
+(`guard_parent_feedback`, via the LangSmith annotation queue), stratified
+representative review (`guard_review_samples`), or investigation human
+validation (`guard_judge_review_events`, `event_type='human_review'`) →
+human review → approved canonical Gold candidate → regression
+evaluation. All signals are *never* automatic Gold labels; human review
+decides expected behavior, and only approved examples enter scored
+datasets (merged into the canonical fixtures — or, post-migration, the
+LangSmith dataset — with provenance retained).
+
+Investigation-sourced candidates (`--investigation` export mode):
+every human validation from the judge-evaluation investigation panels is
+turned — synchronously, deterministically, without LLM calls — into a
+canonical-schema candidate identified by (conversation fingerprint, guard
+type). Ground truth resolves from the latest review event (explicit event
+ground truth wins; otherwise `analyzer_correct` endorses the analyzer
+output, `judge_correct` endorses the judge's `expected_correction`;
+operational nulls never become semantic labels). Approvals are recorded in
+`guard_regression_candidate_decisions` (labeling-version bound) and
+re-verified at export — superseded or conflicting approvals are excluded
+and reported; approved-then-expired candidates export from the stored
+approval-time snapshot. Same-fingerprint approvals for different guard
+types merge into one multi-expectation case. Investigation feedback is
+selection-biased and never enters representative sampling or PPI. See
+`docs/architecture/guard.md` → "Guard investigation feedback loop".
 
 ## Privacy
 

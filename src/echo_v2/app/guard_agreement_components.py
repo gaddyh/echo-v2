@@ -38,7 +38,7 @@ GUARD_AGREEMENT_CSS = """
 .judge-message{border:1px solid #dfe6ec;border-radius:8px;padding:8px;margin:6px 0;white-space:pre-wrap;overflow-wrap:anywhere}
 .judge-message.analyzer-only{border-left:5px solid #2e75b6}.judge-message.judge-only{border-left:5px solid #d38b20;background:#fffaf0}.judge-message.both{border-left:5px solid #6c4bb8;background:#f8f4ff}
 .agreement-matrices{display:flex;gap:18px;flex-wrap:wrap;margin-top:10px}.agreement-matrix{flex:1 1 360px;min-width:0}.agreement-matrix table{width:100%;border-collapse:separate;border-spacing:4px;table-layout:fixed}.agreement-matrix th{font-size:.72rem;color:#5d6b76;text-align:center;padding:4px}.agreement-matrix td{padding:0}.agreement-cell{width:100%;min-height:58px;border:1px solid #dce4e9;border-radius:8px;background:#fff;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#17202a}.agreement-cell strong{font-size:1rem}.agreement-cell span{font-size:.72rem;color:#5d6b76}.agreement-cell.agreement{background:#e8f6ee;border-color:#b8dfc8}.agreement-cell.disagreement{background:#fff4e5;border-color:#f0d3a7}.agreement-cell:hover{filter:brightness(.97);box-shadow:0 0 0 2px #2a78d055}.agreement-cell:focus-visible{outline:2px solid #2a78d0;outline-offset:1px}
-.judge-compare{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px}.judge-diff{border:1px solid #dfe6ec;border-radius:8px;padding:10px}.judge-diff.changed{border-color:#d38b20;background:#fffaf0}.judge-raw{max-height:420px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#f6f8fa;padding:10px;border-radius:8px}.judge-actions{display:flex;gap:8px;flex-wrap:wrap}.judge-actions button,.judge-copy{font:inherit;border:1px solid #cbd5dc;border-radius:8px;padding:6px 10px;background:#fff;cursor:pointer}
+.judge-compare{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px}.judge-diff{border:1px solid #dfe6ec;border-radius:8px;padding:10px}.judge-diff.changed{border-color:#d38b20;background:#fffaf0}.judge-raw{max-height:420px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#f6f8fa;padding:10px;border-radius:8px}.judge-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end}.judge-actions button,.judge-copy{font:inherit;border:1px solid #cbd5dc;border-radius:8px;padding:6px 10px;background:#fff;cursor:pointer}.judge-actions select{font:inherit;font-size:.82rem;border:1px solid #cbd5dc;border-radius:8px;background:#fff;padding:6px 10px}.judge-actions label{font-size:.72rem;color:#8b98a3;display:flex;flex-direction:column;gap:4px}
 """
 
 GUARD_AGREEMENT_JS = """
@@ -135,14 +135,70 @@ function renderJudgeInvestigation(d){
   const evidence=(label,ids)=>`<div><b>${esc(label)}</b><div>${(ids||[]).map(id=>`<span class="pill unknown">${esc(id)}</span>`).join(' ')||'None recorded'}</div></div>`;
   const humanReviews=d.human_reviews||[];
   const humanControls=[['analyzer_correct','Analyzer correct'],['judge_correct','Judge correct'],['both_incorrect','Both incorrect'],['insufficient_information','Insufficient information']].map(([value,label])=>`<button type="button" data-human-verdict="${value}" data-evaluation-id="${esc(d.evaluation_id)}">${label}</button>`).join('');
+  const groundTruthAux=d.guard_type==='exposure'?'<label>Exposure category<select id="judge-gt-category"><option value="">Unlabeled</option><option value="violence">violence</option><option value="bullying">bullying</option><option value="sexual_harm">sexual_harm</option><option value="coercion">coercion</option></select></label>':d.guard_type==='security'?'<label>Child role<select id="judge-gt-child-role"><option value="">Unlabeled</option><option value="target">target</option><option value="participant">participant</option><option value="bystander">bystander</option><option value="unknown">unknown</option></select></label>':'';
+  const groundTruthEditor=`<details id="judge-ground-truth-editor"><summary>Explicit ground truth — required for “Both incorrect”, optional authoritative correction otherwise</summary><div class="judge-actions"><label>Decision<select id="judge-gt-decision"><option value="">Not supplied</option><option value="true">true</option><option value="false">false</option></select></label>${groundTruthAux}</div><p class="tiny">An explicit ground truth is recorded on the review event itself — the only correction path, and the labeling version an approval binds to.</p></details>`;
   const raw=[['judge-raw-input','Exact analyzer input',d.serialized_input],['judge-raw-analyzer-output','Persisted analyzer output JSON',json(analyzer)],['judge-raw-judge-output','Persisted judge output JSON',json(judge)],['judge-raw-policy','Production analyzer policy',d.analyzer_policy],['judge-raw-metadata','Model, prompt, context hash and execution metadata',json({analyzer_model:d.analyzer_model,analyzer_prompt_version:d.analyzer_prompt_version,analyzer_version:d.analyzer_version,judge_model:d.judge_model,judge_provider:d.judge_provider,judge_prompt_version:d.judge_prompt_version,configured_judge_model:d.configured_judge_model,configured_judge_provider:d.configured_judge_provider,context_hash:d.context_hash,status:d.status,attempt_count:d.attempt_count,queue_attempt_count:d.queue_attempt_count,created_at:d.created_at,updated_at:d.updated_at,latency_ms:d.latency_ms,prompt_tokens:d.prompt_tokens,completion_tokens:d.completion_tokens,total_tokens:d.total_tokens,estimated_cost_usd:d.estimated_cost_usd,price_version:d.price_version})]];
-  $('judge-investigation-body').innerHTML=`<div class="panel-head"><div><h3>${esc(d.guard_type)} investigation · ${esc(d.assessment_id)}</h3><p class="muted">The judge’s expected correction is a proposal, not confirmed ground truth.</p></div><button type="button" data-close-judge-investigation>Close</button></div><h4>Actual analyzer output vs. judge-proposed correction</h4><div class="judge-compare">${diff('Decision',actual,expected)}${deferral}${d.guard_type==='security'?diff('Child role',analyzer.child_role,correction.child_role):d.guard_type==='exposure'?diff('Exposure category',analyzer.category,correction.category):''}<div class="judge-diff"><b>Original analyzer reasoning</b><div>${esc(analyzer.reason||'Unavailable')}</div></div><div class="judge-diff"><b>Judge verdict and explanation</b><div>${esc(judge.verdict||'Unavailable')}</div><div>${esc(judge.explanation||'Unavailable')}</div></div></div><div class="judge-compare">${evidence('Analyzer evidence',analyzer.evidence_message_ids)}${evidence('Judge evidence',judge.evidence_message_ids)}${evidence('Judge-proposed correction evidence',correction.evidence_message_ids)}${evidence('Failure categories',judge.failure_categories)}</div><h4>Exact persisted conversation context</h4><p class="tiny">Rendered only from the stored serialized input, never reconstructed from live messages. Window ${esc(input.window?.start||'N/A')} → ${esc(input.window?.end||'N/A')} · conversation type ${esc(input.chat?.type||input.context?.chat_type||'N/A')} · child ${esc(input.monitored_child?.name||input.context?.monitored_child||'not included')}</p><pre class="judge-raw">${esc(json(contextMetadata))}</pre><p class="tiny">Evidence markers: blue = analyzer, amber = judge evidence missed by analyzer, purple = both.</p>${context}<h4>Human validation</h4><div class="judge-actions">${humanControls}</div><div id="judge-human-review-status"></div>${humanReviews.length?table(['Recorded at','Reviewer ID','Human verdict'],humanReviews.map(r=>`<tr><td>${fmt(r.created_at)}</td><td class="mono">${esc(r.reviewer_user_id)}</td><td>${esc(r.human_verdict)}</td></tr>`)):'<p class="tiny">No human validation recorded.</p>'}<h4>Raw inspection</h4>${raw.map(([id,title,content])=>`<details><summary>${esc(title)} <button class="judge-copy" type="button" data-copy-target="${id}">Copy</button></summary><pre class="judge-raw" id="${id}">${esc(content||'Unavailable')}</pre></details>`).join('')}<p>${d.langsmith_url?`<a href="${esc(d.langsmith_url)}" target="_blank" rel="noopener noreferrer">Open LangSmith trace</a>`:'LangSmith trace unavailable; local snapshot is complete.'}</p>`;
+  $('judge-investigation-body').innerHTML=`<div class="panel-head"><div><h3>${esc(d.guard_type)} investigation · ${esc(d.assessment_id)}</h3><p class="muted">The judge’s expected correction is a proposal, not confirmed ground truth.</p></div><button type="button" data-close-judge-investigation>Close</button></div><h4>Actual analyzer output vs. judge-proposed correction</h4><div class="judge-compare">${diff('Decision',actual,expected)}${deferral}${d.guard_type==='security'?diff('Child role',analyzer.child_role,correction.child_role):d.guard_type==='exposure'?diff('Exposure category',analyzer.category,correction.category):''}<div class="judge-diff"><b>Original analyzer reasoning</b><div>${esc(analyzer.reason||'Unavailable')}</div></div><div class="judge-diff"><b>Judge verdict and explanation</b><div>${esc(judge.verdict||'Unavailable')}</div><div>${esc(judge.explanation||'Unavailable')}</div></div></div><div class="judge-compare">${evidence('Analyzer evidence',analyzer.evidence_message_ids)}${evidence('Judge evidence',judge.evidence_message_ids)}${evidence('Judge-proposed correction evidence',correction.evidence_message_ids)}${evidence('Failure categories',judge.failure_categories)}</div><h4>Exact persisted conversation context</h4><p class="tiny">Rendered only from the stored serialized input, never reconstructed from live messages. Window ${esc(input.window?.start||'N/A')} → ${esc(input.window?.end||'N/A')} · conversation type ${esc(input.chat?.type||input.context?.chat_type||'N/A')} · child ${esc(input.monitored_child?.name||input.context?.monitored_child||'not included')}</p><pre class="judge-raw">${esc(json(contextMetadata))}</pre><p class="tiny">Evidence markers: blue = analyzer, amber = judge evidence missed by analyzer, purple = both.</p>${context}<h4>Human validation</h4><div class="judge-actions">${humanControls}</div>${groundTruthEditor}<div id="judge-human-review-status"></div>${humanReviews.length?table(['Recorded at','Reviewer ID','Human verdict','Ground truth'],humanReviews.map(r=>`<tr><td>${fmt(r.created_at)}</td><td class="mono">${esc(r.reviewer_user_id)}</td><td>${esc(r.human_verdict)}</td><td>${esc(judgeGroundTruthText(r.ground_truth))}</td></tr>`)):'<p class="tiny">No human validation recorded.</p>'}<h4>Raw inspection</h4>${raw.map(([id,title,content])=>`<details><summary>${esc(title)} <button class="judge-copy" type="button" data-copy-target="${id}">Copy</button></summary><pre class="judge-raw" id="${id}">${esc(content||'Unavailable')}</pre></details>`).join('')}<p>${d.langsmith_url?`<a href="${esc(d.langsmith_url)}" target="_blank" rel="noopener noreferrer">Open LangSmith trace</a>`:'LangSmith trace unavailable; local snapshot is complete.'}</p>`;
+}
+function judgeGroundTruthText(gt){
+  if(!gt)return '—';
+  const parts=[String(gt.decision)];
+  if(gt.category)parts.push('category '+gt.category);
+  if(gt.child_role)parts.push('child role '+gt.child_role);
+  if(gt.source)parts.push('('+gt.source+')');
+  return parts.join(' · ')
+}
+function judgeGroundTruthValue(){
+  const decision=$('judge-gt-decision')?$('judge-gt-decision').value:'';
+  if(decision==='')return null;
+  const gt={decision:decision==='true'};
+  const category=$('judge-gt-category');
+  if(category&&category.value)gt.category=category.value;
+  const role=$('judge-gt-child-role');
+  if(role&&role.value)gt.child_role=role.value;
+  return gt
+}
+function renderHumanReviewOutcome(candidate){
+  const el=$('judge-human-review-status');
+  if(!el)return;
+  if(!candidate){el.textContent='Human review saved separately from the model verdict. Regression-candidate state is unavailable.';return}
+  const gt=judgeGroundTruthText(candidate.human_ground_truth);
+  const labels={
+    awaiting_approval:`Regression candidate created — awaiting approval (not yet in Gold). Ground truth: ${gt}`,
+    approved:'Candidate approved for promotion — approval is not Gold incorporation; merge it via the export flow.',
+    conflict:'Candidate conflict — re-approval or clarification required.',
+    in_gold:'Conversation already represented in Gold (indicative — the export flow is authoritative).',
+    rejected:'Candidate rejected.',
+    no_candidate:'No regression candidate from this feedback.',
+    unavailable:'Candidate unavailable.'
+  };
+  const label=labels[candidate.status]||candidate.status;
+  el.textContent=candidate.status_reason?`${label} ${candidate.status_reason}`:label;
 }
 async function submitHumanJudgeReview(evaluationId,verdict){
-  const response=await fetch('/api/debug/guard/admin/judge-evaluations/'+encodeURIComponent(evaluationId)+'/review',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({verdict})});
-  if(!response.ok){$('judge-human-review-status').textContent=response.status===404?'Snapshot unavailable for review.':'Review could not be saved.';return}
+  const body={verdict};
+  const groundTruth=judgeGroundTruthValue();
+  if(groundTruth)body.ground_truth=groundTruth;
+  const response=await fetch('/api/debug/guard/admin/judge-evaluations/'+encodeURIComponent(evaluationId)+'/review',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(!response.ok){
+    const el=$('judge-human-review-status');
+    if(el){
+      if(response.status===422){
+        let detail='Validation failed.';
+        try{detail=(await response.json()).detail||detail}catch{}
+        el.textContent=detail;
+        const editor=$('judge-ground-truth-editor');
+        if(editor)editor.open=true;
+      }else{
+        el.textContent=response.status===404?'Snapshot unavailable for review.':'Review could not be saved.';
+      }
+    }
+    return
+  }
+  const result=await response.json();
   await openJudgeInvestigation(evaluationId);
-  $('judge-human-review-status').textContent='Human review saved separately from the model verdict.';
+  renderHumanReviewOutcome(result.candidate);
+  if(typeof refreshRegressionCandidates==='function')refreshRegressionCandidates();
 }
 function handleAgreementClick(e){
   const agreementCell=e.target.closest('[data-agreement-cell]');

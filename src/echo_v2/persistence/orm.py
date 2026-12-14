@@ -1436,6 +1436,10 @@ class GuardJudgeReviewEventRow(Base):
     )
     event_type: Mapped[str] = mapped_column(Text, nullable=False)
     human_verdict: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Explicit human ground truth on human_review events (required for
+    # both_incorrect; authoritative over verdict-derived labels). Only
+    # human_review events may carry it, as an object with a decision key.
+    ground_truth: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
@@ -1450,6 +1454,12 @@ class GuardJudgeReviewEventRow(Base):
             "human_verdict IN ('true', 'false', 'insufficient_information') AND "
             "sample_id IS NOT NULL AND evaluation_id IS NULL)",
             name="guard_judge_review_events_payload_check",
+        ),
+        CheckConstraint(
+            "(event_type <> 'human_review' AND ground_truth IS NULL) OR "
+            "(event_type = 'human_review' AND (ground_truth IS NULL OR "
+            "(jsonb_typeof(ground_truth) = 'object' AND ground_truth ? 'decision')))",
+            name="guard_judge_review_events_ground_truth_check",
         ),
         Index(
             "ix_guard_judge_review_events_eval_type_created",
@@ -1592,6 +1602,72 @@ class GuardReviewSampleRow(Base):
             "ix_guard_review_samples_assessment_created",
             "assessment_id",
             "evaluation_created_at",
+        ),
+    )
+
+
+class GuardRegressionCandidateDecisionRow(Base):
+    """Approve/reject disposition for an investigation-derived candidate.
+
+    Candidates are derived on read (review events + evaluation snapshots +
+    canonical Gold); only the human decision is persisted. Identity is the
+    conversation fingerprint AND guard type — labels for different guard
+    types never overwrite each other. Approval binds to the effective
+    labeling version (a changed version requires re-approval) and snapshots
+    the sanitized canonical case so the export works after the evaluation
+    snapshot expires. The row is child-account-cascaded: the sanitized
+    payload is pseudonymized content, never anonymous data.
+    """
+
+    __tablename__ = "guard_regression_candidate_decisions"
+
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    fingerprint: Mapped[str] = mapped_column(Text, nullable=False)
+    guard_type: Mapped[str] = mapped_column(Text, nullable=False)
+    decision: Mapped[str] = mapped_column(Text, nullable=False)
+    labeling_version: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    candidate_case: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    child_user_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    decided_by: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    decided_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "guard_type IN ('security', 'exposure', 'newsletter')",
+            name="guard_regression_candidate_decisions_guard_type_check",
+        ),
+        CheckConstraint(
+            "decision IN ('approved', 'rejected')",
+            name="guard_regression_candidate_decisions_decision_check",
+        ),
+        CheckConstraint(
+            "(decision = 'approved') = (candidate_case IS NOT NULL)",
+            name="guard_regression_candidate_decisions_case_state_check",
+        ),
+        UniqueConstraint(
+            "fingerprint",
+            "guard_type",
+            name="guard_regression_candidate_decisions_identity_key",
+        ),
+        Index(
+            "ix_guard_regression_candidate_decisions_decision_decided",
+            "decision",
+            "decided_at",
         ),
     )
 

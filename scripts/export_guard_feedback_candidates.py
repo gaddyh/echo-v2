@@ -23,9 +23,22 @@ require the conversation, so samples whose evaluation has aged out of
 ``GUARD_JUDGE_RETENTION_DAYS`` are reported as unexportable (retention
 is never extended).
 
+``--investigation`` switches the source to APPROVED investigation
+regression candidates (human validations from the judge-evaluation
+investigation panels). Approval binds to the effective labeling version,
+so the export strictly re-verifies each approval against the latest
+review event while the evaluation lives — superseded or conflicting
+approvals are excluded and reported, never silently exported. Approved
+candidates whose evaluation has aged out export from the case snapshot
+stored at approval time (explicitly reported). Same-fingerprint
+approvals for different guard types merge into one canonical
+multi-expectation case. Investigation feedback is selection-biased; these
+candidates never enter representative sampling or PPI.
+
 Usage:
     .venv/bin/python scripts/export_guard_feedback_candidates.py [--output PATH]
     .venv/bin/python scripts/export_guard_feedback_candidates.py --representative [--output PATH]
+    .venv/bin/python scripts/export_guard_feedback_candidates.py --investigation [--output PATH]
 """
 
 from __future__ import annotations
@@ -35,6 +48,7 @@ import asyncio
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 
@@ -47,11 +61,17 @@ from langsmith import Client
 
 from echo_v2.evals.canonical import load_canonical_gold
 from echo_v2.evals.feedback_candidates import (
+    ExportReport,
+    InvestigationRejection,
+    InvestigationReview,
     RepresentativeReview,
+    assemble_investigation_fragments,
     build_export_report,
     build_representative_export_report,
     dump_proposal,
     fetch_completed_annotations,
+    investigation_expectation,
+    resolve_investigation_ground_truth,
     validate_candidates_against_gold,
 )
 
@@ -63,6 +83,13 @@ _REVIEW_QUERY = (
     "FROM guard_review_samples s "
     "LEFT JOIN guard_judge_evaluations j ON j.id = s.evaluation_id "
     "WHERE s.status = 'reviewed' AND s.human_label IS NOT NULL"
+)
+
+_APPROVED_QUERY = (
+    "SELECT d.fingerprint, d.guard_type, d.labeling_version, d.candidate_case "
+    "FROM guard_regression_candidate_decisions d "
+    "WHERE d.decision = 'approved' AND d.candidate_case IS NOT NULL "
+    "ORDER BY d.fingerprint, d.guard_type"
 )
 
 
@@ -114,6 +141,127 @@ def _load_representative_reviews() -> tuple[list[RepresentativeReview], list[str
     return reviews, expired
 
 
+def _load_investigation_fragments() -> tuple[
+    list[dict[str, Any]], list[str], list[str]
+]:
+    """Read approved investigation candidates from PostgreSQL (source of truth).
+
+    Strictly re-verifies each approval against the latest review event while
+    the evaluation lives (superseded approvals are excluded and reported);
+    approved candidates whose evaluation has aged out export from the stored
+    approval-time case snapshot (reported, not silent). Returns the verified
+    fragments, the excluded approval reports, and the expired-verified
+    case ids.
+    """
+    import json as _json
+
+    import psycopg
+
+    from echo_v2.services.guard_parent_feedback_review_payload import (
+        sanitize_conversation_snapshot,
+    )
+
+    url = os.environ.get("DATABASE_URL", "")
+    if not url:
+        print(
+            "ERROR: DATABASE_URL is not set — the investigation export reads "
+            "approved candidates from PostgreSQL.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    url = url.replace("postgresql+psycopg://", "postgresql://")
+    fragments: list[dict[str, Any]] = []
+    excluded: list[str] = []
+    expired_verified: list[str] = []
+    with psycopg.connect(url) as conn, conn.cursor() as cur:
+        cur.execute(_APPROVED_QUERY)
+        for _fingerprint, guard_type, _labeling, candidate_case in cur.fetchall():
+            fragment = candidate_case
+            if not isinstance(fragment, dict):
+                excluded.append("approved disposition without a case snapshot")
+                continue
+            case_id = str(fragment.get("case_id"))
+            evaluation_id = (fragment.get("review") or {}).get("evaluation_id")
+            if not evaluation_id:
+                excluded.append(f"{case_id}: fragment has no evaluation reference")
+                continue
+            cur.execute(
+                "SELECT guard_type, analyzer_output, judge_result, serialized_input "
+                "FROM guard_judge_evaluations WHERE id = %s",
+                (evaluation_id,),
+            )
+            evaluation = cur.fetchone()
+            if evaluation is None:
+                # The evaluation aged out of retention; events cascade with
+                # it, so nothing can have superseded the approval after
+                # expiry — export the stored, approval-time snapshot.
+                expired_verified.append(case_id)
+                fragments.append(fragment)
+                continue
+            cur.execute(
+                "SELECT human_verdict, ground_truth, reviewer_user_id::text, "
+                "created_at FROM guard_judge_review_events "
+                "WHERE event_type = 'human_review' AND evaluation_id = %s "
+                "ORDER BY created_at DESC LIMIT 1",
+                (evaluation_id,),
+            )
+            event = cur.fetchone()
+            if event is None:
+                excluded.append(
+                    f"{case_id}: evaluation exists but its review events are "
+                    "gone — resolve manually"
+                )
+                continue
+            human_verdict, ground_truth, reviewer_user_id, reviewed_at = event
+            try:
+                snapshot = sanitize_conversation_snapshot(_json.loads(evaluation[3]))
+            except (TypeError, ValueError):
+                excluded.append(
+                    f"{case_id}: evaluation snapshot unparseable — resolve manually"
+                )
+                continue
+            review = InvestigationReview(
+                evaluation_id=str(evaluation_id),
+                guard_type=str(guard_type),
+                verdict=str(human_verdict),
+                reviewer_user_id=str(reviewer_user_id),
+                reviewed_at=reviewed_at.isoformat(),
+                explicit_ground_truth=dict(ground_truth) if ground_truth else None,
+                analyzer_output=dict(evaluation[1] or {}),
+                judge_result=dict(evaluation[2] or {}),
+                conversation_snapshot=snapshot,
+            )
+            resolved = resolve_investigation_ground_truth(review)
+            if isinstance(resolved, InvestigationRejection):
+                excluded.append(
+                    f"{case_id}: approval superseded — the latest review no "
+                    f"longer yields a candidate ({resolved.reason})"
+                )
+                continue
+            if investigation_expectation(str(guard_type), resolved) != fragment.get(
+                "expectation"
+            ):
+                excluded.append(
+                    f"{case_id}: approval superseded — the latest review changed "
+                    "the ground truth; re-approval required"
+                )
+                continue
+            fragments.append(fragment)
+    return fragments, excluded, expired_verified
+
+
+def _investigation_report(
+    fragments: list[dict[str, Any]],
+    excluded: list[str],
+) -> ExportReport:
+    cases, conflicts = assemble_investigation_fragments(fragments)
+    report = ExportReport()
+    report.candidates = cases
+    report.rejections = [("excluded-approval", reason) for reason in excluded]
+    report.rejections.extend(conflicts)
+    return report
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -130,6 +278,15 @@ def main() -> None:
         "corrections are included on re-export.",
     )
     parser.add_argument(
+        "--investigation",
+        action="store_true",
+        help="Export APPROVED investigation regression candidates (human "
+        "validations from judge-evaluation investigation panels) directly "
+        "from PostgreSQL (DATABASE_URL). Superseded approvals are excluded "
+        "and reported; approved-then-expired candidates export from the "
+        "stored approval-time snapshot.",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=None,
@@ -140,7 +297,7 @@ def main() -> None:
     args = parser.parse_args()
 
     load_dotenv(ROOT / ".env")
-    if not args.representative and not args.queue_id:
+    if not args.representative and not args.investigation and not args.queue_id:
         print(
             "ERROR: queue id missing — set "
             "GUARD_PARENT_FEEDBACK_ANNOTATION_QUEUE_ID or pass --queue-id",
@@ -149,7 +306,22 @@ def main() -> None:
         sys.exit(1)
 
     gold = load_canonical_gold(GOLD_PATH)
-    if args.representative:
+    if args.investigation:
+        fragments, excluded, expired_verified = _load_investigation_fragments()
+        report = _investigation_report(fragments, excluded)
+        print("Investigation regression-candidate Gold export")
+        print(
+            "approved candidates verified live: "
+            f"{max(len(fragments) - len(expired_verified), 0)}"
+        )
+        print(
+            "approved candidates exported from stored snapshots (evaluation "
+            "expired — verified against the approval-time labeling version "
+            f"only): {len(expired_verified)}"
+        )
+        for case_id in expired_verified:
+            print(f"  expired-verified {case_id}")
+    elif args.representative:
         reviews, expired = _load_representative_reviews()
         report = build_representative_export_report(reviews, gold=gold)
         print("Representative review Gold candidate export")

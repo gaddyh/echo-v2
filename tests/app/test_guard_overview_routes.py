@@ -262,6 +262,14 @@ async def test_guard_overview_page_serves_product_dashboard() -> None:
     assert "handleAgreementClick" in page.text
     assert "agreement-cell" in page.text
     assert "Operations Center" in page.text
+    # The Feedback & Regression Candidates section is present with its
+    # loaders, actions and refresh hook wired into the page lifecycle.
+    assert 'id="candidates"' in page.text
+    assert "loadRegressionCandidates" in page.text
+    assert "refreshRegressionCandidates" in page.text
+    assert "decideRegressionCandidate" in page.text
+    assert "data-candidate-decision" in page.text
+    assert "Approval records the decision only" in page.text
     assert page.headers["cache-control"] == "no-store"
     lowered = GUARD_OVERVIEW_PAGE.lower()
     for forbidden in (
@@ -458,6 +466,8 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
         "bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();"
         "loadReviewStats(stats)});\n"
         "$('judge-period').onchange=()=>{$('incident-browser').hidden=true;loadAll()};\n"
+        "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"
+        "$('candidate-status-filter').onchange=()=>loadRegressionCandidates();\n"
         "loadAll();\n"
         "setInterval(()=>{if(!state.paused)loadAll()},60000);"
     )

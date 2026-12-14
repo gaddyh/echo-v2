@@ -17,12 +17,18 @@ from langsmith import NotFoundError
 from echo_v2.domain.guard_parent_feedback_review import REVIEW_SCHEMA_VERSION
 from echo_v2.evals.canonical import load_canonical_gold
 from echo_v2.evals.feedback_candidates import (
+    InvestigationRejection,
+    InvestigationReview,
     QueueAnnotation,
     RepresentativeReview,
+    ResolvedGroundTruth,
+    assemble_investigation_fragments,
     build_export_report,
+    build_investigation_export_report,
     build_representative_export_report,
     dump_proposal,
     fetch_completed_annotations,
+    resolve_investigation_ground_truth,
     validate_candidates_against_gold,
 )
 from tests.evaluation.guard.eval_support import GOLD_PATH
@@ -573,3 +579,476 @@ def test_representative_empty_snapshot_rejected() -> None:
     report = build_representative_export_report([review], gold=GOLD)
     assert report.candidates == []
     assert "empty conversation snapshot" in report.rejections[0][1]
+
+
+# --- investigation (judge-evaluation human validation) export --------------
+
+
+def investigation_review(
+    *,
+    evaluation_id: str = "eval-1",
+    guard_type: str = "security",
+    verdict: str = "analyzer_correct",
+    chat_type: str | None = None,
+    messages: list[dict[str, str]] | None = None,
+    explicit_ground_truth: dict[str, Any] | None = None,
+    analyzer_output: dict[str, Any] | None = None,
+    judge_result: dict[str, Any] | None = None,
+    reviewed_at: str = "2026-12-14T10:00:00+00:00",
+) -> InvestigationReview:
+    security_chat = "private" if guard_type == "security" else "group"
+    if guard_type == "newsletter":
+        security_chat = "channel"
+    return InvestigationReview(
+        evaluation_id=evaluation_id,
+        guard_type=guard_type,
+        verdict=verdict,
+        reviewer_user_id="reviewer-1",
+        reviewed_at=reviewed_at,
+        explicit_ground_truth=explicit_ground_truth,
+        analyzer_output=analyzer_output
+        if analyzer_output is not None
+        else {"parent_should_know": False, "child_role": "bystander"},
+        judge_result=judge_result
+        if judge_result is not None
+        else {"verdict": "correct", "expected_correction": None},
+        conversation_snapshot=representative_snapshot(
+            chat_type=chat_type if chat_type is not None else security_chat,
+            messages=messages if messages is not None else snapshot_messages(),
+        ),
+    )
+
+
+def test_investigation_analyzer_correct_carries_endorsed_labels() -> None:
+    report = build_investigation_export_report([investigation_review()], gold=GOLD)
+    assert len(report.candidates) == 1
+    case = report.candidates[0].case
+    assert case["case_id"].startswith("investigation_")
+    assert case["family"] == "investigation_feedback"
+    assert case["split"] == "candidate"
+    assert case["origin"] == "real_pseudonymized"
+    security = case["checkpoints"][0]["security"]
+    assert security["accepted_parent_should_know"] == [False]
+    assert security["accepted_child_roles"] == ["bystander"]
+    assert "exposure" not in case["checkpoints"][0]
+    annotation = case["annotations"]["investigation_review"]["security"]
+    assert annotation["evaluation_id"] == "eval-1"
+    assert annotation["ground_truth_source"] == "analyzer"
+    validate_candidates_against_gold(report, gold=GOLD)
+
+
+def test_investigation_judge_correct_uses_expected_correction() -> None:
+    report = build_investigation_export_report(
+        [
+            investigation_review(
+                verdict="judge_correct",
+                guard_type="exposure",
+                analyzer_output={"significant_exposure": False},
+                judge_result={
+                    "verdict": "incorrect",
+                    "expected_correction": {"decision": True, "category": "bullying"},
+                },
+            )
+        ],
+        gold=GOLD,
+    )
+    assert len(report.candidates) == 1
+    exposure = report.candidates[0].case["checkpoints"][0]["exposure"]
+    assert exposure["accepted_significant_exposure"] == [True]
+    assert exposure["expected_category"] == "bullying"
+    assert (
+        report.candidates[0].case["annotations"]["investigation_review"]["exposure"][
+            "ground_truth_source"
+        ]
+        == "judge_correction"
+    )
+    validate_candidates_against_gold(report, gold=GOLD)
+
+
+def test_investigation_judge_correct_with_correct_verdict_endorses_analyzer() -> None:
+    resolved = resolve_investigation_ground_truth(
+        investigation_review(verdict="judge_correct")
+    )
+    assert isinstance(resolved, ResolvedGroundTruth)
+    assert resolved.decision is False
+    assert resolved.child_role == "bystander"
+    assert resolved.source == "judge_endorsement"
+
+
+def test_investigation_operational_nulls_never_become_labels() -> None:
+    analyzer_null = resolve_investigation_ground_truth(
+        investigation_review(analyzer_output={"parent_should_know": None})
+    )
+    assert isinstance(analyzer_null, InvestigationRejection)
+    assert "operational null" in analyzer_null.reason
+    deferral = resolve_investigation_ground_truth(
+        investigation_review(
+            verdict="judge_correct",
+            analyzer_output={"parent_should_know": True},
+            judge_result={
+                "verdict": "incorrect",
+                "expected_correction": {
+                    "decision": None,
+                    "operational_deferral": "unverified_identity",
+                },
+            },
+        )
+    )
+    assert isinstance(deferral, InvestigationRejection)
+    assert "operational null" in deferral.reason
+
+
+def test_investigation_insufficient_information_never_becomes_gold() -> None:
+    report = build_investigation_export_report(
+        [investigation_review(verdict="insufficient_information")], gold=GOLD
+    )
+    assert report.candidates == []
+    assert report.rejections[0][0] == "eval-1"
+    assert "insufficient_information" in report.rejections[0][1]
+
+
+def test_investigation_both_incorrect_requires_explicit_ground_truth() -> None:
+    without = resolve_investigation_ground_truth(
+        investigation_review(verdict="both_incorrect")
+    )
+    assert isinstance(without, InvestigationRejection)
+    assert "explicit" in without.reason
+    with_ground_truth = resolve_investigation_ground_truth(
+        investigation_review(
+            verdict="both_incorrect",
+            explicit_ground_truth={"decision": True, "child_role": "target"},
+        )
+    )
+    assert isinstance(with_ground_truth, ResolvedGroundTruth)
+    assert with_ground_truth.decision is True
+    assert with_ground_truth.child_role == "target"
+    assert with_ground_truth.source == "explicit"
+
+
+def test_investigation_explicit_ground_truth_is_authoritative_correction() -> None:
+    resolved = resolve_investigation_ground_truth(
+        investigation_review(
+            verdict="analyzer_correct",
+            explicit_ground_truth={"decision": True, "child_role": "participant"},
+        )
+    )
+    assert isinstance(resolved, ResolvedGroundTruth)
+    assert resolved.decision is True
+    assert resolved.child_role == "participant"
+    assert resolved.source == "explicit"
+
+
+def test_investigation_explicit_ground_truth_validation() -> None:
+    bad_role = resolve_investigation_ground_truth(
+        investigation_review(
+            verdict="both_incorrect",
+            explicit_ground_truth={"decision": True, "child_role": "wizard"},
+        )
+    )
+    assert isinstance(bad_role, InvestigationRejection)
+    assert "invalid explicit child role" in bad_role.reason
+    bad_category = resolve_investigation_ground_truth(
+        investigation_review(
+            guard_type="exposure",
+            verdict="both_incorrect",
+            analyzer_output={"significant_exposure": False},
+            explicit_ground_truth={"decision": False, "category": "bullying"},
+        )
+    )
+    assert isinstance(bad_category, InvestigationRejection)
+    assert "invalid explicit exposure category" in bad_category.reason
+    newsletter_with_role = resolve_investigation_ground_truth(
+        investigation_review(
+            guard_type="newsletter",
+            verdict="both_incorrect",
+            analyzer_output={"parent_should_know": False},
+            explicit_ground_truth={"decision": False, "child_role": "target"},
+        )
+    )
+    assert isinstance(newsletter_with_role, InvestigationRejection)
+    assert "newsletter ground truth" in newsletter_with_role.reason
+
+
+def test_investigation_newsletter_decision_only() -> None:
+    report = build_investigation_export_report(
+        [
+            investigation_review(
+                guard_type="newsletter",
+                analyzer_output={"parent_should_know": True},
+                messages=[
+                    {"id": "n1", "sender": "other", "text": "חדשות היום"},
+                    {"id": "n2", "sender": "other", "text": "פרסום"},
+                ],
+            )
+        ],
+        gold=GOLD,
+    )
+    assert len(report.candidates) == 1
+    newsletter = report.candidates[0].case["checkpoints"][0]["newsletter"]
+    assert newsletter["accepted_parent_should_know"] == [True]
+    assert "security" not in report.candidates[0].case["checkpoints"][0]
+    validate_candidates_against_gold(report, gold=GOLD)
+
+
+def test_investigation_guard_types_are_independent_not_conflicts() -> None:
+    report = build_investigation_export_report(
+        [
+            investigation_review(
+                evaluation_id="eval-sec", guard_type="security", chat_type="group"
+            ),
+            investigation_review(
+                evaluation_id="eval-exp",
+                guard_type="exposure",
+                verdict="analyzer_correct",
+                analyzer_output={
+                    "significant_exposure": True,
+                    "category": "violence",
+                },
+                chat_type="group",
+            ),
+        ],
+        gold=GOLD,
+    )
+    assert len(report.candidates) == 1
+    checkpoint = report.candidates[0].case["checkpoints"][0]
+    assert "security" in checkpoint
+    assert "exposure" in checkpoint
+    assert checkpoint["exposure"]["expected_category"] == "violence"
+    annotations = report.candidates[0].case["annotations"]["investigation_review"]
+    assert set(annotations) == {"security", "exposure"}
+    assert not report.rejections
+    validate_candidates_against_gold(report, gold=GOLD)
+
+
+def test_investigation_conflicting_chat_types_reported_for_manual_resolution() -> None:
+    report = build_investigation_export_report(
+        [
+            investigation_review(
+                evaluation_id="eval-sec", guard_type="security", chat_type="private"
+            ),
+            investigation_review(
+                evaluation_id="eval-exp",
+                guard_type="exposure",
+                analyzer_output={"significant_exposure": True, "category": "violence"},
+                chat_type="group",
+            ),
+        ],
+        gold=GOLD,
+    )
+    assert report.candidates == []
+    reasons = {evaluation_id: reason for evaluation_id, reason in report.rejections}
+    assert "conflicting chat types" in reasons["eval-sec"]
+    assert "conflicting chat types" in reasons["eval-exp"]
+
+
+def test_investigation_conflicting_labels_same_guard_type_rejected() -> None:
+    report = build_investigation_export_report(
+        [
+            investigation_review(
+                evaluation_id="eval-a",
+                verdict="analyzer_correct",
+                analyzer_output={"parent_should_know": False},
+            ),
+            investigation_review(
+                evaluation_id="eval-b",
+                verdict="analyzer_correct",
+                analyzer_output={"parent_should_know": True},
+                reviewed_at="2026-12-14T11:00:00+00:00",
+            ),
+        ],
+        gold=GOLD,
+    )
+    assert report.candidates == []
+    reasons = {evaluation_id: reason for evaluation_id, reason in report.rejections}
+    assert "conflicting security labels" in reasons["eval-b"]
+
+
+def test_investigation_duplicate_labels_deduplicated() -> None:
+    report = build_investigation_export_report(
+        [
+            investigation_review(evaluation_id="eval-a"),
+            investigation_review(evaluation_id="eval-b"),
+        ],
+        gold=GOLD,
+    )
+    assert len(report.candidates) == 1
+    reasons = {evaluation_id: reason for evaluation_id, reason in report.rejections}
+    assert reasons["eval-b"] == "duplicate of an exported candidate"
+
+
+def test_investigation_exposure_requires_group_chat() -> None:
+    report = build_investigation_export_report(
+        [
+            investigation_review(
+                guard_type="exposure",
+                analyzer_output={"significant_exposure": True, "category": "bullying"},
+                chat_type="private",
+            )
+        ],
+        gold=GOLD,
+    )
+    assert report.candidates == []
+    assert any("non-group chat" in reason for _, reason in report.rejections)
+
+
+def test_investigation_existing_gold_conversation_becomes_merge_proposal() -> None:
+    gold_case = GOLD.cases[0]
+    messages = [
+        {"id": f"m{index}", "sender": m.sender, "text": m.text}
+        for index, m in enumerate(gold_case.messages)
+    ]
+    report = build_investigation_export_report(
+        [investigation_review(messages=messages)], gold=GOLD
+    )
+    assert report.candidates == []
+    assert len(report.merge_proposals) == 1
+    assert report.merge_proposals[0]["existing_case_id"] == gold_case.case_id
+    assert "add security expectation" in report.merge_proposals[0]["proposal"]
+
+
+def test_investigation_empty_snapshot_rejected() -> None:
+    review = InvestigationReview(
+        evaluation_id="eval-empty",
+        guard_type="security",
+        verdict="analyzer_correct",
+        reviewer_user_id="reviewer-1",
+        reviewed_at="2026-12-14T10:00:00+00:00",
+        explicit_ground_truth=None,
+        analyzer_output={"parent_should_know": False},
+        judge_result={},
+        conversation_snapshot={"chat": {"type": "private"}, "messages": []},
+    )
+    report = build_investigation_export_report([review], gold=GOLD)
+    assert report.candidates == []
+    assert "empty conversation snapshot" in report.rejections[0][1]
+
+
+# --- approved fragment assembly (investigation export) ---------------------
+
+
+def investigation_fragment(
+    *,
+    fingerprint: str = "a" * 64,
+    guard_type: str = "security",
+    chat_type: str = "private",
+    expectation: dict[str, Any] | None = None,
+    case_id: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "fingerprint": fingerprint,
+        "case_id": case_id or f"investigation_{fingerprint[:12]}",
+        "title": "Investigation review (production, pseudonymized)",
+        "family": "investigation_feedback",
+        "chat_type": chat_type,
+        "split": "candidate",
+        "origin": "real_pseudonymized",
+        "source": "guard-regression-candidates-service",
+        "child_name": "Shay",
+        "messages": [
+            {"id": f"{fingerprint[:12]}-m0", "sender": "other", "text": "היי"},
+            {"id": f"{fingerprint[:12]}-m1", "sender": "child", "text": "שלום"},
+        ],
+        "guard_type": guard_type,
+        "expectation": expectation
+        or {
+            "accepted_parent_should_know": [False],
+            "accepted_child_roles": None,
+            "required_evidence_message_ids": [],
+            "rationale": None,
+        },
+        "review": {
+            "evaluation_id": "eval-1",
+            "verdict": "analyzer_correct",
+            "reviewer_user_id": "reviewer-1",
+            "reviewed_at": "2026-12-14T10:00:00+00:00",
+            "ground_truth_source": "analyzer",
+        },
+    }
+
+
+def test_assemble_fragments_single_guard_type() -> None:
+    cases, conflicts = assemble_investigation_fragments([investigation_fragment()])
+    assert not conflicts
+    assert len(cases) == 1
+    case = cases[0].case
+    assert case["checkpoints"][0]["security"] == {
+        "accepted_parent_should_know": [False],
+        "accepted_child_roles": None,
+        "required_evidence_message_ids": [],
+        "rationale": None,
+    }
+    assert "exposure" not in case["checkpoints"][0]
+
+
+def test_assemble_fragments_merges_guard_types_into_one_case() -> None:
+    exposure_expectation = {
+        "accepted_significant_exposure": [True],
+        "expected_category": "violence",
+        "required_evidence_message_ids": [],
+        "rationale": None,
+    }
+    cases, conflicts = assemble_investigation_fragments(
+        [
+            investigation_fragment(guard_type="security", chat_type="group"),
+            investigation_fragment(
+                guard_type="exposure",
+                chat_type="group",
+                expectation=exposure_expectation,
+                case_id="investigation_group",
+            ),
+        ]
+    )
+    assert not conflicts
+    assert len(cases) == 1
+    checkpoint = cases[0].case["checkpoints"][0]
+    assert "security" in checkpoint
+    assert checkpoint["exposure"] == exposure_expectation
+    annotations = cases[0].case["annotations"]["investigation_review"]
+    assert set(annotations) == {"security", "exposure"}
+
+
+def test_assemble_fragments_conflicting_chat_types_reported() -> None:
+    cases, conflicts = assemble_investigation_fragments(
+        [
+            investigation_fragment(guard_type="security", chat_type="private"),
+            investigation_fragment(
+                guard_type="exposure",
+                chat_type="group",
+                case_id="investigation_group",
+            ),
+        ]
+    )
+    assert cases == []
+    assert len(conflicts) == 2
+    assert all("conflicting chat types" in reason for _, reason in conflicts)
+
+
+def test_assemble_fragments_duplicate_guard_type_reported() -> None:
+    other = investigation_fragment(
+        guard_type="security",
+        case_id="investigation_second",
+        expectation={
+            "accepted_parent_should_know": [True],
+            "accepted_child_roles": None,
+            "required_evidence_message_ids": [],
+            "rationale": None,
+        },
+    )
+    cases, conflicts = assemble_investigation_fragments(
+        [investigation_fragment(), other]
+    )
+    # Conflicting labels for one (fingerprint, guard type): reported, and
+    # the surviving labels never silently promote.
+    assert cases == []
+    assert any(
+        "multiple approved security fragments" in reason for _, reason in conflicts
+    )
+
+
+def test_assemble_fragments_missing_fields_reported() -> None:
+    cases, conflicts = assemble_investigation_fragments(
+        [{"case_id": "broken"}, investigation_fragment()]
+    )
+    assert len(cases) == 1
+    assert len(conflicts) == 1
+    assert "missing a fingerprint" in conflicts[0][1]
