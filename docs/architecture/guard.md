@@ -236,8 +236,8 @@ the acquisition race was reproduced via fault injection and closed.
 ## Newsletter Guard (third analyzer — one-way channels)
 
 `@newsletter` chats are routed exclusively to the Newsletter analyzer
-(`services/guard_newsletter_analyzer.py`, prompt `newsletter-v1`) when
-`GUARD_NEWSLETTER_ANALYZER_ENABLED=true` — Newsletter REPLACES the Security
+(`services/guard_newsletter_analyzer.py`, prompt `newsletter-v2-categories`)
+when `GUARD_NEWSLETTER_ANALYZER_ENABLED=true` — Newsletter REPLACES the Security
 analysis for channels, it never runs alongside it. Routing is a
 deterministic JID-suffix branch in `GuardSimpleAnalysisWorker` (a newsletter
 processor is wired only when the flag is on; off = byte-identical existing
@@ -250,11 +250,13 @@ checkpoint, backlog draining and failure backoff unchanged.
 Content-incident contract (deliberately not Security child-role semantics):
 binary `parent_should_know` + `summary` (parent-facing Hebrew, delivered
 through the Incident Tracker template) + `reason` (internal) +
-`evidence_message_ids`; no `child_role`, no identity gate, and **no child
-name serialized into the LLM input** (senders stay pseudonymous — channels
-carry no push names). Operational deferrals stay at the backend boundary
-(`GuardNewsletterProcessor`): empty-context and media-deferral nulls are
-never enrolled for judgment.
+`evidence_message_ids` + a supplementary nullable `category` (exactly one
+primary harm category on true decisions, null otherwise — telemetry only;
+the binary decision is independent of the classification); no `child_role`,
+no identity gate, and **no child name serialized into the LLM input**
+(senders stay pseudonymous — channels carry no push names). Operational
+deferrals stay at the backend boundary (`GuardNewsletterProcessor`):
+empty-context and media-deferral nulls are never enrolled for judgment.
 
 Persistence: `guard_newsletter_assessments` (migration `0080`, exposure
 precedent; no child-role/identity columns) committed atomically with its
@@ -284,6 +286,14 @@ existing per-guard-type machinery.
 - `IncidentTracker` provides semantic deduplication for parent notifications
   using the `IncidentMatcher` (LLM) and the `alerted_incidents` table.
 - Feature flag: `GUARD_INCIDENT_TRACKER_ENABLED` (defaults `false`).
+- **Incident category telemetry** (migration `0081`): `alerted_incidents`
+  carry a nullable `category` copied from the creating assessment's primary
+  harm category (Security/Exposure/Newsletter analyzers all populate it;
+  pre-`0081` rows stay null and are never backfilled). A NEW incident and
+  every recurrence record capture the current assessment's category;
+  SAME and ESCALATION updates deliberately preserve the original category.
+  The category is telemetry only — it never participates in incident
+  matching, deduplication, or notification decisions.
 - When enabled, the tracker uses the existing `PostgresUnitOfWork` to
   atomically persist the incident and its scheduled actions in a single
   transaction. A PostgreSQL advisory lock (`pg_advisory_xact_lock`) is

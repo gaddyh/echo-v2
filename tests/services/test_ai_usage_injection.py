@@ -46,6 +46,7 @@ def output(**overrides: object) -> SimpleSafetyLLMOutput:
     values: dict[str, object] = {
         "parent_should_know": True,
         "child_role": ChildRole.TARGET,
+        "category": "bullying",
         "summary": "The child is being repeatedly targeted.",
         "evidence_message_ids": ["m1", "m2"],
         "reason": "The messages describe repeated targeted behavior.",

@@ -210,6 +210,11 @@ def security_example(
                     if security.accepted_child_roles is None
                     else [role.value for role in security.accepted_child_roles]
                 ),
+                "expected_categories": (
+                    None
+                    if security.accepted_categories is None
+                    else list(security.accepted_categories)
+                ),
                 "required_evidence_message_ids": list(
                     security.required_evidence_message_ids
                 ),
@@ -270,6 +275,11 @@ def newsletter_example(
             outputs={
                 "expected_parent_should_know": list(
                     newsletter.accepted_parent_should_know
+                ),
+                "expected_categories": (
+                    None
+                    if newsletter.accepted_categories is None
+                    else list(newsletter.accepted_categories)
                 ),
                 "required_evidence_message_ids": list(
                     newsletter.required_evidence_message_ids

@@ -9,7 +9,7 @@ import pytest
 
 from echo_v2.domain.chat import Message
 from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload
-from echo_v2.domain.guard_simple import ChildRole, SafetyAssessment
+from echo_v2.domain.guard_simple import ChildRole, SafetyAssessment, SecurityCategory
 from echo_v2.persistence.guard_judge_evaluations import (
     PostgresGuardJudgeEvaluationRepository,
 )
@@ -51,6 +51,7 @@ def assessment(
     created_at: datetime,
     chat_id: str = "group@g.us",
     chat_name: str = "Class group",
+    category: str | None = None,
 ) -> SafetyAssessment:
     return SafetyAssessment(
         child_user_id=child,
@@ -63,6 +64,7 @@ def assessment(
         window_end=NOW,
         parent_should_know=parent_should_know,
         child_role=ChildRole.TARGET,
+        category=SecurityCategory(category) if category else None,
         summary="summary",
         reason="reason",
         evidence_message_ids=("message-1",) if parent_should_know else (),
@@ -613,3 +615,189 @@ def test_guard_diagnostics_are_json_safe() -> None:
         "retry_at": NOW.isoformat(),
         "items": [NOW.isoformat(), {"nested": NOW.isoformat()}],
     }
+
+
+async def test_security_category_round_trip_and_check_constraint(
+    session_factory, clean_db
+) -> None:
+    """The nullable category persists on positive assessments; false stays null;
+    the check constraint rejects values outside the enum."""
+    from dataclasses import replace as _replace
+
+    from sqlalchemy import text
+
+    child = await insert_user(session_factory, "+972546610695")
+    connection_id = await connection(session_factory, child)
+    repository = PostgresGuardSimpleAssessmentRepository(session_factory)
+
+    positive_id = await repository.save(
+        assessment(
+            child,
+            connection_id,
+            parent_should_know=True,
+            created_at=NOW,
+            category="coercion",
+        )
+    )
+    negative_id = await repository.save(
+        assessment(
+            child,
+            connection_id,
+            parent_should_know=False,
+            created_at=NOW.replace(hour=11),
+        )
+    )
+
+    positive = await repository.get(positive_id)
+    assert positive is not None
+    assert positive.category is not None and positive.category.value == "coercion"
+    negative = await repository.get(negative_id)
+    assert negative is not None and negative.category is None
+
+    # The batch-commit path persists the category too.
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO guard_chat_state "
+                "(child_user_id, chat_id, activity_version, last_message_at, "
+                "connection_id, pending_since, next_analysis_at, is_group) "
+                "VALUES (:child, 'group@g.us', 1, :at, :connection, :at, :at, true)"
+            ),
+            {"child": child, "connection": connection_id, "at": NOW},
+        )
+        await session.commit()
+    outcome = await repository.commit_batch_outcome(
+        child_user_id=child,
+        chat_id="group@g.us",
+        target_version=1,
+        assessment=_replace(
+            assessment(child, connection_id, parent_should_know=True, created_at=NOW),
+            category=SecurityCategory.BULLYING,
+        ),
+        processed_message_ids=[],
+        analyzed_at=NOW,
+    )
+    committed = await repository.get(outcome.security_assessment_id or "")
+    assert committed is not None
+    assert committed.category is not None and committed.category.value == "bullying"
+
+    # The check constraint admits only the reviewed Security categories
+    # (the domain enum prevents this in code; the DB is the backstop).
+    from echo_v2.persistence.orm import GuardSimpleAssessmentRow
+
+    async with session_factory() as session:
+        session.add(
+            GuardSimpleAssessmentRow(
+                child_user_id=child,
+                connection_id=connection_id,
+                chat_id="group@g.us",
+                chat_type="group",
+                chat_name="Class group",
+                timezone="Asia/Jerusalem",
+                window_start=NOW.replace(hour=0),
+                window_end=NOW,
+                parent_should_know=True,
+                child_role="target",
+                category="sexual_content",
+                summary="summary",
+                reason="reason",
+                evidence_message_ids=["message-1"],
+                input_message_ids=["message-1"],
+                model="test",
+                prompt_version="baseline-b-test",
+                analyzer_version="baseline-b-test",
+            )
+        )
+        with pytest.raises(Exception, match="guard_simple_assessments_category_check"):
+            await session.commit()
+
+
+# --- migration 0081 lifecycle -------------------------------------------------
+
+
+async def test_analyzer_category_columns_migration_downgrade_and_upgrade(
+    session_factory, engine, clean_db
+) -> None:
+    """Downgrade to 0080 drops the category columns; re-upgrade restores them
+    with their check constraints, and pre-existing rows stay valid (null)."""
+    import os
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import inspect
+
+    from echo_v2.persistence.db import alembic_config_path
+
+    child = await insert_user(session_factory, "+972546610696")
+    connection_id = await connection(session_factory, child)
+    repository = PostgresGuardSimpleAssessmentRepository(session_factory)
+    saved_id = await repository.save(
+        assessment(
+            child,
+            connection_id,
+            parent_should_know=True,
+            created_at=NOW,
+            category="violence",
+        )
+    )
+
+    cfg = Config(str(alembic_config_path()))
+    cfg.set_main_option(
+        "sqlalchemy.url", engine.url.render_as_string(hide_password=False)
+    )
+    saved_url = os.environ.get("DATABASE_URL")
+    os.environ["DATABASE_URL"] = ""
+    try:
+        command.downgrade(cfg, "0080_guard_newsletter")
+
+        async with engine.connect() as conn:
+            simple_columns = await conn.run_sync(
+                lambda sync: [
+                    c["name"]
+                    for c in inspect(sync).get_columns("guard_simple_assessments")
+                ]
+            )
+            newsletter_columns = await conn.run_sync(
+                lambda sync: [
+                    c["name"]
+                    for c in inspect(sync).get_columns("guard_newsletter_assessments")
+                ]
+            )
+            incident_columns = await conn.run_sync(
+                lambda sync: [
+                    c["name"] for c in inspect(sync).get_columns("alerted_incidents")
+                ]
+            )
+        assert "category" not in simple_columns
+        assert "category" not in newsletter_columns
+        assert "category" not in incident_columns
+
+        command.upgrade(cfg, "head")
+
+        async with engine.connect() as conn:
+            simple_columns = await conn.run_sync(
+                lambda sync: [
+                    c["name"]
+                    for c in inspect(sync).get_columns("guard_simple_assessments")
+                ]
+            )
+            constraints = await conn.run_sync(
+                lambda sync: {
+                    c["name"]
+                    for c in inspect(sync).get_check_constraints(
+                        "guard_simple_assessments"
+                    )
+                }
+            )
+        assert "category" in simple_columns
+        assert "guard_simple_assessments_category_check" in constraints
+
+        # The row written before the downgrade survives and stays queryable.
+        reloaded = await repository.get(saved_id)
+        assert reloaded is not None
+    finally:
+        command.upgrade(cfg, "head")
+        if saved_url is not None:
+            os.environ["DATABASE_URL"] = saved_url
+        else:
+            os.environ.pop("DATABASE_URL", None)

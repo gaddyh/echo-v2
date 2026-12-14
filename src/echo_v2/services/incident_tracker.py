@@ -171,6 +171,7 @@ class IncidentTracker:
             child_name=assessment.child_name,
             chat_name="",
             evidence_timestamp=assessment.last_evidence_at,
+            category=assessment.category.value if assessment.category else None,
         )
 
     async def evaluate_newsletter(
@@ -201,6 +202,7 @@ class IncidentTracker:
             child_name=assessment.child_name,
             chat_name=assessment.chat_name,
             evidence_timestamp=assessment.last_evidence_at,
+            category=assessment.category.value if assessment.category else None,
         )
 
     async def evaluate_exposure(
@@ -240,6 +242,7 @@ class IncidentTracker:
             child_name=assessment.child_name,
             chat_name=assessment.chat_name,
             evidence_timestamp=assessment.window_end,
+            category=assessment.category.value if assessment.category else None,
         )
 
     async def _evaluate(
@@ -255,6 +258,7 @@ class IncidentTracker:
         child_name: str,
         chat_name: str,
         evidence_timestamp: datetime | None,
+        category: str | None = None,
     ) -> str:
         now = datetime.now(timezone.utc)
         last_seen = evidence_timestamp or now
@@ -338,6 +342,7 @@ class IncidentTracker:
                 matcher_assessment=matcher_assessment,
                 all_candidates=all_candidates,
                 result=result,
+                category=category,
             )
         return await self._decide_and_write_standalone(
             alert_type=alert_type,
@@ -354,6 +359,7 @@ class IncidentTracker:
             matcher_assessment=matcher_assessment,
             all_candidates=all_candidates,
             result=result,
+            category=category,
         )
 
     # ------------------------------------------------------------------
@@ -378,6 +384,7 @@ class IncidentTracker:
         matcher_assessment: MatcherAssessment,
         all_candidates: list[AlertedIncident],
         result: IncidentMatchResult,
+        category: str | None = None,
     ) -> str:
         async with uow_factory() as uow:
             incidents_repo = uow.alerted_incidents
@@ -425,6 +432,7 @@ class IncidentTracker:
                     chat_name=chat_name,
                     now=now,
                     last_seen=last_seen,
+                    category=category,
                 )
             # Lock context exits (no commit — UoW owns the transaction)
         # UoW commits → incident + schedules + lock release all atomic
@@ -450,6 +458,7 @@ class IncidentTracker:
         matcher_assessment: MatcherAssessment,
         all_candidates: list[AlertedIncident],
         result: IncidentMatchResult,
+        category: str | None = None,
     ) -> str:
         async with self._incidents.acquire_lock(child_user_id, chat_id, alert_type):
             # Reload candidates under the lock.
@@ -491,6 +500,7 @@ class IncidentTracker:
                 chat_name=chat_name,
                 now=now,
                 last_seen=last_seen,
+                category=category,
             )
 
     # ------------------------------------------------------------------
@@ -513,6 +523,7 @@ class IncidentTracker:
         chat_name: str,
         now: datetime,
         last_seen: datetime,
+        category: str | None = None,
     ) -> str:
         if result.decision is IncidentMatchDecision.NEW_INCIDENT:
             return await self._handle_new(
@@ -528,6 +539,7 @@ class IncidentTracker:
                 chat_name=chat_name,
                 last_seen=last_seen,
                 related_incident_id=None,
+                category=category,
             )
 
         if result.decision is IncidentMatchDecision.SAME_INCIDENT:
@@ -546,6 +558,7 @@ class IncidentTracker:
                 alert_type=alert_type,
                 now=now,
                 last_seen=last_seen,
+                category=category,
             )
 
         if result.decision is IncidentMatchDecision.SIGNIFICANT_ESCALATION:
@@ -588,6 +601,7 @@ class IncidentTracker:
         chat_name: str,
         last_seen: datetime,
         related_incident_id: str | None,
+        category: str | None = None,
     ) -> str:
         # Resolve guardians + phones BEFORE creating the incident.
         links = await self._links.list_active_for_child(child_user_id)
@@ -599,6 +613,7 @@ class IncidentTracker:
             child_user_id=child_user_id,
             chat_id=chat_id,
             alert_type=alert_type,
+            category=category,
             summary=summary,
             severity_summary=summary,
             notified_severity_summary=summary,
@@ -674,6 +689,7 @@ class IncidentTracker:
         alert_type: str,
         now: datetime,
         last_seen: datetime,
+        category: str | None = None,
     ) -> str:
         incident = await incidents_repo.get(incident_id)
         if incident is None:
@@ -683,7 +699,8 @@ class IncidentTracker:
             )
             return "suppressed"
 
-        # Closed incident + SAME → recurrence: create a new linked incident.
+        # Closed incident + SAME → recurrence: create a new linked incident
+        # capturing the current assessment's category.
         if incident.closed_at is not None:
             _logger.info(
                 "Incident %s is closed — creating recurrence",
@@ -702,9 +719,12 @@ class IncidentTracker:
                 chat_name=chat_name,
                 last_seen=last_seen,
                 related_incident_id=incident_id,
+                category=category,
             )
 
-        # Active incident → suppress and update context.
+        # Active incident → suppress and update context. The category of the
+        # creating assessment is deliberately preserved (never overwritten
+        # by later SAME assessments).
         updated = replace(
             incident,
             summary=summary,

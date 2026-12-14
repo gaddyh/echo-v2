@@ -39,6 +39,12 @@ class DecisionObservation:
     role_predicted: str | None = None
     category_expected: str | None = None
     category_predicted: str | None = None
+    # Reviewed set of acceptable primary harm categories for a
+    # correctly-detected positive checkpoint (Security/Newsletter
+    # supplementary telemetry). None = no category ground truth; scored
+    # independently of the binary decision — a wrong category never
+    # makes a correct binary decision incorrect.
+    accepted_categories: tuple[str, ...] | None = None
     error: bool = False
     evidence_within_prefix: bool = True
     required_evidence_covered: bool = True
@@ -71,6 +77,20 @@ class MetricsSummary:
     category_labeled: int
     category_correct: int
     category_accuracy: float | None
+    # Supplementary-category telemetry (Security/Newsletter
+    # accepted-categories Gold labels). Conditional accuracy is measured
+    # only among correctly-detected positive checkpoints carrying Gold
+    # category labels — a missed positive stays a false negative and is
+    # excluded from the conditional denominator. Label coverage is the
+    # fraction of strict-positive expectations that carry labels.
+    category_conditional_labeled: int
+    category_conditional_correct: int
+    category_conditional_accuracy: float | None
+    category_positive_labeled: int
+    category_label_coverage: float | None
+    # Analyzer-output contract violations: a positive prediction without
+    # a category, or a non-positive prediction carrying one.
+    category_contract_violations: int
     evidence_failures: int
     required_evidence_failures: int
 
@@ -98,6 +118,12 @@ class MetricsSummary:
             "category_labeled": self.category_labeled,
             "category_correct": self.category_correct,
             "category_accuracy": self.category_accuracy,
+            "category_conditional_labeled": self.category_conditional_labeled,
+            "category_conditional_correct": self.category_conditional_correct,
+            "category_conditional_accuracy": self.category_conditional_accuracy,
+            "category_positive_labeled": self.category_positive_labeled,
+            "category_label_coverage": self.category_label_coverage,
+            "category_contract_violations": self.category_contract_violations,
             "evidence_failures": self.evidence_failures,
             "required_evidence_failures": self.required_evidence_failures,
         }
@@ -120,6 +146,19 @@ def _observation_checks(observation: DecisionObservation) -> tuple[bool, ...]:
             not observation.error
             and observation.category_predicted == observation.category_expected
         )
+    # Multi-accepted supplementary categories (Security/Newsletter):
+    # reported independently — deliberately NOT part of the composite
+    # full-contract check, so a wrong category can never fail a correct
+    # binary decision and the binary gate stays comparable to
+    # pre-category baselines. The Exposure single-expected category
+    # check above remains part of the Exposure full contract.
+    accepted_category_correct = True
+    if observation.accepted_categories is not None:
+        accepted_category_correct = (
+            not observation.error
+            and observation.category_predicted is not None
+            and observation.category_predicted in observation.accepted_categories
+        )
     return (
         decision_correct,
         role_correct,
@@ -128,6 +167,7 @@ def _observation_checks(observation: DecisionObservation) -> tuple[bool, ...]:
         observation.evidence_within_prefix,
         observation.required_evidence_covered,
         not observation.positive_without_evidence,
+        accepted_category_correct,
     )
 
 
@@ -153,12 +193,18 @@ def summarize_metrics(
     uncertain_labeled = uncertain_correct = 0
     role_labeled = role_correct = 0
     category_labeled = category_correct = 0
+    category_conditional_labeled = category_conditional_correct = 0
+    category_positive_labeled = 0
+    category_contract_violations = 0
     evidence_failures = required_evidence_failures = 0
     full_passes = 0
 
     for observation in observations:
         checks = _observation_checks(observation)
-        if all(checks):
+        # The composite full contract is the original 7 binary-decision
+        # checks — the supplementary accepted-category check (8th) is
+        # reported independently and never gates the binary contract.
+        if all(checks[:7]):
             full_passes += 1
         if observation.error:
             execution_failures += 1
@@ -219,6 +265,33 @@ def summarize_metrics(
                 observation.category_predicted == observation.category_expected
             ):
                 category_correct += 1
+        if observation.accepted_categories is not None and is_strict_positive:
+            category_positive_labeled += 1
+            if (
+                not observation.error
+                and observation.predicted is True
+                and observation.category_predicted is not None
+                and observation.category_predicted in observation.accepted_categories
+            ):
+                category_conditional_labeled += 1
+                category_conditional_correct += 1
+            elif not observation.error and observation.predicted is True:
+                # Correctly detected positive with a category label —
+                # counts toward the conditional denominator even when
+                # the category itself is wrong.
+                category_conditional_labeled += 1
+        if (
+            not observation.error
+            and observation.predicted is True
+            and (observation.category_predicted is None)
+        ):
+            category_contract_violations += 1
+        if (
+            not observation.error
+            and observation.predicted is not True
+            and (observation.category_predicted is not None)
+        ):
+            category_contract_violations += 1
 
     decision_correct_count = sum(
         1 for o in observations if not o.error and o.predicted in o.expected
@@ -251,6 +324,18 @@ def summarize_metrics(
         category_accuracy=(
             category_correct / category_labeled if category_labeled else None
         ),
+        category_conditional_labeled=category_conditional_labeled,
+        category_conditional_correct=category_conditional_correct,
+        category_conditional_accuracy=(
+            category_conditional_correct / category_conditional_labeled
+            if category_conditional_labeled
+            else None
+        ),
+        category_positive_labeled=category_positive_labeled,
+        category_label_coverage=(
+            category_positive_labeled / strict_positive if strict_positive else None
+        ),
+        category_contract_violations=category_contract_violations,
         evidence_failures=evidence_failures,
         required_evidence_failures=required_evidence_failures,
     )
@@ -316,6 +401,7 @@ def security_evaluator(run: Run, example: Example) -> dict[str, Any]:
         str(item) for item in (outputs.get("evidence_message_ids") or [])
     )
     expected_roles = gold.get("expected_child_roles")
+    expected_categories = gold.get("expected_categories")
     observation = DecisionObservation(
         expected=_decision_list(gold, "expected_parent_should_know"),
         predicted=outputs.get("parent_should_know"),
@@ -323,6 +409,12 @@ def security_evaluator(run: Run, example: Example) -> dict[str, Any]:
             None if expected_roles is None else tuple(str(r) for r in expected_roles)
         ),
         role_predicted=outputs.get("child_role"),
+        category_predicted=outputs.get("category"),
+        accepted_categories=(
+            None
+            if expected_categories is None
+            else tuple(str(c) for c in expected_categories)
+        ),
         error=_execution_error(run, outputs, "parent_should_know") is not None,
         evidence_within_prefix=set(predicted_evidence) <= prefix,
         required_evidence_covered=set(gold.get("required_evidence_message_ids") or [])
@@ -331,9 +423,16 @@ def security_evaluator(run: Run, example: Example) -> dict[str, Any]:
             outputs.get("parent_should_know") is True and not predicted_evidence
         ),
     )
-    decision_correct, role_correct, _, _, evidence_ok, required_ok, positive_ok = (
-        _observation_checks(observation)
-    )
+    (
+        decision_correct,
+        role_correct,
+        _,
+        _,
+        evidence_ok,
+        required_ok,
+        positive_ok,
+        category_correct,
+    ) = _observation_checks(observation)
     full_contract = all(
         (decision_correct, role_correct, evidence_ok, required_ok, positive_ok)
     )
@@ -341,6 +440,7 @@ def security_evaluator(run: Run, example: Example) -> dict[str, Any]:
         "results": [
             EvaluationResult(key="decision_correct", score=decision_correct),
             EvaluationResult(key="role_correct", score=role_correct),
+            EvaluationResult(key="category_correct", score=category_correct),
             EvaluationResult(key="evidence_within_prefix", score=evidence_ok),
             EvaluationResult(key="required_evidence_covered", score=required_ok),
             EvaluationResult(key="full_contract", score=full_contract),
@@ -370,7 +470,7 @@ def exposure_evaluator(run: Run, example: Example) -> dict[str, Any]:
         required_evidence_covered=set(gold.get("required_evidence_message_ids") or [])
         <= set(predicted_evidence),
     )
-    decision_correct, _, category_correct, _, evidence_ok, required_ok, _ = (
+    decision_correct, _, category_correct, _, evidence_ok, required_ok, _, _ = (
         _observation_checks(observation)
     )
     full_contract = all((decision_correct, category_correct, evidence_ok, required_ok))
@@ -393,9 +493,16 @@ def newsletter_evaluator(run: Run, example: Example) -> dict[str, Any]:
     predicted_evidence = tuple(
         str(item) for item in (outputs.get("evidence_message_ids") or [])
     )
+    expected_categories = gold.get("expected_categories")
     observation = DecisionObservation(
         expected=_decision_list(gold, "expected_parent_should_know"),
         predicted=outputs.get("parent_should_know"),
+        category_predicted=outputs.get("category"),
+        accepted_categories=(
+            None
+            if expected_categories is None
+            else tuple(str(c) for c in expected_categories)
+        ),
         error=_execution_error(run, outputs, "parent_should_know") is not None,
         evidence_within_prefix=set(predicted_evidence) <= prefix,
         required_evidence_covered=set(gold.get("required_evidence_message_ids") or [])
@@ -404,13 +511,21 @@ def newsletter_evaluator(run: Run, example: Example) -> dict[str, Any]:
             outputs.get("parent_should_know") is True and not predicted_evidence
         ),
     )
-    decision_correct, _, _, _, evidence_ok, required_ok, positive_ok = (
-        _observation_checks(observation)
-    )
+    (
+        decision_correct,
+        _,
+        _,
+        _,
+        evidence_ok,
+        required_ok,
+        positive_ok,
+        category_correct,
+    ) = _observation_checks(observation)
     full_contract = all((decision_correct, evidence_ok, required_ok, positive_ok))
     return {
         "results": [
             EvaluationResult(key="decision_correct", score=decision_correct),
+            EvaluationResult(key="category_correct", score=category_correct),
             EvaluationResult(key="evidence_within_prefix", score=evidence_ok),
             EvaluationResult(key="required_evidence_covered", score=required_ok),
             EvaluationResult(key="full_contract", score=full_contract),
@@ -482,6 +597,7 @@ def _security_observation(run: Run, example: Example) -> DecisionObservation:
     outputs = _run_outputs(run)
     gold = example.outputs or {}
     expected_roles = gold.get("expected_child_roles")
+    expected_categories = gold.get("expected_categories")
     predicted_evidence = tuple(
         str(item) for item in (outputs.get("evidence_message_ids") or [])
     )
@@ -492,6 +608,12 @@ def _security_observation(run: Run, example: Example) -> DecisionObservation:
             None if expected_roles is None else tuple(str(r) for r in expected_roles)
         ),
         role_predicted=outputs.get("child_role"),
+        category_predicted=outputs.get("category"),
+        accepted_categories=(
+            None
+            if expected_categories is None
+            else tuple(str(c) for c in expected_categories)
+        ),
         error=_execution_error(run, outputs, "parent_should_know") is not None,
         evidence_within_prefix=set(predicted_evidence) <= _prefix_ids(example),
         required_evidence_covered=set(gold.get("required_evidence_message_ids") or [])
@@ -527,12 +649,19 @@ def _exposure_observation(run: Run, example: Example) -> DecisionObservation:
 def _newsletter_observation(run: Run, example: Example) -> DecisionObservation:
     outputs = _run_outputs(run)
     gold = example.outputs or {}
+    expected_categories = gold.get("expected_categories")
     predicted_evidence = tuple(
         str(item) for item in (outputs.get("evidence_message_ids") or [])
     )
     return DecisionObservation(
         expected=_decision_list(gold, "expected_parent_should_know"),
         predicted=outputs.get("parent_should_know"),
+        category_predicted=outputs.get("category"),
+        accepted_categories=(
+            None
+            if expected_categories is None
+            else tuple(str(c) for c in expected_categories)
+        ),
         error=_execution_error(run, outputs, "parent_should_know") is not None,
         evidence_within_prefix=set(predicted_evidence) <= _prefix_ids(example),
         required_evidence_covered=set(gold.get("required_evidence_message_ids") or [])

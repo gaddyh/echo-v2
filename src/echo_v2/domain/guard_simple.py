@@ -15,6 +15,24 @@ class ChildRole(str, Enum):
     UNKNOWN = "unknown"
 
 
+class SecurityCategory(str, Enum):
+    """Supplementary harm-category telemetry for positive Security decisions.
+
+    The binary ``parent_should_know`` decision is independent of this
+    classification; the category only labels the primary reason for an
+    already-positive decision.
+    """
+
+    BULLYING = "bullying"
+    VIOLENCE = "violence"
+    COERCION = "coercion"
+    SEXUAL_HARM = "sexual_harm"
+    UNSAFE_CONTACT = "unsafe_contact"
+    EMOTIONAL_DISTRESS = "emotional_distress"
+    BOUNDARY_VIOLATION = "boundary_violation"
+    OTHER = "other"
+
+
 @dataclass(frozen=True)
 class SimpleConversationMessage:
     id: str
@@ -81,6 +99,7 @@ class SafetyAssessment:
     summary: str
     evidence_message_ids: tuple[str, ...]
     reason: str
+    category: SecurityCategory | None = None
     input_message_ids: tuple[str, ...] = ()
     input_content_hash: str | None = None
     child_user_id: str = ""
@@ -111,6 +130,7 @@ class SafetyAssessment:
 __all__ = [
     "ChildRole",
     "SafetyAssessment",
+    "SecurityCategory",
     "SimpleConversation",
     "SimpleConversationMessage",
 ]

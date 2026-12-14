@@ -296,10 +296,12 @@ def _security_output(
     reason: str,
     evidence_message_ids: tuple[str, ...] = (),
     diagnostics: dict[str, object] | None = None,
+    category: str | None = None,
 ) -> dict[str, object]:
     return {
         "parent_should_know": decision,
         "child_role": child_role.value,
+        "category": category,
         "summary": summary,
         "evidence_message_ids": list(evidence_message_ids),
         "reason": reason,
@@ -578,6 +580,10 @@ def generate_security_judge_cases(
                     else "לא ניתן לקבוע מסקנה בטוחה מהמידע הקיים.",
                     reason=_security_decision_reason(actual),
                     evidence_message_ids=evidence,
+                    # Fabricated positives carry a shape-valid category
+                    # (exposure-generator precedent); the Gold never
+                    # reviewed a category for these corrupted variants.
+                    category="other" if actual is True else None,
                 )
                 uncertain_variant = actual is None
                 _add(
@@ -835,9 +841,11 @@ def _newsletter_output(
     summary: str,
     reason: str,
     evidence_message_ids: tuple[str, ...] = (),
+    category: str | None = None,
 ) -> dict[str, object]:
     return {
         "parent_should_know": decision,
+        "category": category,
         "summary": summary,
         "evidence_message_ids": list(evidence_message_ids),
         "reason": reason,
@@ -889,6 +897,12 @@ def generate_newsletter_judge_cases(
                 for eid in checkpoint.newsletter.required_evidence_message_ids
             )
             evidence = required_evidence if expected is True else ()
+            # Production-parity category on correct-positive baselines: the
+            # Gold's first accepted category labels the primary harm type.
+            gold_categories = checkpoint.newsletter.accepted_categories
+            baseline_category = (
+                gold_categories[0] if expected is True and gold_categories else None
+            )
             baseline = _newsletter_output(
                 decision=expected,
                 summary=(
@@ -904,6 +918,7 @@ def generate_newsletter_judge_cases(
                     "parental-attention threshold."
                 ),
                 evidence_message_ids=evidence,
+                category=baseline_category,
             )
             _add(
                 generated,
@@ -1016,6 +1031,10 @@ def generate_newsletter_judge_cases(
                     evidence_message_ids=(
                         (message_ids[0],) if actual is True and message_ids else ()
                     ),
+                    # Fabricated positives carry a shape-valid category
+                    # (exposure-generator precedent); the Gold never
+                    # reviewed a category for these corrupted variants.
+                    category="other" if actual is True else None,
                 )
                 _add(
                     generated,

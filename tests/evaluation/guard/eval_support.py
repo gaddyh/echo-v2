@@ -784,6 +784,7 @@ def make_security_target(analyzer: Any) -> Any:
         return {
             "parent_should_know": assessment.parent_should_know,
             "child_role": assessment.child_role.value,
+            "category": assessment.category.value if assessment.category else None,
             "evidence_message_ids": list(assessment.evidence_message_ids),
             "summary": assessment.summary,
             "reason": assessment.reason,
@@ -841,6 +842,7 @@ def make_newsletter_target(analyzer: Any) -> Any:
         assessment = run.assessment
         return {
             "parent_should_know": assessment.parent_should_know,
+            "category": assessment.category.value if assessment.category else None,
             "evidence_message_ids": list(assessment.evidence_message_ids),
             "summary": assessment.summary,
             "reason": assessment.reason,

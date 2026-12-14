@@ -28,12 +28,14 @@ def _make_incident(
     evidence_message_ids: tuple[str, ...] = ("msg-1",),
     notification_version: int = 1,
     last_seen_at: datetime | None = None,
+    category: str | None = None,
 ) -> AlertedIncident:
     return AlertedIncident(
         id=id,
         child_user_id=child_user_id,
         chat_id=chat_id,
         alert_type=alert_type,
+        category=category,
         summary=summary,
         severity_summary=summary,
         notified_severity_summary=summary,
@@ -64,6 +66,35 @@ async def test_create_and_get(repo: PostgresAlertedIncidentRepository) -> None:
     assert fetched.summary == "Bullying at school"
     assert fetched.assessment_ids == ("assess-001",)
     assert fetched.evidence_message_ids == ("msg-1",)
+
+
+async def test_category_round_trip_and_check_constraint(
+    repo: PostgresAlertedIncidentRepository,
+) -> None:
+    """The nullable category persists from any analyzer and rejects unknown values."""
+    await repo.create(
+        _make_incident(id="inc-cat-1", alert_type="security", category="bullying")
+    )
+    await repo.create(
+        _make_incident(
+            id="inc-cat-2", alert_type="newsletter", category="drug_solicitation"
+        )
+    )
+    await repo.create(
+        _make_incident(id="inc-cat-3", alert_type="exposure", category=None)
+    )
+
+    security = await repo.get("inc-cat-1")
+    assert security is not None and security.category == "bullying"
+    newsletter = await repo.get("inc-cat-2")
+    assert newsletter is not None and newsletter.category == "drug_solicitation"
+    unclassified = await repo.get("inc-cat-3")
+    assert unclassified is not None and unclassified.category is None
+
+    import pytest as _pytest
+
+    with _pytest.raises(Exception, match="alerted_incidents_category_check"):
+        await repo.create(_make_incident(id="inc-cat-4", category="not-a-category"))
 
 
 async def test_get_nonexistent_returns_none(

@@ -120,6 +120,7 @@ async def test_security_target_never_invokes_other_components(
         {
             "parent_should_know": False,
             "child_role": type("R", (), {"value": "bystander"})(),
+            "category": None,
             "evidence_message_ids": (),
             "summary": "s",
             "reason": "r",
@@ -175,6 +176,7 @@ async def test_newsletter_target_never_invokes_other_components(
     analyzer = FakeAnalyzer(
         {
             "parent_should_know": False,
+            "category": None,
             "evidence_message_ids": (),
             "summary": "s",
             "reason": "r",

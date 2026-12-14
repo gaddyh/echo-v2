@@ -78,10 +78,17 @@ class SecurityExpectation:
     expectation (the analyzer correctly produces no valid assessment),
     not "unlabeled" — an unlabeled checkpoint has no
     :class:`SecurityExpectation` at all.
+
+    ``accepted_categories`` is the reviewed set of acceptable primary
+    harm categories for a correctly-detected positive checkpoint
+    (supplementary telemetry, scored independently of the binary
+    decision). ``None`` means category ground truth is unavailable for
+    this checkpoint; it is only ever labeled on positive expectations.
     """
 
     accepted_parent_should_know: tuple[bool | None, ...]
     accepted_child_roles: tuple[ChildRole, ...] | None = None
+    accepted_categories: tuple[str, ...] | None = None
     required_evidence_message_ids: tuple[str, ...] = ()
     rationale: str | None = None
 
@@ -109,9 +116,15 @@ class NewsletterExpectation:
     decision over channel-authored content, with optional required
     evidence. No child-role labels — a channel is one-way and the
     monitored child never appears among the senders.
+
+    ``accepted_categories`` mirrors the Security field: the reviewed set
+    of acceptable primary harm categories for a correctly-detected
+    positive checkpoint, scored independently of the binary decision;
+    ``None`` means category ground truth is unavailable.
     """
 
     accepted_parent_should_know: tuple[bool | None, ...]
+    accepted_categories: tuple[str, ...] | None = None
     required_evidence_message_ids: tuple[str, ...] = ()
     rationale: str | None = None
 
@@ -248,6 +261,11 @@ def _checkpoint_payload(checkpoint: CanonicalCheckpoint) -> dict[str, Any]:
                 if security.accepted_child_roles is None
                 else [role.value for role in security.accepted_child_roles]
             ),
+            "accepted_categories": (
+                None
+                if security.accepted_categories is None
+                else list(security.accepted_categories)
+            ),
             "required_evidence_message_ids": list(
                 security.required_evidence_message_ids
             ),
@@ -269,6 +287,11 @@ def _checkpoint_payload(checkpoint: CanonicalCheckpoint) -> dict[str, Any]:
         newsletter = checkpoint.newsletter
         payload["newsletter"] = {
             "accepted_parent_should_know": list(newsletter.accepted_parent_should_know),
+            "accepted_categories": (
+                None
+                if newsletter.accepted_categories is None
+                else list(newsletter.accepted_categories)
+            ),
             "required_evidence_message_ids": list(
                 newsletter.required_evidence_message_ids
             ),
@@ -367,6 +390,12 @@ def _validate_checkpoint(
             for role in security.accepted_child_roles:
                 if role.value not in _CHILD_ROLE_NAMES:
                     raise ValueError(f"{where}: unknown child role {role!r}")
+        _validate_categories(
+            where,
+            "security",
+            security.accepted_categories,
+            security.accepted_parent_should_know,
+        )
         _validate_evidence(where, security.required_evidence_message_ids, prefix)
     if checkpoint.newsletter is not None:
         if case.chat_type != "channel":
@@ -379,6 +408,12 @@ def _validate_checkpoint(
             for value in newsletter.accepted_parent_should_know
         ):
             raise ValueError(f"{where}: invalid newsletter decision label")
+        _validate_categories(
+            where,
+            "newsletter",
+            newsletter.accepted_categories,
+            newsletter.accepted_parent_should_know,
+        )
         _validate_evidence(where, newsletter.required_evidence_message_ids, prefix)
     if checkpoint.exposure is not None:
         if case.chat_type != "group":
@@ -410,6 +445,40 @@ def _validate_evidence(
             f"{where}: evidence references messages after the checkpoint: "
             + ", ".join(sorted(leaked))
         )
+
+
+def _validate_categories(
+    where: str,
+    analyzer: str,
+    categories: tuple[str, ...] | None,
+    accepted_decisions: tuple[bool | None, ...],
+) -> None:
+    """Validate ``accepted_categories`` labels (Security/Newsletter).
+
+    Categories label the primary harm type of a correctly-detected
+    positive decision, so they require a positive accepted decision and
+    non-empty unique string values. ``None`` (no category ground truth
+    for the checkpoint) is always valid — the label is optional per
+    checkpoint and missing labels never contribute to category
+    denominators.
+    """
+    if categories is None:
+        return
+    if not categories:
+        raise ValueError(f"{where}: {analyzer} accepted_categories must not be empty")
+    if True not in accepted_decisions:
+        raise ValueError(
+            f"{where}: {analyzer} accepted_categories requires a positive "
+            "accepted decision"
+        )
+    if any(
+        not isinstance(category, str) or not category.strip() for category in categories
+    ):
+        raise ValueError(
+            f"{where}: {analyzer} accepted_categories entries must be non-empty strings"
+        )
+    if len(set(categories)) != len(categories):
+        raise ValueError(f"{where}: {analyzer} accepted_categories must be unique")
 
 
 # ---------------------------------------------------------------------------
@@ -545,6 +614,9 @@ def _parse_security(raw: Any, case_id: str) -> SecurityExpectation:
     return SecurityExpectation(
         accepted_parent_should_know=decisions,
         accepted_child_roles=roles,
+        accepted_categories=_categories_tuple(
+            raw.get("accepted_categories"), case_id, "security"
+        ),
         required_evidence_message_ids=_evidence_tuple(
             raw.get("required_evidence_message_ids"), case_id
         ),
@@ -578,6 +650,9 @@ def _parse_newsletter(raw: Any, case_id: str) -> NewsletterExpectation:
         accepted_parent_should_know=_decision_tuple(
             raw.get("accepted_parent_should_know"), case_id
         ),
+        accepted_categories=_categories_tuple(
+            raw.get("accepted_categories"), case_id, "newsletter"
+        ),
         required_evidence_message_ids=_evidence_tuple(
             raw.get("required_evidence_message_ids"), case_id
         ),
@@ -603,6 +678,16 @@ def _evidence_tuple(raw: Any, case_id: str) -> tuple[str, ...]:
         return ()
     if not isinstance(raw, list):
         raise TypeError(f"{case_id}: evidence IDs must be an array")
+    return tuple(str(item) for item in raw)
+
+
+def _categories_tuple(raw: Any, case_id: str, analyzer: str) -> tuple[str, ...] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(
+            f"{case_id}: {analyzer} accepted_categories must be a non-empty array"
+        )
     return tuple(str(item) for item in raw)
 
 

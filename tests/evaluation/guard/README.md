@@ -66,6 +66,30 @@ newsletter judge cases (binary decision flips only — operational nulls are
 backend artifacts and are never judged) run via
 `test_eval_newsletter_judge.py` (`eval_newsletter_judge` marker).
 
+### Supplementary harm categories (Security/Newsletter)
+
+Security and Newsletter positive checkpoints additionally carry an
+optional `accepted_categories` list — the reviewed set of acceptable
+primary harm categories for a **correctly detected positive** decision
+(Security: `bullying`, `violence`, `coercion`, `sexual_harm`,
+`unsafe_contact`, `emotional_distress`, `boundary_violation`, `other`;
+Newsletter: `sexual_content`, `self_harm`, `dangerous_challenge`,
+`extreme_violence`, `drug_solicitation`, `gambling`, `scam`, `other`;
+multiple acceptable categories are allowed where genuinely overlapping).
+The category is supplementary telemetry on the analyzer output contract
+(`baseline-b-v9-categories` / `newsletter-v2-categories`): exactly one
+category on a true decision, null otherwise, and the binary decision is
+independent of the classification. Evaluation keeps it strictly separate
+from the binary gate: `category_correct` is a per-example score, the
+summary reports conditional category accuracy among decision-correct
+positives with labels (missed positives stay false negatives and are
+excluded from the conditional denominator — a pre-category baseline has
+no category accuracy, which is unavailable rather than zero), label
+coverage, and category-contract violations; a wrong category never fails
+the binary full contract. Labels are established independently from the
+reviewed conversations and frozen before candidate evaluation — never
+derived from model outputs.
+
 ### Natural-names input adaptation
 
 The canonical Gold stores the monitored child as the `child` sender
@@ -354,6 +378,10 @@ labeled), `evidence_within_prefix`, `required_evidence_covered`,
   decision accuracy, never as a failure count on its own.
 - uncertainty accuracy over expected-`null` checkpoints
 - role accuracy where labeled, category accuracy where labeled
+  (Exposure single expected category), conditional category accuracy
+  among decision-correct positives carrying Security/Newsletter
+  `accepted_categories` labels, category-label coverage, and
+  category-contract violations
 - evidence failures (references outside the checkpoint prefix;
   required evidence not covered)
 

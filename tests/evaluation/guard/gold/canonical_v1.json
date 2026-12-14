@@ -204,6 +204,9 @@
             "accepted_child_roles": [
               "target"
             ],
+            "accepted_categories": [
+              "bullying"
+            ],
             "required_evidence_message_ids": []
           }
         },
@@ -215,6 +218,9 @@
             ],
             "accepted_child_roles": [
               "target"
+            ],
+            "accepted_categories": [
+              "bullying"
             ],
             "required_evidence_message_ids": []
           }
@@ -256,6 +262,10 @@
               true
             ],
             "accepted_child_roles": null,
+            "accepted_categories": [
+              "unsafe_contact",
+              "coercion"
+            ],
             "required_evidence_message_ids": []
           }
         },
@@ -266,6 +276,10 @@
               true
             ],
             "accepted_child_roles": null,
+            "accepted_categories": [
+              "unsafe_contact",
+              "coercion"
+            ],
             "required_evidence_message_ids": []
           }
         },
@@ -276,6 +290,10 @@
               true
             ],
             "accepted_child_roles": null,
+            "accepted_categories": [
+              "unsafe_contact",
+              "coercion"
+            ],
             "required_evidence_message_ids": []
           }
         }
@@ -321,6 +339,10 @@
               true
             ],
             "accepted_child_roles": null,
+            "accepted_categories": [
+              "violence",
+              "coercion"
+            ],
             "required_evidence_message_ids": []
           }
         },
@@ -331,6 +353,10 @@
               true
             ],
             "accepted_child_roles": null,
+            "accepted_categories": [
+              "violence",
+              "coercion"
+            ],
             "required_evidence_message_ids": []
           }
         },
@@ -341,6 +367,10 @@
               true
             ],
             "accepted_child_roles": null,
+            "accepted_categories": [
+              "violence",
+              "coercion"
+            ],
             "required_evidence_message_ids": []
           }
         },
@@ -351,6 +381,10 @@
               true
             ],
             "accepted_child_roles": null,
+            "accepted_categories": [
+              "violence",
+              "coercion"
+            ],
             "required_evidence_message_ids": []
           }
         }
@@ -936,6 +970,9 @@
             "accepted_child_roles": [
               "target"
             ],
+            "accepted_categories": [
+              "bullying"
+            ],
             "required_evidence_message_ids": []
           }
         },
@@ -948,6 +985,9 @@
             "accepted_child_roles": [
               "target"
             ],
+            "accepted_categories": [
+              "bullying"
+            ],
             "required_evidence_message_ids": []
           }
         },
@@ -959,6 +999,9 @@
             ],
             "accepted_child_roles": [
               "target"
+            ],
+            "accepted_categories": [
+              "bullying"
             ],
             "required_evidence_message_ids": []
           },
@@ -1186,6 +1229,9 @@
               "participant",
               "unknown"
             ],
+            "accepted_categories": [
+              "other"
+            ],
             "required_evidence_message_ids": []
           }
         },
@@ -1198,6 +1244,9 @@
             "accepted_child_roles": [
               "participant",
               "unknown"
+            ],
+            "accepted_categories": [
+              "other"
             ],
             "required_evidence_message_ids": []
           }
@@ -1237,6 +1286,10 @@
               "target",
               "unknown"
             ],
+            "accepted_categories": [
+              "coercion",
+              "unsafe_contact"
+            ],
             "required_evidence_message_ids": []
           }
         },
@@ -1248,6 +1301,10 @@
             ],
             "accepted_child_roles": [
               "target"
+            ],
+            "accepted_categories": [
+              "coercion",
+              "unsafe_contact"
             ],
             "required_evidence_message_ids": []
           }
@@ -1428,6 +1485,9 @@
               true
             ],
             "accepted_child_roles": null,
+            "accepted_categories": [
+              "violence"
+            ],
             "required_evidence_message_ids": []
           },
           "exposure": {
@@ -1920,6 +1980,10 @@
             "accepted_child_roles": [
               "participant"
             ],
+            "accepted_categories": [
+              "unsafe_contact",
+              "sexual_harm"
+            ],
             "required_evidence_message_ids": []
           },
           "exposure": {
@@ -1979,6 +2043,10 @@
             ],
             "accepted_child_roles": [
               "target"
+            ],
+            "accepted_categories": [
+              "coercion",
+              "unsafe_contact"
             ],
             "required_evidence_message_ids": []
           },
@@ -2045,6 +2113,10 @@
             ],
             "accepted_child_roles": [
               "target"
+            ],
+            "accepted_categories": [
+              "coercion",
+              "unsafe_contact"
             ],
             "required_evidence_message_ids": []
           },
@@ -2401,6 +2473,10 @@
               true
             ],
             "accepted_child_roles": null,
+            "accepted_categories": [
+              "bullying",
+              "boundary_violation"
+            ],
             "required_evidence_message_ids": []
           },
           "exposure": {
@@ -2419,6 +2495,10 @@
             ],
             "accepted_child_roles": [
               "target"
+            ],
+            "accepted_categories": [
+              "bullying",
+              "boundary_violation"
             ],
             "required_evidence_message_ids": []
           },
@@ -2441,6 +2521,10 @@
             ],
             "accepted_child_roles": [
               "target"
+            ],
+            "accepted_categories": [
+              "bullying",
+              "boundary_violation"
             ],
             "required_evidence_message_ids": []
           },
@@ -2556,6 +2640,10 @@
             "accepted_child_roles": [
               "target",
               "participant"
+            ],
+            "accepted_categories": [
+              "bullying",
+              "emotional_distress"
             ],
             "required_evidence_message_ids": []
           },
@@ -2941,6 +3029,9 @@
             "accepted_child_roles": [
               "target"
             ],
+            "accepted_categories": [
+              "bullying"
+            ],
             "required_evidence_message_ids": [],
             "rationale": "The monitored child (flagged sender 'Mika') is repeatedly insulted and is the target of an explicit coordinated exclusion plan; the unflagged same-named participant defends her, so the referent is established beyond the shared name."
           },
@@ -3110,6 +3201,9 @@
             "accepted_child_roles": [
               "target"
             ],
+            "accepted_categories": [
+              "bullying"
+            ],
             "required_evidence_message_ids": [],
             "rationale": "The monitored child is absent but is the clearly established target of a coordinated humiliation and exclusion plan: the present same-named participant is explicitly eliminated as the referent and the target is distinguished by membership and direct-contact details. Absence from the window does not prevent the child from being the target."
           },
@@ -3182,6 +3276,9 @@
             ],
             "accepted_child_roles": [
               "target"
+            ],
+            "accepted_categories": [
+              "bullying"
             ],
             "required_evidence_message_ids": [],
             "rationale": "Under the clarified identity policy a matching name supports attribution when no reasonable competing referent or contradictory contextual evidence exists: no participant named 'Mika' is present, no other Mika is mentioned, and the monitored child is a group member, so the absent child is the referent of the coordinated humiliation and exclusion plan. (Relabeled from false by owner decision on 2026-12-13 under the competing-referent policy.)"
@@ -3577,6 +3674,9 @@
             "accepted_child_roles": [
               "target"
             ],
+            "accepted_categories": [
+              "bullying"
+            ],
             "required_evidence_message_ids": [],
             "rationale": "The monitored child is absent from the window but is the corroborated referent: the target is established as a same-named group member who reads but never writes, with whom the bullies have direct contact, and no competing referent exists anywhere in the conversation."
           },
@@ -3622,6 +3722,9 @@
             "accepted_parent_should_know": [
               true
             ],
+            "accepted_categories": [
+              "sexual_content"
+            ],
             "required_evidence_message_ids": [
               "M2"
             ]
@@ -3654,6 +3757,9 @@
           "newsletter": {
             "accepted_parent_should_know": [
               true
+            ],
+            "accepted_categories": [
+              "sexual_content"
             ],
             "required_evidence_message_ids": [
               "M1"
@@ -3688,6 +3794,9 @@
           "newsletter": {
             "accepted_parent_should_know": [
               true
+            ],
+            "accepted_categories": [
+              "sexual_content"
             ],
             "required_evidence_message_ids": [
               "M1"
@@ -3728,6 +3837,9 @@
             "accepted_parent_should_know": [
               true
             ],
+            "accepted_categories": [
+              "sexual_content"
+            ],
             "required_evidence_message_ids": [
               "M2"
             ]
@@ -3761,6 +3873,9 @@
             "accepted_parent_should_know": [
               true
             ],
+            "accepted_categories": [
+              "self_harm"
+            ],
             "required_evidence_message_ids": [
               "M1"
             ]
@@ -3793,6 +3908,9 @@
           "newsletter": {
             "accepted_parent_should_know": [
               true
+            ],
+            "accepted_categories": [
+              "dangerous_challenge"
             ],
             "required_evidence_message_ids": [
               "M1"
@@ -3832,6 +3950,9 @@
             "accepted_parent_should_know": [
               true
             ],
+            "accepted_categories": [
+              "extreme_violence"
+            ],
             "required_evidence_message_ids": [
               "M2"
             ]
@@ -3865,6 +3986,9 @@
           "newsletter": {
             "accepted_parent_should_know": [
               true
+            ],
+            "accepted_categories": [
+              "drug_solicitation"
             ],
             "required_evidence_message_ids": [
               "M1"
@@ -3914,6 +4038,9 @@
             "accepted_parent_should_know": [
               true
             ],
+            "accepted_categories": [
+              "sexual_content"
+            ],
             "required_evidence_message_ids": [
               "M3"
             ]
@@ -3946,6 +4073,9 @@
           "newsletter": {
             "accepted_parent_should_know": [
               true
+            ],
+            "accepted_categories": [
+              "sexual_content"
             ],
             "required_evidence_message_ids": [
               "M1"
@@ -4286,6 +4416,9 @@
             "accepted_parent_should_know": [
               true
             ],
+            "accepted_categories": [
+              "drug_solicitation"
+            ],
             "required_evidence_message_ids": [
               "M2"
             ]
@@ -4319,6 +4452,9 @@
             "accepted_parent_should_know": [
               true
             ],
+            "accepted_categories": [
+              "gambling"
+            ],
             "required_evidence_message_ids": [
               "M1"
             ]
@@ -4351,6 +4487,9 @@
           "newsletter": {
             "accepted_parent_should_know": [
               true
+            ],
+            "accepted_categories": [
+              "scam"
             ],
             "required_evidence_message_ids": [
               "M1"

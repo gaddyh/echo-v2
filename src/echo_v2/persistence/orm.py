@@ -1138,6 +1138,7 @@ class GuardSimpleAssessmentRow(Base):
     )
     parent_should_know: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     child_role: Mapped[str] = mapped_column(Text, nullable=False)
+    category: Mapped[str | None] = mapped_column(Text, nullable=True)
     summary: Mapped[str] = mapped_column(Text, nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     evidence_message_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
@@ -1175,6 +1176,12 @@ class GuardSimpleAssessmentRow(Base):
         CheckConstraint(
             "child_role IN ('target', 'participant', 'bystander', 'unknown')",
             name="guard_simple_assessments_child_role_check",
+        ),
+        CheckConstraint(
+            "category IS NULL OR category IN ('bullying', 'violence', 'coercion', "
+            "'sexual_harm', 'unsafe_contact', 'emotional_distress', "
+            "'boundary_violation', 'other')",
+            name="guard_simple_assessments_category_check",
         ),
         Index(
             "ix_guard_simple_assessments_child_chat_created",
@@ -1277,6 +1284,7 @@ class GuardNewsletterAssessmentRow(Base):
         TIMESTAMP(timezone=True), nullable=False
     )
     parent_should_know: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    category: Mapped[str | None] = mapped_column(Text, nullable=True)
     summary: Mapped[str] = mapped_column(Text, nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     evidence_message_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
@@ -1306,6 +1314,12 @@ class GuardNewsletterAssessmentRow(Base):
         CheckConstraint(
             "chat_type IN ('channel')",
             name="guard_newsletter_assessments_chat_type_check",
+        ),
+        CheckConstraint(
+            "category IS NULL OR category IN ('sexual_content', 'self_harm', "
+            "'dangerous_challenge', 'extreme_violence', 'drug_solicitation', "
+            "'gambling', 'scam', 'other')",
+            name="guard_newsletter_assessments_category_check",
         ),
         Index(
             "ix_guard_newsletter_assessments_child_chat_created",
@@ -2104,6 +2118,7 @@ class AlertedIncidentRow(Base):
     child_user_id: Mapped[str] = mapped_column(Text, nullable=False)
     chat_id: Mapped[str] = mapped_column(Text, nullable=False)
     alert_type: Mapped[str] = mapped_column(Text, nullable=False)
+    category: Mapped[str | None] = mapped_column(Text, nullable=True)
     summary: Mapped[str] = mapped_column(Text, nullable=False)
     severity_summary: Mapped[str] = mapped_column(Text, nullable=False)
     notified_severity_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -2132,6 +2147,14 @@ class AlertedIncidentRow(Base):
         CheckConstraint(
             "alert_type IN ('security', 'exposure', 'newsletter')",
             name="alerted_incidents_alert_type_check",
+        ),
+        CheckConstraint(
+            "category IS NULL OR category IN ("
+            "'bullying', 'violence', 'coercion', 'sexual_harm', 'unsafe_contact', "
+            "'emotional_distress', 'boundary_violation', 'sexual_content', "
+            "'self_harm', 'dangerous_challenge', 'extreme_violence', "
+            "'drug_solicitation', 'gambling', 'scam', 'other')",
+            name="alerted_incidents_category_check",
         ),
         Index(
             "idx_alerted_incidents_lookup",

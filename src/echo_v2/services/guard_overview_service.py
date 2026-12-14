@@ -369,9 +369,12 @@ class GuardOverviewService:
                 "new incidents. Exposure categories are the structured "
                 "category column of positive exposure assessments "
                 "(assessment-level, not incident-level); Security and "
-                "Newsletter have no structured harm-category field "
-                "(binary contracts) and incidents themselves carry no "
-                "category, so no other category-level counts exist."
+                "Newsletter assessments now persist a supplementary "
+                "category column, and incidents carry the creating "
+                "assessment's category, but their category-level counts "
+                "are not aggregated here yet (deliberately deferred to a "
+                "follow-up change after the category EDD), so no other "
+                "category-level counts exist."
             ),
         }
 

@@ -10,7 +10,7 @@ from sqlalchemy import text
 
 from echo_v2.domain.chat import Message
 from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload
-from echo_v2.domain.guard_newsletter import NewsletterAssessment
+from echo_v2.domain.guard_newsletter import NewsletterAssessment, NewsletterCategory
 from echo_v2.persistence.postgres_chat import PostgresMessageRepository
 from echo_v2.persistence.postgres_guard_simple import (
     PostgresGuardSimpleAssessmentRepository,
@@ -299,3 +299,94 @@ async def test_newsletter_media_deferral_is_idempotent(
             )
         ).scalar_one()
     assert count == 1
+
+
+async def test_newsletter_category_round_trip_and_check_constraint(
+    session_factory, clean_db
+) -> None:
+    """The nullable category persists on positive newsletter assessments; the
+    check constraint rejects values outside the newsletter enum."""
+    from dataclasses import replace as _replace
+
+    child = await insert_user(session_factory, "+972546610702")
+    connection_id = await _connection(session_factory, child)
+    await _arm_chat_state(session_factory, child, connection_id)
+    messages = PostgresMessageRepository(session_factory)
+    await messages.save(
+        Message(
+            id=MSG_ID,
+            user_id=child,
+            connection_id=connection_id,
+            chat_id=CHANNEL,
+            provider_message_id="p1",
+            direction=MessageDirection.INBOUND,
+            sender_id=CHANNEL,
+            timestamp=NOW,
+            text="channel post",
+        )
+    )
+    repository = PostgresGuardSimpleAssessmentRepository(session_factory)
+
+    outcome = await repository.commit_newsletter_outcome(
+        child_user_id=child,
+        chat_id=CHANNEL,
+        assessment=_replace(
+            newsletter_assessment(child, connection_id, parent_should_know=True),
+            category=NewsletterCategory.DRUG_SOLICITATION,
+        ),
+        processed_message_ids=[MSG_ID],
+        analyzed_at=NOW,
+    )
+    assert outcome.status == "committed"
+    stored = await repository.get_newsletter(outcome.newsletter_assessment_id or "")
+    assert stored is not None
+    assert stored.category is not None
+    assert stored.category.value == "drug_solicitation"
+
+    negative_outcome = await repository.commit_newsletter_outcome(
+        child_user_id=child,
+        chat_id=CHANNEL,
+        assessment=newsletter_assessment(
+            child,
+            connection_id,
+            parent_should_know=False,
+            input_content_hash="hash-negative",
+        ),
+        processed_message_ids=[],
+        analyzed_at=NOW,
+    )
+    negative = await repository.get_newsletter(
+        negative_outcome.newsletter_assessment_id or ""
+    )
+    assert negative is not None and negative.category is None
+
+    # The check constraint admits only the reviewed Newsletter categories
+    # (the domain enum prevents this in code; the DB is the backstop).
+    from echo_v2.persistence.orm import GuardNewsletterAssessmentRow
+
+    async with session_factory() as session:
+        session.add(
+            GuardNewsletterAssessmentRow(
+                child_user_id=child,
+                connection_id=connection_id,
+                chat_id=CHANNEL,
+                chat_type="channel",
+                chat_name="ערוץ הכדורגל",
+                timezone="Asia/Jerusalem",
+                window_start=NOW.replace(hour=0),
+                window_end=NOW,
+                parent_should_know=True,
+                category="bullying",
+                summary="summary",
+                reason="reason",
+                evidence_message_ids=[MSG_ID],
+                input_message_ids=[MSG_ID],
+                model="test",
+                prompt_version="newsletter-test",
+                analyzer_version="newsletter-test",
+            )
+        )
+        with pytest.raises(
+            Exception, match="guard_newsletter_assessments_category_check"
+        ):
+            await session.commit()

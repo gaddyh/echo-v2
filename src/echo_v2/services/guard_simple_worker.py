@@ -1149,6 +1149,7 @@ def _assessment_output(
         return {
             "parent_should_know": assessment.parent_should_know,
             "child_role": assessment.child_role.value,
+            "category": assessment.category.value if assessment.category else None,
             "summary": assessment.summary,
             "evidence_message_ids": list(assessment.evidence_message_ids),
             "reason": assessment.reason,
@@ -1162,6 +1163,7 @@ def _assessment_output(
             raise TypeError("Newsletter judge requires NewsletterAssessment")
         return {
             "parent_should_know": assessment.parent_should_know,
+            "category": assessment.category.value if assessment.category else None,
             "summary": assessment.summary,
             "evidence_message_ids": list(assessment.evidence_message_ids),
             "reason": assessment.reason,
