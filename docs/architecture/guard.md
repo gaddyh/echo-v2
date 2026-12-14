@@ -463,7 +463,16 @@ corrections; the Ops Center AI Quality tab and the Guard Overview
   judge decisions, models, and the stratum stay hidden until the initial
   label (`true`/`false`/`insufficient_information`) is submitted; the
   revealed payload then shows both model decisions, their explanations
-  and the agreement stratum. Labels and corrections are append-only
+  and the agreement stratum. The OPTIONAL auxiliary labels (Security
+  `category` + `child_role`, Exposure `category`, Newsletter
+  `category`) are offered on the same blind form before the reveal —
+  explicitly human-validated, never inferred from model outputs,
+  following the analyzer contracts (categories label positive decisions
+  only; the child role is Security-only); they ride the label event's
+  `ground_truth` JSONB (an object WITHOUT a `decision` key — the binary
+  decision stays in `human_verdict`, enforced by a DB CHECK) and feed
+  regression candidates only — the quality estimator is strictly binary
+  and never reads them. Labels and corrections are append-only
   `guard_judge_review_events` rows (sample-keyed
   `representative_review` events — they survive evaluation retention),
   with the latest-label projection on the sample row used for
@@ -636,20 +645,31 @@ are regression candidates only.
   Newsletter labels for the same conversation never overwrite each other
   and are never contradictions. Source attribution (`investigation` /
   `representative`) is derived, never persisted separately: identities
-  supported by both sources collapse to one row listing both sources,
-  and cross-source label disagreement is a `conflict` requiring explicit
-  reconciliation (approval fails closed).
+  supported by both sources collapse to one row listing both sources.
+- **Cross-source reconciliation** (`merge_ground_truths`, the one shared
+  definition used by listing, approval and export): the ground truths of
+  one identity are MERGED — decisions must agree; each auxiliary field
+  takes its explicitly assigned value with per-field provenance
+  recording which source contributed it. A MISSING auxiliary label is
+  never a contradiction (representative `true` and investigation
+  `true/bullying` merge into one ENRICHED candidate); two different
+  explicitly-assigned values (or decisions) are a `conflict` requiring
+  explicit reconciliation — approval fails closed. Enrichment after an
+  approval supersedes it (the approval binds to the effective labeling
+  version) and requires re-approval.
 - **Ground truth** (`GuardRegressionCandidatesService`): resolved purely
   from the latest review event — explicit event ground truth (required
   for `both_incorrect`, an authoritative correction otherwise) wins;
   otherwise `analyzer_correct` endorses the analyzer output and
   `judge_correct` endorses the judge's `expected_correction` (including
   the judge-verdict-correct fallback). Endorsed-side auxiliary labels are
-  carried only when they explicitly exist in the persisted output
-  (Exposure `category` on positive decisions, Security `child_role`,
-  Newsletter decision-only). Representative annotations establish binary
-  ground truth only — no category, child role or evidence correctness is
-  inferred from them. Operational nulls never become semantic
+  carried only when they explicitly exist in the persisted output and
+  follow the CURRENT analyzer category contracts (harm `category` on
+  positive decisions for ALL THREE guard types — Security, Exposure and
+  Newsletter; Security `child_role`; out-of-contract values are never
+  labels). Representative annotations establish binary ground truth with
+  OPTIONAL explicitly human-validated auxiliary labels (captured blind,
+  never inferred). Operational nulls never become semantic
   labels — a null analyzer decision or deferral-backed null correction
   yields no scored candidate (reason `operational_null`). Review events
   may carry an explicit `ground_truth` JSONB payload (CHECK-constrained

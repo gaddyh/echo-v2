@@ -15,7 +15,7 @@ parent alerts, consent), Waiting-for-me analysis, morning digests, and
 a waiting-list mini web app. Python 3.13 / FastAPI / PostgreSQL
 (Alembic) / OpenAI-Gemini-Modal providers, deployed on Render.
 Migrations: `src/echo_v2/persistence/alembic/versions/` (head
-`0079_guard_message_processed`; revision IDs ≠ filenames in places).
+`0083_representative_auxiliary`; revision IDs ≠ filenames in places).
 
 ## Source-of-truth hierarchy
 

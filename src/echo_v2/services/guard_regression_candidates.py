@@ -50,7 +50,7 @@ import hashlib
 import json
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -68,11 +68,14 @@ from echo_v2.evals.canonical import (
     load_canonical_gold,
 )
 from echo_v2.evals.feedback_candidates import (
+    InvestigationRejection,
     InvestigationReview,
     ResolvedGroundTruth,
     assemble_investigation_fragments,
     investigation_expectation,
+    merge_ground_truths,
     resolve_investigation_ground_truth,
+    resolve_representative_ground_truth,
 )
 from echo_v2.persistence.orm import GuardRegressionCandidateDecisionRow
 from echo_v2.services.guard_parent_feedback_review_payload import (
@@ -135,6 +138,10 @@ class _Derived:
     snapshot: dict[str, Any]
     source: str = "investigation"
     sample_id: str | None = None
+    # Per-field provenance of the identity-merged auxiliary labels
+    # ({"category": "investigation", ...}) — which feedback source
+    # contributed each explicitly assigned label.
+    label_provenance: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -383,6 +390,7 @@ class GuardRegressionCandidatesService:
             "reviewed_at": target.reviewed_at.isoformat(),
             "source": target.source,
             "sample_id": target.sample_id,
+            "provenance": target.label_provenance,
         }
         # SQLAlchemy's JSONB bind serializes None to JSON null (not SQL
         # NULL), which the case-state CHECK rejects — bind SQL NULL for
@@ -473,9 +481,18 @@ class GuardRegressionCandidatesService:
                    s.reviewer_user_id::text AS reviewer_user_id,
                    s.reviewed_at,
                    j.child_user_id::text AS child_user_id,
-                   j.judge_result, j.serialized_input
+                   j.judge_result, j.serialized_input,
+                   aux.ground_truth AS auxiliary_labels
             FROM guard_review_samples s
             JOIN guard_judge_evaluations j ON j.id = s.evaluation_id
+            LEFT JOIN LATERAL (
+                SELECT e.ground_truth
+                FROM guard_judge_review_events e
+                WHERE e.sample_id = s.id
+                  AND e.event_type = 'representative_review'
+                ORDER BY e.created_at DESC
+                LIMIT 1
+            ) aux ON TRUE
             WHERE s.status = 'reviewed' AND s.human_label IS NOT NULL
             """
             representative_params: dict[str, Any] = {}
@@ -496,14 +513,57 @@ class GuardRegressionCandidatesService:
             derived.extend(
                 self._derive_representative_one(row) for row in representative_rows
             )
-            return derived
+            return self._with_effective_labels(derived)
+
+    @staticmethod
+    def _with_effective_labels(
+        derived: list[_Derived],
+    ) -> list[_Derived]:
+        """Apply the identity-merged effective ground truths.
+
+        Cross-source reconciliation: a MISSING auxiliary label is never a
+        contradiction — every item of one (fingerprint, guard type)
+        identity carries the MERGED effective labels (decision must agree;
+        auxiliary fields take the explicitly assigned value, with field
+        provenance recording which source contributed it). Identities
+        whose labels cannot merge (different decisions or two different
+        explicitly-assigned auxiliary values) keep each item's own labels
+        and are conflicted via ``_identity_conflicts``.
+        """
+        by_identity: dict[tuple[str, str], list[_Derived]] = {}
+        for item in derived:
+            if item.fingerprint and item.ground_truth is not None:
+                by_identity.setdefault((item.fingerprint, item.guard_type), []).append(
+                    item
+                )
+        merged: dict[tuple[str, str], tuple[ResolvedGroundTruth, dict[str, str]]] = {}
+        for key, items in by_identity.items():
+            outcome, provenance = merge_ground_truths(
+                [item.ground_truth for item in items if item.ground_truth is not None]
+            )
+            if not isinstance(outcome, InvestigationRejection):
+                merged[key] = (outcome, provenance or {})
+        effective: list[_Derived] = []
+        for item in derived:
+            key = (item.fingerprint, item.guard_type)
+            entry = merged.get(key) if item.fingerprint else None
+            if entry is None:
+                effective.append(item)
+                continue
+            outcome, provenance = entry
+            effective.append(
+                replace(item, ground_truth=outcome, label_provenance=provenance)
+            )
+        return effective
 
     def _derive_representative_one(self, row: Any) -> _Derived:
         """Derive one candidate from a representative review label.
 
-        Representative annotations establish binary ground truth only —
-        no category, child role or evidence correctness is inferred from
-        them. ``insufficient_information`` labels never become Gold
+        Representative annotations establish binary ground truth, with
+        OPTIONAL explicitly human-validated auxiliary labels (Security
+        ``category`` + ``child_role``, Exposure/Newsletter ``category``)
+        captured blind — never inferred from model outputs.
+        ``insufficient_information`` labels never become Gold
         expectations. The label is never modified by this derivation.
         """
         guard_type = str(row["guard_type"])
@@ -546,14 +606,16 @@ class GuardRegressionCandidatesService:
         ground_truth: ResolvedGroundTruth | None = None
         reason: str | None = None
         fingerprint = snapshot_content_fingerprint(sanitized)
-        if label not in ("true", "false"):
-            reason = "insufficient_information — never a Gold expectation"
+        auxiliary = row["auxiliary_labels"]
+        resolved = resolve_representative_ground_truth(
+            guard_type, label, dict(auxiliary) if auxiliary else None
+        )
+        if isinstance(resolved, InvestigationRejection):
+            reason = resolved.reason
         elif not messages:
             reason = "empty conversation snapshot"
         else:
-            ground_truth = ResolvedGroundTruth(
-                decision=label == "true", source="representative"
-            )
+            ground_truth = resolved
             if guard_type == "exposure" and chat_type != "group":
                 ground_truth = None
                 reason = f"exposure candidate in non-group chat ({chat_type})"
@@ -706,6 +768,7 @@ class GuardRegressionCandidatesService:
                 "category": item.ground_truth.category,
                 "child_role": item.ground_truth.child_role,
                 "source": item.ground_truth.source,
+                "provenance": item.label_provenance or {},
             }
         disposition = (
             dispositions.get((item.fingerprint, item.guard_type))
@@ -848,25 +911,25 @@ class GuardRegressionCandidatesService:
     def _identity_conflicts(derived: list[_Derived]) -> set[tuple[str, str]]:
         """(fingerprint, guard type) identities with conflicting labels.
 
-        Same semantics as the shared pure
-        ``investigation_identity_conflicts`` — one definition so listing,
-        detail, approval and export all fail closed identically.
+        Same semantics as the shared pure ``merge_ground_truths`` — one
+        definition so listing, detail, approval and export all fail closed
+        identically. A conflict is a merge failure: different decisions,
+        or two different explicitly-assigned values for the same
+        auxiliary field. A MISSING auxiliary label is never a
+        contradiction.
         """
-        labels: dict[
-            tuple[str, str], set[tuple[bool | None, str | None, str | None]]
-        ] = {}
+        by_identity: dict[tuple[str, str], list[ResolvedGroundTruth]] = {}
         for item in derived:
             if not item.fingerprint or item.ground_truth is None:
                 continue
             key = (item.fingerprint, item.guard_type)
-            labels.setdefault(key, set()).add(
-                (
-                    item.ground_truth.decision,
-                    item.ground_truth.category,
-                    item.ground_truth.child_role,
-                )
-            )
-        return {key for key, distinct in labels.items() if len(distinct) > 1}
+            by_identity.setdefault(key, []).append(item.ground_truth)
+        conflicts: set[tuple[str, str]] = set()
+        for key, items in by_identity.items():
+            merged, _provenance = merge_ground_truths(items)
+            if isinstance(merged, InvestigationRejection):
+                conflicts.add(key)
+        return conflicts
 
     @staticmethod
     def _find(derived: list[_Derived], evaluation_id: str) -> _Derived | None:
@@ -1005,6 +1068,7 @@ class GuardRegressionCandidatesService:
                 "ground_truth_source": item.ground_truth.source,
                 "source": item.source,
                 "sample_id": item.sample_id,
+                "provenance": item.label_provenance,
             },
         }
 

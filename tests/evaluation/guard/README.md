@@ -10,18 +10,23 @@ analyzer behavior.
 Representative review labels become canonical-schema candidates through
 the SAME approval-gated lifecycle as investigation validations — there
 is no unapproved export path. Every valid representative label
-immediately derives its decision-only regression candidate (visible in
-the Guard Overview "What did we learn from feedback?" section with
+immediately derives its regression candidate (visible in the Guard
+Overview "What did we learn from feedback?" section with
 `representative` source attribution); after approval,
 `scripts/export_guard_feedback_candidates.py --candidates` exports it
 with the shared validation, fingerprint deduplication, conflict
 reporting and manual-merge admission (sourced entirely from PostgreSQL;
-representative approvals are re-verified against the CURRENT
-`guard_review_samples` label, which survives evaluation retention).
-`insufficient_information` labels never become Gold expectations;
-Security and Newsletter candidates are decision-only; Exposure
-candidates must be group chats and Newsletter candidates channel
-chats. See `docs/architecture/guard.md` → Guard feedback loops.
+representative approvals are re-verified against the identity's current
+EFFECTIVE labels — the cross-source merge, since representative labels
+and their auxiliary payloads survive evaluation retention).
+`insufficient_information` labels never become Gold expectations; the
+OPTIONAL auxiliary labels (Security `category` + `child_role`,
+Exposure/Newsletter `category`, captured blind) enrich the candidate —
+a missing auxiliary label is never a contradiction with an
+investigation's labeled value; two different explicitly-assigned values
+are a conflict. Exposure candidates must be group chats and Newsletter
+candidates channel chats. See `docs/architecture/guard.md` → Guard
+feedback loops.
 
 ## Architecture
 
@@ -531,21 +536,25 @@ and every valid representative review label is turned — synchronously,
 deterministically, without LLM calls — into a canonical-schema
 candidate identified by (conversation fingerprint, guard type), with
 source attribution (`investigation` / `representative`; identities
-supported by both sources collapse to one row, cross-source
-disagreement is a conflict that fails closed). Investigation ground
-truth resolves from the latest review event (explicit event ground
-truth wins; otherwise `analyzer_correct` endorses the analyzer output,
-`judge_correct` endorses the judge's `expected_correction`; operational
-nulls never become semantic labels); representative annotations
-establish binary ground truth only. Approvals are recorded in
-`guard_regression_candidate_decisions` (labeling-version bound) and
+supported by both sources collapse to one row). Ground truths of one
+identity are MERGED: decisions must agree and each auxiliary field
+takes its explicitly assigned value with per-field provenance — a
+missing auxiliary label is never a contradiction, while two different
+explicitly-assigned values are a conflict that fails closed.
+Investigation ground truth resolves from the latest review event
+(explicit event ground truth wins; otherwise `analyzer_correct`
+endorses the analyzer output, `judge_correct` endorses the judge's
+`expected_correction`; operational nulls never become semantic
+labels); representative annotations establish binary ground truth
+with optional blind-captured auxiliary labels. Approvals are recorded
+in `guard_regression_candidate_decisions` (labeling-version bound) and
 re-verified at export — superseded or conflicting approvals are
-excluded and reported; approved-then-expired candidates export from the
-stored approval-time snapshot. Same-fingerprint approvals for different
-guard types merge into one multi-expectation case. Investigation
-feedback is selection-biased and never enters representative sampling
-or quality estimation; approving or rejecting a candidate never affects
-the estimator. See
+excluded and reported; approved-then-expired candidates export from
+the stored approval-time snapshot. Same-fingerprint approvals for
+different guard types merge into one multi-expectation case.
+Investigation feedback is selection-biased and never enters
+representative sampling or quality estimation; approving or rejecting
+a candidate never affects the estimator. See
 `docs/architecture/guard.md` → "Guard investigation feedback loop".
 
 ## Privacy

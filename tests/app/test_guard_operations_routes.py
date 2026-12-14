@@ -762,7 +762,23 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
         blind.includes('Analyzer decision')) {
       throw new Error('blind representative review did not render the conversation with label controls only');
     }
-    guardReviewRenderDetail({sample_id: 'sample-2', guard_type: 'exposure', status: 'reviewed', evaluation_created_at: '2026-12-09T00:00:00+00:00', analyzer_decision: 'true', judge_decision: 'false', analyzer_model: 'a', judge_model: 'j', inclusion_probability: 1, sampling_policy_version: 'stratified-v1:ff=1.0', human_label: 'true', reviewed_at: '2026-12-10T01:00:00+00:00', label_history: [{human_label: 'true', reviewer_user_id: 'admin', reviewed_at: '2026-12-10T01:00:00+00:00'}], evaluation_id: 'evaluation-2', serialized_input: '{}'}, $('review-sample-detail-body'), null);
+    // Optional auxiliary labels are offered BEFORE the reveal, scoped to
+    // the guard type's contract (Security: category + child role).
+    if (!blind.includes('Optional auxiliary labels') ||
+        !blind.includes('data-review-aux-category') ||
+        !blind.includes('data-review-aux-child-role') ||
+        !blind.includes('regression candidates only')) {
+      throw new Error('blind review must offer the optional auxiliary labels before the reveal');
+    }
+    if (!blind.includes('<option value="bullying"') || !blind.includes('<option value="target"')) {
+      throw new Error('auxiliary selects must carry the Security category and child-role options');
+    }
+    guardReviewRenderDetail({sample_id: 'sample-1b', guard_type: 'newsletter', status: 'selected', evaluation_created_at: '2026-12-10T00:00:00+00:00', serialized_input: '{}'}, $('review-sample-detail-body'), null);
+    const newsletterBlind = elements.get('review-sample-detail-body').innerHTML;
+    if (newsletterBlind.includes('data-review-aux-child-role') || !newsletterBlind.includes('data-review-aux-category')) {
+      throw new Error('newsletter auxiliary labels are category-only');
+    }
+    guardReviewRenderDetail({sample_id: 'sample-2', guard_type: 'exposure', status: 'reviewed', evaluation_created_at: '2026-12-09T00:00:00+00:00', analyzer_decision: 'true', judge_decision: 'false', analyzer_model: 'a', judge_model: 'j', inclusion_probability: 1, sampling_policy_version: 'stratified-v1:ff=1.0', human_label: 'true', reviewed_at: '2026-12-10T01:00:00+00:00', auxiliary_labels: {category: 'bullying'}, label_history: [{human_label: 'true', reviewer_user_id: 'admin', reviewed_at: '2026-12-10T01:00:00+00:00', auxiliary_labels: {category: 'bullying'}}], evaluation_id: 'evaluation-2', serialized_input: '{}'}, $('review-sample-detail-body'), null);
     const reveal = elements.get('review-sample-detail-body').innerHTML;
     if (!reveal.includes('Representative review · labeled') ||
         !reveal.includes('Analyzer decision') ||
@@ -770,6 +786,9 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
         !reveal.includes('data-open-evaluation="evaluation-2"') ||
         !reveal.includes('PostgreSQL remains authoritative for corrected labels')) {
       throw new Error('revealed representative review did not render decisions, policy, or history');
+    }
+    if (!reveal.includes('Auxiliary labels') || !reveal.includes('category bullying')) {
+      throw new Error('the current auxiliary labels must render after the reveal');
     }
     guardReviewRenderDetail({sample_id: 'sample-3', status: 'expired'}, $('review-sample-detail-body'), null);
     const expired = elements.get('review-sample-detail-body').innerHTML;
@@ -1980,3 +1999,29 @@ async def test_operations_route_forwards_analyzer_filter() -> None:
 
     assert response.status_code == 200
     assert service.calls[0]["analyzer"] == "security"
+
+
+async def test_review_label_passes_auxiliary_labels() -> None:
+    """The blind-label route forwards the optional auxiliary labels to the
+    sampling service (validated there against the analyzer contracts)."""
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    session_id, _ = await tokens.issue(user_id="admin")
+    sampling = FakeReviewSamplingService()
+    service = FakeOperationsService()
+    async with _client(
+        service,
+        tokens,
+        admin_user_ids={"admin"},
+        ops_snapshot=FakeOpsSnapshot(),
+        review_sampling=sampling,
+    ) as client:
+        response = await client.post(
+            "/api/debug/guard/admin/review-samples/11111111-1111-1111-1111-111111111111/label",
+            json={"label": "true", "category": "bullying", "child_role": "target"},
+            cookies={"wls": session_id},
+        )
+
+    assert response.status_code == 200
+    assert sampling.label_calls[-1]["category"] == "bullying"
+    assert sampling.label_calls[-1]["child_role"] == "target"

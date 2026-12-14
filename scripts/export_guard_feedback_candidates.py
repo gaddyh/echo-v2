@@ -68,7 +68,9 @@ from echo_v2.evals.feedback_candidates import (
     dump_proposal,
     fetch_completed_annotations,
     investigation_expectation,
+    merge_ground_truths,
     resolve_investigation_ground_truth,
+    resolve_representative_ground_truth,
     validate_candidates_against_gold,
 )
 from echo_v2.services.guard_parent_feedback_review_payload import (
@@ -178,45 +180,71 @@ def _load_candidate_fragments() -> tuple[list[dict[str, Any]], list[str], list[s
                     conversation_snapshot=snapshot,
                 )
             )
-        # Cross-source identity conflicts: representative binary labels are
-        # ground truths for their (fingerprint, guard type) identity, so a
-        # representative label disagreeing with an investigation validation
-        # fails the identity closed (never silently exported).
-        labels: dict[tuple[str, str], set[tuple[bool, str | None, str | None]]] = {}
+        # Cross-source identity reconciliation: representative binary
+        # labels (with their optional auxiliary payloads) are ground
+        # truths for their (fingerprint, guard type) identity, MERGED
+        # with the investigation ground truths — a missing auxiliary
+        # label is never a contradiction; only merge failures (different
+        # decisions, or two different explicitly-assigned auxiliary
+        # values) fail the identity closed (never silently exported).
+        labels: dict[tuple[str, str], list[ResolvedGroundTruth]] = {}
         for review in all_reviews:
             resolved = resolve_investigation_ground_truth(review)
             if isinstance(resolved, InvestigationRejection):
                 continue
             fingerprint = snapshot_content_fingerprint(review.conversation_snapshot)
-            labels.setdefault((fingerprint, review.guard_type), set()).add(
-                (resolved.decision, resolved.category, resolved.child_role)
-            )
-        representative_labels: dict[str, tuple[str, str, bool]] = {}
+            labels.setdefault((fingerprint, review.guard_type), []).append(resolved)
+        representative_labels: dict[str, ResolvedGroundTruth] = {}
         cur.execute(
             """
-            SELECT s.id::text, s.guard_type, s.human_label, j.serialized_input
+            SELECT s.id::text, s.guard_type, s.human_label, j.serialized_input,
+                   aux.ground_truth
             FROM guard_review_samples s
-            JOIN guard_judge_evaluations j ON j.id = s.evaluation_id
+            LEFT JOIN guard_judge_evaluations j ON j.id = s.evaluation_id
+            LEFT JOIN LATERAL (
+                SELECT e.ground_truth
+                FROM guard_judge_review_events e
+                WHERE e.sample_id = s.id
+                  AND e.event_type = 'representative_review'
+                ORDER BY e.created_at DESC
+                LIMIT 1
+            ) aux ON TRUE
             WHERE s.status = 'reviewed' AND s.human_label IS NOT NULL
             """
         )
-        for sample_id, guard_type, human_label, serialized_input in cur.fetchall():
-            if human_label not in ("true", "false"):
+        for (
+            sample_id,
+            guard_type,
+            human_label,
+            serialized_input,
+            auxiliary,
+        ) in cur.fetchall():
+            resolved = resolve_representative_ground_truth(
+                str(guard_type),
+                str(human_label),
+                dict(auxiliary) if auxiliary else None,
+            )
+            if isinstance(resolved, InvestigationRejection):
+                continue
+            # The label survives evaluation retention (the sample row and
+            # its events persist); identity grouping additionally needs a
+            # loadable conversation snapshot for the fingerprint.
+            if not serialized_input:
+                representative_labels[str(sample_id)] = resolved
                 continue
             try:
                 snapshot = sanitize_conversation_snapshot(_json.loads(serialized_input))
             except (TypeError, ValueError):
+                representative_labels[str(sample_id)] = resolved
                 continue
             fingerprint = snapshot_content_fingerprint(snapshot)
-            labels.setdefault((fingerprint, str(guard_type)), set()).add(
-                (human_label == "true", None, None)
-            )
-            representative_labels[str(sample_id)] = (
-                str(guard_type),
-                fingerprint,
-                human_label == "true",
-            )
-        conflicts = {key for key, distinct in labels.items() if len(distinct) > 1}
+            labels.setdefault((fingerprint, str(guard_type)), []).append(resolved)
+            representative_labels[str(sample_id)] = resolved
+        conflicts: set[tuple[str, str]] = set()
+        for key, items in labels.items():
+            merged, _provenance = merge_ground_truths(items)
+            if isinstance(merged, InvestigationRejection):
+                conflicts.add(key)
 
         cur.execute(_APPROVED_QUERY)
         for fingerprint, guard_type, labeling, candidate_case in cur.fetchall():
@@ -242,38 +270,65 @@ def _load_candidate_fragments() -> tuple[list[dict[str, Any]], list[str], list[s
             if not evaluation_id:
                 excluded.append(f"{case_id}: fragment has no evaluation reference")
                 continue
+            # The approval binds to the identity's EFFECTIVE (merged) labels:
+            # both feedback sources, reconciled with the shared merge
+            # semantics (missing auxiliary labels are not contradictions).
+            identity_items = labels.get((str(fingerprint), str(guard_type)), [])
+            effective, _provenance = (
+                merge_ground_truths(identity_items) if identity_items else (None, None)
+            )
+            if isinstance(effective, InvestigationRejection):
+                # Defensive: conflicted identities were excluded above.
+                continue
             if review_meta.get("source") == "representative":
-                # Representative approvals re-verify against the CURRENT
-                # sample label — which survives evaluation retention.
+                # Representative approvals re-verify against the identity's
+                # effective labels — the sample's own label (which survives
+                # evaluation retention) anchors verification when no
+                # loadable identity labels remain.
                 sample_id = review_meta.get("sample_id")
                 if not sample_id:
                     excluded.append(
                         f"{case_id}: representative fragment has no sample reference"
                     )
                     continue
-                current = representative_labels.get(str(sample_id))
-                if current is None:
+                if effective is None:
                     cur.execute(
-                        "SELECT human_label FROM guard_review_samples WHERE id = %s",
+                        """
+                        SELECT s.human_label, s.guard_type, aux.ground_truth
+                        FROM guard_review_samples s
+                        LEFT JOIN LATERAL (
+                            SELECT e.ground_truth
+                            FROM guard_judge_review_events e
+                            WHERE e.sample_id = s.id
+                              AND e.event_type = 'representative_review'
+                            ORDER BY e.created_at DESC
+                            LIMIT 1
+                        ) aux ON TRUE
+                        WHERE s.id = %s
+                        """,
                         (sample_id,),
                     )
                     row = cur.fetchone()
-                    if row is None or row[0] not in ("true", "false"):
+                    if row is None:
+                        expired_verified.append(case_id)
+                        fragments.append(fragment)
+                        continue
+                    current = resolve_representative_ground_truth(
+                        str(row[1]), str(row[0]), dict(row[2]) if row[2] else None
+                    )
+                    if isinstance(current, InvestigationRejection):
                         excluded.append(
                             f"{case_id}: approval superseded — the current "
                             "representative label no longer yields a candidate"
                         )
                         continue
-                    current = (str(guard_type), str(fingerprint), row[0] == "true")
-                resolved = ResolvedGroundTruth(
-                    decision=current[2], source="representative"
-                )
-                if investigation_expectation(str(guard_type), resolved) != (
+                    effective = current
+                if investigation_expectation(str(guard_type), effective) != (
                     fragment.get("expectation")
                 ):
                     excluded.append(
-                        f"{case_id}: approval superseded — the representative "
-                        "label changed; re-approval required"
+                        f"{case_id}: approval superseded — the effective "
+                        "labels changed; re-approval required"
                     )
                     continue
                 fragments.append(fragment)
@@ -291,52 +346,18 @@ def _load_candidate_fragments() -> tuple[list[dict[str, Any]], list[str], list[s
                 expired_verified.append(case_id)
                 fragments.append(fragment)
                 continue
-            cur.execute(
-                "SELECT human_verdict, ground_truth, reviewer_user_id::text, "
-                "created_at FROM guard_judge_review_events "
-                "WHERE event_type = 'human_review' AND evaluation_id = %s "
-                "ORDER BY created_at DESC LIMIT 1",
-                (evaluation_id,),
-            )
-            event = cur.fetchone()
-            if event is None:
-                excluded.append(
-                    f"{case_id}: evaluation exists but its review events are "
-                    "gone — resolve manually"
-                )
-                continue
-            human_verdict, ground_truth, reviewer_user_id, reviewed_at = event
-            try:
-                snapshot = sanitize_conversation_snapshot(_json.loads(evaluation[3]))
-            except (TypeError, ValueError):
-                excluded.append(
-                    f"{case_id}: evaluation snapshot unparseable — resolve manually"
-                )
-                continue
-            review = InvestigationReview(
-                evaluation_id=str(evaluation_id),
-                guard_type=str(guard_type),
-                verdict=str(human_verdict),
-                reviewer_user_id=str(reviewer_user_id),
-                reviewed_at=reviewed_at.isoformat(),
-                explicit_ground_truth=dict(ground_truth) if ground_truth else None,
-                analyzer_output=dict(evaluation[1] or {}),
-                judge_result=dict(evaluation[2] or {}),
-                conversation_snapshot=snapshot,
-            )
-            resolved = resolve_investigation_ground_truth(review)
-            if isinstance(resolved, InvestigationRejection):
+            if effective is None:
                 excluded.append(
                     f"{case_id}: approval superseded — the latest review no "
-                    f"longer yields a candidate ({resolved.reason})"
+                    "longer yields a candidate"
                 )
                 continue
-            if investigation_expectation(str(guard_type), resolved) != fragment.get(
+            if investigation_expectation(str(guard_type), effective) != fragment.get(
                 "expectation"
             ):
                 excluded.append(
-                    f"{case_id}: approval superseded — the latest review changed "
-                    "the ground truth; re-approval required"
+                    f"{case_id}: approval superseded — the effective labels "
+                    "changed; re-approval required"
                 )
                 continue
             fragments.append(fragment)

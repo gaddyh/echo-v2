@@ -24,14 +24,15 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
 from echo_v2.domain.guard_exposure import ExposureCategory
+from echo_v2.domain.guard_newsletter import NewsletterCategory
 from echo_v2.domain.guard_parent_feedback_review import REVIEW_SCHEMA_VERSION
-from echo_v2.domain.guard_simple import ChildRole
+from echo_v2.domain.guard_simple import ChildRole, SecurityCategory
 from echo_v2.evals.canonical import (
     CANONICAL_SCHEMA_VERSION,
     CanonicalGoldDataset,
@@ -57,9 +58,12 @@ __all__ = [
     "fetch_completed_annotations",
     "investigation_expectation",
     "investigation_identity_conflicts",
+    "merge_ground_truths",
     "resolve_investigation_ground_truth",
+    "resolve_representative_ground_truth",
     "validate_candidates_against_gold",
     "validate_explicit_ground_truth",
+    "validate_representative_auxiliary_labels",
 ]
 
 REVIEW_RUN_NAME = "guard-parent-feedback-review"
@@ -560,9 +564,19 @@ INVESTIGATION_VERDICTS = (
     "insufficient_information",
 )
 _INVESTIGATION_FAMILY = "investigation_feedback"
-_INVESTIGATION_SOURCE = "scripts/export_guard_feedback_candidates.py --investigation"
+_INVESTIGATION_SOURCE = "scripts/export_guard_feedback_candidates.py --candidates"
 _CHILD_ROLES = frozenset(role.value for role in ChildRole)
 _EXPOSURE_CATEGORIES = frozenset(category.value for category in ExposureCategory)
+_SECURITY_CATEGORIES = frozenset(category.value for category in SecurityCategory)
+_NEWSLETTER_CATEGORIES = frozenset(category.value for category in NewsletterCategory)
+# The auxiliary-label contract per guard type: the harm category every
+# analyzer emits on positive decisions (supplementary telemetry, scored
+# independently of the binary decision) and the Security-only child role.
+_GUARD_CATEGORIES: dict[str, frozenset[str]] = {
+    "security": _SECURITY_CATEGORIES,
+    "exposure": _EXPOSURE_CATEGORIES,
+    "newsletter": _NEWSLETTER_CATEGORIES,
+}
 
 
 @dataclass(frozen=True)
@@ -622,31 +636,29 @@ def _explicit_ground_truth(
         )
     category = ground_truth.get("category")
     child_role = ground_truth.get("child_role")
-    if guard_type == "exposure":
-        if category is None:
-            return ResolvedGroundTruth(decision=decision, source="explicit")
-        if decision is not True or category not in _EXPOSURE_CATEGORIES:
+    categories = _GUARD_CATEGORIES.get(guard_type)
+    if categories is None:
+        return InvestigationRejection(f"unknown guard type {guard_type!r}")
+    if category is not None:
+        if decision is not True:
             return InvestigationRejection(
-                f"invalid explicit exposure category {category!r} "
+                f"invalid explicit {guard_type} category {category!r} "
                 "(categories label positive decisions and must follow the contract)"
             )
-        return ResolvedGroundTruth(
-            decision=decision, category=category, source="explicit"
-        )
-    if guard_type == "security":
-        if child_role is None:
-            return ResolvedGroundTruth(decision=decision, source="explicit")
+        if category not in categories:
+            return InvestigationRejection(
+                f"invalid explicit {guard_type} category {category!r}"
+            )
+    if child_role is not None:
+        if guard_type != "security":
+            return InvestigationRejection(
+                f"{guard_type} ground truth carries no child role"
+            )
         if child_role not in _CHILD_ROLES:
             return InvestigationRejection(f"invalid explicit child role {child_role!r}")
-        return ResolvedGroundTruth(
-            decision=decision, child_role=child_role, source="explicit"
-        )
-    # Newsletter: decision-only contract (no category, no child role).
-    if category is not None or child_role is not None:
-        return InvestigationRejection(
-            "newsletter ground truth carries no category or child role"
-        )
-    return ResolvedGroundTruth(decision=decision, source="explicit")
+    return ResolvedGroundTruth(
+        decision=decision, category=category, child_role=child_role, source="explicit"
+    )
 
 
 def _from_analyzer(
@@ -660,15 +672,18 @@ def _from_analyzer(
             "operational null: the analyzer produced no valid binary decision — "
             "handled by the operational telemetry paths, never a Gold label"
         )
+    # The analyzer emits its harm category only on positive decisions; an
+    # out-of-contract value is dropped (never a scored label).
+    raw_category = analyzer_output.get("category")
     category = (
-        analyzer_output.get("category")
-        if guard_type == "exposure" and decision is True
+        raw_category
+        if decision is True and raw_category in _GUARD_CATEGORIES[guard_type]
         else None
     )
     child_role = analyzer_output.get("child_role") if guard_type == "security" else None
     return ResolvedGroundTruth(
         decision=decision,
-        category=category if category in _EXPOSURE_CATEGORIES else None,
+        category=category,
         child_role=child_role if child_role in _CHILD_ROLES else None,
         source="analyzer",
     )
@@ -687,15 +702,16 @@ def _from_judge(
                 "operational null: the judge correction defers the decision — "
                 "never a Gold label"
             )
+        raw_category = correction.get("category")
         category = (
-            correction.get("category")
-            if guard_type == "exposure" and decision is True
+            raw_category
+            if decision is True and raw_category in _GUARD_CATEGORIES[guard_type]
             else None
         )
         child_role = correction.get("child_role") if guard_type == "security" else None
         return ResolvedGroundTruth(
             decision=decision,
-            category=category if category in _EXPOSURE_CATEGORIES else None,
+            category=category,
             child_role=child_role if child_role in _CHILD_ROLES else None,
             source="judge_correction",
         )
@@ -755,19 +771,151 @@ def validate_explicit_ground_truth(
     return None
 
 
+def resolve_representative_ground_truth(
+    guard_type: str,
+    label: str,
+    auxiliary_labels: dict[str, Any] | None,
+) -> ResolvedGroundTruth | InvestigationRejection:
+    """Resolve the effective human ground truth for a representative label.
+
+    The binary decision is the label itself; the OPTIONAL auxiliary labels
+    (Security ``category`` + ``child_role``, Exposure/Newsletter
+    ``category``) are explicitly human-validated supplementary labels —
+    never inferred from model outputs. Categories label positive
+    decisions only; the child role is Security-only. The quality
+    estimator reads the binary label only — auxiliary labels feed
+    regression candidates and future category/role evaluation.
+    """
+    if label not in ("true", "false", "insufficient_information"):
+        return InvestigationRejection(f"unknown representative label {label!r}")
+    if label == "insufficient_information":
+        if auxiliary_labels:
+            return InvestigationRejection(
+                "insufficient_information carries no auxiliary labels"
+            )
+        return InvestigationRejection(
+            "insufficient_information — never a Gold expectation"
+        )
+    auxiliary = auxiliary_labels or {}
+    category = auxiliary.get("category")
+    child_role = auxiliary.get("child_role")
+    categories = _GUARD_CATEGORIES.get(guard_type)
+    if categories is None:
+        return InvestigationRejection(f"unknown guard type {guard_type!r}")
+    if category is not None:
+        if label != "true":
+            return InvestigationRejection(
+                f"invalid {guard_type} category {category!r} "
+                "(categories label positive decisions)"
+            )
+        if category not in categories:
+            return InvestigationRejection(f"invalid {guard_type} category {category!r}")
+    if child_role is not None:
+        if guard_type != "security":
+            return InvestigationRejection(f"{guard_type} labels carry no child role")
+        if child_role not in _CHILD_ROLES:
+            return InvestigationRejection(f"invalid child role {child_role!r}")
+    return ResolvedGroundTruth(
+        decision=label == "true",
+        category=category,
+        child_role=child_role,
+        source="representative",
+    )
+
+
+def validate_representative_auxiliary_labels(
+    guard_type: str,
+    label: str,
+    category: str | None,
+    child_role: str | None,
+) -> str | None:
+    """Validate optional auxiliary labels for the representative API (422).
+
+    Returns a human-readable error, or ``None`` when the labels are valid
+    (including absent — they are optional and must never slow down
+    binary annotation).
+    """
+    auxiliary: dict[str, Any] = {}
+    if category is not None:
+        auxiliary["category"] = category
+    if child_role is not None:
+        auxiliary["child_role"] = child_role
+    if not auxiliary:
+        return None
+    resolved = resolve_representative_ground_truth(guard_type, label, auxiliary)
+    if isinstance(resolved, InvestigationRejection):
+        return resolved.reason
+    return None
+
+
+def merge_ground_truths(
+    resolved: Sequence[ResolvedGroundTruth],
+) -> tuple[ResolvedGroundTruth | InvestigationRejection, dict[str, str] | None]:
+    """Merge the ground truths of one candidate identity across sources.
+
+    Cross-source reconciliation semantics: a MISSING auxiliary label is
+    never a contradiction — ``true`` (representative, decision-only) and
+    ``true/bullying`` (investigation) are compatible and merge into one
+    ENRICHED ground truth. Explicitly assigned values conflict only when
+    they disagree (different decisions, or two different non-null
+    categories / child roles). Returns the merged ground truth and the
+    per-field provenance (which source contributed each auxiliary label),
+    or a rejection naming the conflict.
+    """
+    if not resolved:
+        return InvestigationRejection("no ground truths to merge"), None
+    provenance: dict[str, str] = {}
+    if len(resolved) == 1:
+        # A single label keeps its own source and provenance — merging
+        # never rewrites a source's attribution.
+        only = resolved[0]
+        if only.category is not None:
+            provenance["category"] = only.source or "unknown"
+        if only.child_role is not None:
+            provenance["child_role"] = only.source or "unknown"
+        return only, provenance
+    decisions = {item.decision for item in resolved}
+    if len(decisions) > 1:
+        return InvestigationRejection(
+            "conflicting decisions for one conversation identity — resolve manually"
+        ), None
+    merged = ResolvedGroundTruth(decision=resolved[0].decision, source="merged")
+    for label_field in ("category", "child_role"):
+        contributors = {
+            (getattr(item, label_field), item.source or "unknown")
+            for item in resolved
+            if getattr(item, label_field) is not None
+        }
+        values = {value for value, _ in contributors}
+        if len(values) > 1:
+            return InvestigationRejection(
+                f"conflicting {label_field} labels for one conversation identity "
+                f"({', '.join(sorted(str(value) for value in values))}) — "
+                "resolve manually"
+            ), None
+        if values:
+            value = next(iter(values))
+            merged = replace(merged, **{label_field: value})
+            provenance[label_field] = next(
+                source for item_value, source in contributors if item_value == value
+            )
+    return merged, provenance
+
+
 def investigation_identity_conflicts(
     reviews: list[InvestigationReview],
 ) -> set[tuple[str, str]]:
     """Candidate identities whose human ground truths conflict.
 
     The effective candidate identity is (conversation fingerprint, guard
-    type). When separate evaluations of one identity carry different
-    resolved human ground truths (decision / category / child role), the
-    identity is conflicted: listing, approval and export must all fail
-    closed on it — one shared definition so no path can bypass the
-    others. Rejections (no resolvable ground truth) never conflict.
+    type). Conflict means MERGE failure (see ``merge_ground_truths``):
+    different decisions, or two different explicitly-assigned values for
+    the same auxiliary field — a missing auxiliary label is never a
+    contradiction. Listing, approval and export must all fail closed on a
+    conflicted identity — one shared definition so no path can bypass
+    the others. Rejections (no resolvable ground truth) never conflict.
     """
-    labels: dict[tuple[str, str], set[tuple[bool | None, str | None, str | None]]] = {}
+    labels: dict[tuple[str, str], list[ResolvedGroundTruth]] = {}
     for review in reviews:
         resolved = resolve_investigation_ground_truth(review)
         if isinstance(resolved, InvestigationRejection):
@@ -776,10 +924,13 @@ def investigation_identity_conflicts(
             snapshot_content_fingerprint(review.conversation_snapshot),
             review.guard_type,
         )
-        labels.setdefault(key, set()).add(
-            (resolved.decision, resolved.category, resolved.child_role)
-        )
-    return {key for key, distinct in labels.items() if len(distinct) > 1}
+        labels.setdefault(key, []).append(resolved)
+    conflicts: set[tuple[str, str]] = set()
+    for key, items in labels.items():
+        merged, _provenance = merge_ground_truths(items)
+        if isinstance(merged, InvestigationRejection):
+            conflicts.add(key)
+    return conflicts
 
 
 def investigation_expectation(
@@ -791,6 +942,7 @@ def investigation_expectation(
             "accepted_child_roles": [resolved.child_role]
             if resolved.child_role
             else None,
+            "accepted_categories": [resolved.category] if resolved.category else None,
             "required_evidence_message_ids": [],
             "rationale": None,
         }
@@ -803,6 +955,7 @@ def investigation_expectation(
         }
     return {
         "accepted_parent_should_know": [resolved.decision],
+        "accepted_categories": [resolved.category] if resolved.category else None,
         "required_evidence_message_ids": [],
         "rationale": None,
     }

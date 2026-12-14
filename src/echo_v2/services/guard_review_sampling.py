@@ -44,6 +44,9 @@ from sqlalchemy import CursorResult, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from echo_v2.evals.feedback_candidates import (
+    validate_representative_auxiliary_labels,
+)
 from echo_v2.persistence.orm import (
     GuardJudgeEvaluationRow,
     GuardJudgeReviewEventRow,
@@ -779,16 +782,23 @@ class GuardReviewSamplingService:
         sample_id: str,
         reviewer_user_id: str,
         label: str,
+        category: str | None = None,
+        child_role: str | None = None,
     ) -> dict[str, Any] | None:
         """Append a representative_review event + update the projection.
 
         One transaction: the append-only event preserves the previous
-        label, reviewer, and timestamp (permanent audit trail —
-        sample-keyed events survive evaluation retention); the sample row
-        carries the latest valid label used for estimation.
+        label, reviewer, timestamp and auxiliary-label payload (permanent
+        audit trail — sample-keyed events survive evaluation retention);
+        the sample row carries the latest valid label used for
+        estimation. The OPTIONAL auxiliary labels (Security ``category`` +
+        ``child_role``, Exposure/Newsletter ``category``) are explicitly
+        human-validated supplementary labels collected blind; the binary
+        decision in ``human_verdict`` stays the only estimation input.
         """
         if label not in _LABELS:
             raise ValueError("invalid human label")
+        payload = self._auxiliary_payload(category, child_role)
         now = datetime.now(timezone.utc)
         async with self._session_factory() as session:
             row = (
@@ -801,6 +811,13 @@ class GuardReviewSamplingService:
             if row is None or row.status in ("not_selected", "excluded"):
                 await session.rollback()
                 return None
+            if payload:
+                error = validate_representative_auxiliary_labels(
+                    row.guard_type, label, category, child_role
+                )
+                if error is not None:
+                    await session.rollback()
+                    raise ValueError(error)
             if row.status == "expired":
                 await session.rollback()
                 return {"sample_id": sample_id, "status": "expired"}
@@ -816,15 +833,19 @@ class GuardReviewSamplingService:
                 # a blind re-review is impossible; the label is final.
                 await session.rollback()
                 return {"sample_id": sample_id, "status": "expired"}
-            session.add(
-                GuardJudgeReviewEventRow(
-                    evaluation_id=None,
-                    sample_id=row.id,
-                    reviewer_user_id=reviewer_user_id,
-                    event_type="representative_review",
-                    human_verdict=label,
-                )
+            event = GuardJudgeReviewEventRow(
+                evaluation_id=None,
+                sample_id=row.id,
+                reviewer_user_id=reviewer_user_id,
+                event_type="representative_review",
+                human_verdict=label,
             )
+            if payload is not None:
+                # SQLAlchemy's JSONB bind serializes None to JSON null (not
+                # SQL NULL), which the ground-truth CHECK rejects — only set
+                # the attribute when an auxiliary payload exists.
+                event.ground_truth = payload
+            session.add(event)
             row.human_label = label
             row.reviewer_user_id = reviewer_user_id
             row.reviewed_at = now
@@ -834,13 +855,25 @@ class GuardReviewSamplingService:
             await session.commit()
             return self._revealed_payload(row, evaluation, history)
 
+    @staticmethod
+    def _auxiliary_payload(
+        category: str | None, child_role: str | None
+    ) -> dict[str, Any] | None:
+        """The auxiliary-label event payload (NULL when none supplied)."""
+        payload: dict[str, Any] = {}
+        if category is not None:
+            payload["category"] = category
+        if child_role is not None:
+            payload["child_role"] = child_role
+        return payload or None
+
     async def _label_history(
         self, session: AsyncSession, sample_id: str
     ) -> list[dict[str, Any]]:
         result = await session.execute(
             text(
                 "SELECT human_verdict, reviewer_user_id::text AS reviewer_user_id, "
-                "created_at FROM guard_judge_review_events "
+                "created_at, ground_truth FROM guard_judge_review_events "
                 "WHERE sample_id = CAST(:sample_id AS uuid) "
                 "AND event_type = 'representative_review' "
                 "ORDER BY created_at DESC"
@@ -852,6 +885,7 @@ class GuardReviewSamplingService:
                 "human_label": row["human_verdict"],
                 "reviewer_user_id": row["reviewer_user_id"],
                 "reviewed_at": row["created_at"].isoformat(),
+                "auxiliary_labels": dict(row["ground_truth"] or {}),
             }
             for row in result.mappings().all()
         ]
@@ -893,6 +927,10 @@ class GuardReviewSamplingService:
             ),
             "label_history": history,
             "evaluation_id": str(row.evaluation_id),
+            # Current auxiliary labels (latest event's payload — optional,
+            # blind-collected, decision-independent supplementary labels
+            # for regression candidates; the estimator never reads them).
+            "auxiliary_labels": (history[0]["auxiliary_labels"] if history else {}),
             # Revealed-model explanations (post-label only): the persisted
             # assessment-time outputs — the reviewer judges the conversation
             # blind first, then sees why the models decided as they did.

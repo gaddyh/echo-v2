@@ -1277,3 +1277,241 @@ def test_assembled_cases_strip_production_identifiers() -> None:
     assert not conflicts
     annotation = cases[0].case["annotations"]["investigation_review"]["security"]
     assert set(annotation) == {"verdict", "reviewed_at", "ground_truth_source"}
+
+
+# --- auxiliary-label contracts and cross-source merge semantics ------------
+
+
+def test_explicit_ground_truth_supports_all_analyzer_category_contracts() -> None:
+    from echo_v2.evals.feedback_candidates import _explicit_ground_truth
+
+    security = _explicit_ground_truth(
+        "security",
+        {"decision": True, "category": "bullying", "child_role": "target"},
+    )
+    assert isinstance(security, ResolvedGroundTruth)
+    assert (security.decision, security.category, security.child_role) == (
+        True,
+        "bullying",
+        "target",
+    )
+    exposure = _explicit_ground_truth(
+        "exposure", {"decision": True, "category": "sexual_harm"}
+    )
+    assert isinstance(exposure, ResolvedGroundTruth)
+    assert exposure.category == "sexual_harm"
+    newsletter = _explicit_ground_truth(
+        "newsletter", {"decision": True, "category": "scam"}
+    )
+    assert isinstance(newsletter, ResolvedGroundTruth)
+    assert newsletter.category == "scam"
+    # Out-of-contract values are rejected, never silently dropped.
+    for guard_type, payload in (
+        ("security", {"decision": True, "category": "not_a_category"}),
+        ("exposure", {"decision": True, "category": "scam"}),
+        ("newsletter", {"decision": True, "category": "bullying"}),
+        ("security", {"decision": True, "child_role": "not_a_role"}),
+        ("newsletter", {"decision": True, "child_role": "target"}),
+        ("exposure", {"decision": True, "child_role": "target"}),
+        ("security", {"decision": False, "category": "bullying"}),
+    ):
+        rejected = _explicit_ground_truth(guard_type, payload)
+        assert isinstance(rejected, InvestigationRejection), (guard_type, payload)
+
+
+def test_endorsed_outputs_carry_categories_for_all_guard_types() -> None:
+    analyzer = resolve_investigation_ground_truth(
+        investigation_review(
+            guard_type="security",
+            analyzer_output={
+                "parent_should_know": True,
+                "category": "violence",
+                "child_role": "participant",
+            },
+        )
+    )
+    assert isinstance(analyzer, ResolvedGroundTruth)
+    assert (analyzer.category, analyzer.child_role) == ("violence", "participant")
+    judge = resolve_investigation_ground_truth(
+        investigation_review(
+            guard_type="newsletter",
+            verdict="judge_correct",
+            analyzer_output={"parent_should_know": True, "category": "gambling"},
+            judge_result={
+                "verdict": "incorrect",
+                "expected_correction": {
+                    "decision": True,
+                    "category": "scam",
+                    "evidence_message_ids": [],
+                },
+            },
+        )
+    )
+    assert isinstance(judge, ResolvedGroundTruth)
+    assert judge.category == "scam"
+    assert judge.source == "judge_correction"
+    # Out-of-contract or negative-decision categories never become labels.
+    dropped = resolve_investigation_ground_truth(
+        investigation_review(
+            guard_type="security",
+            analyzer_output={"parent_should_know": True, "category": "scam"},
+        )
+    )
+    assert isinstance(dropped, ResolvedGroundTruth)
+    assert dropped.category is None
+
+
+def test_resolve_representative_ground_truth_auxiliary_contracts() -> None:
+    from echo_v2.evals.feedback_candidates import (
+        resolve_representative_ground_truth,
+        validate_representative_auxiliary_labels,
+    )
+
+    security = resolve_representative_ground_truth(
+        "security", "true", {"category": "coercion", "child_role": "bystander"}
+    )
+    assert isinstance(security, ResolvedGroundTruth)
+    assert (security.decision, security.category, security.child_role) == (
+        True,
+        "coercion",
+        "bystander",
+    )
+    assert security.source == "representative"
+    newsletter = resolve_representative_ground_truth(
+        "newsletter", "true", {"category": "self_harm"}
+    )
+    assert isinstance(newsletter, ResolvedGroundTruth)
+    assert newsletter.category == "self_harm"
+    binary_only = resolve_representative_ground_truth("exposure", "false", None)
+    assert isinstance(binary_only, ResolvedGroundTruth)
+    assert (binary_only.decision, binary_only.category) == (False, None)
+    for guard_type, label, auxiliary in (
+        ("security", "true", {"category": "scam"}),
+        ("exposure", "true", {"category": "gambling"}),
+        ("newsletter", "true", {"category": "bullying"}),
+        ("security", "false", {"category": "bullying"}),
+        ("exposure", "true", {"child_role": "target"}),
+        ("security", "true", {"child_role": "not_a_role"}),
+        ("security", "insufficient_information", {"category": "bullying"}),
+    ):
+        rejected = resolve_representative_ground_truth(guard_type, label, auxiliary)
+        assert isinstance(rejected, InvestigationRejection), (
+            guard_type,
+            label,
+            auxiliary,
+        )
+    # The API validator mirrors the resolver; absent labels are valid.
+    assert (
+        validate_representative_auxiliary_labels("security", "true", None, None) is None
+    )
+    assert (
+        validate_representative_auxiliary_labels(
+            "security", "true", "bullying", "target"
+        )
+        is None
+    )
+    error = validate_representative_auxiliary_labels("exposure", "true", None, "target")
+    assert error is not None and "child role" in error
+
+
+def test_merge_ground_truths_missing_auxiliary_is_not_a_contradiction() -> None:
+    from echo_v2.evals.feedback_candidates import merge_ground_truths
+
+    representative = ResolvedGroundTruth(decision=True, source="representative")
+    investigation = ResolvedGroundTruth(
+        decision=True, category="bullying", child_role="target", source="explicit"
+    )
+    merged, provenance = merge_ground_truths([representative, investigation])
+    assert isinstance(merged, ResolvedGroundTruth)
+    assert (merged.decision, merged.category, merged.child_role) == (
+        True,
+        "bullying",
+        "target",
+    )
+    assert provenance == {"category": "explicit", "child_role": "explicit"}
+    # A single label keeps its own source and provenance.
+    single, single_provenance = merge_ground_truths([investigation])
+    assert single is investigation
+    assert single_provenance == {
+        "category": "explicit",
+        "child_role": "explicit",
+    }
+
+
+def test_merge_ground_truths_rejects_explicit_conflicts() -> None:
+    from echo_v2.evals.feedback_candidates import merge_ground_truths
+
+    decision_conflict, _ = merge_ground_truths(
+        [
+            ResolvedGroundTruth(decision=True, source="representative"),
+            ResolvedGroundTruth(decision=False, source="explicit"),
+        ]
+    )
+    assert isinstance(decision_conflict, InvestigationRejection)
+    assert "conflicting decisions" in decision_conflict.reason
+    category_conflict, _ = merge_ground_truths(
+        [
+            ResolvedGroundTruth(decision=True, category="bullying"),
+            ResolvedGroundTruth(decision=True, category="violence"),
+        ]
+    )
+    assert isinstance(category_conflict, InvestigationRejection)
+    assert "conflicting category" in category_conflict.reason
+    role_conflict, _ = merge_ground_truths(
+        [
+            ResolvedGroundTruth(decision=True, child_role="target"),
+            ResolvedGroundTruth(decision=True, child_role="bystander"),
+        ]
+    )
+    assert isinstance(role_conflict, InvestigationRejection)
+    assert "conflicting child_role" in role_conflict.reason
+
+
+def test_identity_conflicts_use_merge_semantics() -> None:
+    snapshot = {"chat": {"type": "private"}, "messages": snapshot_messages()}
+    compatible = [
+        investigation_review(
+            evaluation_id="eval-a",
+            verdict="both_incorrect",
+            explicit_ground_truth={"decision": True, "category": "bullying"},
+            messages=snapshot["messages"],
+        ),
+    ]
+    # A representative true (decision-only) on the same conversation is a
+    # compatible enrichment, not a conflict — handled via merge_ground_truths
+    # over both sources in the service; here the pure investigation side
+    # stays non-conflicting for the enriched pair.
+    assert investigation_identity_conflicts(compatible) == set()
+    conflicting = [
+        investigation_review(
+            evaluation_id="eval-b",
+            verdict="both_incorrect",
+            explicit_ground_truth={"decision": True, "category": "bullying"},
+            messages=snapshot["messages"],
+        ),
+        investigation_review(
+            evaluation_id="eval-c",
+            verdict="both_incorrect",
+            explicit_ground_truth={"decision": True, "category": "violence"},
+            messages=snapshot["messages"],
+        ),
+    ]
+    conflicts = investigation_identity_conflicts(conflicting)
+    assert len(conflicts) == 1
+
+
+def test_investigation_expectation_carries_categories() -> None:
+    security = investigation_expectation(
+        "security",
+        ResolvedGroundTruth(decision=True, category="coercion", child_role="target"),
+    )
+    assert security["accepted_categories"] == ["coercion"]
+    assert security["accepted_child_roles"] == ["target"]
+    newsletter = investigation_expectation(
+        "newsletter", ResolvedGroundTruth(decision=True, category="scam")
+    )
+    assert newsletter["accepted_categories"] == ["scam"]
+    decision_only = investigation_expectation(
+        "newsletter", ResolvedGroundTruth(decision=False)
+    )
+    assert decision_only["accepted_categories"] is None

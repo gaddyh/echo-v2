@@ -548,3 +548,48 @@ async def test_invalid_guard_type_rejected(session_factory, clean_db):
     service = _estimation_service(session_factory)
     with pytest.raises(ValueError, match="invalid guard type"):
         await service.estimates(guard_type="bogus")
+
+
+async def test_auxiliary_labels_never_touch_the_binary_estimator(
+    session_factory, clean_db
+):
+    """PPI stays strictly binary: a representative label WITH auxiliary
+    labels counts exactly like a binary label, and the estimation payload
+    never carries the auxiliary values."""
+    child_id, connection_id = await _seed_user_and_connection(session_factory)
+    reviewer_id = await _seed_reviewer(session_factory)
+    now = datetime.now(timezone.utc)
+    _evaluation_id, _ = await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        analyzer_decision=True,
+        judge_result=_judge_result("correct"),
+        created_at=now - timedelta(hours=2),
+    )
+    sampling = _sampling_service(session_factory)
+    assert await sampling.sweep() == 1
+    sample_id = (await _frame_rows(session_factory))[0]["sample_id"]
+    revealed = await sampling.record_label(
+        sample_id=sample_id,
+        reviewer_user_id=reviewer_id,
+        label="true",
+        category="bullying",
+        child_role="target",
+    )
+    assert revealed is not None
+    assert revealed["auxiliary_labels"] == {
+        "category": "bullying",
+        "child_role": "target",
+    }
+
+    result = await _estimation_service(session_factory).estimates(period="all")
+    guard = await _security_guard(result)
+    assert guard["estimate"]["blind_labels"] == 1
+    assert guard["estimate"]["blind_binary_labels"] == 1
+    analyzer = guard["estimate"]["analyzer"]
+    assert analyzer["confusion_matrix"]["true_positive"]["value"] == 1.0
+    # The estimation payload is metadata only — no auxiliary labels, no
+    # conversation content.
+    assert "category" not in guard["estimate"]
+    assert "child_role" not in guard["estimate"]

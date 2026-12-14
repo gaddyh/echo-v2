@@ -53,7 +53,10 @@ class GuardGroundTruthRequest(BaseModel):
 
     Required for ``both_incorrect``; for the other verdicts an
     authoritative correction recorded as a new review event (the only
-    correction path — approvals never carry ground truth).
+    correction path — approvals never carry ground truth). The auxiliary
+    labels follow the analyzer contracts: the harm ``category`` (all
+    three guard types, positive decisions only) and the Security-only
+    ``child_role``.
     """
 
     decision: bool
@@ -85,7 +88,18 @@ class GuardRegressionCandidateDecisionRequest(BaseModel):
 
 
 class GuardReviewSampleLabelRequest(BaseModel):
+    """A blind representative review label.
+
+    The binary ``label`` is the only estimation input (PPI stays strictly
+    binary). The OPTIONAL auxiliary labels — Security ``category`` +
+    ``child_role``, Exposure/Newsletter ``category`` — are explicitly
+    human-validated supplementary labels captured before the reveal; they
+    feed regression candidates only, never the quality estimates.
+    """
+
     label: Literal["true", "false", "insufficient_information"]
+    category: str | None = None
+    child_role: str | None = None
 
 
 def _headers() -> dict[str, str]:
@@ -570,6 +584,8 @@ def build_guard_operations_router(
                 sample_id=str(sample_id),
                 reviewer_user_id=reviewer_user_id,
                 label=body.label,
+                category=body.category,
+                child_role=body.child_role,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
