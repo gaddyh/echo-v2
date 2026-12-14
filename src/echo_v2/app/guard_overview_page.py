@@ -13,9 +13,13 @@ components the Operations Center embeds, fed by the same existing API
 endpoints. Incident discovery, the consolidated category table and the
 category drill-down come from the Guard Overview service; notification,
 cost and health metrics are reused from the Operations Center snapshot API.
-One reporting-period selector (24h / 7d / 30d / all-time, default all-time)
-drives every period-dependent metric on the page; current-state metrics
-(connected children, operational health) are labeled separately.
+One reporting-period selector (24h / 7d / 30d / all-time, default last 24
+hours) drives every period-dependent metric on the page; current-state
+metrics (connected children, operational health) are labeled separately.
+The consolidated category table sorts client-side (default: Security count
+descending, tie-breakers Exposure, Newsletter, category name; the
+Security/Exposure/Newsletter/Total column headers toggle the sort) with
+Unclassified pinned right above the Total row.
 """
 
 from echo_v2.app.guard_agreement_components import (
@@ -55,6 +59,9 @@ h3{font-size:.86rem;margin:14px 0 6px}
 .table{width:100%;border-collapse:separate;border-spacing:0;font-size:.84rem}
 .table th,.table td{text-align:left;padding:10px 12px;border-bottom:1px solid #eef1f4;vertical-align:middle;white-space:nowrap}
 .table thead th{background:#fbfcfd;z-index:2;font-size:.7rem;text-transform:uppercase;letter-spacing:.04em;color:#5d6b76;font-weight:600;border-bottom:1px solid #e2e7ee}
+th[data-category-sort]{cursor:pointer;user-select:none}
+th[data-category-sort] .sort-ind{display:inline-block;width:.85em;font-size:.75em;opacity:.55}
+th[data-category-sort] .sort-ind.off{visibility:hidden}
 .table tbody tr:last-child td{border-bottom:none}
 .table tbody tr:hover td{background:#f8fafb}
 td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
@@ -89,7 +96,7 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 <main class="wrap">
 <header class="top"><div><h1>Echo Guard</h1><p class="muted" id="sub">Loading product snapshot…</p></div>
 <div class="controls">
-<select id="judge-period" title="Reporting period applied to all period metrics on this page"><option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option><option value="all" selected>All time</option></select>
+<select id="judge-period" title="Reporting period applied to all period metrics on this page"><option value="24h" selected>Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option><option value="all">All time</option></select>
 <button id="refresh" title="Refresh now">Refresh</button>
 <button id="pause" title="Pause / resume auto-refresh (60s)">Pause auto</button>
 <a class="btn-link" href="/debug/guard/admin" title="Infrastructure diagnostics, workers, costs and errors">Operations Center</a>
@@ -148,11 +155,14 @@ const cell=v=>v===null||v===undefined?'<span class="na">N/A</span>':esc(v);
 const metricValue=v=>v===null||v===undefined?'<span class="na">N/A</span>':(typeof v==='number'?v.toLocaleString():v);
 const dur=v=>v===null||v===undefined?'<span class="na">N/A</span>':ago(new Date(Date.now()-v*1000).toISOString()).replace(' ago','');
 const NUM_HEADERS=new Set(['Security','Exposure','Newsletter','Total','Open','Assessments','Evidence','Notified v']);
-function table(headers,rows){return rows.length?`<div class="table-wrap"><table class="table"><thead><tr>${headers.map(h=>`<th scope="col"${NUM_HEADERS.has(h)?' class="num"':''}>${esc(h)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`:'<p class="empty">No rows.</p>'}
+function table(headers,rows,headerHtml){const th=headerHtml||(h=>`<th scope="col"${NUM_HEADERS.has(h)?' class="num"':''}>${esc(h)}</th>`);return rows.length?`<div class="table-wrap"><table class="table"><thead><tr>${headers.map(th).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`:'<p class="empty">No rows.</p>'}
 function unavailable(name){return `<p class="empty">${esc(name)} is currently unavailable.</p>`}
 const $=id=>document.getElementById(id);
 let state={paused:false,overviewSnapshot:null,opsSnapshot:null};
 const ANALYZERS=[['security','Security'],['exposure','Exposure'],['newsletter','Newsletter']];
+const CATEGORY_SORT_ORDER=['security','exposure','newsletter','total'];
+const CATEGORY_SORTABLE={Security:'security',Exposure:'exposure',Newsletter:'newsletter',Total:'total'};
+let categorySort={column:'security',dir:'desc'};
 const PERIOD_LABELS={'today':'Today (UTC)','24h':'Last 24 hours','7d':'Last 7 days','30d':'Last 30 days','all':'All time'};
 const periodLabel=()=>PERIOD_LABELS[$('judge-period').value]||'';
 const periodSub=()=>{const p=periodLabel();return p==='All time'?'all time · retained data':'in '+p.toLowerCase()};
@@ -170,17 +180,46 @@ function renderHero(overview,ops){
   ];
   $('hero-kpis').innerHTML=kpis.map(k=>`<div class="kpi"><span class="klabel">${esc(k.label)}</span><strong>${metricValue(k.value)}</strong><span class="ksub">${esc(k.sub)}</span></div>`).join('');
 }
+function categorySortValue(row,column){
+  if(column==='total')return row.total||0;
+  const c=(row.cells||{})[column];
+  return c&&c.supported?(c.count||0):-1;
+}
+function sortedCategoryRows(rows){
+  const {column,dir}=categorySort,mul=dir==='desc'?-1:1;
+  const tie=CATEGORY_SORT_ORDER.filter(c=>c!==column);
+  return rows.slice().sort((a,b)=>{
+    const d=(categorySortValue(a,column)-categorySortValue(b,column))*mul;
+    if(d)return d;
+    for(const col of tie){const t=categorySortValue(b,col)-categorySortValue(a,col);if(t)return t}
+    return String(a.label||'').localeCompare(String(b.label||''));
+  });
+}
+function sortableTh(label){
+  const column=CATEGORY_SORTABLE[label];
+  if(!column)return `<th scope="col">${esc(label)}</th>`;
+  const active=categorySort.column===column,desc=categorySort.dir==='desc';
+  return `<th scope="col" class="num" data-category-sort="${column}" title="Sort by ${esc(label)}" aria-sort="${active?(desc?'descending':'ascending'):'none'}">${esc(label)}<span class="sort-ind${active?'':' off'}" aria-hidden="true">${desc?'▾':'▴'}</span></th>`;
+}
+function setCategorySort(column){
+  if(!CATEGORY_SORT_ORDER.includes(column))return;
+  categorySort=categorySort.column===column
+    ?{column,dir:categorySort.dir==='desc'?'asc':'desc'}
+    :{column,dir:'desc'};
+  if(state.overviewSnapshot)renderCategories(state.overviewSnapshot.sections?.categories||{available:false});
+}
 function renderCategories(section){
   if(!section.available){$('category-table').innerHTML=unavailable('incident categories');return}
   const window=$('judge-period').value;
   const rows=section.rows||[],totals=section.totals||{};
-  const body=rows.map(r=>`<tr><td>${esc(r.label)}</td>${ANALYZERS.map(([key])=>{
+  const unclassified=rows.filter(r=>r.key==='unclassified');
+  const body=sortedCategoryRows(rows.filter(r=>r.key!=='unclassified')).concat(unclassified).map(r=>`<tr><td>${esc(r.label)}</td>${ANALYZERS.map(([key])=>{
     const c=(r.cells||{})[key];
     if(!c||!c.supported)return '<td class="num"><span class="na">—</span></td>';
     return `<td class="num">${countLink(c.count||0,{alertType:key,category:c.category,window,title:`List ${categoryLabel(c.category)} incidents (${key})`})}</td>`;
   }).join('')}<td class="num">${countLink(r.total||0,{group:r.key,window,title:`List all ${r.label} incidents`})}</td></tr>`);
   body.push(`<tr><td><b>Total</b></td>${ANALYZERS.map(([key,label])=>`<td class="num">${countLink(totals[key]||0,{alertType:key,window,title:`List all ${label} incidents`})}</td>`).join('')}<td class="num"><b>${countLink(totals.total||0,{window,title:'List all incident records'})}</b></td></tr>`);
-  $('category-table').innerHTML=table(['Incident category','Security','Exposure','Newsletter','Total'],body);
+  $('category-table').innerHTML=table(['Incident category','Security','Exposure','Newsletter','Total'],body,sortableTh);
 }
 function renderDetail(overview){
   const incidents=overview.sections?.incidents||{},assessments=overview.sections?.assessments||{};
@@ -321,6 +360,8 @@ async function loadAll(){
 }
 document.addEventListener('click',e=>{
   if(handleAgreementClick(e))return;
+  const sortHead=e.target.closest('[data-category-sort]');
+  if(sortHead){setCategorySort(sortHead.dataset.categorySort);return}
   const drill=e.target.closest('[data-incident-drill]');
   if(drill){loadIncidents({alert_type:drill.dataset.alertType||null,category:drill.dataset.category||null,category_group:drill.dataset.categoryGroup||null,window:drill.dataset.window,status:drill.dataset.status||null});return}
   const moreIncidents=e.target.closest('#incident-more');

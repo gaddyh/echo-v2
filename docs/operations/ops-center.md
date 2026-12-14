@@ -15,15 +15,24 @@ surfaces. For AI-cost metric semantics, see
 - `GuardOverviewService` (`services/guard_overview_service.py`) is a
   read-only, section-isolated product snapshot (grouped SELECTs, ~15 s
   cache) exposed at `GET /api/debug/guard/admin/overview?period=today|24h|7d|30d|all`
-  (default `all` = retained data) and rendered by
+  (API default when no period is passed: `all` = retained data) and rendered by
   `GET /debug/guard/overview` (same admin `wls` auth as
   the Operations Center). One reporting-period selector on the page
-  (24h / 7d / 30d / all-time, all-time default) drives every
+  (24h / 7d / 30d / all-time, last-24-hours default) drives every
   period-dependent metric; current-state metrics (monitored children,
   operational health) are labeled separately. It answers five product
   questions — what Guard discovered, where its decisions may be wrong,
   how accurate it is, value to parents, efficiency — while
   infrastructure diagnostics stay in the Operations Center.
+- The consolidated category table is sorted client-side on the page:
+  default Security count descending (tie-breakers Exposure count,
+  Newsletter count, then alphabetical category name); clicking the
+  Security/Exposure/Newsletter/Total headers re-sorts and clicking the
+  same header again toggles the direction (subtle arrow + `aria-sort`
+  indicator on the active column). The selected sort survives period
+  changes and refreshes; `Unclassified` stays pinned immediately above
+  the fixed Total row; sorting never changes counts, category mappings,
+  totals or drill-down behavior.
 - Sections (`available`-isolated like the ops snapshot): `incidents`
   (unique incident records — `alerted_incidents` rows, never positive
   assessments — with FIXED windows Today (UTC calendar day) / rolling 7d
