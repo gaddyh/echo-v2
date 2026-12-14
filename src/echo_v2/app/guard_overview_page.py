@@ -155,7 +155,7 @@ const cell=v=>v===null||v===undefined?'<span class="na">N/A</span>':esc(v);
 const metricValue=v=>v===null||v===undefined?'<span class="na">N/A</span>':(typeof v==='number'?v.toLocaleString():v);
 const dur=v=>v===null||v===undefined?'<span class="na">N/A</span>':ago(new Date(Date.now()-v*1000).toISOString()).replace(' ago','');
 const NUM_HEADERS=new Set(['Security','Exposure','Newsletter','Total','Open','Assessments','Evidence','Notified v']);
-function table(headers,rows,headerHtml){const th=headerHtml||(h=>`<th scope="col"${NUM_HEADERS.has(h)?' class="num"':''}>${esc(h)}</th>`);return rows.length?`<div class="table-wrap"><table class="table"><thead><tr>${headers.map(th).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`:'<p class="empty">No rows.</p>'}
+function table(headers,rows,opts){const th=opts?.headerHtml||(h=>`<th scope="col"${NUM_HEADERS.has(h)?' class="num"':''}>${esc(h)}</th>`);return rows.length?`<div class="table-wrap"><table class="table"><thead><tr>${headers.map(th).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`:'<p class="empty">No rows.</p>'}
 function unavailable(name){return `<p class="empty">${esc(name)} is currently unavailable.</p>`}
 const $=id=>document.getElementById(id);
 let state={paused:false,overviewSnapshot:null,opsSnapshot:null};
@@ -219,7 +219,7 @@ function renderCategories(section){
     return `<td class="num">${countLink(c.count||0,{alertType:key,category:c.category,window,title:`List ${categoryLabel(c.category)} incidents (${key})`})}</td>`;
   }).join('')}<td class="num">${countLink(r.total||0,{group:r.key,window,title:`List all ${r.label} incidents`})}</td></tr>`);
   body.push(`<tr><td><b>Total</b></td>${ANALYZERS.map(([key,label])=>`<td class="num">${countLink(totals[key]||0,{alertType:key,window,title:`List all ${label} incidents`})}</td>`).join('')}<td class="num"><b>${countLink(totals.total||0,{window,title:'List all incident records'})}</b></td></tr>`);
-  $('category-table').innerHTML=table(['Incident category','Security','Exposure','Newsletter','Total'],body,sortableTh);
+  $('category-table').innerHTML=table(['Incident category','Security','Exposure','Newsletter','Total'],body,{headerHtml:sortableTh});
 }
 function renderDetail(overview){
   const incidents=overview.sections?.incidents||{},assessments=overview.sections?.assessments||{};
