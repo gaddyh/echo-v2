@@ -17,7 +17,10 @@ from typing import Any
 import pytest
 from sqlalchemy import text
 
-from echo_v2.services.guard_quality_estimation import GuardQualityEstimationService
+from echo_v2.services.guard_quality_estimation import (
+    GUARD_QUALITY_DEFAULT_PERIOD,
+    GuardQualityEstimationService,
+)
 from echo_v2.services.guard_review_sampling import (
     GUARD_BOUNDED_WINDOW_CUTOVER,
     GuardReviewSamplingPolicy,
@@ -511,6 +514,60 @@ async def test_bounded_window_cutover_restricts_estimation_population(
     assert analyzer["confusion_matrix"]["true_negative"]["value"] == 1.0
     assert analyzer["precision"]["value"] is None
     assert analyzer["specificity"]["value"] == 1.0
+
+
+async def test_default_period_includes_label_for_three_day_old_evaluation(
+    session_factory,
+    clean_db,
+):
+    """Regression (2026-12-15 production report): persisted representative
+    annotations were invisible in the default quality view because their
+    evaluations were created three days earlier and the default estimation
+    period behaved like a rolling 24h window. The default period is the
+    representative review queue's population — the whole post-cutover era —
+    so a label submitted today for an evaluation created three days ago must
+    appear immediately (computed on read, no cache) in the default PPI view."""
+    child_id, connection_id = await _seed_user_and_connection(session_factory)
+    reviewer_id = await _seed_reviewer(session_factory)
+    now = datetime.now(timezone.utc)
+    # Three days ago, clamped to just after the bounded-window cutover so
+    # the evaluation is post-cutover (inside the default population) for
+    # every possible run date — always far older than a 24h window.
+    evaluation_created = max(
+        now - timedelta(days=3), GUARD_BOUNDED_WINDOW_CUTOVER + timedelta(hours=1)
+    )
+    await _insert_paired_evaluation(
+        session_factory,
+        child_id=child_id,
+        connection_id=connection_id,
+        analyzer_decision=True,
+        judge_result=_judge_result("correct"),
+        created_at=evaluation_created,
+    )
+    sampling = _sampling_service(session_factory)
+    assert await sampling.sweep() == 1
+    sample_id = (await _frame_rows(session_factory))[0]["sample_id"]
+    revealed = await sampling.record_label(
+        sample_id=sample_id, reviewer_user_id=reviewer_id, label="true"
+    )
+    assert revealed is not None and revealed["status"] == "reviewed"
+
+    # Default period (no explicit period): the estimation population must
+    # match the representative review queue — the post-cutover era.
+    result = await _estimation_service(session_factory).estimates()
+    assert result["period"] == GUARD_QUALITY_DEFAULT_PERIOD
+    assert result["population_since"] == GUARD_BOUNDED_WINDOW_CUTOVER.isoformat()
+    guard = await _security_guard(result)
+    coverage = guard["coverage"]
+    assert coverage["eligible_pairs"] == 1
+    assert coverage["selected"] == 1
+    assert coverage["reviewed"] == 1
+    assert coverage["pending"] == 0
+    analyzer = guard["estimate"]["analyzer"]
+    # The label submitted today feeds the estimator immediately: the only
+    # unit is analyzer=true / judge=true / human=true → TP=1.
+    assert analyzer["confusion_matrix"]["true_positive"]["value"] == 1.0
+    assert analyzer["precision"]["value"] == pytest.approx(1.0)
 
 
 async def test_version_filter_narrows_population(session_factory, clean_db):

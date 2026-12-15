@@ -108,6 +108,7 @@ from echo_v2.services.guard_review_sampling import (
 from echo_v2.services.ops_center_service import period_since
 
 __all__ = [
+    "GUARD_QUALITY_DEFAULT_PERIOD",
     "ComponentQualityEstimate",
     "ConfusionEstimate",
     "Estimate",
@@ -124,6 +125,13 @@ _INSUFFICIENT = 2
 _Z_95 = 1.959963984540054
 # Jeffreys prior weight per category for the variance smoothing only.
 _SMOOTHING = 0.5
+# Default estimation period. "all" reaches back to retained data, which the
+# population clamp restricts to the bounded conversation-window architecture
+# era — so the DEFAULT estimation population is exactly the representative
+# review queue's population (everything created since
+# GUARD_BOUNDED_WINDOW_CUTOVER). Every shorter period (24h/7d/30d) is
+# clamped to the same cutover and can only narrow the window further.
+GUARD_QUALITY_DEFAULT_PERIOD = "all"
 
 
 @dataclass(frozen=True)
@@ -722,7 +730,7 @@ class GuardQualityEstimationService:
     async def estimates(
         self,
         *,
-        period: str = "24h",
+        period: str = GUARD_QUALITY_DEFAULT_PERIOD,
         guard_type: str | None = None,
         analyzer_prompt_version: str | None = None,
         judge_prompt_version: str | None = None,

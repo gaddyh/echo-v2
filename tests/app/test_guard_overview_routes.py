@@ -292,6 +292,38 @@ def test_guard_overview_page_defaults_to_last_24_hours() -> None:
         assert option in selector
 
 
+def test_guard_overview_quality_period_selector_is_independent() -> None:
+    # "How accurate are we?" carries its own estimation-period selector:
+    # it defaults to the bounded-window architecture cutover (the
+    # representative review queue's population) and offers only the rolling
+    # windows, all clamped server-side to that cutover. The dashboard
+    # selector keeps its own default and options untouched.
+    quality = GUARD_OVERVIEW_PAGE.split('id="quality-period-select"', 1)[1].split(
+        "</select>", 1
+    )[0]
+    assert (
+        '<option value="all" selected>Since 50-message architecture cutover' in quality
+    )
+    for option in ('value="24h"', 'value="7d"', 'value="30d"'):
+        assert option in quality
+    assert 'value="today"' not in quality
+    dashboard = GUARD_OVERVIEW_PAGE.split('id="judge-period"', 1)[1].split(
+        "</select>", 1
+    )[0]
+    assert '<option value="24h" selected>Last 24 hours</option>' in dashboard
+    assert 'value="today"' not in dashboard
+    # The estimates fetch reads the section selector, never the dashboard
+    # selector, and the orphaned queue-stats loader is gone.
+    assert (
+        "quality-estimates?period='+$('quality-period-select').value"
+        in GUARD_OVERVIEW_PAGE
+    )
+    assert (
+        "quality-estimates?period='+$('judge-period').value" not in GUARD_OVERVIEW_PAGE
+    )
+    assert "loadReviewStats" not in GUARD_OVERVIEW_PAGE
+
+
 async def test_guard_overview_requires_admin_and_returns_snapshot() -> None:
     sessions = InMemoryWaitingListSessionRepository()
     tokens = WaitingListTokenService(sessions)
@@ -466,6 +498,8 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
         "bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();"
         "loadQualityEstimates(stats)});\n"
         "$('judge-period').onchange=()=>{$('incident-browser').hidden=true;loadAll()};\n"
+        "$('quality-period-select').onchange=()=>{const stats=++statsSeq;"
+        "renderPeriodBadges();loadQualityEstimates(stats)};\n"
         "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"
         "$('candidate-source-filter').onchange=()=>loadRegressionCandidates();\n"
         "$('candidate-status-filter').onchange=()=>loadRegressionCandidates();\n"
@@ -708,6 +742,25 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
     if (!quality.includes('judge_null_correction')) {
       throw new Error('operational exclusions must be reported separately from classification errors');
     }
+    if (!quality.includes('Reviewed samples in estimation period') || !quality.includes('>5<')) {
+      throw new Error('the number of reviewed samples contributing to the selected estimation period must be displayed');
+    }
+    if (!quality.includes('Blind labels feeding the estimates')) {
+      throw new Error('the blind-label contribution must be displayed next to the reviewed count');
+    }
+    // The quality estimation period is independent of the dashboard period:
+    // the badge follows the section selector, the dashboard badges keep the
+    // dashboard selector, and the estimates fetch always uses the section
+    // selector — the default matches the review queue population.
+    document.getElementById('judge-period').value = '24h';
+    document.getElementById('quality-period-select').value = 'all';
+    renderPeriodBadges();
+    if (elements.get('quality-period').textContent !== 'Since 50-message architecture cutover') {
+      throw new Error('the quality badge must show the section estimation period, not the dashboard period');
+    }
+    if (elements.get('discovery-period').textContent !== 'Last 24 hours') {
+      throw new Error('the dashboard badges must keep following the dashboard period');
+    }
     renderValue(
       {sections: {feedback: {available: true, helpful: 2, not_helpful: 1, helpful_share: 0.6667, feedback_eligible_sent: 0, feedback_rated: 0, response_rate: null}, latency: {available: true, p50_s: null, p95_s: null, notified_incidents: 0}}},
       {sections: {notifications: {available: true, summary: {sent: 4, scheduled: 1, failed: 0, skipped: 0}}}}
@@ -800,6 +853,26 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
           judgeRequest.searchParams.get('analyzer_decision') !== 'false' ||
           judgeRequest.searchParams.get('judge_decision') !== 'true') {
         throw new Error('matrix drill-down must preserve the selected filters');
+      }
+      // Quality estimates are fetched with the SECTION estimation period —
+      // the default is the review-queue population (since the architecture
+      // cutover), a dashboard period change never leaks into them, and
+      // changing the section selector re-fetches with the new period.
+      document.getElementById('judge-period').value = '24h';
+      document.getElementById('quality-period-select').value = 'all';
+      let qualityRequest;
+      globalThis.fetch = async url => {
+        qualityRequest = new URL(String(url), 'https://example.com');
+        return {ok: true, json: async () => ({guards: []})};
+      };
+      await loadQualityEstimates(++statsSeq);
+      if (!String(qualityRequest).includes('/api/debug/guard/admin/quality-estimates?period=all')) {
+        throw new Error('quality estimates must default to the review-queue population (since the architecture cutover)');
+      }
+      document.getElementById('quality-period-select').value = '7d';
+      await loadQualityEstimates(++statsSeq);
+      if (qualityRequest.searchParams.get('period') !== '7d') {
+        throw new Error('changing the estimation period must re-fetch the quality estimates for it');
       }
       document.getElementById('judge-period').value = 'all';
       let requests = [];
@@ -924,6 +997,73 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
       }
       if (!elements.get('candidate-summary').innerHTML.includes('>2<')) {
         throw new Error('the newest regression-candidate summary counts must win');
+      }
+      // Review loop: "Review next sample" opens the oldest pending sample;
+      // after a submitted label the page returns to the review entry point
+      // (button clickable again) while the revealed panel stays open, the
+      // estimates refresh for the selected estimation period, and the
+      // in-panel confirmation lands in the post-reveal status node.
+      // Emulate the real DOM: rewriting the review panel's innerHTML
+      // replaces its #review-label-status node, so a reference captured
+      // before the re-render is detached (the auto-created element stubs
+      // otherwise live forever in the elements map).
+      const reviewContainer = document.getElementById('quality-review-detail-body');
+      let reviewHtml = reviewContainer.innerHTML || '';
+      Object.defineProperty(reviewContainer, 'innerHTML', {
+        get() {return reviewHtml;},
+        set(value) {reviewHtml = value; elements.delete('review-label-status');}
+      });
+      let reviewScrolled = false;
+      const reviewButton = document.getElementById('review-next');
+      reviewButton.scrollIntoView = () => {reviewScrolled = true;};
+      document.getElementById('quality-period-select').value = 'all';
+      const reviewFetches = [];
+      globalThis.fetch = async url => {
+        const target = String(url);
+        if (target.includes('quality-estimates')) {
+          reviewFetches.push(target);
+          return {ok: true, json: async () => ({guards: []})};
+        }
+        if (target.includes('regression-candidates')) {
+          return {ok: true, json: async () => ({summary: {}, items: [], next_cursor: null, gold_source: {available: false}, decisions_enabled: true})};
+        }
+        if (target.includes('review-samples?')) {
+          return {ok: true, json: async () => ({items: [{sample_id: 's-1', status: 'selected'}], next_cursor: null, stats: {}})};
+        }
+        if (target.includes('/label')) {
+          return {ok: true, json: async () => ({sample_id: 's-1', status: 'reviewed', guard_type: 'security', human_label: 'true', analyzer_decision: 'true', judge_decision: 'true', agreement_stratum: 'true/true', inclusion_probability: 1, sampling_policy_version: 'stratified-v1', analyzer_model: 'm', judge_model: 'j', analyzer_reason: 'reason', label_history: [], serialized_input: '{"messages":[]}', evaluation_id: 'e-1', candidate: {status: 'awaiting_approval'}})};
+        }
+        if (target.includes('/review-samples/')) {
+          return {ok: true, json: async () => ({sample_id: 's-1', status: 'selected', guard_type: 'security', evaluation_created_at: '2026-12-12T10:00:00Z', serialized_input: '{"messages":[{"id":"m1","sender":"other","text":"hi"}]}'})};
+        }
+        throw new Error('unexpected fetch ' + target);
+      };
+      await reviewNextSample();
+      if (elements.get('quality-review-detail').hidden) {
+        throw new Error('reviewing the next sample must open the detail panel');
+      }
+      if (!reviewContainer.innerHTML.includes('data-review-label')) {
+        throw new Error('the pending sample must render the blind label buttons');
+      }
+      listeners.click({target: {closest: selector => selector === '[data-review-label]' ? {dataset: {reviewSampleId: 's-1', reviewLabel: 'true'}} : null}});
+      for (let flush = 0; flush < 20; flush++) await Promise.resolve();
+      if (!reviewFetches.length || !reviewFetches[reviewFetches.length - 1].includes('period=all')) {
+        throw new Error('a submitted label must immediately refresh the estimates for the selected estimation period');
+      }
+      if (elements.get('review-next-meta').textContent !== 'Label saved.') {
+        throw new Error('after labeling the page must confirm at the review entry point');
+      }
+      if (!reviewScrolled) {
+        throw new Error('after labeling the page must return to the review entry point so the next sample is one click away');
+      }
+      if (elements.get('quality-review-detail').hidden) {
+        throw new Error('the revealed panel must stay open below for inspection and corrections');
+      }
+      if (!reviewContainer.innerHTML.includes('Representative review · labeled')) {
+        throw new Error('the reveal must render the decisions and explanations');
+      }
+      if (!document.getElementById('review-label-status').textContent.includes('Label saved')) {
+        throw new Error('the label confirmation must render in the revealed panel (the reveal replaces the status node)');
       }
     })().catch(error => {console.error(error); process.exitCode = 1});
     """

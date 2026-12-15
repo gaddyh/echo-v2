@@ -29,7 +29,10 @@ from echo_v2.services.guard_overview_service import (
     GUARD_OVERVIEW_PERIODS,
     GuardOverviewService,
 )
-from echo_v2.services.guard_quality_estimation import GuardQualityEstimationService
+from echo_v2.services.guard_quality_estimation import (
+    GUARD_QUALITY_DEFAULT_PERIOD,
+    GuardQualityEstimationService,
+)
 from echo_v2.services.guard_regression_candidates import (
     GuardRegressionCandidatesService,
 )
@@ -621,7 +624,7 @@ def build_guard_operations_router(
     @router.get("/api/debug/guard/admin/quality-estimates")
     async def admin_quality_estimates(
         wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
-        period: str = Query(default=GUARD_OVERVIEW_DEFAULT_PERIOD),
+        period: str = Query(default=GUARD_QUALITY_DEFAULT_PERIOD),
         guard_type: str | None = Query(default=None),
         analyzer_prompt_version: str | None = Query(default=None, max_length=80),
         judge_prompt_version: str | None = Query(default=None, max_length=80),
@@ -632,7 +635,10 @@ def build_guard_operations_router(
         and labels. Population: eligible binary analyzer–judge pairs
         (latest judgment per assessment, then eligibility) created in the
         window — the coverage funnel reports the populations above it and
-        the estimator never claims them.
+        the estimator never claims them. The default period (and every
+        shorter period) is clamped to the bounded conversation-window
+        architecture cutover, so the default estimation population is the
+        representative review queue's population.
         """
         await _require_admin(wls)
         if guard_quality_estimation is None:
