@@ -20,9 +20,15 @@ surfaces. For AI-cost metric semantics, see
   the Operations Center). One reporting-period selector on the page
   (24h / 7d / 30d / all-time, last-24-hours default) drives every
   period-dependent metric; current-state metrics (monitored children,
-  operational health) are labeled separately. It answers five product
-  questions — what Guard discovered, where its decisions may be wrong,
-  how accurate it is, value to parents, efficiency — while
+  operational health) are labeled separately. The one exception is
+  "How accurate are we?": its PPI estimates are population-bound, not
+  news-bound, so that section has its own estimation-period selector
+  (default: since the 50-message bounded-window architecture cutover —
+  the representative review queue's population; 24h / 7d / 30d narrow
+  it, always respecting that cutover) and ignores the dashboard
+  selector. It answers five product questions — what Guard discovered,
+  where its decisions may be wrong, how accurate it is, value to
+  parents, efficiency — while
   infrastructure diagnostics stay in the Operations Center.
 - The consolidated category table is sorted client-side on the page:
   default Security count descending (tie-breakers Exposure count,

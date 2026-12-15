@@ -292,6 +292,38 @@ def test_guard_overview_page_defaults_to_last_24_hours() -> None:
         assert option in selector
 
 
+def test_guard_overview_quality_period_selector_is_independent() -> None:
+    # "How accurate are we?" carries its own estimation-period selector:
+    # it defaults to the bounded-window architecture cutover (the
+    # representative review queue's population) and offers only the rolling
+    # windows, all clamped server-side to that cutover. The dashboard
+    # selector keeps its own default and options untouched.
+    quality = GUARD_OVERVIEW_PAGE.split('id="quality-period-select"', 1)[1].split(
+        "</select>", 1
+    )[0]
+    assert (
+        '<option value="all" selected>Since 50-message architecture cutover' in quality
+    )
+    for option in ('value="24h"', 'value="7d"', 'value="30d"'):
+        assert option in quality
+    assert 'value="today"' not in quality
+    dashboard = GUARD_OVERVIEW_PAGE.split('id="judge-period"', 1)[1].split(
+        "</select>", 1
+    )[0]
+    assert '<option value="24h" selected>Last 24 hours</option>' in dashboard
+    assert 'value="today"' not in dashboard
+    # The estimates fetch reads the section selector, never the dashboard
+    # selector, and the orphaned queue-stats loader is gone.
+    assert (
+        "quality-estimates?period='+$('quality-period-select').value"
+        in GUARD_OVERVIEW_PAGE
+    )
+    assert (
+        "quality-estimates?period='+$('judge-period').value" not in GUARD_OVERVIEW_PAGE
+    )
+    assert "loadReviewStats" not in GUARD_OVERVIEW_PAGE
+
+
 async def test_guard_overview_requires_admin_and_returns_snapshot() -> None:
     sessions = InMemoryWaitingListSessionRepository()
     tokens = WaitingListTokenService(sessions)
@@ -466,6 +498,8 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
         "bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();"
         "loadQualityEstimates(stats)});\n"
         "$('judge-period').onchange=()=>{$('incident-browser').hidden=true;loadAll()};\n"
+        "$('quality-period-select').onchange=()=>{const stats=++statsSeq;"
+        "renderPeriodBadges();loadQualityEstimates(stats)};\n"
         "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"
         "$('candidate-source-filter').onchange=()=>loadRegressionCandidates();\n"
         "$('candidate-status-filter').onchange=()=>loadRegressionCandidates();\n"
@@ -708,6 +742,25 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
     if (!quality.includes('judge_null_correction')) {
       throw new Error('operational exclusions must be reported separately from classification errors');
     }
+    if (!quality.includes('Reviewed samples in estimation period') || !quality.includes('>5<')) {
+      throw new Error('the number of reviewed samples contributing to the selected estimation period must be displayed');
+    }
+    if (!quality.includes('Blind labels feeding the estimates')) {
+      throw new Error('the blind-label contribution must be displayed next to the reviewed count');
+    }
+    // The quality estimation period is independent of the dashboard period:
+    // the badge follows the section selector, the dashboard badges keep the
+    // dashboard selector, and the estimates fetch always uses the section
+    // selector — the default matches the review queue population.
+    document.getElementById('judge-period').value = '24h';
+    document.getElementById('quality-period-select').value = 'all';
+    renderPeriodBadges();
+    if (elements.get('quality-period').textContent !== 'Since 50-message architecture cutover') {
+      throw new Error('the quality badge must show the section estimation period, not the dashboard period');
+    }
+    if (elements.get('discovery-period').textContent !== 'Last 24 hours') {
+      throw new Error('the dashboard badges must keep following the dashboard period');
+    }
     renderValue(
       {sections: {feedback: {available: true, helpful: 2, not_helpful: 1, helpful_share: 0.6667, feedback_eligible_sent: 0, feedback_rated: 0, response_rate: null}, latency: {available: true, p50_s: null, p95_s: null, notified_incidents: 0}}},
       {sections: {notifications: {available: true, summary: {sent: 4, scheduled: 1, failed: 0, skipped: 0}}}}
@@ -800,6 +853,26 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
           judgeRequest.searchParams.get('analyzer_decision') !== 'false' ||
           judgeRequest.searchParams.get('judge_decision') !== 'true') {
         throw new Error('matrix drill-down must preserve the selected filters');
+      }
+      // Quality estimates are fetched with the SECTION estimation period —
+      // the default is the review-queue population (since the architecture
+      // cutover), a dashboard period change never leaks into them, and
+      // changing the section selector re-fetches with the new period.
+      document.getElementById('judge-period').value = '24h';
+      document.getElementById('quality-period-select').value = 'all';
+      let qualityRequest;
+      globalThis.fetch = async url => {
+        qualityRequest = new URL(String(url), 'https://example.com');
+        return {ok: true, json: async () => ({guards: []})};
+      };
+      await loadQualityEstimates(++statsSeq);
+      if (!String(qualityRequest).includes('/api/debug/guard/admin/quality-estimates?period=all')) {
+        throw new Error('quality estimates must default to the review-queue population (since the architecture cutover)');
+      }
+      document.getElementById('quality-period-select').value = '7d';
+      await loadQualityEstimates(++statsSeq);
+      if (qualityRequest.searchParams.get('period') !== '7d') {
+        throw new Error('changing the estimation period must re-fetch the quality estimates for it');
       }
       document.getElementById('judge-period').value = 'all';
       let requests = [];

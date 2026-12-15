@@ -527,7 +527,9 @@ async def test_quality_estimates_route_auth_and_validation() -> None:
     assert bad_period.status_code == 422
     assert bad_guard.status_code == 422
     assert filtered.status_code == 200
-    # The default period is the Guard Overview default (all time).
+    # The default period is the quality-estimation default (all time,
+    # clamped server-side to the bounded-window architecture cutover — the
+    # review queue population).
     assert estimation.calls[0]["period"] == "all"
     assert estimation.calls[-1]["period"] == "7d"
     assert estimation.calls[-1]["guard_type"] == "security"

@@ -489,7 +489,11 @@ corrections; the Ops Center AI Quality tab and the Guard Overview
   candidate. Pending samples whose evaluation was deleted by the judge
   retention sweep expire — a review outcome, not a reversal of
   selection; expired samples stay in selected totals and are never
-  replaced.
+  replaced. Every submitted label immediately refreshes the Guard
+  Overview "How accurate are we?" estimates and review counters for the
+  section's selected estimation period (computation on read — no worker,
+  no cache), so a label for any evaluation inside that period —
+  including the default since-cutover population — is visible at once.
 - Regression candidates: every valid representative label derives its
   decision-only candidate immediately (derive-on-read — the label
   response carries the candidate outcome); approval and export go
@@ -508,7 +512,14 @@ decision quality against human ground truth from the representative
 sample — computed on read (no worker, queue or materialized statistics
 table), exposed at `GET /api/debug/guard/admin/quality-estimates`
 (admin-gated; period + optional analyzer/judge prompt-version filters)
-and rendered in the Guard Overview "How accurate are we?" section.
+and rendered in the Guard Overview "How accurate are we?" section. The
+default estimation period (`GUARD_QUALITY_DEFAULT_PERIOD`, `all`) is
+clamped to the bounded-window architecture cutover, so the default
+estimation population is exactly the representative review queue's
+population; the Guard Overview section carries its own estimation-period
+selector (since-cutover default; 24h / 7d / 30d narrow it, always
+respecting the cutover) that is independent of the dashboard-wide
+reporting period.
 
 - **Formulation**: with categorical predictions (the analyzer and judge
   decisions) observed on the full population, strata formed by the four
@@ -576,7 +587,10 @@ and rendered in the Guard Overview "How accurate are we?" section.
   judgment per assessment, then eligibility) created in the window AND
   after the bounded-window architecture cutover — the same eligible
   population as the review queue and coverage (see the population
-  contract above). The coverage funnel additionally reports all
+  contract above). The default window (no explicit period) is the whole
+  post-cutover era, matching the review queue exactly; every shorter
+  period (24h / 7d / 30d) is clamped to the same cutover and can only
+  narrow the window further. The coverage funnel additionally reports all
   production assessments, judged assessments, selected/reviewed/pending/
   expired counts, insufficient-information labels, prior-exposure
   exclusions, per-stratum selected/reviewed counts, the exclusion-reason

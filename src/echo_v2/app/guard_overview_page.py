@@ -16,10 +16,15 @@ cost and health metrics are reused from the Operations Center snapshot API.
 One reporting-period selector (24h / 7d / 30d / all-time, default last 24
 hours) drives every period-dependent metric on the page; current-state
 metrics (connected children, operational health) are labeled separately.
-The consolidated category table sorts client-side (default: Security count
-descending, tie-breakers Exposure, Newsletter, category name; the
-Security/Exposure/Newsletter/Total column headers toggle the sort) with
-Unclassified pinned right above the Total row.
+The "How accurate are we?" section is the one exception: its estimates are
+population-bound, not news-bound, so it carries its own estimation-period
+selector (default: since the 50-message bounded-window architecture
+cutover — the representative review queue's population; 24h / 7d / 30d
+narrow it, always respecting that cutover) and ignores the dashboard
+selector. The consolidated category table sorts client-side (default:
+Security count descending, tie-breakers Exposure, Newsletter, category
+name; the Security/Exposure/Newsletter/Total column headers toggle the
+sort) with Unclassified pinned right above the Total row.
 """
 
 from echo_v2.app.guard_agreement_components import (
@@ -141,6 +146,8 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 <div class="section-head"><h2>How accurate are we?</h2><span class="tiny" id="quality-period"></span></div>
 <p class="caption">Statistically corrected quality against human ground truth, estimated from the stratified representative review sample (blind labels only). Analyzer–judge agreement in “Where might we be wrong?” is never reported as accuracy.</p>
 <div class="toolbar">
+<label for="quality-period-select" title="Independent of the dashboard period — the estimation population always starts at the 50-message architecture cutover">Estimation period</label>
+<select id="quality-period-select" title="Reporting period for these estimates only — the estimation population always starts at the 50-message bounded-window architecture cutover (2026-12-12)"><option value="all" selected>Since 50-message architecture cutover</option><option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option></select>
 <button type="button" class="btn" id="review-next" title="Open the oldest pending blind review from the FIFO sample queue">Review next sample</button>
 <span class="tiny" id="review-next-meta"></span>
 </div>
@@ -186,6 +193,12 @@ let categorySort={column:'security',dir:'desc'};
 const PERIOD_LABELS={'today':'Today (UTC)','24h':'Last 24 hours','7d':'Last 7 days','30d':'Last 30 days','all':'All time'};
 const periodLabel=()=>PERIOD_LABELS[$('judge-period').value]||'';
 const periodSub=()=>{const p=periodLabel();return p==='All time'?'all time · retained data':'in '+p.toLowerCase()};
+// The quality section's estimation period is independent of the dashboard
+// period: its default is the bounded-window architecture era (the review
+// queue's population), and every shorter option still respects that
+// cutover server-side.
+const QUALITY_PERIOD_LABELS={'all':'Since 50-message architecture cutover','24h':'Last 24 hours','7d':'Last 7 days','30d':'Last 30 days'};
+const qualityPeriodLabel=()=>QUALITY_PERIOD_LABELS[$('quality-period-select').value]||'';
 function countLink(count,{alertType=null,category=null,group=null,window,status=null,title=null}={}){
   const zero=count===0;
   const attrs=[alertType&&`data-alert-type="${esc(alertType)}"`,category&&`data-category="${esc(category)}"`,group&&`data-category-group="${esc(group)}"`,status&&`data-status="${esc(status)}"`].filter(Boolean).join(' ');
@@ -284,7 +297,16 @@ function renderQuality(data){
     <p class="tiny">Direct human-reviewed observations (no correction): ${num(direct.agreement)} agree · ${num(direct.disagreement)} disagree · ${num(direct.insufficient)} insufficient information, over ${num(direct.binary_labels)} binary blind labels. Insufficient-information labels are never counted as false; metrics condition on determinable ground truth.</p></div>`
   };
   const statePill=s=>s==='complete'?'<span class="pill ok">complete</span>':s==='preliminary'?'<span class="pill warning">preliminary</span>':s==='unsupported'?'<span class="pill critical">unsupported</span>':'<span class="pill na">unavailable</span>';
-  $('quality-body').innerHTML=guards.length?guards.map(g=>{
+  // Reviewed samples contributing to the SELECTED estimation period (the
+  // coverage counters below are per guard; these aggregate the section).
+  // Never rendered on a failed load — a missing payload is not zero.
+  const periodCounters=guards.reduce((acc,g)=>{
+    const cov=g.coverage||{},est=g.estimate||{};
+    acc.reviewed+=(cov.reviewed||0);acc.blind+=(est.blind_labels||0);acc.pending+=(cov.pending||0);
+    return acc;
+  },{reviewed:0,blind:0,pending:0});
+  const countersHtml=data?`<div class="counters"><div class="chip">Reviewed samples in estimation period<b>${num(periodCounters.reviewed)}</b></div><div class="chip">Blind labels feeding the estimates<b>${num(periodCounters.blind)}</b></div><div class="chip">Pending review in estimation period<b>${num(periodCounters.pending)}</b></div></div>`:'';
+  $('quality-body').innerHTML=countersHtml+(guards.length?guards.map(g=>{
     const cov=g.coverage||{},est=g.estimate||{};
     const strata=(cov.strata||[]).map(s=>`${s.analyzer_decision}/${s.judge_decision}: ${num(s.census)} (${num(s.reviewed)} reviewed)`).join(' · ')||'—';
     const exclusions=Object.entries(cov.exclusions_by_reason||{}).map(([reason,count])=>`${num(count)} ${esc(reason)}`).join(', ')||'none';
@@ -311,10 +333,13 @@ function renderQuality(data){
     ${componentBlock('Analyzer',est.analyzer||{})}
     ${componentBlock('Judge',est.judge||{})}
     </div>`
-  }).join(''):'<p class="empty">Quality estimates are unavailable.</p>';
+  }).join(''):'<p class="empty">Quality estimates are unavailable.</p>');
 }
 async function loadQualityEstimates(seq){
-  const r=await fetch('/api/debug/guard/admin/quality-estimates?period='+$('judge-period').value);
+  // The estimation period is this section's own selector (default: the
+  // bounded-window architecture era — the review queue's population), never
+  // the dashboard-wide period selector.
+  const r=await fetch('/api/debug/guard/admin/quality-estimates?period='+$('quality-period-select').value);
   if(!r.ok){if(seq===statsSeq)renderQuality(null);return}
   const d=await r.json();
   if(seq!==statsSeq)return;
@@ -386,7 +411,9 @@ function renderPeriodBadges(){
   const label=periodLabel();
   $('discovery-period').textContent=label;
   $('uncertainty-period').textContent=label;
-  $('quality-period').textContent=label;
+  // The quality badge follows the section's own estimation period, not the
+  // dashboard period.
+  $('quality-period').textContent=qualityPeriodLabel();
   $('value-period').textContent=label;
   $('economics-period').textContent=label;
 }
@@ -412,13 +439,6 @@ async function loadOpsSnapshot(seq){
   renderValue(state.overviewSnapshot||{sections:{}},d);
   renderEconomics(d);
   renderHero(state.overviewSnapshot||{sections:{}},d);
-}
-async function loadReviewStats(seq){
-  const r=await fetch('/api/debug/guard/admin/review-samples?limit=1');
-  if(!r.ok){if(seq===statsSeq)renderQuality(null);return}
-  const d=await r.json();
-  if(seq!==statsSeq)return;
-  renderQuality(d.stats||{});
 }
 let candidateFilters=null,candidateCursor=null,candidateItems=[];
 let candidateSeq=0,candidateLoadSeq=0,candidateDecisionsEnabled=true;
@@ -531,6 +551,7 @@ $('pause').onclick=()=>{state.paused=!state.paused;$('pause').textContent=state.
 guardReviewBindClose(()=>{$('quality-review-detail').hidden=true});
 bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();loadQualityEstimates(stats)});
 $('judge-period').onchange=()=>{$('incident-browser').hidden=true;loadAll()};
+$('quality-period-select').onchange=()=>{const stats=++statsSeq;renderPeriodBadges();loadQualityEstimates(stats)};
 $('candidate-guard-filter').onchange=()=>loadRegressionCandidates();
 $('candidate-source-filter').onchange=()=>loadRegressionCandidates();
 $('candidate-status-filter').onchange=()=>loadRegressionCandidates();
