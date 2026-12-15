@@ -361,9 +361,13 @@ async function reviewNextSample(){
   // Immediate recalculation contract: a submitted label derives the
   // regression candidate synchronously (shown in the label status) and
   // refreshes the quality estimates and candidate list (computation on
-  // read — no worker, no cache).
+  // read — no worker, no cache). The page then returns to the review
+  // entry point so the next sample is one click away; the revealed panel
+  // stays open below for inspection and post-reveal corrections.
   guardReviewRenderDetail(await detail.json(),$('quality-review-detail-body'),()=>{
     const stats=++statsSeq;loadQualityEstimates(stats);refreshRegressionCandidates();
+    const meta=$('review-next-meta');if(meta)meta.textContent='Label saved.';
+    $('review-next').scrollIntoView({behavior:'smooth',block:'center'});
   });
 }
 function renderValue(overview,ops){

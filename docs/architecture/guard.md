@@ -493,7 +493,10 @@ corrections; the Ops Center AI Quality tab and the Guard Overview
   Overview "How accurate are we?" estimates and review counters for the
   section's selected estimation period (computation on read — no worker,
   no cache), so a label for any evaluation inside that period —
-  including the default since-cutover population — is visible at once.
+  including the default since-cutover population — is visible at once,
+  and the page returns to the "Review next sample" entry point (the
+  revealed panel stays open below for inspection and post-reveal
+  corrections).
 - Regression candidates: every valid representative label derives its
   decision-only candidate immediately (derive-on-read — the label
   response carries the candidate outcome); approval and export go

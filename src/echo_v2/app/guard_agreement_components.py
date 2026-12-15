@@ -318,7 +318,10 @@ async function guardReviewSubmitLabel(sampleId,label){
   guardReviewRenderDetail(d,guardReviewState.container,guardReviewState.onLabeled);
   if(guardReviewState.onLabeled)guardReviewState.onLabeled();
   const outcome=d.candidate?` Regression candidate: ${d.candidate.status||'derived'}.`:'';
-  if(status)status.textContent='Label saved. Corrections append to the audit trail; the latest label is used for estimation.'+outcome;
+  // The reveal re-render replaced the #review-label-status node — the
+  // pre-render reference is detached, so re-query before confirming.
+  const saved=$('review-label-status');
+  if(saved)saved.textContent='Label saved. Corrections append to the audit trail; the latest label is used for estimation.'+outcome;
 }
 function guardReviewBindClose(onClose){guardReviewState.onClose=onClose}
 function handleGuardReviewClick(e){

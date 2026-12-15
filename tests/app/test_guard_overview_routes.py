@@ -998,6 +998,73 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
       if (!elements.get('candidate-summary').innerHTML.includes('>2<')) {
         throw new Error('the newest regression-candidate summary counts must win');
       }
+      // Review loop: "Review next sample" opens the oldest pending sample;
+      // after a submitted label the page returns to the review entry point
+      // (button clickable again) while the revealed panel stays open, the
+      // estimates refresh for the selected estimation period, and the
+      // in-panel confirmation lands in the post-reveal status node.
+      // Emulate the real DOM: rewriting the review panel's innerHTML
+      // replaces its #review-label-status node, so a reference captured
+      // before the re-render is detached (the auto-created element stubs
+      // otherwise live forever in the elements map).
+      const reviewContainer = document.getElementById('quality-review-detail-body');
+      let reviewHtml = reviewContainer.innerHTML || '';
+      Object.defineProperty(reviewContainer, 'innerHTML', {
+        get() {return reviewHtml;},
+        set(value) {reviewHtml = value; elements.delete('review-label-status');}
+      });
+      let reviewScrolled = false;
+      const reviewButton = document.getElementById('review-next');
+      reviewButton.scrollIntoView = () => {reviewScrolled = true;};
+      document.getElementById('quality-period-select').value = 'all';
+      const reviewFetches = [];
+      globalThis.fetch = async url => {
+        const target = String(url);
+        if (target.includes('quality-estimates')) {
+          reviewFetches.push(target);
+          return {ok: true, json: async () => ({guards: []})};
+        }
+        if (target.includes('regression-candidates')) {
+          return {ok: true, json: async () => ({summary: {}, items: [], next_cursor: null, gold_source: {available: false}, decisions_enabled: true})};
+        }
+        if (target.includes('review-samples?')) {
+          return {ok: true, json: async () => ({items: [{sample_id: 's-1', status: 'selected'}], next_cursor: null, stats: {}})};
+        }
+        if (target.includes('/label')) {
+          return {ok: true, json: async () => ({sample_id: 's-1', status: 'reviewed', guard_type: 'security', human_label: 'true', analyzer_decision: 'true', judge_decision: 'true', agreement_stratum: 'true/true', inclusion_probability: 1, sampling_policy_version: 'stratified-v1', analyzer_model: 'm', judge_model: 'j', analyzer_reason: 'reason', label_history: [], serialized_input: '{"messages":[]}', evaluation_id: 'e-1', candidate: {status: 'awaiting_approval'}})};
+        }
+        if (target.includes('/review-samples/')) {
+          return {ok: true, json: async () => ({sample_id: 's-1', status: 'selected', guard_type: 'security', evaluation_created_at: '2026-12-12T10:00:00Z', serialized_input: '{"messages":[{"id":"m1","sender":"other","text":"hi"}]}'})};
+        }
+        throw new Error('unexpected fetch ' + target);
+      };
+      await reviewNextSample();
+      if (elements.get('quality-review-detail').hidden) {
+        throw new Error('reviewing the next sample must open the detail panel');
+      }
+      if (!reviewContainer.innerHTML.includes('data-review-label')) {
+        throw new Error('the pending sample must render the blind label buttons');
+      }
+      listeners.click({target: {closest: selector => selector === '[data-review-label]' ? {dataset: {reviewSampleId: 's-1', reviewLabel: 'true'}} : null}});
+      for (let flush = 0; flush < 20; flush++) await Promise.resolve();
+      if (!reviewFetches.length || !reviewFetches[reviewFetches.length - 1].includes('period=all')) {
+        throw new Error('a submitted label must immediately refresh the estimates for the selected estimation period');
+      }
+      if (elements.get('review-next-meta').textContent !== 'Label saved.') {
+        throw new Error('after labeling the page must confirm at the review entry point');
+      }
+      if (!reviewScrolled) {
+        throw new Error('after labeling the page must return to the review entry point so the next sample is one click away');
+      }
+      if (elements.get('quality-review-detail').hidden) {
+        throw new Error('the revealed panel must stay open below for inspection and corrections');
+      }
+      if (!reviewContainer.innerHTML.includes('Representative review · labeled')) {
+        throw new Error('the reveal must render the decisions and explanations');
+      }
+      if (!document.getElementById('review-label-status').textContent.includes('Label saved')) {
+        throw new Error('the label confirmation must render in the revealed panel (the reveal replaces the status node)');
+      }
     })().catch(error => {console.error(error); process.exitCode = 1});
     """
 
