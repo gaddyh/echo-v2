@@ -267,6 +267,49 @@ async def test_builder_default_keeps_private_label_for_newsletters() -> None:
     assert built.chat_type == "channel"
 
 
+async def test_synced_channel_name_used_for_newsletter_assessment() -> None:
+    """Newsletter rename regression: WAHA channel messages never carry a
+    message-level name, so the synced name (from get_chat_metadata) is
+    the display name on the assessment and its incidents."""
+    messages = InMemoryMessageRepository()
+    await messages.save(channel_message("m1", BASE))
+    proc = GuardNewsletterProcessor(
+        message_repo=messages,
+        analyzer=FakeAnalyzer(),
+        timezone_resolver=FakeTimezoneResolver(),
+    )
+    prepared = await proc.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id=CHANNEL,
+        child_name="Shay",
+        as_of=BASE + timedelta(minutes=5),
+        chat_name="Synced Channel Name",
+    )
+    assert prepared is not None
+    assert prepared.newsletter_conversation.chat_name == "Synced Channel Name"
+    assert prepared.newsletter_assessment.chat_name == "Synced Channel Name"
+
+
+async def test_newsletter_without_synced_name_falls_back_to_chat_id() -> None:
+    messages = InMemoryMessageRepository()
+    await messages.save(channel_message("m1", BASE))
+    proc = GuardNewsletterProcessor(
+        message_repo=messages,
+        analyzer=FakeAnalyzer(),
+        timezone_resolver=FakeTimezoneResolver(),
+    )
+    prepared = await proc.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id=CHANNEL,
+        child_name="Shay",
+        as_of=BASE + timedelta(minutes=5),
+    )
+    assert prepared is not None
+    assert prepared.newsletter_conversation.chat_name == CHANNEL
+
+
 async def test_integrity_error_when_pending_missing_from_window() -> None:
     # The shared invariant backstop: a selected pending message missing
     # from the immutable analyzer input aborts the batch (stub builder —

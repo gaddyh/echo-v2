@@ -698,3 +698,62 @@ async def test_guard_commit_if_current_db_error_rolls_back(
     assert state is not None
     assert state.last_analyzed_version == 0
     assert state.last_analysis_at is None
+
+
+async def test_set_chat_names_replaces_only_existing_rows(
+    session_factory, clean_db
+) -> None:
+    """Chat-metadata sync: names replace-on-differ on existing rows, never
+    create rows, and leave scheduling columns untouched."""
+    child = await insert_user(session_factory, "+972546610699")
+    now = datetime.now(timezone.utc)
+    states = PostgresGuardChatStateRepository(session_factory)
+    await states.upsert_on_message(
+        child_user_id=child,
+        chat_id="group@g.us",
+        observed_at=now,
+        next_analysis_at=now + timedelta(seconds=120),
+        pending_since=now,
+        chat_name="Old Group Name",
+        is_group=True,
+    )
+    await states.upsert_on_message(
+        child_user_id=child,
+        chat_id="channel@newsletter",
+        observed_at=now,
+        next_analysis_at=now + timedelta(seconds=3600),
+        pending_since=now,
+        is_group=False,
+    )
+
+    updated = await states.set_chat_names(
+        child,
+        {
+            "group@g.us": "Renamed Group",
+            "channel@newsletter": "Channel Name",
+            "never-seen@g.us": "Ghost",
+        },
+    )
+    assert updated == 2  # only existing rows; the ghost never creates one
+
+    renamed = await states.get(child, "group@g.us")
+    assert renamed is not None and renamed.chat_name == "Renamed Group"
+    channel = await states.get(child, "channel@newsletter")
+    assert channel is not None and channel.chat_name == "Channel Name"
+    assert await states.get(child, "never-seen@g.us") is None
+
+    # scheduling columns untouched by the metadata write
+    assert renamed.activity_version == 1
+    assert renamed.next_analysis_at == now + timedelta(seconds=120)
+    assert renamed.pending_since == now
+
+    # users with unnamed group/channel chats are discoverable
+    await states.upsert_on_message(
+        child_user_id=child,
+        chat_id="quiet@newsletter",
+        observed_at=now,
+        next_analysis_at=now,
+        pending_since=now,
+        is_group=False,
+    )
+    assert await states.list_users_with_unnamed_group_chats() == [child]

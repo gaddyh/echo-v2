@@ -53,6 +53,7 @@ class FakeRepo:
         self.rows: dict[str, WahaSessionAssignment] = {}
         self._by_user: dict[str, str] = {}
         self.commands: dict[str, WahaCommand] = {}
+        self.chat_metadata_synced: dict[str, datetime] = {}
         self._lock = asyncio.Lock()
 
     async def allocate_and_enqueue_create(
@@ -293,6 +294,24 @@ class FakeRepo:
             counts[row.worker_id] = counts.get(row.worker_id, 0) + 1
         return counts
 
+    async def list_metadata_sync_candidates(
+        self, stale_before: datetime
+    ) -> list[WahaSessionAssignment]:
+        return [
+            row
+            for row in self.rows.values()
+            if row.status == "connected"
+            and self.chat_metadata_synced.get(row.session_name) is None
+        ]
+
+    async def record_chat_metadata_sync(
+        self, session_name: str, *, synced_at: datetime
+    ) -> bool:
+        if session_name not in self.rows:
+            return False
+        self.chat_metadata_synced[session_name] = synced_at
+        return True
+
 
 def _effect_for(raw_status: str) -> str | None:
     if raw_status == "WORKING":
@@ -326,6 +345,20 @@ class HooksRecorder:
         self.qrs.append((user_id, image_base64))
 
 
+@dataclass
+class NameSinkRecorder:
+    """Records set_chat_names calls (both sink shapes)."""
+
+    applied: list[tuple[str, dict[str, str]]] = field(default_factory=list)
+    fail: bool = False
+
+    async def set_chat_names(self, user_id: str, names: dict[str, str]) -> int:
+        if self.fail:
+            raise RuntimeError("name write failed")
+        self.applied.append((user_id, dict(names)))
+        return len(names)
+
+
 _SETTINGS = WahaSettings(
     onboarding_enabled=True,
     heartbeat_timeout_seconds=90.0,
@@ -336,11 +369,19 @@ _SETTINGS = WahaSettings(
 )
 
 
-def _service(repo: FakeRepo, hooks: HooksRecorder | None = None) -> WahaSessionService:
+def _service(
+    repo: FakeRepo,
+    hooks: HooksRecorder | None = None,
+    *,
+    chat_sink: Any | None = None,
+    guard_sink: Any | None = None,
+) -> WahaSessionService:
     return WahaSessionService(
         sessions=repo,  # type: ignore[arg-type]
         settings=_SETTINGS,
         hooks=hooks,
+        chat_state_repo=chat_sink,
+        guard_chat_state_repo=guard_sink,
     )
 
 
@@ -1123,6 +1164,240 @@ async def test_command_result_malformed_rejected() -> None:
                 "success": True,
             },
         )
+
+
+# --- command_result: chat metadata (get_chat_metadata) ------------------------
+
+
+def _metadata_event(
+    session: str,
+    chats: Any,
+    *,
+    command_id: str | None = None,
+    success: bool = True,
+) -> dict[str, Any]:
+    return {
+        "event_id": str(uuid.uuid4()),
+        "worker_id": WORKER,
+        "session": session,
+        "type": "command_result",
+        "command_id": command_id or str(uuid.uuid4()),
+        "success": success,
+        "chats": chats,
+    }
+
+
+async def _enqueue_metadata_command(repo: FakeRepo, session: str) -> str:
+    assert await repo.enqueue(
+        session, worker_id=WORKER, action=WahaCommandAction.GET_CHAT_METADATA
+    )
+    command = (await repo.active_commands(session))[0]
+    return command.command_id
+
+
+async def test_chat_metadata_applies_names_and_stamps() -> None:
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    chat_sink = NameSinkRecorder()
+    guard_sink = NameSinkRecorder()
+    service = _service(repo, chat_sink=chat_sink, guard_sink=guard_sink)
+    cid = await _enqueue_metadata_command(repo, assignment.session_name)
+    chats = [
+        {"id": "123456789012345@newsletter", "name": "Channel One"},
+        {"id": "111222333444555@g.us", "name": "Group One"},
+    ]
+    assert (
+        await _send(
+            service, _metadata_event(assignment.session_name, chats, command_id=cid)
+        )
+        == "ok"
+    )
+    # both sinks receive the same {chat_id: name} map for the session's user
+    assert chat_sink.applied == [(USER, {c["id"]: c["name"] for c in chats})]
+    assert guard_sink.applied == [(USER, {c["id"]: c["name"] for c in chats})]
+    assert assignment.session_name in repo.chat_metadata_synced
+
+
+async def test_chat_metadata_replaces_stored_names() -> None:
+    """Rename regression: a new non-empty name replaces the stored one."""
+    from echo_v2.domain.guard import GuardDecision
+    from echo_v2.persistence.guard_repositories import (
+        InMemoryGuardChatStateRepository,
+    )
+
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    guard_repo = InMemoryGuardChatStateRepository()
+    now = datetime.now(timezone.utc)
+    await guard_repo.upsert_on_message(
+        child_user_id=USER,
+        chat_id="111222333444555@g.us",
+        observed_at=now,
+        next_analysis_at=now,
+        pending_since=now,
+        chat_name="Old Group Name",
+    )
+    await guard_repo.upsert_on_message(
+        child_user_id=USER,
+        chat_id="999888777666555@g.us",
+        observed_at=now,
+        next_analysis_at=now,
+        pending_since=now,
+        chat_name="Untouched Group",
+    )
+    service = _service(repo, guard_sink=guard_repo)
+    cid = await _enqueue_metadata_command(repo, assignment.session_name)
+    assert (
+        await _send(
+            service,
+            _metadata_event(
+                assignment.session_name,
+                [{"id": "111222333444555@g.us", "name": "New Group Name"}],
+                command_id=cid,
+            ),
+        )
+        == "ok"
+    )
+    renamed = await guard_repo.get(USER, "111222333444555@g.us")
+    assert renamed is not None and renamed.chat_name == "New Group Name"
+    # chats absent from the payload keep their stored name
+    untouched = await guard_repo.get(USER, "999888777666555@g.us")
+    assert untouched is not None and untouched.chat_name == "Untouched Group"
+    # scheduling columns are untouched by the metadata write
+    assert renamed.activity_version == 1
+    assert renamed.next_analysis_at == now
+    assert renamed.last_decision is GuardDecision.NONE
+
+
+async def test_chat_metadata_rejects_malformed_entries() -> None:
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    chat_sink = NameSinkRecorder()
+    service = _service(repo, chat_sink=chat_sink)
+    cid = await _enqueue_metadata_command(repo, assignment.session_name)
+    bad_payloads: list[Any] = [
+        [{"id": "111222333444555@g.us"}],  # missing name
+        [{"id": "111222333444555@g.us", "name": ""}],  # empty name
+        [{"id": "972501234567@c.us", "name": "Private"}],  # private chat id
+        [{"id": "111222333444555@g.us", "name": 42}],  # non-string name
+        ["not-an-object"],
+        "not-a-list",
+    ]
+    for payload in bad_payloads:
+        with pytest.raises(WahaCallbackBadRequestError):
+            await _send(
+                service,
+                _metadata_event(assignment.session_name, payload, command_id=cid),
+            )
+    assert chat_sink.applied == []
+    assert assignment.session_name not in repo.chat_metadata_synced
+
+
+async def test_chat_metadata_failed_command_never_stamps() -> None:
+    """Partial-failure regression: a failed sync leaves the stamp empty."""
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    chat_sink = NameSinkRecorder()
+    service = _service(repo, chat_sink=chat_sink)
+    cid = await _enqueue_metadata_command(repo, assignment.session_name)
+    event = _metadata_event(
+        assignment.session_name,
+        [{"id": "111222333444555@g.us", "name": "Group"}],
+        command_id=cid,
+        success=False,
+    )
+    event["error"] = "channels endpoint failed"
+    assert await _send(service, event) == "ok"
+    assert chat_sink.applied == []
+    assert assignment.session_name not in repo.chat_metadata_synced
+
+
+async def test_chat_metadata_unknown_session_ignored() -> None:
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    chat_sink = NameSinkRecorder()
+    service = _service(repo, chat_sink=chat_sink)
+    cid = await _enqueue_metadata_command(repo, assignment.session_name)
+    assert (
+        await _send(
+            service,
+            _metadata_event("echo-unknown", [], command_id=cid),
+        )
+        == "unknown_session"
+    )
+    assert chat_sink.applied == []
+    assert "echo-unknown" not in repo.chat_metadata_synced
+
+
+async def test_chat_metadata_foreign_session_rejected() -> None:
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    other = replace(assignment, session_name="echo-other", worker_id=OTHER_WORKER)
+    repo.rows["echo-other"] = other
+    chat_sink = NameSinkRecorder()
+    service = _service(repo, chat_sink=chat_sink)
+    cid = await _enqueue_metadata_command(repo, assignment.session_name)
+    with pytest.raises(WahaCallbackForbiddenError):
+        await _send(
+            service,
+            _metadata_event("echo-other", [], command_id=cid),
+            worker_id=WORKER,
+        )
+
+
+async def test_chat_metadata_retry_reapplies_idempotently() -> None:
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    chat_sink = NameSinkRecorder()
+    service = _service(repo, chat_sink=chat_sink)
+    cid = await _enqueue_metadata_command(repo, assignment.session_name)
+    chats = [{"id": "123456789012345@newsletter", "name": "Channel One"}]
+    event = _metadata_event(assignment.session_name, chats, command_id=cid)
+    assert await _send(service, event) == "ok"
+    # agent retries the same event after a 503 (e.g. a DB hiccup between
+    # the two sinks): completion is idempotent and the payload re-applies
+    assert await _send(service, event) == "ok"
+    assert len(chat_sink.applied) == 2
+    assert assignment.session_name in repo.chat_metadata_synced
+
+
+async def test_chat_metadata_without_sinks_stamps_only() -> None:
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    service = _service(repo)
+    cid = await _enqueue_metadata_command(repo, assignment.session_name)
+    assert (
+        await _send(
+            service,
+            _metadata_event(
+                assignment.session_name,
+                [{"id": "111222333444555@g.us", "name": "Group One"}],
+                command_id=cid,
+            ),
+        )
+        == "ok"
+    )
+    assert assignment.session_name in repo.chat_metadata_synced
+
+
+async def test_chat_metadata_sink_failure_raises_for_retry() -> None:
+    """A name-write failure must surface as 503 so the agent re-drives it."""
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    chat_sink = NameSinkRecorder(fail=True)
+    service = _service(repo, chat_sink=chat_sink)
+    cid = await _enqueue_metadata_command(repo, assignment.session_name)
+    with pytest.raises(RuntimeError, match="name write failed"):
+        await _send(
+            service,
+            _metadata_event(
+                assignment.session_name,
+                [{"id": "111222333444555@g.us", "name": "Group One"}],
+                command_id=cid,
+            ),
+        )
+    # nothing was stamped — the sync is retried
+    assert assignment.session_name not in repo.chat_metadata_synced
 
 
 # --- command claiming + reconciliation ----------------------------------------------------

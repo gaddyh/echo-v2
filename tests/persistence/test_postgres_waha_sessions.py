@@ -845,3 +845,96 @@ async def test_identical_replayed_event_persists_identity(
     assert assignment is not None
     assert assignment.account_phone == "972512217037"
     assert assignment.account_identity_at == t1
+
+
+# --- chat metadata sync (migration 0084) ----------------------------------------
+
+
+async def _connected_session(
+    sessions: PostgresWahaSessionRepository,
+    workers: PostgresWahaWorkerRegistry,
+    session_factory: async_sessionmaker[AsyncSession],
+    phone: str,
+) -> tuple[str, str]:
+    user_id, session_name = await _allocated_working_session(
+        sessions, workers, session_factory, phone
+    )
+    await sessions.apply_lifecycle(
+        session_name,
+        raw_status="WORKING",
+        mapped_status="connected",
+        event_at=datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc),
+    )
+    return user_id, session_name
+
+
+async def test_get_chat_metadata_action_enqueues(
+    sessions: PostgresWahaSessionRepository,
+    workers: PostgresWahaWorkerRegistry,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Migration 0084 widens the action CHECK constraint."""
+    _, session_name = await _connected_session(
+        sessions, workers, session_factory, "+972507777771"
+    )
+    assert await sessions.enqueue(
+        session_name, worker_id="waha-1", action=WahaCommandAction.GET_CHAT_METADATA
+    )
+    # the allocation's create_and_start command is still active too —
+    # the metadata command must be present alongside it
+    assert WahaCommandAction.GET_CHAT_METADATA in [
+        c.action for c in await sessions.active_commands(session_name)
+    ]
+
+
+async def test_metadata_sync_candidates_cover_null_stale_and_connected(
+    sessions: PostgresWahaSessionRepository,
+    workers: PostgresWahaWorkerRegistry,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    _, session_name = await _connected_session(
+        sessions, workers, session_factory, "+972507777772"
+    )
+    _, stale_name = await _connected_session(
+        sessions, workers, session_factory, "+972507777773"
+    )
+    _, fresh_name = await _connected_session(
+        sessions, workers, session_factory, "+972507777774"
+    )
+    _, disconnected_name = await _allocated_working_session(
+        sessions, workers, session_factory, "+972507777775"
+    )
+    now = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc)
+    await sessions.record_chat_metadata_sync(
+        stale_name, synced_at=now - timedelta(hours=25)
+    )
+    await sessions.record_chat_metadata_sync(
+        fresh_name, synced_at=now - timedelta(hours=1)
+    )
+
+    candidates = await sessions.list_metadata_sync_candidates(now - timedelta(hours=24))
+    names = {c.session_name for c in candidates}
+    # NULL stamp (never synced) and stale stamp are candidates;
+    # fresh stamp and non-connected sessions are not.
+    assert session_name in names
+    assert stale_name in names
+    assert fresh_name not in names
+    assert disconnected_name not in names
+
+
+async def test_record_chat_metadata_sync_stamps_and_rejects_unknown(
+    sessions: PostgresWahaSessionRepository,
+    workers: PostgresWahaWorkerRegistry,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    _, session_name = await _connected_session(
+        sessions, workers, session_factory, "+972507777776"
+    )
+    stamped_at = datetime(2026, 12, 18, 13, 0, 0, tzinfo=timezone.utc)
+    assert await sessions.record_chat_metadata_sync(session_name, synced_at=stamped_at)
+    assignment = await sessions.get(session_name)
+    assert assignment is not None
+    assert assignment.chat_metadata_synced_at == stamped_at
+    assert not await sessions.record_chat_metadata_sync(
+        "echo-nope", synced_at=stamped_at
+    )

@@ -356,6 +356,7 @@ class GuardSimpleAnalysisWorker:
                 child_name=child_name,
                 include_exposure=self._exposure is not None and chat.is_group,
                 target_version=chat.activity_version,
+                chat_name=chat.chat_name,
             )
             if prepared is None:
                 drained = await self._commit.drain_if_no_pending(
@@ -588,6 +589,7 @@ class GuardSimpleAnalysisWorker:
                 chat_id=chat.chat_id,
                 child_name=child_name,
                 target_version=chat.activity_version,
+                chat_name=chat.chat_name,
             )
             if prepared is None:
                 drained = await self._commit.drain_if_no_pending(

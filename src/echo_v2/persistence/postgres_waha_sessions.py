@@ -53,13 +53,17 @@ _ALLOCATION_LOCK_KEY = 8300065
 _COLUMNS = (
     "session_name, user_id, worker_id, status, raw_status, last_status_at, "
     "event_seq, pending_effect, pending_effect_at, last_qr_hash, "
-    "last_qr_image, qr_updated_at, account_phone, account_identity_at"
+    "last_qr_image, qr_updated_at, account_phone, account_identity_at, "
+    "chat_metadata_synced_at"
 )
 
 _SELECT_BY_SESSION = (
     f"SELECT {_COLUMNS} FROM waha_sessions WHERE session_name = :session_name"
 )
 _SELECT_BY_USER = f"SELECT {_COLUMNS} FROM waha_sessions WHERE user_id = :user_id"
+_SELECT_BY_STATUS_AND_SYNC = (
+    f"SELECT {_COLUMNS} FROM waha_sessions WHERE status = 'connected'"
+)
 
 _COMMAND_COLUMNS = (
     "command_id, worker_id, session_name, action, status, attempts, "
@@ -83,6 +87,7 @@ def _row_to_assignment(row: Any) -> WahaSessionAssignment:
         qr_updated_at=row["qr_updated_at"],
         account_phone=row["account_phone"],
         account_identity_at=row["account_identity_at"],
+        chat_metadata_synced_at=row["chat_metadata_synced_at"],
     )
 
 
@@ -741,3 +746,50 @@ class PostgresWahaSessionRepository:
                 .all()
             )
             return {row["worker_id"]: row["assigned"] for row in rows}
+
+    # --- chat metadata sync -------------------------------------------------------
+
+    async def list_metadata_sync_candidates(
+        self, stale_before: datetime
+    ) -> list[WahaSessionAssignment]:
+        """Connected sessions never synced or due for the periodic refresh."""
+        async with self._session_factory() as session:
+            rows = (
+                (
+                    await session.execute(
+                        text(
+                            f"{_SELECT_BY_STATUS_AND_SYNC}"
+                            " AND (chat_metadata_synced_at IS NULL"
+                            "      OR chat_metadata_synced_at < :stale_before)"
+                        ),
+                        {"stale_before": stale_before},
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            return [_row_to_assignment(row) for row in rows]
+
+    async def record_chat_metadata_sync(
+        self, session_name: str, *, synced_at: datetime
+    ) -> bool:
+        """Stamp the last successful complete chat-metadata sync."""
+        async with self._session_factory() as session:
+            result = cast(
+                CursorResult[Any],
+                await session.execute(
+                    text(
+                        "UPDATE waha_sessions SET"
+                        " chat_metadata_synced_at = :synced_at,"
+                        " updated_at = :now"
+                        " WHERE session_name = :session_name"
+                    ),
+                    {
+                        "synced_at": synced_at,
+                        "now": datetime.now(timezone.utc),
+                        "session_name": session_name,
+                    },
+                ),
+            )
+            await session.commit()
+            return bool(result.rowcount)

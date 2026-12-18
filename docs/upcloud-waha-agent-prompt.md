@@ -96,6 +96,9 @@ command that is not yours (do not retry); 400 means malformed.
   `"qr": {"mimetype": "image/png", "data": "<base64>"}` (plus
   `"status": "SCAN_QR_CODE"`).
 - For `get_status`, include the observed raw status: `"status": "WORKING"`.
+- For `get_chat_metadata`, include the resolved names (non-empty only, no
+  truncation): `"chats": [{"id": "123@newsletter", "name": "Channel"}]` —
+  sent only when both list endpoints succeeded.
 - `error` is a short string (`<= 500` chars) when `success` is false.
 - `timestamp` (epoch seconds, float) must reflect when the observation
   happened; it orders events, so make sure a result's timestamp postdates
@@ -156,6 +159,18 @@ may differ (e.g. the QR endpoint is documented as both GET and POST).
 - **get_qr**: `GET /api/{session}/auth/qr` with `Accept: application/json`
   → `{"mimetype": "image/png", "data": "<base64>"}`. Forward the image.
 - **get_status**: `GET /api/sessions/{session}` → `{"status": "..."}`.
+- **get_chat_metadata**: `GET /api/{session}/channels` **and**
+  `GET /api/{session}/groups?exclude=participants` — both verified live on
+  WAHA 2026.10.1 GOWS: the channels list answers lowercase
+  `{id: "<digits>@newsletter", name, role, ...}` (names present for
+  SUBSCRIBER/OWNER channels; GUEST-role channels that never synced
+  metadata answer an empty `name` — omit them), the groups list answers
+  Go-style `{JID: "<digits>@g.us", Name, ...}` (the lowercase forms do not
+  exist on this build). Neither list paginates; unknown sessions 404.
+  Both endpoints must succeed or the command fails (Echo never stamps a
+  partial sync). The result carries every non-empty name with no
+  truncation:
+  `"chats": [{"id": "123@newsletter", "name": "Channel"}, ...]`.
 
 ## Local WAHA lifecycle callbacks
 

@@ -126,6 +126,7 @@ class GuardSimpleProcessor:
         include_exposure: bool,
         as_of: datetime | None = None,
         target_version: int | None = None,
+        chat_name: str | None = None,
     ) -> GuardSimplePreparedAnalysis | None:
         assessment, exposure, conversation = await self._process_internal(
             child_user_id=child_user_id,
@@ -135,6 +136,7 @@ class GuardSimpleProcessor:
             as_of=as_of,
             include_exposure=include_exposure,
             target_version=target_version,
+            chat_name=chat_name,
         )
         if assessment is None or conversation is None:
             return None
@@ -155,6 +157,7 @@ class GuardSimpleProcessor:
         as_of: datetime | None,
         include_exposure: bool,
         target_version: int | None = None,
+        chat_name: str | None = None,
     ) -> tuple[
         SafetyAssessment | None, ExposureAssessment | None, SimpleConversation | None
     ]:
@@ -179,6 +182,7 @@ class GuardSimpleProcessor:
             chat_id=chat_id,
             timezone_name=timezone_name,
             as_of=observed_at,
+            chat_name=chat_name,
         )
         if not conversation.pending_message_ids:
             _logger.info(

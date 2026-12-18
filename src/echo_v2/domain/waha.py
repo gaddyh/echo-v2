@@ -275,6 +275,7 @@ class WahaSessionAssignment:
     qr_updated_at: datetime | None = None
     account_phone: str | None = None
     account_identity_at: datetime | None = None
+    chat_metadata_synced_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -339,6 +340,7 @@ class WahaCommandAction:
     START = "start"
     GET_QR = "get_qr"
     GET_STATUS = "get_status"
+    GET_CHAT_METADATA = "get_chat_metadata"
 
 
 class WahaCommandStatus:

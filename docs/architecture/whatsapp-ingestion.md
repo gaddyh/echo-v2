@@ -212,3 +212,49 @@ credentials.
   explicitly re-requests while the event path delivers; orphaned sessions
   from permanently failed creates are not garbage-collected (the user's
   next attempt reuses the same session name and enqueues a fresh command).
+
+## WAHA chat metadata sync — group + newsletter display names
+
+The GOWS envelope carries no chat name (`waha_messages.py` sets
+`chat_name=None`; verified against live captures), so WAHA groups and
+newsletters would display as numeric JIDs. Names are resolved as **mutable
+display metadata** through the existing agent command queue — the
+WhatsApp chat ID stays the identity:
+
+- **`get_chat_metadata` command** (agent 0.6+): the agent calls
+  `GET /api/{s}/channels` + `GET /api/{s}/groups?exclude=participants`
+  on its local WAHA (both verified live on 2026.10.1 GOWS — channels use
+  lowercase `id`/`name`, groups Go-style `JID`/`Name`; neither list
+  paginates) and reports `command_result` with
+  `chats: [{id, name}]` for every non-empty name, no truncation. Either
+  endpoint failing fails the whole command — Echo never stamps a partial
+  sync.
+- **Application** (`WahaSessionService._handle_chat_metadata`): names are
+  applied to existing `chats.chat_name` / `guard_chat_states.chat_name`
+  rows only (ingestion owns row creation) with replace-on-differ
+  semantics — a renamed group/channel overwrites the stored name on the
+  next sync; an empty new value is never applied. Scheduling columns are
+  untouched. `waha_sessions.chat_metadata_synced_at` is stamped only
+  after a complete payload; a failed write re-raises so the agent's
+  bounded retry re-drives it (`complete_command` is idempotent).
+- **One sweep loop** (`services/waha_chat_metadata_sync.py`, env
+  `WAHA_CHAT_METADATA_ENABLED`, default false): every ~5 min it enqueues
+  `get_chat_metadata` for connected sessions whose sync stamp is NULL
+  (never synced — covers freshly connected sessions and the backfill of
+  existing chats) or older than `WAHA_CHAT_METADATA_REFRESH_SECONDS`
+  (default 24 h — renames surface within this window), and for users
+  with unnamed group/newsletter chats (a first message creates the row
+  unnamed; the next sweep resolves it). An in-memory per-session
+  cooldown (1 h) bounds re-syncs for genuinely nameless chats; the
+  queue's own active-command dedup and attempt caps bound everything
+  else. No metadata request is ever made per incoming message, and the
+  ingestion path is untouched.
+- **Display precedence** (`SimpleGuardConversationBuilder`): the
+  chat-state name (kept fresh by the sync / provider-supplied names at
+  ingestion) takes precedence over historical message-level names, then
+  message names, then the raw chat id — so incidents, parent alerts and
+  the ops views show the latest synchronized name.
+  `chat_name` is never serialized into analyzer prompts (display only).
+- A chat that is genuinely nameless on WhatsApp (e.g. GUEST-role
+  channels that never synced metadata) keeps its numeric display —
+  data, not a bug.

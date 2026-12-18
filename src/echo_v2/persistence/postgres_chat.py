@@ -15,7 +15,16 @@ from datetime import datetime, timezone
 from types import TracebackType
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, and_, case, desc, func, or_, select, update
+from sqlalchemy import (
+    CursorResult,
+    and_,
+    case,
+    desc,
+    func,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
@@ -630,6 +639,49 @@ class PostgresChatStateRepository:
             )
             result = cast(CursorResult[Any], await session.execute(stmt))
             return result.rowcount > 0
+
+    async def set_chat_names(self, user_id: str, names: dict[str, str]) -> int:
+        """Bulk-set display names on existing rows (chat metadata sync).
+
+        Only rows that already exist are updated — the metadata sync never
+        creates chat state (message ingestion owns row creation). A
+        non-empty name replaces whatever is stored (rename refresh);
+        scheduling columns (``activity_version``, ``next_analysis_at``) are
+        untouched. Returns the number of updated rows.
+        """
+        if not names:
+            return 0
+        now = datetime.now(timezone.utc)
+        total = 0
+        async with self._session() as session:
+            for chat_id, name in names.items():
+                stmt = (
+                    update(ChatRow)
+                    .where(ChatRow.user_id == user_id, ChatRow.chat_id == chat_id)
+                    .values(chat_name=name, updated_at=now)
+                )
+                result = cast(CursorResult[Any], await session.execute(stmt))
+                total += result.rowcount or 0
+        return total
+
+    async def list_users_with_unnamed_group_chats(self) -> list[str]:
+        """Users with at least one group/newsletter chat lacking a name."""
+        async with self._session() as session:
+            rows = await session.execute(
+                select(ChatRow.user_id)
+                .where(
+                    or_(
+                        ChatRow.chat_id.endswith("@g.us"),
+                        ChatRow.chat_id.endswith("@newsletter"),
+                    ),
+                    or_(
+                        ChatRow.chat_name.is_(None),
+                        ChatRow.chat_name == "",
+                    ),
+                )
+                .distinct()
+            )
+            return [str(row[0]) for row in rows]
 
     @staticmethod
     def _row_to_domain(row: ChatRow) -> ChatState:

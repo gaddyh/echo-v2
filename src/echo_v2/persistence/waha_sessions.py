@@ -175,3 +175,28 @@ class WahaSessionRepository(Protocol):
         decisions use these counts.
         """
         ...
+
+    # --- chat metadata sync -----------------------------------------------------
+
+    async def list_metadata_sync_candidates(
+        self, stale_before: datetime
+    ) -> list[WahaSessionAssignment]:
+        """Connected sessions whose chat metadata is due for a refresh.
+
+        A session is a candidate when its mapped status is ``connected``
+        and ``chat_metadata_synced_at`` is NULL (never synced — covers
+        freshly connected sessions and the initial backfill) or older
+        than ``stale_before``.
+        """
+        ...
+
+    async def record_chat_metadata_sync(
+        self, session_name: str, *, synced_at: datetime
+    ) -> bool:
+        """Stamp the last successful complete chat-metadata sync.
+
+        Returns ``False`` for unknown sessions. Only called after a
+        ``get_chat_metadata`` result carried a complete payload — a
+        failed or partial sync never stamps, so the sweep retries.
+        """
+        ...
