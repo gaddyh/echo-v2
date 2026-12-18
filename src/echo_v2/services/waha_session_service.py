@@ -266,13 +266,13 @@ class WahaSessionService:
         if not isinstance(session_name, str) or not session_name:
             raise WahaCallbackBadRequestError("invalid session")
 
-        completed = await self._sessions.complete_command(
+        command = await self._sessions.complete_command(
             command_id,
             worker_id=worker_id,
             success=success,
             error=error,
         )
-        if not completed:
+        if command is None:
             # Unknown or foreign command — a worker may only report its own.
             raise WahaCallbackForbiddenError("command not claimable by worker")
 
@@ -286,7 +286,10 @@ class WahaSessionService:
 
         # Optional payloads ride along with specific actions: the QR image
         # for get_qr, the observed status for get_status, and the resolved
-        # group/newsletter names for get_chat_metadata.
+        # group/newsletter names for get_chat_metadata. A payload must
+        # match the command it claims to complete — not merely the
+        # authenticated worker — so a buggy agent cannot aim a result at
+        # another session or smuggle metadata onto an unrelated command.
         if not success:
             return "ok"
         qr = payload.get("qr")
@@ -296,6 +299,14 @@ class WahaSessionService:
         if chats is not None and not isinstance(chats, list):
             raise WahaCallbackBadRequestError("invalid chats payload")
         if isinstance(chats, list):
+            if command.action != WahaCommandAction.GET_CHAT_METADATA:
+                raise WahaCallbackBadRequestError(
+                    "chats payload on a non-metadata command"
+                )
+            if command.session_name != session_name:
+                raise WahaCallbackBadRequestError(
+                    "chats payload session does not match the command"
+                )
             return await self._handle_chat_metadata(payload, worker_id=worker_id)
         status = payload.get("status")
         if isinstance(status, str) and status:
@@ -333,9 +344,17 @@ class WahaSessionService:
         sync later): a list of ``{id, name}`` objects whose ids are group
         or newsletter chats and whose names are non-empty. Names replace
         whatever is stored on existing rows (rename refresh) — the
-        WhatsApp chat ID stays the identity. The session is stamped as
-        synced only after a valid complete payload was applied, so a
-        partial or failed sync is retried by the sweep.
+        WhatsApp chat ID stays the identity.
+
+        Stale fencing: the result's observation ``timestamp`` must not
+        predate ``chat_metadata_synced_at`` — a re-delivered or
+        out-of-order result (e.g. a lease-expired command executed twice)
+        can never overwrite names from a newer synchronization. The stamp
+        itself is monotonic in the repository.
+
+        The session is stamped as synced only after a valid complete
+        payload was applied, so a partial or failed sync is retried by
+        the sweep.
         """
         session_name = payload.get("session")
         if not isinstance(session_name, str) or not session_name:
@@ -343,6 +362,19 @@ class WahaSessionService:
         assignment = await self._resolve_session(session_name, worker_id)
         if assignment is None:
             return "unknown_session"
+        observed_at = event_datetime(payload.get("timestamp"))
+        if (
+            assignment.chat_metadata_synced_at is not None
+            and observed_at < assignment.chat_metadata_synced_at
+        ):
+            _logger.info(
+                "waha chat metadata stale result discarded session=%s"
+                " observed_at=%s synced_at=%s",
+                session_name,
+                observed_at,
+                assignment.chat_metadata_synced_at,
+            )
+            return "chat_metadata_stale"
         chats = payload.get("chats")
         if not isinstance(chats, list):
             raise WahaCallbackBadRequestError("invalid chats payload")
@@ -367,7 +399,7 @@ class WahaSessionService:
         if self._chat_state is not None:
             applied += await self._chat_state.set_chat_names(assignment.user_id, names)
         stamped = await self._sessions.record_chat_metadata_sync(
-            session_name, synced_at=event_datetime(payload.get("timestamp"))
+            session_name, synced_at=observed_at
         )
         _logger.info(
             "waha chat metadata applied session=%s worker=%s names=%d rows=%d"

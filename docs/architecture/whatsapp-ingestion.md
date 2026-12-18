@@ -258,3 +258,13 @@ WhatsApp chat ID stays the identity:
 - A chat that is genuinely nameless on WhatsApp (e.g. GUEST-role
   channels that never synced metadata) keeps its numeric display —
   data, not a bug.
+- **Historical records are never rewritten**: incidents
+  (`alerted_incidents`), committed assessments and already-sent parent
+  alerts keep the `chat_name` they were created with — for pre-sync WAHA
+  groups/newsletters that is the numeric chat id. The metadata sync only
+  refreshes the live chat state, so every analysis, incident and alert
+  created after a chat's name resolves shows the synchronized name. This
+  is deliberate: an incident is an immutable audit record of what the
+  parent was actually told at that time, and the chat id — not the
+  mutable display name — is the identity used for deduplication and
+  recurrence matching.

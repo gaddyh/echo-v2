@@ -155,21 +155,20 @@ class FakeRepo:
         worker_id: str,
         success: bool,
         error: str | None = None,
-    ) -> bool:
+    ) -> WahaCommand | None:
         async with self._lock:
             command = self.commands.get(command_id)
             if command is None:
-                return False
+                return None
             if command.worker_id != worker_id:
-                return False
-            if command.status in ("completed", "failed"):
-                return True
-            self.commands[command_id] = replace(
-                command,
-                status="completed" if success else "failed",
-                last_error=error,
-            )
-            return True
+                return None
+            if command.status not in ("completed", "failed"):
+                self.commands[command_id] = replace(
+                    command,
+                    status="completed" if success else "failed",
+                    last_error=error,
+                )
+            return self.commands[command_id]
 
     async def active_commands(self, session_name: str) -> list[WahaCommand]:
         return [
@@ -307,10 +306,18 @@ class FakeRepo:
     async def record_chat_metadata_sync(
         self, session_name: str, *, synced_at: datetime
     ) -> bool:
-        if session_name not in self.rows:
-            return False
-        self.chat_metadata_synced[session_name] = synced_at
-        return True
+        async with self._lock:
+            row = self.rows.get(session_name)
+            if row is None:
+                return False
+            current = self.chat_metadata_synced.get(session_name)
+            if current is not None and synced_at < current:
+                return False
+            self.chat_metadata_synced[session_name] = synced_at
+            # mirror the Postgres column: the assignment row carries the
+            # stamp, so the stale fence can read it on the next result
+            self.rows[session_name] = replace(row, chat_metadata_synced_at=synced_at)
+            return True
 
 
 def _effect_for(raw_status: str) -> str | None:
@@ -1191,7 +1198,11 @@ async def _enqueue_metadata_command(repo: FakeRepo, session: str) -> str:
     assert await repo.enqueue(
         session, worker_id=WORKER, action=WahaCommandAction.GET_CHAT_METADATA
     )
-    command = (await repo.active_commands(session))[0]
+    command = next(
+        c
+        for c in await repo.active_commands(session)
+        if c.action == WahaCommandAction.GET_CHAT_METADATA
+    )
     return command.command_id
 
 
@@ -1318,25 +1329,32 @@ async def test_chat_metadata_unknown_session_ignored() -> None:
     chat_sink = NameSinkRecorder()
     service = _service(repo, chat_sink=chat_sink)
     cid = await _enqueue_metadata_command(repo, assignment.session_name)
+    # The command's session is deleted before the result arrives
+    # (session removed from Echo) — matched, but unresolvable.
+    del repo.rows[assignment.session_name]
     assert (
         await _send(
             service,
-            _metadata_event("echo-unknown", [], command_id=cid),
+            _metadata_event(assignment.session_name, [], command_id=cid),
         )
         == "unknown_session"
     )
     assert chat_sink.applied == []
-    assert "echo-unknown" not in repo.chat_metadata_synced
+    assert assignment.session_name not in repo.chat_metadata_synced
 
 
 async def test_chat_metadata_foreign_session_rejected() -> None:
+    """A session owned by another worker is rejected even when the
+    command itself belongs to the reporting worker."""
     repo = FakeRepo()
     assignment = await _assigned(repo)
     other = replace(assignment, session_name="echo-other", worker_id=OTHER_WORKER)
     repo.rows["echo-other"] = other
     chat_sink = NameSinkRecorder()
     service = _service(repo, chat_sink=chat_sink)
-    cid = await _enqueue_metadata_command(repo, assignment.session_name)
+    # Pathological queue state: a metadata command for the foreign
+    # session, owned by the reporting worker.
+    cid = await _enqueue_metadata_command(repo, "echo-other")
     with pytest.raises(WahaCallbackForbiddenError):
         await _send(
             service,
@@ -1940,3 +1958,111 @@ def test_extract_account_phone_accepts_only_phone_jids() -> None:
     assert extract_account_phone({"me": {"id": "bare-user"}}) is None
     assert extract_account_phone({"me": {"id": ""}}) is None
     assert extract_account_phone({"me": {"id": 123}}) is None
+
+
+async def test_chat_metadata_stale_result_does_not_overwrite_newer_names() -> None:
+    """Out-of-order fence: a re-delivered or older observation (e.g. a
+    lease-expired command executed twice, results arriving out of order)
+    can never overwrite names from a newer synchronization."""
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    chat_sink = NameSinkRecorder()
+    service = _service(repo, chat_sink=chat_sink)
+    cid = await _enqueue_metadata_command(repo, assignment.session_name)
+    newer = _metadata_event(
+        assignment.session_name,
+        [{"id": "111222333444555@g.us", "name": "Newer Name"}],
+        command_id=cid,
+    )
+    newer["timestamp"] = _EPOCH + 100
+    assert await _send(service, newer) == "ok"
+    assert chat_sink.applied[-1] == (USER, {"111222333444555@g.us": "Newer Name"})
+
+    # an older observation arrives afterwards (stale re-delivery)
+    cid2 = await _enqueue_metadata_command(repo, assignment.session_name)
+    older = _metadata_event(
+        assignment.session_name,
+        [{"id": "111222333444555@g.us", "name": "Stale Name"}],
+        command_id=cid2,
+    )
+    older["timestamp"] = _EPOCH + 50
+    assert await _send(service, older) == "chat_metadata_stale"
+    # the newer name is untouched and the stamp was not regressed
+    assert chat_sink.applied[-1] == (USER, {"111222333444555@g.us": "Newer Name"})
+    assert repo.chat_metadata_synced[assignment.session_name] == (
+        datetime.fromtimestamp(_EPOCH + 100, tz=timezone.utc)
+    )
+
+
+async def test_chat_metadata_equal_timestamp_retry_reapplies() -> None:
+    """A 503 re-drive of the same event (identical timestamp) re-applies
+    idempotently — the fence rejects only strictly older observations."""
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    chat_sink = NameSinkRecorder()
+    service = _service(repo, chat_sink=chat_sink)
+    cid = await _enqueue_metadata_command(repo, assignment.session_name)
+    event = _metadata_event(
+        assignment.session_name,
+        [{"id": "111222333444555@g.us", "name": "Group One"}],
+        command_id=cid,
+    )
+    event["timestamp"] = _EPOCH + 10
+    assert await _send(service, event) == "ok"
+    assert await _send(service, event) == "ok"
+    assert len(chat_sink.applied) == 2
+    assert repo.chat_metadata_synced[assignment.session_name] == (
+        datetime.fromtimestamp(_EPOCH + 10, tz=timezone.utc)
+    )
+
+
+async def test_chat_metadata_payload_on_non_metadata_command_rejected() -> None:
+    """A chats payload must ride a get_chat_metadata command — not any
+    command the worker owns."""
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    chat_sink = NameSinkRecorder()
+    service = _service(repo, chat_sink=chat_sink)
+    assert await repo.enqueue(
+        assignment.session_name,
+        worker_id=WORKER,
+        action=WahaCommandAction.GET_STATUS,
+    )
+    status_command = next(
+        c
+        for c in await repo.active_commands(assignment.session_name)
+        if c.action == WahaCommandAction.GET_STATUS
+    )
+    with pytest.raises(WahaCallbackBadRequestError, match="non-metadata"):
+        await _send(
+            service,
+            _metadata_event(
+                assignment.session_name,
+                [{"id": "111222333444555@g.us", "name": "Group"}],
+                command_id=status_command.command_id,
+            ),
+        )
+    assert chat_sink.applied == []
+
+
+async def test_chat_metadata_payload_session_mismatch_rejected() -> None:
+    """A chats payload cannot be aimed at a session other than the one
+    the completed command was enqueued for."""
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    other = replace(assignment, session_name="echo-other-session", user_id=USER + "2")
+    repo.rows["echo-other-session"] = other
+    chat_sink = NameSinkRecorder()
+    service = _service(repo, chat_sink=chat_sink)
+    cid = await _enqueue_metadata_command(repo, assignment.session_name)
+    with pytest.raises(WahaCallbackBadRequestError, match="does not match"):
+        await _send(
+            service,
+            _metadata_event(
+                "echo-other-session",
+                [{"id": "111222333444555@g.us", "name": "Smuggled"}],
+                command_id=cid,
+            ),
+        )
+    assert chat_sink.applied == []
+    assert "echo-other-session" not in repo.chat_metadata_synced

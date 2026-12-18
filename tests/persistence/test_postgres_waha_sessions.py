@@ -384,27 +384,28 @@ async def test_complete_command_idempotent_and_worker_guarded(
         await sessions.complete_command(
             command.command_id, worker_id="waha-other", success=True
         )
-        is False
+        is None
     )
-    assert (
-        await sessions.complete_command(
-            command.command_id, worker_id="waha-1", success=True
-        )
-        is True
+    completed = await sessions.complete_command(
+        command.command_id, worker_id="waha-1", success=True
     )
-    # Duplicate result is acknowledged idempotently.
-    assert (
-        await sessions.complete_command(
-            command.command_id, worker_id="waha-1", success=True
-        )
-        is True
+    assert completed is not None
+    # The returned command lets callers verify a result payload matches
+    # the command it claims to complete (action + session).
+    assert completed.command_id == command.command_id
+    assert completed.action == WahaCommandAction.CREATE_AND_START
+    assert completed.session_name == assignment.session_name
+    # Duplicate result is acknowledged idempotently, still returning the command.
+    duplicate = await sessions.complete_command(
+        command.command_id, worker_id="waha-1", success=True
     )
+    assert duplicate is not None and duplicate.command_id == command.command_id
     # Unknown command id.
     assert (
         await sessions.complete_command(
             str(uuid.uuid4()), worker_id="waha-1", success=True
         )
-        is False
+        is None
     )
     async with session_factory() as session:
         row = (
@@ -938,3 +939,22 @@ async def test_record_chat_metadata_sync_stamps_and_rejects_unknown(
     assert not await sessions.record_chat_metadata_sync(
         "echo-nope", synced_at=stamped_at
     )
+
+
+async def test_record_chat_metadata_sync_is_monotonic(
+    sessions: PostgresWahaSessionRepository,
+    workers: PostgresWahaWorkerRegistry,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Stale fence: an older observation can never regress the stamp."""
+    _, session_name = await _connected_session(
+        sessions, workers, session_factory, "+972507777777"
+    )
+    newer = datetime(2026, 12, 18, 13, 0, 0, tzinfo=timezone.utc)
+    older = newer - timedelta(hours=1)
+    assert await sessions.record_chat_metadata_sync(session_name, synced_at=newer)
+    # an older stamp is refused
+    assert not await sessions.record_chat_metadata_sync(session_name, synced_at=older)
+    assignment = await sessions.get(session_name)
+    assert assignment is not None
+    assert assignment.chat_metadata_synced_at == newer
