@@ -265,6 +265,7 @@ def create_app() -> FastAPI:
     from echo_v2.integrations.waha.provisioner import WahaProvisioner
     from echo_v2.integrations.waha.settings import load_waha_settings
     from echo_v2.services.provisioner_router import ProvisionerRouter
+    from echo_v2.services.waha_chat_metadata_sync import WahaChatMetadataSyncService
     from echo_v2.services.waha_session_service import WahaSessionService
 
     waha_settings = load_waha_settings()
@@ -275,6 +276,8 @@ def create_app() -> FastAPI:
     waha_session_service = WahaSessionService(
         sessions=repos.waha_sessions,
         settings=waha_settings,
+        chat_state_repo=repos.chat_state,
+        guard_chat_state_repo=repos.guard_chat_state,
     )
     onboarding_provisioner: WhatsAppProvisioner = ProvisionerRouter(
         default=provisioner,
@@ -287,6 +290,27 @@ def create_app() -> FastAPI:
             "command_max_attempts=%d)",
             waha_settings.command_lease_seconds,
             waha_settings.command_max_attempts,
+        )
+
+    # --- WAHA chat metadata sync (groups + newsletters, display names) ---
+    # One sweep loop enqueues get_chat_metadata commands for connected
+    # sessions due a refresh (or with unnamed group/channel chats); the
+    # agent fetches the names from its local WAHA and the result is
+    # applied by the session service. Flag-gated: default off, zero
+    # behavior change when disabled (no commands are ever enqueued).
+    waha_chat_metadata_sync: WahaChatMetadataSyncService | None = None
+    if waha_settings.chat_metadata_enabled:
+        waha_chat_metadata_sync = WahaChatMetadataSyncService(
+            sessions=repos.waha_sessions,
+            chat_state_repo=repos.chat_state,
+            guard_chat_state_repo=repos.guard_chat_state,
+            poll_interval_seconds=waha_settings.chat_metadata_poll_seconds,
+            refresh_seconds=waha_settings.chat_metadata_refresh_seconds,
+        )
+        _logger.info(
+            "waha chat metadata sync enabled (poll_seconds=%s, refresh_seconds=%s)",
+            waha_settings.chat_metadata_poll_seconds,
+            waha_settings.chat_metadata_refresh_seconds,
         )
 
     # --- 360dialog (Echo Business Bot — conversational interface) ---------
@@ -1889,6 +1913,7 @@ def create_app() -> FastAPI:
     baileys_event_consumer_task: asyncio.Task[None] | None = None
     baileys_message_consumer_task: asyncio.Task[None] | None = None
     waha_message_consumer_task: asyncio.Task[None] | None = None
+    waha_chat_metadata_sync_task: asyncio.Task[None] | None = None
     ops_metrics_task: asyncio.Task[None] | None = None
     ops_gauge_task: asyncio.Task[None] | None = None
 
@@ -1947,6 +1972,7 @@ def create_app() -> FastAPI:
         nonlocal pool_warmup_task, baileys_event_consumer_task
         nonlocal baileys_message_consumer_task
         nonlocal waha_message_consumer_task
+        nonlocal waha_chat_metadata_sync_task
         nonlocal ops_metrics_task, ops_gauge_task
         # Startup: recover stale actions and isolated Guard Live Compare runs.
         try:
@@ -1980,6 +2006,11 @@ def create_app() -> FastAPI:
                 waha_message_consumer.run_loop()
             )
             _logger.info("WAHA message consumer loop started")
+        if waha_chat_metadata_sync is not None:
+            waha_chat_metadata_sync_task = asyncio.create_task(
+                waha_chat_metadata_sync.run_loop()
+            )
+            _logger.info("WAHA chat metadata sync loop started")
         if ops_metrics_recorder is not None:
             ops_metrics_task = asyncio.create_task(ops_metrics_recorder.run())
             ops_gauge_task = asyncio.create_task(_sample_ops_gauges())
@@ -2093,6 +2124,13 @@ def create_app() -> FastAPI:
             except asyncio.CancelledError:
                 pass
             _logger.info("WAHA message consumer loop stopped")
+        if waha_chat_metadata_sync_task is not None:
+            waha_chat_metadata_sync_task.cancel()
+            try:
+                await waha_chat_metadata_sync_task
+            except asyncio.CancelledError:
+                pass
+            _logger.info("WAHA chat metadata sync loop stopped")
         if ops_metrics_task is not None:
             ops_metrics_task.cancel()
             try:

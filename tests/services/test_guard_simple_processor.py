@@ -289,6 +289,95 @@ async def test_exposure_assessment_carries_child_name_via_judge_context() -> Non
     assert prepared.exposure_assessment.child_name == "שי"
 
 
+async def test_synced_chat_name_takes_precedence_over_stale_message_names() -> None:
+    """Rename regression: the chat-state name (kept fresh by the WAHA
+    chat-metadata sync) wins over historical message-level names, so a
+    renamed group is reflected on the next assessment even when the
+    window still holds messages carrying the old name."""
+    messages = InMemoryMessageRepository()
+    await messages.save(
+        replace(message("m1", BASE, sender_id="classmate"), chat_name="Old Name")
+    )
+    processor = GuardSimpleProcessor(
+        message_repo=messages,
+        analyzer=FakeAnalyzer(False),
+        assessment_repo=InMemoryGuardSimpleAssessmentRepository(),
+    )
+
+    prepared = await processor.process_with_context(
+        child_user_id="child",
+        child_name="Shay",
+        connection_id="connection",
+        chat_id="group@g.us",
+        include_exposure=False,
+        as_of=BASE,
+        chat_name="Renamed Group",
+    )
+
+    assert prepared is not None
+    assert prepared.security_conversation.chat_name == "Renamed Group"
+    assert prepared.security_assessment.chat_name == "Renamed Group"
+
+
+async def test_builder_falls_back_to_message_name_then_chat_id() -> None:
+    """Without a synced name the historical precedence is preserved:
+    latest non-empty message-level name, then the raw chat id."""
+    messages = InMemoryMessageRepository()
+    await messages.save(
+        replace(message("m1", BASE, sender_id="classmate"), chat_name="Message Name")
+    )
+    builder = SimpleGuardConversationBuilder(messages)
+
+    from_message = await builder.build(
+        child_user_id="child",
+        child_name="Shay",
+        connection_id="connection",
+        chat_id="group@g.us",
+        timezone_name="Asia/Jerusalem",
+        as_of=BASE,
+    )
+    assert from_message.chat_name == "Message Name"
+
+    unnamed = await builder.build(
+        child_user_id="child",
+        child_name="Shay",
+        connection_id="connection",
+        chat_id="group@g.us",
+        timezone_name="Asia/Jerusalem",
+        as_of=BASE,
+        chat_name=None,
+    )
+    assert unnamed.chat_name == "Message Name"
+    assert unnamed.chat_name is not None
+
+    # an explicitly empty synced name falls through the same way
+    empty = await builder.build(
+        child_user_id="child",
+        child_name="Shay",
+        connection_id="connection",
+        chat_id="group@g.us",
+        timezone_name="Asia/Jerusalem",
+        as_of=BASE,
+        chat_name="",
+    )
+    assert empty.chat_name == "Message Name"
+
+
+async def test_builder_chat_id_fallback_when_no_name_anywhere() -> None:
+    """WAHA group with no synced name and unnamed messages shows the id."""
+    messages = InMemoryMessageRepository()
+    await messages.save(message("m1", BASE, sender_id="classmate"))
+    built = await SimpleGuardConversationBuilder(messages).build(
+        child_user_id="child",
+        child_name="Shay",
+        connection_id="connection",
+        chat_id="group@g.us",
+        timezone_name="Asia/Jerusalem",
+        as_of=BASE,
+    )
+    assert built.chat_name == "group@g.us"
+
+
 async def test_exposure_failure_becomes_unknown_without_affecting_child() -> None:
     messages = InMemoryMessageRepository()
     await messages.save(message("m1", BASE, sender_id="classmate"))

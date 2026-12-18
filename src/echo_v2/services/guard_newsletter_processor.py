@@ -87,6 +87,7 @@ class GuardNewsletterProcessor:
         child_name: str,
         as_of: datetime | None = None,
         target_version: int | None = None,
+        chat_name: str | None = None,
     ) -> GuardNewsletterPreparedAnalysis | None:
         observed_at = _aware_utc(as_of or datetime.now(timezone.utc))
         _logger.info(
@@ -107,6 +108,7 @@ class GuardNewsletterProcessor:
             chat_id=chat_id,
             timezone_name=timezone_name,
             as_of=observed_at,
+            chat_name=chat_name,
         )
         if not conversation.pending_message_ids:
             _logger.info(

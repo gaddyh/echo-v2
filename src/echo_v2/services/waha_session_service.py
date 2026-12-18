@@ -9,8 +9,10 @@ flow back in here.
 Event types (final contract — see AGENTS.md):
 
 * ``command_result`` — execution outcome for one command (idempotent,
-  worker-guarded), optionally carrying a ``qr`` image (``get_qr``) or a
-  ``status`` string (``get_status``).
+  worker-guarded), optionally carrying a ``qr`` image (``get_qr``), a
+  ``status`` string (``get_status``) or a ``chats`` list of
+  ``{id, name}`` entries (``get_chat_metadata`` — group and newsletter
+  display names applied to the existing chat rows).
 * ``session_status`` — a WAHA ``session.status`` lifecycle transition
   observed by the agent's local webhook listener.
 * ``qr_ready`` — a pairing QR image the agent fetched from its local WAHA.
@@ -101,6 +103,22 @@ class WahaOnboardingHooks(Protocol):
     async def deliver_pairing_qr(self, user_id: str, image_base64: str) -> None: ...
 
 
+@runtime_checkable
+class ChatNameSink(Protocol):
+    """Write side for chat metadata names (existing rows only)."""
+
+    async def set_chat_names(self, user_id: str, names: dict[str, str]) -> int: ...
+
+
+@runtime_checkable
+class GuardChatNameSink(Protocol):
+    """Write side for guard chat metadata names (existing rows only)."""
+
+    async def set_chat_names(
+        self, child_user_id: str, names: dict[str, str]
+    ) -> int: ...
+
+
 def event_datetime(value: Any) -> datetime:
     """Convert an agent event ``timestamp`` (epoch seconds) to a datetime.
 
@@ -149,10 +167,14 @@ class WahaSessionService:
         sessions: WahaSessionRepository,
         settings: WahaSettings,
         hooks: WahaOnboardingHooks | None = None,
+        chat_state_repo: ChatNameSink | None = None,
+        guard_chat_state_repo: GuardChatNameSink | None = None,
     ) -> None:
         self._sessions = sessions
         self._settings = settings
         self._hooks = hooks
+        self._chat_state = chat_state_repo
+        self._guard_chat_state = guard_chat_state_repo
 
     def bind_onboarding_hooks(self, hooks: WahaOnboardingHooks) -> None:
         """Late-bind the onboarding side-effect hooks (app wiring resolves
@@ -244,13 +266,13 @@ class WahaSessionService:
         if not isinstance(session_name, str) or not session_name:
             raise WahaCallbackBadRequestError("invalid session")
 
-        completed = await self._sessions.complete_command(
+        command = await self._sessions.complete_command(
             command_id,
             worker_id=worker_id,
             success=success,
             error=error,
         )
-        if not completed:
+        if command is None:
             # Unknown or foreign command — a worker may only report its own.
             raise WahaCallbackForbiddenError("command not claimable by worker")
 
@@ -263,12 +285,29 @@ class WahaSessionService:
         )
 
         # Optional payloads ride along with specific actions: the QR image
-        # for get_qr, the observed status for get_status.
+        # for get_qr, the observed status for get_status, and the resolved
+        # group/newsletter names for get_chat_metadata. A payload must
+        # match the command it claims to complete — not merely the
+        # authenticated worker — so a buggy agent cannot aim a result at
+        # another session or smuggle metadata onto an unrelated command.
         if not success:
             return "ok"
         qr = payload.get("qr")
         if isinstance(qr, dict) and isinstance(qr.get("data"), str) and qr["data"]:
             return await self._handle_qr_ready(payload, worker_id=worker_id)
+        chats = payload.get("chats")
+        if chats is not None and not isinstance(chats, list):
+            raise WahaCallbackBadRequestError("invalid chats payload")
+        if isinstance(chats, list):
+            if command.action != WahaCommandAction.GET_CHAT_METADATA:
+                raise WahaCallbackBadRequestError(
+                    "chats payload on a non-metadata command"
+                )
+            if command.session_name != session_name:
+                raise WahaCallbackBadRequestError(
+                    "chats payload session does not match the command"
+                )
+            return await self._handle_chat_metadata(payload, worker_id=worker_id)
         status = payload.get("status")
         if isinstance(status, str) and status:
             return await self._handle_session_status(payload, worker_id=worker_id)
@@ -294,6 +333,84 @@ class WahaSessionService:
             event_at=event_datetime(payload.get("timestamp")),
             account_phone=extract_account_phone(payload),
         )
+
+    async def _handle_chat_metadata(
+        self, payload: dict[str, Any], *, worker_id: str
+    ) -> str:
+        """Apply one ``get_chat_metadata`` result payload.
+
+        Strict validation (any malformed entry is a 400 — the agent drops
+        it rather than retrying; the sweep's cooldown re-drives a fresh
+        sync later): a list of ``{id, name}`` objects whose ids are group
+        or newsletter chats and whose names are non-empty. Names replace
+        whatever is stored on existing rows (rename refresh) — the
+        WhatsApp chat ID stays the identity.
+
+        Stale fencing: the result's observation ``timestamp`` must not
+        predate ``chat_metadata_synced_at`` — a re-delivered or
+        out-of-order result (e.g. a lease-expired command executed twice)
+        can never overwrite names from a newer synchronization. The stamp
+        itself is monotonic in the repository.
+
+        The session is stamped as synced only after a valid complete
+        payload was applied, so a partial or failed sync is retried by
+        the sweep.
+        """
+        session_name = payload.get("session")
+        if not isinstance(session_name, str) or not session_name:
+            raise WahaCallbackBadRequestError("invalid session")
+        assignment = await self._resolve_session(session_name, worker_id)
+        if assignment is None:
+            return "unknown_session"
+        observed_at = event_datetime(payload.get("timestamp"))
+        if (
+            assignment.chat_metadata_synced_at is not None
+            and observed_at < assignment.chat_metadata_synced_at
+        ):
+            _logger.info(
+                "waha chat metadata stale result discarded session=%s"
+                " observed_at=%s synced_at=%s",
+                session_name,
+                observed_at,
+                assignment.chat_metadata_synced_at,
+            )
+            return "chat_metadata_stale"
+        chats = payload.get("chats")
+        if not isinstance(chats, list):
+            raise WahaCallbackBadRequestError("invalid chats payload")
+        names: dict[str, str] = {}
+        for entry in chats:
+            if not isinstance(entry, dict):
+                raise WahaCallbackBadRequestError("invalid chat entry")
+            chat_id = entry.get("id")
+            name = entry.get("name")
+            if not isinstance(chat_id, str) or not chat_id:
+                raise WahaCallbackBadRequestError("invalid chat id")
+            if not isinstance(name, str) or not name:
+                raise WahaCallbackBadRequestError("invalid chat name")
+            if not chat_id.endswith(("@g.us", "@newsletter")):
+                raise WahaCallbackBadRequestError("chat id is not a group or channel")
+            names[chat_id] = name
+        applied = 0
+        if self._guard_chat_state is not None:
+            applied += await self._guard_chat_state.set_chat_names(
+                assignment.user_id, names
+            )
+        if self._chat_state is not None:
+            applied += await self._chat_state.set_chat_names(assignment.user_id, names)
+        stamped = await self._sessions.record_chat_metadata_sync(
+            session_name, synced_at=observed_at
+        )
+        _logger.info(
+            "waha chat metadata applied session=%s worker=%s names=%d rows=%d"
+            " stamped=%s",
+            session_name,
+            worker_id,
+            len(names),
+            applied,
+            stamped,
+        )
+        return "ok"
 
     async def _handle_qr_ready(self, payload: dict[str, Any], *, worker_id: str) -> str:
         session_name = payload.get("session")

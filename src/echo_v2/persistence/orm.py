@@ -3362,6 +3362,9 @@ class WahaSessionRow(Base):
     account_identity_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
     )
+    chat_metadata_synced_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
@@ -3415,7 +3418,8 @@ class WahaCommandRow(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "action IN ('create_and_start', 'start', 'get_qr', 'get_status')",
+            "action IN ('create_and_start', 'start', 'get_qr', 'get_status',"
+            " 'get_chat_metadata')",
             name="ck_waha_commands_action",
         ),
         CheckConstraint(

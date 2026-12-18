@@ -28,7 +28,11 @@ BASE = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
 
 
 def _event(
-    chat_id: str, provider_message_id: str, at: datetime
+    chat_id: str,
+    provider_message_id: str,
+    at: datetime,
+    *,
+    sender_name: str | None = None,
 ) -> ProviderMessageEvent:
     return ProviderMessageEvent(
         event_id=f"incomingMessageReceived:green:conn1:{provider_message_id}",
@@ -41,6 +45,7 @@ def _event(
         kind=MessageKind.TEXT,
         text="post",
         is_group=False,
+        sender_name=sender_name,
     )
 
 
@@ -144,3 +149,53 @@ async def test_earliest_deadline_wins_for_later_newsletter_messages() -> None:
     state = await guard_state.get("child", "channel@newsletter")
     assert state is not None
     assert state.next_analysis_at == BASE + timedelta(seconds=3600)
+
+
+async def test_newsletter_push_name_never_becomes_the_chat_name() -> None:
+    """WAHA channel messages may carry a push name (whatsmeow sets it on
+    newsletter envelopes); it labels the message sender, NOT the channel.
+    The authoritative channel name comes from the chat-metadata sync, so
+    ingestion must never let a push name occupy ``chat_name`` — the
+    non-null upsert would overwrite the synchronized name."""
+    service, guard_state = await _make_service(newsletter_routing_enabled=True)
+    assert await service.ingest_message(
+        _event("channel@newsletter", "n1", BASE, sender_name="Random Push Name"),
+        user_id="child",
+        connection_id="c",
+    )
+    state = await guard_state.get("child", "channel@newsletter")
+    assert state is not None
+    assert state.chat_name is None
+
+
+async def test_newsletter_push_name_cannot_overwrite_synced_channel_name() -> None:
+    """Regression: a synchronized channel name (get_chat_metadata result)
+    is authoritative — a subsequent newsletter message carrying a push
+    name must not replace it on the chat-state upsert."""
+    service, guard_state = await _make_service(newsletter_routing_enabled=True)
+    assert await service.ingest_message(
+        _event("channel@newsletter", "n1", BASE),
+        user_id="child",
+        connection_id="c",
+    )
+    # the chat-metadata sync resolves the name
+    assert (
+        await guard_state.set_chat_names(
+            "child", {"channel@newsletter": "Synced Channel Name"}
+        )
+        == 1
+    )
+    # a later channel message carries an unrelated push name
+    assert await service.ingest_message(
+        _event(
+            "channel@newsletter",
+            "n2",
+            BASE + timedelta(minutes=10),
+            sender_name="Not The Channel Name",
+        ),
+        user_id="child",
+        connection_id="c",
+    )
+    state = await guard_state.get("child", "channel@newsletter")
+    assert state is not None
+    assert state.chat_name == "Synced Channel Name"

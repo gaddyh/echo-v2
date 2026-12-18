@@ -189,6 +189,19 @@ class GuardChatStateRepository(Protocol):
         analyzed_at: datetime,
     ) -> bool: ...
 
+    async def set_chat_names(self, child_user_id: str, names: dict[str, str]) -> int:
+        """Bulk-set display names on existing rows (chat metadata sync).
+
+        Only rows that already exist are updated (ingestion owns row
+        creation); a non-empty name replaces whatever is stored.
+        Returns the number of updated rows.
+        """
+        ...
+
+    async def list_users_with_unnamed_group_chats(self) -> list[str]:
+        """Children with at least one group/newsletter chat lacking a name."""
+        ...
+
 
 @runtime_checkable
 class GuardAnalysisCommitRepository(Protocol):
@@ -758,6 +771,25 @@ class InMemoryGuardChatStateRepository:
             updated_at=analyzed_at,
         )
         return True
+
+    async def set_chat_names(self, child_user_id: str, names: dict[str, str]) -> int:
+        updated = 0
+        for chat_id, name in names.items():
+            key = (child_user_id, chat_id)
+            state = self._states.get(key)
+            if state is None:
+                continue
+            self._states[key] = replace(state, chat_name=name)
+            updated += 1
+        return updated
+
+    async def list_users_with_unnamed_group_chats(self) -> list[str]:
+        users = {
+            state.child_user_id
+            for state in self._states.values()
+            if state.chat_id.endswith(("@g.us", "@newsletter")) and not state.chat_name
+        }
+        return sorted(users)
 
 
 class InMemoryGuardAnalysisCommitRepository:

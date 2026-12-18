@@ -2268,3 +2268,59 @@ async def test_commit_if_current_rolls_back_on_exception(commit_repo, session_fa
                 conversation_snapshot={},
             ),
         )
+
+
+async def test_set_chat_names_replaces_only_existing_rows(
+    chat_state_repo, session_factory
+):
+    """Chat-metadata sync: names replace-on-differ on existing rows, never
+    create rows, and leave scheduling columns untouched."""
+    user_id = await insert_user(session_factory)
+    now = datetime.now(timezone.utc)
+    due = now + timedelta(minutes=5)
+    await chat_state_repo.upsert_on_message(
+        user_id=user_id,
+        chat_id="group@g.us",
+        direction=MessageDirection.INBOUND,
+        observed_at=now,
+        next_analysis_at=due,
+        chat_name="Old Group Name",
+    )
+    await chat_state_repo.upsert_on_message(
+        user_id=user_id,
+        chat_id="channel@newsletter",
+        direction=MessageDirection.INBOUND,
+        observed_at=now,
+        next_analysis_at=now + timedelta(minutes=60),
+    )
+
+    updated = await chat_state_repo.set_chat_names(
+        user_id,
+        {
+            "group@g.us": "Renamed Group",
+            "channel@newsletter": "Channel Name",
+            "never-seen@g.us": "Ghost",
+        },
+    )
+    assert updated == 2
+
+    renamed = await chat_state_repo.get(user_id, "group@g.us")
+    assert renamed is not None and renamed.chat_name == "Renamed Group"
+    channel = await chat_state_repo.get(user_id, "channel@newsletter")
+    assert channel is not None and channel.chat_name == "Channel Name"
+    assert await chat_state_repo.get(user_id, "never-seen@g.us") is None
+
+    # scheduling columns untouched by the metadata write
+    assert renamed is not None
+    assert renamed.activity_version == 1
+    assert renamed.next_analysis_at == due
+    assert renamed.last_message_at == now
+
+    await chat_state_repo.upsert_on_message(
+        user_id=user_id,
+        chat_id="quiet@newsletter",
+        direction=MessageDirection.INBOUND,
+        observed_at=now,
+        next_analysis_at=now,
+    )
+    assert await chat_state_repo.list_users_with_unnamed_group_chats() == [user_id]

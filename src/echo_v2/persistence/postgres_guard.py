@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, case, func, select, update
+from sqlalchemy import CursorResult, case, func, or_, select, update
 from sqlalchemy import cast as sa_cast
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
@@ -833,6 +833,53 @@ class PostgresGuardChatStateRepository:
             result = cast(CursorResult[Any], await session.execute(stmt))
             await session.commit()
             return result.rowcount > 0
+
+    async def set_chat_names(self, child_user_id: str, names: dict[str, str]) -> int:
+        """Bulk-set display names on existing rows (chat metadata sync).
+
+        Only rows that already exist are updated — the metadata sync never
+        creates guard chat state (message ingestion owns row creation). A
+        non-empty name replaces whatever is stored (rename refresh);
+        scheduling columns are untouched. Returns the number of updated
+        rows.
+        """
+        if not names:
+            return 0
+        now = datetime.now(timezone.utc)
+        total = 0
+        async with self._session_factory() as session:
+            for chat_id, name in names.items():
+                stmt = (
+                    update(GuardChatStateRow)
+                    .where(
+                        GuardChatStateRow.child_user_id == child_user_id,
+                        GuardChatStateRow.chat_id == chat_id,
+                    )
+                    .values(chat_name=name, updated_at=now)
+                )
+                result = cast(CursorResult[Any], await session.execute(stmt))
+                total += result.rowcount or 0
+            await session.commit()
+        return total
+
+    async def list_users_with_unnamed_group_chats(self) -> list[str]:
+        """Children with at least one group/newsletter chat lacking a name."""
+        async with self._session_factory() as session:
+            rows = await session.execute(
+                select(GuardChatStateRow.child_user_id)
+                .where(
+                    or_(
+                        GuardChatStateRow.chat_id.endswith("@g.us"),
+                        GuardChatStateRow.chat_id.endswith("@newsletter"),
+                    ),
+                    or_(
+                        GuardChatStateRow.chat_name.is_(None),
+                        GuardChatStateRow.chat_name == "",
+                    ),
+                )
+                .distinct()
+            )
+            return [str(row[0]) for row in rows]
 
     @staticmethod
     def _to_domain(row: GuardChatStateRow) -> GuardChatState:

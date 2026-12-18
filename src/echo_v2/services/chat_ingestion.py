@@ -161,6 +161,12 @@ class ChatIngestionService:
             not effective_chat_name
             and not is_group
             and event.direction is MessageDirection.INBOUND
+            # Newsletter (channel) chats never take a message-level name:
+            # the sender push name is NOT the channel name, and the
+            # authoritative channel name comes from the chat-metadata sync
+            # (get_chat_metadata). Letting a push name through here would
+            # overwrite the synchronized name on the next upsert.
+            and not event.chat_id.endswith("@newsletter")
         ):
             effective_chat_name = event.sender_name
         analysis_target = AnalysisTarget.GUARD if guard_enabled else AnalysisTarget.WFM

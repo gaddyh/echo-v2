@@ -4,8 +4,8 @@ Echo is the control plane: it never talks to WAHA directly and holds no
 WAHA API credentials — the per-VM agent owns the local WAHA REST API
 (127.0.0.1:3000) and polls Echo for management commands. Echo-side
 configuration is therefore limited to the onboarding switch, the command
-queue's leasing/retry behaviour, and how long a delivered QR image may be
-kept for on-demand re-send.
+queue's leasing/retry behaviour, how long a delivered QR image may be
+kept for on-demand re-send, and the chat-metadata sync cadence.
 """
 
 from __future__ import annotations
@@ -27,6 +27,9 @@ class WahaSettings:
     command_max_attempts: int
     command_poll_limit: int
     qr_ttl_seconds: float
+    chat_metadata_enabled: bool = False
+    chat_metadata_refresh_seconds: float = 86400.0
+    chat_metadata_poll_seconds: float = 300.0
 
 
 def load_waha_settings(
@@ -45,4 +48,12 @@ def load_waha_settings(
         command_max_attempts=int(source.get("WAHA_COMMAND_MAX_ATTEMPTS", "5")),
         command_poll_limit=int(source.get("WAHA_COMMAND_POLL_LIMIT", "10")),
         qr_ttl_seconds=float(source.get("WAHA_QR_TTL_SECONDS", "120")),
+        chat_metadata_enabled=source.get("WAHA_CHAT_METADATA_ENABLED", "false").lower()
+        in ("1", "true", "yes"),
+        chat_metadata_refresh_seconds=float(
+            source.get("WAHA_CHAT_METADATA_REFRESH_SECONDS", "86400")
+        ),
+        chat_metadata_poll_seconds=float(
+            source.get("WAHA_CHAT_METADATA_POLL_SECONDS", "300")
+        ),
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Protocol, runtime_checkable
 from uuid import uuid4
@@ -171,23 +172,19 @@ class InMemoryGuardParentFeedbackReviewJobRepository:
                 continue
             is_queue_stage = job.status == "queue_pending"
             claimed.append(
-                GuardParentFeedbackReviewJob(
-                    **{
-                        **job.__dict__,
-                        "status": "running",
-                        "lease_token": str(uuid4()),
-                        "lease_expires_at": now + timedelta(seconds=lease_seconds),
-                        "attempt_count": (
-                            job.attempt_count
-                            if is_queue_stage
-                            else job.attempt_count + 1
-                        ),
-                        "queue_attempt_count": (
-                            job.queue_attempt_count + 1
-                            if is_queue_stage
-                            else job.queue_attempt_count
-                        ),
-                    }
+                replace(
+                    job,
+                    status="running",
+                    lease_token=str(uuid4()),
+                    lease_expires_at=now + timedelta(seconds=lease_seconds),
+                    attempt_count=(
+                        job.attempt_count if is_queue_stage else job.attempt_count + 1
+                    ),
+                    queue_attempt_count=(
+                        job.queue_attempt_count + 1
+                        if is_queue_stage
+                        else job.queue_attempt_count
+                    ),
                 )
             )
             self._jobs[job.id] = claimed[-1]
@@ -218,15 +215,13 @@ class InMemoryGuardParentFeedbackReviewJobRepository:
         job = self._fenced(job_id, lease_token)
         if job is None:
             return False
-        self._jobs[job_id] = GuardParentFeedbackReviewJob(
-            **{
-                **job.__dict__,
-                "langsmith_run_id": langsmith_run_id,
-                "queue_id": queue_id,
-                "status": "queue_pending",
-                "next_attempt_at": _now(),
-                "updated_at": _now(),
-            }
+        self._jobs[job_id] = replace(
+            job,
+            langsmith_run_id=langsmith_run_id,
+            queue_id=queue_id,
+            status="queue_pending",
+            next_attempt_at=_now(),
+            updated_at=_now(),
         )
         return True
 
@@ -234,15 +229,13 @@ class InMemoryGuardParentFeedbackReviewJobRepository:
         job = self._fenced(job_id, lease_token)
         if job is None:
             return False
-        self._jobs[job_id] = GuardParentFeedbackReviewJob(
-            **{
-                **job.__dict__,
-                "status": "completed",
-                "lease_token": None,
-                "lease_expires_at": None,
-                "last_error": None,
-                "updated_at": _now(),
-            }
+        self._jobs[job_id] = replace(
+            job,
+            status="completed",
+            lease_token=None,
+            lease_expires_at=None,
+            last_error=None,
+            updated_at=_now(),
         )
         return True
 
@@ -250,15 +243,13 @@ class InMemoryGuardParentFeedbackReviewJobRepository:
         job = self._fenced(job_id, lease_token)
         if job is None:
             return False
-        self._jobs[job_id] = GuardParentFeedbackReviewJob(
-            **{
-                **job.__dict__,
-                "status": "skipped",
-                "skip_reason": reason,
-                "lease_token": None,
-                "lease_expires_at": None,
-                "updated_at": _now(),
-            }
+        self._jobs[job_id] = replace(
+            job,
+            status="skipped",
+            skip_reason=reason,
+            lease_token=None,
+            lease_expires_at=None,
+            updated_at=_now(),
         )
         return True
 
@@ -276,16 +267,14 @@ class InMemoryGuardParentFeedbackReviewJobRepository:
             return False
         attempts = current.queue_attempt_count if queue_stage else current.attempt_count
         status = "queue_pending" if queue_stage else "pending"
-        self._jobs[job.id] = GuardParentFeedbackReviewJob(
-            **{
-                **current.__dict__,
-                "status": status if attempts < max_attempts else "failed",
-                "last_error": error[:500],
-                "lease_token": None,
-                "lease_expires_at": None,
-                "next_attempt_at": _now() + timedelta(seconds=backoff_seconds),
-                "updated_at": _now(),
-            }
+        self._jobs[job.id] = replace(
+            current,
+            status=status if attempts < max_attempts else "failed",
+            last_error=error[:500],
+            lease_token=None,
+            lease_expires_at=None,
+            next_attempt_at=_now() + timedelta(seconds=backoff_seconds),
+            updated_at=_now(),
         )
         return True
 
@@ -297,15 +286,13 @@ class InMemoryGuardParentFeedbackReviewJobRepository:
                 and job.created_at is not None
                 and job.created_at < cutoff
             ):
-                self._jobs[job_id] = GuardParentFeedbackReviewJob(
-                    **{
-                        **job.__dict__,
-                        "status": "expired",
-                        "skip_reason": "retention_expired",
-                        "lease_token": None,
-                        "lease_expires_at": None,
-                        "updated_at": _now(),
-                    }
+                self._jobs[job_id] = replace(
+                    job,
+                    status="expired",
+                    skip_reason="retention_expired",
+                    lease_token=None,
+                    lease_expires_at=None,
+                    updated_at=_now(),
                 )
                 expired += 1
         return expired

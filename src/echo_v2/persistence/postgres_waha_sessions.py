@@ -53,13 +53,17 @@ _ALLOCATION_LOCK_KEY = 8300065
 _COLUMNS = (
     "session_name, user_id, worker_id, status, raw_status, last_status_at, "
     "event_seq, pending_effect, pending_effect_at, last_qr_hash, "
-    "last_qr_image, qr_updated_at, account_phone, account_identity_at"
+    "last_qr_image, qr_updated_at, account_phone, account_identity_at, "
+    "chat_metadata_synced_at"
 )
 
 _SELECT_BY_SESSION = (
     f"SELECT {_COLUMNS} FROM waha_sessions WHERE session_name = :session_name"
 )
 _SELECT_BY_USER = f"SELECT {_COLUMNS} FROM waha_sessions WHERE user_id = :user_id"
+_SELECT_BY_STATUS_AND_SYNC = (
+    f"SELECT {_COLUMNS} FROM waha_sessions WHERE status = 'connected'"
+)
 
 _COMMAND_COLUMNS = (
     "command_id, worker_id, session_name, action, status, attempts, "
@@ -83,6 +87,7 @@ def _row_to_assignment(row: Any) -> WahaSessionAssignment:
         qr_updated_at=row["qr_updated_at"],
         account_phone=row["account_phone"],
         account_identity_at=row["account_identity_at"],
+        chat_metadata_synced_at=row["chat_metadata_synced_at"],
     )
 
 
@@ -424,50 +429,55 @@ class PostgresWahaSessionRepository:
         worker_id: str,
         success: bool,
         error: str | None = None,
-    ) -> bool:
+    ) -> WahaCommand | None:
         """Mark a command completed/failed, guarded by its worker.
 
-        Idempotent: an already-completed command is acknowledged (``True``)
-        without changes. Returns ``False`` when the command does not exist
-        or belongs to a different worker (never a caller-visible error —
-        foreign results are rejected by the route layer first).
+        Idempotent: an already-completed command is acknowledged by
+        returning its stored row without changes. Returns the command
+        (with its action and session) so callers can validate that a
+        result payload matches the command it claims to complete.
+        Returns ``None`` when the command does not exist or belongs to a
+        different worker (never a caller-visible error — foreign results
+        are rejected by the route layer first).
         """
         async with self._session_factory() as session:
-            result = cast(
-                CursorResult[Any],
-                await session.execute(
-                    text(
-                        "UPDATE waha_commands SET status = :final,"
-                        " completed_at = :now, last_error = :error"
-                        " WHERE command_id = :command_id AND worker_id = :worker_id"
-                        " AND status IN ('pending', 'claimed')"
-                    ),
-                    {
-                        "final": "completed" if success else "failed",
-                        "now": datetime.now(timezone.utc),
-                        "error": error,
-                        "command_id": uuid.UUID(command_id),
-                        "worker_id": worker_id,
-                    },
+            await session.execute(
+                text(
+                    "UPDATE waha_commands SET status = :final,"
+                    " completed_at = :now, last_error = :error"
+                    " WHERE command_id = :command_id AND worker_id = :worker_id"
+                    " AND status IN ('pending', 'claimed')"
                 ),
+                {
+                    "final": "completed" if success else "failed",
+                    "now": datetime.now(timezone.utc),
+                    "error": error,
+                    "command_id": uuid.UUID(command_id),
+                    "worker_id": worker_id,
+                },
             )
-            if bool(result.rowcount):
-                await session.commit()
-                return True
-            existing = (
-                await session.execute(
-                    text(
-                        "SELECT status FROM waha_commands"
-                        " WHERE command_id = :command_id"
-                        " AND worker_id = :worker_id"
-                    ),
-                    {
-                        "command_id": uuid.UUID(command_id),
-                        "worker_id": worker_id,
-                    },
+            row = (
+                (
+                    await session.execute(
+                        text(
+                            f"SELECT {_COMMAND_COLUMNS} FROM waha_commands"
+                            " WHERE command_id = :command_id"
+                            " AND worker_id = :worker_id"
+                        ),
+                        {
+                            "command_id": uuid.UUID(command_id),
+                            "worker_id": worker_id,
+                        },
+                    )
                 )
-            ).scalar_one_or_none()
-            return existing in ("completed", "failed")
+                .mappings()
+                .first()
+            )
+            if row is None or row["status"] not in ("completed", "failed"):
+                await session.rollback()
+                return None
+            await session.commit()
+            return _row_to_command(row)
 
     async def active_commands(self, session_name: str) -> list[WahaCommand]:
         async with self._session_factory() as session:
@@ -741,3 +751,56 @@ class PostgresWahaSessionRepository:
                 .all()
             )
             return {row["worker_id"]: row["assigned"] for row in rows}
+
+    # --- chat metadata sync -------------------------------------------------------
+
+    async def list_metadata_sync_candidates(
+        self, stale_before: datetime
+    ) -> list[WahaSessionAssignment]:
+        """Connected sessions never synced or due for the periodic refresh."""
+        async with self._session_factory() as session:
+            rows = (
+                (
+                    await session.execute(
+                        text(
+                            f"{_SELECT_BY_STATUS_AND_SYNC}"
+                            " AND (chat_metadata_synced_at IS NULL"
+                            "      OR chat_metadata_synced_at < :stale_before)"
+                        ),
+                        {"stale_before": stale_before},
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            return [_row_to_assignment(row) for row in rows]
+
+    async def record_chat_metadata_sync(
+        self, session_name: str, *, synced_at: datetime
+    ) -> bool:
+        """Stamp the last successful complete chat-metadata sync.
+
+        Monotonic: the stamp only moves forward, so a stale or re-delivered
+        metadata result cannot un-do a newer synchronization.
+        """
+        async with self._session_factory() as session:
+            result = cast(
+                CursorResult[Any],
+                await session.execute(
+                    text(
+                        "UPDATE waha_sessions SET"
+                        " chat_metadata_synced_at = :synced_at,"
+                        " updated_at = :now"
+                        " WHERE session_name = :session_name"
+                        " AND (chat_metadata_synced_at IS NULL"
+                        "      OR chat_metadata_synced_at <= :synced_at)"
+                    ),
+                    {
+                        "synced_at": synced_at,
+                        "now": datetime.now(timezone.utc),
+                        "session_name": session_name,
+                    },
+                ),
+            )
+            await session.commit()
+            return bool(result.rowcount)

@@ -456,6 +456,19 @@ class ChatStateRepository(Protocol):
         """
         ...
 
+    async def set_chat_names(self, user_id: str, names: dict[str, str]) -> int:
+        """Bulk-set display names on existing rows (chat metadata sync).
+
+        Only rows that already exist are updated (ingestion owns row
+        creation); a non-empty name replaces whatever is stored.
+        Returns the number of updated rows.
+        """
+        ...
+
+    async def list_users_with_unnamed_group_chats(self) -> list[str]:
+        """Users with at least one group/newsletter chat lacking a name."""
+        ...
+
 
 # --- IngestionRepository ----------------------------------------------------
 
@@ -645,6 +658,25 @@ class InMemoryChatStateRepository:
             last_processed_version=target_version,
         )
         return True
+
+    async def set_chat_names(self, user_id: str, names: dict[str, str]) -> int:
+        updated = 0
+        for chat_id, name in names.items():
+            key = (user_id, chat_id)
+            existing = self._chats.get(key)
+            if existing is None:
+                continue
+            self._chats[key] = replace(existing, chat_name=name)
+            updated += 1
+        return updated
+
+    async def list_users_with_unnamed_group_chats(self) -> list[str]:
+        users = {
+            chat.user_id
+            for chat in self._chats.values()
+            if chat.chat_id.endswith(("@g.us", "@newsletter")) and not chat.chat_name
+        }
+        return sorted(users)
 
 
 # Structural checks: in-memory impls satisfy the protocols.

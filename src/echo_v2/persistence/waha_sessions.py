@@ -104,12 +104,15 @@ class WahaSessionRepository(Protocol):
         worker_id: str,
         success: bool,
         error: str | None = None,
-    ) -> bool:
+    ) -> WahaCommand | None:
         """Mark a command completed/failed, guarded by its worker.
 
-        Idempotent: duplicate results for an already-finished command
-        return ``True`` without changes. Returns ``False`` when the command
-        is unknown or belongs to a different worker.
+        Idempotent: an already-completed command is acknowledged by
+        returning its stored row without changes. Returns the command
+        (with its action and session) so callers can validate that a
+        result payload matches the command it claims to complete;
+        ``None`` when the command is unknown or belongs to a different
+        worker.
         """
         ...
 
@@ -173,5 +176,34 @@ class WahaSessionRepository(Protocol):
 
         Worker-reported ``active_sessions`` is observational only; placement
         decisions use these counts.
+        """
+        ...
+
+    # --- chat metadata sync -----------------------------------------------------
+
+    async def list_metadata_sync_candidates(
+        self, stale_before: datetime
+    ) -> list[WahaSessionAssignment]:
+        """Connected sessions whose chat metadata is due for a refresh.
+
+        A session is a candidate when its mapped status is ``connected``
+        and ``chat_metadata_synced_at`` is NULL (never synced — covers
+        freshly connected sessions and the initial backfill) or older
+        than ``stale_before``.
+        """
+        ...
+
+    async def record_chat_metadata_sync(
+        self, session_name: str, *, synced_at: datetime
+    ) -> bool:
+        """Stamp the last successful complete chat-metadata sync.
+
+        Monotonic: the stamp only moves forward (``NULL`` or older stamps
+        are replaced; a newer stamp is never regressed), so a stale or
+        re-delivered metadata result cannot un-do a newer synchronization.
+        Returns ``False`` for unknown sessions or when a newer sync was
+        already recorded. Only called after a ``get_chat_metadata``
+        result carried a complete payload — a failed or partial sync
+        never stamps.
         """
         ...

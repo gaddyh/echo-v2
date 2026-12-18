@@ -254,6 +254,7 @@ class SimpleGuardConversationBuilder:
         chat_id: str,
         timezone_name: str,
         as_of: datetime,
+        chat_name: str | None = None,
     ) -> SimpleConversation:
         zone = _zone_or_fallback(timezone_name)
         observed_at = _aware_utc(as_of)
@@ -273,6 +274,7 @@ class SimpleGuardConversationBuilder:
                 window_start=observed_at,
                 window_end=observed_at,
                 monitored_child_role="child",
+                chat_name=self._display_name(chat_name, (), chat_id),
             )
         batch = _same_day_prefix(selected, zone)
         boundary = batch[-1]
@@ -401,14 +403,7 @@ class SimpleGuardConversationBuilder:
             window_start=window_start,
             window_end=window_end,
             monitored_child_role="child",
-            chat_name=next(
-                (
-                    message.chat_name
-                    for message in reversed(messages)
-                    if message.chat_name
-                ),
-                chat_id,
-            ),
+            chat_name=self._display_name(chat_name, messages, chat_id),
             messages=tuple(simple_messages),
             truncated=window.truncated,
             omitted_message_count=window.omitted_message_count,
@@ -416,6 +411,29 @@ class SimpleGuardConversationBuilder:
             identity_reason="; ".join(dict.fromkeys(identity_reasons)) or None,
             pending_message_ids=tuple(message.id for message in batch),
         )
+
+    @staticmethod
+    def _display_name(
+        provided_name: str | None,
+        messages: Sequence[Message],
+        chat_id: str,
+    ) -> str:
+        """Resolve the display name for the conversation.
+
+        The chat-state name (kept fresh by the WAHA chat-metadata sync /
+        provider-supplied names at ingestion) takes precedence over
+        historical message-level names, so a rename is reflected on the
+        next analysis even when the window still holds messages carrying
+        the old name. Message names remain the fallback (providers that
+        only name chats on messages), then the raw chat id. Never
+        ``None`` — the incident/alert surfaces render this directly.
+        """
+        if provided_name:
+            return provided_name
+        for message in reversed(messages):
+            if message.chat_name:
+                return message.chat_name
+        return chat_id
 
 
 def _local_date(message: Message, zone: ZoneInfo) -> date:
