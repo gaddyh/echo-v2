@@ -3,9 +3,12 @@
 Mirrors :class:`GuardSimpleProcessor` — the same durable pending-message
 selection, day-scoped windows, straggler re-anchoring, enrichment and
 identity semantics via the shared :class:`SimpleGuardConversationBuilder` —
-but performs exactly one Universal Analyzer LLM call per eligible batch and
-maps the decision to the Security and Exposure assessment contracts through
-the compatibility adapter.
+but performs exactly one Universal-arm analyzer invocation per eligible
+batch (the frozen Universal Analyzer's single LLM call, or the pinned
+cognitive analyzer's multi-stage pipeline) and maps the decision to the
+Security and Exposure assessment contracts through the compatibility
+adapter. The analyzer implementation is selected by the mode wiring in
+``app/main.py``; ``analysis_mode`` records which arm produced each decision.
 
 Backend gates (mode-independent, preserved from the legacy processor):
 
@@ -53,7 +56,7 @@ from echo_v2.services.guard_universal_adapter import (
 from echo_v2.services.guard_universal_analyzer import (
     UNIVERSAL_GUARD_SCHEMA_SHA256,
     UniversalAnalysisRun,
-    UniversalAnalyzer,
+    UniversalAnalyzerProtocol,
 )
 from echo_v2.services.guard_universal_payload import (
     UniversalInput,
@@ -113,12 +116,13 @@ class GuardUniversalProcessor:
         self,
         *,
         message_repo: MessageRepository,
-        analyzer: UniversalAnalyzer,
+        analyzer: UniversalAnalyzerProtocol,
         timezone_resolver: ChildTimezoneResolver | None = None,
         conversation_builder: SimpleGuardConversationBuilder | None = None,
         enrichment_service: MediaEnrichmentService | None = None,
         max_messages: int = DEFAULT_UNIVERSAL_GUARD_MESSAGE_CAP,
         max_new_messages: int = DEFAULT_UNIVERSAL_GUARD_MAX_NEW_MESSAGES,
+        analysis_mode: str = "universal",
     ) -> None:
         if max_messages < 1:
             raise ValueError("max_messages must be positive")
@@ -126,7 +130,12 @@ class GuardUniversalProcessor:
             raise ValueError("max_new_messages must be positive")
         if max_new_messages > max_messages:
             raise ValueError("max_new_messages must not exceed max_messages")
+        if analysis_mode not in ("universal", "cognitive"):
+            raise ValueError(
+                f"Unsupported universal-arm analysis mode: {analysis_mode!r}"
+            )
         self._analyzer = analyzer
+        self._analysis_mode = analysis_mode
         self._timezone_resolver = timezone_resolver
         self._builder = conversation_builder or SimpleGuardConversationBuilder(
             message_repo,
@@ -234,13 +243,20 @@ class GuardUniversalProcessor:
             schema_sha256=UNIVERSAL_GUARD_SCHEMA_SHA256,
             prompt_sha256=hashlib.sha256(run.prompt.encode()).hexdigest(),
             target_version=target_version,
+            analysis_mode=self._analysis_mode,
         )
         media = _media_diagnostics(conversation)
+        # Analyzer-provided per-batch observability (the cognitive adapter
+        # records stage/call/token telemetry; the Universal analyzer sets
+        # none) — merged ahead of the media-retry contract keys.
+        batch = dict(run.batch_diagnostics or {})
         security = replace(
-            adapted.security, diagnostics={**adapted.security.diagnostics, **media}
+            adapted.security,
+            diagnostics={**adapted.security.diagnostics, **batch, **media},
         )
         exposure = replace(
-            adapted.exposure, diagnostics={**adapted.exposure.diagnostics, **media}
+            adapted.exposure,
+            diagnostics={**adapted.exposure.diagnostics, **batch, **media},
         )
         return GuardUniversalPreparedAnalysis(
             security_assessment=security,
@@ -268,7 +284,7 @@ class GuardUniversalProcessor:
         """
         media = _media_diagnostics(conversation)
         diagnostics = {
-            "analysis_mode": "universal",
+            "analysis_mode": self._analysis_mode,
             "llm_skipped": True,
             **media,
         }

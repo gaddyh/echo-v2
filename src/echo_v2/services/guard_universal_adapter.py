@@ -70,9 +70,10 @@ def _base_diagnostics(
     schema_sha256: str,
     prompt_sha256: str,
     decision_id: str,
+    analysis_mode: str,
 ) -> dict[str, Any]:
     return {
-        "analysis_mode": "universal",
+        "analysis_mode": analysis_mode,
         "notification_type": output.notification_type,
         "universal_decision_id": decision_id,
         "schema_sha256": schema_sha256,
@@ -98,11 +99,14 @@ def adapt_universal_decision(
     schema_sha256: str,
     prompt_sha256: str,
     target_version: int | None = None,
+    analysis_mode: str = "universal",
 ) -> UniversalAdaptedAssessments:
     """Map a validated Universal decision to the two Echo assessments.
 
     The output must already have passed ``validate_universal_output`` — the
-    adapter maps, it never re-decides.
+    adapter maps, it never re-decides. ``analysis_mode`` records which
+    analyzer arm produced the decision (``universal`` default keeps the
+    existing rows byte-identical; the cognitive arm passes ``cognitive``).
     """
     decision_id = str(uuid4())
     evidence_uuids = tuple(
@@ -126,6 +130,7 @@ def adapt_universal_decision(
         schema_sha256=schema_sha256,
         prompt_sha256=prompt_sha256,
         decision_id=decision_id,
+        analysis_mode=analysis_mode,
     )
     input_content_hash = universal_input_hash(universal_input)
     security = SafetyAssessment(

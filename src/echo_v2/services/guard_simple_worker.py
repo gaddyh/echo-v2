@@ -61,6 +61,23 @@ _logger = logging.getLogger("echo_v2.services.guard_simple_worker")
 _FAILURE_RETRY_SECONDS = 300.0
 
 
+def _cognitive_shadow_event_metadata(diagnostics: dict[str, Any]) -> dict[str, Any]:
+    """Dimension-level shadow-evaluation fields for the completion event.
+
+    Present only for ``cognitive_shadow`` batches — the cognitive run is
+    evaluation telemetry and never affects the authoritative decision.
+    """
+    shadow = diagnostics.get("cognitive_shadow")
+    if not isinstance(shadow, dict):
+        return {}
+    return {
+        "cognitive_shadow_status": shadow.get("status"),
+        "cognitive_shadow_policy_decision": shadow.get("policy_decision"),
+        "cognitive_shadow_parent_should_know": shadow.get("parent_should_know"),
+        "cognitive_shadow_failure_code": shadow.get("failure_code"),
+    }
+
+
 @asynccontextmanager
 async def _always_acquired() -> AsyncIterator[bool]:
     yield True
@@ -644,40 +661,30 @@ class GuardSimpleAnalysisWorker:
         exposure = prepared.exposure_assessment
         analysis_ms = (time.perf_counter() - started) * 1000
         universal_input = prepared.universal_input
-        # Judge snapshots must carry the exact analyzer policy the batch ran
-        # under — group batches run the exposure-threshold variant.
-        analyzer_policy = (
-            prepared.analyzer_run.prompt
-            if prepared.analyzer_run is not None
-            else UNIVERSAL_GUARD_PROMPT
-        )
-        security_judge_job = self._make_judge_job(
-            guard_type="security",
-            judge=self._security_judge,
-            sample_rate=self._security_judge_sample_rate,
-            assessment=assessment,
-            conversation=prepared.conversation,
-            sample_key=f"{chat.child_user_id}:{chat.chat_id}:{chat.activity_version}",
-            serialized_input=universal_input.serialized
-            if universal_input.serialized
-            else None,
-            analyzer_policy=analyzer_policy,
-            evidence_ids=[
-                universal_input.id_to_short[message_id]
-                for message_id in assessment.evidence_message_ids
-                if message_id in universal_input.id_to_short
-            ]
-            or None,
-        )
-        # The exposure judge's design population is groups; private-chat
-        # Exposure assessments stay unjudged (reported separately, excluded
-        # from judge-based PPI estimates) until compatibility is validated.
-        exposure_judge_job = (
-            self._make_judge_job(
-                guard_type="exposure",
-                judge=self._exposure_judge,
-                sample_rate=self._exposure_judge_sample_rate,
-                assessment=exposure,
+        diagnostics = assessment.diagnostics or {}
+        cognitive_mode = diagnostics.get("analysis_mode") == "cognitive"
+        # Cognitive batches stay unjudged: the Security/Exposure judges are
+        # contracted to the Universal/legacy analyzer policies, and their
+        # verdicts on cognitive decisions must never be presented as
+        # cognitive accuracy (judge redesign is deliberately out of scope).
+        # The existing sampling/review infrastructure is unchanged for
+        # universal populations.
+        if cognitive_mode:
+            security_judge_job = None
+            exposure_judge_job = None
+        else:
+            # Judge snapshots must carry the exact analyzer policy the batch
+            # ran under — group batches run the exposure-threshold variant.
+            analyzer_policy = (
+                prepared.analyzer_run.prompt
+                if prepared.analyzer_run is not None
+                else UNIVERSAL_GUARD_PROMPT
+            )
+            security_judge_job = self._make_judge_job(
+                guard_type="security",
+                judge=self._security_judge,
+                sample_rate=self._security_judge_sample_rate,
+                assessment=assessment,
                 conversation=prepared.conversation,
                 sample_key=f"{chat.child_user_id}:{chat.chat_id}:{chat.activity_version}",
                 serialized_input=universal_input.serialized
@@ -686,14 +693,37 @@ class GuardSimpleAnalysisWorker:
                 analyzer_policy=analyzer_policy,
                 evidence_ids=[
                     universal_input.id_to_short[message_id]
-                    for message_id in exposure.evidence_message_ids
+                    for message_id in assessment.evidence_message_ids
                     if message_id in universal_input.id_to_short
                 ]
                 or None,
             )
-            if chat.is_group
-            else None
-        )
+            # The exposure judge's design population is groups; private-chat
+            # Exposure assessments stay unjudged (reported separately,
+            # excluded from judge-based PPI estimates) until compatibility
+            # is validated.
+            exposure_judge_job = (
+                self._make_judge_job(
+                    guard_type="exposure",
+                    judge=self._exposure_judge,
+                    sample_rate=self._exposure_judge_sample_rate,
+                    assessment=exposure,
+                    conversation=prepared.conversation,
+                    sample_key=f"{chat.child_user_id}:{chat.chat_id}:{chat.activity_version}",
+                    serialized_input=universal_input.serialized
+                    if universal_input.serialized
+                    else None,
+                    analyzer_policy=analyzer_policy,
+                    evidence_ids=[
+                        universal_input.id_to_short[message_id]
+                        for message_id in exposure.evidence_message_ids
+                        if message_id in universal_input.id_to_short
+                    ]
+                    or None,
+                )
+                if chat.is_group
+                else None
+            )
         _logger.info(
             "universal assessment prepared child_user_id=%s chat_id=%s "
             "parent_should_know=%s notification_type=%s reason=%s input_count=%d",
@@ -816,19 +846,22 @@ class GuardSimpleAnalysisWorker:
                 user_id_hash=chat.child_user_id,
                 chat_id_hash=chat.chat_id,
                 metadata={
-                    "analyzer": "universal",
+                    "analyzer": "cognitive" if cognitive_mode else "universal",
                     "model": assessment.model,
                     "prompt_version": assessment.prompt_version,
                     "chat_type": assessment.chat_type,
                     "parent_should_know": assessment.parent_should_know,
-                    "notification_type": (assessment.diagnostics or {}).get(
-                        "notification_type"
-                    ),
+                    "notification_type": diagnostics.get("notification_type"),
                     "input_message_count": len(assessment.input_message_ids),
                     "empty_context": not assessment.input_message_ids,
-                    "llm_skipped": bool(
-                        (assessment.diagnostics or {}).get("llm_skipped")
+                    "llm_skipped": bool(diagnostics.get("llm_skipped")),
+                    "cognitive_status": diagnostics.get("cognitive_status"),
+                    "cognitive_policy_decision": diagnostics.get(
+                        "cognitive_policy_decision"
                     ),
+                    "cognitive_failure_code": diagnostics.get("cognitive_failure_code"),
+                    "cognitive_call_count": diagnostics.get("cognitive_call_count"),
+                    **_cognitive_shadow_event_metadata(diagnostics),
                 },
             )
         )

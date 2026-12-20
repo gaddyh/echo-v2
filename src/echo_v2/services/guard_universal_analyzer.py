@@ -48,6 +48,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import uuid4
@@ -180,6 +181,28 @@ class UniversalAnalysisRun:
     completion_tokens: int | None = None
     total_tokens: int | None = None
     cached_tokens: int | None = None
+    # Optional analyzer-provided per-batch observability dimensions,
+    # merged into both mapped assessment rows' diagnostics by the
+    # processor (the Universal analyzer never sets it; the cognitive
+    # adapter records its stage/call/token telemetry here).
+    batch_diagnostics: Mapping[str, Any] | None = None
+
+
+class UniversalAnalyzerProtocol(Protocol):
+    """The processor-facing analyzer contract (Universal and Cognitive arms).
+
+    Structural: the frozen Universal analyzer, the cognitive adapter and
+    the cognitive shadow composite all satisfy it without sharing a base
+    class, keeping the processor analyzer-agnostic while the mode wiring
+    in ``app/main.py`` selects the implementation.
+    """
+
+    @property
+    def analyzer_version(self) -> str: ...
+
+    async def analyze_with_raw(
+        self, universal_input: UniversalInput
+    ) -> UniversalAnalysisRun: ...
 
 
 class UniversalAnalysisError(RuntimeError):
@@ -516,6 +539,7 @@ __all__ = [
     "UniversalAnalysisError",
     "UniversalAnalysisRun",
     "UniversalAnalyzer",
+    "UniversalAnalyzerProtocol",
     "UniversalGuardOutput",
     "universal_guard_prompt_for",
     "validate_universal_output",

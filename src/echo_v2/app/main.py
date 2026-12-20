@@ -142,6 +142,37 @@ def _guard_judge_timeout() -> float:
     return value
 
 
+GUARD_ANALYSIS_MODES = ("legacy", "universal", "cognitive_shadow", "cognitive")
+
+
+def _parse_guard_analysis_mode(
+    value: str | None,
+) -> tuple[str, bool, bool, bool]:
+    """Validate ``GUARD_ANALYSIS_MODE`` — never a silent default.
+
+    Returns ``(mode, universal_mode, cognitive_shadow, cognitive)``.
+    ``legacy`` (the default) keeps the existing Security+Exposure analyzers;
+    ``universal`` routes non-newsletter chats to the frozen Universal
+    Analyzer; ``cognitive_shadow`` additionally evaluates the pinned
+    guardmyteen_ai CognitiveAnalyzer without generating additional
+    notifications (the Universal analyzer stays authoritative);
+    ``cognitive`` makes the cognitive analyzer authoritative. Switching
+    back is an environment change only — no code deployment.
+    """
+    mode = (value or "legacy").strip().lower()
+    if mode not in GUARD_ANALYSIS_MODES:
+        raise RuntimeError(
+            f"Invalid GUARD_ANALYSIS_MODE={mode!r}: expected "
+            + " or ".join(repr(m) for m in GUARD_ANALYSIS_MODES)
+        )
+    return (
+        mode,
+        mode != "legacy",
+        mode == "cognitive_shadow",
+        mode == "cognitive",
+    )
+
+
 def _build_openai_client() -> tuple[Any, AsyncOpenAI]:
     """Build a single shared OpenAI client, optionally LangSmith-wrapped.
 
@@ -472,23 +503,21 @@ def create_app() -> FastAPI:
     )
 
     # --- Guard analysis mode (Universal Analyzer arm) ------------------------
-    # ``legacy`` (default) keeps the existing Security+Exposure analyzers
-    # byte-identical; ``universal`` routes non-newsletter chats to the frozen
-    # GuardMyTeen Universal Analyzer (one LLM call per batch). Invalid values
-    # fail startup loudly — never a silent default.
-    guard_analysis_mode = (
-        os.environ.get("GUARD_ANALYSIS_MODE", "legacy").strip().lower()
-    )
-    if guard_analysis_mode not in ("legacy", "universal"):
+    # See _parse_guard_analysis_mode for the mode semantics. Cognitive modes
+    # are NOT activated in production until explicit cutover approval —
+    # switching the environment variable back rolls back without a code
+    # deployment. Invalid values fail startup loudly — never a silent default.
+    (
+        guard_analysis_mode,
+        guard_universal_mode,
+        guard_cognitive_shadow_mode,
+        guard_cognitive_mode,
+    ) = _parse_guard_analysis_mode(os.environ.get("GUARD_ANALYSIS_MODE"))
+    if guard_analysis_mode != "legacy" and not guard_simple_enabled:
         raise RuntimeError(
-            f"Invalid GUARD_ANALYSIS_MODE={guard_analysis_mode!r}: "
-            "expected 'legacy' or 'universal'"
+            f"GUARD_ANALYSIS_MODE={guard_analysis_mode} requires "
+            "GUARD_SIMPLE_ENABLED=true"
         )
-    if guard_analysis_mode == "universal" and not guard_simple_enabled:
-        raise RuntimeError(
-            "GUARD_ANALYSIS_MODE=universal requires GUARD_SIMPLE_ENABLED=true"
-        )
-    guard_universal_mode = guard_analysis_mode == "universal"
 
     # --- Newsletter Guard (third analyzer, one-way channels) ----------------
     # Master feature flag: default OFF, zero behavior change when disabled.
@@ -1026,26 +1055,83 @@ def create_app() -> FastAPI:
     # Universal mode constructs ONLY the Universal processor — the legacy
     # Security/Exposure analyzers are not instantiated, so both analyzer
     # arms can never execute in the same process (mutual exclusion by
-    # construction). Legacy mode keeps the wiring byte-identical.
+    # construction). Legacy mode keeps the wiring byte-identical. The
+    # cognitive modes select the universal-arm analyzer implementation:
+    # ``cognitive`` replaces it with the pinned guardmyteen_ai runtime
+    # (its own httpx client, provider and analyzer instance, reused across
+    # batches); ``cognitive_shadow`` keeps the Universal analyzer
+    # authoritative and runs the cognitive runtime alongside for
+    # evaluation only.
     simple_processor: Any | None = None
     universal_processor: Any | None = None
+    cognitive_http_client: Any | None = None
     if guard_universal_mode:
         from echo_v2.services.guard_universal_analyzer import UniversalAnalyzer
         from echo_v2.services.guard_universal_processor import (
             GuardUniversalProcessor,
         )
 
+        universal_analyzer: Any = UniversalAnalyzer(
+            client=openai_client,
+            model=universal_model,
+            recorder=ai_usage_recorder,
+        )
+        analysis_mode = "universal"
+        if guard_cognitive_mode or guard_cognitive_shadow_mode:
+            import httpx
+            from guardmyteen_ai.providers.openai import OpenAIProvider
+
+            from echo_v2.services.guard_cognitive_analyzer import (
+                GuardCognitiveAnalyzer,
+            )
+
+            cognitive_model = os.environ.get("GUARD_COGNITIVE_LLM_MODEL", "gpt-6-luna")
+            cognitive_timeout_seconds = float(
+                os.environ.get("GUARD_COGNITIVE_TIMEOUT_SECONDS", "300")
+            )
+            cognitive_max_calls = int(
+                os.environ.get("GUARD_COGNITIVE_MAX_CALLS", "250")
+            )
+            cognitive_max_concurrency = int(
+                os.environ.get("GUARD_COGNITIVE_MAX_CONCURRENCY", "8")
+            )
+            # One process-wide HTTP client + provider + analyzer, reused
+            # across batches (the analyzer shares its concurrency semaphore
+            # across all batches); closed in the lifespan shutdown.
+            cognitive_http_client = httpx.AsyncClient(timeout=cognitive_timeout_seconds)
+            cognitive_analyzer = GuardCognitiveAnalyzer(
+                OpenAIProvider(
+                    cognitive_http_client,
+                    api_key=os.environ.get("OPENAI_API_KEY", "")
+                    or "dummy-key-for-boot",
+                    model=cognitive_model,
+                ),
+                model=cognitive_model,
+                timeout_seconds=cognitive_timeout_seconds,
+                max_calls=cognitive_max_calls,
+                max_concurrency=cognitive_max_concurrency,
+                recorder=ai_usage_recorder,
+            )
+            if guard_cognitive_mode:
+                universal_analyzer = cognitive_analyzer
+                analysis_mode = "cognitive"
+            else:
+                from echo_v2.services.guard_cognitive_analyzer import (
+                    ShadowCognitiveAnalyzer,
+                )
+
+                universal_analyzer = ShadowCognitiveAnalyzer(
+                    primary=universal_analyzer,
+                    cognitive=cognitive_analyzer,
+                )
         universal_processor = GuardUniversalProcessor(
             message_repo=repos.messages,
-            analyzer=UniversalAnalyzer(
-                client=openai_client,
-                model=universal_model,
-                recorder=ai_usage_recorder,
-            ),
+            analyzer=universal_analyzer,
             timezone_resolver=_ChildTimezoneResolver(),
             enrichment_service=media_enrichment,
             max_messages=int(os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "50")),
             max_new_messages=int(os.environ.get("GUARD_MAX_NEW_MESSAGES", "40")),
+            analysis_mode=analysis_mode,
         )
     else:
         simple_processor = GuardSimpleProcessor(
@@ -1688,13 +1774,24 @@ def create_app() -> FastAPI:
             os.environ.get("OPS_HEALTH_EXPIRED_LEASE_GRACE_SECONDS", "300")
         ),
     )
+    # Cognitive runtime panel metadata — the constants are imported only in
+    # cognitive modes so legacy/universal startup never depends on the
+    # guardmyteen_ai package (installed only on Python >= 3.12).
+    if guard_cognitive_mode or guard_cognitive_shadow_mode:
+        from echo_v2.services.guard_cognitive_analyzer import (
+            COGNITIVE_GUARD_ANALYZER_VERSION,
+            COGNITIVE_GUARD_PROMPT_VERSION,
+        )
+    else:
+        COGNITIVE_GUARD_ANALYZER_VERSION = ""
+        COGNITIVE_GUARD_PROMPT_VERSION = ""
     ops_center_service = OpsCenterService(
         session_factory=repos.session_factory,
         settings=ops_center_settings,
         pricing=pricing_service,
         ai_runtime_config={
             "universal": {
-                "enabled": guard_universal_mode,
+                "enabled": guard_universal_mode and not guard_cognitive_mode,
                 "provider": "openai",
                 "model": universal_model,
                 "reasoning_effort": None,
@@ -1707,6 +1804,33 @@ def create_app() -> FastAPI:
                     os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "50")
                 ),
                 "thresholds": None,
+            },
+            "cognitive": {
+                # Populated only in cognitive modes; in shadow mode the
+                # Universal analyzer stays authoritative (see "universal").
+                "enabled": guard_cognitive_mode or guard_cognitive_shadow_mode,
+                "shadow": guard_cognitive_shadow_mode,
+                "provider": "openai",
+                "model": os.environ.get("GUARD_COGNITIVE_LLM_MODEL", "gpt-6-luna"),
+                "reasoning_effort": None,
+                "prompt_version": COGNITIVE_GUARD_PROMPT_VERSION,
+                "analyzer_version": COGNITIVE_GUARD_ANALYZER_VERSION,
+                "schedule_seconds": float(
+                    os.environ.get("GUARD_SIMPLE_ANALYSIS_POLL_INTERVAL", "10")
+                ),
+                "context_window_messages": int(
+                    os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "50")
+                ),
+                "thresholds": None,
+                "timeout_seconds": float(
+                    os.environ.get("GUARD_COGNITIVE_TIMEOUT_SECONDS", "300")
+                ),
+                "max_calls_per_batch": int(
+                    os.environ.get("GUARD_COGNITIVE_MAX_CALLS", "250")
+                ),
+                "max_concurrency": int(
+                    os.environ.get("GUARD_COGNITIVE_MAX_CONCURRENCY", "8")
+                ),
             },
             "security": {
                 "enabled": guard_simple_enabled and not guard_universal_mode,
@@ -2320,6 +2444,14 @@ def create_app() -> FastAPI:
             await raw_openai_client.close()
         except Exception:
             _logger.exception("error closing OpenAI client")
+
+        # Close the cognitive analyzer's dedicated HTTP client (cognitive
+        # modes only; the guardmyteen_ai provider is not SDK-based).
+        if cognitive_http_client is not None:
+            try:
+                await cognitive_http_client.aclose()
+            except Exception:
+                _logger.exception("error closing cognitive HTTP client")
 
         if google_judge_client is not None:
             try:

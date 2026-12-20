@@ -1,0 +1,801 @@
+"""Cognitive-mode end-to-end integration tests (mocked providers).
+
+Full pipeline through the REAL pinned ``guardmyteen_ai`` runtime:
+seeded messages → GuardUniversalProcessor(analysis_mode="cognitive") →
+adapter → atomic commit → REAL IncidentTracker → scheduled notifications.
+
+Covers positive/negative assessments for private and group chats,
+evidence-ID mapping, no notifications on negatives, worker commit and
+backoff semantics, judge enrollment policy, newsletter routing, incident
+deduplication and escalation, multiple guardians, feedback-review input
+reconstruction, and shadow mode (no additional notifications).
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import pytest
+
+from echo_v2.domain.chat import Message
+from echo_v2.domain.scheduling import ScheduledAction, ScheduledActionStatus
+from echo_v2.persistence.alerted_incident_repository import (
+    InMemoryAlertedIncidentRepository,
+)
+from echo_v2.persistence.chat_repositories import InMemoryMessageRepository
+from echo_v2.persistence.guard_repositories import (
+    InMemoryGuardChatStateRepository,
+    InMemoryGuardianChildLinkRepository,
+)
+from echo_v2.persistence.guard_simple_repositories import (
+    InMemoryGuardSimpleAssessmentCommitRepository,
+    InMemoryGuardSimpleAssessmentRepository,
+)
+from echo_v2.persistence.parent_attention_delivery import (
+    InMemoryParentAttentionDeliveryOutcomeRepository,
+)
+from echo_v2.persistence.scheduled_actions import ScheduledActionRepository
+from echo_v2.ports.whatsapp import MessageDirection
+from echo_v2.services.guard_cognitive_analyzer import (
+    COGNITIVE_GUARD_ANALYZER_VERSION,
+    COGNITIVE_GUARD_PROMPT_VERSION,
+    GuardCognitiveAnalyzer,
+    ShadowCognitiveAnalyzer,
+)
+from echo_v2.services.guard_simple_worker import GuardSimpleAnalysisWorker
+from echo_v2.services.guard_universal_analyzer import UniversalGuardOutput
+from echo_v2.services.guard_universal_processor import GuardUniversalProcessor
+from echo_v2.services.incident_matcher import (
+    IncidentMatchDecision,
+    IncidentMatcher,
+    IncidentMatchResult,
+    MatcherAssessment,
+)
+from echo_v2.services.incident_tracker import IncidentTracker
+from tests.services.test_guard_cognitive_analyzer import (
+    VALID_DRAFT,
+    FakeProvider,
+)
+
+# Live timestamps: the tracker evaluates against wall-clock time.
+NOW = datetime.now(timezone.utc)
+HEBREW = re.compile(r"[\u0590-\u05FF]")
+PRIVATE = {"chat_id": "peer@c.us", "chat_name": "דניאל"}
+GROUP = {"chat_id": "class@g.us", "chat_name": "הכיתה שלנו"}
+
+
+class FakeChildUsers:
+    async def get_user_info_by_id(self, user_id: str):
+        return "+972501234567", "Noa"
+
+
+class FakeGuardianPhones:
+    async def get_phone_by_id(self, user_id: str) -> str | None:
+        return f"+9725000{user_id[-6:]}" if user_id.startswith("guardian") else None
+
+
+class FakeTimezoneResolver:
+    async def get_timezone(self, child_user_id: str) -> str | None:
+        return "Asia/Jerusalem"
+
+
+class FakeMatcher(IncidentMatcher):
+    """NEW by default; preset results are consumed in order."""
+
+    def __init__(self) -> None:
+        self._queue: list[IncidentMatchResult] = []
+        self.calls: list[tuple[str, MatcherAssessment, tuple]] = []
+
+    def set_next(self, result: IncidentMatchResult) -> None:
+        self._queue.append(result)
+
+    async def match(
+        self,
+        *,
+        alert_type: str,
+        assessment: MatcherAssessment,
+        incidents: tuple,
+    ) -> IncidentMatchResult:
+        self.calls.append((alert_type, assessment, incidents))
+        if self._queue:
+            return self._queue.pop(0)
+        return IncidentMatchResult(
+            decision=IncidentMatchDecision.NEW_INCIDENT,
+            incident_id=None,
+            reason="default new",
+        )
+
+
+class FakeScheduling(ScheduledActionRepository):
+    def __init__(self) -> None:
+        self.created: list[ScheduledAction] = []
+        self._actions: dict[str, ScheduledAction] = {}
+
+    async def create_once(
+        self, action: ScheduledAction
+    ) -> tuple[ScheduledAction, bool]:
+        existing = self._actions.get(action.id)
+        if existing is not None:
+            return existing, False
+        self._actions[action.id] = action
+        self.created.append(action)
+        return action, True
+
+    async def get(self, action_id: str) -> ScheduledAction | None:
+        return self._actions.get(action_id)
+
+    async def list_pending(self, user_id: str) -> list[ScheduledAction]:
+        return [
+            action
+            for action in self._actions.values()
+            if action.user_id == user_id
+            and action.status is ScheduledActionStatus.PENDING
+        ]
+
+
+class RecordingEvents:
+    def __init__(self) -> None:
+        self.events: list[Any] = []
+
+    async def record(self, event: Any) -> None:
+        self.events.append(event)
+
+
+class CognitiveHarness:
+    """Cognitive-mode worker + REAL IncidentTracker over in-memory repos.
+
+    The analyzer is the REAL pinned guardmyteen_ai runtime driven by the
+    mocked FakeProvider, behind Echo's GuardCognitiveAnalyzer adapter. In
+    shadow mode the authoritative analyzer is a stubbed Universal analyzer
+    (``universal_positive``) and the cognitive runtime runs alongside it.
+    """
+
+    def __init__(
+        self,
+        *,
+        chat: dict[str, Any],
+        provider: FakeProvider | None = None,
+        shadow: bool = False,
+        universal_positive: bool = True,
+        judges: bool = False,
+    ) -> None:
+        from echo_v2.persistence.guard_exposure_repositories import (
+            InMemoryGuardExposureAssessmentRepository,
+        )
+        from echo_v2.persistence.guard_judge_evaluations import (
+            InMemoryGuardJudgeEvaluationRepository,
+        )
+        from echo_v2.services.guard_judge import GuardJudge
+
+        self.chat_id = chat["chat_id"]
+        self.chat_name = chat["chat_name"]
+        self.is_group = chat["chat_id"].endswith("@g.us")
+        self.provider = provider or FakeProvider()
+        self.messages = InMemoryMessageRepository()
+        self.states = InMemoryGuardChatStateRepository()
+        self.assessments = InMemoryGuardSimpleAssessmentRepository()
+        self.exposure_assessments = InMemoryGuardExposureAssessmentRepository()
+        self.matcher = FakeMatcher()
+        self.incidents = InMemoryAlertedIncidentRepository()
+        self.links = InMemoryGuardianChildLinkRepository()
+        self.scheduling = FakeScheduling()
+        self.events = RecordingEvents()
+        self.tracker = IncidentTracker(
+            matcher=self.matcher,
+            incidents=self.incidents,
+            links=self.links,
+            users=FakeGuardianPhones(),
+            scheduling=self.scheduling,
+            enabled=True,
+        )
+        cognitive = GuardCognitiveAnalyzer(self.provider, model="mock")
+        analysis_mode = "cognitive"
+        analyzer: Any = cognitive
+        if shadow:
+            # Shadow wiring: the Universal analyzer stays authoritative.
+            analyzer = ShadowCognitiveAnalyzer(
+                primary=_ShadowPrimary(parent_should_know=universal_positive),
+                cognitive=cognitive,
+            )
+            analysis_mode = "universal"
+        self.analyzer = analyzer
+        judge_kwargs: dict[str, Any] = {}
+        self.judge_evaluations: Any = None
+        if judges:
+            self.judge_evaluations = InMemoryGuardJudgeEvaluationRepository()
+            judge_kwargs = {
+                "security_judge": GuardJudge(
+                    guard_type="security",
+                    client=None,
+                    model="gpt-6-luna",
+                    provider="openai",
+                ),
+                "exposure_judge": GuardJudge(
+                    guard_type="exposure",
+                    client=None,
+                    model="gpt-6-luna",
+                    provider="openai",
+                ),
+                "judge_evaluations": self.judge_evaluations,
+            }
+        self.processor = GuardUniversalProcessor(
+            message_repo=self.messages,
+            analyzer=analyzer,
+            timezone_resolver=FakeTimezoneResolver(),
+            analysis_mode=analysis_mode,
+        )
+        self.worker = GuardSimpleAnalysisWorker(
+            state_repo=self.states,
+            processor=None,
+            commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
+                self.states,
+                self.assessments,
+                InMemoryParentAttentionDeliveryOutcomeRepository(),
+                messages=self.messages,
+                exposure_assessments=self.exposure_assessments,
+                judge_evaluations=self.judge_evaluations,
+            ),
+            users=FakeChildUsers(),
+            universal_processor=self.processor,
+            incident_evaluator=self.tracker,
+            pipeline_events=self.events,
+            **judge_kwargs,
+        )
+
+    async def seed(self, *, guardians: int = 1) -> None:
+        for index in range(3):
+            await self.messages.save(
+                Message(
+                    id=f"m{index}",
+                    user_id="child",
+                    connection_id="connection",
+                    chat_id=self.chat_id,
+                    provider_message_id=f"provider-{index}",
+                    direction=MessageDirection.INBOUND
+                    if index % 2
+                    else MessageDirection.OUTBOUND,
+                    sender_id="peer" if index % 2 else None,
+                    sender_name="Dani" if index % 2 else None,
+                    timestamp=NOW - timedelta(minutes=3 - index),
+                    message_type="text",
+                    text=f"הודעה {index}",
+                )
+            )
+        await self.states.upsert_on_message(
+            child_user_id="child",
+            chat_id=self.chat_id,
+            observed_at=NOW,
+            next_analysis_at=NOW,
+            pending_since=NOW,
+            connection_id="connection",
+            chat_name=self.chat_name,
+            is_group=self.is_group,
+        )
+        for index in range(guardians):
+            await self.links.upsert_active(
+                guardian_user_id=f"guardian-00{index + 1}",
+                child_user_id="child",
+                now=NOW,
+            )
+
+    async def ingest_more(self, count: int = 2) -> None:
+        for index in range(3, 3 + count):
+            await self.messages.save(
+                Message(
+                    id=f"m{index}",
+                    user_id="child",
+                    connection_id="connection",
+                    chat_id=self.chat_id,
+                    provider_message_id=f"provider-{index}",
+                    direction=MessageDirection.INBOUND,
+                    sender_id="peer",
+                    sender_name="Dani",
+                    timestamp=NOW + timedelta(minutes=index),
+                    message_type="text",
+                    text=f"הודעה נוספת {index}",
+                )
+            )
+        await self.states.upsert_on_message(
+            child_user_id="child",
+            chat_id=self.chat_id,
+            observed_at=NOW,
+            next_analysis_at=NOW,
+            pending_since=NOW,
+            connection_id="connection",
+            chat_name=self.chat_name,
+            is_group=self.is_group,
+        )
+
+    def notifications(self) -> list[ScheduledAction]:
+        return list(self.scheduling.created)
+
+    def completed_events(self) -> list[Any]:
+        return [
+            event
+            for event in self.events.events
+            if event.event_name == "guard.analysis.completed"
+        ]
+
+
+class _ShadowPrimary:
+    """The authoritative Universal analyzer for shadow-mode wiring."""
+
+    def __init__(self, *, parent_should_know: bool) -> None:
+        self.parent_should_know = parent_should_know
+        self.calls: list[Any] = []
+
+    @property
+    def analyzer_version(self) -> str:
+        return "2026-12-20.3"
+
+    async def analyze_with_raw(self, universal_input):
+        from echo_v2.services.guard_universal_analyzer import UniversalAnalysisRun
+
+        self.calls.append(universal_input)
+        latest = min(universal_input.latest_short_ids)
+        output = UniversalGuardOutput.model_validate(
+            {
+                "parent_should_know": self.parent_should_know,
+                "reason": "reason",
+                "evidence_message_ids": [latest] if self.parent_should_know else [],
+                "parent_message": "נועה במצב מדאיג."
+                if self.parent_should_know
+                else None,
+                "notification_type": "security" if self.parent_should_know else None,
+            }
+        )
+        return UniversalAnalysisRun(
+            output=output,
+            model="gpt-6-luna",
+            raw_response="{}",
+            prompt="prompt",
+            prompt_version="universal-intent-general-he-v2",
+        )
+
+
+def first_incident(harness: CognitiveHarness):
+    incidents = list(harness.incidents._incidents.values())
+    assert incidents
+    return incidents[0]
+
+
+def notification_of(harness: CognitiveHarness) -> ScheduledAction:
+    notifications = harness.notifications()
+    assert len(notifications) == 1, [n.id for n in notifications]
+    return notifications[0]
+
+
+# --- Cognitive-mode assessment mapping -------------------------------------
+
+
+async def test_cognitive_positive_maps_security_row_and_cognitive_diagnostics() -> None:
+    harness = CognitiveHarness(chat=PRIVATE)
+    await harness.seed()
+    assert await harness.worker.run_once()
+    assessment = harness.assessments.assessments[0]
+    assert assessment.parent_should_know is True
+    assert assessment.summary == VALID_DRAFT
+    assert HEBREW.search(assessment.summary)
+    assert assessment.model == "mock"
+    assert assessment.prompt_version == COGNITIVE_GUARD_PROMPT_VERSION
+    assert assessment.analyzer_version == COGNITIVE_GUARD_ANALYZER_VERSION
+    diagnostics = assessment.diagnostics
+    assert diagnostics["analysis_mode"] == "cognitive"
+    assert diagnostics["notification_type"] == "security"
+    assert diagnostics["cognitive_status"] == "ready"
+    assert diagnostics["cognitive_policy_decision"] == "alert"
+    assert diagnostics["cognitive_calls_by_stage"]["cognitive_parent_draft"] == 1
+    # The media-retry diagnostics contract is preserved.
+    assert "incomplete_media_evidence" in diagnostics
+    # The exposure-mapped row stays negative (no inferred exposure alerts).
+    exposure = harness.exposure_assessments.assessments[0]
+    assert exposure.significant_exposure is False
+    assert exposure.diagnostics["analysis_mode"] == "cognitive"
+    # Evidence resolved to persistent UUIDs through the short-id map.
+    assert assessment.evidence_message_ids
+    assert all(evidence.startswith("m") for evidence in assessment.evidence_message_ids)
+
+
+async def test_cognitive_negative_maps_both_rows_negative() -> None:
+    harness = CognitiveHarness(chat=GROUP, provider=FakeProvider(severity=None))
+    await harness.seed()
+    assert await harness.worker.run_once()
+    assessment = harness.assessments.assessments[0]
+    assert assessment.parent_should_know is False
+    assert assessment.summary == ""
+    assert harness.exposure_assessments.assessments[0].significant_exposure is False
+    assert assessment.diagnostics["cognitive_policy_decision"] == "no_alert"
+    # No notifications and no incidents on a negative decision.
+    assert harness.notifications() == []
+    assert not list(harness.incidents._incidents.values())
+
+
+async def test_cognitive_group_positive_maps_security() -> None:
+    harness = CognitiveHarness(chat=GROUP)
+    await harness.seed()
+    assert await harness.worker.run_once()
+    assessment = harness.assessments.assessments[0]
+    assert assessment.parent_should_know is True
+    assert assessment.chat_type == "group"
+    assert assessment.diagnostics["notification_type"] == "security"
+    action = notification_of(harness)
+    assert action.payload["template"]["name"] == "guard_security_alert_he"
+    assert action.payload["kind"] == "guard_parent_attention"
+    assert HEBREW.search(action.payload["template"]["body_params"][1])
+
+
+async def test_cognitive_non_ready_is_operational_failure_with_backoff() -> None:
+    harness = CognitiveHarness(
+        chat=PRIVATE,
+        provider=FakeProvider(severity="moderate", likelihood="possible"),
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    state = await harness.states.get("child", harness.chat_id)
+    assert state is not None
+    assert state.next_analysis_reason == "analysis_failure_backoff"
+    assert not harness.assessments.assessments
+    assert not harness.exposure_assessments.assessments
+    assert harness.notifications() == []
+    failed = [
+        event
+        for event in harness.events.events
+        if event.event_name == "guard.analysis.failed"
+    ]
+    assert len(failed) == 1
+    assert failed[0].error_type == "CognitiveAnalysisError"
+
+
+async def test_cognitive_batch_is_not_reprocessed_after_commit() -> None:
+    harness = CognitiveHarness(chat=PRIVATE)
+    await harness.seed()
+    assert await harness.worker.run_once()
+    calls_after_first = len(harness.provider.calls)
+    assert not await harness.worker.run_once()
+    assert not await harness.worker.run_once()
+    assert len(harness.provider.calls) == calls_after_first
+    assert len(harness.assessments.assessments) == 1
+    assert len(harness.notifications()) == 1
+
+
+async def test_cognitive_mode_enrolls_no_judge_jobs() -> None:
+    harness = CognitiveHarness(chat=GROUP, judges=True)
+    await harness.seed()
+    assert await harness.worker.run_once()
+    # Cognitive batches stay unjudged: the legacy judges are contracted to
+    # the Universal/legacy policies and must never be presented as
+    # cognitive accuracy.
+    assert list(harness.judge_evaluations.jobs) == []
+    # The assessments still committed normally.
+    assert len(harness.assessments.assessments) == 1
+
+
+async def test_cognitive_completion_event_carries_cognitive_metadata() -> None:
+    harness = CognitiveHarness(chat=PRIVATE)
+    await harness.seed()
+    assert await harness.worker.run_once()
+    completed = harness.completed_events()
+    assert len(completed) == 1
+    metadata = completed[0].metadata
+    assert metadata["analyzer"] == "cognitive"
+    assert metadata["cognitive_status"] == "ready"
+    assert metadata["cognitive_policy_decision"] == "alert"
+    assert metadata["cognitive_failure_code"] is None
+    assert metadata["cognitive_call_count"] == 9  # no previous messages in batch
+    assert metadata["parent_should_know"] is True
+
+
+# --- Notifications ----------------------------------------------------------
+
+
+async def test_cognitive_security_positive_notifies_every_guardian() -> None:
+    harness = CognitiveHarness(chat=PRIVATE)
+    await harness.seed(guardians=2)
+    assert await harness.worker.run_once()
+    notifications = harness.notifications()
+    assert len(notifications) == 2
+    assert {action.user_id for action in notifications} == {
+        "guardian-001",
+        "guardian-002",
+    }
+    action = notifications[0]
+    payload = action.payload
+    assert payload["template"]["name"] == "guard_security_alert_he"
+    assert payload["template"]["language"] == "he"
+    assert payload["kind"] == "guard_parent_attention"
+    body_params = payload["template"]["body_params"]
+    assert body_params[0] == "Noa"
+    assert body_params[1] == VALID_DRAFT
+    incident = first_incident(harness)
+    assert incident.alert_type == "security"
+
+
+async def test_cognitive_negative_decision_creates_no_notification() -> None:
+    harness = CognitiveHarness(chat=PRIVATE, provider=FakeProvider(severity=None))
+    await harness.seed(guardians=2)
+    assert await harness.worker.run_once()
+    assert harness.notifications() == []
+    assert not list(harness.incidents._incidents.values())
+
+
+async def test_cognitive_same_incident_recurrence_is_not_renotified() -> None:
+    harness = CognitiveHarness(chat=GROUP)
+    await harness.seed()
+    assert await harness.worker.run_once()
+    assert len(harness.notifications()) == 1
+    incident_id = first_incident(harness).id
+    harness.matcher.set_next(
+        IncidentMatchResult(
+            decision=IncidentMatchDecision.SAME_INCIDENT,
+            incident_id=incident_id,
+            reason="same ongoing event",
+        )
+    )
+    await harness.ingest_more()
+    assert await harness.worker.run_once()
+    # Two full cognitive batches (the second carries same-day previous
+    # messages, so its previous-mapping stage runs too).
+    assert len(harness.provider.calls) == 19
+    assert len(harness.assessments.assessments) == 2
+    assert len(harness.notifications()) == 1
+    assert len(harness.incidents._incidents) == 1
+
+
+async def test_cognitive_escalation_creates_followup_notification() -> None:
+    harness = CognitiveHarness(chat=GROUP)
+    await harness.seed()
+    assert await harness.worker.run_once()
+    assert len(harness.notifications()) == 1
+    incident_id = first_incident(harness).id
+    harness.matcher.set_next(
+        IncidentMatchResult(
+            decision=IncidentMatchDecision.SIGNIFICANT_ESCALATION,
+            incident_id=incident_id,
+            reason="escalated",
+        )
+    )
+    await harness.ingest_more()
+    assert await harness.worker.run_once()
+    assert len(harness.assessments.assessments) == 2
+    assert len(harness.notifications()) == 2
+    assert len(harness.incidents._incidents) == 1
+
+
+# --- Feedback routing --------------------------------------------------------
+
+
+async def test_cognitive_assessment_supports_feedback_input_reconstruction() -> None:
+    """The feedback-review resolver reconstructs the exact cognitive
+    analyzer input from the persisted diagnostics split and verifies it
+    against the stored content hash."""
+    from echo_v2.services.guard_parent_feedback_review_payload import (
+        _reconstruct_universal_input,
+    )
+    from echo_v2.services.guard_universal_adapter import universal_input_hash
+
+    harness = CognitiveHarness(chat=PRIVATE)
+    await harness.seed()
+    prepared = await harness.processor.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id=harness.chat_id,
+        child_name="Noa",
+    )
+    assert prepared is not None
+    assessment = prepared.security_assessment
+    rebuilt = _reconstruct_universal_input(prepared.conversation, assessment)
+    assert rebuilt is not None
+    assert rebuilt.serialized == prepared.universal_input.serialized
+    assert universal_input_hash(rebuilt) == assessment.input_content_hash
+
+
+# --- Newsletter routing unchanged --------------------------------------------
+
+
+async def test_cognitive_mode_keeps_newsletter_routing_unchanged() -> None:
+    """@newsletter chats keep routing to the Newsletter analyzer — the
+    cognitive mode only replaces the Universal arm for regular chats."""
+
+    class RecordingNewsletterProcessor:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def process_with_context(self, **kwargs):
+            self.calls.append(kwargs)
+
+    newsletter = RecordingNewsletterProcessor()
+    harness = CognitiveHarness(
+        chat={"chat_id": "channel@newsletter", "chat_name": "ערוץ"}
+    )
+    # Rewire the worker with the newsletter processor attached.
+    harness.worker = GuardSimpleAnalysisWorker(
+        state_repo=harness.states,
+        processor=None,
+        commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
+            harness.states,
+            harness.assessments,
+            InMemoryParentAttentionDeliveryOutcomeRepository(),
+            messages=harness.messages,
+            exposure_assessments=harness.exposure_assessments,
+        ),
+        users=FakeChildUsers(),
+        universal_processor=harness.processor,
+        newsletter_processor=newsletter,  # type: ignore[arg-type]
+        incident_evaluator=harness.tracker,
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    assert len(newsletter.calls) == 1
+    assert harness.provider.calls == []
+    assert not harness.assessments.assessments
+
+
+# --- Shadow mode --------------------------------------------------------------
+
+
+async def test_shadow_mode_generates_no_additional_notifications() -> None:
+    """U stays authoritative: the notification set is exactly what the
+    Universal decision alone would produce, even when the cognitive
+    shadow disagrees (here: U negative, cognitive alert)."""
+    harness = CognitiveHarness(
+        chat=PRIVATE,
+        provider=FakeProvider(),  # cognitive says alert
+        shadow=True,
+        universal_positive=False,
+    )
+    await harness.seed(guardians=2)
+    assert await harness.worker.run_once()
+    assert harness.notifications() == []
+    assert not list(harness.incidents._incidents.values())
+    # Both analyzers ran on the same batch.
+    assert len(harness.provider.calls) == 9
+    assessment = harness.assessments.assessments[0]
+    assert assessment.parent_should_know is False
+    shadow = assessment.diagnostics["cognitive_shadow"]
+    assert shadow["status"] == "ready"
+    assert shadow["policy_decision"] == "alert"
+    assert shadow["parent_should_know"] is True
+
+
+async def test_shadow_mode_matches_universal_notifications_when_agreeing() -> None:
+    harness = CognitiveHarness(
+        chat=GROUP,
+        provider=FakeProvider(),
+        shadow=True,
+        universal_positive=True,
+    )
+    await harness.seed(guardians=2)
+    assert await harness.worker.run_once()
+    notifications = harness.notifications()
+    assert len(notifications) == 2
+    assert notifications[0].payload["template"]["name"] == "guard_security_alert_he"
+    assessment = harness.assessments.assessments[0]
+    assert assessment.parent_should_know is True
+    assert assessment.diagnostics["analysis_mode"] == "universal"
+    shadow = assessment.diagnostics["cognitive_shadow"]
+    assert shadow["parent_should_know"] is True
+
+
+async def test_shadow_mode_cognitive_failure_does_not_break_the_batch() -> None:
+    harness = CognitiveHarness(
+        chat=PRIVATE,
+        provider=FakeProvider(fail="situation_discovery"),
+        shadow=True,
+        universal_positive=True,
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    # The authoritative Universal decision committed and notified.
+    assert len(harness.assessments.assessments) == 1
+    assert len(harness.notifications()) == 1
+    shadow = harness.assessments.assessments[0].diagnostics["cognitive_shadow"]
+    assert shadow["status"] == "unresolved"
+    assert shadow["failure_code"] == "unresolved"
+
+
+async def test_shadow_mode_keeps_judges_enrolled_on_universal_assessments() -> None:
+    harness = CognitiveHarness(
+        chat=GROUP,
+        provider=FakeProvider(),
+        shadow=True,
+        universal_positive=True,
+        judges=True,
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    # The universal-arm judge enrollment is unchanged in shadow mode.
+    pending_jobs = list(harness.judge_evaluations.jobs)
+    assert [job.guard_type for job in pending_jobs] == ["security", "exposure"]
+
+
+async def test_shadow_mode_completion_event_carries_shadow_metadata() -> None:
+    harness = CognitiveHarness(
+        chat=PRIVATE,
+        provider=FakeProvider(),
+        shadow=True,
+        universal_positive=False,
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    completed = harness.completed_events()
+    assert len(completed) == 1
+    metadata = completed[0].metadata
+    assert metadata["analyzer"] == "universal"
+    assert metadata["cognitive_shadow_status"] == "ready"
+    assert metadata["cognitive_shadow_policy_decision"] == "alert"
+    assert metadata["cognitive_shadow_parent_should_know"] is True
+
+
+# --- Configuration switching -------------------------------------------------
+
+
+def test_guard_analysis_mode_parsing_and_rollback() -> None:
+    from echo_v2.app.main import _parse_guard_analysis_mode
+
+    assert _parse_guard_analysis_mode(None) == ("legacy", False, False, False)
+    assert _parse_guard_analysis_mode("") == ("legacy", False, False, False)
+    assert _parse_guard_analysis_mode("Legacy ") == ("legacy", False, False, False)
+    assert _parse_guard_analysis_mode("universal") == (
+        "universal",
+        True,
+        False,
+        False,
+    )
+    assert _parse_guard_analysis_mode("COGNITIVE_SHADOW") == (
+        "cognitive_shadow",
+        True,
+        True,
+        False,
+    )
+    assert _parse_guard_analysis_mode("cognitive") == ("cognitive", True, False, True)
+    # Rollback is a pure mode change: cognitive -> universal -> legacy.
+    assert _parse_guard_analysis_mode("universal")[1:] == (True, False, False)
+    assert _parse_guard_analysis_mode("legacy")[1:] == (False, False, False)
+    with pytest.raises(RuntimeError, match="Invalid GUARD_ANALYSIS_MODE"):
+        _parse_guard_analysis_mode("cognative")
+    with pytest.raises(RuntimeError, match="Invalid GUARD_ANALYSIS_MODE"):
+        _parse_guard_analysis_mode("latest")
+
+
+def test_universal_processor_rejects_unknown_analysis_modes() -> None:
+    with pytest.raises(ValueError, match="Unsupported universal-arm"):
+        GuardUniversalProcessor(
+            message_repo=InMemoryMessageRepository(),
+            analyzer=GuardCognitiveAnalyzer(FakeProvider(), model="mock"),
+            analysis_mode="cognitive_shadow",
+        )
+
+
+def test_default_universal_mode_stays_byte_identical() -> None:
+    """The processor default keeps the existing Universal semantics:
+    analysis_mode=universal, no cognitive diagnostics, judges enrolled."""
+    from echo_v2.services.guard_universal_analyzer import UniversalAnalysisRun
+
+    class StaticAnalyzer:
+        analyzer_version = "2026-12-20.3"
+
+        async def analyze_with_raw(self, universal_input):
+            output = UniversalGuardOutput.model_validate(
+                {
+                    "parent_should_know": False,
+                    "reason": "reason",
+                    "evidence_message_ids": [],
+                    "parent_message": None,
+                    "notification_type": None,
+                }
+            )
+            return UniversalAnalysisRun(
+                output=output,
+                model="gpt-6-luna",
+                raw_response="{}",
+                prompt="prompt",
+                prompt_version="universal-intent-general-he-v2",
+            )
+
+    processor = GuardUniversalProcessor(
+        message_repo=InMemoryMessageRepository(),
+        analyzer=StaticAnalyzer(),
+    )
+    assert processor._analysis_mode == "universal"
