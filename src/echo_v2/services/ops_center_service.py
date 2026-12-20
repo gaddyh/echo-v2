@@ -1944,7 +1944,8 @@ class OpsCenterService:
               FROM ai_usage_events
              WHERE operation IN ('guard_security', 'guard_exposure',
                                  'guard_newsletter', 'guard_incident_match',
-                                 'guard_universal', 'wfm_analyzer')
+                                 'guard_universal', 'guard_cognitive',
+                                 'wfm_analyzer')
                AND created_at >= :since
              GROUP BY operation, status
             """,
@@ -1967,7 +1968,7 @@ class OpsCenterService:
               FROM ai_usage_events
              WHERE operation IN (
                    'guard_security', 'guard_exposure', 'guard_newsletter',
-                   'guard_universal', 'wfm_analyzer')
+                   'guard_universal', 'guard_cognitive', 'wfm_analyzer')
                AND created_at >= :since
              GROUP BY operation
             """,

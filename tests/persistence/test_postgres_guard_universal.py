@@ -30,10 +30,12 @@ from echo_v2.services.guard_universal_adapter import (
 from echo_v2.services.guard_universal_analyzer import (
     UNIVERSAL_GUARD_PROMPT_SHA256,
     UNIVERSAL_GUARD_SCHEMA_SHA256,
+    AnalyzerReviewRequired,
     UniversalGuardOutput,
     universal_guard_prompt_for,
 )
 from echo_v2.services.guard_universal_payload import build_universal_input
+from echo_v2.services.guard_universal_processor import GuardUniversalProcessor
 from tests.persistence.conftest import insert_user
 
 pytestmark = pytest.mark.asyncio
@@ -427,3 +429,112 @@ async def test_exposure_failure_rolls_back_the_whole_batch(
     # Nothing persisted, nothing marked processed — the retry starts clean.
     assert rows == 0
     assert processed == 0
+
+
+class _ReviewRequiredAnalyzer:
+    """A cognitive-arm analyzer that reaches a valid unresolved outcome."""
+
+    analyzer_version = "2026-12-21.1"
+
+    async def analyze_with_raw(self, universal_input):
+        raise AnalyzerReviewRequired(
+            {
+                "cognitive_status": "requires_review",
+                "cognitive_policy_decision": "review",
+                "cognitive_failure_code": "requires_review",
+                "model": "mock",
+                "prompt_version": "cognitive-v1-hebrew-draft",
+                "analyzer_version": "2026-12-21.1",
+            }
+        )
+
+
+async def test_review_outcome_commit_is_atomic_with_checkpoint(
+    session_factory, clean_db
+) -> None:
+    """A valid requires_review outcome commits both null rows and the
+    checkpoint in ONE transaction — never deferred, never retried and
+    never a negative decision."""
+    child = await insert_user(session_factory, "+972546610704")
+    connection_id = await _connection(session_factory, child)
+    message_ids = await _seed_chat(
+        session_factory,
+        child=child,
+        connection_id=connection_id,
+        chat_id="review@c.us",
+        is_group=False,
+    )
+    processor = GuardUniversalProcessor(
+        message_repo=PostgresMessageRepository(session_factory),
+        analyzer=_ReviewRequiredAnalyzer(),
+        analysis_mode="cognitive",
+    )
+    prepared = await processor.process_with_context(
+        child_user_id=child,
+        connection_id=connection_id,
+        chat_id="review@c.us",
+        child_name="Noa",
+        as_of=NOW,
+    )
+    assert prepared is not None
+    assert prepared.security_assessment.parent_should_know is None
+    repository = PostgresGuardSimpleAssessmentRepository(session_factory)
+    outcome = await repository.commit_batch_outcome(
+        child_user_id=child,
+        chat_id="review@c.us",
+        target_version=1,
+        assessment=prepared.security_assessment,
+        processed_message_ids=list(prepared.conversation.pending_message_ids),
+        analyzed_at=NOW,
+        judge_job=None,
+        exposure_assessment=prepared.exposure_assessment,
+        exposure_judge_job=None,
+        parent_should_know=None,
+    )
+    # NOT deferred — the review outcome is a decision, not a media retry.
+    assert outcome.status == "committed"
+    assert outcome.security_assessment_id
+    assert outcome.exposure_assessment_id
+
+    from sqlalchemy import text
+
+    async with session_factory() as session:
+        security = (
+            await session.execute(
+                text(
+                    "SELECT parent_should_know, reason, model, diagnostics "
+                    "FROM guard_simple_assessments WHERE id = :id"
+                ),
+                {"id": outcome.security_assessment_id},
+            )
+        ).one()
+        exposure = (
+            await session.execute(
+                text(
+                    "SELECT significant_exposure FROM guard_exposure_assessments "
+                    "WHERE id = :id"
+                ),
+                {"id": outcome.exposure_assessment_id},
+            )
+        ).one()
+        processed = (
+            await session.execute(
+                text(
+                    "SELECT count(*) FROM messages WHERE id = ANY(:ids) "
+                    "AND guard_processed_at IS NOT NULL"
+                ),
+                {"ids": message_ids},
+            )
+        ).scalar_one()
+
+    # Operational nulls — semantic uncertainty, never negative decisions.
+    assert security.parent_should_know is None
+    assert exposure.significant_exposure is None
+    assert security.reason == "requires_review"
+    assert security.model == "mock"
+    assert security.diagnostics["semantic_uncertainty"] is True
+    assert security.diagnostics["cognitive_requires_review"] is True
+    assert security.diagnostics["cognitive_status"] == "requires_review"
+    assert security.diagnostics["analysis_mode"] == "cognitive"
+    # The checkpoint advanced for the full batch (no automatic retry).
+    assert processed == len(message_ids)

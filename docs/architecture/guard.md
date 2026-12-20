@@ -402,6 +402,106 @@ Newsletter routing is unchanged in both modes.
   (the ingestion/builder classification); unknown ids keep the legacy
   group template. Negatives deliver nothing.
 
+## Cognitive Analyzer (fifth arm — pinned external package, default off)
+
+`GUARD_ANALYSIS_MODE=cognitive` replaces the Universal arm's analyzer
+with the pinned `guardmyteen_ai` package's `CognitiveAnalyzer`
+(`services/guard_cognitive_analyzer.py`; dependency pinned to commit
+`979a50c764a60157f89c4f4d10863891d5c0f8cf` in `pyproject.toml` —
+installed only on Python ≥ 3.12 via an environment marker, production
+and CI run 3.13). `cognitive_shadow` evaluates the same runtime
+alongside the authoritative Universal analyzer without generating
+additional notifications; `universal` (the arm default) and `legacy`
+(the mode default) keep the existing behavior byte-identically. Mode
+switching is a pure environment change — immediate rollback without a
+code deployment. **Not activated in production** — cutover requires
+explicit approval.
+
+- **Runtime reuse**: one process-wide `httpx.AsyncClient`,
+  `OpenAIProvider` and analyzer instance are constructed at startup and
+  shared across batches (the package bounds concurrent provider calls
+  with one semaphore per analyzer instance); the client closes on
+  shutdown. Configurable: `GUARD_COGNITIVE_LLM_MODEL` (default
+  `gpt-6-luna`), `GUARD_COGNITIVE_TIMEOUT_SECONDS` (300),
+  `GUARD_COGNITIVE_MAX_CALLS` (250, per batch),
+  `GUARD_COGNITIVE_MAX_CONCURRENCY` (8).
+- **Input**: the analyzer consumes the exact existing
+  `UniversalInput.serialized` envelope unchanged — same Conversation
+  Builder V2, batching, quiet periods, day-scoped windows, context
+  limits and pending-message integrity invariants (the package
+  re-validates the envelope: channel, monitored-child identity, id/sender
+  format, window sizes). Newsletter routing is unchanged in all modes.
+- **Output compatibility**: a `ready` run's decision maps onto the
+  existing `UniversalGuardOutput` contract (positives always route
+  `security` — the cognitive policy addresses harm to the monitored
+  teenager; independent environmental exposure detection is out of
+  scope and no Exposure alerts are inferred) and passes the existing
+  deterministic validation and evidence mapping through the unchanged
+  compatibility adapter; the processor persists both mapped rows via
+  the unchanged atomic commit. The Echo adapter version
+  (`2026-12-21.1`) and the package analyzer version
+  (`cognitive-v1-hebrew-draft`, also the `prompt_version` namespace)
+  keep analyzer populations distinguishable.
+- **Non-ready statuses are never negatives — split by semantics**:
+  `requires_review` is a VALID but unresolved policy outcome (the
+  pipeline completed; the frozen policy could not reach a sufficiently
+  confident decision — semantic uncertainty, not a technical failure):
+  the processor persists it as an operational-null pair carrying the
+  existing ``semantic_uncertainty`` diagnostics marker (so the Ops
+  Center's semantic-uncertain null bucket, telemetry and null-kind
+  classifications surface it), committed atomically with the checkpoint
+  through the unchanged ``commit_batch_outcome`` — the batch is marked
+  processed and is NOT automatically retried (genuinely new messages
+  trigger a new analysis normally), no notification is sent (the
+  tracker skips null decisions), and the rows never enter binary
+  quality-metric denominators. The rows preserve the input message
+  ids, section split and content hash so the feedback-review resolver
+  can reconstruct the exact analyzer input for later authorized human
+  review; they deliberately carry NO media-retry diagnostics (the
+  media-deferral commit path would otherwise defer instead of marking
+  processed). `partial_alert` (an established alert decision with
+  invalid stage outputs), `invalid_draft` (message generation failed
+  on a positive decision) and `unresolved` (provider failures,
+  deadlines, budget exhaustion, invalid outputs) remain technical
+  failures that raise `CognitiveAnalysisError`: nothing is persisted,
+  no message is marked processed, the worker's failure backoff (fixed
+  300 s cadence) retries, and no notification is sent — an established
+  alert decision is preserved in the pending batch until it delivers
+  or fails loudly, never silently discarded. There is never a
+  per-decision fallback to the Universal analyzer.
+- **Shadow mode** (`cognitive_shadow`): the Universal analyzer stays
+  authoritative (decisions, notifications, judges, checkpoint); the
+  cognitive run is recorded as dimension-level `cognitive_shadow`
+  diagnostics on the committed assessments plus `guard_cognitive` usage
+  rows and `cognitive_shadow_*` event metadata — never any additional
+  notification, incident or assessment row. Shadow failures never break
+  the authoritative batch.
+- **Judges**: cognitive-mode batches are NOT enrolled for the legacy
+  Security/Exposure judges — those judges are contracted to the
+  Universal/legacy analyzer policies, and their verdicts on cognitive
+  decisions must never be presented as cognitive accuracy (judge
+  redesign is out of scope). Shadow mode keeps the universal judge
+  enrollment unchanged. The representative sampling / PPI estimation
+  infrastructure is unchanged and covers universal/legacy populations;
+  cognitive populations have no judge-based coverage yet.
+- **Observability** (dimensions only — never conversation content or
+  stage traces; the package's `trace` is never requested): per batch the
+  adapter records the analyzer version, pinned package revision, frozen
+  per-stage prompt hashes (`prompt_hashes()`), effective models, final
+  policy decision, runtime status, latency, input/output tokens, calls
+  per stage and failure codes — in `ai_usage_events`
+  (`operation='guard_cognitive'`), both mapped assessments'
+  `diagnostics` (`cognitive_*` keys) and the `guard.analysis.completed`
+  event (`analyzer=cognitive`). Ops Center whitelists include the
+  operation and the AI runtime panel carries the cognitive settings.
+- **Worker lifecycle considerations**: the per-chat advisory lock and
+  sequential per-poll chat processing are unchanged; a cognitive batch
+  holds its chat's lock for up to `GUARD_COGNITIVE_TIMEOUT_SECONDS`,
+  and `run_once` processes due chats sequentially, so one slow batch
+  delays other due chats within the same poll — bounded by the timeout
+  configuration. Concurrent workers remain safe through the unchanged
+  per-chat lock plus idempotent marking.
+
 ## Incident Tracker
 
 - `IncidentTracker` provides semantic deduplication for parent notifications

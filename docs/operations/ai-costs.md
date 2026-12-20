@@ -25,6 +25,20 @@ for where these numbers are rendered).
   retries and manual reanalysis get new invocation IDs (separate rows).
 - Usage persistence failure does NOT fail the AI analysis; it is logged
   and surfaced via the recorder's error path.
+- Cognitive Analyzer batches (`GUARD_ANALYSIS_MODE=cognitive_shadow` /
+  `cognitive`, default off) are multi-call: one `guard_cognitive` ledger
+  row per batch carries the aggregated input/output tokens, per-stage
+  call counts, runtime status and failure codes (`usage_details`) — a
+  single batch can consume dozens of provider calls bounded by
+  `GUARD_COGNITIVE_MAX_CALLS` (default 250) and `GUARD_COGNITIVE_TIMEOUT_SECONDS`
+  (default 300). A valid-but-unresolved `requires_review` outcome is a
+  COMPLETED analysis and records as a successful billable run with
+  `cognitive_status='requires_review'` (never an error, never a negative
+  in quality metrics). Shadow mode runs BOTH the Universal analyzer
+  (`guard_universal`) and the cognitive runtime per batch. The
+  `guardmyteen_ai` package transport (raw Responses API via its own
+  httpx client) does not report cached-token telemetry — `cached_tokens`
+  stays NULL for `guard_cognitive` rows (missing telemetry, not zero).
 
 ## Prompt-cache telemetry
 

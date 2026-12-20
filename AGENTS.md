@@ -84,7 +84,15 @@ Migrations: `src/echo_v2/persistence/alembic/versions/` (head
   `universal-intent-general-he-v2` plus the group-chat
   `universal-intent-general-he-v2-exposure-threshold` variant, default
   `legacy` with byte-identical legacy behavior) is implemented; no
-  production cutover has occurred.
+  production cutover has occurred. The Cognitive Analyzer arm
+  (`GUARD_ANALYSIS_MODE=cognitive_shadow` / `cognitive`, the pinned
+  `guardmyteen_ai` package runtime behind the Universal processor —
+  see `docs/architecture/guard.md` → Cognitive Analyzer) is implemented
+  and default-off; valid-but-unresolved cognitive outcomes
+  (`requires_review`) persist as semantic-uncertainty nulls for human
+  review (never negatives, no automatic retry), technical cognitive
+  failures retry with backoff, and it is not activated in production
+  pending explicit cutover approval.
 - Full procedures: `docs/engineering-procedures.md`
   (investigation, planning, implementation, evaluation, datasets,
   production investigation, database safety, documentation

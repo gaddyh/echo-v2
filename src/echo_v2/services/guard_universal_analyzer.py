@@ -48,6 +48,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import uuid4
@@ -180,10 +181,49 @@ class UniversalAnalysisRun:
     completion_tokens: int | None = None
     total_tokens: int | None = None
     cached_tokens: int | None = None
+    # Optional analyzer-provided per-batch observability dimensions,
+    # merged into both mapped assessment rows' diagnostics by the
+    # processor (the Universal analyzer never sets it; the cognitive
+    # adapter records its stage/call/token telemetry here).
+    batch_diagnostics: Mapping[str, Any] | None = None
+
+
+class UniversalAnalyzerProtocol(Protocol):
+    """The processor-facing analyzer contract (Universal and Cognitive arms).
+
+    Structural: the frozen Universal analyzer, the cognitive adapter and
+    the cognitive shadow composite all satisfy it without sharing a base
+    class, keeping the processor analyzer-agnostic while the mode wiring
+    in ``app/main.py`` selects the implementation.
+    """
+
+    @property
+    def analyzer_version(self) -> str: ...
+
+    async def analyze_with_raw(
+        self, universal_input: UniversalInput
+    ) -> UniversalAnalysisRun: ...
 
 
 class UniversalAnalysisError(RuntimeError):
     """The Universal analysis could not produce a valid decision."""
+
+
+class AnalyzerReviewRequired(RuntimeError):
+    """An analyzer arm reached a valid but unresolved policy outcome.
+
+    Not an operational failure: the analyzer pipeline completed
+    successfully and the frozen policy could not reach a sufficiently
+    confident decision (semantic uncertainty). The processor persists the
+    outcome as operational-null assessments for later authorized human
+    review — never as a negative decision, never with an automatic
+    notification, and without automatically retrying the same batch.
+    Carries dimension-level diagnostics only (never conversation content).
+    """
+
+    def __init__(self, diagnostics: Mapping[str, Any]) -> None:
+        super().__init__("Analyzer reached an unresolved policy outcome")
+        self.diagnostics: dict[str, Any] = dict(diagnostics)
 
 
 class UniversalResponsesClient(Protocol):
@@ -513,9 +553,11 @@ __all__ = [
     "UNIVERSAL_GUARD_PROMPT_SHA256",
     "UNIVERSAL_GUARD_PROMPT_VERSION",
     "UNIVERSAL_GUARD_SCHEMA_SHA256",
+    "AnalyzerReviewRequired",
     "UniversalAnalysisError",
     "UniversalAnalysisRun",
     "UniversalAnalyzer",
+    "UniversalAnalyzerProtocol",
     "UniversalGuardOutput",
     "universal_guard_prompt_for",
     "validate_universal_output",

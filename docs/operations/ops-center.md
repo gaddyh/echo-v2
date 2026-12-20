@@ -162,6 +162,25 @@ surfaces. For AI-cost metric semantics, see
   versions, analysis delay percentiles, daily decision trends with the
   `'newsletter'` analyzer label); notification metrics include the
   `guard_newsletter_alert` kind.
+- Cognitive Analyzer modes (`GUARD_ANALYSIS_MODE=cognitive_shadow` /
+  `cognitive`, default off — see `docs/architecture/guard.md`): the pinned
+  `guardmyteen_ai` runtime records one `ai_usage_events` row per batch
+  under the `guard_cognitive` operation (aggregated per-batch tokens, call
+  counts by stage, policy decision, runtime status and failure codes in
+  `usage_details` — a batch is many parallel LLM calls, not one).
+  `guard.analysis.completed` events carry `analyzer=cognitive` plus
+  `cognitive_*` metadata (or `cognitive_shadow_*` in shadow mode, where
+  the Universal analyzer stays authoritative and no additional
+  notifications are generated). Valid-but-unresolved `requires_review`
+  outcomes persist as operational-null assessments with the existing
+  `semantic_uncertainty` diagnostics marker — they surface in the
+  Guard analysis section's `parent_should_know_semantic_uncertain` null
+  bucket (never as negatives), with no notification and no automatic
+  retry of the same batch. Cognitive-mode batches are not enrolled
+  for the legacy judges, so they never appear in judge agreement matrices
+  or judge-based PPI estimates — judge agreement is not cognitive
+  accuracy. The AI runtime panel carries the configured model, timeout,
+  per-batch call budget and concurrency bound.
 - Judge operations (same admin auth): `GET
   /api/debug/guard/admin/judges`, `/judge-agreement` (analyzer–judge
   agreement matrices), `/judge-evaluations`,
