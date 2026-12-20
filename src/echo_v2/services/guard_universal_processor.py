@@ -1,0 +1,369 @@
+"""Calendar-day processor for the Universal Guard Analyzer (Baseline B arm).
+
+Mirrors :class:`GuardSimpleProcessor` — the same durable pending-message
+selection, day-scoped windows, straggler re-anchoring, enrichment and
+identity semantics via the shared :class:`SimpleGuardConversationBuilder` —
+but performs exactly one Universal Analyzer LLM call per eligible batch and
+maps the decision to the Security and Exposure assessment contracts through
+the compatibility adapter.
+
+Backend gates (mode-independent, preserved from the legacy processor):
+
+- **Identity gate** (applied before the LLM call — the frozen contract
+  requires the monitored child's name, and the legacy identity verification
+  nulls the decision, so the call is skipped entirely): a connection
+  mismatch, missing sender attribution or a blank configured name produces
+  an operational null pair without any analyzer call.
+- **Media deferral**: incomplete media evidence with no usable text
+  produces an operational null pair without any analyzer call; a negative
+  decision with incomplete media is also nulled and retried when the
+  enrichment completes (identical to the legacy security semantics).
+- **Integrity**: every selected pending message must appear in the
+  ``latest_messages`` section of the actual analyzer input
+  (:class:`GuardProcessingIntegrityError` otherwise — a message is never
+  marked processed without analysis).
+
+Operational failures (analyzer exceptions) propagate to the worker —
+nothing is persisted and the batch is retried with backoff.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from typing import Protocol
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from echo_v2.domain.guard_exposure import ExposureAssessment
+from echo_v2.domain.guard_simple import (
+    ChildRole,
+    SafetyAssessment,
+    SimpleConversation,
+)
+from echo_v2.persistence.chat_repositories import MessageRepository
+from echo_v2.persistence.guard_simple_repositories import (
+    GuardProcessingIntegrityError,
+)
+from echo_v2.services.guard_conversation import SimpleGuardConversationBuilder
+from echo_v2.services.guard_universal_adapter import (
+    adapt_universal_decision,
+)
+from echo_v2.services.guard_universal_analyzer import (
+    UNIVERSAL_GUARD_PROMPT_SHA256,
+    UNIVERSAL_GUARD_SCHEMA_SHA256,
+    UniversalAnalysisRun,
+    UniversalAnalyzer,
+)
+from echo_v2.services.guard_universal_payload import (
+    UniversalInput,
+    build_universal_input,
+)
+from echo_v2.services.media_enrichment import MediaEnrichmentService
+
+__all__ = [
+    "DEFAULT_UNIVERSAL_GUARD_MAX_NEW_MESSAGES",
+    "DEFAULT_UNIVERSAL_GUARD_MESSAGE_CAP",
+    "GuardUniversalPreparedAnalysis",
+    "GuardUniversalProcessor",
+]
+
+_logger = logging.getLogger("echo_v2.services.guard_universal_processor")
+
+DEFAULT_UNIVERSAL_GUARD_TIMEZONE = "Asia/Jerusalem"
+DEFAULT_UNIVERSAL_GUARD_MESSAGE_CAP = 50
+DEFAULT_UNIVERSAL_GUARD_MAX_NEW_MESSAGES = 40
+
+
+class ChildTimezoneResolver(Protocol):
+    async def get_timezone(self, child_user_id: str) -> str | None: ...
+
+
+@dataclass(frozen=True)
+class GuardUniversalPreparedAnalysis:
+    security_assessment: SafetyAssessment
+    exposure_assessment: ExposureAssessment
+    conversation: SimpleConversation
+    universal_input: UniversalInput
+    analyzer_run: UniversalAnalysisRun | None = None
+
+
+def _media_diagnostics(conversation: SimpleConversation) -> dict[str, object]:
+    """The legacy media-retry diagnostics (commit-path deferral contract)."""
+    return {
+        "incomplete_media_evidence": conversation.incomplete_media_evidence,
+        "retryable_media_evidence": any(
+            message.enrichment_status in {"pending", "processing", "failed"}
+            for message in conversation.messages
+            if message.enrichment_status is not None
+        ),
+        "next_media_retry_at": min(
+            (
+                message.next_retry_at
+                for message in conversation.messages
+                if message.next_retry_at is not None
+            ),
+            default=None,
+        ),
+    }
+
+
+class GuardUniversalProcessor:
+    def __init__(
+        self,
+        *,
+        message_repo: MessageRepository,
+        analyzer: UniversalAnalyzer,
+        timezone_resolver: ChildTimezoneResolver | None = None,
+        conversation_builder: SimpleGuardConversationBuilder | None = None,
+        enrichment_service: MediaEnrichmentService | None = None,
+        max_messages: int = DEFAULT_UNIVERSAL_GUARD_MESSAGE_CAP,
+        max_new_messages: int = DEFAULT_UNIVERSAL_GUARD_MAX_NEW_MESSAGES,
+    ) -> None:
+        if max_messages < 1:
+            raise ValueError("max_messages must be positive")
+        if max_new_messages < 1:
+            raise ValueError("max_new_messages must be positive")
+        if max_new_messages > max_messages:
+            raise ValueError("max_new_messages must not exceed max_messages")
+        self._analyzer = analyzer
+        self._timezone_resolver = timezone_resolver
+        self._builder = conversation_builder or SimpleGuardConversationBuilder(
+            message_repo,
+            max_messages=max_messages,
+            max_new_messages=max_new_messages,
+            enrichment_service=enrichment_service,
+        )
+
+    async def process_with_context(
+        self,
+        *,
+        child_user_id: str,
+        connection_id: str,
+        chat_id: str,
+        child_name: str,
+        as_of: datetime | None = None,
+        target_version: int | None = None,
+        chat_name: str | None = None,
+    ) -> GuardUniversalPreparedAnalysis | None:
+        observed_at = _aware_utc(as_of or datetime.now(timezone.utc))
+        _logger.info(
+            "universal processor start child_user_id=%s chat_id=%s as_of=%s",
+            child_user_id,
+            chat_id,
+            observed_at,
+        )
+        timezone_name = await self._timezone(child_user_id)
+        conversation = await self._builder.build(
+            child_user_id=child_user_id,
+            child_name=child_name,
+            connection_id=connection_id,
+            chat_id=chat_id,
+            timezone_name=timezone_name,
+            as_of=observed_at,
+            chat_name=chat_name,
+        )
+        if not conversation.pending_message_ids:
+            _logger.info(
+                "universal processor no pending messages child_user_id=%s chat_id=%s",
+                child_user_id,
+                chat_id,
+            )
+            return None
+        missing = set(conversation.pending_message_ids) - {
+            message.id for message in conversation.messages
+        }
+        if missing:
+            raise GuardProcessingIntegrityError(
+                "selected pending messages missing from the analyzer input "
+                f"for {child_user_id}/{chat_id}: {sorted(missing)}"
+            )
+        identity_verified = conversation.identity_verified and bool(child_name.strip())
+        if not identity_verified:
+            # The frozen contract requires the monitored child's configured
+            # name; the legacy identity gate nulls the decision, so the LLM
+            # call is skipped entirely (same persisted outcome, no cost).
+            return self._operational_null(
+                conversation=conversation,
+                target_version=target_version,
+                reason=conversation.identity_reason
+                or "The child's configured name is unavailable.",
+                summary=(
+                    "The monitored child's identity could not be verified in "
+                    "this context."
+                ),
+                identity_reason=conversation.identity_reason,
+            )
+        if conversation.incomplete_media_evidence and not conversation.usable_evidence:
+            return self._operational_null(
+                conversation=conversation,
+                target_version=target_version,
+                reason="incomplete_media_evidence",
+                summary="Media evidence is not available yet.",
+            )
+        universal_input = build_universal_input(conversation)
+        run = await self._analyzer.analyze_with_raw(universal_input)
+        _logger.info(
+            "universal analyzer complete child_user_id=%s chat_id=%s "
+            "parent_should_know=%s notification_type=%s evidence_count=%d",
+            child_user_id,
+            chat_id,
+            run.output.parent_should_know,
+            run.output.notification_type,
+            len(run.output.evidence_message_ids),
+        )
+        if (
+            conversation.incomplete_media_evidence
+            and run.output.parent_should_know is not True
+        ):
+            # Identical to the legacy media deferral: a negative decision on
+            # incomplete media is not authoritative — retry when enriched.
+            return self._operational_null(
+                conversation=conversation,
+                target_version=target_version,
+                reason="incomplete_media_evidence",
+                summary="Media evidence is incomplete; the conversation will be retried.",
+            )
+        adapted = adapt_universal_decision(
+            output=run.output,
+            conversation=conversation,
+            universal_input=universal_input,
+            model=run.model,
+            prompt_version=self._analyzer.prompt_version,
+            analyzer_version=self._analyzer.analyzer_version,
+            schema_sha256=UNIVERSAL_GUARD_SCHEMA_SHA256,
+            prompt_sha256=UNIVERSAL_GUARD_PROMPT_SHA256,
+            target_version=target_version,
+        )
+        media = _media_diagnostics(conversation)
+        security = replace(
+            adapted.security, diagnostics={**adapted.security.diagnostics, **media}
+        )
+        exposure = replace(
+            adapted.exposure, diagnostics={**adapted.exposure.diagnostics, **media}
+        )
+        return GuardUniversalPreparedAnalysis(
+            security_assessment=security,
+            exposure_assessment=exposure,
+            conversation=conversation,
+            universal_input=universal_input,
+            analyzer_run=run,
+        )
+
+    def _operational_null(
+        self,
+        *,
+        conversation: SimpleConversation,
+        target_version: int | None,
+        reason: str,
+        summary: str,
+        identity_reason: str | None = None,
+    ) -> GuardUniversalPreparedAnalysis:
+        """The backend-gate operational null pair (no analyzer call made).
+
+        Mirrors the legacy processor's operational-null shapes for both
+        mapped rows: ``parent_should_know``/``significant_exposure`` null,
+        ``llm_skipped`` diagnostics, and the media-retry metadata the commit
+        path uses to defer with dedup.
+        """
+        media = _media_diagnostics(conversation)
+        diagnostics = {
+            "analysis_mode": "universal",
+            "llm_skipped": True,
+            **media,
+        }
+        created_at = datetime.now(timezone.utc)
+        security = SafetyAssessment(
+            parent_should_know=None,
+            child_role=ChildRole.UNKNOWN,
+            summary=summary,
+            evidence_message_ids=(),
+            reason=reason,
+            input_message_ids=conversation.input_message_ids,
+            child_user_id=conversation.child_user_id,
+            child_name=conversation.child_name,
+            connection_id=conversation.connection_id,
+            chat_id=conversation.chat_id,
+            chat_type=conversation.chat_type,
+            chat_name=conversation.chat_name,
+            timezone=conversation.timezone,
+            window_start=conversation.window_start,
+            window_end=conversation.window_end,
+            truncated=conversation.truncated,
+            omitted_message_count=conversation.omitted_message_count,
+            identity_verified=False
+            if identity_reason is not None
+            else conversation.identity_verified,
+            identity_reason=identity_reason or conversation.identity_reason,
+            model="none",
+            prompt_version="none",
+            analyzer_version="none",
+            created_at=created_at,
+            diagnostics=dict(diagnostics),
+        )
+        exposure = ExposureAssessment(
+            significant_exposure=None,
+            category=None,
+            summary=summary,
+            evidence_message_ids=(),
+            reason=reason,
+            input_message_ids=conversation.input_message_ids,
+            child_user_id=conversation.child_user_id,
+            child_name=conversation.child_name,
+            connection_id=conversation.connection_id,
+            chat_id=conversation.chat_id,
+            chat_type=conversation.chat_type,
+            chat_name=conversation.chat_name,
+            timezone=conversation.timezone,
+            window_start=conversation.window_start,
+            window_end=conversation.window_end,
+            target_version=target_version,
+            truncated=conversation.truncated,
+            omitted_message_count=conversation.omitted_message_count,
+            model="none",
+            prompt_version="none",
+            analyzer_version="none",
+            created_at=created_at,
+            diagnostics=dict(diagnostics),
+        )
+        _logger.info(
+            "universal processor operational null child_user_id=%s chat_id=%s reason=%s",
+            conversation.child_user_id,
+            conversation.chat_id,
+            reason,
+        )
+        return GuardUniversalPreparedAnalysis(
+            security_assessment=security,
+            exposure_assessment=exposure,
+            conversation=conversation,
+            universal_input=UniversalInput(
+                serialized="",
+                child_user_id=conversation.child_user_id,
+                chat_id=conversation.chat_id,
+                chat_type=conversation.chat_type,
+                previous_message_ids=(),
+                latest_message_ids=conversation.pending_message_ids,
+                short_to_id={},
+                id_to_short={},
+                local_datetime="",
+            ),
+            analyzer_run=None,
+        )
+
+    async def _timezone(self, child_user_id: str) -> str:
+        if self._timezone_resolver is None:
+            return DEFAULT_UNIVERSAL_GUARD_TIMEZONE
+        configured = await self._timezone_resolver.get_timezone(child_user_id)
+        if not configured:
+            return DEFAULT_UNIVERSAL_GUARD_TIMEZONE
+        try:
+            ZoneInfo(configured)
+        except (ZoneInfoNotFoundError, ValueError):
+            return DEFAULT_UNIVERSAL_GUARD_TIMEZONE
+        return configured
+
+
+def _aware_utc(value: datetime) -> datetime:
+    return (
+        value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    ).astimezone(timezone.utc)

@@ -638,3 +638,61 @@ def test_langsmith_trace_link_is_only_present_with_workspace_and_project_configu
         "?peek=run-id&peeked_trace=run-id"
     )
     assert _service({})._langsmith_url("run-id") is None
+
+
+# --- Analyzer-mode population isolation (Universal Analyzer arm) ------------
+
+
+def test_analyzer_mode_predicate_segments_universal_and_legacy() -> None:
+    from echo_v2.services.guard_judges_service import _analyzer_mode_predicate
+
+    assert _analyzer_mode_predicate(None) == ""
+    assert _analyzer_mode_predicate("all") == ""
+    universal = _analyzer_mode_predicate("universal")
+    assert "LIKE 'universal-%'" in universal
+    legacy = _analyzer_mode_predicate("legacy")
+    assert "NOT LIKE 'universal-%'" in legacy
+    assert "IS NULL" in legacy
+    import pytest as _pytest
+
+    with _pytest.raises(ValueError, match="invalid analyzer mode"):
+        _analyzer_mode_predicate("everything")
+
+
+def _matrix_service() -> tuple[GuardJudgesService, _Session]:
+    service = _service({})
+    factory = service._session_factory
+    assert isinstance(factory, _SessionFactory)
+    return service, factory.session
+
+
+async def test_agreement_matrix_binds_universal_mode_filter() -> None:
+    service, session = _matrix_service()
+    await service.agreement_matrix(period="24h", analyzer_mode="universal")
+    matrix_sql = [q for q in session.queries if "GROUP BY latest.guard_type" in q]
+    assert matrix_sql
+    assert "j.analyzer_prompt_version LIKE 'universal-%'" in matrix_sql[0]
+
+
+async def test_agreement_matrix_binds_legacy_mode_filter() -> None:
+    service, session = _matrix_service()
+    await service.agreement_matrix(period="24h", analyzer_mode="legacy")
+    matrix_sql = [q for q in session.queries if "GROUP BY latest.guard_type" in q]
+    assert matrix_sql
+    assert "NOT LIKE 'universal-%'" in matrix_sql[0]
+
+
+async def test_agreement_matrix_default_mode_has_no_filter() -> None:
+    service, session = _matrix_service()
+    await service.agreement_matrix(period="24h")
+    matrix_sql = [q for q in session.queries if "GROUP BY latest.guard_type" in q]
+    assert matrix_sql
+    assert "universal-%" not in matrix_sql[0]
+
+
+async def test_agreement_matrix_rejects_invalid_mode() -> None:
+    import pytest as _pytest
+
+    service, _session = _matrix_service()
+    with _pytest.raises(ValueError, match="invalid analyzer mode"):
+        await service.agreement_matrix(period="24h", analyzer_mode="bogus")

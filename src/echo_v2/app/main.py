@@ -471,6 +471,25 @@ def create_app() -> FastAPI:
         "yes",
     )
 
+    # --- Guard analysis mode (Universal Analyzer arm) ------------------------
+    # ``legacy`` (default) keeps the existing Security+Exposure analyzers
+    # byte-identical; ``universal`` routes non-newsletter chats to the frozen
+    # GuardMyTeen Universal Analyzer (one LLM call per batch). Invalid values
+    # fail startup loudly — never a silent default.
+    guard_analysis_mode = (
+        os.environ.get("GUARD_ANALYSIS_MODE", "legacy").strip().lower()
+    )
+    if guard_analysis_mode not in ("legacy", "universal"):
+        raise RuntimeError(
+            f"Invalid GUARD_ANALYSIS_MODE={guard_analysis_mode!r}: "
+            "expected 'legacy' or 'universal'"
+        )
+    if guard_analysis_mode == "universal" and not guard_simple_enabled:
+        raise RuntimeError(
+            "GUARD_ANALYSIS_MODE=universal requires GUARD_SIMPLE_ENABLED=true"
+        )
+    guard_universal_mode = guard_analysis_mode == "universal"
+
     # --- Newsletter Guard (third analyzer, one-way channels) ----------------
     # Master feature flag: default OFF, zero behavior change when disabled.
     # Enabling routes @newsletter chats exclusively to the Newsletter
@@ -698,6 +717,10 @@ def create_app() -> FastAPI:
     )
     from echo_v2.services.guard_simple_processor import GuardSimpleProcessor
     from echo_v2.services.guard_simple_worker import GuardSimpleAnalysisWorker
+    from echo_v2.services.guard_universal_analyzer import (
+        UNIVERSAL_GUARD_ANALYZER_VERSION,
+        UNIVERSAL_GUARD_PROMPT_VERSION,
+    )
     from echo_v2.services.media_enrichment import MediaEnrichmentService
     from echo_v2.services.media_summarizer import OpenAIMediaSummarizer
     from echo_v2.services.summary_rewriter import SummaryRewriter
@@ -998,27 +1021,53 @@ def create_app() -> FastAPI:
     # gpt-6-luna is the pinned initial-release model (integration plan
     # amendment 6) — cheaper-model experiments are a separate follow-up.
     newsletter_model = os.environ.get("GUARD_NEWSLETTER_LLM_MODEL", "gpt-6-luna")
+    universal_model = os.environ.get("GUARD_UNIVERSAL_LLM_MODEL", "gpt-6-luna")
     guard_prompt_caching = _guard_judge_flag("GUARD_PROMPT_CACHING_ENABLED")
-    simple_processor = GuardSimpleProcessor(
-        message_repo=repos.messages,
-        analyzer=SimpleSafetyAnalyzer(
-            client=openai_client,
-            model=security_model,
-            recorder=ai_usage_recorder,
-            prompt_caching=guard_prompt_caching,
-        ),
-        exposure_analyzer=ExposureAnalyzer(
-            client=openai_client,
-            model=exposure_model,
-            recorder=ai_usage_recorder,
-            prompt_caching=guard_prompt_caching,
-        ),
-        assessment_repo=repos.guard_simple_assessments,
-        timezone_resolver=_ChildTimezoneResolver(),
-        enrichment_service=media_enrichment,
-        max_messages=int(os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "50")),
-        max_new_messages=int(os.environ.get("GUARD_MAX_NEW_MESSAGES", "40")),
-    )
+    # Universal mode constructs ONLY the Universal processor — the legacy
+    # Security/Exposure analyzers are not instantiated, so both analyzer
+    # arms can never execute in the same process (mutual exclusion by
+    # construction). Legacy mode keeps the wiring byte-identical.
+    simple_processor: Any | None = None
+    universal_processor: Any | None = None
+    if guard_universal_mode:
+        from echo_v2.services.guard_universal_analyzer import UniversalAnalyzer
+        from echo_v2.services.guard_universal_processor import (
+            GuardUniversalProcessor,
+        )
+
+        universal_processor = GuardUniversalProcessor(
+            message_repo=repos.messages,
+            analyzer=UniversalAnalyzer(
+                client=openai_client,
+                model=universal_model,
+                recorder=ai_usage_recorder,
+            ),
+            timezone_resolver=_ChildTimezoneResolver(),
+            enrichment_service=media_enrichment,
+            max_messages=int(os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "50")),
+            max_new_messages=int(os.environ.get("GUARD_MAX_NEW_MESSAGES", "40")),
+        )
+    else:
+        simple_processor = GuardSimpleProcessor(
+            message_repo=repos.messages,
+            analyzer=SimpleSafetyAnalyzer(
+                client=openai_client,
+                model=security_model,
+                recorder=ai_usage_recorder,
+                prompt_caching=guard_prompt_caching,
+            ),
+            exposure_analyzer=ExposureAnalyzer(
+                client=openai_client,
+                model=exposure_model,
+                recorder=ai_usage_recorder,
+                prompt_caching=guard_prompt_caching,
+            ),
+            assessment_repo=repos.guard_simple_assessments,
+            timezone_resolver=_ChildTimezoneResolver(),
+            enrichment_service=media_enrichment,
+            max_messages=int(os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "50")),
+            max_new_messages=int(os.environ.get("GUARD_MAX_NEW_MESSAGES", "40")),
+        )
     # Newsletter routing: constructed ONLY when the feature flag is on —
     # None keeps the worker byte-identical to the pre-newsletter behavior.
     # Shares the repository, checkpoint, outbox and worker machinery with
@@ -1062,6 +1111,7 @@ def create_app() -> FastAPI:
         exposure_judge_sample_rate=exposure_judge_sample_rate,
         newsletter_judge_sample_rate=newsletter_judge_sample_rate,
         newsletter_processor=newsletter_processor,
+        universal_processor=universal_processor,
         random_audit_sample_rate=_guard_judge_rate(
             "GUARD_JUDGE_RANDOM_AUDIT_SAMPLE_RATE", 0.05
         ),
@@ -1643,8 +1693,23 @@ def create_app() -> FastAPI:
         settings=ops_center_settings,
         pricing=pricing_service,
         ai_runtime_config={
+            "universal": {
+                "enabled": guard_universal_mode,
+                "provider": "openai",
+                "model": universal_model,
+                "reasoning_effort": None,
+                "prompt_version": UNIVERSAL_GUARD_PROMPT_VERSION,
+                "analyzer_version": UNIVERSAL_GUARD_ANALYZER_VERSION,
+                "schedule_seconds": float(
+                    os.environ.get("GUARD_SIMPLE_ANALYSIS_POLL_INTERVAL", "10")
+                ),
+                "context_window_messages": int(
+                    os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "50")
+                ),
+                "thresholds": None,
+            },
             "security": {
-                "enabled": guard_simple_enabled,
+                "enabled": guard_simple_enabled and not guard_universal_mode,
                 "provider": "openai",
                 "model": security_model,
                 "reasoning_effort": None,
@@ -1659,7 +1724,7 @@ def create_app() -> FastAPI:
                 "thresholds": None,
             },
             "exposure": {
-                "enabled": guard_simple_enabled,
+                "enabled": guard_simple_enabled and not guard_universal_mode,
                 "provider": "openai",
                 "model": exposure_model,
                 "reasoning_effort": None,

@@ -53,12 +53,32 @@ def _short_id(position: int) -> str:
     return f"M{position}"
 
 
+def _message_sections(payload: object) -> list[list[dict[str, Any]]] | None:
+    """Return the payload's message arrays (one or two sections).
+
+    Legacy analyzer inputs carry a single ``messages`` array; Universal
+    inputs carry ``previous_messages`` + ``latest_messages``. Returns ``None``
+    when neither shape is present or a section is not a list.
+    """
+    if not isinstance(payload, dict):
+        return None
+    if isinstance(payload.get("messages"), list):
+        return [payload["messages"]]
+    previous = payload.get("previous_messages")
+    latest = payload.get("latest_messages")
+    if isinstance(previous, list) and isinstance(latest, list):
+        return [previous, latest]
+    return None
+
+
 def short_id_view(serialized_input: str) -> IdentifierView:
     """Translate message IDs in a serialized analyzer input to short IDs.
 
     Returns an :class:`IdentifierView` with the translated input (the
-    original JSON with each ``messages[i].id`` replaced by ``M{i+1}``,
-    re-serialized byte-compatibly) and the forward/reverse maps.
+    original JSON with each message ``id`` replaced by its positional
+    ``M{i+1}`` over the combined chronological sections — a single
+    ``messages`` array for legacy inputs, ``previous_messages`` +
+    ``latest_messages`` for Universal inputs) and the forward/reverse maps.
     Malformed payloads pass through unchanged with empty maps — the
     downstream evidence validation remains the enforcer.
     """
@@ -66,12 +86,13 @@ def short_id_view(serialized_input: str) -> IdentifierView:
         payload = json.loads(serialized_input)
     except (json.JSONDecodeError, TypeError):
         return IdentifierView(serialized_input, {}, {})
-    messages = payload.get("messages") if isinstance(payload, dict) else None
-    if not isinstance(messages, list) or not all(
+    sections = _message_sections(payload)
+    if sections is None or not all(
         isinstance(message, dict)
         and isinstance(message.get("id"), str)
         and message["id"]
-        for message in messages
+        for section in sections
+        for message in section
     ):
         return IdentifierView(serialized_input, {}, {})
     # Fail closed on duplicate or malformed message IDs: pass the input
@@ -79,21 +100,29 @@ def short_id_view(serialized_input: str) -> IdentifierView:
     # and the strict evidence validation remains the sole authority.
     # Duplicate IDs would give one short ID to multiple message
     # positions — never silently translate ambiguous input.
-    ids = [message["id"] for message in messages]
+    ids = [message["id"] for section in sections for message in section]
     if len(set(ids)) != len(ids):
         return IdentifierView(serialized_input, {}, {})
 
     forward: dict[str, str] = {}
-    for position, message in enumerate(messages, start=1):
+    for position, message in enumerate(
+        (message for section in sections for message in section), start=1
+    ):
         original = str(message["id"])
         if original not in forward:
             forward[original] = _short_id(position)
     reverse = {short: original for original, short in forward.items()}
 
     translated = dict(payload)
-    translated["messages"] = [
-        {**message, "id": forward[str(message["id"])]} for message in messages
+    translated_sections = [
+        [{**message, "id": forward[str(message["id"])]} for message in section]
+        for section in sections
     ]
+    if len(translated_sections) == 1:
+        translated["messages"] = translated_sections[0]
+    else:
+        translated["previous_messages"] = translated_sections[0]
+        translated["latest_messages"] = translated_sections[1]
     return IdentifierView(
         translated_input=json.dumps(
             translated, ensure_ascii=False, separators=(",", ":")
