@@ -36,7 +36,7 @@ import hashlib
 import logging
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Protocol
+from typing import Any, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from echo_v2.domain.guard_exposure import ExposureAssessment
@@ -52,9 +52,11 @@ from echo_v2.persistence.guard_simple_repositories import (
 from echo_v2.services.guard_conversation import SimpleGuardConversationBuilder
 from echo_v2.services.guard_universal_adapter import (
     adapt_universal_decision,
+    universal_input_hash,
 )
 from echo_v2.services.guard_universal_analyzer import (
     UNIVERSAL_GUARD_SCHEMA_SHA256,
+    AnalyzerReviewRequired,
     UniversalAnalysisRun,
     UniversalAnalyzerProtocol,
 )
@@ -211,7 +213,30 @@ class GuardUniversalProcessor:
                 summary="Media evidence is not available yet.",
             )
         universal_input = build_universal_input(conversation)
-        run = await self._analyzer.analyze_with_raw(universal_input)
+        try:
+            run = await self._analyzer.analyze_with_raw(universal_input)
+        except AnalyzerReviewRequired as review:
+            # A valid but unresolved policy outcome (the cognitive
+            # ``requires_review`` status): the pipeline completed and the
+            # frozen policy could not reach a sufficiently confident
+            # decision. Persist the outcome for later authorized human
+            # review and mark the batch processed — never a negative
+            # decision, never an automatic notification, and no automatic
+            # retry of the same batch (genuinely new messages trigger a
+            # new analysis normally).
+            _logger.info(
+                "universal processor review outcome child_user_id=%s chat_id=%s "
+                "policy_decision=%s",
+                child_user_id,
+                chat_id,
+                review.diagnostics.get("cognitive_policy_decision"),
+            )
+            return self._review_outcome_null(
+                conversation=conversation,
+                universal_input=universal_input,
+                target_version=target_version,
+                diagnostics=review.diagnostics,
+            )
         _logger.info(
             "universal analyzer complete child_user_id=%s chat_id=%s "
             "parent_should_know=%s notification_type=%s evidence_count=%d",
@@ -363,6 +388,124 @@ class GuardUniversalProcessor:
                 id_to_short={},
                 local_datetime="",
             ),
+            analyzer_run=None,
+        )
+
+    def _review_outcome_null(
+        self,
+        *,
+        conversation: SimpleConversation,
+        universal_input: UniversalInput,
+        target_version: int | None,
+        diagnostics: dict[str, Any],
+    ) -> GuardUniversalPreparedAnalysis:
+        """Persist a valid but unresolved policy outcome (requires_review).
+
+        The analyzer pipeline COMPLETED — this is semantic uncertainty,
+        not a technical failure. The pair persists as operational nulls
+        (never negative decisions) with the ``semantic_uncertainty``
+        marker the Ops Center, telemetry and judge null-kind
+        classifications already use, committed atomically with the
+        checkpoint through the unchanged ``commit_batch_outcome``: the
+        batch is marked processed and is NOT automatically retried, while
+        genuinely new messages trigger a new analysis normally. No
+        notification is sent (the Incident Tracker skips null decisions)
+        and the rows never enter binary quality-metric denominators.
+
+        The rows deliberately carry NO media-retry diagnostics — the
+        media-deferral commit path would otherwise defer the batch
+        instead of marking it processed. The diagnostics preserve the
+        input message ids, the section split and the content hash so the
+        existing feedback-review resolver can reconstruct and verify the
+        exact analyzer input for later authorized human review, subject
+        to the existing privacy and retention policies.
+        """
+        reason = "requires_review"
+        review_diagnostics: dict[str, Any] = {
+            "analysis_mode": self._analysis_mode,
+            "semantic_uncertainty": True,
+            "cognitive_requires_review": True,
+            "llm_skipped": False,
+            "previous_message_ids": list(universal_input.previous_message_ids),
+            "latest_message_ids": list(universal_input.latest_message_ids),
+            "previous_context_truncated": universal_input.previous_context_truncated,
+            "text_truncated": universal_input.text_truncated,
+            "truncated": conversation.truncated,
+            "omitted_message_count": conversation.omitted_message_count,
+            "identity_verified": conversation.identity_verified,
+            **diagnostics,
+        }
+        summary = (
+            "The analysis reached an unresolved outcome and requires "
+            "human review; no automatic decision was made."
+        )
+        created_at = datetime.now(timezone.utc)
+        model = str(diagnostics.get("model") or "none")
+        prompt_version = str(diagnostics.get("prompt_version") or "none")
+        analyzer_version = str(diagnostics.get("analyzer_version") or "none")
+        security = SafetyAssessment(
+            parent_should_know=None,
+            child_role=ChildRole.UNKNOWN,
+            summary=summary,
+            evidence_message_ids=(),
+            reason=reason,
+            input_message_ids=universal_input.input_message_ids,
+            input_content_hash=universal_input_hash(universal_input),
+            child_user_id=conversation.child_user_id,
+            child_name=conversation.child_name,
+            connection_id=conversation.connection_id,
+            chat_id=conversation.chat_id,
+            chat_type=conversation.chat_type,
+            chat_name=conversation.chat_name,
+            timezone=conversation.timezone,
+            window_start=conversation.window_start,
+            window_end=conversation.window_end,
+            truncated=conversation.truncated,
+            omitted_message_count=conversation.omitted_message_count,
+            identity_verified=conversation.identity_verified,
+            identity_reason=conversation.identity_reason,
+            model=model,
+            prompt_version=prompt_version,
+            analyzer_version=analyzer_version,
+            created_at=created_at,
+            diagnostics=dict(review_diagnostics),
+        )
+        exposure = ExposureAssessment(
+            significant_exposure=None,
+            category=None,
+            summary=summary,
+            evidence_message_ids=(),
+            reason=reason,
+            child_user_id=conversation.child_user_id,
+            child_name=conversation.child_name,
+            connection_id=conversation.connection_id,
+            chat_id=conversation.chat_id,
+            chat_type=conversation.chat_type,
+            chat_name=conversation.chat_name,
+            timezone=conversation.timezone,
+            window_start=conversation.window_start,
+            window_end=conversation.window_end,
+            target_version=target_version,
+            input_message_ids=universal_input.input_message_ids,
+            input_content_hash=universal_input_hash(universal_input),
+            truncated=conversation.truncated,
+            omitted_message_count=conversation.omitted_message_count,
+            model=model,
+            prompt_version=prompt_version,
+            analyzer_version=analyzer_version,
+            created_at=created_at,
+            diagnostics=dict(review_diagnostics),
+        )
+        _logger.info(
+            "universal processor review null child_user_id=%s chat_id=%s",
+            conversation.child_user_id,
+            conversation.chat_id,
+        )
+        return GuardUniversalPreparedAnalysis(
+            security_assessment=security,
+            exposure_assessment=exposure,
+            conversation=conversation,
+            universal_input=universal_input,
             analyzer_run=None,
         )
 

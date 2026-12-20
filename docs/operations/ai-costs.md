@@ -31,7 +31,10 @@ for where these numbers are rendered).
   call counts, runtime status and failure codes (`usage_details`) — a
   single batch can consume dozens of provider calls bounded by
   `GUARD_COGNITIVE_MAX_CALLS` (default 250) and `GUARD_COGNITIVE_TIMEOUT_SECONDS`
-  (default 300). Shadow mode runs BOTH the Universal analyzer
+  (default 300). A valid-but-unresolved `requires_review` outcome is a
+  COMPLETED analysis and records as a successful billable run with
+  `cognitive_status='requires_review'` (never an error, never a negative
+  in quality metrics). Shadow mode runs BOTH the Universal analyzer
   (`guard_universal`) and the cognitive runtime per batch. The
   `guardmyteen_ai` package transport (raw Responses API via its own
   httpx client) does not report cached-token telemetry — `cached_tokens`

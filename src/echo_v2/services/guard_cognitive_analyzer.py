@@ -17,11 +17,23 @@ negative assessments:
   the cognitive policy addresses harm to the monitored teenager and does
   not detect independent environmental exposure) and passes the existing
   deterministic output validation and evidence mapping.
-- ``requires_review`` / ``partial_alert`` / ``invalid_draft`` /
-  ``unresolved`` — raised as :class:`CognitiveAnalysisError` operational
-  failures: nothing is persisted, no message is marked processed, the
-  worker backs off and retries, and no notification is sent. There is no
-  per-decision fallback to the Universal analyzer.
+- ``requires_review`` — a VALID but unresolved policy outcome (semantic
+  uncertainty; the pipeline completed successfully): raised as
+  :class:`AnalyzerReviewRequired` so the processor persists the outcome
+  as operational-null assessments for later authorized human review and
+  marks the batch processed — no automatic notification, no automatic
+  retry of the same batch, never a negative decision, and never counted
+  as a negative in quality metrics. Genuinely new messages trigger a new
+  analysis normally.
+- ``partial_alert`` / ``invalid_draft`` / ``unresolved`` — technical
+  failures raised as :class:`CognitiveAnalysisError`: nothing is
+  persisted, no message is marked processed, the worker backs off and
+  retries, and no notification is sent. ``partial_alert`` (an established
+  alert decision with invalid stage outputs) and ``invalid_draft``
+  (message generation failed on a positive decision) keep the batch
+  pending so the established alert is preserved until it delivers or
+  fails loudly — never silently discarded. There is no per-decision
+  fallback to the Universal analyzer.
 
 Shadow evaluation (``GUARD_ANALYSIS_MODE=cognitive_shadow``) runs the same
 analyzer through :meth:`GuardCognitiveAnalyzer.shadow_analyze`, which never
@@ -63,6 +75,7 @@ from langsmith import traceable
 from echo_v2.domain.ai_usage_event import AiUsageStatus, AiUsageType
 from echo_v2.observability.tracing import tracing_client
 from echo_v2.services.guard_universal_analyzer import (
+    AnalyzerReviewRequired,
     UniversalAnalysisError,
     UniversalAnalysisRun,
     UniversalAnalyzer,
@@ -196,8 +209,24 @@ class GuardCognitiveAnalyzer:
     async def analyze_with_raw(
         self, universal_input: UniversalInput
     ) -> UniversalAnalysisRun:
-        """Authoritative analysis — non-ready statuses are operational failures."""
+        """Authoritative analysis.
+
+        ``ready`` returns the adapted run. ``requires_review`` — a VALID
+        but unresolved policy outcome (semantic uncertainty, not a
+        technical failure) — raises :class:`AnalyzerReviewRequired` so the
+        processor persists the outcome for human review and marks the
+        batch processed without an automatic retry. Technical failures
+        (``partial_alert`` — an established alert decision with invalid
+        stage outputs, ``invalid_draft`` — message generation failed on a
+        positive decision, ``unresolved`` — provider/deadline/budget/
+        validation failures) raise :class:`CognitiveAnalysisError`: the
+        batch stays pending, the worker backs off and retries, and any
+        established alert decision is preserved in the pending batch
+        until it delivers or fails loudly — never silently discarded.
+        """
         run = await self._run(universal_input)
+        if run.status == "requires_review":
+            raise AnalyzerReviewRequired(self._review_diagnostics(run))
         if run.status != "ready" or run.output is None:
             raise CognitiveAnalysisError(
                 "Cognitive analyzer did not produce a ready decision: "
@@ -265,10 +294,17 @@ class GuardCognitiveAnalyzer:
             universal_input,
             invocation_id=invocation_id,
             duration_ms=(time.perf_counter() - started) * 1000,
+            # requires_review is a COMPLETED analysis with an unresolved
+            # policy outcome — a successful billable run, never an error
+            # (and never counted as a negative in quality metrics).
             status=(
-                AiUsageStatus.SUCCESS if run.status == "ready" else AiUsageStatus.ERROR
+                AiUsageStatus.SUCCESS
+                if run.status in ("ready", "requires_review")
+                else AiUsageStatus.ERROR
             ),
-            error_type=run.failure_code if run.status != "ready" else None,
+            error_type=run.failure_code
+            if run.status not in ("ready", "requires_review")
+            else None,
             details=self._usage_details(
                 status=run.status,
                 policy_decision=run.policy_decision,
@@ -342,6 +378,31 @@ class GuardCognitiveAnalyzer:
             total_tokens=tokens,
             batch_diagnostics=diagnostics,
         )
+
+    def _review_diagnostics(self, run: Any) -> dict[str, Any]:
+        """Dimension-level observability for a valid unresolved outcome.
+
+        Carries everything the persisted review rows and later authorized
+        human review need — never conversation content or stage traces.
+        """
+        return {
+            "cognitive_status": run.status,
+            "cognitive_policy_decision": run.policy_decision,
+            "cognitive_failure_code": run.failure_code,
+            "cognitive_analyzer_version": run.analyzer_version,
+            "cognitive_package_revision": COGNITIVE_PACKAGE_REVISION,
+            "cognitive_prompt_hashes": dict(self._prompt_hashes),
+            "cognitive_prompt_sha256": self._prompt_manifest_sha256,
+            "cognitive_effective_models": list(run.effective_models),
+            "cognitive_calls_by_stage": dict(run.calls_by_stage),
+            "cognitive_call_count": sum(run.calls_by_stage.values()),
+            "cognitive_latency_ms": run.latency_ms,
+            "cognitive_input_tokens": run.input_tokens,
+            "cognitive_output_tokens": run.output_tokens,
+            "model": run.model or self._model,
+            "prompt_version": COGNITIVE_GUARD_PROMPT_VERSION,
+            "analyzer_version": COGNITIVE_GUARD_ANALYZER_VERSION,
+        }
 
     def _shadow_summary(self, run: Any) -> dict[str, Any]:
         summary: dict[str, Any] = {

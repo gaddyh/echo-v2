@@ -426,10 +426,115 @@ async def test_cognitive_group_positive_maps_security() -> None:
     assert HEBREW.search(action.payload["template"]["body_params"][1])
 
 
-async def test_cognitive_non_ready_is_operational_failure_with_backoff() -> None:
+async def test_cognitive_requires_review_persists_null_and_marks_processed() -> None:
+    """A valid requires_review outcome is semantic uncertainty, not a
+    technical failure: the pair persists as operational nulls (never
+    negatives), the batch is marked processed, no notification fires and
+    repeated polls do NOT re-analyze the unchanged batch."""
     harness = CognitiveHarness(
         chat=PRIVATE,
         provider=FakeProvider(severity="moderate", likelihood="possible"),
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    calls_after_first = len(harness.provider.calls)
+    # Both rows committed as operational nulls with the review markers.
+    assessment = harness.assessments.assessments[0]
+    assert assessment.parent_should_know is None
+    exposure = harness.exposure_assessments.assessments[0]
+    assert exposure.significant_exposure is None
+    diagnostics = assessment.diagnostics
+    assert diagnostics["analysis_mode"] == "cognitive"
+    assert diagnostics["semantic_uncertainty"] is True
+    assert diagnostics["cognitive_requires_review"] is True
+    assert diagnostics["cognitive_status"] == "requires_review"
+    assert diagnostics["cognitive_policy_decision"] == "review"
+    assert diagnostics["llm_skipped"] is False
+    assert assessment.reason == "requires_review"
+    assert assessment.model == "mock"
+    assert assessment.prompt_version == COGNITIVE_GUARD_PROMPT_VERSION
+    assert assessment.analyzer_version == COGNITIVE_GUARD_ANALYZER_VERSION
+    assert diagnostics["previous_message_ids"] == []
+    assert diagnostics["latest_message_ids"] == ["m0", "m1", "m2"]
+    # No notification, no incident, no failure event — the decision is
+    # unresolved, not negative and not an operational error.
+    assert harness.notifications() == []
+    assert not list(harness.incidents._incidents.values())
+    failed = [
+        event
+        for event in harness.events.events
+        if event.event_name == "guard.analysis.failed"
+    ]
+    assert failed == []
+    completed = harness.completed_events()
+    assert len(completed) == 1
+    assert completed[0].metadata["cognitive_status"] == "requires_review"
+    assert completed[0].metadata["parent_should_know"] is None
+    assert completed[0].metadata["llm_skipped"] is False
+    # Repeated polls never re-analyze the unchanged batch (checkpoint
+    # advanced; the state is drained, not in failure backoff).
+    assert not await harness.worker.run_once()
+    assert not await harness.worker.run_once()
+    assert len(harness.provider.calls) == calls_after_first
+    state = await harness.states.get("child", harness.chat_id)
+    assert state is not None
+    assert state.next_analysis_reason != "analysis_failure_backoff"
+    assert len(harness.assessments.assessments) == 1
+
+
+async def test_cognitive_requires_review_new_messages_trigger_new_analysis() -> None:
+    harness = CognitiveHarness(
+        chat=PRIVATE,
+        provider=FakeProvider(severity="moderate", likelihood="possible"),
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    calls_after_first = len(harness.provider.calls)
+    assert harness.assessments.assessments[0].parent_should_know is None
+    # Genuinely new messages schedule a new batch and a new analysis.
+    await harness.ingest_more()
+    assert await harness.worker.run_once()
+    assert len(harness.provider.calls) > calls_after_first
+    assert len(harness.assessments.assessments) == 2
+    assert harness.assessments.assessments[1].parent_should_know is None
+
+
+async def test_cognitive_requires_review_supports_feedback_input_reconstruction() -> (
+    None
+):
+    """The review rows preserve the input ids, section split and content
+    hash the feedback-review resolver needs for later authorized review."""
+    from echo_v2.services.guard_parent_feedback_review_payload import (
+        _reconstruct_universal_input,
+    )
+    from echo_v2.services.guard_universal_adapter import universal_input_hash
+
+    harness = CognitiveHarness(
+        chat=PRIVATE,
+        provider=FakeProvider(severity="moderate", likelihood="possible"),
+    )
+    await harness.seed()
+    prepared = await harness.processor.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id=harness.chat_id,
+        child_name="Noa",
+    )
+    assert prepared is not None
+    assessment = prepared.security_assessment
+    assert assessment.parent_should_know is None
+    rebuilt = _reconstruct_universal_input(prepared.conversation, assessment)
+    assert rebuilt is not None
+    assert rebuilt.serialized == prepared.universal_input.serialized
+    assert universal_input_hash(rebuilt) == assessment.input_content_hash
+
+
+async def test_cognitive_technical_failure_remains_retryable() -> None:
+    """Technical failures (provider failures, invalid outputs) keep the
+    existing retry and backoff mechanism: nothing is persisted, the
+    batch stays pending, and a later poll re-attempts the analysis."""
+    harness = CognitiveHarness(
+        chat=PRIVATE, provider=FakeProvider(fail="dual_identity")
     )
     await harness.seed()
     assert await harness.worker.run_once()
@@ -446,6 +551,22 @@ async def test_cognitive_non_ready_is_operational_failure_with_backoff() -> None
     ]
     assert len(failed) == 1
     assert failed[0].error_type == "CognitiveAnalysisError"
+    calls_after_first = len(harness.provider.calls)
+    # The backoff reschedules 300 s out; once due again, the batch is
+    # re-attempted (the messages are still pending — never dropped).
+    state = await harness.states.get("child", harness.chat_id)
+    assert state is not None
+    assert await harness.states.defer_analysis(
+        "child",
+        harness.chat_id,
+        state.activity_version,
+        retry_at=NOW,
+        reason="test_retry_now",
+        analyzed_at=NOW,
+    )
+    assert await harness.worker.run_once()
+    assert len(harness.provider.calls) > calls_after_first
+    assert not harness.assessments.assessments
 
 
 async def test_cognitive_batch_is_not_reprocessed_after_commit() -> None:

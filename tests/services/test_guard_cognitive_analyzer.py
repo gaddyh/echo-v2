@@ -3,10 +3,12 @@
 Covers the pinned ``guardmyteen_ai`` runtime through Echo's adapter:
 installation/import, the ready positive/negative contracts (private and
 group), exact output-schema compatibility, Hebrew parent-message
-compliance, evidence validation, every non-ready status
-(requires_review / unresolved / partial_alert / invalid_draft),
-timeouts, call-budget exhaustion, provider failures, usage-ledger
-recording, and the shadow-evaluation surface. No real conversation data.
+compliance, evidence validation, the valid-but-unresolved
+``requires_review`` outcome (persisted for human review, never a
+negative), the technical-failure statuses (unresolved / partial_alert /
+invalid_draft), timeouts, call-budget exhaustion, provider failures,
+usage-ledger recording, and the shadow-evaluation surface. No real
+conversation data.
 """
 
 from __future__ import annotations
@@ -40,6 +42,7 @@ from echo_v2.services.guard_cognitive_analyzer import (
 )
 from echo_v2.services.guard_universal_analyzer import (
     UNIVERSAL_GUARD_SCHEMA_SHA256,
+    AnalyzerReviewRequired,
     UniversalAnalysisRun,
     UniversalGuardOutput,
 )
@@ -424,19 +427,36 @@ async def test_output_matches_the_frozen_universal_schema() -> None:
     }
 
 
-# --- Non-ready statuses are operational failures, never negatives ----------
+# --- Non-ready statuses are never negatives ---------------------------------
 
 
-async def test_requires_review_is_not_a_negative_decision() -> None:
+async def test_requires_review_is_a_valid_unresolved_outcome_not_a_failure() -> None:
+    """requires_review is semantic uncertainty: the pipeline completed, so
+    it raises AnalyzerReviewRequired (never a negative, never a technical
+    error) with the full observability payload, and the usage ledger
+    records a successful billable run."""
     recorder = RecordingRecorder()
     analyzer = make_analyzer(
         FakeProvider(severity="moderate", likelihood="possible"), recorder=recorder
     )
-    with pytest.raises(CognitiveAnalysisError, match="requires_review"):
+    with pytest.raises(AnalyzerReviewRequired) as excinfo:
         await analyzer.analyze_with_raw(make_cognitive_input())
-    _context, payload = recorder.records[0]
-    assert payload.status == "error"
-    assert payload.error_type == "requires_review"
+    diagnostics = excinfo.value.diagnostics
+    assert diagnostics["cognitive_status"] == "requires_review"
+    assert diagnostics["cognitive_policy_decision"] == "review"
+    assert diagnostics["cognitive_failure_code"] == "requires_review"
+    assert diagnostics["cognitive_analyzer_version"] == COGNITIVE_VERSION
+    assert diagnostics["cognitive_package_revision"] == COGNITIVE_PACKAGE_REVISION
+    assert diagnostics["cognitive_prompt_hashes"] == prompt_hashes()
+    assert diagnostics["cognitive_call_count"] == 9
+    assert diagnostics["model"] == "mock"
+    assert diagnostics["prompt_version"] == COGNITIVE_GUARD_PROMPT_VERSION
+    assert diagnostics["analyzer_version"] == COGNITIVE_GUARD_ANALYZER_VERSION
+    # The run completed — a successful billable analysis, not an error.
+    context, payload = recorder.records[0]
+    assert context.operation == "guard_cognitive"
+    assert payload.status == "success"
+    assert payload.error_type is None
     assert payload.usage_details["cognitive_status"] == "requires_review"
     assert payload.usage_details["cognitive_policy_decision"] == "review"
 

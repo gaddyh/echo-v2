@@ -209,6 +209,23 @@ class UniversalAnalysisError(RuntimeError):
     """The Universal analysis could not produce a valid decision."""
 
 
+class AnalyzerReviewRequired(RuntimeError):
+    """An analyzer arm reached a valid but unresolved policy outcome.
+
+    Not an operational failure: the analyzer pipeline completed
+    successfully and the frozen policy could not reach a sufficiently
+    confident decision (semantic uncertainty). The processor persists the
+    outcome as operational-null assessments for later authorized human
+    review — never as a negative decision, never with an automatic
+    notification, and without automatically retrying the same batch.
+    Carries dimension-level diagnostics only (never conversation content).
+    """
+
+    def __init__(self, diagnostics: Mapping[str, Any]) -> None:
+        super().__init__("Analyzer reached an unresolved policy outcome")
+        self.diagnostics: dict[str, Any] = dict(diagnostics)
+
+
 class UniversalResponsesClient(Protocol):
     responses: Any
 
@@ -536,6 +553,7 @@ __all__ = [
     "UNIVERSAL_GUARD_PROMPT_SHA256",
     "UNIVERSAL_GUARD_PROMPT_VERSION",
     "UNIVERSAL_GUARD_SCHEMA_SHA256",
+    "AnalyzerReviewRequired",
     "UniversalAnalysisError",
     "UniversalAnalysisRun",
     "UniversalAnalyzer",

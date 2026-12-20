@@ -171,7 +171,12 @@ surfaces. For AI-cost metric semantics, see
   `guard.analysis.completed` events carry `analyzer=cognitive` plus
   `cognitive_*` metadata (or `cognitive_shadow_*` in shadow mode, where
   the Universal analyzer stays authoritative and no additional
-  notifications are generated). Cognitive-mode batches are not enrolled
+  notifications are generated). Valid-but-unresolved `requires_review`
+  outcomes persist as operational-null assessments with the existing
+  `semantic_uncertainty` diagnostics marker — they surface in the
+  Guard analysis section's `parent_should_know_semantic_uncertain` null
+  bucket (never as negatives), with no notification and no automatic
+  retry of the same batch. Cognitive-mode batches are not enrolled
   for the legacy judges, so they never appear in judge agreement matrices
   or judge-based PPI estimates — judge agreement is not cognitive
   accuracy. The AI runtime panel carries the configured model, timeout,

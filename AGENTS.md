@@ -88,9 +88,11 @@ Migrations: `src/echo_v2/persistence/alembic/versions/` (head
   (`GUARD_ANALYSIS_MODE=cognitive_shadow` / `cognitive`, the pinned
   `guardmyteen_ai` package runtime behind the Universal processor —
   see `docs/architecture/guard.md` → Cognitive Analyzer) is implemented
-  and default-off; non-ready cognitive results are operational failures
-  (never negatives), and it is not activated in production pending
-  explicit cutover approval.
+  and default-off; valid-but-unresolved cognitive outcomes
+  (`requires_review`) persist as semantic-uncertainty nulls for human
+  review (never negatives, no automatic retry), technical cognitive
+  failures retry with backoff, and it is not activated in production
+  pending explicit cutover approval.
 - Full procedures: `docs/engineering-procedures.md`
   (investigation, planning, implementation, evaluation, datasets,
   production investigation, database safety, documentation

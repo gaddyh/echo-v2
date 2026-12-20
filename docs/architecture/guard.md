@@ -442,15 +442,33 @@ explicit approval.
   (`2026-12-21.1`) and the package analyzer version
   (`cognitive-v1-hebrew-draft`, also the `prompt_version` namespace)
   keep analyzer populations distinguishable.
-- **Non-ready statuses are operational failures — never negatives**:
-  `requires_review`, `partial_alert`, `invalid_draft` and `unresolved`
-  (including provider failures, deadlines and budget exhaustion) raise
-  `CognitiveAnalysisError`: nothing is persisted, no message is marked
-  processed, the worker's failure backoff (fixed 300 s cadence) retries,
-  and no notification is sent. There is never a per-decision fallback to
-  the Universal analyzer. A persistently `requires_review` chat therefore
-  re-runs the full multi-call pipeline on every retry — a known cost
-  concern (see the PR's production-readiness notes).
+- **Non-ready statuses are never negatives — split by semantics**:
+  `requires_review` is a VALID but unresolved policy outcome (the
+  pipeline completed; the frozen policy could not reach a sufficiently
+  confident decision — semantic uncertainty, not a technical failure):
+  the processor persists it as an operational-null pair carrying the
+  existing ``semantic_uncertainty`` diagnostics marker (so the Ops
+  Center's semantic-uncertain null bucket, telemetry and null-kind
+  classifications surface it), committed atomically with the checkpoint
+  through the unchanged ``commit_batch_outcome`` — the batch is marked
+  processed and is NOT automatically retried (genuinely new messages
+  trigger a new analysis normally), no notification is sent (the
+  tracker skips null decisions), and the rows never enter binary
+  quality-metric denominators. The rows preserve the input message
+  ids, section split and content hash so the feedback-review resolver
+  can reconstruct the exact analyzer input for later authorized human
+  review; they deliberately carry NO media-retry diagnostics (the
+  media-deferral commit path would otherwise defer instead of marking
+  processed). `partial_alert` (an established alert decision with
+  invalid stage outputs), `invalid_draft` (message generation failed
+  on a positive decision) and `unresolved` (provider failures,
+  deadlines, budget exhaustion, invalid outputs) remain technical
+  failures that raise `CognitiveAnalysisError`: nothing is persisted,
+  no message is marked processed, the worker's failure backoff (fixed
+  300 s cadence) retries, and no notification is sent — an established
+  alert decision is preserved in the pending batch until it delivers
+  or fails loudly, never silently discarded. There is never a
+  per-decision fallback to the Universal analyzer.
 - **Shadow mode** (`cognitive_shadow`): the Universal analyzer stays
   authoritative (decisions, notifications, judges, checkpoint); the
   cognitive run is recorded as dimension-level `cognitive_shadow`
