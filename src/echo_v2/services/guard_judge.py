@@ -836,10 +836,18 @@ def _security_deferral_supported(
     """
     if deferral == "empty_context":
         try:
-            messages = json.loads(serialized_input).get("messages", [])
+            payload = json.loads(serialized_input)
         except (json.JSONDecodeError, AttributeError):
             return False
-        return not messages
+        if isinstance(payload.get("messages"), list):
+            return not payload["messages"]
+        return not (
+            isinstance(payload.get("previous_messages"), list)
+            and payload["previous_messages"]
+        ) and not (
+            isinstance(payload.get("latest_messages"), list)
+            and payload["latest_messages"]
+        )
     diagnostics = analyzer_output.get("diagnostics")
     diagnostics = diagnostics if isinstance(diagnostics, dict) else {}
     if deferral == "unverified_identity":
@@ -886,7 +894,15 @@ def _validate_security_correction_contract(
 def _validate_evidence(output: _JudgeOutput, serialized_input: str) -> None:
     try:
         payload = json.loads(serialized_input)
-        allowed_ids = {str(item["id"]) for item in payload.get("messages", [])}
+        if isinstance(payload.get("messages"), list):
+            sections = [payload["messages"]]
+        elif isinstance(payload.get("previous_messages"), list) and isinstance(
+            payload.get("latest_messages"), list
+        ):
+            sections = [payload["previous_messages"], payload["latest_messages"]]
+        else:
+            sections = []
+        allowed_ids = {str(item["id"]) for section in sections for item in section}
     except (json.JSONDecodeError, KeyError, TypeError) as exc:
         raise ValueError("analyzer input does not contain valid message IDs") from exc
     for evidence_ids in (

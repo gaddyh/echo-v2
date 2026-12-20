@@ -170,6 +170,52 @@ _ALL_JUDGED_EVALUATIONS_CTE = (
 )
 
 
+def _analyzer_mode_predicate(analyzer_mode: str | None) -> str:
+    """SQL candidate predicate restricting an agreement population to one
+    analyzer mode. Version metadata alone does not segment the default
+    populations — the mode filter makes the separation explicit:
+    ``universal`` matches the ``universal-`` prompt-version namespace,
+    ``legacy`` everything else, ``None``/``all`` keeps the full mixed
+    population (the historical default)."""
+    if analyzer_mode in (None, "all"):
+        return ""
+    if analyzer_mode == "universal":
+        return "    AND j.analyzer_prompt_version LIKE 'universal-%'\n"
+    if analyzer_mode == "legacy":
+        return (
+            "    AND (j.analyzer_prompt_version IS NULL OR "
+            "j.analyzer_prompt_version NOT LIKE 'universal-%')\n"
+        )
+    raise ValueError(f"invalid analyzer mode: {analyzer_mode!r}")
+
+
+def paired_evaluations_cte(analyzer_mode: str | None = None) -> str:
+    """The paired-evaluations CTE, optionally restricted to one analyzer mode."""
+    return (
+        "\nWITH candidates AS (\n"
+        "    SELECT DISTINCT ON (j.guard_type, j.assessment_id)\n"
+        + _CANDIDATE_COLUMNS
+        + _CANDIDATE_FROM
+        + _analyzer_mode_predicate(analyzer_mode)
+        + _LATEST_PER_ASSESSMENT_ORDER
+        + _CLASSIFICATION_STAGES
+        + _EXCLUSION_STAGE
+    )
+
+
+def all_judged_evaluations_cte(analyzer_mode: str | None = None) -> str:
+    """The all-judged-evaluations CTE, optionally mode-restricted."""
+    return (
+        "\nWITH candidates AS (\n"
+        "    SELECT\n"
+        + _CANDIDATE_COLUMNS
+        + _CANDIDATE_FROM
+        + _analyzer_mode_predicate(analyzer_mode)
+        + _CLASSIFICATION_STAGES
+        + _EXCLUSION_STAGE
+    )
+
+
 @dataclass(frozen=True)
 class GuardJudgeRuntimeConfig:
     enabled: bool
@@ -452,6 +498,7 @@ class GuardJudgesService:
         guard_type: str | None = None,
         verdict: str | None = None,
         failure_category: str | None = None,
+        analyzer_mode: str | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         now = now or datetime.now(timezone.utc)
@@ -479,10 +526,11 @@ class GuardJudgesService:
             "verdict": verdict,
             "failure_category": failure_category,
         }
+        _analyzer_mode_predicate(analyzer_mode)  # validate before querying
         async with self._session_factory() as session:
             rows = await self._rows(
                 session,
-                _PAIRED_EVALUATIONS_CTE
+                paired_evaluations_cte(analyzer_mode)
                 + """
                 SELECT latest.guard_type,
                        latest.reconciled_analyzer_decision AS analyzer_decision,
@@ -610,6 +658,7 @@ class GuardJudgesService:
         guard_type: str | None = None,
         verdict: str | None = None,
         failure_category: str | None = None,
+        analyzer_mode: str | None = None,
         potential_category: str | None = None,
         analyzer_decision: str | None = None,
         judge_decision: str | None = None,
@@ -639,10 +688,11 @@ class GuardJudgesService:
             ),
         )
         limit = min(max(limit, 1), 100)
+        _analyzer_mode_predicate(analyzer_mode)  # validate before querying
         async with self._session_factory() as session:
             rows = await self._rows(
                 session,
-                _PAIRED_EVALUATIONS_CTE
+                paired_evaluations_cte(analyzer_mode)
                 + """
                 SELECT l.id::text AS evaluation_id,
                        l.assessment_id::text AS assessment_id,

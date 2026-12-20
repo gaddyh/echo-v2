@@ -46,6 +46,11 @@ from echo_v2.services.guard_simple_processor import (
     GuardSimplePreparedAnalysis,
     GuardSimpleProcessor,
 )
+from echo_v2.services.guard_universal_analyzer import UNIVERSAL_GUARD_PROMPT
+from echo_v2.services.guard_universal_processor import (
+    GuardUniversalPreparedAnalysis,
+    GuardUniversalProcessor,
+)
 
 _logger = logging.getLogger("echo_v2.services.guard_simple_worker")
 
@@ -128,7 +133,7 @@ class GuardSimpleAnalysisWorker:
         self,
         *,
         state_repo: GuardChatStateRepository,
-        processor: GuardSimpleProcessor,
+        processor: GuardSimpleProcessor | None = None,
         commit_repo: GuardSimpleAssessmentCommitRepository,
         users: ChildNameResolver,
         exposure_repo: GuardExposureAssessmentRepository | None = None,
@@ -155,6 +160,7 @@ class GuardSimpleAnalysisWorker:
         judge_retention_days: int = 30,
         chat_lock: GuardChatLock | None = None,
         newsletter_processor: GuardNewsletterProcessor | None = None,
+        universal_processor: GuardUniversalProcessor | None = None,
     ) -> None:
         self._state = state_repo
         self._processor = processor
@@ -173,6 +179,13 @@ class GuardSimpleAnalysisWorker:
         # the routing branch is never taken and newsletters stay on the
         # Security path exactly as before.
         self._newsletter_processor = newsletter_processor
+        # Universal mode: wired ONLY when GUARD_ANALYSIS_MODE=universal —
+        # None keeps the legacy Security/Exposure path exactly as before,
+        # and mutual exclusion is by construction (the legacy analyzers are
+        # not instantiated in universal mode).
+        self._universal_processor = universal_processor
+        if processor is None and universal_processor is None:
+            raise ValueError("The worker requires a legacy or universal processor")
         for rate in (
             security_judge_sample_rate,
             exposure_judge_sample_rate,
@@ -347,6 +360,9 @@ class GuardSimpleAnalysisWorker:
             "@newsletter"
         ):
             return await self._process_newsletter_locked(chat, child_name, started)
+        if self._universal_processor is not None:
+            return await self._process_universal_locked(chat, child_name, started)
+        assert self._processor is not None
         prepared: GuardSimplePreparedAnalysis | None = None
         try:
             prepared = await self._processor.process_with_context(
@@ -568,6 +584,248 @@ class GuardSimpleAnalysisWorker:
             )
         return status
 
+    async def _process_universal_locked(
+        self, chat: GuardChatState, child_name: str, started: float
+    ) -> str:
+        """Universal routing arm — mirrors ``_process_locked`` with one LLM call.
+
+        Reuses the same worker machinery (per-chat advisory lock, failure
+        backoff, drain, atomic commit, judge outbox, incident evaluation,
+        telemetry) with the Universal processor. One frozen-analyzer call
+        per eligible batch replaces the Security and Exposure analyzers —
+        the mapped assessments and their judge jobs commit atomically with
+        the checkpoint through the unchanged ``commit_batch_outcome``.
+        """
+        assert self._universal_processor is not None
+        if not chat.connection_id:
+            raise ValueError("Baseline B chat has no monitored connection")
+        prepared: GuardUniversalPreparedAnalysis | None = None
+        try:
+            prepared = await self._universal_processor.process_with_context(
+                child_user_id=chat.child_user_id,
+                connection_id=chat.connection_id,
+                chat_id=chat.chat_id,
+                child_name=child_name,
+                target_version=chat.activity_version,
+                chat_name=chat.chat_name,
+            )
+            if prepared is None:
+                drained = await self._commit.drain_if_no_pending(
+                    chat.child_user_id,
+                    chat.chat_id,
+                    analyzed_at=datetime.now(timezone.utc),
+                )
+                _logger.info(
+                    "universal idle drain child_user_id=%s chat_id=%s drained=%s",
+                    chat.child_user_id,
+                    chat.chat_id,
+                    drained,
+                )
+                return "drained" if drained else "idle"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self._record_event(
+                PipelineEvent(
+                    event_name="guard.analysis.failed",
+                    pipeline="guard_analysis",
+                    status="failed",
+                    error_type=type(exc).__name__,
+                    user_id_hash=chat.child_user_id,
+                    chat_id_hash=chat.chat_id,
+                )
+            )
+            raise
+        assert prepared is not None
+        assessment = replace(
+            prepared.security_assessment,
+            chat_type="group" if chat.is_group else "private",
+        )
+        exposure = prepared.exposure_assessment
+        analysis_ms = (time.perf_counter() - started) * 1000
+        universal_input = prepared.universal_input
+        security_judge_job = self._make_judge_job(
+            guard_type="security",
+            judge=self._security_judge,
+            sample_rate=self._security_judge_sample_rate,
+            assessment=assessment,
+            conversation=prepared.conversation,
+            sample_key=f"{chat.child_user_id}:{chat.chat_id}:{chat.activity_version}",
+            serialized_input=universal_input.serialized
+            if universal_input.serialized
+            else None,
+            analyzer_policy=UNIVERSAL_GUARD_PROMPT,
+            evidence_ids=[
+                universal_input.id_to_short[message_id]
+                for message_id in assessment.evidence_message_ids
+                if message_id in universal_input.id_to_short
+            ]
+            or None,
+        )
+        # The exposure judge's design population is groups; private-chat
+        # Exposure assessments stay unjudged (reported separately, excluded
+        # from judge-based PPI estimates) until compatibility is validated.
+        exposure_judge_job = (
+            self._make_judge_job(
+                guard_type="exposure",
+                judge=self._exposure_judge,
+                sample_rate=self._exposure_judge_sample_rate,
+                assessment=exposure,
+                conversation=prepared.conversation,
+                sample_key=f"{chat.child_user_id}:{chat.chat_id}:{chat.activity_version}",
+                serialized_input=universal_input.serialized
+                if universal_input.serialized
+                else None,
+                analyzer_policy=UNIVERSAL_GUARD_PROMPT,
+                evidence_ids=[
+                    universal_input.id_to_short[message_id]
+                    for message_id in exposure.evidence_message_ids
+                    if message_id in universal_input.id_to_short
+                ]
+                or None,
+            )
+            if chat.is_group
+            else None
+        )
+        _logger.info(
+            "universal assessment prepared child_user_id=%s chat_id=%s "
+            "parent_should_know=%s notification_type=%s reason=%s input_count=%d",
+            chat.child_user_id,
+            chat.chat_id,
+            assessment.parent_should_know,
+            (assessment.diagnostics or {}).get("notification_type"),
+            assessment.reason,
+            len(assessment.input_message_ids),
+        )
+        outcome = await self._commit.commit_batch_outcome(
+            child_user_id=chat.child_user_id,
+            chat_id=chat.chat_id,
+            target_version=chat.activity_version,
+            assessment=assessment,
+            processed_message_ids=list(prepared.conversation.pending_message_ids),
+            analyzed_at=datetime.now(timezone.utc),
+            judge_job=security_judge_job,
+            exposure_assessment=exposure,
+            exposure_judge_job=exposure_judge_job,
+            parent_should_know=assessment.parent_should_know,
+        )
+        status = outcome.status
+        assessment_id = outcome.security_assessment_id
+        if status not in {"committed", "completed", "deferred"}:
+            _logger.info(
+                "Universal analysis %s for %s/%s version=%d (not persisted)",
+                status,
+                chat.child_user_id,
+                chat.chat_id,
+                chat.activity_version,
+            )
+            return status
+        exposure_id = outcome.exposure_assessment_id
+        _logger.info(
+            "universal batch committed child_user_id=%s chat_id=%s status=%s "
+            "checkpoint=%s remaining=%d",
+            chat.child_user_id,
+            chat.chat_id,
+            status,
+            outcome.checkpoint_status,
+            outcome.remaining_pending,
+        )
+        if (
+            status in {"committed", "completed"}
+            and assessment_id
+            and self._incident_evaluator is not None
+        ):
+            try:
+                await self._incident_evaluator.evaluate_security(
+                    assessment=assessment,
+                    assessment_id=assessment_id,
+                )
+            except Exception as exc:
+                await self._incident_evaluator.mark_evaluation_failed(
+                    assessment_id=assessment_id,
+                    error=str(exc),
+                )
+                raise
+        elif (
+            status in {"committed", "completed"}
+            and assessment_id
+            and self._delivery is not None
+        ):
+            try:
+                await self._delivery.evaluate_committed(
+                    assessment=assessment,
+                    assessment_id=assessment_id,
+                )
+            except Exception as exc:
+                await self._delivery.mark_evaluation_failed(
+                    assessment_id=assessment_id,
+                    error=str(exc),
+                )
+                raise
+        if exposure_id and exposure is not None:
+            if self._incident_evaluator is not None:
+                try:
+                    await self._incident_evaluator.evaluate_exposure(
+                        assessment=exposure,
+                        assessment_id=exposure_id,
+                        security_assessment=assessment,
+                    )
+                except Exception as exc:
+                    await self._incident_evaluator.mark_evaluation_failed(
+                        assessment_id=exposure_id,
+                        error=str(exc),
+                    )
+                    raise
+            elif self._exposure_delivery is not None:
+                try:
+                    await self._exposure_delivery.evaluate_committed(
+                        assessment=exposure,
+                        assessment_id=exposure_id,
+                        security_assessment=assessment,
+                    )
+                except Exception as exc:
+                    await self._exposure_delivery.mark_evaluation_failed(
+                        assessment_id=exposure_id,
+                        error=str(exc),
+                    )
+                    raise
+        _logger.info(
+            "Universal analysis %s for %s/%s version=%d result=%s "
+            "parent_should_know=%s",
+            status,
+            chat.child_user_id,
+            chat.chat_id,
+            chat.activity_version,
+            assessment_id,
+            assessment.parent_should_know,
+        )
+        # One execution event per batch (never one per mapped row).
+        await self._record_event(
+            PipelineEvent(
+                event_name="guard.analysis.completed",
+                pipeline="guard_analysis",
+                status=status,
+                duration_ms=analysis_ms,
+                user_id_hash=chat.child_user_id,
+                chat_id_hash=chat.chat_id,
+                metadata={
+                    "analyzer": "universal",
+                    "model": assessment.model,
+                    "chat_type": assessment.chat_type,
+                    "parent_should_know": assessment.parent_should_know,
+                    "notification_type": (assessment.diagnostics or {}).get(
+                        "notification_type"
+                    ),
+                    "input_message_count": len(assessment.input_message_ids),
+                    "empty_context": not assessment.input_message_ids,
+                    "llm_skipped": bool(
+                        (assessment.diagnostics or {}).get("llm_skipped")
+                    ),
+                },
+            )
+        )
+        return status
+
     async def _process_newsletter_locked(
         self, chat: GuardChatState, child_name: str, started: float
     ) -> str:
@@ -724,6 +982,9 @@ class GuardSimpleAnalysisWorker:
         assessment: SafetyAssessment | ExposureAssessment | NewsletterAssessment,
         conversation: SimpleConversation,
         sample_key: str,
+        serialized_input: str | None = None,
+        analyzer_policy: str | None = None,
+        evidence_ids: list[str] | None = None,
     ) -> GuardJudgeJobPayload | None:
         if (
             judge is None
@@ -743,17 +1004,24 @@ class GuardSimpleAnalysisWorker:
             if assessment.parent_should_know is None:
                 return None
         try:
-            serialized_input = serialize_production_input(
-                conversation, guard_type=guard_type
-            )
+            if serialized_input is None:
+                # Default: the exact legacy production serialization.
+                serialized_input = serialize_production_input(
+                    conversation, guard_type=guard_type
+                )
+            analyzer_output = _assessment_output(assessment, guard_type)
+            if evidence_ids is not None:
+                # Universal jobs carry the short evidence ids the model
+                # actually cited (matching the serialized input).
+                analyzer_output["evidence_message_ids"] = list(evidence_ids)
             return GuardJudgeJobPayload(
                 guard_type=guard_type,
                 serialized_input=serialized_input,
-                analyzer_output=_assessment_output(assessment, guard_type),
+                analyzer_output=analyzer_output,
                 analyzer_model=assessment.model,
                 analyzer_prompt_version=assessment.prompt_version,
                 analyzer_version=assessment.analyzer_version,
-                analyzer_policy=_production_policy(guard_type),
+                analyzer_policy=analyzer_policy or _production_policy(guard_type),
                 context_hash=hashlib.sha256(
                     serialized_input.encode("utf-8")
                 ).hexdigest(),

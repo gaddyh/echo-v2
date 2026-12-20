@@ -1420,6 +1420,7 @@ async def test_judge_agreement_and_cell_routes_forward_filters_and_preserve_null
         "guard_type": "exposure",
         "verdict": "incorrect",
         "failure_category": "evidence_incomplete",
+        "analyzer_mode": None,
     }
     assert judges.calls[-2]["analyzer_decision"] == "null"
     assert judges.calls[-2]["judge_decision"] == "false"
@@ -1429,6 +1430,7 @@ async def test_judge_agreement_and_cell_routes_forward_filters_and_preserve_null
         "guard_type": "security",
         "verdict": None,
         "failure_category": None,
+        "analyzer_mode": None,
         "potential_category": None,
         "analyzer_decision": "true",
         "judge_decision": None,

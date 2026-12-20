@@ -125,6 +125,13 @@ class IncidentTracker:
         security_template_language: str = "he",
         exposure_template_name: str = "guard_exposure_alert_he",
         exposure_template_language: str = "he",
+        # Private-chat Exposure alerts: the approved Exposure template copy
+        # is group-specific ("in the child's WhatsApp group…"), so private
+        # conversations render through the personal-safety template copy
+        # instead. A dedicated private-exposure template can be swapped in
+        # later without code changes.
+        exposure_private_template_name: str = "guard_security_alert_he",
+        exposure_private_template_language: str = "he",
         newsletter_template_name: str = "guard_newsletter_alert_he",
         newsletter_template_language: str = "he",
         security_feedback_template_name: str | None = None,
@@ -144,6 +151,8 @@ class IncidentTracker:
         self._security_template_language = security_template_language
         self._exposure_template_name = exposure_template_name
         self._exposure_template_language = exposure_template_language
+        self._exposure_private_template_name = exposure_private_template_name
+        self._exposure_private_template_language = exposure_private_template_language
         self._newsletter_template_name = newsletter_template_name
         self._newsletter_template_language = newsletter_template_language
         self._security_feedback_template_name = security_feedback_template_name
@@ -655,6 +664,7 @@ class IncidentTracker:
                     chat_name=chat_name,
                     summary=summary,
                     request_id=f"guard-incident:{incident_id}:{guardian_id}:v1",
+                    chat_id=chat_id,
                 ),
             )
             for guardian_id, phone in eligible
@@ -813,6 +823,7 @@ class IncidentTracker:
                     chat_name=chat_name,
                     summary=summary,
                     request_id=f"guard-incident:{incident_id}:{guardian_id}:v{new_version}",
+                    chat_id=chat_id,
                 ),
             )
             for guardian_id, phone in eligible
@@ -874,7 +885,17 @@ class IncidentTracker:
         chat_name: str,
         summary: str,
         request_id: str,
+        chat_id: str = "",
     ) -> dict[str, object]:
+        # Private-chat Exposure: the approved Exposure template copy is
+        # group-specific ("in the child's WhatsApp group…") — a private
+        # conversation must never render with group wording. The chat type
+        # is derived from the JID suffix exactly like the ingestion and
+        # conversation-builder classifications; unknown/synthetic ids keep
+        # the legacy (group) exposure template.
+        private_exposure = alert_type == "exposure" and chat_id.endswith(
+            ("@c.us", "@s.whatsapp.net", "@lid")
+        )
         if alert_type == "security":
             template_name = self._security_template_name
             template_language = self._security_template_language
@@ -883,6 +904,10 @@ class IncidentTracker:
             template_name = self._newsletter_template_name
             template_language = self._newsletter_template_language
             feedback_template_name = self._newsletter_feedback_template_name
+        elif private_exposure:
+            template_name = self._exposure_private_template_name
+            template_language = self._exposure_private_template_language
+            feedback_template_name = self._security_feedback_template_name
         else:
             template_name = self._exposure_template_name
             template_language = self._exposure_template_language
@@ -896,7 +921,7 @@ class IncidentTracker:
         body_params = [
             child_name or "הילד/ה",
             f"{chat_name.strip() or 'קבוצה ללא שם'}: {trim_exposure_summary(summary)}"
-            if alert_type in ("exposure", "newsletter")
+            if alert_type in ("exposure", "newsletter") and not private_exposure
             else summary,
         ]
         if feedback_template_name is not None:

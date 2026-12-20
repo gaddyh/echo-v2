@@ -31,7 +31,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Literal, Protocol, cast
 
@@ -300,6 +300,45 @@ class GuardFeedbackReviewContextResolver:
                 media_enrichments=enrichment_views,
             )
 
+        diagnostics = assessment.diagnostics or {}
+        if diagnostics.get("analysis_mode") == "universal" and isinstance(
+            assessment, SafetyAssessment | ExposureAssessment
+        ):
+            # Universal assessments: rebuild the exact Builder V2 model
+            # input from the reconstructed conversation and the section
+            # split persisted in diagnostics (the pending set is consumed
+            # by the commit, so the split cannot be re-derived from the
+            # window alone) and verify against the stored input hash.
+            universal = _reconstruct_universal_input(conversation, assessment)
+            if universal is not None:
+                from echo_v2.services.guard_universal_adapter import (
+                    universal_input_hash,
+                )
+
+                verified = (
+                    assessment.input_content_hash is not None
+                    and universal_input_hash(universal) == assessment.input_content_hash
+                )
+                return RecoveredReviewContext(
+                    serialized_input=json.loads(universal.serialized),
+                    completeness=(
+                        SNAPSHOT_VERIFIED if verified else SNAPSHOT_INCOMPLETE
+                    ),
+                    provenance=(
+                        "reconstructed_verified"
+                        if verified
+                        else "reconstructed_unverified"
+                    ),
+                    analyzer_output=_analyzer_output(assessment, guard_type),
+                    analyzer_model=assessment.model,
+                    analyzer_prompt_version=assessment.prompt_version,
+                    analyzer_version=assessment.analyzer_version,
+                    evidence_message_ids=tuple(assessment.evidence_message_ids),
+                    assessment_created_at=assessment.created_at,
+                    assessment_id=assessment_id or "",
+                    media_enrichments=enrichment_views,
+                )
+
         serialized = serialize_production_input(conversation, guard_type=guard_type)
         # Legacy security assessments created before the previous-day-context
         # removal saw an ``unresolved_prior_concern`` block that can no longer
@@ -416,6 +455,41 @@ class GuardFeedbackReviewContextResolver:
         )
 
 
+def _reconstruct_universal_input(
+    conversation: SimpleConversation,
+    assessment: SafetyAssessment | ExposureAssessment,
+) -> Any | None:
+    """Rebuild the Universal model input for a Universal-mode assessment.
+
+    The section split comes from the diagnostics persisted at analysis
+    time (``previous_message_ids`` / ``latest_message_ids``); the message
+    content, senders and enrichment state come from the reconstructed
+    conversation restricted to the assessment's input ids. Returns ``None``
+    when the diagnostics split is missing — the reconstruction then stays
+    ``incomplete`` (never fabricated).
+    """
+    from echo_v2.services.guard_universal_payload import build_universal_input
+
+    diagnostics = assessment.diagnostics or {}
+    previous_ids = tuple(diagnostics.get("previous_message_ids") or ())
+    latest_ids = tuple(diagnostics.get("latest_message_ids") or ())
+    if not latest_ids:
+        return None
+    section_ids = set(previous_ids) | set(latest_ids)
+    messages = [
+        message for message in conversation.messages if message.id in section_ids
+    ]
+    if {message.id for message in messages} != section_ids:
+        return None
+    return build_universal_input(
+        replace(
+            conversation,
+            messages=tuple(messages),
+            pending_message_ids=latest_ids,
+        )
+    )
+
+
 def _analyzer_output(
     assessment: SafetyAssessment | ExposureAssessment | NewsletterAssessment,
     guard_type: GuardType,
@@ -466,6 +540,25 @@ def sanitize_conversation_snapshot(serialized_input: dict[str, Any]) -> dict[str
     if isinstance(context, dict) and context.get("monitored_child"):
         # Natural-names format: the configured name is a plain string.
         context["monitored_child"] = _CHILD_LABEL
+    if isinstance(context, dict) and context.get("monitored_child_name"):
+        # Universal (Previous/Latest) format: the configured name is a
+        # plain string under its own key.
+        context["monitored_child_name"] = _CHILD_LABEL
+    # Universal inputs carry no ``messages`` array — pseudonymize the
+    # monitored-child sender (rendered with the real configured name at
+    # analysis time) in both sections; the other senders are already the
+    # pseudonymous P1..Pn contract ids.
+    for section_key in ("previous_messages", "latest_messages"):
+        section = sanitized.get(section_key)
+        if not isinstance(section, list):
+            continue
+        for message in section:
+            if (
+                isinstance(message, dict)
+                and isinstance(message.get("sender"), str)
+                and message["sender"].endswith("(monitored child)")
+            ):
+                message["sender"] = "child"
     if not isinstance(child, dict):
         # Natural-names inputs (or unknown shapes) carry participant
         # display names as senders — they must never survive

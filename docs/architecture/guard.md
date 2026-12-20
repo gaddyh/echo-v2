@@ -281,6 +281,109 @@ sampling (`GUARD_NEWSLETTER_JUDGE_SAMPLE_RATE`, default 1.0), the
 agreement matrices, and representative review sampling all extend the
 existing per-guard-type machinery.
 
+## Universal Analyzer (fourth arm — mode switch, default legacy)
+
+`GUARD_ANALYSIS_MODE=universal` routes non-newsletter chats to the frozen
+GuardMyTeen Universal Analyzer (`services/guard_universal_analyzer.py`,
+prompt `universal-intent-general-he-v1`, model pinned by
+`GUARD_UNIVERSAL_LLM_MODEL`, default `gpt-6-luna`) — **one LLM call per
+eligible batch** replacing the Security and Exposure analyzers. The default
+`legacy` keeps the existing analyzers byte-identical; invalid values and
+`universal` without `GUARD_SIMPLE_ENABLED` fail startup loudly. Mutual
+exclusion is by construction: in universal mode the legacy analyzers are
+not instantiated (worker wiring in `app/main.py`; the worker's
+`_process_universal_locked` branch mirrors the newsletter precedent).
+Newsletter routing is unchanged in both modes.
+
+- **Frozen candidate**: the `intent-general-he` arm ported byte-identically
+  from `guardmyteen_ai` (differs from `intent-general` by exactly one
+  instruction — `Write parent_message in Hebrew.`); prompt and schema
+  digests are asserted in tests. The transport replicates the evaluated
+  experiment exactly: OpenAI **Responses API**, `store=false`, strict
+  `json_schema` structured output named `analysis_decision`, no
+  temperature/token-limit overrides, 60 s bound. Output:
+  `parent_should_know`, `reason`, `evidence_message_ids`,
+  `parent_message` (Hebrew, mapped directly to `summary`), and
+  `notification_type` (`security` = the incident directly concerns the
+  monitored child; `exposure` = the child is exposed but not directly
+  involved; `null` on negatives — a relationship distinction, never
+  severity).
+- **Conversation Builder V2** (`services/guard_universal_payload.py`)
+  derives the model input from the **unchanged** durable window:
+  `latest_messages` = the selected pending batch; `previous_messages` =
+  the chronologically immediately-preceding same-day messages before the
+  first batch message, capped at 5 (private) / 10 (group); interleaved
+  previously-processed messages inside the batch span are excluded.
+  Short ids `M1..Mn` map reversibly to the persistent UUIDs; the
+  monitored child is the explicit `"{child name} (monitored child)"`
+  sender (direction-derived, never name-inferred); other participants are
+  pseudonymous `P1..Pn`; `is_saved_contact` is explicit `null` (Echo has
+  no saved-contact source; no WAHA calls). `local_datetime` is the batch
+  boundary's local time. Every pending message is in `latest_messages`
+  (`GuardProcessingIntegrityError` otherwise).
+- **Deterministic output validation** (violations are operational failures
+  — bounded retry, never negative decisions): non-blank reason, unique
+  evidence, evidence ⊆ input, positive ⇒ ≥1 evidence in `latest_messages`
+  (the evaluated engine contract), route consistency (`notification_type`
+  present exactly on positives), parent-message presence (non-blank on
+  positives, `null` on negatives), and Hebrew compliance on positives
+  (deterministic Hebrew-glyph check enforcing the prompt's own
+  instruction; measured violation rate 0/57 across the recorded Gold,
+  traffic and held-out runs).
+- **Compatibility adapter** (`services/guard_universal_adapter.py`): one
+  decision maps to a Security-mapped `SafetyAssessment` AND an
+  Exposure-mapped `ExposureAssessment`, **both persisted for every
+  Universal batch including private chats**, committed atomically with
+  the checkpoint through the unchanged `commit_batch_outcome`. Mapping:
+  security positive → (True, False); exposure positive → (False, True);
+  negative → (False, False); operational failures propagate (nothing
+  persisted, worker backoff). No fabricated values: `category` null
+  (permitted by the existing CHECK constraints), `child_role` `unknown`,
+  `summary` = the parent message exactly when positive, evidence resolved
+  to UUIDs. **No database migration.** Both rows share
+  `diagnostics.universal_decision_id` (two rows ≠ two analyzer executions)
+  and the section split (`previous_message_ids`/`latest_message_ids`).
+- **Input hash & snapshots**: `input_content_hash` is the sha256 of the
+  exact serialized Universal model input (not the legacy window hash) —
+  identical retries dedup, completed enrichments/grown context get new
+  immutable rows. The feedback-review resolver reconstructs Universal
+  inputs from `messages`/`message_enrichments` + the diagnostics section
+  split and verifies against the stored hash (`verified` on match,
+  `incomplete` otherwise); judge snapshots remain the byte-exact primary
+  source. `sanitize_conversation_snapshot` pseudonymizes the Universal
+  format (child name in `context.monitored_child_name` and in the
+  `(monitored child)` sender replaced with the `monitored-child` label).
+- **Backend gates preserved** (identity gate applied pre-call — the
+  frozen contract requires the child name; media deferral pre- and
+  post-call identical to legacy semantics; pending-integrity invariants).
+- **Judges**: both judges stay enrolled in universal mode with the exact
+  `intent-general-he` policy and the exact Previous/Latest input
+  (`analyzer_output.evidence_message_ids` carries the short ids the model
+  cited; `_validate_evidence`/`short_id_view` read both input formats).
+  The exposure judge is enrolled for groups only — private-chat Exposure
+  assessments are reported unjudged and excluded from judge-based PPI
+  estimates until compatibility is validated. Judge agreement for
+  universal populations is reported separately (the agreement matrix and
+  evaluation listing accept an `analyzer_mode` filter — `legacy` /
+  `universal` / default mixed — segmenting on the `universal-` prompt
+  version namespace), never presented as Universal accuracy, and never
+  overrides analyzer decisions.
+- **Telemetry**: `ai_usage_events.operation='guard_universal'` (Responses
+  API usage incl. `input_tokens_details.cached_tokens` mapped); one
+  `guard.analysis.completed` pipeline event per batch with
+  `analyzer=universal`; Ops Center whitelists include the operation.
+- **Notification routing**: security positives deliver
+  `guard_security_alert_he` (`guard_parent_attention`); exposure positives
+  deliver `guard_exposure_alert_he` (`guard_exposure_alert`) with the
+  group-name-prefixed body. **Private-chat exposure never uses the
+  group-specific exposure template copy** — it renders through the
+  personal-safety template (`guard_security_alert_he`, overridable via
+  the tracker's `exposure_private_template_name`) with the plain Hebrew
+  summary, while the incident stream, dedup key, feedback routing and
+  `kind` stay `exposure`. The chat type is derived from the JID suffix
+  (the ingestion/builder classification); unknown ids keep the legacy
+  group template. Negatives deliver nothing.
+
 ## Incident Tracker
 
 - `IncidentTracker` provides semantic deduplication for parent notifications

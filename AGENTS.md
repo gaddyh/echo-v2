@@ -15,7 +15,7 @@ parent alerts, consent), Waiting-for-me analysis, morning digests, and
 a waiting-list mini web app. Python 3.13 / FastAPI / PostgreSQL
 (Alembic) / OpenAI-Gemini-Modal providers, deployed on Render.
 Migrations: `src/echo_v2/persistence/alembic/versions/` (head
-`0083_representative_auxiliary`; revision IDs ≠ filenames in places).
+`0084_waha_chat_metadata`; revision IDs ≠ filenames in places).
 
 ## Source-of-truth hierarchy
 
@@ -79,7 +79,10 @@ Migrations: `src/echo_v2/persistence/alembic/versions/` (head
   Guard feedback loops). Semantic-null
   removal is implemented (binary analyzer LLM contracts), as is the
   previous-day assessment context removal (current-day-only analyzer
-  inputs, `baseline-b-v7-current-day`).
+  inputs, `baseline-b-v7-current-day`). The Universal Analyzer arm
+  (`GUARD_ANALYSIS_MODE=universal`, frozen
+  `universal-intent-general-he-v1`, default `legacy` with byte-identical
+  legacy behavior) is implemented; no production cutover has occurred.
 - Full procedures: `docs/engineering-procedures.md`
   (investigation, planning, implementation, evaluation, datasets,
   production investigation, database safety, documentation

@@ -288,6 +288,7 @@ def build_guard_operations_router(
         guard_type: str | None = Query(default=None),
         verdict: str | None = Query(default=None),
         failure_category: str | None = Query(default=None, max_length=80),
+        analyzer_mode: str | None = Query(default=None, max_length=16),
     ) -> JSONResponse:
         await _require_admin(wls)
         if guard_judges_service is None:
@@ -298,11 +299,14 @@ def build_guard_operations_router(
             raise HTTPException(status_code=422, detail="invalid guard type")
         if verdict not in (None, "correct", "incorrect", "uncertain"):
             raise HTTPException(status_code=422, detail="invalid judge verdict")
+        if analyzer_mode not in (None, "legacy", "universal"):
+            raise HTTPException(status_code=422, detail="invalid analyzer mode")
         result = await guard_judges_service.agreement_matrix(
             period=period,
             guard_type=guard_type,
             verdict=verdict,
             failure_category=failure_category,
+            analyzer_mode=analyzer_mode,
         )
         return JSONResponse(content=jsonable_encoder(result), headers=_headers())
 
@@ -313,6 +317,7 @@ def build_guard_operations_router(
         guard_type: str | None = Query(default=None),
         verdict: str | None = Query(default=None),
         failure_category: str | None = Query(default=None, max_length=80),
+        analyzer_mode: str | None = Query(default=None, max_length=16),
         potential_category: str | None = Query(default=None),
         analyzer_decision: str | None = Query(default=None),
         judge_decision: str | None = Query(default=None),
@@ -330,6 +335,8 @@ def build_guard_operations_router(
             raise HTTPException(status_code=422, detail="invalid guard type")
         if verdict not in (None, "correct", "incorrect", "uncertain"):
             raise HTTPException(status_code=422, detail="invalid judge verdict")
+        if analyzer_mode not in (None, "legacy", "universal"):
+            raise HTTPException(status_code=422, detail="invalid analyzer mode")
         if potential_category not in (
             None,
             "potential_false_negative",
@@ -351,6 +358,7 @@ def build_guard_operations_router(
             guard_type=guard_type,
             verdict=verdict,
             failure_category=failure_category,
+            analyzer_mode=analyzer_mode,
             potential_category=potential_category,
             analyzer_decision=analyzer_decision,
             judge_decision=judge_decision,

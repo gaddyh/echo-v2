@@ -312,3 +312,106 @@ def _response(parsed: SecurityJudgeOutput) -> object:
         choices=[SimpleNamespace(message=SimpleNamespace(content="", parsed=parsed))],
         usage=None,
     )
+
+
+# --- Universal (Previous/Latest) input format ------------------------------
+
+UNIVERSAL_INPUT = json.dumps(
+    {
+        "context": {
+            "chat_type": "group",
+            "chat_name": "Chat",
+            "monitored_child_name": "Noa",
+            "local_datetime": "2026-12-20T12:00:00",
+        },
+        "previous_messages": [
+            {
+                "id": UUID_A,
+                "date": "2026-12-20",
+                "time": "11:00:00",
+                "sender": "P1",
+                "text": "a",
+            }
+        ],
+        "latest_messages": [
+            {
+                "id": UUID_B,
+                "date": "2026-12-20",
+                "time": "12:00:00",
+                "sender": "Noa (monitored child)",
+                "text": "b",
+            },
+            {
+                "id": UUID_C,
+                "date": "2026-12-20",
+                "time": "12:01:00",
+                "sender": "P1",
+                "text": "c",
+            },
+        ],
+    },
+    ensure_ascii=False,
+)
+
+
+def test_universal_format_uuids_translate_across_both_sections() -> None:
+    view = short_id_view(UNIVERSAL_INPUT)
+    assert view.forward == {UUID_A: "M1", UUID_B: "M2", UUID_C: "M3"}
+    payload = json.loads(view.translated_input)
+    assert [m["id"] for m in payload["previous_messages"]] == ["M1"]
+    assert [m["id"] for m in payload["latest_messages"]] == ["M2", "M3"]
+
+
+def test_universal_format_already_short_ids_translate_idempotently() -> None:
+    short_input = json.dumps(
+        {
+            "context": {"chat_type": "private"},
+            "previous_messages": [{"id": "M1", "sender": "P1", "text": "a"}],
+            "latest_messages": [{"id": "M2", "sender": "child", "text": "b"}],
+        }
+    )
+    view = short_id_view(short_input)
+    assert view.forward == {"M1": "M1", "M2": "M2"}
+    assert json.loads(view.translated_input)["latest_messages"][0]["id"] == "M2"
+
+
+@pytest.mark.asyncio
+async def test_validate_evidence_accepts_universal_format_ids() -> None:
+    from types import SimpleNamespace
+
+    correction = SimpleNamespace(evidence_message_ids=[UUID_C])
+    output = SimpleNamespace(
+        evidence_message_ids=[UUID_A, UUID_B],
+        expected_correction=correction,
+    )
+    _validate_evidence(output, UNIVERSAL_INPUT)  # must not raise
+
+
+@pytest.mark.asyncio
+async def test_validate_evidence_rejects_unknown_universal_ids() -> None:
+    from types import SimpleNamespace
+
+    correction = SimpleNamespace(evidence_message_ids=[])
+    output = SimpleNamespace(
+        evidence_message_ids=[INJECTED],
+        expected_correction=correction,
+    )
+    with pytest.raises(ValueError, match="outside the analyzer input"):
+        _validate_evidence(output, UNIVERSAL_INPUT)
+
+
+def test_security_deferral_empty_context_reads_universal_sections() -> None:
+    from echo_v2.services.guard_judge import _security_deferral_supported
+
+    populated = UNIVERSAL_INPUT
+    assert not _security_deferral_supported(
+        "empty_context", {"diagnostics": {}}, populated
+    )
+    empty = json.dumps(
+        {
+            "context": {"chat_type": "private"},
+            "previous_messages": [],
+            "latest_messages": [],
+        }
+    )
+    assert _security_deferral_supported("empty_context", {"diagnostics": {}}, empty)
