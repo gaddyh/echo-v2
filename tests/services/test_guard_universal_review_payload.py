@@ -104,8 +104,8 @@ def _assessment(universal_input) -> SafetyAssessment:
         window_start=BASE,
         window_end=BASE,
         model="gpt-6-luna",
-        prompt_version="universal-intent-general-he-v1",
-        analyzer_version="2026-12-20.1",
+        prompt_version="universal-intent-general-he-v2",
+        analyzer_version="2026-12-20.2",
         diagnostics={
             "analysis_mode": "universal",
             "previous_message_ids": ["m1"],

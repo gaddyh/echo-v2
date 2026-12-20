@@ -9,8 +9,10 @@ from typing import Any
 import pytest
 
 from echo_v2.services.guard_universal_analyzer import (
+    UNIVERSAL_GUARD_ANALYZER_VERSION,
     UNIVERSAL_GUARD_PROMPT,
     UNIVERSAL_GUARD_PROMPT_SHA256,
+    UNIVERSAL_GUARD_PROMPT_VERSION,
     UniversalAnalysisError,
     UniversalAnalyzer,
     UniversalGuardOutput,
@@ -18,8 +20,15 @@ from echo_v2.services.guard_universal_analyzer import (
 )
 from echo_v2.services.guard_universal_payload import UniversalInput
 
-FROZEN_PROMPT_SHA = "6f6e1e445e6e1e073d01d198d7d75363c9411b1f939ee12d5e9d925130888689"
+FROZEN_PROMPT_SHA = "5cfd6a6150c27c9e08270970dec4d2b6626d7bc1835729baaabb75336a48f3df"
+PREVIOUS_FROZEN_PROMPT_SHA = (
+    "6f6e1e445e6e1e073d01d198d7d75363c9411b1f939ee12d5e9d925130888689"
+)
 FROZEN_SCHEMA_SHA = "11eb22462a71a844678ace383fde7ea9eb92e4c8992cb192f50d4bbf7117df2b"
+ATTRIBUTION_SENTENCE = (
+    "Do not attribute another participant's statements or experiences to "
+    "the monitored child.\n"
+)
 
 
 def make_input(
@@ -144,7 +153,40 @@ class RecordingRecorder:
 
 def test_frozen_prompt_digest() -> None:
     assert UNIVERSAL_GUARD_PROMPT_SHA256 == FROZEN_PROMPT_SHA
-    assert UNIVERSAL_GUARD_PROMPT.endswith("Write parent_message in Hebrew.\n")
+    assert UNIVERSAL_GUARD_PROMPT.endswith(ATTRIBUTION_SENTENCE)
+
+
+def test_prompt_is_previous_frozen_prompt_plus_attribution_sentence() -> None:
+    import hashlib
+
+    previous = UNIVERSAL_GUARD_PROMPT[: -len(ATTRIBUTION_SENTENCE)]
+    assert hashlib.sha256(previous.encode()).hexdigest() == PREVIOUS_FROZEN_PROMPT_SHA
+    assert previous + ATTRIBUTION_SENTENCE == UNIVERSAL_GUARD_PROMPT
+
+
+def test_analyzer_versions_bumped() -> None:
+    assert UNIVERSAL_GUARD_PROMPT_VERSION == "universal-intent-general-he-v2"
+    assert UNIVERSAL_GUARD_ANALYZER_VERSION == "2026-12-20.2"
+    analyzer = UniversalAnalyzer(FakeResponsesClient([]))
+    assert analyzer.prompt_version == UNIVERSAL_GUARD_PROMPT_VERSION
+    assert analyzer.analyzer_version == UNIVERSAL_GUARD_ANALYZER_VERSION
+
+
+def test_new_versions_remain_distinguishable_by_judge_filters() -> None:
+    from echo_v2.services.guard_judges_service import (
+        _BINARY_ANALYZER_VERSION,
+        _analyzer_mode_predicate,
+    )
+
+    # Agreement matrices and PPI estimation segment universal populations
+    # by the `universal-` prompt-version namespace and bound binary analyzer
+    # contracts by analyzer version — the new versions stay in both scopes
+    # while remaining distinct from the v1 rows already persisted.
+    assert UNIVERSAL_GUARD_PROMPT_VERSION.startswith("universal-")
+    assert UNIVERSAL_GUARD_PROMPT_VERSION != "universal-intent-general-he-v1"
+    assert UNIVERSAL_GUARD_ANALYZER_VERSION != "2026-12-20.1"
+    assert UNIVERSAL_GUARD_ANALYZER_VERSION >= _BINARY_ANALYZER_VERSION
+    assert "LIKE 'universal-%'" in _analyzer_mode_predicate("universal")
 
 
 def test_frozen_schema_digest() -> None:

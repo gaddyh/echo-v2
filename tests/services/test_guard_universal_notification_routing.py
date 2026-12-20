@@ -133,8 +133,8 @@ class StubDecisionAnalyzer:
         self.notification_type = notification_type
         self.parent_message = parent_message
         self.calls: list[Any] = []
-        self.prompt_version = "universal-intent-general-he-v1"
-        self.analyzer_version = "2026-12-20.1"
+        self.prompt_version = "universal-intent-general-he-v2"
+        self.analyzer_version = "2026-12-20.2"
 
     async def analyze_with_raw(self, universal_input) -> UniversalAnalysisRun:
         from echo_v2.services.guard_universal_analyzer import UniversalGuardOutput

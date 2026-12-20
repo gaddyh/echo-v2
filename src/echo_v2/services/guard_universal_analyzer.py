@@ -1,4 +1,4 @@
-"""Universal Guard Analyzer — the frozen GuardMyTeen ``intent-general-he`` candidate.
+"""Universal Guard Analyzer — the frozen GuardMyTeen ``intent-general-he-u2`` candidate.
 
 One OpenAI Responses API call per eligible batch, replicating the evaluated
 experimental transport exactly (``store=false``, ``instructions`` prompt,
@@ -9,10 +9,12 @@ JSON input, strict ``json_schema`` structured output named
 The prompt and output schema are frozen artifacts ported byte-identically
 from ``guardmyteen_ai`` (``experiments/replay_parent_message.py``):
 ``intent-general-he`` differs from ``intent-general`` by exactly one
-instruction — ``Write parent_message in Hebrew.`` — and shares the
-``NotificationTypeDecision`` schema. Prompt/schema digests are computed at
-import and asserted in tests against the checked-in digests of the frozen
-source.
+instruction — ``Write parent_message in Hebrew.`` — and
+``intent-general-he-u2`` appends exactly one more — ``Do not attribute
+another participant's statements or experiences to the monitored child.``
+— sharing the ``NotificationTypeDecision`` schema. Prompt/schema digests
+are computed at import and asserted in tests against the checked-in
+digests of the frozen source.
 
 Validation (violations are operational failures — retried, never converted
 to negative decisions):
@@ -58,8 +60,8 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger("echo_v2.services.guard_universal_analyzer")
 
-UNIVERSAL_GUARD_PROMPT_VERSION = "universal-intent-general-he-v1"
-UNIVERSAL_GUARD_ANALYZER_VERSION = "2026-12-20.1"
+UNIVERSAL_GUARD_PROMPT_VERSION = "universal-intent-general-he-v2"
+UNIVERSAL_GUARD_ANALYZER_VERSION = "2026-12-20.2"
 
 _TEEN_INTENT_GENERAL = (
     "You monitor teenagers' WhatsApp conversations. Your role is to protect "
@@ -80,6 +82,10 @@ _PARENT_MESSAGE_INSTRUCTION = (
     "happened and why it matters, without presenting uncertainty as fact. "
     "Otherwise set parent_message to null."
 )
+_ATTRIBUTION_INSTRUCTION = (
+    "Do not attribute another participant's statements or experiences to "
+    "the monitored child.\n"
+)
 
 #: The frozen production-candidate prompt (byte-identical assembly).
 UNIVERSAL_GUARD_PROMPT = (
@@ -88,6 +94,7 @@ UNIVERSAL_GUARD_PROMPT = (
     + _PARENT_MESSAGE_INSTRUCTION
     + "\n"
     + "Write parent_message in Hebrew.\n"
+    + _ATTRIBUTION_INSTRUCTION
 )
 UNIVERSAL_GUARD_PROMPT_SHA256 = hashlib.sha256(
     UNIVERSAL_GUARD_PROMPT.encode()
