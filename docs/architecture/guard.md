@@ -372,6 +372,17 @@ Newsletter routing is unchanged in both modes.
   API usage incl. `input_tokens_details.cached_tokens` mapped); one
   `guard.analysis.completed` pipeline event per batch with
   `analyzer=universal`; Ops Center whitelists include the operation.
+- **Notification routing**: security positives deliver
+  `guard_security_alert_he` (`guard_parent_attention`); exposure positives
+  deliver `guard_exposure_alert_he` (`guard_exposure_alert`) with the
+  group-name-prefixed body. **Private-chat exposure never uses the
+  group-specific exposure template copy** — it renders through the
+  personal-safety template (`guard_security_alert_he`, overridable via
+  the tracker's `exposure_private_template_name`) with the plain Hebrew
+  summary, while the incident stream, dedup key, feedback routing and
+  `kind` stay `exposure`. The chat type is derived from the JID suffix
+  (the ingestion/builder classification); unknown ids keep the legacy
+  group template. Negatives deliver nothing.
 
 ## Incident Tracker
 
