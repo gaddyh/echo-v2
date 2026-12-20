@@ -81,8 +81,10 @@ Migrations: `src/echo_v2/persistence/alembic/versions/` (head
   previous-day assessment context removal (current-day-only analyzer
   inputs, `baseline-b-v7-current-day`). The Universal Analyzer arm
   (`GUARD_ANALYSIS_MODE=universal`, frozen
-  `universal-intent-general-he-v2`, default `legacy` with byte-identical
-  legacy behavior) is implemented; no production cutover has occurred.
+  `universal-intent-general-he-v2` plus the group-chat
+  `universal-intent-general-he-v2-exposure-threshold` variant, default
+  `legacy` with byte-identical legacy behavior) is implemented; no
+  production cutover has occurred.
 - Full procedures: `docs/engineering-procedures.md`
   (investigation, planning, implementation, evaluation, datasets,
   production investigation, database safety, documentation

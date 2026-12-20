@@ -285,7 +285,8 @@ existing per-guard-type machinery.
 
 `GUARD_ANALYSIS_MODE=universal` routes non-newsletter chats to the frozen
 GuardMyTeen Universal Analyzer (`services/guard_universal_analyzer.py`,
-prompt `universal-intent-general-he-v2`, model pinned by
+prompt `universal-intent-general-he-v2` — group chats run its
+`-exposure-threshold` variant, below — model pinned by
 `GUARD_UNIVERSAL_LLM_MODEL`, default `gpt-6-luna`) — **one LLM call per
 eligible batch** replacing the Security and Exposure analyzers. The default
 `legacy` keeps the existing analyzers byte-identical; invalid values and
@@ -309,6 +310,20 @@ Newsletter routing is unchanged in both modes.
   monitored child; `exposure` = the child is exposed but not directly
   involved; `null` on negatives — a relationship distinction, never
   severity).
+- **Channel-specific prompt selection** (evaluated exposure-threshold arm):
+  private chats keep the frozen `intent-general-he-u2` prompt byte-identically
+  (`universal-intent-general-he-v2`); group chats run the same prompt with
+  exactly one additional appended sentence — `Exposure to inappropriate
+  content does not necessarily warrant notifying the parent.` — under the
+  distinct prompt version `universal-intent-general-he-v2-exposure-threshold`.
+  Selection uses the authoritative chat type that also drives the 5/10
+  context limits (the JID-suffix classification), and the analysis run
+  records the prompt actually sent: both mapped assessment rows carry the
+  per-analysis `prompt_version` and `diagnostics.prompt_sha256`, judge
+  snapshots carry `analyzer_prompt_version` plus the exact channel prompt
+  as `analyzer_policy`, and the `guard.analysis.completed` event metadata
+  includes `prompt_version`. No other prompt text, schema or request
+  parameter changes; one LLM call per batch in both channels.
 - **Conversation Builder V2** (`services/guard_universal_payload.py`)
   derives the model input from the **unchanged** durable window:
   `latest_messages` = the selected pending batch; `previous_messages` =
@@ -358,7 +373,9 @@ Newsletter routing is unchanged in both modes.
   frozen contract requires the child name; media deferral pre- and
   post-call identical to legacy semantics; pending-integrity invariants).
 - **Judges**: both judges stay enrolled in universal mode with the exact
-  `intent-general-he-u2` policy and the exact Previous/Latest input
+  per-channel analyzer policy (the frozen `intent-general-he-u2` prompt;
+  group batches carry its exposure-threshold variant) and the exact
+  Previous/Latest input
   (`analyzer_output.evidence_message_ids` carries the short ids the model
   cited; `_validate_evidence`/`short_id_view` read both input formats).
   The exposure judge is enrolled for groups only — private-chat Exposure

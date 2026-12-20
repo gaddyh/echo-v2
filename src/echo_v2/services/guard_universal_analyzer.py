@@ -16,6 +16,17 @@ another participant's statements or experiences to the monitored child.``
 are computed at import and asserted in tests against the checked-in
 digests of the frozen source.
 
+Channel-specific prompt selection (evaluated exposure-threshold arm):
+private chats keep the frozen ``intent-general-he-u2`` prompt byte-identically;
+group chats run the same prompt with exactly one additional appended
+sentence — ``Exposure to inappropriate content does not necessarily
+warrant notifying the parent.`` — under the distinct prompt version
+``universal-intent-general-he-v2-exposure-threshold``. Selection uses the
+authoritative chat type that also drives the channel-specific context
+limits, and each run records the prompt and prompt version actually sent
+so assessments, judge snapshots and observability carry the per-analysis
+policy.
+
 Validation (violations are operational failures — retried, never converted
 to negative decisions):
 
@@ -61,7 +72,10 @@ if TYPE_CHECKING:
 _logger = logging.getLogger("echo_v2.services.guard_universal_analyzer")
 
 UNIVERSAL_GUARD_PROMPT_VERSION = "universal-intent-general-he-v2"
-UNIVERSAL_GUARD_ANALYZER_VERSION = "2026-12-20.2"
+UNIVERSAL_GUARD_GROUP_PROMPT_VERSION = (
+    "universal-intent-general-he-v2-exposure-threshold"
+)
+UNIVERSAL_GUARD_ANALYZER_VERSION = "2026-12-20.3"
 
 _TEEN_INTENT_GENERAL = (
     "You monitor teenagers' WhatsApp conversations. Your role is to protect "
@@ -100,6 +114,28 @@ UNIVERSAL_GUARD_PROMPT_SHA256 = hashlib.sha256(
     UNIVERSAL_GUARD_PROMPT.encode()
 ).hexdigest()
 
+_GROUP_EXPOSURE_THRESHOLD_INSTRUCTION = (
+    "Exposure to inappropriate content does not necessarily warrant notifying "
+    "the parent.\n"
+)
+
+#: The group-chat prompt: the frozen production prompt plus exactly one
+#: appended instruction (the evaluated exposure-threshold arm).
+UNIVERSAL_GUARD_GROUP_PROMPT = (
+    UNIVERSAL_GUARD_PROMPT + _GROUP_EXPOSURE_THRESHOLD_INSTRUCTION
+)
+UNIVERSAL_GUARD_GROUP_PROMPT_SHA256 = hashlib.sha256(
+    UNIVERSAL_GUARD_GROUP_PROMPT.encode()
+).hexdigest()
+
+
+def universal_guard_prompt_for(chat_type: str) -> tuple[str, str]:
+    """The ``(prompt, prompt_version)`` pair for the authoritative chat type."""
+    if chat_type == "group":
+        return UNIVERSAL_GUARD_GROUP_PROMPT, UNIVERSAL_GUARD_GROUP_PROMPT_VERSION
+    return UNIVERSAL_GUARD_PROMPT, UNIVERSAL_GUARD_PROMPT_VERSION
+
+
 # Evaluated call bound: the Gold/held-out harness used a 60 s client timeout.
 UNIVERSAL_CALL_TIMEOUT_SECONDS = 60.0
 _HEBREW_LETTER = re.compile(r"[\u0590-\u05FF]")
@@ -137,6 +173,8 @@ class UniversalAnalysisRun:
     output: UniversalGuardOutput
     model: str
     raw_response: str
+    prompt: str
+    prompt_version: str
     latency_ms: float | None = None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
@@ -292,6 +330,8 @@ class UniversalAnalyzer:
                     output=run.output,
                     model=run.model,
                     raw_response=run.raw_response,
+                    prompt=run.prompt,
+                    prompt_version=run.prompt_version,
                     latency_ms=(time.perf_counter() - started) * 1000,
                     prompt_tokens=run.prompt_tokens,
                     completion_tokens=run.completion_tokens,
@@ -332,12 +372,13 @@ class UniversalAnalyzer:
         self, universal_input: UniversalInput
     ) -> UniversalAnalysisRun:
         """One Responses API call with the experiment's exact parameters."""
+        prompt, prompt_version = universal_guard_prompt_for(universal_input.chat_type)
         try:
             async with asyncio.timeout(UNIVERSAL_CALL_TIMEOUT_SECONDS):
                 response = await self._client.responses.create(
                     model=self._model,
                     store=False,
-                    instructions=UNIVERSAL_GUARD_PROMPT,
+                    instructions=prompt,
                     input=universal_input.serialized,
                     text={
                         "format": {
@@ -392,6 +433,8 @@ class UniversalAnalyzer:
             output=output,
             model=effective_model,
             raw_response=texts[0],
+            prompt=prompt,
+            prompt_version=prompt_version,
             prompt_tokens=_usage_int(getattr(usage, "input_tokens", None)),
             completion_tokens=_usage_int(getattr(usage, "output_tokens", None)),
             total_tokens=_usage_int(getattr(usage, "total_tokens", None)),
@@ -463,6 +506,9 @@ def _responses_cached_tokens(usage: Any) -> int | None:
 __all__ = [
     "UNIVERSAL_CALL_TIMEOUT_SECONDS",
     "UNIVERSAL_GUARD_ANALYZER_VERSION",
+    "UNIVERSAL_GUARD_GROUP_PROMPT",
+    "UNIVERSAL_GUARD_GROUP_PROMPT_SHA256",
+    "UNIVERSAL_GUARD_GROUP_PROMPT_VERSION",
     "UNIVERSAL_GUARD_PROMPT",
     "UNIVERSAL_GUARD_PROMPT_SHA256",
     "UNIVERSAL_GUARD_PROMPT_VERSION",
@@ -471,5 +517,6 @@ __all__ = [
     "UniversalAnalysisRun",
     "UniversalAnalyzer",
     "UniversalGuardOutput",
+    "universal_guard_prompt_for",
     "validate_universal_output",
 ]

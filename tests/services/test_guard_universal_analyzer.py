@@ -10,6 +10,9 @@ import pytest
 
 from echo_v2.services.guard_universal_analyzer import (
     UNIVERSAL_GUARD_ANALYZER_VERSION,
+    UNIVERSAL_GUARD_GROUP_PROMPT,
+    UNIVERSAL_GUARD_GROUP_PROMPT_SHA256,
+    UNIVERSAL_GUARD_GROUP_PROMPT_VERSION,
     UNIVERSAL_GUARD_PROMPT,
     UNIVERSAL_GUARD_PROMPT_SHA256,
     UNIVERSAL_GUARD_PROMPT_VERSION,
@@ -24,10 +27,17 @@ FROZEN_PROMPT_SHA = "5cfd6a6150c27c9e08270970dec4d2b6626d7bc1835729baaabb75336a4
 PREVIOUS_FROZEN_PROMPT_SHA = (
     "6f6e1e445e6e1e073d01d198d7d75363c9411b1f939ee12d5e9d925130888689"
 )
+FROZEN_GROUP_PROMPT_SHA = (
+    "2fba529885abf2e62c7c34875b52f7f4e8193823a7ce29ba2bd30943039bad4f"
+)
 FROZEN_SCHEMA_SHA = "11eb22462a71a844678ace383fde7ea9eb92e4c8992cb192f50d4bbf7117df2b"
 ATTRIBUTION_SENTENCE = (
     "Do not attribute another participant's statements or experiences to "
     "the monitored child.\n"
+)
+GROUP_EXPOSURE_THRESHOLD_SENTENCE = (
+    "Exposure to inappropriate content does not necessarily warrant notifying "
+    "the parent.\n"
 )
 
 
@@ -35,6 +45,7 @@ def make_input(
     *,
     previous: int = 1,
     latest: int = 2,
+    chat_type: str = "private",
 ) -> UniversalInput:
     short_to_id = {}
     id_to_short = {}
@@ -49,7 +60,7 @@ def make_input(
         serialized='{"context": {}, "previous_messages": [], "latest_messages": []}',
         child_user_id="child",
         chat_id="chat@c.us",
-        chat_type="private",
+        chat_type=chat_type,
         previous_message_ids=previous_ids,
         latest_message_ids=latest_ids,
         short_to_id=short_to_id,
@@ -164,9 +175,27 @@ def test_prompt_is_previous_frozen_prompt_plus_attribution_sentence() -> None:
     assert previous + ATTRIBUTION_SENTENCE == UNIVERSAL_GUARD_PROMPT
 
 
+def test_group_prompt_is_frozen_prompt_plus_exposure_sentence() -> None:
+    import hashlib
+
+    # The group arm is the frozen private prompt plus exactly one appended
+    # sentence — no other byte differs.
+    assert UNIVERSAL_GUARD_GROUP_PROMPT.startswith(UNIVERSAL_GUARD_PROMPT)
+    assert UNIVERSAL_GUARD_GROUP_PROMPT == (
+        UNIVERSAL_GUARD_PROMPT + GROUP_EXPOSURE_THRESHOLD_SENTENCE
+    )
+    assert UNIVERSAL_GUARD_GROUP_PROMPT_SHA256 == FROZEN_GROUP_PROMPT_SHA
+    assert hashlib.sha256(UNIVERSAL_GUARD_GROUP_PROMPT.encode()).hexdigest() == (
+        FROZEN_GROUP_PROMPT_SHA
+    )
+
+
 def test_analyzer_versions_bumped() -> None:
     assert UNIVERSAL_GUARD_PROMPT_VERSION == "universal-intent-general-he-v2"
-    assert UNIVERSAL_GUARD_ANALYZER_VERSION == "2026-12-20.2"
+    assert UNIVERSAL_GUARD_GROUP_PROMPT_VERSION == (
+        "universal-intent-general-he-v2-exposure-threshold"
+    )
+    assert UNIVERSAL_GUARD_ANALYZER_VERSION == "2026-12-20.3"
     analyzer = UniversalAnalyzer(FakeResponsesClient([]))
     assert analyzer.prompt_version == UNIVERSAL_GUARD_PROMPT_VERSION
     assert analyzer.analyzer_version == UNIVERSAL_GUARD_ANALYZER_VERSION
@@ -184,7 +213,9 @@ def test_new_versions_remain_distinguishable_by_judge_filters() -> None:
     # while remaining distinct from the v1 rows already persisted.
     assert UNIVERSAL_GUARD_PROMPT_VERSION.startswith("universal-")
     assert UNIVERSAL_GUARD_PROMPT_VERSION != "universal-intent-general-he-v1"
-    assert UNIVERSAL_GUARD_ANALYZER_VERSION != "2026-12-20.1"
+    assert UNIVERSAL_GUARD_GROUP_PROMPT_VERSION.startswith("universal-")
+    assert UNIVERSAL_GUARD_GROUP_PROMPT_VERSION != UNIVERSAL_GUARD_PROMPT_VERSION
+    assert UNIVERSAL_GUARD_ANALYZER_VERSION != "2026-12-20.2"
     assert UNIVERSAL_GUARD_ANALYZER_VERSION >= _BINARY_ANALYZER_VERSION
     assert "LIKE 'universal-%'" in _analyzer_mode_predicate("universal")
 
@@ -237,6 +268,55 @@ async def test_request_parameters_match_frozen_experiment() -> None:
     assert call["text"]["format"]["schema"] == UniversalGuardOutput.model_json_schema()
     assert "temperature" not in call
     assert "max_output_tokens" not in call
+
+
+@pytest.mark.asyncio
+async def test_private_chat_keeps_frozen_prompt_exactly() -> None:
+    client = FakeResponsesClient([output_response(POSITIVE_SECURITY)])
+    analyzer = UniversalAnalyzer(client)
+    universal_input = make_input(chat_type="private")
+    run = await analyzer.analyze_with_raw(universal_input)
+    call = client.calls[0]
+    assert call["instructions"] == UNIVERSAL_GUARD_PROMPT
+    assert run.prompt == UNIVERSAL_GUARD_PROMPT
+    assert run.prompt_version == UNIVERSAL_GUARD_PROMPT_VERSION
+    # Context construction is unchanged: the serialized input passes through
+    # exactly as built, with no prompt-dependent alteration.
+    assert call["input"] == universal_input.serialized
+
+
+@pytest.mark.asyncio
+async def test_group_chat_uses_frozen_prompt_plus_exposure_sentence() -> None:
+    client = FakeResponsesClient([output_response(POSITIVE_SECURITY)])
+    analyzer = UniversalAnalyzer(client)
+    universal_input = make_input(chat_type="group")
+    run = await analyzer.analyze_with_raw(universal_input)
+    call = client.calls[0]
+    assert call["instructions"] == UNIVERSAL_GUARD_GROUP_PROMPT
+    assert call["instructions"] == (
+        UNIVERSAL_GUARD_PROMPT + GROUP_EXPOSURE_THRESHOLD_SENTENCE
+    )
+    assert run.prompt == UNIVERSAL_GUARD_GROUP_PROMPT
+    assert run.prompt_version == UNIVERSAL_GUARD_GROUP_PROMPT_VERSION
+    # Context construction is unchanged for groups too.
+    assert call["input"] == universal_input.serialized
+
+
+@pytest.mark.asyncio
+async def test_group_selection_makes_exactly_one_call_with_retry() -> None:
+    invalid = {**POSITIVE_SECURITY, "notification_type": None}
+    client = FakeResponsesClient(
+        [output_response(invalid), output_response(POSITIVE_SECURITY)]
+    )
+    analyzer = UniversalAnalyzer(client, max_retries=1)
+    run = await analyzer.analyze_with_raw(make_input(chat_type="group"))
+    # One call per attempt with the same group prompt — never a fallback to
+    # the private prompt, never a second per-batch call.
+    assert len(client.calls) == 2
+    assert all(
+        call["instructions"] == UNIVERSAL_GUARD_GROUP_PROMPT for call in client.calls
+    )
+    assert run.prompt_version == UNIVERSAL_GUARD_GROUP_PROMPT_VERSION
 
 
 @pytest.mark.asyncio

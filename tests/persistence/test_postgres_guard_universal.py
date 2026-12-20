@@ -10,6 +10,7 @@ Universal model input.
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -27,10 +28,10 @@ from echo_v2.services.guard_universal_adapter import (
     universal_input_hash,
 )
 from echo_v2.services.guard_universal_analyzer import (
-    UNIVERSAL_GUARD_PROMPT,
     UNIVERSAL_GUARD_PROMPT_SHA256,
     UNIVERSAL_GUARD_SCHEMA_SHA256,
     UniversalGuardOutput,
+    universal_guard_prompt_for,
 )
 from echo_v2.services.guard_universal_payload import build_universal_input
 from tests.persistence.conftest import insert_user
@@ -123,6 +124,7 @@ async def _prepare(
     )
     assert conversation.pending_message_ids
     universal_input = build_universal_input(conversation)
+    prompt, prompt_version = universal_guard_prompt_for(universal_input.chat_type)
     output = UniversalGuardOutput.model_validate(
         {
             "parent_should_know": True,
@@ -139,24 +141,30 @@ async def _prepare(
         conversation=conversation,
         universal_input=universal_input,
         model="gpt-6-luna",
-        prompt_version="universal-intent-general-he-v2",
-        analyzer_version="2026-12-20.2",
+        prompt_version=prompt_version,
+        analyzer_version="2026-12-20.3",
         schema_sha256=UNIVERSAL_GUARD_SCHEMA_SHA256,
-        prompt_sha256=UNIVERSAL_GUARD_PROMPT_SHA256,
+        prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
         target_version=1,
     )
     return adapted, universal_input, conversation
 
 
-def _judge_job(serialized_input: str, guard_type: str) -> GuardJudgeJobPayload:
+def _judge_job(
+    serialized_input: str,
+    guard_type: str,
+    *,
+    chat_type: str = "private",
+) -> GuardJudgeJobPayload:
+    prompt, prompt_version = universal_guard_prompt_for(chat_type)
     return GuardJudgeJobPayload(
         guard_type=guard_type,
         serialized_input=serialized_input,
         analyzer_output={"parent_should_know": False, "evidence_message_ids": []},
         analyzer_model="gpt-6-luna",
-        analyzer_prompt_version="universal-intent-general-he-v2",
-        analyzer_version="2026-12-20.2",
-        analyzer_policy=UNIVERSAL_GUARD_PROMPT,
+        analyzer_prompt_version=prompt_version,
+        analyzer_version="2026-12-20.3",
+        analyzer_policy=prompt,
         context_hash="hash",
         judge_prompt_version="guard-security-judge-v5",
         judge_model="judge-model",
@@ -207,8 +215,8 @@ async def test_universal_commit_is_atomic_with_checkpoint(
             await session.execute(
                 text(
                     "SELECT parent_should_know, category, child_role, "
-                    "input_content_hash, input_message_ids, diagnostics "
-                    "FROM guard_simple_assessments WHERE id = :id"
+                    "input_content_hash, input_message_ids, diagnostics, "
+                    "prompt_version FROM guard_simple_assessments WHERE id = :id"
                 ),
                 {"id": outcome.security_assessment_id},
             )
@@ -217,10 +225,20 @@ async def test_universal_commit_is_atomic_with_checkpoint(
             await session.execute(
                 text(
                     "SELECT significant_exposure, category, chat_type, "
-                    "input_content_hash FROM guard_exposure_assessments "
+                    "input_content_hash, prompt_version FROM guard_exposure_assessments "
                     "WHERE id = :id"
                 ),
                 {"id": outcome.exposure_assessment_id},
+            )
+        ).one()
+        judge_snapshot = (
+            await session.execute(
+                text(
+                    "SELECT analyzer_prompt_version, analyzer_policy "
+                    "FROM guard_judge_evaluations "
+                    "WHERE assessment_id = :id AND guard_type = 'security'"
+                ),
+                {"id": outcome.security_assessment_id},
             )
         ).one()
         processed = (
@@ -239,6 +257,13 @@ async def test_universal_commit_is_atomic_with_checkpoint(
     assert security.input_content_hash == universal_input_hash(universal_input)
     assert security.diagnostics["analysis_mode"] == "universal"
     assert security.diagnostics["notification_type"] == "security"
+    # Private-chat rows keep the frozen private prompt version and digest.
+    assert security.prompt_version == "universal-intent-general-he-v2"
+    assert security.diagnostics["prompt_sha256"] == UNIVERSAL_GUARD_PROMPT_SHA256
+    assert exposure.prompt_version == "universal-intent-general-he-v2"
+    # The judge snapshot records the exact private policy and version.
+    assert judge_snapshot.analyzer_prompt_version == ("universal-intent-general-he-v2")
+    assert judge_snapshot.analyzer_policy == universal_guard_prompt_for("private")[0]
     # Private-chat Exposure row persisted with the same input contract.
     assert exposure.significant_exposure is False
     assert exposure.category is None
@@ -291,6 +316,17 @@ async def test_identical_retry_dedups_on_the_universal_hash(
                 {"child": child},
             )
         ).scalar_one()
+        group_version = (
+            await session.execute(
+                text(
+                    "SELECT prompt_version FROM guard_simple_assessments "
+                    "WHERE child_user_id = :child AND chat_id = 'group@g.us'"
+                ),
+                {"child": child},
+            )
+        ).scalar_one()
+    # Group rows record the exposure-threshold prompt version.
+    assert group_version == "universal-intent-general-he-v2-exposure-threshold"
 
     # An identical retry (same input ids and the exact same serialized
     # input → same hash) inserts no new rows.
