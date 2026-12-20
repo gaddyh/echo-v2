@@ -74,8 +74,8 @@ class StubUniversalAnalyzer:
         self.notification_type = notification_type
         self.fail = fail
         self.calls: list[Any] = []
-        self.prompt_version = "universal-intent-general-he-v1"
-        self.analyzer_version = "2026-12-20.1"
+        self.prompt_version = "universal-intent-general-he-v2"
+        self.analyzer_version = "2026-12-20.2"
 
     async def analyze_with_raw(self, universal_input) -> UniversalAnalysisRun:
         self.calls.append(universal_input)
@@ -509,7 +509,7 @@ async def test_universal_judge_jobs_carry_exact_input_and_policy() -> None:
     assert "latest_messages" in security_job.serialized_input
     assert security_job.analyzer_policy == UNIVERSAL_GUARD_PROMPT
     assert exposure_job.analyzer_policy == UNIVERSAL_GUARD_PROMPT
-    assert security_job.analyzer_prompt_version == "universal-intent-general-he-v1"
+    assert security_job.analyzer_prompt_version == "universal-intent-general-he-v2"
     # Evidence ids in the judge payload are the short ids the model cited.
     assert security_job.analyzer_output["evidence_message_ids"]
     assert all(

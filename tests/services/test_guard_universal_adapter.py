@@ -72,8 +72,8 @@ def adapt(output: UniversalGuardOutput):
         conversation=make_conversation(),
         universal_input=make_input(),
         model="gpt-6-luna",
-        prompt_version="universal-intent-general-he-v1",
-        analyzer_version="2026-12-20.1",
+        prompt_version="universal-intent-general-he-v2",
+        analyzer_version="2026-12-20.2",
         schema_sha256=UNIVERSAL_GUARD_SCHEMA_SHA256,
         prompt_sha256=UNIVERSAL_GUARD_PROMPT_SHA256,
         target_version=7,
@@ -180,8 +180,8 @@ def test_versions_and_metadata_persisted() -> None:
     result = adapt(security_positive())
     for assessment in (result.security, result.exposure):
         assert assessment.model == "gpt-6-luna"
-        assert assessment.prompt_version == "universal-intent-general-he-v1"
-        assert assessment.analyzer_version == "2026-12-20.1"
+        assert assessment.prompt_version == "universal-intent-general-he-v2"
+        assert assessment.analyzer_version == "2026-12-20.2"
         assert assessment.diagnostics["analysis_mode"] == "universal"
         assert assessment.diagnostics["notification_type"] == "security"
         assert assessment.diagnostics["universal_decision_id"] == result.decision_id

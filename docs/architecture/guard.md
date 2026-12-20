@@ -285,7 +285,7 @@ existing per-guard-type machinery.
 
 `GUARD_ANALYSIS_MODE=universal` routes non-newsletter chats to the frozen
 GuardMyTeen Universal Analyzer (`services/guard_universal_analyzer.py`,
-prompt `universal-intent-general-he-v1`, model pinned by
+prompt `universal-intent-general-he-v2`, model pinned by
 `GUARD_UNIVERSAL_LLM_MODEL`, default `gpt-6-luna`) — **one LLM call per
 eligible batch** replacing the Security and Exposure analyzers. The default
 `legacy` keeps the existing analyzers byte-identical; invalid values and
@@ -295,9 +295,10 @@ not instantiated (worker wiring in `app/main.py`; the worker's
 `_process_universal_locked` branch mirrors the newsletter precedent).
 Newsletter routing is unchanged in both modes.
 
-- **Frozen candidate**: the `intent-general-he` arm ported byte-identically
-  from `guardmyteen_ai` (differs from `intent-general` by exactly one
-  instruction — `Write parent_message in Hebrew.`); prompt and schema
+- **Frozen candidate**: the `intent-general-he-u2` arm ported
+  byte-identically from `guardmyteen_ai` (`intent-general-he` plus exactly
+  one appended instruction — `Do not attribute another participant's
+  statements or experiences to the monitored child.`); prompt and schema
   digests are asserted in tests. The transport replicates the evaluated
   experiment exactly: OpenAI **Responses API**, `store=false`, strict
   `json_schema` structured output named `analysis_decision`, no
@@ -357,7 +358,7 @@ Newsletter routing is unchanged in both modes.
   frozen contract requires the child name; media deferral pre- and
   post-call identical to legacy semantics; pending-integrity invariants).
 - **Judges**: both judges stay enrolled in universal mode with the exact
-  `intent-general-he` policy and the exact Previous/Latest input
+  `intent-general-he-u2` policy and the exact Previous/Latest input
   (`analyzer_output.evidence_message_ids` carries the short ids the model
   cited; `_validate_evidence`/`short_id_view` read both input formats).
   The exposure judge is enrolled for groups only — private-chat Exposure

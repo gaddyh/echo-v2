@@ -112,9 +112,7 @@ async def _prepare(
 ) -> tuple:
     from echo_v2.services.guard_conversation import SimpleGuardConversationBuilder
 
-    builder = SimpleGuardConversationBuilder(
-        PostgresMessageRepository(session_factory)
-    )
+    builder = SimpleGuardConversationBuilder(PostgresMessageRepository(session_factory))
     conversation = await builder.build(
         child_user_id=child,
         child_name="Noa",
@@ -130,9 +128,7 @@ async def _prepare(
             "parent_should_know": True,
             "reason": "credible concern",
             "evidence_message_ids": [
-                universal_input.id_to_short[
-                    universal_input.latest_message_ids[-1]
-                ]
+                universal_input.id_to_short[universal_input.latest_message_ids[-1]]
             ],
             "parent_message": "נועה נמצאת במצב שדורש תשומת לב.",
             "notification_type": notification_type,
@@ -143,8 +139,8 @@ async def _prepare(
         conversation=conversation,
         universal_input=universal_input,
         model="gpt-6-luna",
-        prompt_version="universal-intent-general-he-v1",
-        analyzer_version="2026-12-20.1",
+        prompt_version="universal-intent-general-he-v2",
+        analyzer_version="2026-12-20.2",
         schema_sha256=UNIVERSAL_GUARD_SCHEMA_SHA256,
         prompt_sha256=UNIVERSAL_GUARD_PROMPT_SHA256,
         target_version=1,
@@ -158,8 +154,8 @@ def _judge_job(serialized_input: str, guard_type: str) -> GuardJudgeJobPayload:
         serialized_input=serialized_input,
         analyzer_output={"parent_should_know": False, "evidence_message_ids": []},
         analyzer_model="gpt-6-luna",
-        analyzer_prompt_version="universal-intent-general-he-v1",
-        analyzer_version="2026-12-20.1",
+        analyzer_prompt_version="universal-intent-general-he-v2",
+        analyzer_version="2026-12-20.2",
         analyzer_policy=UNIVERSAL_GUARD_PROMPT,
         context_hash="hash",
         judge_prompt_version="guard-security-judge-v5",
