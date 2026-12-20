@@ -644,6 +644,13 @@ class GuardSimpleAnalysisWorker:
         exposure = prepared.exposure_assessment
         analysis_ms = (time.perf_counter() - started) * 1000
         universal_input = prepared.universal_input
+        # Judge snapshots must carry the exact analyzer policy the batch ran
+        # under — group batches run the exposure-threshold variant.
+        analyzer_policy = (
+            prepared.analyzer_run.prompt
+            if prepared.analyzer_run is not None
+            else UNIVERSAL_GUARD_PROMPT
+        )
         security_judge_job = self._make_judge_job(
             guard_type="security",
             judge=self._security_judge,
@@ -654,7 +661,7 @@ class GuardSimpleAnalysisWorker:
             serialized_input=universal_input.serialized
             if universal_input.serialized
             else None,
-            analyzer_policy=UNIVERSAL_GUARD_PROMPT,
+            analyzer_policy=analyzer_policy,
             evidence_ids=[
                 universal_input.id_to_short[message_id]
                 for message_id in assessment.evidence_message_ids
@@ -676,7 +683,7 @@ class GuardSimpleAnalysisWorker:
                 serialized_input=universal_input.serialized
                 if universal_input.serialized
                 else None,
-                analyzer_policy=UNIVERSAL_GUARD_PROMPT,
+                analyzer_policy=analyzer_policy,
                 evidence_ids=[
                     universal_input.id_to_short[message_id]
                     for message_id in exposure.evidence_message_ids
@@ -811,6 +818,7 @@ class GuardSimpleAnalysisWorker:
                 metadata={
                     "analyzer": "universal",
                     "model": assessment.model,
+                    "prompt_version": assessment.prompt_version,
                     "chat_type": assessment.chat_type,
                     "parent_should_know": assessment.parent_should_know,
                     "notification_type": (assessment.diagnostics or {}).get(

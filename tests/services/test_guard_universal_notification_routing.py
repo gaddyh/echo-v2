@@ -133,11 +133,13 @@ class StubDecisionAnalyzer:
         self.notification_type = notification_type
         self.parent_message = parent_message
         self.calls: list[Any] = []
-        self.prompt_version = "universal-intent-general-he-v2"
-        self.analyzer_version = "2026-12-20.2"
+        self.analyzer_version = "2026-12-20.3"
 
     async def analyze_with_raw(self, universal_input) -> UniversalAnalysisRun:
-        from echo_v2.services.guard_universal_analyzer import UniversalGuardOutput
+        from echo_v2.services.guard_universal_analyzer import (
+            UniversalGuardOutput,
+            universal_guard_prompt_for,
+        )
 
         self.calls.append(universal_input)
         latest = min(universal_input.latest_short_ids)
@@ -154,8 +156,13 @@ class StubDecisionAnalyzer:
                 else None,
             }
         )
+        prompt, prompt_version = universal_guard_prompt_for(universal_input.chat_type)
         return UniversalAnalysisRun(
-            output=output, model="gpt-6-luna", raw_response="{}"
+            output=output,
+            model="gpt-6-luna",
+            raw_response="{}",
+            prompt=prompt,
+            prompt_version=prompt_version,
         )
 
 

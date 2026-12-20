@@ -29,6 +29,7 @@ nothing is persisted and the batch is retried with backoff.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -50,7 +51,6 @@ from echo_v2.services.guard_universal_adapter import (
     adapt_universal_decision,
 )
 from echo_v2.services.guard_universal_analyzer import (
-    UNIVERSAL_GUARD_PROMPT_SHA256,
     UNIVERSAL_GUARD_SCHEMA_SHA256,
     UniversalAnalysisRun,
     UniversalAnalyzer,
@@ -229,10 +229,10 @@ class GuardUniversalProcessor:
             conversation=conversation,
             universal_input=universal_input,
             model=run.model,
-            prompt_version=self._analyzer.prompt_version,
+            prompt_version=run.prompt_version,
             analyzer_version=self._analyzer.analyzer_version,
             schema_sha256=UNIVERSAL_GUARD_SCHEMA_SHA256,
-            prompt_sha256=UNIVERSAL_GUARD_PROMPT_SHA256,
+            prompt_sha256=hashlib.sha256(run.prompt.encode()).hexdigest(),
             target_version=target_version,
         )
         media = _media_diagnostics(conversation)

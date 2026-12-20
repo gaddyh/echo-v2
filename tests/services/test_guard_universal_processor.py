@@ -20,9 +20,15 @@ from echo_v2.persistence.parent_attention_delivery import (
 from echo_v2.ports.whatsapp import MessageDirection
 from echo_v2.services.guard_simple_worker import GuardSimpleAnalysisWorker
 from echo_v2.services.guard_universal_analyzer import (
+    UNIVERSAL_GUARD_GROUP_PROMPT,
+    UNIVERSAL_GUARD_GROUP_PROMPT_SHA256,
+    UNIVERSAL_GUARD_GROUP_PROMPT_VERSION,
     UNIVERSAL_GUARD_PROMPT,
+    UNIVERSAL_GUARD_PROMPT_SHA256,
+    UNIVERSAL_GUARD_PROMPT_VERSION,
     UniversalAnalysisRun,
     UniversalGuardOutput,
+    universal_guard_prompt_for,
 )
 from echo_v2.services.guard_universal_processor import (
     GuardUniversalPreparedAnalysis,
@@ -74,8 +80,7 @@ class StubUniversalAnalyzer:
         self.notification_type = notification_type
         self.fail = fail
         self.calls: list[Any] = []
-        self.prompt_version = "universal-intent-general-he-v2"
-        self.analyzer_version = "2026-12-20.2"
+        self.analyzer_version = "2026-12-20.3"
 
     async def analyze_with_raw(self, universal_input) -> UniversalAnalysisRun:
         self.calls.append(universal_input)
@@ -95,10 +100,13 @@ class StubUniversalAnalyzer:
                 else None,
             }
         )
+        prompt, prompt_version = universal_guard_prompt_for(universal_input.chat_type)
         return UniversalAnalysisRun(
             output=output,
             model="gpt-6-luna",
             raw_response="{}",
+            prompt=prompt,
+            prompt_version=prompt_version,
         )
 
 
@@ -141,6 +149,23 @@ async def seed_private_chat(
             message(
                 f"m{i}",
                 NOW - timedelta(minutes=count - i),
+                text=text if text is not None else f"text-{i}",
+            )
+        )
+    return repo
+
+
+async def seed_group_chat(
+    *, count: int = 3, text: str | None = None
+) -> InMemoryMessageRepository:
+    repo = InMemoryMessageRepository()
+    for i in range(count):
+        await repo.save(
+            message(
+                f"m{i}",
+                NOW - timedelta(minutes=count - i),
+                chat_id="group@g.us",
+                sender_id=f"member{i}",
                 text=text if text is not None else f"text-{i}",
             )
         )
@@ -196,6 +221,61 @@ async def test_exposure_route_maps_exposure_positive_for_private_chat() -> None:
     assert prepared is not None
     assert prepared.security_assessment.parent_should_know is False
     assert prepared.exposure_assessment.significant_exposure is True
+
+
+async def test_private_assessment_records_private_prompt_and_hash() -> None:
+    analyzer = StubUniversalAnalyzer()
+    messages = await seed_private_chat()
+    processor = make_processor(analyzer, messages=messages)
+    prepared = await processor.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id="chat@c.us",
+        child_name="Noa",
+    )
+    assert prepared is not None
+    assert prepared.security_assessment.prompt_version == (
+        UNIVERSAL_GUARD_PROMPT_VERSION
+    )
+    assert prepared.exposure_assessment.prompt_version == (
+        UNIVERSAL_GUARD_PROMPT_VERSION
+    )
+    assert prepared.security_assessment.diagnostics["prompt_sha256"] == (
+        UNIVERSAL_GUARD_PROMPT_SHA256
+    )
+    assert prepared.exposure_assessment.diagnostics["prompt_sha256"] == (
+        UNIVERSAL_GUARD_PROMPT_SHA256
+    )
+    assert prepared.analyzer_run is not None
+    assert prepared.analyzer_run.prompt == UNIVERSAL_GUARD_PROMPT
+
+
+async def test_group_assessment_records_exposure_threshold_prompt_and_hash() -> None:
+    analyzer = StubUniversalAnalyzer(notification_type="exposure")
+    messages = await seed_group_chat()
+    processor = make_processor(analyzer, messages=messages)
+    prepared = await processor.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id="group@g.us",
+        child_name="Noa",
+    )
+    assert prepared is not None
+    assert prepared.conversation.chat_type == "group"
+    assert prepared.security_assessment.prompt_version == (
+        UNIVERSAL_GUARD_GROUP_PROMPT_VERSION
+    )
+    assert prepared.exposure_assessment.prompt_version == (
+        UNIVERSAL_GUARD_GROUP_PROMPT_VERSION
+    )
+    assert prepared.security_assessment.diagnostics["prompt_sha256"] == (
+        UNIVERSAL_GUARD_GROUP_PROMPT_SHA256
+    )
+    assert prepared.exposure_assessment.diagnostics["prompt_sha256"] == (
+        UNIVERSAL_GUARD_GROUP_PROMPT_SHA256
+    )
+    assert prepared.analyzer_run is not None
+    assert prepared.analyzer_run.prompt == UNIVERSAL_GUARD_GROUP_PROMPT
 
 
 async def test_no_pending_returns_none_without_analyzer_call() -> None:
@@ -504,12 +584,14 @@ async def test_universal_judge_jobs_carry_exact_input_and_policy() -> None:
     by_type = {job.guard_type: job for job in pending_jobs}
     security_job = by_type["security"]
     exposure_job = by_type["exposure"]
-    # Both jobs carry the exact Universal model input and the frozen policy.
+    # Both jobs carry the exact Universal model input and the group policy
+    # the batch actually ran under (frozen prompt + exposure sentence).
     assert "previous_messages" in security_job.serialized_input
     assert "latest_messages" in security_job.serialized_input
-    assert security_job.analyzer_policy == UNIVERSAL_GUARD_PROMPT
-    assert exposure_job.analyzer_policy == UNIVERSAL_GUARD_PROMPT
-    assert security_job.analyzer_prompt_version == "universal-intent-general-he-v2"
+    assert security_job.analyzer_policy == UNIVERSAL_GUARD_GROUP_PROMPT
+    assert exposure_job.analyzer_policy == UNIVERSAL_GUARD_GROUP_PROMPT
+    assert security_job.analyzer_prompt_version == UNIVERSAL_GUARD_GROUP_PROMPT_VERSION
+    assert exposure_job.analyzer_prompt_version == UNIVERSAL_GUARD_GROUP_PROMPT_VERSION
     # Evidence ids in the judge payload are the short ids the model cited.
     assert security_job.analyzer_output["evidence_message_ids"]
     assert all(
@@ -518,6 +600,21 @@ async def test_universal_judge_jobs_carry_exact_input_and_policy() -> None:
     )
     # Category-free output: the mapping never fabricates values.
     assert security_job.analyzer_output["category"] is None
+
+
+async def test_universal_judge_jobs_carry_private_policy_for_private_chats() -> None:
+    harness = WorkerHarness(
+        analyzer=StubUniversalAnalyzer(notification_type="exposure"),
+        with_judges=True,
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    pending_jobs = list(harness.judge_evaluations.jobs)
+    assert [job.guard_type for job in pending_jobs] == ["security"]
+    security_job = pending_jobs[0]
+    # Private batches keep the frozen private policy exactly.
+    assert security_job.analyzer_policy == UNIVERSAL_GUARD_PROMPT
+    assert security_job.analyzer_prompt_version == UNIVERSAL_GUARD_PROMPT_VERSION
 
 
 async def test_private_exposure_gets_no_exposure_judge_job() -> None:
