@@ -245,7 +245,12 @@ other OTHER_FAILURE maps to `degraded`; an unknown-cause FAILED maps
 to pairing_required only during onboarding (`waha_sessions.
 last_working_at` IS NULL — durable connection history, never the
 current status: WORKING → STARTING → FAILED on an established session
-maps to degraded and does not notify) and to degraded otherwise. STOPPED
+maps to degraded and does not notify) and to degraded otherwise.
+`last_working_at` is backfilled at migration time for every session
+with durable evidence of having been live — currently-connected rows
+plus any session with `waha_event_inbox` rows (messages only flow
+while connected, so the inbox proves a past WORKING even for sessions
+that are FAILED / STOPPED / connecting at deployment time). STOPPED
 (administrative stop) maps to degraded and never notifies. All of these
 reuse the existing lifecycle vocabulary — every downstream consumer
 (Ops health rules, provider counts, dashboard pills, the QR flows)
