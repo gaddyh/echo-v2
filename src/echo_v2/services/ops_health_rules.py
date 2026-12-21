@@ -322,9 +322,13 @@ class OpsHealthRules:
                 f"{failures} Guard analysis attempts failed in the "
                 "selected period — analyzers are not keeping up.",
             )
-        # Cognitive runtime: abnormal technical-failure and retry volume.
+        # Cognitive runtime: abnormal technical-failure volume.
         # requires_review outcomes are VALID semantic-uncertainty results,
-        # never failures — only failed batches count here.
+        # never failures — only failed batches count here. Retries are not
+        # separately countable (no stable batch identity is persisted and
+        # normal subsequent-message batches in the same chat are not
+        # retries) — failed batches, which the worker's fixed backoff
+        # re-attempts, are the retryable signal.
         costs = sections.get("ai_costs") or {}
         cognitive = (
             (costs.get("cognitive_breakdown") or {}) if costs.get("available") else {}
@@ -341,16 +345,6 @@ class OpsHealthRules:
                 "ai_costs",
                 f"{failed} of {batch_count} cognitive batches failed in the "
                 "selected period — the cognitive runtime is not keeping up.",
-            )
-        retried = batches.get("retried_batches_approx") or 0
-        if retried >= self._settings.cognitive_retry_warning:
-            issues.add(
-                _WARNING,
-                "cognitive_retry_volume",
-                "ai_costs",
-                f"{retried} cognitive batches in the selected period are "
-                "repeat analyses of already-analyzed chats (retry volume "
-                "is growing — approximation, see the ledger notes).",
             )
 
     # -- notifications --------------------------------------------------------------------

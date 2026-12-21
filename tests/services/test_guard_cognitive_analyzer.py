@@ -814,9 +814,15 @@ class TwoSituationProvider(FakeProvider):
     """Two situations, each identifying one harm — harm ids are
     situation-local, so both harms carry the id ``H1``."""
 
-    def __init__(self, *, fail_likelihood_for: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        fail_likelihood_for: str | None = None,
+        fail_severity_for: str | None = None,
+    ) -> None:
         super().__init__()
         self.fail_likelihood_for = fail_likelihood_for
+        self.fail_severity_for = fail_severity_for
 
     async def complete_structured(
         self, *, prompt: str, data: str, decision_type: Any, schema_name: str
@@ -853,6 +859,8 @@ class TwoSituationProvider(FakeProvider):
             axis = "severity" if schema_name.startswith("severity") else "likelihood"
             if axis == "likelihood" and situation_id == self.fail_likelihood_for:
                 raise ProviderError("likelihood failed")
+            if axis == "severity" and situation_id == self.fail_severity_for:
+                raise ProviderError("severity failed")
             if situation_id == "S1":
                 value = "high" if axis == "severity" else "evident"
             else:
@@ -872,10 +880,11 @@ class TwoSituationProvider(FakeProvider):
         )
 
 
-async def test_severity_and_likelihood_correlate_by_harm_identifier() -> None:
+async def test_severity_and_likelihood_correlate_by_situation_and_harm() -> None:
     """Both situations use the situation-local harm id H1 — the collector
-    pairs each harm's severity with its likelihood (FIFO per harm id,
-    exact under the pinned sequential dispatch), never merging the two."""
+    pairs each harm's severity with its likelihood by (situation, harm)
+    identity (the situation derives from the stage schema's evidence
+    window), never merging or cross-pairing the two."""
     recorder = RecordingRecorder()
     analyzer = make_analyzer(TwoSituationProvider(), recorder=recorder)
     run = await analyzer.analyze_with_raw(make_cognitive_input(latest=2))
@@ -917,6 +926,36 @@ async def test_failed_assessment_side_records_null_counterpart() -> None:
     assert failed[0].usage_details["token_telemetry"] == "missing"
 
 
+async def test_failed_severity_side_never_cross_pairs_across_situations() -> None:
+    """Situation-scoped correlation under opposite-side failures: S1's
+    severity fails while S1's likelihood succeeds, and S2 (same
+    situation-local harm id H1) completes both sides. S1's likelihood
+    must NOT pair with S2's severity — S1 keeps a NULL severity and S2
+    keeps its own pair. (Harm-id-only pairing would mispair them.)"""
+    recorder = RecordingRecorder()
+    analyzer = make_analyzer(
+        TwoSituationProvider(fail_severity_for="S1"), recorder=recorder
+    )
+    with pytest.raises(CognitiveAnalysisError):
+        await analyzer.analyze_with_raw(make_cognitive_input(latest=2))
+    marker = [p for c, p in recorder.records if c.operation == "guard_cognitive"][-1]
+    harms = marker.usage_details["cognitive_harm_assessments"]
+    assert sorted(
+        harms, key=lambda r: (r["severity"] or "", r["likelihood"] or "")
+    ) == [
+        {"harm_id": "H1", "severity": None, "likelihood": "evident"},
+        {"harm_id": "H1", "severity": "low", "likelihood": "possible"},
+    ]
+    # The failed severity call persisted as an error stage row.
+    failed = [
+        p
+        for c, p in recorder.records
+        if c.operation == "guard_cognitive_stage" and p.status == "error"
+    ]
+    assert len(failed) == 1
+    assert failed[0].usage_details["stage"] == "severity"
+
+
 class HangThirdCallProvider(FakeProvider):
     """Completes two calls, then hangs — cancelled by the batch deadline."""
 
@@ -931,28 +970,45 @@ class HangThirdCallProvider(FakeProvider):
         return await super().complete_structured(**kwargs)
 
 
-async def test_calls_before_a_timeout_persist_and_cancelled_leave_no_row() -> None:
+async def test_calls_before_a_timeout_persist_and_cancelled_attempts_record() -> None:
+    """Calls before a deadline persist as they complete; the cancelled
+    in-flight attempt is recorded as an attempt with unknown usage and NO
+    fabricated cost (no fallback token assumptions), via persistence
+    isolated from the analyzer's deadline path."""
     recorder = RecordingRecorder()
     analyzer = make_analyzer(
         HangThirdCallProvider(), recorder=recorder, timeout_seconds=0.2
     )
     with pytest.raises(CognitiveAnalysisError, match="deadline_exceeded"):
         await analyzer.analyze_with_raw(make_cognitive_input())
+    # The cancelled attempt's persistence runs as an isolated background
+    # task — give the loop a beat to land it.
+    for _ in range(20):
+        await asyncio.sleep(0.01)
+        if len(recorder.records) >= 4:
+            break
     stage_rows = [
         p for c, p in recorder.records if c.operation == "guard_cognitive_stage"
     ]
-    # The two completed calls persisted as they completed; the cancelled
-    # in-flight call left no row (usage unknown, never inferred).
-    assert len(stage_rows) == 2
-    assert {p.usage_details["stage"] for p in stage_rows} == {
+    assert len(stage_rows) == 3
+    completed = [p for p in stage_rows if p.status == "success"]
+    assert {p.usage_details["stage"] for p in completed} == {
         "discovery",
         "latest_mapping",
     }
+    cancelled = [p for p in stage_rows if p.status == "error"]
+    assert len(cancelled) == 1
+    assert cancelled[0].error_type == "CancelledError"
+    assert cancelled[0].usage_details["cancelled"] is True
+    assert cancelled[0].usage_details["token_telemetry"] == "missing"
+    # Unknown usage, cost not fabricated: no fallback token assumptions.
+    assert cancelled[0].prompt_tokens is None
+    assert cancelled[0].completion_tokens is None
+    assert cancelled[0].billable is False
     marker = [p for c, p in recorder.records if c.operation == "guard_cognitive"][-1]
     assert marker.status == "error"
     assert marker.error_type == "deadline_exceeded"
-    # The meter counts attempted calls (the cancelled call incremented the
-    # counter before dispatch); only the two completed calls persisted.
+    # The meter and the collector both count the attempted call.
     assert marker.usage_details["cognitive_call_count"] == 3
 
 

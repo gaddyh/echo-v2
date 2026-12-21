@@ -185,10 +185,16 @@ surfaces. For AI-cost metric semantics, see
   so they never appear in judge agreement matrices or judge-based PPI
   estimates — judge agreement is not cognitive accuracy. Known
   telemetry limitations: per-call cached tokens are unavailable at the
-  provider interface (NULL, rendered N/A — never zero); there is no
-  in-package retry telemetry (worker retries are new invocations,
-  approximated by `retried_batches_approx`); in-flight calls cancelled
-  by the batch deadline leave no per-call row.
+  provider interface (NULL, rendered N/A — never zero); retries are not
+  countable (no stable batch identity is persisted and normal
+  subsequent-message batches in the same chat are not retries — failed
+  batches, which the worker's fixed backoff re-attempts, are the
+  retryable signal); in-flight calls cancelled by the batch deadline
+  are recorded as attempts with unknown usage and no fabricated cost.
+  Non-billable batch markers are excluded from provider-call counts,
+  unknown-cost counts, provider latency metrics and the monthly
+  projection eligibility; historical priced marker rows keep their
+  aggregate treatment.
 - **Cognitive Analyzer dashboards** (cognitive is the active analyzer for
   private/group conversations — the default presentation follows the
   process's active mode via `ai_runtime_config.active_mode`; no
@@ -200,11 +206,13 @@ surfaces. For AI-cost metric semantics, see
     timeout / per-batch call budget / concurrency; batches processed,
     failed batches, requires-review batches, actual model calls,
     calls per batch, avg/p50/p95 batch latency (marker duration — stages
-    run in parallel and are never summed), retry approximation, pending
-    scheduled chats and oldest pending (guard_chat_state), and per-stage
-    failure counts. Health rules flag abnormal cognitive technical-
-    failure rate (`cognitive_failure_rate`, ≥5 batches) and retry-volume
-    growth (`cognitive_retry_volume`).
+    run in parallel and are never summed), failed batches (retried by the
+    worker's fixed backoff — a per-attempt retry count is not available;
+    no stable batch identity is persisted and normal subsequent-message
+    batches in the same chat are not retries), pending scheduled chats
+    and oldest pending (guard_chat_state), and per-stage failure counts.
+    Health rules flag an abnormal cognitive technical-failure rate
+    (`cognitive_failure_rate`, ≥5 batches).
   - *Costs & Performance — "Cognitive Analyzer breakdown"* (date-range =
     the snapshot period): per-stage table (stage, model, calls, input /
     cached (N/A) / output tokens, cost, avg + P95 latency, errors,

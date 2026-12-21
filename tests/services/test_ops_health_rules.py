@@ -461,7 +461,7 @@ def test_disconnected_user_has_no_verification_warning() -> None:
 # --- Cognitive runtime rules -------------------------------------------------
 
 
-def _cognitive_snapshot(batches: int, failed: int, retried: int = 0) -> dict:
+def _cognitive_snapshot(batches: int, failed: int) -> dict:
     return _snapshot(
         {
             "guard_analysis": {
@@ -476,7 +476,6 @@ def _cognitive_snapshot(batches: int, failed: int, retried: int = 0) -> dict:
                         "batches": batches,
                         "failed_batches": failed,
                         "requires_review_batches": 0,
-                        "retried_batches_approx": retried,
                     }
                 },
             },
@@ -516,7 +515,6 @@ def test_cognitive_requires_review_batches_are_never_failures() -> None:
                         "batches": 50,
                         "failed_batches": 0,
                         "requires_review_batches": 50,
-                        "retried_batches_approx": 0,
                     }
                 },
             },
@@ -527,9 +525,32 @@ def test_cognitive_requires_review_batches_are_never_failures() -> None:
     assert result["issues"] == []
 
 
-def test_cognitive_retry_volume_growth_is_warning() -> None:
-    rules = OpsHealthRules(_settings(cognitive_retry_warning=10))
-    result = rules.evaluate(_cognitive_snapshot(batches=40, failed=0, retried=12))
-    assert result["status"] == "warning"
-    assert result["issues"][0]["category"] == "cognitive_retry_volume"
-    assert "approximation" in result["issues"][0]["message"]
+def test_cognitive_retries_are_not_approximated_from_chat_references() -> None:
+    """No stable batch identity is persisted and normal
+    subsequent-message batches in the same chat are not retries — there
+    is no retry-volume rule and no misleading retry metric, even with
+    many same-chat batches."""
+    rules = OpsHealthRules(_settings())
+    snapshot = _snapshot(
+        {
+            "guard_analysis": {
+                "available": True,
+                "scheduled": {},
+                "analysis_events": [],
+            },
+            "ai_costs": {
+                "available": True,
+                "cognitive_breakdown": {
+                    "batches": {
+                        "batches": 40,
+                        "failed_batches": 0,
+                        "requires_review_batches": 0,
+                    }
+                },
+            },
+        }
+    )
+    result = rules.evaluate(snapshot)
+    assert result["status"] == "healthy"
+    assert result["issues"] == []
+    assert not hasattr(rules._settings, "cognitive_retry_warning")

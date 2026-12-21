@@ -48,8 +48,11 @@ the provider handed to the pinned runtime and records one billable
 ``guard_cognitive_stage`` — stage, actual model, tokens when reported,
 duration, outcome, calculated cost, parent batch invocation, execution
 mode, channel) as each call completes, so calls made before a batch fails
-or times out stay in the ledger; severity and likelihood are correlated by
-harm identifier. One additional non-billable ``guard_cognitive`` row per
+or times out stay in the ledger; severity and likelihood are correlated
+by situation and harm identity (harm ids are situation-local); in-flight
+calls cancelled by the batch deadline are recorded as attempts with
+unknown usage and no fabricated cost, via persistence isolated from the
+deadline. One additional non-billable ``guard_cognitive`` row per
 batch (``ledger_role='batch_marker'``) carries the batch dimensions —
 policy decision, runtime status, calls by stage, effective models and the
 end-to-end latency — with no cost and no token columns (the batch totals
@@ -172,6 +175,30 @@ _collector_var: ContextVar[_CognitiveTelemetryCollector | None] = ContextVar(
 )
 
 
+def _situation_key(decision_type: Any) -> tuple[str, ...] | None:
+    """A stable per-situation key derived from the pinned stage schema.
+
+    The runtime builds each risk-assessment schema per (situation, harm):
+    the ``evidence_message_ids`` Literal enumerates exactly that
+    situation's isolated message ids, so the enum identifies the
+    situation without ever reading the request content. Correlating
+    severity and likelihood by (situation, harm) keeps repeated harm ids
+    (they are situation-local, e.g. two ``H1`` in different situations)
+    from cross-pairing — including when one side of an assessment fails.
+    Returns ``None`` when the schema cannot be read: no pairing is
+    attempted (the counterpart stays NULL — never fabricated).
+    """
+    try:
+        schema = decision_type.model_json_schema()
+        prop = (schema.get("properties") or {}).get("evidence_message_ids") or {}
+        enum = (prop.get("items") or {}).get("enum")
+        if isinstance(enum, list) and enum:
+            return tuple(str(value) for value in enum)
+    except Exception:  # noqa: BLE001 — defensive: never break telemetry
+        return None
+    return None
+
+
 class _CognitiveTelemetryCollector:
     """Per-batch telemetry collector — dimensions only, never content.
 
@@ -180,10 +207,12 @@ class _CognitiveTelemetryCollector:
     one billable ``guard_cognitive_stage`` ledger row per call as it
     completes (so calls made before a batch fails or times out stay in the
     ledger) and aggregates the taxonomy dimensions the adapter merges into
-    the batch diagnostics. Severity and likelihood are correlated by harm
-    identifier — the pinned runtime dispatches each harm's two assessments
-    together and processes harms sequentially, so at most one record per
-    harm id is open at a time and FIFO pairing is exact.
+    the batch diagnostics. Severity and likelihood are correlated by
+    (situation, harm) identity: harm ids are situation-local, and the
+    situation is derived from the pinned stage schema's evidence-window
+    enum, so repeated harm ids across situations never cross-pair —
+    including when one assessment side fails (the counterpart stays
+    NULL, never fabricated).
 
     Every method is exception-guarded: telemetry can never affect the
     analyzer decision path.
@@ -209,9 +238,14 @@ class _CognitiveTelemetryCollector:
         self._recorder = recorder
         self._call_index = 0
         self._finalized = False
+        self._background_tasks: set[asyncio.Task[None]] = set()
         self.invalid_label_count = 0
         self.harm_assessments: list[dict[str, Any]] = []
-        self._pending_harms: dict[str, dict[str, Any]] = {}
+        # Pending severity/likelihood halves keyed by (situation key,
+        # harm id) — harm ids are situation-local, so the situation
+        # identity (derived from the stage schema) keeps repeated ids in
+        # different situations from cross-pairing.
+        self._pending_harms: dict[tuple[Any, ...], dict[str, Any]] = {}
         self.stage_call_counts: Counter[str] = Counter()
         self.models: set[str] = set()
         self.event_role_counts: Counter[str] = Counter()
@@ -228,6 +262,7 @@ class _CognitiveTelemetryCollector:
         started: float,
         result: Any = None,
         error: BaseException | None = None,
+        decision_type: Any = None,
     ) -> None:
         """Record one provider call. Best-effort — never raises."""
         try:
@@ -242,7 +277,7 @@ class _CognitiveTelemetryCollector:
             )
         if result is not None:
             try:
-                self._observe(stage, result)
+                self._observe(stage, result, decision_type)
             except Exception:
                 _logger.exception(
                     "cognitive stage observation failed schema_name=%s", schema_name
@@ -315,9 +350,92 @@ class _CognitiveTelemetryCollector:
         )
         await self._recorder.record(context, payload)
 
+    def record_cancelled(self, *, schema_name: str, started: float) -> None:
+        """Record an in-flight provider attempt cancelled by the batch
+        deadline — an attempt with unknown usage, never a fabricated cost.
+
+        The attempt is counted synchronously (the runtime's meter already
+        counted it); its persistence is scheduled as an isolated background
+        task so telemetry can never block or extend the analyzer's
+        deadline path. Best-effort — never raises.
+        """
+        try:
+            stage = COGNITIVE_STAGE_SCHEMA_NAMES.get(schema_name, schema_name)
+            self.stage_call_counts[stage] += 1
+            self._call_index += 1
+            call_index = self._call_index
+            task: asyncio.Task[None] = asyncio.get_running_loop().create_task(
+                self._persist_cancelled(stage, schema_name, started, call_index)
+            )
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+        except Exception:
+            _logger.exception(
+                "cognitive cancelled-attempt telemetry failed schema_name=%s",
+                schema_name,
+            )
+
+    async def _persist_cancelled(
+        self,
+        stage: str,
+        schema_name: str,
+        started: float,
+        call_index: int,
+    ) -> None:
+        if self._recorder is None:
+            return
+        from echo_v2.services.reporting.ai_usage_recorder import (
+            UsageContext,
+            UsagePayload,
+        )
+
+        context = UsageContext(
+            operation=COGNITIVE_STAGE_OPERATION,
+            provider="openai",
+            # The configured model — the actual serving model for a
+            # cancelled request is unknown.
+            model=self._model,
+            child_user_id=self._child_user_id,
+            logical_ref=(
+                f"guard_cognitive_stage:{self._child_user_id}:{self._chat_id}"
+            ),
+            cache_group=(
+                f"guard_cognitive:{self._child_user_id}:{self._chat_id}:{stage}"
+            ),
+        )
+        payload = UsagePayload(
+            usage_type=AiUsageType.TOKENS,
+            status=AiUsageStatus.ERROR,
+            # Usage unknown — cost is NOT estimated (no fallback token
+            # assumptions for a cancelled request).
+            prompt_tokens=None,
+            completion_tokens=None,
+            total_tokens=None,
+            cached_tokens=None,
+            billable=False,
+            usage_details={
+                "stage": stage,
+                "schema_name": schema_name,
+                "parent_invocation_id": str(self._parent_invocation_id),
+                "execution_mode": self._execution_mode,
+                "channel": self._channel,
+                "analyzer_version": COGNITIVE_VERSION,
+                "prompt_version": COGNITIVE_GUARD_PROMPT_VERSION,
+                "package_revision": COGNITIVE_PACKAGE_REVISION,
+                "call_index": call_index,
+                "ledger_role": COGNITIVE_PROVIDER_CALL_LEDGER_ROLE,
+                "token_telemetry": "missing",
+                "cancelled": True,
+            },
+            invocation_id=uuid4(),
+            error_type="CancelledError",
+            duration_ms=(time.perf_counter() - started) * 1000,
+        )
+        await self._recorder.record(context, payload)
+
     # -- taxonomy observation (labels/ids only, never content) ------------
 
-    def _observe(self, stage: str, result: Any) -> None:
+    def _observe(self, stage: str, result: Any, decision_type: Any) -> None:
         decision = getattr(result, "decision", None)
         if decision is None:
             return
@@ -325,12 +443,16 @@ class _CognitiveTelemetryCollector:
             harm_id = self._single_label(decision, "harm_id")
             value = self._single_label(decision, "harm_severity", _SEVERITY_VALUES)
             if harm_id is not None and value is not None:
-                self._observe_harm(harm_id, "severity", value)
+                self._observe_harm(
+                    _situation_key(decision_type), harm_id, "severity", value
+                )
         elif stage == "likelihood":
             harm_id = self._single_label(decision, "harm_id")
             value = self._single_label(decision, "harm_likelihood", _LIKELIHOOD_VALUES)
             if harm_id is not None and value is not None:
-                self._observe_harm(harm_id, "likelihood", value)
+                self._observe_harm(
+                    _situation_key(decision_type), harm_id, "likelihood", value
+                )
         elif stage == "identity":
             self._count_labels(
                 decision, "event_role", _EVENT_ROLE_VALUES, self.event_role_counts
@@ -355,26 +477,48 @@ class _CognitiveTelemetryCollector:
         # The parent-draft call records usage only — its generated content
         # is never observed or stored.
 
-    def _observe_harm(self, harm_id: str, field: str, value: str) -> None:
-        record = self._pending_harms.get(harm_id)
-        if record is not None:
-            if record.get(field) is None:
-                record[field] = value
+    def _observe_harm(
+        self,
+        situation_key: tuple[str, ...] | None,
+        harm_id: str,
+        field: str,
+        value: str,
+    ) -> None:
+        if situation_key is None:
+            # No schema-derived situation identity — never guess a
+            # pairing; record the observed side with a NULL counterpart.
+            record: dict[str, Any] = {
+                "harm_id": harm_id,
+                "severity": None,
+                "likelihood": None,
+            }
+            record[field] = value
+            self.harm_assessments.append(record)
+            return
+        key = (situation_key, harm_id)
+        pending = self._pending_harms.get(key)
+        if pending is not None:
+            if pending.get(field) is None:
+                pending[field] = value
                 if (
-                    record.get("severity") is not None
-                    and record.get("likelihood") is not None
+                    pending.get("severity") is not None
+                    and pending.get("likelihood") is not None
                 ):
-                    self.harm_assessments.append(record)
-                    self._pending_harms.pop(harm_id, None)
+                    self.harm_assessments.append(pending)
+                    self._pending_harms.pop(key, None)
                 return
             # A duplicate side for an open record cannot occur under the
             # pinned sequential dispatch — close the open record as-is (the
             # missing counterpart stays None, never fabricated) and open a
             # fresh record for the new occurrence.
-            self.harm_assessments.append(record)
-        record = {"harm_id": harm_id, "severity": None, "likelihood": None}
-        record[field] = value
-        self._pending_harms[harm_id] = record
+            self.harm_assessments.append(pending)
+        fresh: dict[str, Any] = {
+            "harm_id": harm_id,
+            "severity": None,
+            "likelihood": None,
+        }
+        fresh[field] = value
+        self._pending_harms[key] = fresh
 
     def _single_label(
         self,
@@ -441,8 +585,9 @@ class _InstrumentedCognitiveProvider:
     per-call ledger persistence and taxonomy observation. Telemetry is
     best-effort and exception-guarded; provider errors and cancellation
     propagate unchanged, and a telemetry failure can never change the
-    analyzer outcome. In-flight calls cancelled by the batch deadline leave
-    no per-call row — their usage is unknown, never inferred.
+    analyzer outcome. In-flight calls cancelled by the batch deadline are
+    recorded as attempts with unknown usage (no fabricated cost) via an
+    isolated background task that can never block the deadline path.
     """
 
     def __init__(self, provider: CognitiveProvider) -> None:
@@ -459,14 +604,21 @@ class _InstrumentedCognitiveProvider:
         try:
             result = await self._provider.complete_structured(**kwargs)
         except asyncio.CancelledError:
+            collector.record_cancelled(schema_name=schema_name, started=started)
             raise
         except BaseException as exc:  # recorded, then re-raised unchanged
             await collector.record_call(
-                schema_name=schema_name, started=started, error=exc
+                schema_name=schema_name,
+                started=started,
+                error=exc,
+                decision_type=kwargs.get("decision_type"),
             )
             raise
         await collector.record_call(
-            schema_name=schema_name, started=started, result=result
+            schema_name=schema_name,
+            started=started,
+            result=result,
+            decision_type=kwargs.get("decision_type"),
         )
         return result
 

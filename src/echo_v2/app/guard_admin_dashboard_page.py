@@ -745,13 +745,13 @@ function renderCognitiveRuntime(runtime,costs,guard){
     ['Actual model calls',num(cb.model_calls)],
     ['Model calls per batch',num(cb.calls_per_batch,1)],
     ['Avg / p95 batch latency',b.batch_latency_p50_ms==null&&b.batch_latency_p95_ms==null?'<span class="na">N/A</span>':`${num(b.batch_latency_p50_ms,0)} / ${num(b.batch_latency_p95_ms,0)} ms`],
-    ['Retried batches (approx.)',num(b.retried_batches_approx)],
+    ['Failed batches (retried by worker backoff)',num(b.failed_batches)],
     ['Pending scheduled chats',num(sch.scheduled)],
     ['Overdue / significantly overdue',`${num(sch.overdue)} / ${num(sch.significantly_overdue)}`],
     ['Oldest pending since',agoCell(sch.oldest_pending_since)],
   ].map(([label,value])=>`<div class="card"><span>${esc(label)}</span><strong>${value}</strong></div>`).join('')}</div>
   ${Object.keys(hashes).length?table(['Stage','Frozen prompt sha256'],Object.entries(hashes).map(([stage,hash])=>`<tr><td class="mono">${esc(stage)}</td><td class="mono">${esc(hash)}</td></tr>`)):''}
-  <p class="tiny">${esc(cb.notes||'')} Batches pending processing and delay come from guard_chat_state scheduling. Batch latency is the marker row's end-to-end duration — never the sum of stage durations (stages run in parallel).</p>`;
+  <p class="tiny">${esc(cb.notes||'')} Batches pending processing and delay come from guard_chat_state scheduling. Batch latency is the marker row's end-to-end duration — never the sum of stage durations (stages run in parallel). A per-attempt retry count is not available (no stable batch identity is persisted; normal subsequent-message batches in the same chat are not retries) — failed batches, which the worker's fixed 300 s backoff re-attempts, are the retryable signal.</p>`;
 }
 function renderCognitiveQuality(costs){
   if(costs.available===false){$('cognitive-quality-body').innerHTML=unavailable('Cognitive Analyzer outcomes');return}

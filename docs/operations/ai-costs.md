@@ -51,6 +51,21 @@ for where these numbers are rendered).
     keep their recorded costs and tokens untouched, so window sums are
     correct in both eras. Markers (not billable) stay explicitly
     distinguishable from unknown-cost calls and fallback-estimated calls.
+  - **Marker exclusion from call metrics**: non-billable markers
+    (`ledger_role='batch_marker'`) are batch dimension records, not
+    provider calls — every Ops Center cost query excludes them from
+    provider-call counts, unknown-cost counts, priced-coverage
+    denominators, provider latency metrics and the monthly projection
+    eligibility (`monthly_run_rate_usd` stays eligible when all actual
+    calls are priced). Historical pre-change marker rows carry no
+    `ledger_role` and keep their aggregate treatment in every query.
+  - **Cancelled attempts**: in-flight calls cancelled by the batch
+    deadline are recorded as attempts with unknown usage
+    (`usage_details.cancelled=true`, tokens NULL, `billable=False` — no
+    fallback token assumptions, so no fabricated cost) via persistence
+    scheduled as an isolated background task that can never block or
+    extend the analyzer's deadline path. The marker's call count includes
+    the attempted call.
   - A single batch can consume dozens of provider calls bounded by
     `GUARD_COGNITIVE_MAX_CALLS` (default 250) and
     `GUARD_COGNITIVE_TIMEOUT_SECONDS` (default 300); stage metrics count
@@ -62,22 +77,24 @@ for where these numbers are rendered).
     negative in quality metrics). Shadow mode runs BOTH the Universal
     analyzer (`guard_universal`) and the cognitive runtime per batch
     (shadow rows carry `execution_mode='shadow'` for data hygiene; there
-    are no shadow-specific dashboards or cost comparisons). The package
-    has no in-package retry telemetry — worker retries are new batch
-    invocations (the `retried_batches_approx` metric approximates them
-    as batch rows minus distinct chat refs). In-flight calls cancelled
-    by the batch deadline leave no per-call row (usage unknown; the
-    marker's call count includes the attempted call).
+    are no shadow-specific dashboards or cost comparisons). Retries are
+    NOT counted from chat references — normal subsequent-message batches
+    in the same chat are not retries, and no stable batch identity is
+    persisted; failed batches (which the worker's fixed 300 s backoff
+    re-attempts) are the retryable signal, and no retry-volume metric or
+    health rule fabricates one.
 - Cognitive taxonomy dimensions are recorded per batch (labels and
   identifiers only — never conversation content, prompts, harm
   descriptions, reasons, evidence ids or generated drafts):
   `cognitive_harm_assessments` (per-harm severity/likelihood correlated
-  by the situation-local harm identifier; a failed assessment side
-  records NULL, never a fabricated value) plus per-situation
-  identity/reality/communication-mode label counts, on the mapped
-  assessments' diagnostics (both rows) and the batch marker's
-  `usage_details`. The frozen deterministic policy is never recomputed by
-  Echo.
+  by situation and harm identity — harm ids are situation-local, and the
+  situation is derived from the stage schema's evidence-window enum, so
+  repeated harm ids across situations never cross-pair, including when
+  one assessment side fails; a failed side records NULL, never a
+  fabricated value) plus per-situation identity/reality/communication-
+  mode label counts, on the mapped assessments' diagnostics (both rows)
+  and the batch marker's `usage_details`. The frozen deterministic
+  policy is never recomputed by Echo.
 
 ## Prompt-cache telemetry
 

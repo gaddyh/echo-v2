@@ -500,28 +500,37 @@ explicit approval.
   end-to-end latency, calls per stage and failure codes — with no cost
   and no token columns (batch totals in ``usage_details``), so aggregate
   and per-call usage never double count (historical pre-change marker
-  rows keep their recorded costs). Telemetry is exception-guarded and
+  rows keep their recorded costs; non-billable markers are excluded from
+  provider-call counts, unknown-cost counts, latency metrics and the
+  monthly projection eligibility). Telemetry is exception-guarded and
   best-effort: it can never affect analyzer decisions or error
   propagation. Per-batch taxonomy dimensions — severity and likelihood
-  correlated by the situation-local harm identifier (a failed assessment
-  side records NULL, never a fabricated value), per-situation
-  identity/reality/communication-mode label counts — flow into both
-  mapped assessments' diagnostics (``cognitive_*`` keys) and the batch
-  marker's ``usage_details``; the frozen deterministic policy is never
-  recomputed by Echo. The ``guard.analysis.completed`` event carries
-  ``analyzer=cognitive`` plus ``cognitive_*`` metadata. Ops Center
-  renders the cognitive runtime panel, the per-stage cost/latency/
-  failure breakdown, policy-outcome distributions (technical failures
-  separate from semantic uncertainty) and the Guard Overview's harm
-  taxonomy (deduplicated across the two mapped assessment rows per
-  batch; label values derive from the pinned runtime schemas via
+  correlated by situation and harm identity (harm ids are
+  situation-local and the situation derives from the stage schema's
+  evidence-window enum, so repeated ids across situations never
+  cross-pair; a failed assessment side records NULL, never a fabricated
+  value), per-situation identity/reality/communication-mode label
+  counts — flow into both mapped assessments' diagnostics
+  (``cognitive_*`` keys) and the batch marker's ``usage_details``; the
+  frozen deterministic policy is never recomputed by Echo. The
+  ``guard.analysis.completed`` event carries ``analyzer=cognitive``
+  plus ``cognitive_*`` metadata. Ops Center renders the cognitive
+  runtime panel, the per-stage cost/latency/failure breakdown,
+  policy-outcome distributions (technical failures separate from
+  semantic uncertainty) and the Guard Overview's harm taxonomy
+  (deduplicated across the two mapped assessment rows per batch; label
+  values derive from the pinned runtime schemas via
   ``guard_cognitive_taxonomy.py``, contract-tested). Known telemetry
   limitations: per-call cached tokens are unavailable at the provider
   interface (NULL — the missing interface is a ``cached_input_tokens``
   field on the package's ``Completion``; a separate coordinated change
-  would be required — usage is never inferred); there is no in-package
-  retry telemetry (worker retries are new invocations); in-flight calls
-  cancelled by the batch deadline leave no per-call row.
+  would be required — usage is never inferred); retries are not
+  countable (no stable batch identity is persisted and normal
+  subsequent-message batches in the same chat are not retries — failed
+  batches, retried by the worker's fixed backoff, are the retryable
+  signal); in-flight calls cancelled by the batch deadline are recorded
+  as attempts with unknown usage and no fabricated cost, via persistence
+  isolated from the deadline path.
 - **Worker lifecycle considerations**: the per-chat advisory lock and
   sequential per-poll chat processing are unchanged; a cognitive batch
   holds its chat's lock for up to `GUARD_COGNITIVE_TIMEOUT_SECONDS`,

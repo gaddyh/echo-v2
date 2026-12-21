@@ -2008,14 +2008,26 @@ async def test_ai_costs_cognitive_breakdown(session_factory, clean_db) -> None:
         r["cached_tokens"] is None for r in cb["per_stage"] if (r["calls"] or 0) > 0
     )
 
-    # Batch-level metrics come from the marker rows only.
+    # Batch-level metrics come from the marker rows only. Retries are NOT
+    # approximated from chat references — normal subsequent-message
+    # batches in the same chat are not retries, and no stable batch
+    # identity is persisted (multiple same-chat markers here are all
+    # legitimate batches).
     batches = cb["batches"]
     assert batches["batches"] == 3
     assert batches["failed_batches"] == 0
     assert batches["requires_review_batches"] == 1
-    assert batches["retried_batches_approx"] == 2  # 3 markers, 1 distinct chat ref
+    assert "retried_batches_approx" not in batches
     assert cb["model_calls"] == 6
     assert cb["calls_per_batch"] == 2.0
+
+    # Daily trend over the stage calls (the operation filter interpolates
+    # — a missing f-prefix here silently matched nothing).
+    assert len(cb["daily"]) == 1
+    assert cb["daily"][0]["calls"] == 6
+    assert float(cb["daily"][0]["cost_usd"]) == pytest.approx(
+        0.001 + 0.002 + 0.0015 + 0.0003 + 0.0009 + 0.0018
+    )
 
     # Policy outcomes from the markers; the legacy-era marker (no
     # cognitive_status) is a batch but not an outcome row.
@@ -2047,10 +2059,12 @@ async def test_ai_costs_calendar_windows(session_factory, clean_db) -> None:
     calendar = costs["calendar"]
 
     # Today (UTC calendar day): everything inserted minus last month's row.
+    # Non-billable batch markers are NOT model calls; the legacy-era
+    # marker (no ledger_role) is a historical priced row and stays.
     today = calendar["today"]
     assert today["guard_batches"] == 3
-    assert today["model_calls"] == 11  # 6 stage + 3 markers + security + media
-    assert today["guard_model_calls"] == 10  # media excluded from Guard scope
+    assert today["model_calls"] == 9  # 6 stage + legacy marker + security + media
+    assert today["guard_model_calls"] == 8  # media excluded from Guard scope
     assert today["active_guard_children"] == 1
     # Guard cost today = stage costs + legacy marker + security; media
     # excluded (Guard scope), last-month WFM excluded (window).
@@ -2109,3 +2123,84 @@ async def test_cognitive_breakdown_empty_window_fabricates_nothing(
     assert cb["calls_per_batch"] is None
     assert cb["batches"]["batches"] == 0
     assert cb["outcomes"] == []
+
+
+async def test_monthly_projection_eligible_with_non_billable_markers(
+    session_factory, clean_db
+) -> None:
+    """Non-billable cognitive batch markers are not provider calls: they
+    must not break priced coverage (monthly projection eligibility), must
+    not count as unknown-cost calls or model calls, and must not pollute
+    provider latency metrics. Multiple same-chat markers are legitimate
+    subsequent-message batches — never a retry signal. Historical priced
+    rows keep their aggregate treatment."""
+    child = await insert_user(session_factory, "+972500000891")
+    marker_details = json.dumps(
+        {
+            "cognitive_status": "ready",
+            "cognitive_policy_decision": "no_alert",
+            "cognitive_call_count": 9,
+            "ledger_role": "batch_marker",
+        }
+    )
+    rows_sql = []
+    params: dict = {"child": child}
+    # Three active days of priced provider calls (guard_security), plus
+    # two same-chat non-billable markers per day (legitimate batches) —
+    # timestamps use the fixed test clock, not SQL now().
+    for day in (3, 4, 5):
+        rows_sql.append(
+            "(gen_random_uuid(), 'openai', 'guard_security', 'gpt-5.6-luna',"
+            " 'tokens', 1000, 200, NULL, 1200, '{}'::jsonb, 0.001,"
+            " 'measured_usage_priced', 'success', 1200.0, "
+            f":at{day}, :child, :lr_sec, 'pv-test')"
+        )
+        for seq in range(2):
+            rows_sql.append(
+                "(gen_random_uuid(), 'openai', 'guard_cognitive', 'gpt-6-luna',"
+                " 'tokens', NULL, NULL, NULL, NULL,"
+                f" CAST(:marker_d{day}_{seq} AS jsonb), NULL, 'unknown',"
+                f" 'success', {9500 + seq * 100}.0,"
+                f" :at{day}, :child, :lr_batch, 'pv-test')"
+            )
+            params[f"marker_d{day}_{seq}"] = marker_details
+        params[f"at{day}"] = NOW - timedelta(days=day)
+    params["lr_sec"] = f"guard_security:{child}:chat-1"
+    params["lr_batch"] = f"guard_cognitive:{child}:chat-1"
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO ai_usage_events (invocation_id, provider, operation,
+            model, usage_type, prompt_tokens, completion_tokens,
+            cached_tokens, total_tokens, usage_details, estimated_cost_usd,
+            cost_source, status, duration_ms, created_at, child_user_id,
+            logical_ref, price_version)
+        VALUES """
+        + ",\n".join(rows_sql),
+        params,
+    )
+    costs = (await _service(session_factory).snapshot(period="7d"))["sections"][
+        "ai_costs"
+    ]
+    overview = costs["overview"]
+    cb = costs["cognitive_breakdown"]
+
+    # Six same-chat markers are six legitimate batches — no retry metric.
+    assert cb["batches"]["batches"] == 6
+    assert "retried_batches_approx" not in cb["batches"]
+
+    # Markers are not provider calls: not in the call count, not
+    # unknown-cost calls, not latency samples (all ≤ 1200 ms here).
+    assert overview["calls"] == 3
+    assert overview["unknown_cost_calls"] == 0
+    assert overview["priced_calls"] == 3
+    assert overview["latency_p95_ms"] is not None
+    assert float(overview["latency_p95_ms"]) <= 1200.0
+
+    # Priced coverage holds with non-billable markers present — the
+    # monthly projection stays ELIGIBLE (>= 3 active days).
+    assert costs["monthly_run_rate_usd"] is not None
+    assert costs["monthly_run_rate_observed_days"] == 3
+    assert costs["monthly_run_rate_usd"] == round(0.003 / 7 * 30, 6)
+    # The calendar model-call counts exclude the markers.
+    assert costs["calendar"]["today"]["model_calls"] == 0  # all rows are 3+ days old

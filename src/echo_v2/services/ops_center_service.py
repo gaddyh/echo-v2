@@ -113,6 +113,15 @@ _NOTIFICATION_KINDS_SQL = ", ".join(f"'{kind}'" for kind in _NOTIFICATION_KINDS)
 # spends on AI (analyzers, cognitive stages, incident matcher, judges,
 # WFM), excluding media enrichment and utility operations.
 _GUARD_AI_OPERATIONS_SQL = ", ".join(f"'{op}'" for op in GUARD_AI_OPERATIONS)
+# Non-billable cognitive batch markers (``ledger_role='batch_marker'``)
+# are batch dimension records, not provider calls: excluded from
+# provider-call counts, unknown-cost counts, priced-coverage denominators,
+# provider latency metrics and the monthly projection eligibility.
+# Historical pre-change marker rows carry no ``ledger_role`` and keep
+# their recorded costs — they stay in every aggregate.
+_EXCLUDE_BATCH_MARKERS_SQL = (
+    "(usage_details->>'ledger_role' IS DISTINCT FROM 'batch_marker')"
+)
 _NOTIFICATION_ACTION_FILTER_SQL = (
     "type IN ('send_bot_message', 'send_whatsapp_message') "
     f"AND payload->>'kind' IN ({_NOTIFICATION_KINDS_SQL})"
@@ -201,7 +210,6 @@ class OpsCenterSettings:
     analyzer_failure_threshold: int = 5
     analysis_backlog_threshold: int = 20
     cognitive_failure_rate_warning: float = 0.2
-    cognitive_retry_warning: int = 10
     notification_overdue_seconds: float = 900.0
     media_url_expiry_seconds: float = 86400.0
     expired_lease_grace_seconds: float = 300.0
@@ -2346,7 +2354,7 @@ class OpsCenterService:
     ) -> dict[str, Any]:
         overview = await self._one(
             session,
-            """
+            f"""
             SELECT sum(estimated_cost_usd) AS total_cost_usd,
                    count(*) AS calls,
                    count(*) FILTER (WHERE status = 'success') AS successful_calls,
@@ -2369,28 +2377,31 @@ class OpsCenterService:
                        AS latency_p95_ms
               FROM ai_usage_events
              WHERE created_at >= :since
+               AND {_EXCLUDE_BATCH_MARKERS_SQL}
             """,
             {"since": since},
         )
         by_provider = await self._rows(
             session,
-            """
+            f"""
             SELECT provider, count(*) AS calls,
                    sum(estimated_cost_usd) AS cost_usd,
                    coalesce(sum(total_tokens), 0) AS total_tokens
               FROM ai_usage_events
              WHERE created_at >= :since
+               AND {_EXCLUDE_BATCH_MARKERS_SQL}
              GROUP BY provider
             """,
             {"since": since},
         )
         by_operation = await self._rows(
             session,
-            """
+            f"""
             SELECT operation, count(*) AS calls,
                    sum(estimated_cost_usd) AS cost_usd
               FROM ai_usage_events
              WHERE created_at >= :since
+               AND {_EXCLUDE_BATCH_MARKERS_SQL}
              GROUP BY operation
              ORDER BY cost_usd DESC
             """,
@@ -2398,7 +2409,7 @@ class OpsCenterService:
         )
         by_model = await self._rows(
             session,
-            """
+            f"""
             SELECT provider, model, price_version, count(*) AS calls,
                    sum(estimated_cost_usd) AS cost_usd,
                    coalesce(sum(prompt_tokens), 0) AS prompt_tokens,
@@ -2406,6 +2417,7 @@ class OpsCenterService:
                    coalesce(sum(cached_tokens), 0) AS cached_tokens
               FROM ai_usage_events
              WHERE created_at >= :since
+               AND {_EXCLUDE_BATCH_MARKERS_SQL}
              GROUP BY provider, model, price_version
              ORDER BY cost_usd DESC
             """,
@@ -2413,11 +2425,12 @@ class OpsCenterService:
         )
         by_cost_source = await self._rows(
             session,
-            """
+            f"""
             SELECT cost_source, count(*) AS calls,
                    sum(estimated_cost_usd) AS cost_usd
               FROM ai_usage_events
              WHERE created_at >= :since
+               AND {_EXCLUDE_BATCH_MARKERS_SQL}
              GROUP BY cost_source
              ORDER BY cost_usd DESC NULLS LAST
             """,
@@ -2431,11 +2444,12 @@ class OpsCenterService:
         calendar = await self._calendar_windows(session, now)
         by_child = await self._rows(
             session,
-            """
+            f"""
             SELECT child_user_id::text AS child_user_id, count(*) AS calls,
                    coalesce(sum(estimated_cost_usd), 0) AS cost_usd
               FROM ai_usage_events
              WHERE created_at >= :since AND child_user_id IS NOT NULL
+               AND {_EXCLUDE_BATCH_MARKERS_SQL}
              GROUP BY child_user_id
              ORDER BY cost_usd DESC
              LIMIT 50
@@ -2444,12 +2458,13 @@ class OpsCenterService:
         )
         daily = await self._rows(
             session,
-            """
+            f"""
             SELECT date_trunc('day', created_at) AS day, count(*) AS calls,
                    sum(estimated_cost_usd) AS cost_usd,
                    sum(total_tokens) AS total_tokens
               FROM ai_usage_events
              WHERE created_at >= :since
+               AND {_EXCLUDE_BATCH_MARKERS_SQL}
              GROUP BY 1
              ORDER BY 1
             """,
@@ -2457,13 +2472,14 @@ class OpsCenterService:
         )
         run_rate = await self._one(
             session,
-            """
+            f"""
             SELECT sum(estimated_cost_usd) AS cost_usd,
                    count(*) AS calls,
                    count(estimated_cost_usd) AS priced_calls,
                    count(DISTINCT date_trunc('day', created_at)) AS active_days
               FROM ai_usage_events
              WHERE created_at >= :since
+               AND {_EXCLUDE_BATCH_MARKERS_SQL}
             """,
             {"since": now - timedelta(days=7)},
         )
@@ -2667,7 +2683,7 @@ class OpsCenterService:
         )
         daily = await self._rows(
             session,
-            """
+            f"""
             SELECT date_trunc('day', created_at) AS day, count(*) AS calls,
                    sum(estimated_cost_usd) AS cost_usd,
                    sum(prompt_tokens) AS input_tokens,
@@ -2703,8 +2719,7 @@ class OpsCenterService:
                    percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms)
                        AS batch_latency_p50_ms,
                    percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)
-                       AS batch_latency_p95_ms,
-                   count(*) - count(DISTINCT logical_ref) AS retried_batches_approx
+                       AS batch_latency_p95_ms
               FROM ai_usage_events
              WHERE operation = '{COGNITIVE_BATCH_OPERATION}' AND created_at >= :since
             """,
@@ -2775,10 +2790,15 @@ class OpsCenterService:
                 "telemetry (unknown, not zero). unknown_token_calls counts "
                 "calls whose token usage is unknown (failed calls priced "
                 "via fallback assumptions — estimates, not measurements). "
-                "retried_batches_approx = batch rows - distinct chat refs "
-                "(best-effort, same approximation as the global ledger "
-                "notes). Historical pre-change batch rows keep their "
-                "recorded costs; new marker rows carry no cost by design."
+                "Retries are not separately countable: no stable batch "
+                "identity is persisted, and normal subsequent-message "
+                "batches in the same chat are not retries — failed batches "
+                "(retried by the worker's fixed 300 s backoff) are the "
+                "retryable signal, never a chat-reference approximation. "
+                "Non-billable markers are excluded from provider-call, "
+                "unknown-cost, latency and projection-eligibility metrics; "
+                "historical pre-change batch rows keep their recorded "
+                "costs."
             ),
         }
 
@@ -2800,11 +2820,12 @@ class OpsCenterService:
         ):
             totals = await self._one(
                 session,
-                """
+                f"""
                 SELECT sum(estimated_cost_usd) AS total_cost_usd,
                        count(*) AS model_calls
                   FROM ai_usage_events
                  WHERE created_at >= :since
+                   AND {_EXCLUDE_BATCH_MARKERS_SQL}
                 """,
                 {"since": start},
             )
@@ -2817,6 +2838,7 @@ class OpsCenterService:
                   FROM ai_usage_events
                  WHERE operation IN ({_GUARD_AI_OPERATIONS_SQL})
                    AND created_at >= :since
+                   AND {_EXCLUDE_BATCH_MARKERS_SQL}
                 """,
                 {"since": start},
             )
@@ -2883,6 +2905,7 @@ class OpsCenterService:
                   FROM ai_usage_events
                  WHERE created_at >= :since
                    AND usage_type = 'tokens'
+                   AND {_EXCLUDE_BATCH_MARKERS_SQL}
             )
             SELECT operation, provider, model, price_version,
                    count(*) AS calls,
@@ -3026,6 +3049,7 @@ class OpsCenterService:
                  WHERE created_at >= :since
                    AND usage_type = 'tokens'
                    AND (cache_group IS NOT NULL OR logical_ref IS NOT NULL)
+                   AND {_EXCLUDE_BATCH_MARKERS_SQL}
             ), bucketed AS (
                 SELECT *,
                        CASE
