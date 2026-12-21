@@ -41,12 +41,21 @@ raises and records only dimension-level telemetry — the authoritative
 Universal decision, notifications, judges and checkpoint semantics are
 unchanged.
 
-Observability (recorded per analysis, dimensions only — never conversation
-content or stage traces): analyzer version, pinned package revision, the
-frozen per-stage prompt hashes, effective models, the final policy decision
-and runtime status, latency, input/output token usage, calls per stage and
-failure codes — persisted in ``ai_usage_events`` (operation
-``guard_cognitive``), the mapped assessments' diagnostics and the
+Observability (dimensions only — never conversation content, prompts,
+stage inputs or generated drafts): a passive instrumentation layer wraps
+the provider handed to the pinned runtime and records one billable
+``ai_usage_events`` row per actual model call (operation
+``guard_cognitive_stage`` — stage, actual model, tokens when reported,
+duration, outcome, calculated cost, parent batch invocation, execution
+mode, channel) as each call completes, so calls made before a batch fails
+or times out stay in the ledger; severity and likelihood are correlated by
+harm identifier. One additional non-billable ``guard_cognitive`` row per
+batch (``ledger_role='batch_marker'``) carries the batch dimensions —
+policy decision, runtime status, calls by stage, effective models and the
+end-to-end latency — with no cost and no token columns (the batch totals
+live in ``usage_details``), so aggregate and per-call usage never double
+count. Historical pre-change batch rows keep their recorded costs. The
+same dimensions flow into the mapped assessments' diagnostics and the
 ``guard.analysis.completed`` pipeline event.
 """
 
@@ -57,9 +66,11 @@ import hashlib
 import json
 import logging
 import time
+from collections import Counter
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Protocol
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from guardmyteen_ai.cognitive import (
     COGNITIVE_VERSION,
@@ -74,6 +85,19 @@ from langsmith import traceable
 
 from echo_v2.domain.ai_usage_event import AiUsageStatus, AiUsageType
 from echo_v2.observability.tracing import tracing_client
+from echo_v2.services.guard_cognitive_taxonomy import (
+    COGNITIVE_BATCH_MARKER_LEDGER_ROLE,
+    COGNITIVE_BATCH_OPERATION,
+    COGNITIVE_COMMUNICATION_MODE_LABELS,
+    COGNITIVE_CONVERSATION_ROLE_LABELS,
+    COGNITIVE_EVENT_ROLE_LABELS,
+    COGNITIVE_LIKELIHOOD_LABELS,
+    COGNITIVE_PROVIDER_CALL_LEDGER_ROLE,
+    COGNITIVE_REALITY_LABELS,
+    COGNITIVE_SEVERITY_LABELS,
+    COGNITIVE_STAGE_OPERATION,
+    COGNITIVE_STAGE_SCHEMA_NAMES,
+)
 from echo_v2.services.guard_universal_analyzer import (
     AnalyzerReviewRequired,
     UniversalAnalysisError,
@@ -131,6 +155,322 @@ class CognitiveProvider(Protocol):
     async def complete_structured(self, **kwargs: Any) -> Any: ...
 
 
+# Frozen taxonomy label sets (schema Literals of the pinned runtime — the
+# contract tests pin these to the package's own schema constants).
+_SEVERITY_VALUES = frozenset(COGNITIVE_SEVERITY_LABELS)
+_LIKELIHOOD_VALUES = frozenset(COGNITIVE_LIKELIHOOD_LABELS)
+_EVENT_ROLE_VALUES = frozenset(COGNITIVE_EVENT_ROLE_LABELS)
+_CONVERSATION_ROLE_VALUES = frozenset(COGNITIVE_CONVERSATION_ROLE_LABELS)
+_REALITY_VALUES = frozenset(COGNITIVE_REALITY_LABELS)
+_COMMUNICATION_MODE_VALUES = frozenset(COGNITIVE_COMMUNICATION_MODE_LABELS)
+
+#: The per-batch telemetry collector, active only around ``analyze()``.
+#: Each batch runs in its own asyncio task context (package-internal
+#: ``gather`` children inherit it), so concurrent batches never mix.
+_collector_var: ContextVar[_CognitiveTelemetryCollector | None] = ContextVar(
+    "echo_v2_guard_cognitive_collector", default=None
+)
+
+
+class _CognitiveTelemetryCollector:
+    """Per-batch telemetry collector — dimensions only, never content.
+
+    Set as a ContextVar around each ``analyze()`` call. The instrumented
+    provider reports every actual model call here; the collector persists
+    one billable ``guard_cognitive_stage`` ledger row per call as it
+    completes (so calls made before a batch fails or times out stay in the
+    ledger) and aggregates the taxonomy dimensions the adapter merges into
+    the batch diagnostics. Severity and likelihood are correlated by harm
+    identifier — the pinned runtime dispatches each harm's two assessments
+    together and processes harms sequentially, so at most one record per
+    harm id is open at a time and FIFO pairing is exact.
+
+    Every method is exception-guarded: telemetry can never affect the
+    analyzer decision path.
+    """
+
+    def __init__(
+        self,
+        *,
+        parent_invocation_id: UUID,
+        child_user_id: str | None,
+        chat_id: str,
+        channel: str,
+        execution_mode: str,
+        model: str,
+        recorder: AiUsageRecorder | None,
+    ) -> None:
+        self._parent_invocation_id = parent_invocation_id
+        self._child_user_id = child_user_id or None
+        self._chat_id = chat_id
+        self._channel = channel
+        self._execution_mode = execution_mode
+        self._model = model
+        self._recorder = recorder
+        self._call_index = 0
+        self._finalized = False
+        self.invalid_label_count = 0
+        self.harm_assessments: list[dict[str, Any]] = []
+        self._pending_harms: dict[str, dict[str, Any]] = {}
+        self.stage_call_counts: Counter[str] = Counter()
+        self.models: set[str] = set()
+        self.event_role_counts: Counter[str] = Counter()
+        self.conversation_role_counts: Counter[str] = Counter()
+        self.reality_counts: Counter[str] = Counter()
+        self.communication_mode_counts: Counter[str] = Counter()
+
+    # -- provider-call recording (billable, one row per actual call) ------
+
+    async def record_call(
+        self,
+        *,
+        schema_name: str,
+        started: float,
+        result: Any = None,
+        error: BaseException | None = None,
+    ) -> None:
+        """Record one provider call. Best-effort — never raises."""
+        try:
+            stage = COGNITIVE_STAGE_SCHEMA_NAMES.get(schema_name, schema_name)
+            self.stage_call_counts[stage] += 1
+            if result is not None and getattr(result, "model", None):
+                self.models.add(result.model)
+            await self._persist_call(stage, schema_name, started, result, error)
+        except Exception:
+            _logger.exception(
+                "cognitive stage telemetry failed schema_name=%s", schema_name
+            )
+        if result is not None:
+            try:
+                self._observe(stage, result)
+            except Exception:
+                _logger.exception(
+                    "cognitive stage observation failed schema_name=%s", schema_name
+                )
+
+    async def _persist_call(
+        self,
+        stage: str,
+        schema_name: str,
+        started: float,
+        result: Any,
+        error: BaseException | None,
+    ) -> None:
+        if self._recorder is None:
+            return
+        from echo_v2.services.reporting.ai_usage_recorder import (
+            UsageContext,
+            UsagePayload,
+        )
+
+        duration_ms = (time.perf_counter() - started) * 1000
+        prompt_tokens = result.input_tokens if result is not None else None
+        completion_tokens = result.output_tokens if result is not None else None
+        self._call_index += 1
+        context = UsageContext(
+            operation=COGNITIVE_STAGE_OPERATION,
+            provider="openai",
+            model=(result.model if result is not None else None) or self._model,
+            child_user_id=self._child_user_id,
+            logical_ref=(
+                f"guard_cognitive_stage:{self._child_user_id}:{self._chat_id}"
+            ),
+            cache_group=(
+                f"guard_cognitive:{self._child_user_id}:{self._chat_id}:{stage}"
+            ),
+        )
+        payload = UsagePayload(
+            usage_type=AiUsageType.TOKENS,
+            status=AiUsageStatus.SUCCESS if error is None else AiUsageStatus.ERROR,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=(
+                prompt_tokens + completion_tokens
+                if prompt_tokens is not None and completion_tokens is not None
+                else None
+            ),
+            # The provider interface reports no cached-token telemetry —
+            # NULL means unknown, never zero.
+            cached_tokens=None,
+            usage_details={
+                "stage": stage,
+                "schema_name": schema_name,
+                "parent_invocation_id": str(self._parent_invocation_id),
+                "execution_mode": self._execution_mode,
+                "channel": self._channel,
+                "analyzer_version": COGNITIVE_VERSION,
+                "prompt_version": COGNITIVE_GUARD_PROMPT_VERSION,
+                "package_revision": COGNITIVE_PACKAGE_REVISION,
+                "call_index": self._call_index,
+                "ledger_role": COGNITIVE_PROVIDER_CALL_LEDGER_ROLE,
+                "token_telemetry": (
+                    "reported"
+                    if prompt_tokens is not None or completion_tokens is not None
+                    else "missing"
+                ),
+            },
+            invocation_id=uuid4(),
+            error_type=type(error).__name__ if error is not None else None,
+            duration_ms=duration_ms,
+        )
+        await self._recorder.record(context, payload)
+
+    # -- taxonomy observation (labels/ids only, never content) ------------
+
+    def _observe(self, stage: str, result: Any) -> None:
+        decision = getattr(result, "decision", None)
+        if decision is None:
+            return
+        if stage == "severity":
+            harm_id = self._single_label(decision, "harm_id")
+            value = self._single_label(decision, "harm_severity", _SEVERITY_VALUES)
+            if harm_id is not None and value is not None:
+                self._observe_harm(harm_id, "severity", value)
+        elif stage == "likelihood":
+            harm_id = self._single_label(decision, "harm_id")
+            value = self._single_label(decision, "harm_likelihood", _LIKELIHOOD_VALUES)
+            if harm_id is not None and value is not None:
+                self._observe_harm(harm_id, "likelihood", value)
+        elif stage == "identity":
+            self._count_labels(
+                decision, "event_role", _EVENT_ROLE_VALUES, self.event_role_counts
+            )
+            self._count_labels(
+                decision,
+                "conversation_role",
+                _CONVERSATION_ROLE_VALUES,
+                self.conversation_role_counts,
+            )
+        elif stage == "reality":
+            self._count_labels(
+                decision, "reality_status", _REALITY_VALUES, self.reality_counts
+            )
+        elif stage == "mode":
+            self._count_labels(
+                decision,
+                "communication_mode",
+                _COMMUNICATION_MODE_VALUES,
+                self.communication_mode_counts,
+            )
+        # The parent-draft call records usage only — its generated content
+        # is never observed or stored.
+
+    def _observe_harm(self, harm_id: str, field: str, value: str) -> None:
+        record = self._pending_harms.get(harm_id)
+        if record is not None:
+            if record.get(field) is None:
+                record[field] = value
+                if (
+                    record.get("severity") is not None
+                    and record.get("likelihood") is not None
+                ):
+                    self.harm_assessments.append(record)
+                    self._pending_harms.pop(harm_id, None)
+                return
+            # A duplicate side for an open record cannot occur under the
+            # pinned sequential dispatch — close the open record as-is (the
+            # missing counterpart stays None, never fabricated) and open a
+            # fresh record for the new occurrence.
+            self.harm_assessments.append(record)
+        record = {"harm_id": harm_id, "severity": None, "likelihood": None}
+        record[field] = value
+        self._pending_harms[harm_id] = record
+
+    def _single_label(
+        self,
+        decision: Any,
+        field: str,
+        allowed: frozenset[str] | None = None,
+    ) -> str | None:
+        value = getattr(decision, field, None)
+        if not isinstance(value, str) or not value:
+            if value is not None:
+                self.invalid_label_count += 1
+            return None
+        if allowed is not None and value not in allowed:
+            self.invalid_label_count += 1
+            return None
+        return value
+
+    def _count_labels(
+        self,
+        decision: Any,
+        field: str,
+        allowed: frozenset[str],
+        counts: Counter[str],
+    ) -> None:
+        values = getattr(decision, field, None)
+        if not isinstance(values, list):
+            if values is not None:
+                self.invalid_label_count += 1
+            return
+        for value in values:
+            if isinstance(value, str) and value in allowed:
+                counts[value] += 1
+            else:
+                self.invalid_label_count += 1
+
+    def dimensions(self) -> dict[str, Any]:
+        """Batch-level taxonomy dimensions (labels/ids only, never content).
+
+        Idempotent — the first call finalizes the severity/likelihood
+        pairing (an unpaired side stays ``None``, never fabricated).
+        """
+        if not self._finalized:
+            self._finalized = True
+            self.harm_assessments.extend(self._pending_harms.values())
+            self._pending_harms.clear()
+        return {
+            "cognitive_harm_assessments": [
+                dict(record) for record in self.harm_assessments
+            ],
+            "cognitive_event_role_counts": dict(self.event_role_counts),
+            "cognitive_conversation_role_counts": dict(self.conversation_role_counts),
+            "cognitive_reality_counts": dict(self.reality_counts),
+            "cognitive_communication_mode_counts": dict(self.communication_mode_counts),
+            "cognitive_invalid_label_count": self.invalid_label_count,
+        }
+
+
+class _InstrumentedCognitiveProvider:
+    """Pass-through provider instrumentation — observes, never interferes.
+
+    Wraps the provider handed to the pinned runtime (the package's meter
+    sits above it, so every actual model call flows through here). Each
+    call is reported to the active per-batch collector for immediate
+    per-call ledger persistence and taxonomy observation. Telemetry is
+    best-effort and exception-guarded; provider errors and cancellation
+    propagate unchanged, and a telemetry failure can never change the
+    analyzer outcome. In-flight calls cancelled by the batch deadline leave
+    no per-call row — their usage is unknown, never inferred.
+    """
+
+    def __init__(self, provider: CognitiveProvider) -> None:
+        self._provider = provider
+
+    async def complete_structured(self, **kwargs: Any) -> Any:
+        collector = _collector_var.get()
+        if collector is None:
+            # No active batch context (not expected) — pure pass-through.
+            _logger.debug("cognitive provider call outside a batch context")
+            return await self._provider.complete_structured(**kwargs)
+        schema_name = str(kwargs.get("schema_name") or "")
+        started = time.perf_counter()
+        try:
+            result = await self._provider.complete_structured(**kwargs)
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:  # recorded, then re-raised unchanged
+            await collector.record_call(
+                schema_name=schema_name, started=started, error=exc
+            )
+            raise
+        await collector.record_call(
+            schema_name=schema_name, started=started, result=result
+        )
+        return result
+
+
 def _safe_cognitive_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
     """Traceable input sanitizer — dimensions only, never content."""
     payload = inputs.get("universal_input")
@@ -167,9 +507,15 @@ class GuardCognitiveAnalyzer:
         max_calls: int = DEFAULT_COGNITIVE_MAX_CALLS,
         max_concurrency: int = DEFAULT_COGNITIVE_MAX_CONCURRENCY,
         recorder: AiUsageRecorder | None = None,
+        execution_mode: str = "production",
     ) -> None:
+        if execution_mode not in ("production", "shadow"):
+            raise ValueError(f"Invalid cognitive execution mode: {execution_mode!r}")
+        # The provider is wrapped by the passive instrumentation layer so
+        # every actual model call is recorded per stage (the package's
+        # meter sits above the wrapper — no package change).
         self._analyzer = GuardMyTeenCognitiveAnalyzer(
-            provider,
+            _InstrumentedCognitiveProvider(provider),
             model=model,
             timeout_seconds=timeout_seconds,
             max_calls=max_calls,
@@ -177,6 +523,7 @@ class GuardCognitiveAnalyzer:
         )
         self._model = model
         self._recorder = recorder
+        self._execution_mode = execution_mode
         # Frozen per-stage prompt hashes, computed once — the manifest is
         # the run's "prompt" so the existing adapter records its sha256 and
         # assessments carry the exact frozen policy fingerprints.
@@ -199,6 +546,15 @@ class GuardCognitiveAnalyzer:
     @property
     def prompt_version(self) -> str:
         return COGNITIVE_GUARD_PROMPT_VERSION
+
+    @property
+    def prompt_hashes(self) -> dict[str, str]:
+        """The frozen per-stage prompt hashes (dimension telemetry only)."""
+        return dict(self._prompt_hashes)
+
+    @property
+    def prompt_manifest_sha256(self) -> str:
+        return self._prompt_manifest_sha256
 
     @traceable(
         name="guard.analyzer.cognitive",
@@ -224,16 +580,16 @@ class GuardCognitiveAnalyzer:
         established alert decision is preserved in the pending batch
         until it delivers or fails loudly — never silently discarded.
         """
-        run = await self._run(universal_input)
+        run, collector = await self._run(universal_input)
         if run.status == "requires_review":
-            raise AnalyzerReviewRequired(self._review_diagnostics(run))
+            raise AnalyzerReviewRequired(self._review_diagnostics(run, collector))
         if run.status != "ready" or run.output is None:
             raise CognitiveAnalysisError(
                 "Cognitive analyzer did not produce a ready decision: "
                 f"status={run.status} policy_decision={run.policy_decision} "
                 f"failure_code={run.failure_code}"
             )
-        return self._ready_run(universal_input, run)
+        return self._ready_run(universal_input, run, collector)
 
     async def shadow_analyze(self, universal_input: UniversalInput) -> dict[str, Any]:
         """Evaluate the cognitive analyzer with no authoritative effect.
@@ -243,7 +599,7 @@ class GuardCognitiveAnalyzer:
         decision, notifications and judges.
         """
         try:
-            run = await self._run(universal_input)
+            run, collector = await self._run(universal_input)
         except CognitiveAnalysisError as exc:
             _logger.warning(
                 "cognitive shadow evaluation failed child_user_id=%s chat_id=%s",
@@ -251,7 +607,7 @@ class GuardCognitiveAnalyzer:
                 universal_input.chat_id,
             )
             return self._shadow_failure_summary(exc)
-        summary = self._shadow_summary(run)
+        summary = self._shadow_summary(run, collector)
         _logger.info(
             "cognitive shadow complete child_user_id=%s chat_id=%s status=%s "
             "policy_decision=%s parent_should_know=%s calls=%d",
@@ -264,32 +620,52 @@ class GuardCognitiveAnalyzer:
         )
         return summary
 
-    async def _run(self, universal_input: UniversalInput) -> Any:
+    async def _run(
+        self, universal_input: UniversalInput
+    ) -> tuple[Any, _CognitiveTelemetryCollector]:
         invocation_id = uuid4()
         started = time.perf_counter()
+        collector = _CognitiveTelemetryCollector(
+            parent_invocation_id=invocation_id,
+            child_user_id=universal_input.child_user_id,
+            chat_id=universal_input.chat_id,
+            channel=universal_input.chat_type,
+            execution_mode=self._execution_mode,
+            model=self._model,
+            recorder=self._recorder,
+        )
+        token = _collector_var.set(collector)
         try:
-            run = await self._analyzer.analyze(universal_input.serialized)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            await self._record_usage(
-                universal_input,
-                invocation_id=invocation_id,
-                duration_ms=(time.perf_counter() - started) * 1000,
-                status=AiUsageStatus.ERROR,
-                error_type=type(exc).__name__,
-                details=self._usage_details(
-                    status="unresolved",
-                    policy_decision="unresolved",
-                    failure_code=type(exc).__name__,
-                    calls_by_stage={},
-                    effective_models=[],
-                    analyzer_version=COGNITIVE_VERSION,
-                ),
-            )
-            raise CognitiveAnalysisError(
-                f"Cognitive analyzer request failed: {type(exc).__name__}: {exc}"
-            ) from exc
+            try:
+                run = await self._analyzer.analyze(universal_input.serialized)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # The collector carries the calls that completed before the
+                # failure (each already persisted as its own ledger row).
+                dimensions = collector.dimensions()
+                await self._record_usage(
+                    universal_input,
+                    invocation_id=invocation_id,
+                    duration_ms=(time.perf_counter() - started) * 1000,
+                    status=AiUsageStatus.ERROR,
+                    error_type=type(exc).__name__,
+                    details=self._usage_details(
+                        status="unresolved",
+                        policy_decision="unresolved",
+                        failure_code=type(exc).__name__,
+                        calls_by_stage=dict(collector.stage_call_counts),
+                        effective_models=sorted(collector.models),
+                        analyzer_version=COGNITIVE_VERSION,
+                        extra=dimensions,
+                    ),
+                )
+                raise CognitiveAnalysisError(
+                    f"Cognitive analyzer request failed: {type(exc).__name__}: {exc}"
+                ) from exc
+        finally:
+            _collector_var.reset(token)
+        dimensions = collector.dimensions()
         await self._record_usage(
             universal_input,
             invocation_id=invocation_id,
@@ -312,14 +688,20 @@ class GuardCognitiveAnalyzer:
                 calls_by_stage=dict(run.calls_by_stage),
                 effective_models=list(run.effective_models),
                 analyzer_version=run.analyzer_version,
+                extra={
+                    **dimensions,
+                    "cognitive_input_tokens": run.input_tokens,
+                    "cognitive_output_tokens": run.output_tokens,
+                },
             ),
-            prompt_tokens=run.input_tokens,
-            completion_tokens=run.output_tokens,
         )
-        return run
+        return run, collector
 
     def _ready_run(
-        self, universal_input: UniversalInput, run: Any
+        self,
+        universal_input: UniversalInput,
+        run: Any,
+        collector: _CognitiveTelemetryCollector,
     ) -> UniversalAnalysisRun:
         """Adapt a ready cognitive decision to the Universal run contract.
 
@@ -352,6 +734,7 @@ class GuardCognitiveAnalyzer:
             "cognitive_latency_ms": run.latency_ms,
             "cognitive_input_tokens": run.input_tokens,
             "cognitive_output_tokens": run.output_tokens,
+            **collector.dimensions(),
         }
         _logger.info(
             "cognitive analyzer complete child_user_id=%s chat_id=%s status=%s "
@@ -379,7 +762,9 @@ class GuardCognitiveAnalyzer:
             batch_diagnostics=diagnostics,
         )
 
-    def _review_diagnostics(self, run: Any) -> dict[str, Any]:
+    def _review_diagnostics(
+        self, run: Any, collector: _CognitiveTelemetryCollector
+    ) -> dict[str, Any]:
         """Dimension-level observability for a valid unresolved outcome.
 
         Carries everything the persisted review rows and later authorized
@@ -402,9 +787,12 @@ class GuardCognitiveAnalyzer:
             "model": run.model or self._model,
             "prompt_version": COGNITIVE_GUARD_PROMPT_VERSION,
             "analyzer_version": COGNITIVE_GUARD_ANALYZER_VERSION,
+            **collector.dimensions(),
         }
 
-    def _shadow_summary(self, run: Any) -> dict[str, Any]:
+    def _shadow_summary(
+        self, run: Any, collector: _CognitiveTelemetryCollector
+    ) -> dict[str, Any]:
         summary: dict[str, Any] = {
             "status": run.status,
             "policy_decision": run.policy_decision,
@@ -421,6 +809,7 @@ class GuardCognitiveAnalyzer:
             "output_tokens": run.output_tokens,
             "parent_should_know": None,
             "notification_type": None,
+            **collector.dimensions(),
         }
         if run.status == "ready" and run.output is not None:
             # Decision dimensions only — the shadow parent message is
@@ -457,6 +846,7 @@ class GuardCognitiveAnalyzer:
         calls_by_stage: dict[str, int],
         effective_models: list[str],
         analyzer_version: str,
+        extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return {
             "cognitive_status": status,
@@ -467,6 +857,7 @@ class GuardCognitiveAnalyzer:
             "cognitive_effective_models": effective_models,
             "cognitive_analyzer_version": analyzer_version,
             "cognitive_package_revision": COGNITIVE_PACKAGE_REVISION,
+            **(extra or {}),
         }
 
     async def _record_usage(
@@ -478,10 +869,19 @@ class GuardCognitiveAnalyzer:
         status: str,
         error_type: str | None = None,
         details: dict[str, Any] | None = None,
-        prompt_tokens: int | None = None,
-        completion_tokens: int | None = None,
     ) -> None:
-        """Record one billable cognitive analysis. Best-effort, never breaks analysis."""
+        """Record the non-billable cognitive batch marker.
+
+        The marker carries the batch dimensions — window processing, the
+        policy decision, runtime status, calls by stage and the end-to-end
+        latency. Its usage and cost are fully represented by the per-call
+        ``guard_cognitive_stage`` rows the instrumented provider persists
+        as each call completes: the marker records with ``billable=False``
+        (cost NULL, token columns NULL — the batch token totals live in
+        ``usage_details``), so no batch is ever counted twice. Historical
+        pre-change marker rows keep their recorded costs and tokens
+        untouched. Best-effort, never breaks analysis.
+        """
         if self._recorder is None:
             return
         from echo_v2.services.reporting.ai_usage_recorder import (
@@ -490,7 +890,7 @@ class GuardCognitiveAnalyzer:
         )
 
         context = UsageContext(
-            operation="guard_cognitive",
+            operation=COGNITIVE_BATCH_OPERATION,
             provider="openai",
             model=self._model,
             child_user_id=universal_input.child_user_id or None,
@@ -502,24 +902,26 @@ class GuardCognitiveAnalyzer:
         payload = UsagePayload(
             usage_type=AiUsageType.TOKENS,
             status=status,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=(
-                prompt_tokens + completion_tokens
-                if prompt_tokens is not None and completion_tokens is not None
-                else None
-            ),
             usage_details={
                 **(details or {}),
                 "input_message_count": len(universal_input.input_message_ids),
                 "previous_message_count": len(universal_input.previous_message_ids),
                 "latest_message_count": len(universal_input.latest_message_ids),
+                "ledger_role": COGNITIVE_BATCH_MARKER_LEDGER_ROLE,
             },
             invocation_id=invocation_id,
             error_type=error_type if status == AiUsageStatus.ERROR else None,
             duration_ms=duration_ms,
+            billable=False,
         )
-        await self._recorder.record(context, payload)
+        try:
+            await self._recorder.record(context, payload)
+        except Exception:
+            # Telemetry can never break the analysis path.
+            _logger.exception(
+                "cognitive batch marker persistence failed invocation_id=%s",
+                invocation_id,
+            )
 
 
 class ShadowCognitiveAnalyzer:

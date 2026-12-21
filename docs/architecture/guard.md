@@ -484,16 +484,44 @@ explicit approval.
   enrollment unchanged. The representative sampling / PPI estimation
   infrastructure is unchanged and covers universal/legacy populations;
   cognitive populations have no judge-based coverage yet.
-- **Observability** (dimensions only — never conversation content or
-  stage traces; the package's `trace` is never requested): per batch the
-  adapter records the analyzer version, pinned package revision, frozen
-  per-stage prompt hashes (`prompt_hashes()`), effective models, final
-  policy decision, runtime status, latency, input/output tokens, calls
-  per stage and failure codes — in `ai_usage_events`
-  (`operation='guard_cognitive'`), both mapped assessments'
-  `diagnostics` (`cognitive_*` keys) and the `guard.analysis.completed`
-  event (`analyzer=cognitive`). Ops Center whitelists include the
-  operation and the AI runtime panel carries the cognitive settings.
+- **Observability** (dimensions only — never conversation content,
+  prompts, stage inputs or generated drafts; the package's `trace` is
+  never requested): a passive instrumentation layer wraps the provider
+  handed to the pinned runtime (the package's meter sits above it — no
+  package change) and records one billable ``ai_usage_events`` row per
+  actual model call (operation ``guard_cognitive_stage``: stage, actual
+  model, tokens when reported, duration, outcome, calculated cost,
+  ``parent_invocation_id``, execution mode, channel) as each call
+  completes — including calls made before a batch fails or times out.
+  One additional non-billable ``guard_cognitive`` row per batch
+  (``ledger_role='batch_marker'``) carries the batch dimensions —
+  analyzer version, pinned package revision, frozen per-stage prompt
+  hashes, effective models, final policy decision, runtime status,
+  end-to-end latency, calls per stage and failure codes — with no cost
+  and no token columns (batch totals in ``usage_details``), so aggregate
+  and per-call usage never double count (historical pre-change marker
+  rows keep their recorded costs). Telemetry is exception-guarded and
+  best-effort: it can never affect analyzer decisions or error
+  propagation. Per-batch taxonomy dimensions — severity and likelihood
+  correlated by the situation-local harm identifier (a failed assessment
+  side records NULL, never a fabricated value), per-situation
+  identity/reality/communication-mode label counts — flow into both
+  mapped assessments' diagnostics (``cognitive_*`` keys) and the batch
+  marker's ``usage_details``; the frozen deterministic policy is never
+  recomputed by Echo. The ``guard.analysis.completed`` event carries
+  ``analyzer=cognitive`` plus ``cognitive_*`` metadata. Ops Center
+  renders the cognitive runtime panel, the per-stage cost/latency/
+  failure breakdown, policy-outcome distributions (technical failures
+  separate from semantic uncertainty) and the Guard Overview's harm
+  taxonomy (deduplicated across the two mapped assessment rows per
+  batch; label values derive from the pinned runtime schemas via
+  ``guard_cognitive_taxonomy.py``, contract-tested). Known telemetry
+  limitations: per-call cached tokens are unavailable at the provider
+  interface (NULL — the missing interface is a ``cached_input_tokens``
+  field on the package's ``Completion``; a separate coordinated change
+  would be required — usage is never inferred); there is no in-package
+  retry telemetry (worker retries are new invocations); in-flight calls
+  cancelled by the batch deadline leave no per-call row.
 - **Worker lifecycle considerations**: the per-chat advisory lock and
   sequential per-poll chat processing are unchanged; a cognitive batch
   holds its chat's lock for up to `GUARD_COGNITIVE_TIMEOUT_SECONDS`,

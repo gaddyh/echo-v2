@@ -56,7 +56,9 @@ class UsageContext:
             | ``media_document`` | ``media_video`` | ``media_link`` |
             ``media_audio`` | ``guard_incident_match`` | ``wfm_analyzer`` |
             ``summary_rewriter`` | ``time_parser`` | ``analysis_judge`` |
-            ``other``.
+            ``guard_universal`` | ``guard_cognitive`` (batch marker) |
+            ``guard_cognitive_stage`` (one row per actual cognitive model
+            call) | ``other``.
         provider: ``openai`` | ``google`` | ``modal``.
         model: Actual model id invoked.
         child_user_id: The monitored child, or ``None`` for shared /
@@ -99,6 +101,14 @@ class UsagePayload:
         invocation_id: Fresh UUID per actual provider call. When ``None``,
             the recorder generates one.
         duration_ms: Wall-clock provider-call latency when measured in-run.
+        billable: ``False`` marks a non-billable ledger marker — a row that
+            represents a batch/summary dimension record whose usage is fully
+            carried by other priced rows (the cognitive batch marker). Such
+            rows persist with ``estimated_cost_usd`` NULL and
+            ``cost_source='unknown'`` without fallback pricing, and carry
+            ``usage_details['ledger_role']='batch_marker'`` set by the call
+            site so they stay distinguishable from provider calls whose cost
+            is genuinely unknown.
     """
 
     usage_type: str
@@ -112,6 +122,7 @@ class UsagePayload:
     error_type: str | None = None
     invocation_id: UUID | None = None
     duration_ms: float | None = None
+    billable: bool = True
 
 
 def _usage_attr(obj: Any, name: str) -> Any:
@@ -221,7 +232,10 @@ class AiUsageRecorder:
         structured log, not silently treated as zero cost.
         """
         invocation_id = payload.invocation_id or uuid4()
-        cost, cost_source = self._estimate(context, payload)
+        if payload.billable:
+            cost, cost_source = self._estimate(context, payload)
+        else:
+            cost, cost_source = None, AiCostSource.UNKNOWN
         event = AiUsageEvent(
             invocation_id=invocation_id,
             provider=context.provider,

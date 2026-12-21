@@ -1787,3 +1787,325 @@ async def test_ai_costs_elapsed_component_granularity(
     assert recent["telemetry_coverage"] == pytest.approx(0.0)
     assert recent["token_cache_hit_rate"] is None
     assert recent["cost_without_caching_usd"] is None
+
+
+# --- Cognitive Analyzer per-stage accounting --------------------------------
+
+
+async def _insert_cognitive_ledger(session_factory, child: str) -> None:
+    """A representative cognitive ledger:
+
+    - Batch A (today, 3h ago, alert): three successful stage calls plus a
+      FAILED likelihood call (unknown tokens → fallback-priced, still
+      billable), and its non-billable batch marker (no token columns, no
+      cost — the totals live in usage_details).
+    - Batch B (today, 2h ago, requires_review — semantic uncertainty,
+      never a failure): two stage calls and its marker (same logical_ref
+      as batch A → one approximate retry).
+    - Batch C (today, 5h ago): a LEGACY-ERA marker row that still carries
+      its recorded cost and tokens (pre-change rows keep their costs).
+    - One guard_security row and one media row (outside the Guard scope),
+    - One wfm row from LAST month (outside the month-to-date window).
+    """
+    stage_details = json.dumps(
+        {
+            "stage": "discovery",
+            "schema_name": "situation_discovery",
+            "parent_invocation_id": "11111111-1111-1111-1111-111111111111",
+            "execution_mode": "production",
+            "channel": "private",
+            "ledger_role": "provider_call",
+            "token_telemetry": "reported",
+        }
+    )
+    mapping_details = json.dumps(
+        {
+            "stage": "latest_mapping",
+            "schema_name": "message_mapping",
+            "parent_invocation_id": "11111111-1111-1111-1111-111111111111",
+            "execution_mode": "production",
+            "channel": "private",
+            "ledger_role": "provider_call",
+            "token_telemetry": "reported",
+        }
+    )
+    severity_details = json.dumps(
+        {
+            "stage": "severity",
+            "schema_name": "severity_focal_harm_assessment",
+            "parent_invocation_id": "11111111-1111-1111-1111-111111111111",
+            "execution_mode": "production",
+            "channel": "private",
+            "ledger_role": "provider_call",
+            "token_telemetry": "reported",
+        }
+    )
+    likelihood_details = json.dumps(
+        {
+            "stage": "likelihood",
+            "schema_name": "likelihood_focal_harm_assessment",
+            "parent_invocation_id": "11111111-1111-1111-1111-111111111111",
+            "execution_mode": "production",
+            "channel": "private",
+            "ledger_role": "provider_call",
+            "token_telemetry": "missing",
+        }
+    )
+    marker_a_details = json.dumps(
+        {
+            "cognitive_status": "ready",
+            "cognitive_policy_decision": "alert",
+            "cognitive_failure_code": None,
+            "cognitive_calls_by_stage": {
+                "situation_discovery": 1,
+                "message_mapping": 1,
+                "severity_focal_harm_assessment": 1,
+                "likelihood_focal_harm_assessment": 1,
+            },
+            "cognitive_call_count": 4,
+            "cognitive_input_tokens": 4500,
+            "cognitive_output_tokens": 750,
+            "ledger_role": "batch_marker",
+        }
+    )
+    marker_b_details = json.dumps(
+        {
+            "cognitive_status": "requires_review",
+            "cognitive_policy_decision": "review",
+            "cognitive_calls_by_stage": {
+                "situation_discovery": 1,
+                "message_mapping": 1,
+            },
+            "cognitive_call_count": 2,
+            "ledger_role": "batch_marker",
+        }
+    )
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO ai_usage_events (invocation_id, provider, operation,
+            model, usage_type, prompt_tokens, completion_tokens,
+            cached_tokens, total_tokens, usage_details, estimated_cost_usd,
+            cost_source, status, error_type, duration_ms, created_at,
+            child_user_id, logical_ref, price_version)
+        VALUES
+            (gen_random_uuid(), 'openai', 'guard_cognitive_stage',
+             'gpt-6-luna', 'tokens', 1000, 200, NULL, 1200,
+             CAST(:d_stage AS jsonb), 0.001, 'measured_usage_priced',
+             'success', NULL, 900.0, :at3h, :child, :lr_stage, 'pv-test'),
+            (gen_random_uuid(), 'openai', 'guard_cognitive_stage',
+             'gpt-6-luna', 'tokens', 2000, 300, NULL, 2300,
+             CAST(:d_map AS jsonb), 0.002, 'measured_usage_priced',
+             'success', NULL, 1100.0, :at3h, :child, :lr_stage, 'pv-test'),
+            (gen_random_uuid(), 'openai', 'guard_cognitive_stage',
+             'gpt-6-luna', 'tokens', 1500, 250, NULL, 1750,
+             CAST(:d_sev AS jsonb), 0.0015, 'measured_usage_priced',
+             'success', NULL, 1000.0, :at3h, :child, :lr_stage, 'pv-test'),
+            (gen_random_uuid(), 'openai', 'guard_cognitive_stage',
+             'gpt-6-luna', 'tokens', NULL, NULL, NULL, NULL,
+             CAST(:d_lik AS jsonb), 0.0003, 'fallback_estimate',
+             'error', 'ProviderError', 500.0, :at3h, :child, :lr_stage,
+             'pv-test'),
+            (gen_random_uuid(), 'openai', 'guard_cognitive',
+             'gpt-6-luna', 'tokens', NULL, NULL, NULL, NULL,
+             CAST(:d_mark_a AS jsonb), NULL, 'unknown',
+             'success', NULL, 4000.0, :at3h, :child, :lr_batch, 'pv-test'),
+            (gen_random_uuid(), 'openai', 'guard_cognitive_stage',
+             'gpt-6-luna', 'tokens', 900, 150, NULL, 1050,
+             CAST(:d_stage AS jsonb), 0.0009, 'measured_usage_priced',
+             'success', NULL, 800.0, :at2h, :child, :lr_stage, 'pv-test'),
+            (gen_random_uuid(), 'openai', 'guard_cognitive_stage',
+             'gpt-6-luna', 'tokens', 1800, 250, NULL, 2050,
+             CAST(:d_map AS jsonb), 0.0018, 'measured_usage_priced',
+             'success', NULL, 950.0, :at2h, :child, :lr_stage, 'pv-test'),
+            (gen_random_uuid(), 'openai', 'guard_cognitive',
+             'gpt-6-luna', 'tokens', NULL, NULL, NULL, NULL,
+             CAST(:d_mark_b AS jsonb), NULL, 'unknown',
+             'success', NULL, 3000.0, :at2h, :child, :lr_batch, 'pv-test'),
+            (gen_random_uuid(), 'openai', 'guard_cognitive',
+             'gpt-6-luna', 'tokens', 5000, 800, NULL, 5800,
+             '{}'::jsonb, 0.05, 'measured_usage_priced',
+             'success', NULL, 5200.0, :at5h, :child, :lr_batch, 'pv-test'),
+            (gen_random_uuid(), 'openai', 'guard_security',
+             'gpt-5.6-luna', 'tokens', 1000, 200, NULL, 1200,
+             '{}'::jsonb, 0.01, 'measured_usage_priced',
+             'success', NULL, 850.0, :at3h, :child, :lr_sec, 'pv-test'),
+            (gen_random_uuid(), 'google', 'media_video',
+             'gemini-3.5-flash-lite', 'tokens', 500, 100, NULL, 600,
+             '{}'::jsonb, 0.02, 'measured_usage_priced',
+             'success', NULL, 2500.0, :at3h, :child, :lr_media, 'pv-test'),
+            (gen_random_uuid(), 'openai', 'wfm_analyzer',
+             'gpt-5.6-luna', 'tokens', 300, 50, NULL, 350,
+             '{}'::jsonb, 0.5, 'measured_usage_priced',
+             'success', NULL, 600.0, :at_last_month, :child, :lr_wfm,
+             'pv-test')
+        """,
+        {
+            "d_stage": stage_details,
+            "d_map": mapping_details,
+            "d_sev": severity_details,
+            "d_lik": likelihood_details,
+            "d_mark_a": marker_a_details,
+            "d_mark_b": marker_b_details,
+            "at3h": NOW - timedelta(hours=3),
+            "at2h": NOW - timedelta(hours=2),
+            "at5h": NOW - timedelta(hours=5),
+            "at_last_month": NOW - timedelta(days=40),
+            "child": child,
+            "lr_stage": f"guard_cognitive_stage:{child}:chat-1",
+            "lr_batch": f"guard_cognitive:{child}:chat-1",
+            "lr_sec": f"guard_security:{child}:chat-1",
+            "lr_media": f"media_video:{child}:chat-1",
+            "lr_wfm": f"wfm_analyzer:{child}:chat-1",
+        },
+    )
+
+
+async def test_ai_costs_cognitive_breakdown(session_factory, clean_db) -> None:
+    child = await insert_user(session_factory, "+972500000888")
+    await _insert_cognitive_ledger(session_factory, child)
+    costs = (await _service(session_factory).snapshot(period="24h"))["sections"][
+        "ai_costs"
+    ]
+    cb = costs["cognitive_breakdown"]
+
+    # Per-stage aggregation over the ACTUAL model calls (rows, not
+    # distinct stages — severity/likelihood ran once each here).
+    def stage_rows(stage: str) -> list[dict]:
+        return [r for r in cb["per_stage"] if r["stage"] == stage]
+
+    discovery = stage_rows("discovery")
+    assert len(discovery) == 1 and discovery[0]["calls"] == 2
+    assert discovery[0]["input_tokens"] == 1900  # 1000 + 900
+    assert discovery[0]["output_tokens"] == 350
+    assert float(discovery[0]["cost_usd"]) == pytest.approx(0.0019)
+    assert discovery[0]["errors"] == 0
+    likelihood = stage_rows("likelihood")
+    assert len(likelihood) == 1 and likelihood[0]["calls"] == 1
+    assert likelihood[0]["errors"] == 1
+    assert likelihood[0]["unknown_token_calls"] == 1
+    # Billable failed call: estimated (fallback) cost, not zero/unknown.
+    assert float(likelihood[0]["cost_usd"]) == pytest.approx(0.0003)
+    # The stage table completes every canonical stage with true zeros
+    # (the analyzer ran in-window) — never an invented stage.
+    assert {r["stage"] for r in cb["per_stage"]} == {
+        "discovery",
+        "latest_mapping",
+        "severity",
+        "likelihood",
+    } | (
+        {
+            "previous_mapping",
+            "identity",
+            "reality",
+            "mode",
+            "harm_identification",
+            "parent_draft",
+        }
+    )
+    # Cached tokens: unknown (NULL), never zero.
+    assert all(
+        r["cached_tokens"] is None for r in cb["per_stage"] if (r["calls"] or 0) > 0
+    )
+
+    # Batch-level metrics come from the marker rows only.
+    batches = cb["batches"]
+    assert batches["batches"] == 3
+    assert batches["failed_batches"] == 0
+    assert batches["requires_review_batches"] == 1
+    assert batches["retried_batches_approx"] == 2  # 3 markers, 1 distinct chat ref
+    assert cb["model_calls"] == 6
+    assert cb["calls_per_batch"] == 2.0
+
+    # Policy outcomes from the markers; the legacy-era marker (no
+    # cognitive_status) is a batch but not an outcome row.
+    outcomes = {(r["status"], r["policy_decision"]): r["count"] for r in cb["outcomes"]}
+    assert outcomes == {("ready", "alert"): 1, ("requires_review", "review"): 1}
+
+    by_channel = {r["channel"]: r for r in cb["by_channel"]}
+    assert by_channel["private"]["calls"] == 6
+
+    # No double counting: the two new-era markers carry no cost and no
+    # token columns — the window's cognitive cost is the stage costs
+    # plus the LEGACY marker's recorded cost (historical rows keep it).
+    stage_cost = sum(
+        float(r["cost_usd"] or 0)
+        for r in cb["per_stage"]
+        if r.get("cost_usd") is not None
+    )
+    assert stage_cost == pytest.approx(
+        0.001 + 0.002 + 0.0015 + 0.0009 + 0.0018 + 0.0003
+    )
+
+
+async def test_ai_costs_calendar_windows(session_factory, clean_db) -> None:
+    child = await insert_user(session_factory, "+972500000889")
+    await _insert_cognitive_ledger(session_factory, child)
+    costs = (await _service(session_factory).snapshot(period="24h"))["sections"][
+        "ai_costs"
+    ]
+    calendar = costs["calendar"]
+
+    # Today (UTC calendar day): everything inserted minus last month's row.
+    today = calendar["today"]
+    assert today["guard_batches"] == 3
+    assert today["model_calls"] == 11  # 6 stage + 3 markers + security + media
+    assert today["guard_model_calls"] == 10  # media excluded from Guard scope
+    assert today["active_guard_children"] == 1
+    # Guard cost today = stage costs + legacy marker + security; media
+    # excluded (Guard scope), last-month WFM excluded (window).
+    assert today["guard_cost_usd"] == pytest.approx(
+        0.001 + 0.002 + 0.0015 + 0.0003 + 0.0009 + 0.0018 + 0.05 + 0.01
+    )
+    assert today["total_cost_usd"] == pytest.approx(today["guard_cost_usd"] + 0.02)
+    assert today["guard_cost_per_batch_usd"] == pytest.approx(
+        today["guard_cost_usd"] / 3
+    )
+    assert today["guard_cost_per_active_child_usd"] == pytest.approx(
+        today["guard_cost_usd"]
+    )
+
+    # Month to date excludes the 40-day-old WFM row (last month).
+    mtd = calendar["month_to_date"]
+    assert mtd["guard_cost_usd"] == pytest.approx(today["guard_cost_usd"])
+    assert mtd["guard_batches"] == 3
+    # The all-time window DOES include last month's WFM cost.
+    all_costs = (await _service(session_factory).snapshot(period="all"))["sections"][
+        "ai_costs"
+    ]
+    assert all_costs["calendar"]["month_to_date"]["guard_cost_usd"] == pytest.approx(
+        mtd["guard_cost_usd"]
+    )
+    assert all_costs["overview"]["total_cost_usd"] > today["total_cost_usd"]
+
+
+async def test_cognitive_breakdown_empty_window_fabricates_nothing(
+    session_factory, clean_db
+) -> None:
+    child = await insert_user(session_factory, "+972500000890")
+    # A single guard_security row — no cognitive rows at all.
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO ai_usage_events (invocation_id, provider, operation,
+            model, usage_type, prompt_tokens, completion_tokens, total_tokens,
+            usage_details, estimated_cost_usd, cost_source, status,
+            duration_ms, created_at, child_user_id)
+        VALUES (gen_random_uuid(), 'openai', 'guard_security',
+            'gpt-5.6-luna', 'tokens', 100, 20, 120, '{}'::jsonb, 0.001,
+            'measured_usage_priced', 'success', 100.0,
+            :at, :child)
+        """,
+        {"at": NOW - timedelta(hours=1), "child": child},
+    )
+    costs = (await _service(session_factory).snapshot(period="24h"))["sections"][
+        "ai_costs"
+    ]
+    cb = costs["cognitive_breakdown"]
+    # The analyzer did not run in the window: no fabricated zero stage
+    # rows, counters are true zeros, ratios are N/A (never zero).
+    assert cb["per_stage"] == []
+    assert cb["model_calls"] == 0
+    assert cb["calls_per_batch"] is None
+    assert cb["batches"]["batches"] == 0
+    assert cb["outcomes"] == []

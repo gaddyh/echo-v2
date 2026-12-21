@@ -122,6 +122,22 @@ class _Session:
             key = "incidents_by_type"
         elif "FROM alerted_incidents" in sql:
             key = "incidents_totals"
+        elif "jsonb_array_elements" in sql:
+            if "GROUP BY 1, 2" in sql:
+                key = "cognitive_harm_pairs"
+            elif "AS severity" in sql:
+                key = "cognitive_severity"
+            else:
+                key = "cognitive_likelihood"
+        elif "jsonb_each_text" in sql:
+            if "cognitive_event_role_counts" in sql:
+                key = "cognitive_event_role"
+            elif "cognitive_conversation_role_counts" in sql:
+                key = "cognitive_conversation_role"
+            elif "cognitive_reality_counts" in sql:
+                key = "cognitive_reality"
+            else:
+                key = "cognitive_communication_mode"
         elif "GROUP BY category" in sql:
             key = "exposure_categories"
         elif "guard_simple_assessments" in sql:
@@ -166,12 +182,15 @@ class _SessionMaker:
 
 def _service(
     rows: dict[str, list[dict[str, Any]]],
+    *,
+    analysis_mode: str = "legacy",
 ) -> tuple[GuardOverviewService, _SessionMaker]:
     maker = _SessionMaker(rows)
     return (
         GuardOverviewService(
             session_factory=maker,  # type: ignore[arg-type]
             clock=lambda: _NOW,
+            analysis_mode=analysis_mode,
         ),
         maker,
     )
@@ -756,3 +775,118 @@ async def test_overview_feedback_zero_ratings_is_not_a_helpful_share() -> None:
     assert feedback["helpful_share"] is None
     assert feedback["response_rate"] is None
     assert feedback["helpful"] == 0 and feedback["not_helpful"] == 0
+
+
+# --- Cognitive mode (analyzer-aware taxonomy section) ------------------------
+
+
+def test_overview_rejects_unknown_analysis_mode() -> None:
+    with pytest.raises(ValueError, match="Unsupported analysis mode"):
+        GuardOverviewService(session_factory=None, analysis_mode="cog")  # type: ignore[arg-type]
+
+
+async def test_overview_legacy_mode_has_no_cognitive_section() -> None:
+    service, maker = _service({})
+    result = await service.overview(period="24h")
+    assert "cognitive" not in result["sections"]
+    assert result["analysis_mode"] == "legacy"
+    # The legacy presentations stay byte-compatible: no taxonomy queries.
+    assert all(
+        "jsonb_array_elements" not in q for s in maker.sessions for q in s.queries
+    )
+
+
+async def test_overview_cognitive_mode_builds_the_taxonomy_section() -> None:
+    rows = {
+        "cognitive_harm_pairs": [
+            {"severity": "high", "likelihood": "possible", "count": 2},
+            {"severity": "low", "likelihood": None, "count": 1},
+        ],
+        "cognitive_severity": [
+            {"severity": "high", "count": 2},
+            {"severity": "low", "count": 1},
+        ],
+        "cognitive_likelihood": [{"likelihood": "possible", "count": 2}],
+        "cognitive_event_role": [{"label": "target", "count": 3}],
+        "cognitive_conversation_role": [{"label": "recipient", "count": 3}],
+        "cognitive_reality": [{"label": "occurred", "count": 2}],
+        "cognitive_communication_mode": [{"label": "literal", "count": 2}],
+    }
+    service, maker = _service(rows, analysis_mode="cognitive")
+    result = await service.overview(period="24h")
+    assert result["analysis_mode"] == "cognitive"
+    section = result["sections"]["cognitive"]
+    assert section["available"] is True
+    assert section["harm_pairs"] == rows["cognitive_harm_pairs"]
+    assert section["severity_counts"] == rows["cognitive_severity"]
+    assert section["likelihood_counts"] == rows["cognitive_likelihood"]
+    assert section["event_role_counts"] == rows["cognitive_event_role"]
+    assert section["conversation_role_counts"] == rows["cognitive_conversation_role"]
+    assert section["reality_counts"] == rows["cognitive_reality"]
+    assert section["communication_mode_counts"] == rows["cognitive_communication_mode"]
+    # The exact supported values come from the pinned runtime schemas —
+    # every supported row renders (never an invented category).
+    assert set(section["label_sets"]) == {
+        "severity",
+        "likelihood",
+        "event_role",
+        "conversation_role",
+        "reality",
+        "communication_mode",
+    }
+    assert section["label_sets"]["severity"] == [
+        "none",
+        "low",
+        "moderate",
+        "high",
+        "uncertain",
+    ]
+    assert section["label_sets"]["event_role"] == [
+        "target",
+        "actor",
+        "participant",
+        "witness",
+        "uninvolved",
+        "unknown",
+    ]
+    # Deduplication across mapped assessment rows: the taxonomy queries
+    # read guard_simple_assessments only (one Security-mapped row per
+    # batch) — never guard_exposure_assessments.
+    for session in maker.sessions:
+        for query in session.queries:
+            if "jsonb_array_elements" in query or "jsonb_each_text" in query:
+                assert "guard_simple_assessments" in query
+                assert "guard_exposure_assessments" not in query
+                assert "cognitive_status" in query
+
+
+async def test_overview_cognitive_section_isolation() -> None:
+    class _FailingTaxonomySession(_Session):
+        async def execute(self, statement, params=None):
+            sql = str(statement)
+            if "jsonb_array_elements" in sql:
+                raise RuntimeError("taxonomy query failed")
+            return await super().execute(statement, params)
+
+    class _FailingMaker(_SessionMaker):
+        def __init__(self, rows):
+            super().__init__(rows)
+
+        async def __aenter__(self):
+            session = _FailingTaxonomySession(self.rows)
+            self.sessions.append(session)
+            return session
+
+    maker = _FailingMaker({})
+    service = GuardOverviewService(
+        session_factory=maker,  # type: ignore[arg-type]
+        clock=lambda: _NOW,
+        analysis_mode="cognitive_shadow",
+    )
+    result = await service.overview(period="24h")
+    assert result["sections"]["cognitive"] == {
+        "available": False,
+        "error": "RuntimeError",
+    }
+    # The other sections still built.
+    assert result["sections"]["incidents"]["available"] is True

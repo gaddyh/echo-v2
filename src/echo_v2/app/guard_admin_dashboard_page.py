@@ -190,6 +190,8 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 
 <section class="panel"><h2>Provider health</h2><p class="muted">Persisted connection state per provider; messages are canonical ingested rows. N/A means not measurable for that provider — never zero.</p><div id="providers"></div></section>
 
+<section class="panel" id="cognitive-runtime"><h2>Cognitive Analyzer runtime</h2><p class="muted">The active analyzer's configuration and operational health. Telemetry failures never affect analyzer decisions; requires_review is semantic uncertainty, never a failure.</p><div id="cognitive-runtime-body"></div></section>
+
 <section class="panel" id="ai-media-health"><h2>Media AI execution health</h2><p class="muted">Retrieval / decryption / enrichment / transcription classified by typed errors. Success rate denominator: media with an enrichment row; retrieval and AI processing failures remain distinct where persisted.</p><div id="media"></div></section>
 
 <section class="panel"><h2>Parent notification delivery</h2><p class="muted">Counts Guard parent notifications only (scheduled_actions with kind guard_parent_attention / guard_exposure_alert — feedback acknowledgments and other bot sends excluded). "Sent" = provider API acceptance, recorded as the action's provider message id. No device delivery receipts exist anywhere in Echo — do not read it as delivered-to-device.</p><div id="notifications"></div></section>
@@ -199,6 +201,8 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 <section class="tab-pane" id="pane-ai-quality" role="tabpanel" aria-labelledby="tab-ai-quality" hidden>
 
 <section class="panel" id="ai-analyzers"><h2>AI analyzers</h2><p class="muted">Assessments, provider invocation attempts, and skipped/empty contexts are separate measures. Analyzer decision distributions preserve each component’s native labels.</p><div id="guard"></div></section>
+
+<section class="panel" id="cognitive-quality"><h2>Cognitive Analyzer outcomes</h2><p class="muted">Policy outcomes (alert / no_alert / requires review) from the frozen deterministic policy — never recomputed by Echo. Technical failures (unresolved / partial alert / invalid draft) are reported separately. Requires-review outcomes are valid-but-unresolved semantic uncertainty, exposed for authorized investigation via the existing review and reconstruction surfaces — no automatic parent notifications.</p><div id="cognitive-quality-body"></div></section>
 
 <section class="panel" id="ai-funnel"><h2>Guard pipeline funnel</h2><p class="muted">Stages show persisted counts only. Stages with mismatched units or no cohort linkage are not converted into rates.</p><div id="ai-funnel-body"></div></section>
 
@@ -214,10 +218,12 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 <section class="tab-pane" id="pane-costs-performance" role="tabpanel" aria-labelledby="tab-costs-performance" hidden>
 <section class="panel" id="ai-center"><h2>AI Intelligence Center</h2><p class="muted">Production AI telemetry from persisted assessments, provider usage, pipeline events, and local judge records. No conversation content is loaded here.</p><div id="ai-center-kpis" class="grid"></div><div class="row"><div><h3>Daily estimated cost</h3><div id="ai-cost-trend" class="chart"></div></div><div><h3>Component cost mix</h3><div id="ai-component-mix"></div></div></div><p class="tiny" id="ai-center-notes"></p></section>
 
+<section class="panel" id="cognitive-costs"><h2>Cognitive Analyzer breakdown</h2><p class="muted">One row per actual model call (guard_cognitive_stage — priced) plus the non-billable batch markers (window, decision, end-to-end latency). Cached tokens are N/A: the cognitive provider interface reports no cache telemetry. Batch latency is never the sum of stage durations — stages run in parallel.</p><div id="cognitive-costs-body"></div></section>
+
 <section class="panel" id="ai-cost-panel"><h2>AI cost intelligence</h2><p class="muted">Estimated list-price exposure from versioned pricing.yaml, not provider invoices or discounted amounts. Unpriced usage remains unknown.</p>
 <div id="ai-overview" class="grid"></div><div id="ai-costs"></div></section>
 
-<section class="panel" id="ai-history"><h2>Recent AI execution history</h2><p class="muted">One row per persisted provider attempt. Raw prompts, outputs, user IDs, chat IDs, and provider error text are excluded. Decisions and judge verdicts are unavailable because no invocation-to-assessment link is persisted.</p><div class="toolbar"><select id="ai-history-component"><option value="">All components</option><option>guard_security</option><option>guard_exposure</option><option>wfm_analyzer</option><option>analysis_judge</option><option>media_audio</option><option>media_image</option><option>media_document</option><option>media_video</option><option>media_link</option><option>guard_incident_match</option><option>summary_rewriter</option><option>time_parser</option><option>other</option></select><select id="ai-history-provider"><option value="">All providers</option><option value="openai">OpenAI</option><option value="google">Google</option><option value="modal">Modal</option></select><select id="ai-history-model"><option value="">All models</option></select><select id="ai-history-status"><option value="">All statuses</option><option value="success">Success</option><option value="error">Error</option></select><input id="ai-history-failure" placeholder="Failure category" size="18"><button id="ai-history-refresh">Refresh history</button></div><div id="ai-history-table"></div><button id="ai-history-more" class="more" hidden>Load more</button><p class="tiny" id="ai-history-note"></p></section>
+<section class="panel" id="ai-history"><h2>Recent AI execution history</h2><p class="muted">One row per persisted provider attempt. Raw prompts, outputs, user IDs, chat IDs, and provider error text are excluded. Decisions and judge verdicts are unavailable because no invocation-to-assessment link is persisted.</p><div class="toolbar"><select id="ai-history-component"><option value="">All components</option><option>guard_security</option><option>guard_exposure</option><option>guard_newsletter</option><option>guard_universal</option><option>guard_cognitive</option><option>guard_cognitive_stage</option><option>wfm_analyzer</option><option>analysis_judge</option><option>media_audio</option><option>media_image</option><option>media_document</option><option>media_video</option><option>media_link</option><option>guard_incident_match</option><option>summary_rewriter</option><option>time_parser</option><option>other</option></select><select id="ai-history-provider"><option value="">All providers</option><option value="openai">OpenAI</option><option value="google">Google</option><option value="modal">Modal</option></select><select id="ai-history-model"><option value="">All models</option></select><select id="ai-history-status"><option value="">All statuses</option><option value="success">Success</option><option value="error">Error</option></select><input id="ai-history-failure" placeholder="Failure category" size="18"><button id="ai-history-refresh">Refresh history</button></div><div id="ai-history-table"></div><button id="ai-history-more" class="more" hidden>Load more</button><p class="tiny" id="ai-history-note"></p></section>
 </section>
 <section class="tab-pane" id="pane-errors-incidents" role="tabpanel" aria-labelledby="tab-errors-incidents" hidden>
 
@@ -384,10 +390,13 @@ function render(d){
   renderIngestion(s.ingestion||{});
   renderMedia(s.media||{});
   renderGuard(s.guard_analysis||{},d.ai_runtime_config||{},s.notifications||{});
+  renderCognitiveRuntime(d.ai_runtime_config||{},s.ai_costs||{},s.guard_analysis||{});
+  renderCognitiveQuality(s.ai_costs||{});
   renderAIFunnel(s);
   renderNotifications(s.notifications||{});
   renderManagement(s.management||{});
   renderAI(s.ai_costs||{});
+  renderCognitiveCosts(s.ai_costs||{});
   if(state.drawerUser&&!state.users.some(u=>u.user_id===state.drawerUser))closeDrawer();
 }
 function unavailable(name){return `<p class="empty">Section ${esc(name)} is currently unavailable.</p>`}
@@ -715,6 +724,72 @@ function renderManagement(m){
   <div><h3>Onboarding</h3>${table(['Attempts','QR ready','Working','Paired','Stuck >24h','Alloc→QR p50/p95','QR→WORKING p50/p95'],[`<tr><td class="num">${num(o.attempts)}</td><td class="num">${num(o.qr_ready)}</td><td class="num">${num(o.working)}</td><td class="num">${num(o.paired)}</td><td class="num">${num(o.stuck)}</td><td class="num">${secs(o.allocation_to_qr_p50_s)} / ${secs(o.allocation_to_qr_p95_s)}</td><td class="num">${secs(o.qr_to_working_p50_s)} / ${secs(o.qr_to_working_p95_s)}</td></tr>`])}
   ${table(['Failed commands (worker/action)','Count'],(m.failed_commands_by_worker||[]).map(x=>`<tr><td class="mono">${esc(x.worker_id)}/${esc(x.action)}</td><td class="num">${num(x.count)}</td></tr>`))}</div></div>
   <p class="tiny">${esc(m.notes||'')}</p>`;
+}
+function renderCognitiveRuntime(runtime,costs,guard){
+  const c=runtime.cognitive||{},cb=(costs.available!==false?costs.cognitive_breakdown:null)||{},b=cb.batches||{},sch=guard.scheduled||{};
+  if(!c.enabled){$('cognitive-runtime-body').innerHTML=`<p class="empty">Cognitive Analyzer is not active (mode ${esc(runtime.active_mode||'legacy')}).</p>`;return}
+  const models=[...new Set((cb.per_stage||[]).map(x=>x.model).filter(Boolean))];
+  const hashes=c.prompt_hashes||{};
+  $('cognitive-runtime-body').innerHTML=`<div class="grid" style="margin-bottom:10px">${[
+    ['Active mode',esc(runtime.active_mode||'cognitive')],
+    ['Configured model',esc(c.model||'N/A')],
+    ['Effective models (in window)',models.length?models.map(esc).join(', '):'N/A'],
+    ['Analyzer / prompt version',`${esc(c.analyzer_version||'N/A')} / ${esc(c.prompt_version||'N/A')}`],
+    ['Pinned package revision',esc(c.package_revision||'N/A')],
+    ['Prompt manifest sha256',esc(c.prompt_sha256||'N/A')],
+    ['Timeout / call budget / concurrency',`${esc(c.timeout_seconds??'N/A')}s / ${esc(c.max_calls_per_batch??'N/A')} / ${esc(c.max_concurrency??'N/A')}`],
+    ['Execution',c.shadow?'Shadow (non-authoritative)':'Authoritative (production)'],
+    ['Batches processed',num(b.batches)],
+    ['Failed batches (technical)',num(b.failed_batches)],
+    ['Requires review (semantic uncertainty)',num(b.requires_review_batches)],
+    ['Actual model calls',num(cb.model_calls)],
+    ['Model calls per batch',num(cb.calls_per_batch,1)],
+    ['Avg / p95 batch latency',b.batch_latency_p50_ms==null&&b.batch_latency_p95_ms==null?'<span class="na">N/A</span>':`${num(b.batch_latency_p50_ms,0)} / ${num(b.batch_latency_p95_ms,0)} ms`],
+    ['Retried batches (approx.)',num(b.retried_batches_approx)],
+    ['Pending scheduled chats',num(sch.scheduled)],
+    ['Overdue / significantly overdue',`${num(sch.overdue)} / ${num(sch.significantly_overdue)}`],
+    ['Oldest pending since',agoCell(sch.oldest_pending_since)],
+  ].map(([label,value])=>`<div class="card"><span>${esc(label)}</span><strong>${value}</strong></div>`).join('')}</div>
+  ${Object.keys(hashes).length?table(['Stage','Frozen prompt sha256'],Object.entries(hashes).map(([stage,hash])=>`<tr><td class="mono">${esc(stage)}</td><td class="mono">${esc(hash)}</td></tr>`)):''}
+  <p class="tiny">${esc(cb.notes||'')} Batches pending processing and delay come from guard_chat_state scheduling. Batch latency is the marker row's end-to-end duration — never the sum of stage durations (stages run in parallel).</p>`;
+}
+function renderCognitiveQuality(costs){
+  if(costs.available===false){$('cognitive-quality-body').innerHTML=unavailable('Cognitive Analyzer outcomes');return}
+  const cb=costs.cognitive_breakdown||{};
+  if(cb.available===false){$('cognitive-quality-body').innerHTML=unavailable('Cognitive Analyzer outcomes');return}
+  const outcomes=cb.outcomes||[];
+  const count=(status,decision)=>outcomes.filter(x=>x.status===status&&(decision===undefined||x.policy_decision===decision)).reduce((t,x)=>t+Number(x.count||0),0);
+  const ready=(d)=>count('ready',d),review=(d)=>count('requires_review',d);
+  const policy=[['Alert',ready('alert')],['No alert',ready('no_alert')],['Requires review (policy)',ready('review')+review('review')],['Requires review (status)',count('requires_review')]];
+  const technical=[['Unresolved',count('unresolved')],['Partial alert',count('partial_alert')],['Invalid draft',count('invalid_draft')]];
+  const total=outcomes.reduce((t,x)=>t+Number(x.count||0),0);
+  $('cognitive-quality-body').innerHTML=`<div class="counters">${policy.map(([l,v])=>`<div class="chip">${l}<b>${num(v)}</b></div>`).join('')}${technical.map(([l,v])=>`<div class="chip warn">${l} (technical)<b>${num(v)}</b></div>`).join('')}</div>
+  <div class="row"><div>${table(['Policy outcome','Status','Batches'],outcomes.map(x=>`<tr><td class="mono">${esc(x.policy_decision??'—')}</td><td class="mono">${esc(x.status??'—')}</td><td class="num">${num(x.count)}</td></tr>`))}</div>
+  <div>${table(['Failure code','Batches'],(cb.failure_codes||[]).map(x=>`<tr><td class="mono">${esc(x.failure_code)}</td><td class="num">${num(x.count)}</td></tr>`))}</div>
+  <div>${table(['Stage','Failed calls','Est. cost of failed calls'],(cb.stage_errors||[]).map(x=>`<tr><td class="mono">${esc(x.stage)}</td><td class="num">${num(x.errors)}</td><td class="num">${usd(x.cost_usd)}</td></tr>`))}</div></div>
+  <p class="tiny">Policy outcomes are the frozen deterministic policy's decisions (alert / no_alert / review) — semantic uncertainty is a valid outcome, never a negative and never a technical failure; technical failures (unresolved / partial_alert / invalid_draft) are reported separately. Requires-review batches (${num((cb.batches||{}).requires_review_batches)}) persist as operational-null assessments carrying the semantic-uncertainty marker with their input content hash — open the <a href="/debug/guard/operations">Guard operations browser</a> for authorized investigation and reconstruction; no automatic parent notifications are generated. Cognitive outcomes are not enrolled for the legacy judges and never enter judge accuracy or PPI estimates. ${total} batch markers in window.</p>`;
+}
+function renderCognitiveCosts(costs){
+  if(costs.available===false){$('cognitive-costs-body').innerHTML=unavailable('Cognitive Analyzer breakdown');return}
+  const cb=costs.cognitive_breakdown||{};
+  if(cb.available===false){$('cognitive-costs-body').innerHTML=unavailable('Cognitive Analyzer breakdown');return}
+  const perStage=cb.per_stage||[];
+  const byStage={};
+  perStage.forEach(x=>{const k=x.stage;byStage[k]=byStage[k]||{stage:k,calls:0,input:0,output:0,cost:null,errors:0,unknown:0};byStage[k].calls+=Number(x.calls||0);byStage[k].input+=Number(x.input_tokens||0);byStage[k].output+=Number(x.output_tokens||0);byStage[k].errors+=Number(x.errors||0);byStage[k].unknown+=Number(x.unknown_token_calls||0);if(x.cost_usd!=null)byStage[k].cost=(byStage[k].cost||0)+Number(x.cost_usd)});
+  const b=cb.batches||{};
+  $('cognitive-costs-body').innerHTML=`<div class="grid" style="margin-bottom:10px">${[
+    ['Batches',num(b.batches)],
+    ['Actual model calls',num(cb.model_calls)],
+    ['Calls per batch (avg)',num(cb.calls_per_batch,1)],
+    ['Batch latency avg / p95 (ms)',b.batch_latency_p50_ms==null&&b.batch_latency_p95_ms==null?'<span class="na">N/A</span>':`${num(b.batch_latency_p50_ms,0)} / ${num(b.batch_latency_p95_ms,0)}`],
+    ['Failed batches',num(b.failed_batches)],
+  ].map(([l,v])=>`<div class="card"><span>${esc(l)}</span><strong>${v}</strong></div>`).join('')}</div>
+  ${table(['Stage','Model','Calls','Input tokens','Cached tokens','Output tokens','Cost','Avg latency','P95 latency','Errors','Unknown-token calls'],perStage.map(x=>`<tr${x.stage==='parent_draft'?' title="Parent Message generation"':''}><td class="mono">${esc(x.stage)}</td><td class="mono">${esc(x.model||'—')}</td><td class="num">${num(x.calls)}</td><td class="num">${num(x.input_tokens)}</td><td class="num">${x.cached_tokens==null?'<span class="na">N/A</span>':num(x.cached_tokens)}</td><td class="num">${num(x.output_tokens)}</td><td class="num">${usd(x.cost_usd)}</td><td class="num">${num(x.latency_avg_ms,0)}</td><td class="num">${num(x.latency_p95_ms,0)}</td><td class="num">${num(x.errors)}</td><td class="num">${num(x.unknown_token_calls)}</td></tr>`))}
+  <div class="row"><div><h3>Cost distribution across stages</h3>${table(['Stage','Calls','Input tokens','Output tokens','Cost','Errors'],Object.values(byStage).map(x=>`<tr><td class="mono">${esc(x.stage)}</td><td class="num">${num(x.calls)}</td><td class="num">${num(x.input)}</td><td class="num">${num(x.output)}</td><td class="num">${usd(x.cost)}</td><td class="num">${num(x.errors)}</td></tr>`))}</div>
+  <div><h3>Cost distribution across models</h3>${table(['Model','Calls','Cost'],(cb.by_model||[]).map(x=>`<tr><td class="mono">${esc(x.model)}</td><td class="num">${num(x.calls)}</td><td class="num">${usd(x.cost_usd)}</td></tr>`))}</div>
+  <div><h3>Private vs group processing</h3>${table(['Channel','Calls','Cost'],(cb.by_channel||[]).map(x=>`<tr><td class="mono">${esc(x.channel||'—')}</td><td class="num">${num(x.calls)}</td><td class="num">${usd(x.cost_usd)}</td></tr>`))}</div></div>
+  <h3>Daily cost trend (stage calls)</h3>${table(['Day','Calls','Cost','Input tokens','Output tokens'],(cb.daily||[]).map(x=>`<tr><td>${new Date(x.day).toLocaleDateString()}</td><td class="num">${num(x.calls)}</td><td class="num">${usd(x.cost_usd)}</td><td class="num">${num(x.input_tokens)}</td><td class="num">${num(x.output_tokens)}</td></tr>`))}
+  <p class="tiny">${esc(cb.notes||'')}</p>`;
 }
 function renderAI(a){
   if(!a.available){$('ai-overview').innerHTML='';$('ai-costs').innerHTML=unavailable('AI costs');$('ai-center-kpis').innerHTML=unavailable('AI overview');return}

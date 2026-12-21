@@ -324,3 +324,72 @@ async def test_cache_group_passed_through_to_event() -> None:
     assert event.cache_group == "guard_security_judge:child-1:chat@c.us"
     assert event.logical_ref == "security:assessment-1"
     assert event.child_user_id == "child-1"
+
+
+async def test_non_billable_marker_records_no_cost_or_fallback_pricing() -> None:
+    """A non-billable ledger marker (the cognitive batch marker) persists
+    with cost NULL and cost_source 'unknown' — no fallback token pricing,
+    distinguishable from a provider call whose cost is genuinely unknown
+    via usage_details['ledger_role'] set by the call site."""
+    repo = AsyncMock()
+    recorder = _make_recorder(repo)
+    ctx = UsageContext(
+        operation="guard_cognitive",
+        provider="openai",
+        model="gpt-6-luna",
+        child_user_id="child-1",
+        logical_ref="guard_cognitive:child-1:chat-1",
+    )
+    payload = UsagePayload(
+        usage_type=AiUsageType.TOKENS,
+        status=AiUsageStatus.SUCCESS,
+        # No token columns on a marker row — the totals live in
+        # usage_details so column sums never double count.
+        usage_details={
+            "cognitive_status": "ready",
+            "cognitive_input_tokens": 5000,
+            "cognitive_output_tokens": 900,
+            "ledger_role": "batch_marker",
+        },
+        invocation_id=uuid4(),
+        duration_ms=4200.0,
+        billable=False,
+    )
+    await recorder.record(ctx, payload)
+    event = repo.record.call_args[0][0]
+    assert event.estimated_cost_usd is None
+    assert event.cost_source == AiCostSource.UNKNOWN
+    assert event.prompt_tokens is None
+    assert event.completion_tokens is None
+    assert event.total_tokens is None
+    assert event.usage_details["ledger_role"] == "batch_marker"
+    assert event.usage_details["cognitive_input_tokens"] == 5000
+
+
+async def test_billable_flag_defaults_true_for_provider_calls() -> None:
+    """Provider calls stay billable by default — including failed calls
+    with unknown tokens (priced via the fallback assumptions, the
+    existing 'billable failed call' semantics)."""
+    repo = AsyncMock()
+    recorder = _make_recorder(repo)
+    ctx = UsageContext(
+        operation="guard_cognitive_stage",
+        provider="openai",
+        model="gpt-6-luna",
+    )
+    payload = UsagePayload(
+        usage_type=AiUsageType.TOKENS,
+        status=AiUsageStatus.ERROR,
+        prompt_tokens=None,
+        completion_tokens=None,
+        usage_details={"stage": "severity", "ledger_role": "provider_call"},
+        error_type="ProviderError",
+        invocation_id=uuid4(),
+    )
+    assert payload.billable is True
+    await recorder.record(ctx, payload)
+    event = repo.record.call_args[0][0]
+    assert event.estimated_cost_usd is not None
+    # Estimated (fallback) — explicitly distinct from measured costs and
+    # from unknown costs (cost_source='unknown', cost NULL).
+    assert event.cost_source == AiCostSource.FALLBACK_ESTIMATE
