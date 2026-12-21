@@ -33,6 +33,7 @@ __all__ = [
     "COGNITIVE_REALITY_LABELS",
     "COGNITIVE_RUN_STATUSES",
     "COGNITIVE_SEVERITY_LABELS",
+    "COGNITIVE_SITUATION_FIRST_HARM_ID",
     "COGNITIVE_STAGE_KEYS",
     "COGNITIVE_STAGE_LABELS",
     "COGNITIVE_STAGE_SCHEMA_NAMES",
@@ -113,6 +114,14 @@ COGNITIVE_LIKELIHOOD_LABELS: tuple[str, ...] = (
     "evident",
     "uncertain",
 )
+
+#: The harm id the pinned runtime assigns to the FIRST harm of each
+#: situation (``identification.assess`` enumerates each situation's harms
+#: as ``H1..Hn``). Every harm-bearing situation therefore contributes
+#: exactly one ``H1`` assessment record, so counting ``H1`` records
+#: counts situations with observed harms. Harm ids are situation-local —
+#: two situations in one batch each contribute their own ``H1``.
+COGNITIVE_SITUATION_FIRST_HARM_ID = "H1"
 
 #: Identity stage — the monitored teen's roles (per situation; lists may
 #: carry multiple labels).

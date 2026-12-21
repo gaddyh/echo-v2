@@ -898,6 +898,21 @@ async def test_severity_and_likelihood_correlate_by_situation_and_harm() -> None
     assert diagnostics["cognitive_reality_counts"] == {"occurred": 2}
 
 
+async def test_single_message_situation_still_correlates_harm_sides() -> None:
+    """A situation whose isolated evidence window holds exactly ONE
+    message id exercises the pydantic edge where the stage schema
+    serializes the single-id Literal as ``items.const`` instead of
+    ``items.enum``. The situation key must still be derivable — otherwise
+    severity and likelihood persist as two one-sided records (the
+    production telemetry artifact behind inflated harm counts)."""
+    analyzer = make_analyzer(FakeProvider())
+    run = await analyzer.analyze_with_raw(make_cognitive_input(previous=0, latest=1))
+    diagnostics = run.batch_diagnostics or {}
+    assert diagnostics["cognitive_harm_assessments"] == [
+        {"harm_id": "H1", "severity": "high", "likelihood": "evident"},
+    ]
+
+
 async def test_failed_assessment_side_records_null_counterpart() -> None:
     """A likelihood failure leaves the harm record with a None counterpart
     — never fabricated — and the batch fails as a technical failure while

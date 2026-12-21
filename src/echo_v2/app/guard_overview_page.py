@@ -105,6 +105,10 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .oc-review{background:#fdf3e0;color:#9a6300;border-color:#f3e3bb}
 .oc-tech{background:#eef1f3;color:#5d6b76;border-color:#e2e7ee}
 .osep{flex:0 0 auto;align-self:center;color:#b6c2ca;font-size:1rem;padding:0 2px}
+.cog-level{margin:10px 0 4px}
+.cog-level h4{margin:0 0 6px;font-size:.74rem;color:#48555f;text-transform:uppercase;letter-spacing:.05em}
+.drow.unknown .dl{color:#9aa7b0;font-style:italic}
+.drow.unknown .db.muted{background:#b6c2ca}
 .heat{display:grid;grid-template-columns:86px repeat(6,minmax(56px,72px));gap:3px;align-items:stretch;margin-top:8px}
 .heat .hl{font-size:.68rem;color:#6d7b76;text-transform:uppercase;letter-spacing:.03em;display:flex;align-items:center;justify-content:center;text-align:center;padding:4px 2px}
 .heat .hcell{border-radius:6px;min-height:42px;display:flex;flex-direction:column;align-items:center;justify-content:center;font-variant-numeric:tabular-nums}
@@ -300,11 +304,18 @@ function renderCognitiveTaxonomy(section,cognitiveMode){
     const row=(counts||[]).find(x=>x.label===label||(x.severity===label)||(x.likelihood===label));
     return {label,count:row?Number(row.count||0):0};
   });
+  // The missing-assessment bucket (a side never observed) is distinct
+  // from every contract label — including the explicit 'uncertain'
+  // label, which is the analyzer's own semantic uncertainty.
+  const harmUnknown=axis=>{const rows=(axis==='severity'?section.severity_counts:section.likelihood_counts)||[];const row=rows.find(x=>(x.severity===null&&axis==='severity')||(x.likelihood===null&&axis==='likelihood'));return row?Number(row.count||0):0};
   // Compact horizontal bar chart per taxonomy axis — every supported label
   // renders (including zero counts), so the full contract stays visible.
-  const distChart=(title,rows)=>{
-    const max=Math.max(1,...rows.map(r=>r.count));
-    return `<div class="dist"><h4>${esc(title)}</h4>${rows.map(r=>`<div class="drow"><span class="dl" title="${esc(r.label)}">${esc(r.label)}</span><span class="dt"><span class="db" style="width:${r.count?Math.max(3,r.count/max*100):0}%"></span></span><span class="dv">${num(r.count)}</span></div>`).join('')}</div>`;
+  // The header carries the total observation count and its counting unit.
+  const distChart=(title,rows,sub,unknown)=>{
+    const total=rows.reduce((t,r)=>t+r.count,0)+(unknown||0);
+    const max=Math.max(1,...rows.map(r=>r.count),unknown||0);
+    const bar=(count,cls)=>`<span class="dt"><span class="db${cls||''}" style="width:${count?Math.max(3,count/max*100):0}%"></span></span>`;
+    return `<div class="dist"><h4>${esc(title)}${total||sub?` <span class="tiny" style="text-transform:none;letter-spacing:0">${sub?esc(sub)+' · ':''}${num(total)}${title.startsWith('Harm')?' harms':' occurrences'}</span>`:''}</h4>${rows.map(r=>`<div class="drow"><span class="dl" title="${esc(r.label)}">${esc(r.label)}</span>${bar(r.count)}<span class="dv">${num(r.count)}</span></div>`).join('')}${unknown?`<div class="drow unknown" title="A side of the assessment was never observed — missing data, not the 'uncertain' label"><span class="dl">unknown</span>${bar(unknown,' muted')}<span class="dv">${num(unknown)}</span></div>`:''}</div>`;
   };
   const severity=dist(section.severity_counts,sets.severity);
   const likelihood=dist(section.likelihood_counts,sets.likelihood);
@@ -312,6 +323,8 @@ function renderCognitiveTaxonomy(section,cognitiveMode){
   const conversationRole=dist(section.conversation_role_counts,sets.conversation_role);
   const reality=dist(section.reality_counts,sets.reality);
   const mode=dist(section.communication_mode_counts,sets.communication_mode);
+  const summary=section.summary||{};
+  const sb=summary.batches||{},ss=summary.situations||{},sh=summary.harms||{};
   // Severity × likelihood correlation (by harm identifier) — the frozen
   // deterministic policy combines these; this is the raw correlation, not a
   // decision. Rendered as a heatmap: color intensity tracks the count.
@@ -322,6 +335,7 @@ function renderCognitiveTaxonomy(section,cognitiveMode){
   const maxPair=Math.max(0,...sevLabels.flatMap(s=>likLabels.map(l=>pairCell(s,l))));
   const heatCell=v=>v?`background:rgba(42,120,208,${(0.08+0.78*Math.sqrt(v/maxPair)).toFixed(2)})`:'background:#f7f9fa';
   const heatRows=sevLabels.map(s=>`<div class="hl">${s===null?'unknown':esc(s)}</div>${likLabels.map(l=>{const v=pairCell(s,l);return `<div class="hcell${v?'':' zero'}" style="${heatCell(v)}" title="${esc(s===null?'unknown':s)} × ${esc(l===null?'unknown':l)}: ${num(v)}"><b>${v||'·'}</b></div>`}).join('')}`).join('');
+  const totalHarms=sh.total!=null?sh.total:pairs.reduce((t,p)=>t+Number(p.count||0),0);
   // Policy outcomes and technical failures come from the Operations
   // Center snapshot's cognitive breakdown (batch markers), shown here so
   // the discovery section answers with the analyzer's actual taxonomy.
@@ -337,8 +351,29 @@ function renderCognitiveTaxonomy(section,cognitiveMode){
   const technical=[['unresolved','Unresolved (technical)'],['partial_alert','Partial alert (technical)'],['invalid_draft','Invalid draft (technical)']].map(([status,label])=>[label,outcomeSum(outcomes.filter(x=>x.status===status))]);
   const policyTotal=alertCount+noAlertCount+reviewCount;
   const width=v=>policyTotal?Math.max(0,v/policyTotal*100):0;
+  const levelChips=(title,unit,chips,note)=>`<div class="cog-level"><h4>${esc(title)} <span class="tiny" style="font-weight:400">· ${esc(unit)}</span></h4><div class="cognitive-outcomes">${chips.map(([label,value,cls])=>`<div class="ochip ${cls||'oc-tech'}"><b>${value==null?'<span class="na">N/A</span>':num(value)}</b><span>${esc(label)}</span></div>`).join('')}</div>${note?`<p class="tiny">${esc(note)}</p>`:''}</div>`;
+  const summaryBlock=section.summary?`
+<h3 style="margin:14px 0 6px">Cognitive Analysis Summary</h3>
+<p class="tiny">Analysis batches, situations and harms are distinct counting units: each batch analyzes a message window, extracts situations, and assessed harms carry one severity and one likelihood. All metrics share the selected time range.</p>
+${levelChips('Analysis level','one per analyzed window',[
+  ['Total analysis batches',sb.total,'oc-tech'],
+  ['Successful analyses',sb.successful,'oc-noalert'],
+  ['Technical failures',sb.technical_failures,'oc-alert'],
+],sb.requires_review!=null&&sb.requires_review?`Includes ${num(sb.requires_review)} valid-but-unresolved batch(es) persisted for human review (semantic uncertainty).`:'')}
+${levelChips('Situation level','one per extracted situation',[
+  ['Total extracted situations',ss.total,'oc-tech'],
+  ['Situations with harms',ss.with_harms,'oc-alert'],
+  ['Situations without harms',ss.without_harms,'oc-noalert'],
+  ['Harm status unknown',ss.unknown,'oc-review'],
+],'Without-harms covers only persisted (completed) analyses. Unknown are situations inside technically-failed attempts — their harm status is unknown, never "no harms" (a later successful batch in the same chat may have re-analyzed the failed attempt\u2019s pending messages; the per-attempt situation total counts both).')}
+${levelChips('Harm level','one per assessed harm',[
+  ['Total detected harms',sh.total,'oc-tech'],
+  ['Complete severity + likelihood',sh.complete,'oc-noalert'],
+  ['Incomplete assessments',sh.incomplete,'oc-review'],
+],sh.incomplete!=null&&sh.incomplete?`${num(sh.missing_severity)} missing severity · ${num(sh.missing_likelihood)} missing likelihood — a side never observed is missing data (unknown), distinct from the analyzer's explicit 'uncertain' label. A split severity-only/likelihood-only pair is correlated into one harm only when its batch analyzed a single situation; otherwise one-sided records stay separate incomplete harms.`:'')}`:'';
   target.innerHTML=`<h3 style="margin:0 0 6px">Cognitive Analyzer harm taxonomy</h3>
-<p class="tiny">The active analyzer's actual category breakdown — per-harm severity and likelihood (correlated by harm identifier), per-situation identity, reality and communication-mode labels. Counts are deduplicated across the two mapped assessment rows per batch. The frozen deterministic policy combines severity and likelihood into the policy outcomes below; technical failures are reported separately from policy outcomes. ${esc(section.notes||'')}</p>
+<p class="tiny">The active analyzer's actual category breakdown — per-harm severity and likelihood (correlated by harm identifier within each batch), per-situation identity, reality and communication-mode labels. Counts are deduplicated across the two mapped assessment rows per batch. The frozen deterministic policy combines severity and likelihood into the policy outcomes below; technical failures are reported separately from policy outcomes. ${esc(section.notes||'')}</p>
+${summaryBlock}
 <h3 style="margin:14px 0 6px">Policy outcomes <span class="muted" style="font-weight:400">· frozen deterministic policy</span></h3>
 <div class="stackbar">${policyTotal?`<span style="width:${width(alertCount)}%;background:#c23b3b" title="Alert ${num(alertCount)}"></span><span style="width:${width(noAlertCount)}%;background:#3aa56d" title="No alert ${num(noAlertCount)}"></span><span style="width:${width(reviewCount)}%;background:#e0a13c" title="Requires review ${num(reviewCount)}"></span>`:''}</div>
 <div class="cognitive-outcomes">
@@ -349,10 +384,11 @@ function renderCognitiveTaxonomy(section,cognitiveMode){
 ${technical.map(([label,count])=>`<div class="ochip oc-tech"><b>${num(count)}</b><span>${esc(label)}</span></div>`).join('')}
 </div>
 <p class="tiny">Policy outcomes (alert / no alert / requires review) are the frozen deterministic policy's decisions per batch; requires review is semantic uncertainty, never a negative and never a technical failure. Unresolved / partial alert / invalid draft are technical failures. Batches: ${num((cb.batches||{}).batches)} · failed: ${num((cb.batches||{}).failed_batches)} · requires review: ${num((cb.batches||{}).requires_review_batches)}.</p>
-<h3 style="margin:14px 0 6px">Severity × likelihood <span class="muted" style="font-weight:400">· per harm, correlated by harm identifier</span></h3>
+<h3 style="margin:14px 0 6px">Severity × likelihood <span class="muted" style="font-weight:400">· per harm, correlated by harm identifier · ${num(totalHarms)} harms</span></h3>
 <div class="heat"><div class="hl"></div>${likLabels.map(l=>`<div class="hl">${l===null?'unknown':esc(l)}</div>`).join('')}${heatRows}</div>
 <h3 style="margin:14px 0 6px">Situation understanding</h3>
-<div class="dists">${distChart('Harm severity',severity)}${distChart('Harm likelihood',likelihood)}${distChart('Identity — event role',eventRole)}${distChart('Identity — conversation role',conversationRole)}${distChart('Reality',reality)}${distChart('Communication mode',mode)}</div>`;
+<div class="dists">${distChart('Harm severity',severity,'per harm',harmUnknown('severity'))}${distChart('Harm likelihood',likelihood,'per harm',harmUnknown('likelihood'))}${distChart('Identity — event role',eventRole,'per situation')}${distChart('Identity — conversation role',conversationRole,'per situation')}${distChart('Reality',reality,'per situation')}${distChart('Communication mode',mode,'per situation')}</div>
+<p class="tiny" style="margin-top:8px">Harm-level charts count one bar per assessed harm; 'unknown' is a missing assessment side, never the analyzer's 'uncertain' label, and a split severity/likelihood pair is correlated into one harm only when its batch analyzed a single situation. Situation-level charts count label occurrences — a situation may carry several labels on one axis.</p>`;
 }
 function renderDetail(overview){
   const incidents=overview.sections?.incidents||{},assessments=overview.sections?.assessments||{};

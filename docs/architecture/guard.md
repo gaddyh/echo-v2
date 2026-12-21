@@ -507,17 +507,31 @@ explicit approval.
   propagation. Per-batch taxonomy dimensions — severity and likelihood
   correlated by situation and harm identity (harm ids are
   situation-local and the situation derives from the stage schema's
-  evidence-window enum, so repeated ids across situations never
-  cross-pair; a failed assessment side records NULL, never a fabricated
-  value), per-situation identity/reality/communication-mode label
-  counts — flow into both mapped assessments' diagnostics
-  (``cognitive_*`` keys) and the batch marker's ``usage_details``; the
-  frozen deterministic policy is never recomputed by Echo. The
+  evidence-window enum, including the single-message-situation form
+  where pydantic serializes the one-id Literal as ``const`` rather than
+  ``enum``, so repeated ids across situations never cross-pair; a
+  failed assessment side records NULL, never a fabricated value),
+  per-situation identity/reality/communication-mode label counts —
+  flow into both mapped assessments' diagnostics (``cognitive_*``
+  keys) and the batch marker's ``usage_details``; the frozen
+  deterministic policy is never recomputed by Echo. The Guard Overview
+  correlates already-persisted harm records by harm identifier within
+  each batch — a split severity-only/likelihood-only pair merges into
+  one harm only when the batch analyzed a single situation (where the
+  harm id is provably unique, reconciling the historical pre-fix rows
+  where single-message situations persisted each assessment side as
+  its own one-sided record); in a multi-situation batch the same id
+  may belong to different situations, so one-sided records stay
+  separate incomplete harms, and a genuinely-missing side stays
+  unknown — distinct from the analyzer's explicit ``uncertain``
+  label. Situations inside technically-failed attempts report their
+  harm status as unknown, never "without harms". The
   ``guard.analysis.completed`` event carries ``analyzer=cognitive``
   plus ``cognitive_*`` metadata. Ops Center renders the cognitive
   runtime panel, the per-stage cost/latency/failure breakdown,
   policy-outcome distributions (technical failures separate from
-  semantic uncertainty) and the Guard Overview's harm taxonomy
+  semantic uncertainty) and the Guard Overview's reconciled
+  analysis/situation/harm summary plus harm taxonomy
   (deduplicated across the two mapped assessment rows per batch; label
   values derive from the pinned runtime schemas via
   ``guard_cognitive_taxonomy.py``, contract-tested). Known telemetry
