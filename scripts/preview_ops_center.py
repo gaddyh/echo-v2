@@ -492,7 +492,7 @@ async def seed_cognitive(session_factory) -> None:
             "primary",
             "chat-a@c.us",
             "private",
-            2,
+            1,
             "ready",
             "alert",
             [
