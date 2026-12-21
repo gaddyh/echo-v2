@@ -167,12 +167,16 @@ credentials.
     its local WAHA. `timestamp` is epoch seconds; it orders events (the
     fence ignores older ones; byte-identical QR images are not re-sent).
 - Status mapping: STARTING→connecting, SCAN_QR_CODE→pairing_required,
-  WORKING→connected (+onboarding confirm), STOPPED/FAILED→pairing_required
-  (+disconnect notify); unknown statuses are logged and ignored (never
-  regress an established connection). Retry-safe side effects:
-  `waha_sessions.pending_effect` keeps a transition's effect queued until
-  it completes — a failed confirmation/QR delivery is retried on the next
-  event while the state stays committed.
+  WORKING→connected (+onboarding confirm); without classification
+  STOPPED/FAILED→pairing_required (+disconnect notify); unknown statuses
+  are logged and ignored (never regress an established connection). With
+  classification enabled (see "WAHA session failure classification"), a
+  classified FAILED maps by category (blocked / suspended / degraded /
+  pairing_required) and STOPPED maps to degraded — never
+  pairing_required, never a parent notification. Retry-safe side
+  effects: `waha_sessions.pending_effect` keeps a transition's effect
+  queued until it completes — a failed confirmation/QR delivery is
+  retried on the next event while the state stays committed.
 
 ## WAHA session failure classification
 
@@ -215,21 +219,39 @@ FAILED-without-reason QR-timeout case verified live 2026-12-21):
 Persistence (`waha_session_failures`, migration 0085): one record per
 failure with the original diagnostics (event name, reason code, ban
 expiry, sanitized message), the canonical category, the observing
-worker, and `recovered_at` — NULL while active, stamped by the next
-WORKING (successful pairing clears the active failure; a newer failure
-supersedes an open one). Records are idempotent on the agent's event
-identity; an unknown-cause FAILED never overwrites or closes a
-categorized open failure (reconciliation redeliveries cannot hide the
-original). The classification mapping is centralized in
-`echo_v2.domain.waha.classify_waha_failure` — the worker agent only
-preserves diagnostics, never classifies.
+worker, the frozen `notify_disconnected` decision, and
+`recovered_at`/`resolution` — NULL while active; a WORKING transition
+stamps `resolution='recovered'` (only WORKING establishes actual
+recovery — successful pairing / reconnect); a newer failure stamps
+`resolution='superseded'` on the open record (the downtime continued
+under the new record, never counted as a recovery). Records are
+idempotent on the agent's event identity; a FAILED without diagnostics
+adopts the open record's frozen classification, mapped status and
+notification decision — a reconciliation redelivery can never override
+either, and it carries the stored pending effect forward (an already
+executed notification is never re-queued; an unfinished one keeps its
+original fence). An unknown-cause FAILED never overwrites or closes a
+categorized open failure. The classification mapping is centralized in
+`echo_v2.domain.waha.classify_waha_failure` /
+`status_for_waha_failure` — the worker agent only preserves
+diagnostics, never classifies.
 
-Parent-notification policy (`parse_agent_failure`): REPAIR_REQUIRED
-notifies; UPGRADE_REQUIRED and OTHER_FAILURE never do; an unknown-cause
-FAILED notifies only during onboarding (session never connected — the
-parent's own QR scan is what resolves it), never on an established
-session. When the flag is off, every STOPPED/FAILED notifies exactly as
-before.
+Connection-status mapping and parent-notification policy: REPAIR_REQUIRED
+maps to pairing_required and notifies (the existing parent reconnection
+workflow; duplicates prevented by the pending-effect queue);
+UPGRADE_REQUIRED maps to `blocked` (the user cannot act — the
+deployment must be upgraded); TemporaryBan maps to `suspended`; every
+other OTHER_FAILURE maps to `degraded`; an unknown-cause FAILED maps
+to pairing_required only during onboarding (`waha_sessions.
+last_working_at` IS NULL — durable connection history, never the
+current status: WORKING → STARTING → FAILED on an established session
+maps to degraded and does not notify) and to degraded otherwise. STOPPED
+(administrative stop) maps to degraded and never notifies. All of these
+reuse the existing lifecycle vocabulary — every downstream consumer
+(Ops health rules, provider counts, dashboard pills, the QR flows)
+already handles blocked/suspended/degraded as disconnected-without-
+re-pairing. When the flag is off, every STOPPED/FAILED maps to
+pairing_required and notifies exactly as before.
 - QR handling: the agent fetches and forwards QR images; Echo never fetches
   from WAHA. Delayed/stale QRs are discarded (status + event-generation
   re-checks after arrival) — never overwrite a newer QR or resurrect

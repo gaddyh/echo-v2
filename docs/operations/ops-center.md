@@ -128,8 +128,12 @@ surfaces. For AI-cost metric semantics, see
   per canonical category (repair_required → parent must re-pair;
   upgrade_required → upgrade the deployment; other_failure →
   investigate). Recovered failures inside the reporting window show the
-  full downtime duration (`recovered_at` − `occurred_at`) — active
-  failures and recovered historical interruptions are visually distinct.
+  full downtime duration (`recovered_at` − `occurred_at`) and are
+  strictly `resolution='recovered'` — a WORKING observation, the only
+  thing that establishes actual recovery. Superseded records (a newer
+  failure continued the downtime under a new record) are listed
+  separately and never counted as recoveries. Active failures and
+  recovered historical interruptions are visually distinct.
   SELF_RECOVERABLE interruptions never appear here (whatsmeow
   auto-reconnects through EOF / resets / stream 503 without a FAILED
   status); they surface in the same panel's **connecting sessions**

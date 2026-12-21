@@ -40,6 +40,7 @@ __all__ = [
     "WahaCommandAction",
     "WahaCommandStatus",
     "WahaFailureCategory",
+    "WahaFailureResolution",
     "WahaInboxMessage",
     "WahaLifecycleEffect",
     "WahaMediaPayload",
@@ -56,6 +57,7 @@ __all__ = [
     "hash_worker_token_secret",
     "map_waha_session_status",
     "parse_worker_token",
+    "status_for_waha_failure",
 ]
 
 
@@ -278,6 +280,19 @@ class WahaFailureCategory:
     OTHER_FAILURE = "other_failure"
 
 
+class WahaFailureResolution:
+    """How an open failure record stopped being active.
+
+    ``RECOVERED`` — a WORKING transition was observed after the failure
+    (successful pairing / reconnect): the only thing that establishes
+    actual session recovery. ``SUPERSEDED`` — a newer failure replaced
+    the open record; the downtime continued under the new record.
+    """
+
+    RECOVERED = "recovered"
+    SUPERSEDED = "superseded"
+
+
 def classify_waha_failure(event_type: str | None) -> str:
     """Map a whatsmeow failure event name to a canonical category.
 
@@ -303,6 +318,33 @@ def classify_waha_failure(event_type: str | None) -> str:
     return WahaFailureCategory.OTHER_FAILURE
 
 
+def status_for_waha_failure(
+    failure: WahaSessionFailure | None, *, ever_connected: bool
+) -> str:
+    """The canonical connection status for a classified FAILED session.
+
+    Reuses the existing lifecycle vocabulary — no new statuses: only
+    REPAIR_REQUIRED (and unknown-cause failures during onboarding, where
+    the parent's own QR scan is what resolves them) map to
+    ``pairing_required``. UPGRADE_REQUIRED maps to ``blocked`` (the user
+    cannot act; the deployment must be upgraded), TemporaryBan to
+    ``suspended`` (a temporary restriction that lifts without
+    re-pairing), every other OTHER_FAILURE to ``degraded``. An
+    unknown-cause failure on an established session (durable connection
+    history says it has connected before) is ``degraded`` — never assumed
+    to need re-pairing on that evidence alone.
+    """
+    if failure is None or failure.event_type == "":
+        return "pairing_required" if not ever_connected else "degraded"
+    if failure.category == WahaFailureCategory.REPAIR_REQUIRED:
+        return "pairing_required"
+    if failure.category == WahaFailureCategory.UPGRADE_REQUIRED:
+        return "blocked"
+    if failure.event_type == "TemporaryBan":
+        return "suspended"
+    return "degraded"
+
+
 @dataclass(frozen=True)
 class WahaSessionFailure:
     """One classified session-failure observation from an agent event.
@@ -314,9 +356,8 @@ class WahaSessionFailure:
     failures (and unknown-cause failures during onboarding, where the
     parent's own action — scanning the QR — is what resolves them)
     notify; UPGRADE_REQUIRED and OTHER_FAILURE never ask the parent to
-    re-pair. ``recovered_at`` is repository bookkeeping (NULL while the
-    failure is active; set when WORKING is observed — successful
-    pairing clears the active failure).
+    re-pair. The decision is persisted with the record so later
+    reconciliations without diagnostics can never override it.
     """
 
     event_type: str
@@ -358,6 +399,7 @@ class WahaSessionAssignment:
     account_phone: str | None = None
     account_identity_at: datetime | None = None
     chat_metadata_synced_at: datetime | None = None
+    last_working_at: datetime | None = None
 
 
 @dataclass(frozen=True)

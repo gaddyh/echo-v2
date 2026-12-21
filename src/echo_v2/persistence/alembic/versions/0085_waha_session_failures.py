@@ -1,4 +1,4 @@
-"""WAHA session failure classification: failure record table.
+"""WAHA session failure classification: failure record table + history.
 
 Revision ID: 0085_waha_session_failures
 Revises: 0084_waha_chat_metadata
@@ -10,8 +10,19 @@ expiry, server message) plus the canonical failure category Echo
 classified it into (SELF_RECOVERABLE / UPGRADE_REQUIRED /
 REPAIR_REQUIRED / OTHER_FAILURE). ``recovered_at`` is NULL while the
 failure is active and is stamped when WORKING is observed — successful
-pairing is what clears the active failure; a newer failure supersedes
-an open one.
+pairing is what clears the active failure. ``resolution`` distinguishes
+actual recoveries (``recovered`` — a WORKING was observed) from
+superseded records (``superseded`` — a newer failure replaced an open
+one); only WORKING establishes recovery. ``notify_disconnected`` freezes
+the parent-notification policy decided when the event was classified, so
+later reconciliations without diagnostics can never override it.
+
+``waha_sessions.last_working_at`` is durable connection history: the
+timestamp of the last applied WORKING transition, never cleared by later
+non-WORKING states. It replaces any "current status == connected" test
+for whether a session has ever connected — an established session going
+WORKING → STARTING → FAILED is still established. Backfilled for
+currently-connected sessions from ``last_status_at``.
 
 SELF_RECOVERABLE interruptions (EOF, connection reset, stream 503,
 keepalive timeouts) never produce a FAILED status — whatsmeow
@@ -52,10 +63,16 @@ def upgrade() -> None:
         sa.Column("reason", sa.Text(), nullable=True),
         sa.Column("category", sa.Text(), nullable=False),
         sa.Column(
+            "notify_disconnected",
+            sa.Boolean(),
+            nullable=False,
+        ),
+        sa.Column(
             "recovered_at",
             sa.DateTime(timezone=True),
             nullable=True,
         ),
+        sa.Column("resolution", sa.Text(), nullable=True),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -81,6 +98,10 @@ def upgrade() -> None:
             ")",
             name="ck_waha_session_failures_category",
         ),
+        sa.CheckConstraint(
+            "resolution IN ('recovered', 'superseded')",
+            name="ck_waha_session_failures_resolution",
+        ),
     )
     op.create_index(
         "ix_waha_session_failures_category",
@@ -92,9 +113,24 @@ def upgrade() -> None:
         "waha_session_failures",
         ["worker_id"],
     )
+    op.add_column(
+        "waha_sessions",
+        sa.Column(
+            "last_working_at",
+            sa.DateTime(timezone=True),
+            nullable=True,
+        ),
+    )
+    # Durable connection history for currently-connected sessions; rows
+    # in any other state start unknown (never-verified connected).
+    op.execute(
+        "UPDATE waha_sessions SET last_working_at = last_status_at"
+        " WHERE status = 'connected' AND last_status_at IS NOT NULL"
+    )
 
 
 def downgrade() -> None:
+    op.drop_column("waha_sessions", "last_working_at")
     op.drop_index("ix_waha_session_failures_worker", table_name="waha_session_failures")
     op.drop_index(
         "ix_waha_session_failures_category", table_name="waha_session_failures"

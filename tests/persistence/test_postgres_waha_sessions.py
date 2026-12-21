@@ -861,8 +861,9 @@ async def _failure_rows(
             await conn.execute(
                 text(
                     "SELECT session_name, worker_id, event_type, error_code,"
-                    " expire_seconds, reason, category, occurred_at,"
-                    " recovered_at FROM waha_session_failures WHERE"
+                    " expire_seconds, reason, category,"
+                    " notify_disconnected, occurred_at, recovered_at,"
+                    " resolution FROM waha_session_failures WHERE"
                     " session_name = :name ORDER BY occurred_at"
                 ),
                 {"name": session_name},
@@ -871,15 +872,17 @@ async def _failure_rows(
         return [dict(row) for row in rows]
 
 
-async def test_apply_lifecycle_failure_gates_effect_and_persists_record(
+async def test_failure_status_mapping_effect_gating_and_records(
     sessions: PostgresWahaSessionRepository,
     workers: PostgresWahaWorkerRegistry,
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """A classified failure rides the lifecycle transaction: the record
-    keeps the original diagnostics and the notify flag gates the FAILED
-    transition's parent-notification effect."""
-    _, session_name = await _allocated_working_session(
+    keeps the original diagnostics plus the frozen notification policy,
+    and the canonical connection status comes from the category — only
+    REPAIR_REQUIRED pairs/notify, UPGRADE_REQUIRED blocks, TemporaryBan
+    suspends, everything else degrades."""
+    _user_id, session_name = await _allocated_working_session(
         sessions, workers, session_factory, "+972503333341"
     )
     t1 = datetime(2026, 11, 27, 22, 0, tzinfo=timezone.utc)
@@ -889,6 +892,18 @@ async def test_apply_lifecycle_failure_gates_effect_and_persists_record(
         mapped_status="connected",
         event_at=t1,
     )
+    async with session_factory() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO whatsapp_connections"
+                " (user_id, provider, provider_connection_id, credentials,"
+                "  webhook_token_hash, connection_status)"
+                " VALUES (:u, 'waha', :s, 'x'::bytea, 'y'::bytea,"
+                " 'provisioning')"
+            ),
+            {"u": uuid.UUID(_user_id), "s": session_name},
+        )
+        await conn.commit()
     # ClientOutdated: UPGRADE_REQUIRED — never asks the parent to re-pair
     outcome = await sessions.apply_lifecycle(
         session_name,
@@ -901,14 +916,31 @@ async def test_apply_lifecycle_failure_gates_effect_and_persists_record(
             worker_id="waha-1",
             notify_disconnected=False,
         ),
+        classification_enabled=True,
     )
     assert outcome is not None
+    assert outcome.status == "blocked"
     assert outcome.pending_effect is None
     rows = await _failure_rows(session_factory, session_name)
     assert len(rows) == 1
     assert rows[0]["event_type"] == "ClientOutdated"
     assert rows[0]["category"] == "upgrade_required"
+    assert rows[0]["notify_disconnected"] is False
     assert rows[0]["recovered_at"] is None
+    assert rows[0]["resolution"] is None
+    # the connection row mirrors the classified status
+    async with session_factory() as conn:
+        mirrored = (
+            await conn.execute(
+                text(
+                    "SELECT connection_status FROM whatsapp_connections"
+                    " WHERE provider = 'waha' AND provider_connection_id ="
+                    " :name"
+                ),
+                {"name": session_name},
+            )
+        ).scalar()
+    assert mirrored == "blocked"
     # LoggedOut: REPAIR_REQUIRED — the existing parent workflow runs
     outcome = await sessions.apply_lifecycle(
         session_name,
@@ -922,17 +954,58 @@ async def test_apply_lifecycle_failure_gates_effect_and_persists_record(
             error_code=401,
             notify_disconnected=True,
         ),
+        classification_enabled=True,
     )
     assert outcome is not None
+    assert outcome.status == "pairing_required"
     assert outcome.pending_effect == WahaLifecycleEffect.NOTIFY_DISCONNECTED
     rows = await _failure_rows(session_factory, session_name)
     assert len(rows) == 2
     assert rows[0]["recovered_at"] == t1 + timedelta(minutes=10)
+    assert rows[0]["resolution"] == "superseded"
     assert rows[1]["event_type"] == "LoggedOut"
     assert rows[1]["error_code"] == 401
+    assert rows[1]["notify_disconnected"] is True
 
 
-async def test_apply_lifecycle_working_closes_open_failures(
+async def test_stop_maps_to_degraded_without_notify(
+    sessions: PostgresWahaSessionRepository,
+    workers: PostgresWahaWorkerRegistry,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    _, session_name = await _allocated_working_session(
+        sessions, workers, session_factory, "+972503333345"
+    )
+    t1 = datetime(2026, 11, 27, 22, 0, tzinfo=timezone.utc)
+    await sessions.apply_lifecycle(
+        session_name,
+        raw_status="WORKING",
+        mapped_status="connected",
+        event_at=t1,
+    )
+    outcome = await sessions.apply_lifecycle(
+        session_name,
+        raw_status="STOPPED",
+        mapped_status="pairing_required",
+        event_at=t1 + timedelta(minutes=5),
+        classification_enabled=True,
+    )
+    assert outcome is not None
+    assert outcome.status == "degraded"
+    assert outcome.pending_effect is None
+    # classification off: today's behavior exactly
+    outcome = await sessions.apply_lifecycle(
+        session_name,
+        raw_status="STOPPED",
+        mapped_status="pairing_required",
+        event_at=t1 + timedelta(minutes=10),
+    )
+    assert outcome is not None
+    assert outcome.status == "pairing_required"
+    assert outcome.pending_effect == WahaLifecycleEffect.NOTIFY_DISCONNECTED
+
+
+async def test_working_stamps_last_working_at_and_recovers_failures(
     sessions: PostgresWahaSessionRepository,
     workers: PostgresWahaWorkerRegistry,
     session_factory: async_sessionmaker[AsyncSession],
@@ -941,6 +1014,12 @@ async def test_apply_lifecycle_working_closes_open_failures(
         sessions, workers, session_factory, "+972503333342"
     )
     t1 = datetime(2026, 11, 27, 22, 0, tzinfo=timezone.utc)
+    await sessions.apply_lifecycle(
+        session_name,
+        raw_status="WORKING",
+        mapped_status="connected",
+        event_at=t1,
+    )
     await sessions.apply_lifecycle(
         session_name,
         raw_status="FAILED",
@@ -952,6 +1031,7 @@ async def test_apply_lifecycle_working_closes_open_failures(
             worker_id="waha-1",
             notify_disconnected=True,
         ),
+        classification_enabled=True,
     )
     await sessions.apply_lifecycle(
         session_name,
@@ -969,57 +1049,128 @@ async def test_apply_lifecycle_working_closes_open_failures(
     )
     rows = await _failure_rows(session_factory, session_name)
     assert rows[0]["recovered_at"] == t1 + timedelta(minutes=5)
+    assert rows[0]["resolution"] == "recovered"
+    # durable connection history survives later non-WORKING states
+    assignment = await sessions.get(session_name)
+    assert assignment is not None
+    assert assignment.last_working_at == t1 + timedelta(minutes=5)
 
 
-async def test_apply_lifecycle_unknown_failure_never_overwrites(
+async def test_reconciliation_without_diagnostics_adopts_open_record(
     sessions: PostgresWahaSessionRepository,
     workers: PostgresWahaWorkerRegistry,
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """A FAILED without diagnostics (QR timeout, reconciliation redelivery,
-    pre-0.7 agents) records an OTHER_FAILURE only when nothing is open —
-    it can never hide the original categorized failure."""
+    """A FAILED redelivered without diagnostics adopts the open record's
+    classification, status and notification policy — and carries the
+    stored pending effect forward (no duplicate notify, no lost one)."""
     _, session_name = await _allocated_working_session(
         sessions, workers, session_factory, "+972503333343"
     )
     t1 = datetime(2026, 11, 27, 22, 0, tzinfo=timezone.utc)
     await sessions.apply_lifecycle(
         session_name,
-        raw_status="FAILED",
-        mapped_status="pairing_required",
+        raw_status="WORKING",
+        mapped_status="connected",
         event_at=t1,
-        failure=WahaSessionFailure(
-            event_type="LoggedOut",
-            category=WahaFailureCategory.REPAIR_REQUIRED,
-            worker_id="waha-1",
-            notify_disconnected=True,
-        ),
     )
-    await sessions.apply_lifecycle(
+    first = await sessions.apply_lifecycle(
         session_name,
         raw_status="FAILED",
         mapped_status="pairing_required",
         event_at=t1 + timedelta(minutes=1),
         failure=WahaSessionFailure(
-            event_type="",
-            category=WahaFailureCategory.OTHER_FAILURE,
+            event_type="ClientOutdated",
+            category=WahaFailureCategory.UPGRADE_REQUIRED,
             worker_id="waha-1",
             notify_disconnected=False,
         ),
+        classification_enabled=True,
     )
+    assert first is not None and first.status == "blocked"
+    # simulate the notification effect having been cleared already
+    await sessions.clear_pending_effect(
+        session_name,
+        effect=first.pending_effect or "",
+        effect_at=t1 + timedelta(minutes=1),
+    )
+    # agent restart: FAILED re-reported, newer timestamp, no diagnostics
+    outcome = await sessions.apply_lifecycle(
+        session_name,
+        raw_status="FAILED",
+        mapped_status="pairing_required",
+        event_at=t1 + timedelta(minutes=10),
+        classification_enabled=True,
+    )
+    assert outcome is not None
+    assert outcome.status == "blocked"
+    assert outcome.pending_effect is None
     rows = await _failure_rows(session_factory, session_name)
-    assert len(rows) == 1
-    assert rows[0]["event_type"] == "LoggedOut"
+    assert len(rows) == 1, "no second record from reconciliation"
+    assert rows[0]["event_type"] == "ClientOutdated"
     assert rows[0]["recovered_at"] is None
+    assert rows[0]["resolution"] is None
 
 
-async def test_apply_lifecycle_failure_duplicate_is_idempotent(
+async def test_unknown_failed_uses_last_working_at_not_current_status(
     sessions: PostgresWahaSessionRepository,
     workers: PostgresWahaWorkerRegistry,
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """The same event redelivered (same timestamp + event identity)
-    writes exactly one record."""
+    """WORKING → STARTING → FAILED without diagnostics: established (durable
+    history) → degraded, no notify; onboarding (never connected) →
+    pairing_required + notify."""
+    _, session_name = await _allocated_working_session(
+        sessions, workers, session_factory, "+972503333346"
+    )
+    t1 = datetime(2026, 11, 27, 22, 0, tzinfo=timezone.utc)
+    await sessions.apply_lifecycle(
+        session_name, raw_status="WORKING", mapped_status="connected", event_at=t1
+    )
+    await sessions.apply_lifecycle(
+        session_name,
+        raw_status="STARTING",
+        mapped_status="connecting",
+        event_at=t1 + timedelta(minutes=1),
+    )
+    outcome = await sessions.apply_lifecycle(
+        session_name,
+        raw_status="FAILED",
+        mapped_status="pairing_required",
+        event_at=t1 + timedelta(minutes=2),
+        classification_enabled=True,
+    )
+    assert outcome is not None
+    assert outcome.status == "degraded"
+    assert outcome.pending_effect is None
+    rows = await _failure_rows(session_factory, session_name)
+    assert len(rows) == 1
+    assert rows[0]["event_type"] == ""
+    assert rows[0]["notify_disconnected"] is False
+
+    # onboarding: never connected
+    _, fresh = await _allocated_working_session(
+        sessions, workers, session_factory, "+972503333347"
+    )
+    outcome = await sessions.apply_lifecycle(
+        fresh,
+        raw_status="FAILED",
+        mapped_status="pairing_required",
+        event_at=t1,
+        classification_enabled=True,
+    )
+    assert outcome is not None
+    assert outcome.status == "pairing_required"
+    assert outcome.pending_effect == WahaLifecycleEffect.NOTIFY_DISCONNECTED
+
+
+async def test_failure_duplicate_is_idempotent_and_out_of_order_fenced(
+    sessions: PostgresWahaSessionRepository,
+    workers: PostgresWahaWorkerRegistry,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The same event redelivered writes exactly one record; a stale
+    FAILED carrying different diagnostics is fenced out entirely."""
     _, session_name = await _allocated_working_session(
         sessions, workers, session_factory, "+972503333344"
     )
@@ -1038,6 +1189,7 @@ async def test_apply_lifecycle_failure_duplicate_is_idempotent(
         mapped_status="pairing_required",
         event_at=t1,
         failure=failure,
+        classification_enabled=True,
     )
     await sessions.apply_lifecycle(
         session_name,
@@ -1045,10 +1197,29 @@ async def test_apply_lifecycle_failure_duplicate_is_idempotent(
         mapped_status="pairing_required",
         event_at=t1,
         failure=failure,
+        classification_enabled=True,
     )
     rows = await _failure_rows(session_factory, session_name)
     assert len(rows) == 1
     assert rows[0]["expire_seconds"] == 3600
+    # a late, older FAILED with different diagnostics changes nothing
+    await sessions.apply_lifecycle(
+        session_name,
+        raw_status="FAILED",
+        mapped_status="pairing_required",
+        event_at=t1 - timedelta(minutes=5),
+        failure=WahaSessionFailure(
+            event_type="LoggedOut",
+            category=WahaFailureCategory.REPAIR_REQUIRED,
+            worker_id="waha-1",
+            notify_disconnected=True,
+        ),
+        classification_enabled=True,
+    )
+    rows = await _failure_rows(session_factory, session_name)
+    assert len(rows) == 1
+    assert rows[0]["event_type"] == "TemporaryBan"
+    assert rows[0]["recovered_at"] is None
 
 
 # --- chat metadata sync (migration 0084) ----------------------------------------

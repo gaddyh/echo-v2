@@ -257,7 +257,7 @@ class OpsErrorView:
             """
             SELECT session_name, worker_id, event_type, error_code,
                    expire_seconds, reason, category, occurred_at,
-                   recovered_at
+                   recovered_at, resolution
               FROM waha_session_failures
              WHERE occurred_at >= :since OR recovered_at IS NULL
              ORDER BY occurred_at DESC
@@ -284,9 +284,13 @@ class OpsErrorView:
                     "worker_id": row["worker_id"],
                     "category": f"failure_{row['category']}",
                     "description": detail[:_MAX_DESCRIPTION],
-                    "state": ("recovered" if row["recovered_at"] else "active"),
+                    "state": (
+                        row["resolution"]
+                        if row["recovered_at"] is not None
+                        else "active"
+                    ),
                     "attempt_count": None,
-                    "recovered": row["recovered_at"] is not None,
+                    "recovered": row["resolution"] == "recovered",
                 }
             )
         return out

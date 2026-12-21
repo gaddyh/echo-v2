@@ -523,16 +523,18 @@ function renderWaha(w){
   renderWahaConnecting(w.connecting_sessions||{});
 }
 function renderWahaFailures(f){
-  const active=f.active||[],recovered=f.recovered||[],by=f.active_by_category||{};
-  $('waha-failures-summary').innerHTML=[['Repair required',by.repair_required||0,'bad'],['Upgrade required',by.upgrade_required||0,'warn'],['Other failure',by.other_failure||0,'warn'],['Recovered (window)',recovered.length,'good']]
-    .map(([l,v,c])=>`<div class="card ${v>0&&c==='bad'?'bad':v>0&&c==='warn'?'warn':'good'}"><span>${esc(l)}</span><strong>${num(v)}</strong></div>`).join('');
-  if(!active.length&&!recovered.length){$('waha-failures').innerHTML='<p class="empty">No session failure records.</p>';return}
+  const active=f.active||[],recovered=f.recovered||[],superseded=f.superseded||[],by=f.active_by_category||{};
+  $('waha-failures-summary').innerHTML=[['Repair required',by.repair_required||0,'bad'],['Upgrade required',by.upgrade_required||0,'warn'],['Other failure',by.other_failure||0,'warn'],['Recovered (window)',recovered.length,'good'],['Superseded (window)',superseded.length,'']]
+    .map(([l,v,c])=>`<div class="card ${v>0&&c==='bad'?'bad':v>0&&c==='warn'?'warn':c==='good'?'good':''}"><span>${esc(l)}</span><strong>${num(v)}</strong></div>`).join('');
+  if(!active.length&&!recovered.length&&!superseded.length){$('waha-failures').innerHTML='<p class="empty">No session failure records.</p>';return}
   const catPill=x=>pill(x,x?x.replace(/_/g,' '):'unknown');
   const activeRows=active.map(x=>`<tr><td class="mono">${esc(x.session)}</td><td class="mono tiny">${esc(x.worker_id)}</td><td>${catPill(x.category)}</td><td class="mono">${cell(x.event)}</td><td class="num">${num(x.error_code)}</td><td class="tiny">${cell(x.reason)}</td><td class="num">${secs(x.age_seconds)}</td><td class="tiny">${esc(x.required_action||'')}</td></tr>`);
   const recoveredRows=recovered.map(x=>`<tr><td class="mono">${esc(x.session)}</td><td class="mono tiny">${esc(x.worker_id)}</td><td>${catPill(x.category)}</td><td class="mono">${cell(x.event)}</td><td>${agoCell(x.occurred_at)}</td><td>${agoCell(x.recovered_at)}</td><td class="num">${secs(x.downtime_seconds)}</td></tr>`);
+  const supersededRows=superseded.map(x=>`<tr><td class="mono">${esc(x.session)}</td><td class="mono tiny">${esc(x.worker_id)}</td><td>${catPill(x.category)}</td><td class="mono">${cell(x.event)}</td><td>${agoCell(x.occurred_at)}</td><td>${agoCell(x.superseded_at)}</td></tr>`);
   $('waha-failures').innerHTML=
     (active.length?`<h4 class="tiny">Active failures</h4>`+table(['Session','Worker','Category','Event','Code','Reason','Downtime','Required action'],activeRows):'')+
-    (recovered.length?`<h4 class="tiny">Recovered (reporting window)</h4>`+table(['Session','Worker','Category','Event','Occurred','Recovered','Downtime'],recoveredRows):'');
+    (recovered.length?`<h4 class="tiny">Recovered (reporting window — WORKING observed)</h4>`+table(['Session','Worker','Category','Event','Occurred','Recovered','Downtime'],recoveredRows):'')+
+    (superseded.length?`<h4 class="tiny">Superseded (reporting window — newer failure continued the downtime)</h4>`+table(['Session','Worker','Category','Event','Occurred','Superseded'],supersededRows):'');
 }
 function renderWahaConnecting(c){
   const items=c.sessions||[];

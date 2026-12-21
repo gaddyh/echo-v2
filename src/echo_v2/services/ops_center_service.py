@@ -878,9 +878,12 @@ class OpsCenterService:
                 "session_failures": (
                     "Classified WhatsApp session failures "
                     "(WAHA_FAILURE_CLASSIFICATION_ENABLED). Active = no "
-                    "WORKING observed since the failure; SELF_RECOVERABLE "
-                    "interruptions never reach this table — they surface "
-                    "as connecting-state downtime below."
+                    "WORKING observed since the failure; recovered = a "
+                    "WORKING was observed (actual recovery — superseded "
+                    "records, where a newer failure continued the downtime, "
+                    "are listed separately). SELF_RECOVERABLE interruptions "
+                    "never reach this table — they surface as "
+                    "connecting-state downtime below."
                 ),
                 "connecting_sessions": (
                     "Sessions in connecting state (whatsmeow "
@@ -922,11 +925,25 @@ class OpsCenterService:
             session,
             """
             SELECT f.session_name, f.worker_id, f.event_type, f.error_code,
-                   f.category, f.occurred_at, f.recovered_at,
+                   f.category, f.occurred_at, f.recovered_at, f.resolution,
                    EXTRACT(EPOCH FROM (f.recovered_at - f.occurred_at))
                        AS downtime_seconds
               FROM waha_session_failures f
              WHERE f.recovered_at IS NOT NULL AND f.recovered_at >= :since
+               AND f.resolution = 'recovered'
+             ORDER BY f.recovered_at DESC
+             LIMIT 200
+            """,
+            {"since": since},
+        )
+        superseded_rows = await self._rows(
+            session,
+            """
+            SELECT f.session_name, f.worker_id, f.event_type, f.category,
+                   f.occurred_at, f.recovered_at AS superseded_at
+              FROM waha_session_failures f
+             WHERE f.recovered_at IS NOT NULL AND f.recovered_at >= :since
+               AND f.resolution = 'superseded'
              ORDER BY f.recovered_at DESC
              LIMIT 200
             """,
@@ -963,12 +980,24 @@ class OpsCenterService:
             }
             for row in recovered_rows
         ]
+        superseded = [
+            {
+                "session": row["session_name"],
+                "worker_id": row["worker_id"],
+                "event": row["event_type"] or None,
+                "category": row["category"],
+                "occurred_at": row["occurred_at"],
+                "superseded_at": row["superseded_at"],
+            }
+            for row in superseded_rows
+        ]
         by_category: dict[str, int] = {}
         for item in active:
             by_category[item["category"]] = by_category.get(item["category"], 0) + 1
         return {
             "active": active,
             "recovered": recovered,
+            "superseded": superseded,
             "active_by_category": by_category,
         }
 

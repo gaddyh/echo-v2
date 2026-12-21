@@ -316,15 +316,20 @@ async def test_snapshot_waha_session_failures_and_connecting(
         """
         INSERT INTO waha_session_failures (session_name, occurred_at,
             event_type, worker_id, error_code, reason, category,
-            recovered_at, created_at, updated_at)
+            notify_disconnected, recovered_at, resolution, created_at,
+            updated_at)
         VALUES ('echo-failed', :now - interval '30 minutes', 'LoggedOut',
                 'worker-1', 401, 'device removed', 'repair_required',
-                NULL, :now - interval '30 minutes',
+                TRUE, NULL, NULL, :now - interval '30 minutes',
                 :now - interval '30 minutes'),
                ('echo-failed', :now - interval '3 hours', 'TemporaryBan',
-                'worker-1', 101, NULL, 'other_failure',
-                :now - interval '2 hours', :now - interval '3 hours',
-                :now - interval '2 hours')
+                'worker-1', 101, NULL, 'other_failure', FALSE,
+                :now - interval '2 hours', 'recovered',
+                :now - interval '3 hours', :now - interval '2 hours'),
+               ('echo-failed', :now - interval '1 hour', 'StreamReplaced',
+                'worker-1', NULL, NULL, 'other_failure', FALSE,
+                :now - interval '30 minutes', 'superseded',
+                :now - interval '1 hour', :now - interval '30 minutes')
         """,
         {"now": NOW},
     )
@@ -348,6 +353,12 @@ async def test_snapshot_waha_session_failures_and_connecting(
     assert recovered["category"] == "other_failure"
     assert recovered["downtime_seconds"] is not None
     assert recovered["downtime_seconds"] > 0
+    # superseded records are distinct from actual recoveries: only
+    # WORKING establishes recovery, a newer failure continued the downtime
+    assert len(failures["superseded"]) == 1
+    superseded = failures["superseded"][0]
+    assert superseded["event"] == "StreamReplaced"
+    assert superseded["category"] == "other_failure"
 
     connecting = waha["connecting_sessions"]
     assert connecting["stale_threshold_seconds"] == 600.0

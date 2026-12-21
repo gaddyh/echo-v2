@@ -21,7 +21,11 @@ Event types (final contract — see AGENTS.md):
   one of the canonical failure categories (REPAIR_REQUIRED /
   UPGRADE_REQUIRED / OTHER_FAILURE — SELF_RECOVERABLE interruptions
   never produce a FAILED status). Failure records persist the original
-  diagnostics and stay open until WORKING is observed.
+  diagnostics and the frozen notification decision, and stay open
+  until WORKING is observed; the classified connection status and
+  notification policy are resolved by the repository under the row
+  lock, and reconciliations without diagnostics adopt the open
+  record's decisions.
 * ``qr_ready`` — a pairing QR image the agent fetched from its local WAHA.
 
 Design rules:
@@ -175,41 +179,29 @@ def parse_agent_failure(
     payload: dict[str, Any],
     *,
     worker_id: str,
-    previous_status: str | None,
     classification_enabled: bool,
 ) -> WahaSessionFailure | None:
-    """Validate and classify one FAILED session_status event.
+    """Validate and classify a session_status event's ``failure`` object.
 
-    Called for FAILED statuses only. The agent (0.7+) preserves the
-    original whatsmeow error information from the WAHA
-    ``session.status`` webhook (``payload.data.reason``); the canonical
-    category mapping is centralized here, never agent-side.
+    The agent (0.7+) preserves the original whatsmeow error information
+    from the WAHA ``session.status`` webhook (``payload.data.reason``);
+    the canonical category mapping is centralized here, never agent-side.
 
-    Returns ``None`` when classification is disabled (zero behavior
-    change). A FAILED with no ``failure`` object (QR timeout, session
-    start errors, or a pre-0.7 agent) classifies as OTHER_FAILURE with
-    an empty ``event_type`` — unknown cause, never assumed to need
-    re-pairing. Malformed values raise
-    :class:`WahaCallbackBadRequestError` (retrying cannot help).
+    Returns ``None`` when the event carries no failure object (the
+    repository then resolves the unknown-cause policy from durable
+    state) or when classification is disabled (zero behavior change).
+    Malformed values raise :class:`WahaCallbackBadRequestError`
+    (retrying cannot help).
 
-    The parent-notification policy is resolved here: only
-    REPAIR_REQUIRED failures notify — plus unknown-cause failures on
-    sessions that were never connected (onboarding: the parent's own
-    QR scan is what resolves them). UPGRADE_REQUIRED and
-    OTHER_FAILURE never ask the parent to re-pair, and a FAILED
-    without diagnostics on an established session is never assumed
-    to need re-pairing on that evidence alone.
+    The parent-notification policy resolved here applies to classified
+    failures only: REPAIR_REQUIRED notifies; UPGRADE_REQUIRED and
+    OTHER_FAILURE never ask the parent to re-pair. The decision is
+    persisted with the failure record so later reconciliations without
+    diagnostics can never override it.
     """
-    if not classification_enabled:
-        return None
     failure = payload.get("failure")
-    if failure is None:
-        return WahaSessionFailure(
-            event_type="",
-            category=WahaFailureCategory.OTHER_FAILURE,
-            worker_id=worker_id,
-            notify_disconnected=previous_status != "connected",
-        )
+    if failure is None or not classification_enabled:
+        return None
     if not isinstance(failure, dict):
         raise WahaCallbackBadRequestError("invalid failure")
     event_type = failure.get("event")
@@ -414,7 +406,6 @@ class WahaSessionService:
             failure = parse_agent_failure(
                 payload,
                 worker_id=worker_id,
-                previous_status=assignment.status,
                 classification_enabled=(self._settings.failure_classification_enabled),
             )
         return await self._apply_and_run_effects(
@@ -423,6 +414,7 @@ class WahaSessionService:
             event_at=event_datetime(payload.get("timestamp")),
             account_phone=extract_account_phone(payload),
             failure=failure,
+            classification_enabled=(self._settings.failure_classification_enabled),
         )
 
     async def _handle_chat_metadata(
@@ -611,6 +603,7 @@ class WahaSessionService:
         event_at: datetime,
         account_phone: str | None = None,
         failure: WahaSessionFailure | None = None,
+        classification_enabled: bool = False,
     ) -> str:
         mapped = map_waha_session_status(raw_status)
         if mapped is None:
@@ -628,6 +621,7 @@ class WahaSessionService:
             event_at=event_at,
             account_phone=account_phone,
             failure=failure,
+            classification_enabled=classification_enabled,
         )
         if outcome is None:
             return "unknown_session"
