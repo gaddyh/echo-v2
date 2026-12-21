@@ -187,13 +187,21 @@ def _situation_key(decision_type: Any) -> tuple[str, ...] | None:
     from cross-pairing — including when one side of an assessment fails.
     Returns ``None`` when the schema cannot be read: no pairing is
     attempted (the counterpart stays NULL — never fabricated).
+
+    A one-id Literal serializes as ``items.const`` (pydantic collapses
+    single-element enums), so both shapes are read — a single-message
+    situation is as identifiable as any other.
     """
     try:
         schema = decision_type.model_json_schema()
         prop = (schema.get("properties") or {}).get("evidence_message_ids") or {}
-        enum = (prop.get("items") or {}).get("enum")
+        items = prop.get("items") or {}
+        enum = items.get("enum")
         if isinstance(enum, list) and enum:
             return tuple(str(value) for value in enum)
+        const = items.get("const")
+        if isinstance(const, str) and const:
+            return (const,)
     except Exception:  # noqa: BLE001 — defensive: never break telemetry
         return None
     return None

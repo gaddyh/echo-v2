@@ -490,6 +490,10 @@ async def seed_cognitive(session_factory) -> None:
     # policy outcomes (alert / no_alert / requires review), two technical
     # failures (unresolved + partial alert), multiple situations and harms
     # per batch so the phase charts and the taxonomy heatmap carry signal.
+    # The chat-p batch replicates the single-message-situation telemetry
+    # artifact observed in production: one harm whose severity and
+    # likelihood observations were persisted as two one-sided records
+    # (the situation-local pairing could not derive its key).
     batches = [
         (
             "primary",
@@ -703,6 +707,40 @@ async def seed_cognitive(session_factory) -> None:
             {},
             {},
         ),
+        (
+            "primary",
+            "chat-p@c.us",
+            "private",
+            9,
+            "ready",
+            "no_alert",
+            1,
+            [
+                {"harm_id": "H1", "severity": "low", "likelihood": None},
+                {"harm_id": "H1", "severity": None, "likelihood": "evident"},
+            ],
+            {"target": 1},
+            "recipient",
+            {"occurred": 1},
+            {"literal": 1},
+        ),
+        (
+            "primary",
+            "chat-q@c.us",
+            "private",
+            11,
+            "ready",
+            "no_alert",
+            1,
+            [
+                {"harm_id": "H1", "severity": "low", "likelihood": "evident"},
+                {"harm_id": "H2", "severity": "low", "likelihood": "possible"},
+            ],
+            {"target": 1},
+            "recipient",
+            {"occurred": 1},
+            {"literal": 1},
+        ),
     ]
     # Representative per-call token shape for a single stage invocation.
     stage_shape = {
@@ -736,21 +774,25 @@ async def seed_cognitive(session_factory) -> None:
         child = conn.user_id
         alert = policy == "alert"
         calls_by_stage = {
-            "discovery": 1,
-            "latest_mapping": 1,
+            "situation_discovery": 1,
+            "message_mapping": 1,
             "previous_mapping": 1,
-            "identity": situations,
-            "reality": situations,
-            "mode": situations,
+            "dual_identity": situations,
+            "reality_axis": situations,
+            "mode_axis": situations,
             "harm_identification": situations,
-            "severity": len(harms) or 0,
-            "likelihood": len(harms) or 0,
-            "parent_draft": 1 if alert else 0,
+            "severity_focal_harm_assessment": sum(
+                1 for harm in harms if harm.get("severity")
+            ),
+            "likelihood_focal_harm_assessment": sum(
+                1 for harm in harms if harm.get("likelihood")
+            ),
+            "cognitive_parent_draft": 1 if alert else 0,
         }
         total_calls = 0
         call_index = 0
         for stage, (schema_name, tokens_in, tokens_out) in stage_shape.items():
-            for _ in range(calls_by_stage.get(stage, 0)):
+            for _ in range(calls_by_stage.get(schema_name, 0)):
                 call_index += 1
                 cost = round(
                     tokens_in * 0.10 / 1_000_000 + tokens_out * 0.5 / 1_000_000, 8

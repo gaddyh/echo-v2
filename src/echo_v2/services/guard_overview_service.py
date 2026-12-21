@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -54,12 +55,14 @@ from echo_v2.domain.guard_exposure import ExposureCategory
 from echo_v2.domain.guard_newsletter import NewsletterCategory
 from echo_v2.domain.guard_simple import SecurityCategory
 from echo_v2.services.guard_cognitive_taxonomy import (
+    COGNITIVE_BATCH_OPERATION,
     COGNITIVE_COMMUNICATION_MODE_LABELS,
     COGNITIVE_CONVERSATION_ROLE_LABELS,
     COGNITIVE_EVENT_ROLE_LABELS,
     COGNITIVE_LIKELIHOOD_LABELS,
     COGNITIVE_REALITY_LABELS,
     COGNITIVE_SEVERITY_LABELS,
+    COGNITIVE_SITUATION_FIRST_HARM_ID,
 )
 from echo_v2.services.ops_center_service import (
     _NOTIFICATION_ACTION_FILTER_SQL,
@@ -205,6 +208,85 @@ _incident_windows_sql = """
     count(*) FILTER (WHERE related_incident_id IS NOT NULL) AS recurrences,
     count(*) FILTER (WHERE notification_version > 1) AS re_notified
 """
+
+#: The batch-marker stage key counting per-situation identity calls — the
+#: pinned runtime's schema name for the situation count on markers.
+COGNITIVE_SITUATION_STAGE = "dual_identity"
+
+
+def _correlate_harm_records(
+    rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Correlate persisted harm-assessment records by harm identifier
+    within each batch (its analysis context).
+
+    Each row is one persisted assessment side: (batch, harm id,
+    severity, likelihood). Complete records pass through. A severity-only
+    and a likelihood-only record for the same harm id within one batch
+    are correlated into ONE complete record — the two sides of a single
+    harm whose situation-local pairing could not run when they were
+    persisted (the telemetry correlation artifact; the analyzer itself
+    paired them internally). The merge is only attempted for an
+    unambiguous one-to-one pair; anything else stays incomplete (a side
+    that was never observed stays missing, never fabricated).
+    """
+    by_batch: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        by_batch.setdefault(str(row["assessment_id"]), []).append(
+            {
+                "harm_id": row["harm_id"],
+                "severity": row["severity"],
+                "likelihood": row["likelihood"],
+            }
+        )
+    correlated: list[dict[str, Any]] = []
+    for records in by_batch.values():
+        by_harm: dict[str, list[dict[str, Any]]] = {}
+        for record in records:
+            by_harm.setdefault(str(record["harm_id"]), []).append(record)
+        for harm_records in by_harm.values():
+            complete = [
+                record
+                for record in harm_records
+                if record["severity"] is not None and record["likelihood"] is not None
+            ]
+            severity_only = [
+                record
+                for record in harm_records
+                if record["severity"] is not None and record["likelihood"] is None
+            ]
+            likelihood_only = [
+                record
+                for record in harm_records
+                if record["severity"] is None and record["likelihood"] is not None
+            ]
+            correlated.extend(complete)
+            if len(severity_only) == 1 and len(likelihood_only) == 1:
+                correlated.append(
+                    {
+                        "harm_id": severity_only[0]["harm_id"],
+                        "severity": severity_only[0]["severity"],
+                        "likelihood": likelihood_only[0]["likelihood"],
+                    }
+                )
+            else:
+                correlated.extend(severity_only)
+                correlated.extend(likelihood_only)
+    return correlated
+
+
+def _validate_harm_labels(harms: list[dict[str, Any]]) -> None:
+    """A persisted label outside the pinned runtime contract is drift —
+    reported loudly (the section goes unavailable), never silently
+    dropped or bucketed."""
+    allowed_severity = frozenset(COGNITIVE_SEVERITY_LABELS) | {None}
+    allowed_likelihood = frozenset(COGNITIVE_LIKELIHOOD_LABELS) | {None}
+    for label in {record["severity"] for record in harms}:
+        if label not in allowed_severity:
+            raise ValueError(f"unknown cognitive severity label: {label!r}")
+    for label in {record["likelihood"] for record in harms}:
+        if label not in allowed_likelihood:
+            raise ValueError(f"unknown cognitive likelihood label: {label!r}")
 
 
 class GuardOverviewService:
@@ -757,65 +839,68 @@ class GuardOverviewService:
         self, session: AsyncSession, bounds: dict[str, Any]
     ) -> dict[str, Any]:
         """The Cognitive Analyzer's actual harm taxonomy (its category
-        breakdown) for the active cognitive mode.
+        breakdown) plus the reconciled analysis/situation/harm summary
+        for the active cognitive mode.
 
         Populations — critical for correct counting:
 
-        - **Harm-level** (severity, likelihood, their correlation): one
-          record per assessed harm, correlated by the situation-local harm
-          identifier during the run. A failed assessment side leaves its
-          counterpart NULL — never fabricated.
-        - **Situation-level** (identity/reality/communication-mode label
-          occurrences): each label occurrence in a per-situation list
-          counts once.
-        - **Deduplication across mapped assessment rows**: every cognitive
-          batch persists one Security-mapped and one Exposure-mapped row
-          carrying the SAME ``cognitive_*`` diagnostics; these queries
-          read ``guard_simple_assessments`` only — exactly one
-          Security-mapped row per batch — so taxonomy counts are never
-          doubled.
-        - Policy outcomes and technical failures come from the
-          ``guard_cognitive`` batch marker rows in the Operations Center
-          snapshot (``ai_costs.cognitive_breakdown``), not from here.
+        - **Batch level** (analysis batches, technical failures,
+          requires-review batches, extracted situations): the
+          ``guard_cognitive`` batch marker rows in the AI usage ledger —
+          one marker per analyzed window attempt, including technical
+          failures (whose stages ran but whose analysis was never
+          persisted). Situations are the per-situation identity stage
+          calls (``dual_identity``) summed over markers, so situations
+          extracted inside technically-failed batches still count.
+        - **Harm level** (severity, likelihood, their correlation): one
+          record per assessed harm read from the persisted analysis
+          results (Security-mapped rows only), correlated by the
+          situation-local harm identifier within its batch — a severity-only
+          and a likelihood-only record for the same harm id in the same
+          batch are ONE harm whose two assessment sides were persisted
+          separately (the known telemetry correlation artifact), never
+          two harms. A side that was genuinely never observed stays
+          missing (rendered unknown), never fabricated.
+        - **Situation level**: situations with observed harms are the
+          ``H1`` records — the pinned runtime assigns each situation's
+          harms sequential ids ``H1..Hn``, so every harm-bearing situation
+          contributes exactly one ``H1``.
+        - **Situation-level label axes** (identity/reality/
+          communication-mode): each label occurrence in a per-situation
+          list counts once — occurrences, not unique situations.
+        - Policy outcomes come from the Operations Center snapshot
+          (``ai_costs.cognitive_breakdown``), not from here; this section
+          reconciles its own batch counts against the same marker rows.
         """
         since = bounds["since"]
-        harm_pairs = await self._rows(
+        batches = await self._one(
             session,
-            """
-            SELECT item->>'severity' AS severity, item->>'likelihood' AS likelihood,
-                   count(*) AS count
-              FROM guard_simple_assessments a,
-                   jsonb_array_elements(
-                       a.diagnostics->'cognitive_harm_assessments') AS item
-             WHERE a.created_at >= :since
-               AND a.diagnostics->>'cognitive_status' IS NOT NULL
-             GROUP BY 1, 2
+            f"""
+            SELECT count(*) AS total,
+                   count(*) FILTER (WHERE status = 'error') AS technical_failures,
+                   count(*) FILTER (
+                       WHERE usage_details->>'cognitive_status' = 'requires_review'
+                   ) AS requires_review,
+                   coalesce(
+                       sum((usage_details->'cognitive_calls_by_stage'
+                            ->>'{COGNITIVE_SITUATION_STAGE}')::int), 0
+                   ) AS situations
+              FROM ai_usage_events
+             WHERE operation = '{COGNITIVE_BATCH_OPERATION}'
+               AND created_at >= :since
             """,
             {"since": since},
         )
-        severity_counts = await self._rows(
+        harm_records = await self._rows(
             session,
             """
-            SELECT item->>'severity' AS severity, count(*) AS count
+            SELECT a.id AS assessment_id, item->>'harm_id' AS harm_id,
+                   item->>'severity' AS severity, item->>'likelihood' AS likelihood
               FROM guard_simple_assessments a,
                    jsonb_array_elements(
                        a.diagnostics->'cognitive_harm_assessments') AS item
              WHERE a.created_at >= :since
                AND a.diagnostics->>'cognitive_status' IS NOT NULL
-             GROUP BY 1
-            """,
-            {"since": since},
-        )
-        likelihood_counts = await self._rows(
-            session,
-            """
-            SELECT item->>'likelihood' AS likelihood, count(*) AS count
-              FROM guard_simple_assessments a,
-                   jsonb_array_elements(
-                       a.diagnostics->'cognitive_harm_assessments') AS item
-             WHERE a.created_at >= :since
-               AND a.diagnostics->>'cognitive_status' IS NOT NULL
-             GROUP BY 1
             """,
             {"since": since},
         )
@@ -835,11 +920,85 @@ class GuardOverviewService:
                 {"since": since},
             )
 
+        harms = _correlate_harm_records(harm_records)
+        severity_counts: Counter[str | None] = Counter()
+        likelihood_counts: Counter[str | None] = Counter()
+        harm_pairs: Counter[tuple[str | None, str | None]] = Counter()
+        for record in harms:
+            severity_counts[record["severity"]] += 1
+            likelihood_counts[record["likelihood"]] += 1
+            harm_pairs[(record["severity"], record["likelihood"])] += 1
+        total_harms = len(harms)
+        complete = sum(
+            1
+            for record in harms
+            if record["severity"] is not None and record["likelihood"] is not None
+        )
+        missing_severity = sum(1 for record in harms if record["severity"] is None)
+        missing_likelihood = sum(1 for record in harms if record["likelihood"] is None)
+        total_batches = int(batches["total"] or 0)
+        technical_failures = int(batches["technical_failures"] or 0)
+        total_situations = int(batches["situations"] or 0)
+        situations_with_harms = sum(
+            1
+            for record in harms
+            if record["harm_id"] == COGNITIVE_SITUATION_FIRST_HARM_ID
+        )
+        _validate_harm_labels(harms)
+
+        summary = {
+            "batches": {
+                "total": total_batches,
+                "successful": total_batches - technical_failures,
+                "technical_failures": technical_failures,
+                "requires_review": int(batches["requires_review"] or 0),
+            },
+            "situations": {
+                "total": total_situations,
+                "with_harms": situations_with_harms,
+                "without_harms": total_situations - situations_with_harms,
+            },
+            "harms": {
+                "total": total_harms,
+                "complete": complete,
+                "incomplete": total_harms - complete,
+                "missing_severity": missing_severity,
+                "missing_likelihood": missing_likelihood,
+            },
+        }
+        # Numerical reconciliation — a violation is a section failure,
+        # never silently dropped observations.
+        if summary["batches"]["successful"] + technical_failures != total_batches:
+            raise ValueError("cognitive batch summary does not reconcile")
+        if (
+            summary["situations"]["with_harms"] + summary["situations"]["without_harms"]
+            != total_situations
+        ):
+            raise ValueError("cognitive situation summary does not reconcile")
+        if complete + summary["harms"]["incomplete"] != total_harms:
+            raise ValueError("cognitive harm summary does not reconcile")
+        if sum(harm_pairs.values()) != total_harms:
+            raise ValueError("severity x likelihood cells do not sum to harms")
+        if sum(severity_counts.values()) != total_harms:
+            raise ValueError("severity distribution does not sum to harms")
+        if sum(likelihood_counts.values()) != total_harms:
+            raise ValueError("likelihood distribution does not sum to harms")
+
         return {
             "available": True,
-            "harm_pairs": harm_pairs,
-            "severity_counts": severity_counts,
-            "likelihood_counts": likelihood_counts,
+            "summary": summary,
+            "harm_pairs": [
+                {"severity": severity, "likelihood": likelihood, "count": count}
+                for (severity, likelihood), count in harm_pairs.items()
+            ],
+            "severity_counts": [
+                {"severity": severity, "count": count}
+                for severity, count in severity_counts.items()
+            ],
+            "likelihood_counts": [
+                {"likelihood": likelihood, "count": count}
+                for likelihood, count in likelihood_counts.items()
+            ],
             "event_role_counts": await _label_counts("cognitive_event_role_counts"),
             "conversation_role_counts": await _label_counts(
                 "cognitive_conversation_role_counts"
@@ -865,13 +1024,22 @@ class GuardOverviewService:
                 "analyzer is active (cognitive assessments carry no legacy "
                 "category; Newsletter categories keep their own reporting). "
                 "Severity and likelihood are per-harm labels correlated by "
-                "harm identifier; a failed assessment side reports NULL "
-                "(unknown), never a fabricated value. Identity, reality and "
-                "communication-mode labels are per-situation occurrences. "
-                "Counts are deduplicated across the two mapped assessment "
-                "rows per batch (Security-mapped rows only). The frozen "
-                "deterministic policy combines severity and likelihood; "
-                "Echo never recomputes it — policy outcomes come from the "
-                "Operations Center snapshot's cognitive breakdown."
+                "harm identifier within each batch; a side that was never "
+                "observed reports unknown, never a fabricated value — and "
+                "unknown is distinct from the explicit 'uncertain' label "
+                "(semantic uncertainty). Analysis batches, situations and "
+                "harms are distinct counting units: a batch extracts "
+                "situations, situations carry harms, harms carry one "
+                "severity and one likelihood assessment. Identity, reality "
+                "and communication-mode labels are per-situation "
+                "occurrences (a situation may carry several). Harm counts "
+                "are deduplicated across the two mapped assessment rows "
+                "per batch (Security-mapped rows only); situations are "
+                "counted from the batch markers, so situations inside "
+                "technically-failed batches count as without observed "
+                "harms. The frozen deterministic policy combines severity "
+                "and likelihood; Echo never recomputes it — policy outcomes "
+                "come from the Operations Center snapshot's cognitive "
+                "breakdown."
             ),
         }

@@ -97,6 +97,15 @@ _ONE_ROW_DEFAULTS: dict[str, list[dict[str, Any]]] = {
     "latency": [{"p50_s": None, "p95_s": None, "notified_incidents": 0}],
     "incident_count": [{"total_matching": 0}],
     "incident_categories": [],
+    "cognitive_batches": [
+        {
+            "total": 0,
+            "technical_failures": 0,
+            "requires_review": 0,
+            "situations": 0,
+        }
+    ],
+    "cognitive_harm_records": [],
 }
 
 
@@ -123,12 +132,9 @@ class _Session:
         elif "FROM alerted_incidents" in sql:
             key = "incidents_totals"
         elif "jsonb_array_elements" in sql:
-            if "GROUP BY 1, 2" in sql:
-                key = "cognitive_harm_pairs"
-            elif "AS severity" in sql:
-                key = "cognitive_severity"
-            else:
-                key = "cognitive_likelihood"
+            key = "cognitive_harm_records"
+        elif "ai_usage_events" in sql:
+            key = "cognitive_batches"
         elif "jsonb_each_text" in sql:
             if "cognitive_event_role_counts" in sql:
                 key = "cognitive_event_role"
@@ -796,17 +802,57 @@ async def test_overview_legacy_mode_has_no_cognitive_section() -> None:
     )
 
 
-async def test_overview_cognitive_mode_builds_the_taxonomy_section() -> None:
+def _harm(
+    assessment_id: str,
+    harm_id: str,
+    severity: str | None,
+    likelihood: str | None,
+) -> dict[str, Any]:
+    return {
+        "assessment_id": assessment_id,
+        "harm_id": harm_id,
+        "severity": severity,
+        "likelihood": likelihood,
+    }
+
+
+def _sorted_none_last(rows: list[dict[str, Any]], *fields: str) -> list[dict[str, Any]]:
+    """Sort rows by the given fields, treating None as last (None is not
+    comparable to str in Python 3)."""
+    return sorted(rows, key=lambda row: tuple(row[f] or "\uffff" for f in fields))
+
+
+async def test_overview_cognitive_mode_builds_the_reconciled_taxonomy_section() -> None:
+    """The cognitive section reconciles three counting units — analysis
+    batches, situations and harms — and correlates each harm's severity
+    and likelihood by its harm identifier within the batch.
+
+    Fixture batches (one Security-mapped assessment row per batch):
+    - A: 2 situations, one harm (H1 high/evident) — complete.
+    - B: 2 situations, H1 persisted as two one-sided records (the
+      telemetry correlation artifact — merged here into one complete
+      harm) plus a second harm H2 with a missing likelihood.
+    - C: 1 situation, H1 with a missing severity.
+    - D: 2 situations, no harms.
+    - one technical failure with no situations discovered before it
+      failed (no assessment row at all).
+    """
     rows = {
-        "cognitive_harm_pairs": [
-            {"severity": "high", "likelihood": "possible", "count": 2},
-            {"severity": "low", "likelihood": None, "count": 1},
+        "cognitive_batches": [
+            {
+                "total": 5,
+                "technical_failures": 1,
+                "requires_review": 1,
+                "situations": 7,
+            }
         ],
-        "cognitive_severity": [
-            {"severity": "high", "count": 2},
-            {"severity": "low", "count": 1},
+        "cognitive_harm_records": [
+            _harm("A", "H1", "high", "evident"),
+            _harm("B", "H1", "low", None),
+            _harm("B", "H1", None, "possible"),
+            _harm("B", "H2", "moderate", None),
+            _harm("C", "H1", None, "evident"),
         ],
-        "cognitive_likelihood": [{"likelihood": "possible", "count": 2}],
         "cognitive_event_role": [{"label": "target", "count": 3}],
         "cognitive_conversation_role": [{"label": "recipient", "count": 3}],
         "cognitive_reality": [{"label": "occurred", "count": 2}],
@@ -817,9 +863,55 @@ async def test_overview_cognitive_mode_builds_the_taxonomy_section() -> None:
     assert result["analysis_mode"] == "cognitive"
     section = result["sections"]["cognitive"]
     assert section["available"] is True
-    assert section["harm_pairs"] == rows["cognitive_harm_pairs"]
-    assert section["severity_counts"] == rows["cognitive_severity"]
-    assert section["likelihood_counts"] == rows["cognitive_likelihood"]
+    summary = section["summary"]
+    # Analysis level: total = successful + technical failures.
+    assert summary["batches"] == {
+        "total": 5,
+        "successful": 4,
+        "technical_failures": 1,
+        "requires_review": 1,
+    }
+    # Situation level: total = with harms + without harms (the H1 rule —
+    # one first-harm record per harm-bearing situation; batch D and the
+    # extra situations of A and B carry no harms).
+    assert summary["situations"] == {
+        "total": 7,
+        "with_harms": 3,
+        "without_harms": 4,
+    }
+    # Harm level: total = complete + incomplete; the split H1 of batch B
+    # is correlated into ONE complete harm, never counted twice.
+    assert summary["harms"] == {
+        "total": 4,
+        "complete": 2,
+        "incomplete": 2,
+        "missing_severity": 1,
+        "missing_likelihood": 1,
+    }
+    # Distributions include the unknown (missing) bucket and reconcile
+    # with the matrix and the harm total.
+    assert _sorted_none_last(section["severity_counts"], "severity") == [
+        {"severity": "high", "count": 1},
+        {"severity": "low", "count": 1},
+        {"severity": "moderate", "count": 1},
+        {"severity": None, "count": 1},
+    ]
+    assert _sorted_none_last(section["likelihood_counts"], "likelihood") == [
+        {"likelihood": "evident", "count": 2},
+        {"likelihood": "possible", "count": 1},
+        {"likelihood": None, "count": 1},
+    ]
+    assert _sorted_none_last(section["harm_pairs"], "severity", "likelihood") == [
+        {"severity": "high", "likelihood": "evident", "count": 1},
+        {"severity": "low", "likelihood": "possible", "count": 1},
+        {"severity": "moderate", "likelihood": None, "count": 1},
+        {"severity": None, "likelihood": "evident", "count": 1},
+    ]
+    total_harms = summary["harms"]["total"]
+    assert sum(row["count"] for row in section["harm_pairs"]) == total_harms
+    assert sum(row["count"] for row in section["severity_counts"]) == total_harms
+    assert sum(row["count"] for row in section["likelihood_counts"]) == total_harms
+    # Situation-level label occurrences pass through as occurrences.
     assert section["event_role_counts"] == rows["cognitive_event_role"]
     assert section["conversation_role_counts"] == rows["cognitive_conversation_role"]
     assert section["reality_counts"] == rows["cognitive_reality"]
@@ -851,13 +943,135 @@ async def test_overview_cognitive_mode_builds_the_taxonomy_section() -> None:
     ]
     # Deduplication across mapped assessment rows: the taxonomy queries
     # read guard_simple_assessments only (one Security-mapped row per
-    # batch) — never guard_exposure_assessments.
+    # batch) — never guard_exposure_assessments — and every query in the
+    # section shares the selected period.
     for session in maker.sessions:
-        for query in session.queries:
+        for query, params in zip(session.queries, session.params, strict=False):
             if "jsonb_array_elements" in query or "jsonb_each_text" in query:
                 assert "guard_simple_assessments" in query
                 assert "guard_exposure_assessments" not in query
                 assert "cognitive_status" in query
+            if "ai_usage_events" in query:
+                assert "guard_cognitive" in query
+            if "jsonb_array_elements" in query or "ai_usage_events" in query:
+                assert params == {"since": _PERIOD_SINCE_24H}
+
+
+async def test_overview_cognitive_summary_survives_batches_without_situations() -> None:
+    """Batches with no extracted situations (invalid input, early
+    failures) and situations without harms report true zeros — never
+    N/A, never fabricated rows."""
+    rows = {
+        "cognitive_batches": [
+            {"total": 3, "technical_failures": 3, "requires_review": 0, "situations": 0}
+        ],
+        "cognitive_harm_records": [],
+    }
+    service, _maker = _service(rows, analysis_mode="cognitive")
+    result = await service.overview(period="7d")
+    section = result["sections"]["cognitive"]
+    assert section["available"] is True
+    assert section["summary"]["batches"] == {
+        "total": 3,
+        "successful": 0,
+        "technical_failures": 3,
+        "requires_review": 0,
+    }
+    assert section["summary"]["situations"] == {
+        "total": 0,
+        "with_harms": 0,
+        "without_harms": 0,
+    }
+    assert section["summary"]["harms"] == {
+        "total": 0,
+        "complete": 0,
+        "incomplete": 0,
+        "missing_severity": 0,
+        "missing_likelihood": 0,
+    }
+    assert section["harm_pairs"] == []
+    assert section["severity_counts"] == []
+    assert section["likelihood_counts"] == []
+
+
+async def test_overview_cognitive_explicit_uncertainty_is_not_unknown() -> None:
+    """The 'uncertain' label (explicit semantic uncertainty) is a
+    distinct severity/likelihood value — never merged into the missing
+    (unknown) bucket and never dropped from the distributions."""
+    rows = {
+        "cognitive_batches": [
+            {"total": 1, "technical_failures": 0, "requires_review": 1, "situations": 1}
+        ],
+        "cognitive_harm_records": [
+            _harm("A", "H1", "uncertain", "uncertain"),
+        ],
+    }
+    service, _maker = _service(rows, analysis_mode="cognitive")
+    result = await service.overview(period="30d")
+    section = result["sections"]["cognitive"]
+    assert section["available"] is True
+    assert section["summary"]["harms"] == {
+        "total": 1,
+        "complete": 1,
+        "incomplete": 0,
+        "missing_severity": 0,
+        "missing_likelihood": 0,
+    }
+    assert section["severity_counts"] == [{"severity": "uncertain", "count": 1}]
+    assert section["likelihood_counts"] == [{"likelihood": "uncertain", "count": 1}]
+    assert section["harm_pairs"] == [
+        {"severity": "uncertain", "likelihood": "uncertain", "count": 1}
+    ]
+
+
+async def test_overview_cognitive_ambiguous_split_records_stay_incomplete() -> None:
+    """Two severity-only records for one harm id (two situations sharing
+    the id) cannot be correlated unambiguously — they stay incomplete
+    rather than being merged into a fabricated pair."""
+    rows = {
+        "cognitive_batches": [
+            {"total": 1, "technical_failures": 0, "requires_review": 0, "situations": 2}
+        ],
+        "cognitive_harm_records": [
+            _harm("A", "H1", "low", None),
+            _harm("A", "H1", "high", None),
+        ],
+    }
+    service, _maker = _service(rows, analysis_mode="cognitive")
+    result = await service.overview(period="all")
+    section = result["sections"]["cognitive"]
+    assert section["available"] is True
+    assert section["summary"]["harms"] == {
+        "total": 2,
+        "complete": 0,
+        "incomplete": 2,
+        "missing_severity": 0,
+        "missing_likelihood": 2,
+    }
+    assert _sorted_none_last(section["severity_counts"], "severity") == [
+        {"severity": "high", "count": 1},
+        {"severity": "low", "count": 1},
+    ]
+    assert section["likelihood_counts"] == [{"likelihood": None, "count": 2}]
+
+
+async def test_overview_cognitive_drifted_label_fails_section() -> None:
+    """A persisted severity outside the pinned runtime contract is drift
+    — the section goes unavailable, never silently drops the value."""
+    rows = {
+        "cognitive_batches": [
+            {"total": 1, "technical_failures": 0, "requires_review": 0, "situations": 1}
+        ],
+        "cognitive_harm_records": [_harm("A", "H1", "catastrophic", "evident")],
+    }
+    service, _maker = _service(rows, analysis_mode="cognitive")
+    result = await service.overview(period="24h")
+    assert result["sections"]["cognitive"] == {
+        "available": False,
+        "error": "ValueError",
+    }
+    # The other sections still built.
+    assert result["sections"]["incidents"]["available"] is True
 
 
 async def test_overview_cognitive_section_isolation() -> None:

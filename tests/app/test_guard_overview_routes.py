@@ -1228,3 +1228,143 @@ def test_guard_overview_cognitive_discovery_renders_taxonomy_visualizations() ->
         capture_output=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_guard_overview_cognitive_summary_renders_reconciled_levels() -> None:
+    """The Cognitive Analysis Summary renders the three counting levels
+    (batches / situations / harms) with their units, the harm
+    distributions carry their totals plus the unknown (missing) bucket,
+    and the unknown row stays visually distinct from contract labels
+    like the analyzer's explicit 'uncertain' severity."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is unavailable")
+    script = GUARD_OVERVIEW_PAGE.split("<script>", 1)[1].split("</script>", 1)[0]
+    result = subprocess.run(
+        [node, "--check", "-"],
+        check=False,
+        input=script,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    startup = (
+        "bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();"
+        "loadQualityEstimates(stats)});\n"
+        "$('judge-period').onchange=()=>{$('incident-browser').hidden=true;loadAll()};\n"
+        "$('quality-period-select').onchange=()=>{const stats=++statsSeq;"
+        "renderPeriodBadges();loadQualityEstimates(stats)};\n"
+        "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"
+        "$('candidate-source-filter').onchange=()=>loadRegressionCandidates();\n"
+        "$('candidate-status-filter').onchange=()=>loadRegressionCandidates();\n"
+        "loadAll();\n"
+        "setInterval(()=>{if(!state.paused)loadAll()},60000);"
+    )
+    executable_script = script.replace(startup, "")
+    assert executable_script != script
+    harness = """
+    const elements = new Map();
+    globalThis.document = {
+      getElementById(id) {
+        if (!elements.has(id)) elements.set(id, {
+          value: '',
+          options: [],
+          attrs: {},
+          hidden: false,
+          setAttribute(name, value) {this.attrs[name] = value;},
+          focus() {},
+          scrollIntoView() {},
+          closest() {return null;},
+          querySelector() {return null;},
+        });
+        return elements.get(id);
+      },
+      addEventListener() {},
+      querySelector() {return null;},
+    };
+    globalThis.setInterval = () => 0;
+    globalThis.setTimeout = () => 0;
+    globalThis.clearTimeout = () => 0;
+    """
+    render = """
+    state.opsSnapshot = {sections: {ai_costs: {available: true, cognitive_breakdown: {
+      batches: {batches: 5, failed_batches: 1, requires_review_batches: 0},
+      outcomes: [
+        {status: 'ready', policy_decision: 'no_alert', count: 4},
+        {status: 'unresolved', policy_decision: 'unresolved', count: 1},
+      ],
+    }}}};
+    renderOverviewDiscovery({analysis_mode: 'cognitive', sections: {
+      cognitive: {
+        available: true,
+        summary: {
+          batches: {total: 5, successful: 4, technical_failures: 1, requires_review: 0},
+          situations: {total: 7, with_harms: 3, without_harms: 4},
+          harms: {total: 4, complete: 2, incomplete: 2, missing_severity: 1, missing_likelihood: 1},
+        },
+        label_sets: {
+          severity: ['none', 'low', 'moderate', 'high', 'uncertain'],
+          likelihood: ['unlikely', 'possible', 'likely', 'evident', 'uncertain'],
+          event_role: ['target', 'participant'],
+          conversation_role: ['recipient'],
+          reality: ['occurred'],
+          communication_mode: ['literal'],
+        },
+        severity_counts: [{severity: 'low', count: 1}, {severity: 'moderate', count: 1}, {severity: null, count: 1}, {severity: 'high', count: 1}],
+        likelihood_counts: [{likelihood: 'possible', count: 1}, {likelihood: 'evident', count: 2}, {likelihood: null, count: 1}],
+        event_role_counts: [{label: 'target', count: 3}],
+        conversation_role_counts: [{label: 'recipient', count: 3}],
+        reality_counts: [{label: 'occurred', count: 2}],
+        communication_mode_counts: [{label: 'literal', count: 2}],
+        harm_pairs: [{severity: 'high', likelihood: 'evident', count: 1},
+                     {severity: 'low', likelihood: 'possible', count: 1},
+                     {severity: 'moderate', likelihood: null, count: 1},
+                     {severity: null, likelihood: 'evident', count: 1}],
+        notes: '',
+      },
+      categories: {available: true, rows: [], totals: {}},
+    }});
+    const discovery = elements.get('category-table').innerHTML;
+    // The three summary levels with their counting units.
+    for (const level of ['Analysis level', 'Situation level', 'Harm level']) {
+      if (!discovery.includes(level)) throw new Error('summary level missing: ' + level);
+    }
+    for (const chip of ['Total analysis batches', 'Successful analyses', 'Technical failures',
+                        'Total extracted situations', 'Situations with harms', 'Situations without harms',
+                        'Total detected harms', 'Complete severity + likelihood', 'Incomplete assessments']) {
+      if (!discovery.includes(chip)) throw new Error('summary chip missing: ' + chip);
+    }
+    if (!discovery.includes('Cognitive Analysis Summary')) {
+      throw new Error('summary heading missing');
+    }
+    // Missing-side breakdown note distinguishing unknown from 'uncertain'.
+    if (!discovery.includes('missing severity') || !discovery.includes('missing data (unknown), distinct from the analyzer') || !discovery.includes('&#39;uncertain&#39; label')) {
+      throw new Error('missing-side note must distinguish unknown from uncertain');
+    }
+    // Harm distributions carry totals and the unknown bucket as a row
+    // distinct from contract labels.
+    if (!discovery.includes('4 harms')) throw new Error('harm distribution totals missing');
+    const sevChart = discovery.slice(discovery.indexOf('Harm severity'));
+    if (!sevChart.includes('drow unknown') || !sevChart.includes('>unknown<')) {
+      throw new Error('severity chart must render the unknown bucket');
+    }
+    const likChart = discovery.slice(discovery.indexOf('Harm likelihood'));
+    if (!likChart.includes('drow unknown')) {
+      throw new Error('likelihood chart must render the unknown bucket');
+    }
+    // The 'uncertain' contract label renders as its own row in the same
+    // chart — never merged with unknown.
+    if (!discovery.includes('>uncertain<')) {
+      throw new Error("'uncertain' label row missing");
+    }
+    // Situation-level axes label their counting unit (occurrences).
+    if (!discovery.includes('occurrences')) throw new Error('occurrence unit label missing');
+    """
+    result = subprocess.run(
+        [node, "-"],
+        check=False,
+        input=harness + executable_script + render,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr

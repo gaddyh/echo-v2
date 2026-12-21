@@ -694,50 +694,70 @@ async def test_incident_drilldown_paginates_beyond_one_page(
     assert seen == {f"inc-page-{index}" for index in range(5)}
 
 
-# --- Cognitive mode: harm taxonomy deduplicated across mapped rows ----------
+# --- Cognitive mode: reconciled analysis/situation/harm taxonomy ----------
 
 
-async def test_cognitive_taxonomy_counts_deduplicate_across_mapped_rows(
-    session_factory, clean_db
+async def _insert_cognitive_marker(
+    session_factory,
+    *,
+    child: str,
+    status: str,
+    cognitive_status: str,
+    policy: str,
+    situations: int,
+    harms: list[dict],
+    created_at: datetime,
 ) -> None:
-    """Every cognitive batch persists one Security-mapped and one
-    Exposure-mapped row carrying the SAME cognitive diagnostics. The
-    taxonomy section must count each batch once (Security rows only) —
-    never doubled — and exclude non-cognitive rows."""
-    child = await _insert_user(session_factory, "+972500000321", "Noa")
-    conn = await _insert_connection(session_factory, child)
-
-    def cognitive_diagnostics(**overrides: object) -> str:
-        payload: dict[str, object] = {
-            "analysis_mode": "cognitive",
-            "cognitive_status": "ready",
-            "cognitive_policy_decision": "alert",
-            "cognitive_harm_assessments": [
-                {"harm_id": "H1", "severity": "high", "likelihood": "evident"},
-                {"harm_id": "H1", "severity": "low", "likelihood": "possible"},
-            ],
-            "cognitive_event_role_counts": {"target": 1},
-            "cognitive_conversation_role_counts": {"recipient": 1},
-            "cognitive_reality_counts": {"occurred": 1},
-            "cognitive_communication_mode_counts": {"literal": 1},
-        }
-        payload.update(overrides)
-        return json.dumps(payload)
-
-    second = cognitive_diagnostics(
-        cognitive_status="requires_review",
-        cognitive_policy_decision="review",
-        cognitive_harm_assessments=[
-            {"harm_id": "H1", "severity": "moderate", "likelihood": "likely"}
-        ],
-        cognitive_event_role_counts={"witness": 1},
-        cognitive_conversation_role_counts={"sender": 1},
-        cognitive_reality_counts={"planned": 1},
-        cognitive_communication_mode_counts={"joking": 1},
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO ai_usage_events (invocation_id, provider, operation, model,
+            usage_type, usage_details, estimated_cost_usd, cost_source, status,
+            duration_ms, created_at, child_user_id, logical_ref, price_version)
+        VALUES (:inv, 'openai', 'guard_cognitive', 'gpt-6-luna', 'tokens',
+            CAST(:d AS jsonb), NULL, 'unknown', :status, 6800.0, :at, :child,
+            :lr, 'test')
+        """,
+        {
+            "inv": uuid.uuid4(),
+            "status": status,
+            "at": created_at,
+            "child": child,
+            "lr": f"guard_cognitive:{child}",
+            "d": json.dumps(
+                {
+                    "ledger_role": "batch_marker",
+                    "cognitive_status": cognitive_status,
+                    "cognitive_policy_decision": policy,
+                    "cognitive_calls_by_stage": {
+                        "situation_discovery": 1,
+                        "message_mapping": 1,
+                        "dual_identity": situations,
+                        "reality_axis": situations,
+                        "mode_axis": situations,
+                        "harm_identification": situations,
+                        "severity_focal_harm_assessment": len(harms),
+                        "likelihood_focal_harm_assessment": len(harms),
+                    },
+                }
+            ),
+        },
     )
-    # One security + one exposure row per batch (identical diagnostics);
-    # plus an operational-null security row with NO cognitive diagnostics
-    # (llm_skipped — backend gate, no analyzer call) that must be excluded.
+
+
+async def _insert_cognitive_assessment_pair(
+    session_factory,
+    *,
+    child: str,
+    conn: str,
+    chat: str,
+    diagnostics: str,
+    created_at: datetime,
+    review: bool = False,
+) -> None:
+    """One Security-mapped and one Exposure-mapped row carrying the SAME
+    cognitive diagnostics — exactly what every cognitive batch persists."""
+    reason = "requires_review" if review else "Cognitive policy decision"
     await _exec(
         session_factory,
         """
@@ -746,31 +766,21 @@ async def test_cognitive_taxonomy_counts_deduplicate_across_mapped_rows(
             parent_should_know, child_role, summary, reason,
             evidence_message_ids, input_message_ids, model, prompt_version,
             analyzer_version, diagnostics, created_at)
-        VALUES (gen_random_uuid(), :child, :conn, 'c@c.us', 'private',
-                'Asia/Jerusalem', :ws, :we, TRUE, 'target', 's', 'r',
-                '["m1"]', '[]', 'gpt-6-luna',
+        VALUES (gen_random_uuid(), :child, :conn, :chat, 'private',
+                'Asia/Jerusalem', :ws, :we, NULL, 'target', '', :reason,
+                '[]', '[]', 'gpt-6-luna',
                 'cognitive-v1-hebrew-draft', '2026-12-21.1',
-                CAST(:diag1 AS jsonb), :today),
-               (gen_random_uuid(), :child, :conn, 'c@c.us', 'private',
-                'Asia/Jerusalem', :ws, :we, TRUE, 'target', 's', 'r',
-                '["m1"]', '[]', 'gpt-6-luna',
-                'cognitive-v1-hebrew-draft', '2026-12-21.1',
-                CAST(:diag2 AS jsonb), :week),
-               (gen_random_uuid(), :child, :conn, 'c@c.us', 'private',
-                'Asia/Jerusalem', :ws, :we, NULL, 'target', 's', 'r',
-                '[]', '[]', 'none', 'none', 'none',
-                CAST(:skipped AS jsonb), :today)
+                CAST(:d AS jsonb), :at)
         """,
         {
             "child": child,
             "conn": conn,
-            "ws": NOW - timedelta(hours=3),
-            "we": NOW - timedelta(hours=2),
-            "today": NOW - timedelta(hours=2),
-            "week": NOW - timedelta(days=6),
-            "diag1": cognitive_diagnostics(),
-            "diag2": second,
-            "skipped": json.dumps({"analysis_mode": "cognitive", "llm_skipped": True}),
+            "chat": chat,
+            "reason": reason,
+            "d": diagnostics,
+            "ws": created_at - timedelta(hours=1),
+            "we": created_at,
+            "at": created_at,
         },
     )
     await _exec(
@@ -781,24 +791,135 @@ async def test_cognitive_taxonomy_counts_deduplicate_across_mapped_rows(
             window_end, target_version, significant_exposure, category,
             summary, reason, evidence_message_ids, input_message_ids, model,
             prompt_version, analyzer_version, diagnostics, created_at)
+        VALUES (gen_random_uuid(), :child, :conn, :chat, 'private',
+                'Asia/Jerusalem', :ws, :we, 1, FALSE, NULL, '', :reason,
+                '[]', '[]', 'gpt-6-luna', 'cognitive-v1-hebrew-draft',
+                '2026-12-21.1', CAST(:d AS jsonb), :at)
+        """,
+        {
+            "child": child,
+            "conn": conn,
+            "chat": chat,
+            "reason": reason,
+            "d": diagnostics,
+            "ws": created_at - timedelta(hours=1),
+            "we": created_at,
+            "at": created_at,
+        },
+    )
+
+
+async def test_cognitive_taxonomy_reconciles_batches_situations_and_harms(
+    session_factory, clean_db
+) -> None:
+    """Every cognitive batch persists one Security-mapped and one
+    Exposure-mapped row carrying the SAME cognitive diagnostics — the
+    taxonomy section must count each batch once (Security rows only),
+    correlate each harm's severity and likelihood by its harm identifier
+    within the batch (a split record pair is ONE harm, never two), keep
+    genuinely-missing assessment sides as unknown, and reconcile the
+    analysis/situation/harm summary against the batch markers."""
+    child = await _insert_user(session_factory, "+972500000321", "Noa")
+    conn = await _insert_connection(session_factory, child)
+    today = NOW - timedelta(hours=2)
+    week = NOW - timedelta(days=6)
+
+    def diagnostics(harms: list[dict]) -> str:
+        return json.dumps(
+            {
+                "analysis_mode": "cognitive",
+                "cognitive_status": "ready",
+                "cognitive_policy_decision": "no_alert",
+                "cognitive_harm_assessments": harms,
+                "cognitive_event_role_counts": {"target": len(harms) or 1},
+                "cognitive_conversation_role_counts": {"recipient": 1},
+                "cognitive_reality_counts": {"occurred": 1},
+                "cognitive_communication_mode_counts": {"literal": 1},
+            }
+        )
+
+    # Batch 1 (today): two situations — one harm with a complete pair,
+    # one harm persisted as a split (severity-only + likelihood-only)
+    # record pair, the known telemetry correlation artifact.
+    batch1_harms = [
+        {"harm_id": "H1", "severity": "high", "likelihood": "evident"},
+        {"harm_id": "H1", "severity": "low", "likelihood": None},
+        {"harm_id": "H1", "severity": None, "likelihood": "possible"},
+    ]
+    await _insert_cognitive_marker(
+        session_factory,
+        child=child,
+        status="success",
+        cognitive_status="ready",
+        policy="no_alert",
+        situations=2,
+        harms=batch1_harms[:1] + [batch1_harms[1]],
+        created_at=today,
+    )
+    await _insert_cognitive_assessment_pair(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat="c@c.us",
+        diagnostics=diagnostics(batch1_harms),
+        created_at=today,
+    )
+    # Batch 2 (week-old, requires review): one situation, one harm with a
+    # genuinely missing likelihood side (never fabricated, never merged).
+    batch2_harms = [{"harm_id": "H1", "severity": "moderate", "likelihood": None}]
+    await _insert_cognitive_marker(
+        session_factory,
+        child=child,
+        status="success",
+        cognitive_status="requires_review",
+        policy="review",
+        situations=1,
+        harms=batch2_harms,
+        created_at=week,
+    )
+    await _insert_cognitive_assessment_pair(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat="c@c.us",
+        diagnostics=diagnostics(batch2_harms),
+        created_at=week,
+        review=True,
+    )
+    # Batch 3 (today): a technical failure — one situation was extracted
+    # before the analysis failed; no assessment rows persist.
+    await _insert_cognitive_marker(
+        session_factory,
+        child=child,
+        status="error",
+        cognitive_status="unresolved",
+        policy="unresolved",
+        situations=1,
+        harms=[],
+        created_at=today,
+    )
+    # A non-cognitive operational-null security row (llm_skipped — backend
+    # gate, no analyzer call) that must be excluded everywhere.
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO guard_simple_assessments (id, child_user_id, connection_id,
+            chat_id, chat_type, timezone, window_start, window_end,
+            parent_should_know, child_role, summary, reason,
+            evidence_message_ids, input_message_ids, model, prompt_version,
+            analyzer_version, diagnostics, created_at)
         VALUES (gen_random_uuid(), :child, :conn, 'c@c.us', 'private',
-                'Asia/Jerusalem', :ws, :we, 1, FALSE, NULL, '', 'r', '[]',
-                '[]', 'gpt-6-luna', 'cognitive-v1-hebrew-draft',
-                '2026-12-21.1', CAST(:diag1 AS jsonb), :today),
-               (gen_random_uuid(), :child, :conn, 'c@c.us', 'private',
-                'Asia/Jerusalem', :ws, :we, 1, FALSE, NULL, '', 'r', '[]',
-                '[]', 'gpt-6-luna', 'cognitive-v1-hebrew-draft',
-                '2026-12-21.1', CAST(:diag2 AS jsonb), :week)
+                'Asia/Jerusalem', :ws, :we, NULL, 'target', 's', 'r',
+                '[]', '[]', 'none', 'none', 'none',
+                CAST(:skipped AS jsonb), :at)
         """,
         {
             "child": child,
             "conn": conn,
             "ws": NOW - timedelta(hours=3),
             "we": NOW - timedelta(hours=2),
-            "today": NOW - timedelta(hours=2),
-            "week": NOW - timedelta(days=6),
-            "diag1": cognitive_diagnostics(),
-            "diag2": second,
+            "at": today,
+            "skipped": json.dumps({"analysis_mode": "cognitive", "llm_skipped": True}),
         },
     )
 
@@ -810,12 +931,39 @@ async def test_cognitive_taxonomy_counts_deduplicate_across_mapped_rows(
     result = await service.overview(period="30d")
     section = result["sections"]["cognitive"]
     assert section["available"] is True
+    summary = section["summary"]
+    # Analysis level: 3 batches = 2 successful (ready + requires_review)
+    # + 1 technical failure.
+    assert summary["batches"] == {
+        "total": 3,
+        "successful": 2,
+        "technical_failures": 1,
+        "requires_review": 1,
+    }
+    # Situation level: 2 + 1 + 1 situations; the three H1 records mark
+    # three harm-bearing situations (batch 1's two situations and batch
+    # 2's one), the failed batch's situation counts without observed
+    # harms.
+    assert summary["situations"] == {
+        "total": 4,
+        "with_harms": 3,
+        "without_harms": 1,
+    }
+    # Harm level: the split pair correlates into ONE complete harm; batch
+    # 2's harm keeps its missing likelihood (incomplete, unknown).
+    assert summary["harms"] == {
+        "total": 3,
+        "complete": 2,
+        "incomplete": 1,
+        "missing_severity": 0,
+        "missing_likelihood": 1,
+    }
 
     def pairs(rows, key):
         return {(r[key], r["count"]) for r in rows}
 
-    # Harms correlated by identifier — one record per harm, counted ONCE
-    # per batch despite the identical Exposure-mapped rows.
+    # Deduplicated across the two mapped rows per batch and reconciled:
+    # matrix, severity and likelihood all sum to the harm total.
     assert pairs(section["severity_counts"], "severity") == {
         ("high", 1),
         ("low", 1),
@@ -824,33 +972,25 @@ async def test_cognitive_taxonomy_counts_deduplicate_across_mapped_rows(
     assert pairs(section["likelihood_counts"], "likelihood") == {
         ("evident", 1),
         ("possible", 1),
-        ("likely", 1),
+        (None, 1),
     }
     assert {
         (r["severity"], r["likelihood"], r["count"]) for r in section["harm_pairs"]
     } == {
         ("high", "evident", 1),
         ("low", "possible", 1),
-        ("moderate", "likely", 1),
+        ("moderate", None, 1),
     }
+    total = summary["harms"]["total"]
+    assert sum(r["count"] for r in section["harm_pairs"]) == total
+    assert sum(r["count"] for r in section["severity_counts"]) == total
+    assert sum(r["count"] for r in section["likelihood_counts"]) == total
     # Situation-level label occurrences — deduplicated the same way, and
     # the llm_skipped row (no cognitive diagnostics) contributes nothing.
-    assert pairs(section["event_role_counts"], "label") == {
-        ("target", 1),
-        ("witness", 1),
-    }
-    assert pairs(section["conversation_role_counts"], "label") == {
-        ("recipient", 1),
-        ("sender", 1),
-    }
-    assert pairs(section["reality_counts"], "label") == {
-        ("occurred", 1),
-        ("planned", 1),
-    }
-    assert pairs(section["communication_mode_counts"], "label") == {
-        ("literal", 1),
-        ("joking", 1),
-    }
+    assert pairs(section["event_role_counts"], "label") == {("target", 4)}
+    assert pairs(section["conversation_role_counts"], "label") == {("recipient", 2)}
+    assert pairs(section["reality_counts"], "label") == {("occurred", 2)}
+    assert pairs(section["communication_mode_counts"], "label") == {("literal", 2)}
     # The exact supported values ship with the section (pinned schemas).
     assert section["label_sets"]["severity"] == [
         "none",
@@ -860,13 +1000,33 @@ async def test_cognitive_taxonomy_counts_deduplicate_across_mapped_rows(
         "uncertain",
     ]
 
-    # The 24h window covers only today's batch — the week-old batch and
+    # The 24h window covers only today's batches — the week-old batch and
     # the llm_skipped row stay out.
     recent = await service.overview(period="24h")
-    assert {
-        (r["severity"], r["count"])
-        for r in recent["sections"]["cognitive"]["severity_counts"]
-    } == {("high", 1), ("low", 1)}
+    recent_section = recent["sections"]["cognitive"]
+    assert recent_section["available"] is True
+    assert recent_section["summary"]["batches"] == {
+        "total": 2,
+        "successful": 1,
+        "technical_failures": 1,
+        "requires_review": 0,
+    }
+    assert recent_section["summary"]["situations"] == {
+        "total": 3,
+        "with_harms": 2,
+        "without_harms": 1,
+    }
+    assert recent_section["summary"]["harms"] == {
+        "total": 2,
+        "complete": 2,
+        "incomplete": 0,
+        "missing_severity": 0,
+        "missing_likelihood": 0,
+    }
+    assert pairs(recent_section["severity_counts"], "severity") == {
+        ("high", 1),
+        ("low", 1),
+    }
 
     # Legacy mode keeps the current presentation — no cognitive section.
     legacy = GuardOverviewService(
