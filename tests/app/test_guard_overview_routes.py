@@ -1299,7 +1299,7 @@ def test_guard_overview_cognitive_summary_renders_reconciled_levels() -> None:
         available: true,
         summary: {
           batches: {total: 5, successful: 4, technical_failures: 1, requires_review: 0},
-          situations: {total: 7, with_harms: 3, without_harms: 4},
+          situations: {total: 7, with_harms: 3, without_harms: 3, unknown: 1},
           harms: {total: 4, complete: 2, incomplete: 2, missing_severity: 1, missing_likelihood: 1},
         },
         label_sets: {
@@ -1331,11 +1331,20 @@ def test_guard_overview_cognitive_summary_renders_reconciled_levels() -> None:
     }
     for (const chip of ['Total analysis batches', 'Successful analyses', 'Technical failures',
                         'Total extracted situations', 'Situations with harms', 'Situations without harms',
-                        'Total detected harms', 'Complete severity + likelihood', 'Incomplete assessments']) {
+                        'Harm status unknown', 'Total detected harms', 'Complete severity + likelihood',
+                        'Incomplete assessments']) {
       if (!discovery.includes(chip)) throw new Error('summary chip missing: ' + chip);
     }
     if (!discovery.includes('Cognitive Analysis Summary')) {
       throw new Error('summary heading missing');
+    }
+    // Failed-analysis situations are unknown, never counted as without
+    // harms, and the correlation gate is disclosed.
+    if (!discovery.includes('their harm status is unknown, never "no harms"')) {
+      throw new Error('unknown-situation note missing');
+    }
+    if (!discovery.includes('correlated into one harm only when its batch analyzed a single situation')) {
+      throw new Error('correlation-gate note missing');
     }
     // Missing-side breakdown note distinguishing unknown from 'uncertain'.
     if (!discovery.includes('missing severity') || !discovery.includes('missing data (unknown), distinct from the analyzer') || !discovery.includes('&#39;uncertain&#39; label')) {

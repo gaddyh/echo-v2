@@ -816,35 +816,48 @@ async def test_cognitive_taxonomy_reconciles_batches_situations_and_harms(
     Exposure-mapped row carrying the SAME cognitive diagnostics — the
     taxonomy section must count each batch once (Security rows only),
     correlate each harm's severity and likelihood by its harm identifier
-    within the batch (a split record pair is ONE harm, never two), keep
-    genuinely-missing assessment sides as unknown, and reconcile the
-    analysis/situation/harm summary against the batch markers."""
+    within the batch (a split record pair merges ONLY in a
+    single-situation batch, where the harm id is unique; in a
+    multi-situation batch complementary one-sided records stay separate
+    incomplete harms), keep genuinely-missing assessment sides as
+    unknown, and reconcile the analysis/situation/harm summary against
+    the batch markers — with situations inside technically-failed
+    attempts reported as unknown, never "without harms"."""
     child = await _insert_user(session_factory, "+972500000321", "Noa")
     conn = await _insert_connection(session_factory, child)
     today = NOW - timedelta(hours=2)
     week = NOW - timedelta(days=6)
 
-    def diagnostics(harms: list[dict]) -> str:
+    def diagnostics(harms: list[dict], situations: int) -> str:
         return json.dumps(
             {
                 "analysis_mode": "cognitive",
                 "cognitive_status": "ready",
                 "cognitive_policy_decision": "no_alert",
+                "cognitive_calls_by_stage": {
+                    "situation_discovery": 1,
+                    "message_mapping": 1,
+                    "dual_identity": situations,
+                    "harm_identification": situations,
+                    "severity_focal_harm_assessment": len(harms),
+                    "likelihood_focal_harm_assessment": len(harms),
+                },
                 "cognitive_harm_assessments": harms,
-                "cognitive_event_role_counts": {"target": len(harms) or 1},
+                "cognitive_event_role_counts": {"target": 1},
                 "cognitive_conversation_role_counts": {"recipient": 1},
                 "cognitive_reality_counts": {"occurred": 1},
                 "cognitive_communication_mode_counts": {"literal": 1},
             }
         )
 
-    # Batch 1 (today): two situations — one harm with a complete pair,
-    # one harm persisted as a split (severity-only + likelihood-only)
-    # record pair, the known telemetry correlation artifact.
+    # Batch 1 (today, ONE situation): H1 with a complete pair plus H2
+    # persisted as a split (severity-only + likelihood-only) record pair —
+    # the known telemetry correlation artifact, merged here because the
+    # harm id is unique within a single-situation batch.
     batch1_harms = [
         {"harm_id": "H1", "severity": "high", "likelihood": "evident"},
-        {"harm_id": "H1", "severity": "low", "likelihood": None},
-        {"harm_id": "H1", "severity": None, "likelihood": "possible"},
+        {"harm_id": "H2", "severity": "low", "likelihood": None},
+        {"harm_id": "H2", "severity": None, "likelihood": "possible"},
     ]
     await _insert_cognitive_marker(
         session_factory,
@@ -852,7 +865,7 @@ async def test_cognitive_taxonomy_reconciles_batches_situations_and_harms(
         status="success",
         cognitive_status="ready",
         policy="no_alert",
-        situations=2,
+        situations=1,
         harms=batch1_harms[:1] + [batch1_harms[1]],
         created_at=today,
     )
@@ -861,20 +874,45 @@ async def test_cognitive_taxonomy_reconciles_batches_situations_and_harms(
         child=child,
         conn=conn,
         chat="c@c.us",
-        diagnostics=diagnostics(batch1_harms),
+        diagnostics=diagnostics(batch1_harms, 1),
         created_at=today,
     )
-    # Batch 2 (week-old, requires review): one situation, one harm with a
-    # genuinely missing likelihood side (never fabricated, never merged).
-    batch2_harms = [{"harm_id": "H1", "severity": "moderate", "likelihood": None}]
+    # Batch 2 (today, TWO situations): complementary one-sided records
+    # sharing the harm id — the same id may belong to different
+    # situations, so they are NOT correlated; both stay incomplete.
+    batch2_harms = [
+        {"harm_id": "H1", "severity": "low", "likelihood": None},
+        {"harm_id": "H1", "severity": None, "likelihood": "evident"},
+    ]
+    await _insert_cognitive_marker(
+        session_factory,
+        child=child,
+        status="success",
+        cognitive_status="ready",
+        policy="no_alert",
+        situations=2,
+        harms=batch2_harms,
+        created_at=today,
+    )
+    await _insert_cognitive_assessment_pair(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat="c@c.us",
+        diagnostics=diagnostics(batch2_harms, 2),
+        created_at=today,
+    )
+    # Batch 3 (week-old, requires review, TWO situations): one harm
+    # covering one situation; the other situation has no harms.
+    batch3_harms = [{"harm_id": "H1", "severity": "moderate", "likelihood": "likely"}]
     await _insert_cognitive_marker(
         session_factory,
         child=child,
         status="success",
         cognitive_status="requires_review",
         policy="review",
-        situations=1,
-        harms=batch2_harms,
+        situations=2,
+        harms=batch3_harms,
         created_at=week,
     )
     await _insert_cognitive_assessment_pair(
@@ -882,12 +920,13 @@ async def test_cognitive_taxonomy_reconciles_batches_situations_and_harms(
         child=child,
         conn=conn,
         chat="c@c.us",
-        diagnostics=diagnostics(batch2_harms),
+        diagnostics=diagnostics(batch3_harms, 2),
         created_at=week,
         review=True,
     )
-    # Batch 3 (today): a technical failure — one situation was extracted
-    # before the analysis failed; no assessment rows persist.
+    # Batch 4 (today): a technical failure — one situation was extracted
+    # before the analysis failed; no assessment rows persist, so that
+    # situation's harm status is unknown.
     await _insert_cognitive_marker(
         session_factory,
         child=child,
@@ -932,30 +971,32 @@ async def test_cognitive_taxonomy_reconciles_batches_situations_and_harms(
     section = result["sections"]["cognitive"]
     assert section["available"] is True
     summary = section["summary"]
-    # Analysis level: 3 batches = 2 successful (ready + requires_review)
-    # + 1 technical failure.
+    # Analysis level: 4 batches = 3 successful (2 ready + 1 requires
+    # review) + 1 technical failure.
     assert summary["batches"] == {
-        "total": 3,
-        "successful": 2,
+        "total": 4,
+        "successful": 3,
         "technical_failures": 1,
         "requires_review": 1,
     }
-    # Situation level: 2 + 1 + 1 situations; the three H1 records mark
-    # three harm-bearing situations (batch 1's two situations and batch
-    # 2's one), the failed batch's situation counts without observed
-    # harms.
+    # Situation level: 1 + 2 + 2 + 1 extracted situations; the four H1
+    # records mark four harm-bearing situations; batch 3's second
+    # situation has no harms; the failed attempt's situation is unknown.
     assert summary["situations"] == {
-        "total": 4,
-        "with_harms": 3,
+        "total": 6,
+        "with_harms": 4,
         "without_harms": 1,
+        "unknown": 1,
     }
-    # Harm level: the split pair correlates into ONE complete harm; batch
-    # 2's harm keeps its missing likelihood (incomplete, unknown).
+    # Harm level: batch 1's split pair correlates into ONE complete harm
+    # (single-situation batch); batch 2's complementary records stay two
+    # incomplete harms (multi-situation batch — no fabricated pairing);
+    # batch 3's harm is complete.
     assert summary["harms"] == {
-        "total": 3,
-        "complete": 2,
-        "incomplete": 1,
-        "missing_severity": 0,
+        "total": 5,
+        "complete": 3,
+        "incomplete": 2,
+        "missing_severity": 1,
         "missing_likelihood": 1,
     }
 
@@ -966,12 +1007,14 @@ async def test_cognitive_taxonomy_reconciles_batches_situations_and_harms(
     # matrix, severity and likelihood all sum to the harm total.
     assert pairs(section["severity_counts"], "severity") == {
         ("high", 1),
-        ("low", 1),
+        ("low", 2),
         ("moderate", 1),
+        (None, 1),
     }
     assert pairs(section["likelihood_counts"], "likelihood") == {
-        ("evident", 1),
+        ("evident", 2),
         ("possible", 1),
+        ("likely", 1),
         (None, 1),
     }
     assert {
@@ -979,7 +1022,9 @@ async def test_cognitive_taxonomy_reconciles_batches_situations_and_harms(
     } == {
         ("high", "evident", 1),
         ("low", "possible", 1),
-        ("moderate", None, 1),
+        ("low", None, 1),
+        (None, "evident", 1),
+        ("moderate", "likely", 1),
     }
     total = summary["harms"]["total"]
     assert sum(r["count"] for r in section["harm_pairs"]) == total
@@ -987,10 +1032,10 @@ async def test_cognitive_taxonomy_reconciles_batches_situations_and_harms(
     assert sum(r["count"] for r in section["likelihood_counts"]) == total
     # Situation-level label occurrences — deduplicated the same way, and
     # the llm_skipped row (no cognitive diagnostics) contributes nothing.
-    assert pairs(section["event_role_counts"], "label") == {("target", 4)}
-    assert pairs(section["conversation_role_counts"], "label") == {("recipient", 2)}
-    assert pairs(section["reality_counts"], "label") == {("occurred", 2)}
-    assert pairs(section["communication_mode_counts"], "label") == {("literal", 2)}
+    assert pairs(section["event_role_counts"], "label") == {("target", 3)}
+    assert pairs(section["conversation_role_counts"], "label") == {("recipient", 3)}
+    assert pairs(section["reality_counts"], "label") == {("occurred", 3)}
+    assert pairs(section["communication_mode_counts"], "label") == {("literal", 3)}
     # The exact supported values ship with the section (pinned schemas).
     assert section["label_sets"]["severity"] == [
         "none",
@@ -1001,31 +1046,34 @@ async def test_cognitive_taxonomy_reconciles_batches_situations_and_harms(
     ]
 
     # The 24h window covers only today's batches — the week-old batch and
-    # the llm_skipped row stay out.
+    # the llm_skipped row stay out. The failed attempt's situation stays
+    # unknown; batch 2's complementary records stay incomplete.
     recent = await service.overview(period="24h")
     recent_section = recent["sections"]["cognitive"]
     assert recent_section["available"] is True
     assert recent_section["summary"]["batches"] == {
-        "total": 2,
-        "successful": 1,
+        "total": 3,
+        "successful": 2,
         "technical_failures": 1,
         "requires_review": 0,
     }
     assert recent_section["summary"]["situations"] == {
-        "total": 3,
-        "with_harms": 2,
-        "without_harms": 1,
+        "total": 4,
+        "with_harms": 3,
+        "without_harms": 0,
+        "unknown": 1,
     }
     assert recent_section["summary"]["harms"] == {
-        "total": 2,
+        "total": 4,
         "complete": 2,
-        "incomplete": 0,
-        "missing_severity": 0,
-        "missing_likelihood": 0,
+        "incomplete": 2,
+        "missing_severity": 1,
+        "missing_likelihood": 1,
     }
     assert pairs(recent_section["severity_counts"], "severity") == {
         ("high", 1),
-        ("low", 1),
+        ("low", 2),
+        (None, 1),
     }
 
     # Legacy mode keeps the current presentation — no cognitive section.

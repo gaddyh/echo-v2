@@ -221,28 +221,39 @@ def _correlate_harm_records(
     within each batch (its analysis context).
 
     Each row is one persisted assessment side: (batch, harm id,
-    severity, likelihood). Complete records pass through. A severity-only
-    and a likelihood-only record for the same harm id within one batch
-    are correlated into ONE complete record — the two sides of a single
-    harm whose situation-local pairing could not run when they were
-    persisted (the telemetry correlation artifact; the analyzer itself
-    paired them internally). The merge is only attempted for an
-    unambiguous one-to-one pair; anything else stays incomplete (a side
-    that was never observed stays missing, never fabricated).
+    severity, likelihood) plus the batch's processed-situation count.
+    Complete records pass through. A severity-only and a likelihood-only
+    record for the same harm id are correlated into ONE complete record
+    ONLY when the batch analyzed exactly one situation — the pinned
+    runtime assigns sequential ids ``H1..Hn`` per situation, so within a
+    single-situation batch a harm id uniquely identifies one harm and
+    the two one-sided records are provably its two sides (the telemetry
+    correlation artifact; the analyzer itself paired them internally).
+    In a multi-situation batch the same id may belong to different
+    situations, so no merge is attempted — one-sided records stay
+    separate incomplete harms rather than risk pairing a severity from
+    one situation with a likelihood from another. A side that was never
+    observed stays missing, never fabricated.
     """
-    by_batch: dict[str, list[dict[str, Any]]] = {}
+    by_batch: dict[str, dict[str, Any]] = {}
     for row in rows:
-        by_batch.setdefault(str(row["assessment_id"]), []).append(
+        batch = by_batch.setdefault(
+            str(row["assessment_id"]), {"situations": None, "records": []}
+        )
+        batch["records"].append(
             {
                 "harm_id": row["harm_id"],
                 "severity": row["severity"],
                 "likelihood": row["likelihood"],
             }
         )
+        if row.get("batch_situations") is not None:
+            batch["situations"] = int(row["batch_situations"])
     correlated: list[dict[str, Any]] = []
-    for records in by_batch.values():
+    for batch in by_batch.values():
+        single_situation = batch["situations"] == 1
         by_harm: dict[str, list[dict[str, Any]]] = {}
-        for record in records:
+        for record in batch["records"]:
             by_harm.setdefault(str(record["harm_id"]), []).append(record)
         for harm_records in by_harm.values():
             complete = [
@@ -261,7 +272,11 @@ def _correlate_harm_records(
                 if record["severity"] is None and record["likelihood"] is not None
             ]
             correlated.extend(complete)
-            if len(severity_only) == 1 and len(likelihood_only) == 1:
+            if (
+                single_situation
+                and len(severity_only) == 1
+                and len(likelihood_only) == 1
+            ):
                 correlated.append(
                     {
                         "harm_id": severity_only[0]["harm_id"],
@@ -849,22 +864,32 @@ class GuardOverviewService:
           ``guard_cognitive`` batch marker rows in the AI usage ledger —
           one marker per analyzed window attempt, including technical
           failures (whose stages ran but whose analysis was never
-          persisted). Situations are the per-situation identity stage
-          calls (``dual_identity``) summed over markers, so situations
-          extracted inside technically-failed batches still count.
+          persisted). Extracted situations are the per-situation
+          identity stage calls (``dual_identity``) summed over markers —
+          a per-attempt count.
+        - **Situation level**: situations with observed harms are the
+          ``H1`` records — the pinned runtime assigns each situation's
+          harms sequential ids ``H1..Hn``, so every harm-bearing
+          situation contributes exactly one ``H1``. ``without_harms``
+          covers only situations whose analysis PERSISTED (completed,
+          no detected harms); situations inside technically-failed
+          attempts are reported separately as ``unknown`` — their
+          analysis never completed, so their harm status is unknown,
+          never "no harms". A later successful batch in the same chat
+          may have re-analyzed a failed attempt's pending messages
+          (counted there as with/without harms — the per-attempt total
+          counts both).
         - **Harm level** (severity, likelihood, their correlation): one
           record per assessed harm read from the persisted analysis
           results (Security-mapped rows only), correlated by the
-          situation-local harm identifier within its batch — a severity-only
-          and a likelihood-only record for the same harm id in the same
-          batch are ONE harm whose two assessment sides were persisted
-          separately (the known telemetry correlation artifact), never
-          two harms. A side that was genuinely never observed stays
+          situation-local harm identifier within its batch — a
+          severity-only and a likelihood-only record for the same harm
+          id merge into ONE complete harm ONLY in a single-situation
+          batch (where the harm id uniquely identifies one harm); in a
+          multi-situation batch the same id may belong to different
+          situations, so one-sided records stay separate incomplete
+          harms. A side that was genuinely never observed stays
           missing (rendered unknown), never fabricated.
-        - **Situation level**: situations with observed harms are the
-          ``H1`` records — the pinned runtime assigns each situation's
-          harms sequential ids ``H1..Hn``, so every harm-bearing situation
-          contributes exactly one ``H1``.
         - **Situation-level label axes** (identity/reality/
           communication-mode): each label occurrence in a per-situation
           list counts once — occurrences, not unique situations.
@@ -891,11 +916,26 @@ class GuardOverviewService:
             """,
             {"since": since},
         )
+        persisted = await self._one(
+            session,
+            f"""
+            SELECT coalesce(
+                       sum((a.diagnostics->'cognitive_calls_by_stage'
+                            ->>'{COGNITIVE_SITUATION_STAGE}')::int), 0
+                   ) AS situations
+              FROM guard_simple_assessments a
+             WHERE a.created_at >= :since
+               AND a.diagnostics->>'cognitive_status' IS NOT NULL
+            """,
+            {"since": since},
+        )
         harm_records = await self._rows(
             session,
-            """
+            f"""
             SELECT a.id AS assessment_id, item->>'harm_id' AS harm_id,
-                   item->>'severity' AS severity, item->>'likelihood' AS likelihood
+                   item->>'severity' AS severity, item->>'likelihood' AS likelihood,
+                   a.diagnostics->'cognitive_calls_by_stage'
+                       ->>'{COGNITIVE_SITUATION_STAGE}' AS batch_situations
               FROM guard_simple_assessments a,
                    jsonb_array_elements(
                        a.diagnostics->'cognitive_harm_assessments') AS item
@@ -939,6 +979,7 @@ class GuardOverviewService:
         total_batches = int(batches["total"] or 0)
         technical_failures = int(batches["technical_failures"] or 0)
         total_situations = int(batches["situations"] or 0)
+        persisted_situations = int(persisted["situations"] or 0)
         situations_with_harms = sum(
             1
             for record in harms
@@ -956,7 +997,8 @@ class GuardOverviewService:
             "situations": {
                 "total": total_situations,
                 "with_harms": situations_with_harms,
-                "without_harms": total_situations - situations_with_harms,
+                "without_harms": persisted_situations - situations_with_harms,
+                "unknown": total_situations - persisted_situations,
             },
             "harms": {
                 "total": total_harms,
@@ -970,11 +1012,19 @@ class GuardOverviewService:
         # never silently dropped observations.
         if summary["batches"]["successful"] + technical_failures != total_batches:
             raise ValueError("cognitive batch summary does not reconcile")
+        if situations_with_harms > persisted_situations:
+            raise ValueError("harm-bearing situations exceed persisted situations")
         if (
-            summary["situations"]["with_harms"] + summary["situations"]["without_harms"]
+            summary["situations"]["with_harms"]
+            + summary["situations"]["without_harms"]
+            + summary["situations"]["unknown"]
             != total_situations
         ):
             raise ValueError("cognitive situation summary does not reconcile")
+        if summary["situations"]["without_harms"] < 0 or (
+            summary["situations"]["unknown"] < 0
+        ):
+            raise ValueError("persisted situations exceed extracted situations")
         if complete + summary["harms"]["incomplete"] != total_harms:
             raise ValueError("cognitive harm summary does not reconcile")
         if sum(harm_pairs.values()) != total_harms:
@@ -1024,20 +1074,26 @@ class GuardOverviewService:
                 "analyzer is active (cognitive assessments carry no legacy "
                 "category; Newsletter categories keep their own reporting). "
                 "Severity and likelihood are per-harm labels correlated by "
-                "harm identifier within each batch; a side that was never "
-                "observed reports unknown, never a fabricated value — and "
-                "unknown is distinct from the explicit 'uncertain' label "
-                "(semantic uncertainty). Analysis batches, situations and "
-                "harms are distinct counting units: a batch extracts "
-                "situations, situations carry harms, harms carry one "
-                "severity and one likelihood assessment. Identity, reality "
-                "and communication-mode labels are per-situation "
-                "occurrences (a situation may carry several). Harm counts "
-                "are deduplicated across the two mapped assessment rows "
-                "per batch (Security-mapped rows only); situations are "
-                "counted from the batch markers, so situations inside "
-                "technically-failed batches count as without observed "
-                "harms. The frozen deterministic policy combines severity "
+                "harm identifier within each batch — a split severity-only/"
+                "likelihood-only record pair is correlated into one harm only "
+                "when the batch analyzed a single situation (where the harm "
+                "id is unique); a side that was never observed reports "
+                "unknown, never a fabricated value — and unknown is distinct "
+                "from the explicit 'uncertain' label (semantic uncertainty). "
+                "Analysis batches, situations and harms are distinct "
+                "counting units: a batch extracts situations, situations "
+                "carry harms, harms carry one severity and one likelihood "
+                "assessment. Situations without harms cover only persisted "
+                "(completed) analyses; situations inside technically-failed "
+                "attempts are reported separately as unknown — their harm "
+                "status is unknown, never 'no harms' (a later successful "
+                "batch in the same chat may have re-analyzed a failed "
+                "attempt's pending messages; the per-attempt situation total "
+                "counts both). Identity, reality and communication-mode "
+                "labels are per-situation occurrences (a situation may carry "
+                "several). Harm counts are deduplicated across the two "
+                "mapped assessment rows per batch (Security-mapped rows "
+                "only). The frozen deterministic policy combines severity "
                 "and likelihood; Echo never recomputes it — policy outcomes "
                 "come from the Operations Center snapshot's cognitive "
                 "breakdown."

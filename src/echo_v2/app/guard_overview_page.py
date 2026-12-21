@@ -364,12 +364,13 @@ ${levelChips('Situation level','one per extracted situation',[
   ['Total extracted situations',ss.total,'oc-tech'],
   ['Situations with harms',ss.with_harms,'oc-alert'],
   ['Situations without harms',ss.without_harms,'oc-noalert'],
-],'Situations inside technically-failed batches count without observed harms — their analysis was never persisted.')}
+  ['Harm status unknown',ss.unknown,'oc-review'],
+],'Without-harms covers only persisted (completed) analyses. Unknown are situations inside technically-failed attempts — their harm status is unknown, never "no harms" (a later successful batch in the same chat may have re-analyzed the failed attempt\u2019s pending messages; the per-attempt situation total counts both).')}
 ${levelChips('Harm level','one per assessed harm',[
   ['Total detected harms',sh.total,'oc-tech'],
   ['Complete severity + likelihood',sh.complete,'oc-noalert'],
   ['Incomplete assessments',sh.incomplete,'oc-review'],
-],sh.incomplete!=null&&sh.incomplete?`${num(sh.missing_severity)} missing severity · ${num(sh.missing_likelihood)} missing likelihood — a side never observed is missing data (unknown), distinct from the analyzer's explicit 'uncertain' label.`:'')}`:'';
+],sh.incomplete!=null&&sh.incomplete?`${num(sh.missing_severity)} missing severity · ${num(sh.missing_likelihood)} missing likelihood — a side never observed is missing data (unknown), distinct from the analyzer's explicit 'uncertain' label. A split severity-only/likelihood-only pair is correlated into one harm only when its batch analyzed a single situation; otherwise one-sided records stay separate incomplete harms.`:'')}`:'';
   target.innerHTML=`<h3 style="margin:0 0 6px">Cognitive Analyzer harm taxonomy</h3>
 <p class="tiny">The active analyzer's actual category breakdown — per-harm severity and likelihood (correlated by harm identifier within each batch), per-situation identity, reality and communication-mode labels. Counts are deduplicated across the two mapped assessment rows per batch. The frozen deterministic policy combines severity and likelihood into the policy outcomes below; technical failures are reported separately from policy outcomes. ${esc(section.notes||'')}</p>
 ${summaryBlock}
@@ -387,7 +388,7 @@ ${technical.map(([label,count])=>`<div class="ochip oc-tech"><b>${num(count)}</b
 <div class="heat"><div class="hl"></div>${likLabels.map(l=>`<div class="hl">${l===null?'unknown':esc(l)}</div>`).join('')}${heatRows}</div>
 <h3 style="margin:14px 0 6px">Situation understanding</h3>
 <div class="dists">${distChart('Harm severity',severity,'per harm',harmUnknown('severity'))}${distChart('Harm likelihood',likelihood,'per harm',harmUnknown('likelihood'))}${distChart('Identity — event role',eventRole,'per situation')}${distChart('Identity — conversation role',conversationRole,'per situation')}${distChart('Reality',reality,'per situation')}${distChart('Communication mode',mode,'per situation')}</div>
-<p class="tiny" style="margin-top:8px">Harm-level charts count one bar per assessed harm; 'unknown' is a missing assessment side, never the analyzer's 'uncertain' label. Situation-level charts count label occurrences — a situation may carry several labels on one axis.</p>`;
+<p class="tiny" style="margin-top:8px">Harm-level charts count one bar per assessed harm; 'unknown' is a missing assessment side, never the analyzer's 'uncertain' label, and a split severity/likelihood pair is correlated into one harm only when its batch analyzed a single situation. Situation-level charts count label occurrences — a situation may carry several labels on one axis.</p>`;
 }
 function renderDetail(overview){
   const incidents=overview.sections?.incidents||{},assessments=overview.sections?.assessments||{};

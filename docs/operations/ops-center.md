@@ -240,36 +240,40 @@ surfaces. For AI-cost metric semantics, see
     units explicit and numerically reconciled — analysis level (total
     batches = successful + technical failures, from the batch
     markers), situation level (total extracted situations = with
-    harms + without harms; situations counted from the markers'
-    per-situation identity calls, so situations inside technically
-    failed batches count without observed harms) and harm level
-    (total detected harms = complete + incomplete severity/likelihood
-    assessments). Below it: colored policy-outcome chips (requires
-    review once, technical failures separate, same semantics as the
-    Operations Center panel), the severity × likelihood correlation
-    (by harm identifier within each batch) as a heatmap (color
-    intensity tracks the count; the matrix, the severity distribution
-    and the likelihood distribution all sum to the harm total), and
-    compact horizontal bar charts for the severity, likelihood,
-    identity (event-role / conversation-role), reality and
-    communication-mode distributions (every supported label renders,
-    including zero counts; each chart's header states its counting
-    unit and total). A harm's missing assessment side renders as an
-    explicit **unknown** bucket — never silently dropped and always
-    distinct from the analyzer's explicit `uncertain` label
-    (semantic uncertainty); persisted severity/likelihood records are
-    correlated by harm identifier within each batch, so the two
-    one-sided records of a single harm (the telemetry correlation
-    artifact from single-message situations) count as ONE harm, while
-    a genuinely unobserved side stays incomplete. Situation-level
-    charts count label occurrences — a situation may carry several
-    labels. Newsletter incident reporting is preserved in a
-    collapsible. The legacy analyzer–judge sections — "Where might
-    we be wrong?" (agreement matrices) and "How accurate are we?" (PPI
-    estimates) — are hidden in cognitive mode (cognitive batches are
-    never enrolled for the legacy judges) and render again in
-    legacy/universal modes. The page stays focused on outcomes, parent
-    feedback, monitoring health and daily/monthly economics.
+    harms + without harms + unknown; situations counted from the
+    markers' per-situation identity calls — situations inside
+    technically-failed attempts report as unknown, never "without
+    harms", because their analysis never completed; a later successful
+    batch in the same chat may have re-analyzed a failed attempt's
+    pending messages) and harm level (total detected harms = complete
+    + incomplete severity/likelihood assessments). Below it: colored
+    policy-outcome chips (requires review once, technical failures
+    separate, same semantics as the Operations Center panel), the
+    severity × likelihood correlation as a heatmap (color intensity
+    tracks the count; the matrix, the severity distribution and the
+    likelihood distribution all sum to the harm total), and compact
+    horizontal bar charts for the severity, likelihood, identity
+    (event-role / conversation-role), reality and communication-mode
+    distributions (every supported label renders, including zero
+    counts; each chart's header states its counting unit and total). A
+    harm's missing assessment side renders as an explicit **unknown**
+    bucket — never silently dropped and always distinct from the
+    analyzer's explicit `uncertain` label (semantic uncertainty).
+    Persisted severity/likelihood records are correlated by harm
+    identifier within each batch, and a split severity-only/
+    likelihood-only pair merges into ONE harm only when the batch
+    analyzed a single situation (where the harm id is provably
+    unique); in a multi-situation batch the same id may belong to
+    different situations, so one-sided records stay separate
+    incomplete harms — missing information, never a fabricated
+    pairing. Situation-level charts count label occurrences — a
+    situation may carry several labels. Newsletter incident reporting
+    is preserved in a collapsible. The legacy analyzer–judge sections
+    — "Where might we be wrong?" (agreement matrices) and "How accurate
+    are we?" (PPI estimates) — are hidden in cognitive mode (cognitive
+    batches are never enrolled for the legacy judges) and render again
+    in legacy/universal modes. The page stays focused on outcomes,
+    parent feedback, monitoring health and daily/monthly economics.
 - **Guard Overview (cognitive mode)** — additional detail for the discovery
   section above: the exact supported label values derive from the pinned
   runtime schemas (`guard_cognitive_taxonomy.py`, contract-tested —
