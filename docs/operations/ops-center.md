@@ -200,50 +200,61 @@ surfaces. For AI-cost metric semantics, see
   process's active mode via `ai_runtime_config.active_mode`; no
   analyzer-selection controls; historical Security/Exposure/Universal
   reporting is preserved wherever the process runs those modes):
-  - *System Health — "Cognitive Analyzer runtime"*: active mode,
-    analyzer/prompt versions, pinned package revision, per-stage frozen
-    prompt hashes + manifest sha256, configured and effective models,
-    timeout / per-batch call budget / concurrency; batches processed,
-    failed batches, requires-review batches, actual model calls,
-    calls per batch, avg/p50/p95 batch latency (marker duration — stages
-    run in parallel and are never summed), failed batches (retried by the
-    worker's fixed backoff — a per-attempt retry count is not available;
-    no stable batch identity is persisted and normal subsequent-message
-    batches in the same chat are not retries), pending scheduled chats
-    and oldest pending (guard_chat_state), and per-stage failure counts.
-    Health rules flag an abnormal cognitive technical-failure rate
-    (`cognitive_failure_rate`, ≥5 batches).
-  - *Costs & Performance — "Cognitive Analyzer breakdown"* (date-range =
-    the snapshot period): per-stage table (stage, model, calls, input /
-    cached (N/A) / output tokens, cost, avg + P95 latency, errors,
-    unknown-token calls), cost distribution across stages and models,
-    private vs group processing costs, daily cost trend, Parent Message
-    (`parent_draft`) stage cost, batch-level counters. `calendar`
-    fixed-window aggregates (independent of the selected period, UTC):
-    today (UTC calendar day) and month-to-date total + Guard-pipeline
-    cost, analyzed batches (batch markers), actual model calls, active
-    Guard children, and per-batch / per-active-child averages.
-  - *AI Quality — "Cognitive Analyzer outcomes"*: policy outcome
-    distribution (alert / no_alert / review from the frozen
-    deterministic policy) with technical failures (unresolved /
-    partial_alert / invalid_draft + failure codes) reported SEPARATELY —
-    semantic uncertainty is never conflated with technical errors or
-    negative decisions. Requires-review outcomes are exposed for
-    authorized investigation via the existing review/reconstruction
-    surfaces (`/debug/guard/operations`) — no automatic parent
-    notifications. There are no shadow-mode dashboards, no analyzer
-    agreement matrices and no Universal-vs-Cognitive comparisons.
-- **Guard Overview (cognitive mode)**: the "What have we discovered?"
-  section replaces the legacy Security/Exposure category breakdown with
-  the Cognitive Analyzer's actual harm taxonomy — per-harm severity and
-  likelihood distributions, the severity×likelihood correlation (by harm
-  identifier), monitored-teen event-role / conversation-role / reality /
-  communication-mode label occurrences, plus policy outcomes and
-  technical failures from the batch markers. Counts are deduplicated
-  across the two mapped assessment rows per batch (Security-mapped rows
-  only); the exact supported label values derive from the pinned runtime
-  schemas (`guard_cognitive_taxonomy.py`, contract-tested — categories
-  are never invented). Newsletter category reporting is preserved. The
+  - *System Health — "Cognitive Analyzer — Performance"* (first panel of
+    the tab): the primary presentation, consolidating the former runtime /
+    outcomes / breakdown panels. KPI cards — analyzed batches (batch
+    markers), calls per batch (mean), end-to-end latency labeled **P50
+    (median) / P95** (the marker duration; never labeled "average"), total
+    cost (sum of the per-call ledger) and technical failure rate
+    (failed ÷ batches, colored to mirror the health rule). The ten stages
+    render in execution order as horizontal bars grouped by pipeline
+    phase — Perceive (Situation Discovery, Latest Mapping, Previous
+    Mapping), Understand (Identity, Reality, Communication Mode), Reason
+    (Harm Identification, Severity, Likelihood), Act (Parent Message) —
+    a presentation grouping only. A metric switcher re-renders the chart
+    as call count, estimated cost, average latency, P95 latency or error
+    rate (errors ÷ calls; per-stage × model rows are aggregated with
+    call-weighted means and slowest-model P95). Policy outcomes render
+    with distinct colors — alert (red) / no alert (green) / requires
+    review (amber, presented exactly ONCE: batches whose frozen policy
+    decision is review or whose status is requires_review — the same
+    semantic-uncertainty population) — with technical failures
+    (unresolved / partial alert / invalid draft, slate) in a clearly
+    separate group. Detail stays available in collapsibles: runtime
+    configuration + per-stage frozen prompt hashes + manifest sha256 +
+    scheduling, the full per-stage table, cost distribution (models,
+    channels, daily trend) and technical-failure detail (outcome rows,
+    failure codes, failed stage calls).
+  - *Cognitive-mode presentation*: the legacy Security/Exposure analyzer
+    cards and their decision-trend rows, the Guard pipeline funnel and the
+    Security/Exposure judge cards + agreement matrices are hidden
+    (`ai-funnel`, `judge-security-col`, `judge-exposure-col`); the
+    Newsletter and Waiting-For-Me analyzers, the Newsletter judge and its
+    agreement matrix (the shared component's guard list is set to
+    newsletter via `setAgreementGuards` — one shared implementation, never
+    forked), the representative review panel and the general AI cost
+    panels (historical data) keep rendering. Legacy/universal modes
+    restore the full legacy presentation.
+  - *Guard Overview (cognitive mode)*: "What have we discovered?" renders
+    the cognitive harm taxonomy as visualizations — colored policy-outcome
+    chips (requires review once, technical failures separate, same
+    semantics as the Operations Center panel), the severity × likelihood
+    correlation (by harm identifier) as a heatmap (color intensity tracks
+    the count), and compact horizontal bar charts for the severity,
+    likelihood, identity (event-role / conversation-role), reality and
+    communication-mode distributions (every supported label renders,
+    including zero counts). Newsletter incident reporting is preserved
+    in a collapsible. The legacy analyzer–judge sections — "Where might
+    we be wrong?" (agreement matrices) and "How accurate are we?" (PPI
+    estimates) — are hidden in cognitive mode (cognitive batches are
+    never enrolled for the legacy judges) and render again in
+    legacy/universal modes. The page stays focused on outcomes, parent
+    feedback, monitoring health and daily/monthly economics.
+- **Guard Overview (cognitive mode)** — additional detail for the discovery
+  section above: the exact supported label values derive from the pinned
+  runtime schemas (`guard_cognitive_taxonomy.py`, contract-tested —
+  categories are never invented) and counts are deduplicated across the
+  two mapped assessment rows per batch (Security-mapped rows only). The
   Economics section adds fixed-calendar cards: total AI cost today
   (UTC) / month-to-date, projected monthly cost (the documented 7-day
   trailing run-rate ÷7 ×30, ≥3 active days — a projection, never an

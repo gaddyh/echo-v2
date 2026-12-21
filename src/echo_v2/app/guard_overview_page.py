@@ -94,6 +94,31 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .toolbar label{font-size:.74rem;color:#8b98a3}
 .btn{border:1px solid #cbd5dc;border-radius:8px;background:#fff;padding:6px 10px;font:inherit;font-size:.84rem;cursor:pointer}
 .caption{font-size:.8rem;color:#5d6b76;background:#f2f6f8;border-radius:8px;padding:8px 12px;margin:6px 0}
+.stackbar{display:flex;height:16px;border-radius:6px;overflow:hidden;margin:10px 0 4px}
+.stackbar span{height:100%}
+.cognitive-outcomes{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
+.ochip{border-radius:10px;padding:8px 14px;font-size:.78rem;display:flex;flex-direction:column;min-width:104px;border:1px solid transparent}
+.ochip b{font-size:1.25rem;font-variant-numeric:tabular-nums;line-height:1.2}
+.ochip span{font-size:.7rem;opacity:.85}
+.oc-alert{background:#fdeaea;color:#a32020;border-color:#f5d7d7}
+.oc-noalert{background:#e4f6ec;color:#176b43;border-color:#d5eede}
+.oc-review{background:#fdf3e0;color:#9a6300;border-color:#f3e3bb}
+.oc-tech{background:#eef1f3;color:#5d6b76;border-color:#e2e7ee}
+.osep{flex:0 0 auto;align-self:center;color:#b6c2ca;font-size:1rem;padding:0 2px}
+.heat{display:grid;grid-template-columns:86px repeat(6,minmax(56px,72px));gap:3px;align-items:stretch;margin-top:8px}
+.heat .hl{font-size:.68rem;color:#6d7b76;text-transform:uppercase;letter-spacing:.03em;display:flex;align-items:center;justify-content:center;text-align:center;padding:4px 2px}
+.heat .hcell{border-radius:6px;min-height:42px;display:flex;flex-direction:column;align-items:center;justify-content:center;font-variant-numeric:tabular-nums}
+.heat .hcell b{font-size:.95rem}
+.heat .hcell.zero{color:#b6c2ca}
+.dists{display:grid;grid-template-columns:repeat(auto-fit,minmax(252px,1fr));gap:12px}
+.dist{border:1px solid #edf0f3;border-radius:10px;padding:10px 12px}
+.dist h4{margin:0 0 6px;font-size:.74rem;color:#48555f;text-transform:uppercase;letter-spacing:.05em}
+.drow{display:grid;grid-template-columns:82px 1fr 38px;gap:7px;align-items:center;padding:2px 0}
+.drow .dl{font-size:.74rem;color:#5d6b76;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.drow .dt{background:#f2f6f8;border-radius:3px;height:11px;position:relative}
+.drow .db{position:absolute;top:0;bottom:0;left:0;border-radius:3px;background:#2a78d0}
+.drow .dv{font-size:.72rem;color:#5d6b76;font-variant-numeric:tabular-nums}
+@media(max-width:900px){.drow{grid-template-columns:72px 1fr 34px}.heat{grid-template-columns:70px repeat(6,minmax(46px,60px))}}
 .muted a,.tiny a{color:#2a78d0}
 """
     + GUARD_AGREEMENT_CSS
@@ -254,7 +279,7 @@ function renderCategories(section,cognitiveMode){
     // the current category breakdown.
     const body=rows.filter(r=>r.key!=='unclassified'&&((r.cells||{}).newsletter||{}).supported).map(r=>`<tr><td>${esc(r.label)}</td><td class="num">${countLink(((r.cells||{}).newsletter||{}).count||0,{alertType:'newsletter',category:((r.cells||{}).newsletter||{}).category,window,title:`List newsletter incidents (${r.label})`})}</td></tr>`);
     body.push(`<tr><td><b>Total</b></td><td class="num">${countLink(totals.newsletter||0,{alertType:'newsletter',window,title:'List all newsletter incidents'})}</td></tr>`);
-    $('category-table').innerHTML+=`<h3 style="margin:14px 0 0">Newsletter categories</h3>`+table(['Incident category','Newsletter'],body);
+    $('category-table').innerHTML+=`<details class="detail" style="margin-top:12px"><summary>Newsletter incidents (preserved reporting)</summary>${table(['Incident category','Newsletter'],body)}</details>`;
     return;
   }
   const unclassified=rows.filter(r=>r.key==='unclassified');
@@ -275,7 +300,12 @@ function renderCognitiveTaxonomy(section,cognitiveMode){
     const row=(counts||[]).find(x=>x.label===label||(x.severity===label)||(x.likelihood===label));
     return {label,count:row?Number(row.count||0):0};
   });
-  const distTable=(title,rows)=>`<div><h3 style="margin:0 0 6px">${esc(title)}</h3>${table(['Label','Count'],rows.map(r=>`<tr><td class="mono">${esc(r.label)}</td><td class="num">${num(r.count)}</td></tr>`))}</div>`;
+  // Compact horizontal bar chart per taxonomy axis — every supported label
+  // renders (including zero counts), so the full contract stays visible.
+  const distChart=(title,rows)=>{
+    const max=Math.max(1,...rows.map(r=>r.count));
+    return `<div class="dist"><h4>${esc(title)}</h4>${rows.map(r=>`<div class="drow"><span class="dl" title="${esc(r.label)}">${esc(r.label)}</span><span class="dt"><span class="db" style="width:${r.count?Math.max(3,r.count/max*100):0}%"></span></span><span class="dv">${num(r.count)}</span></div>`).join('')}</div>`;
+  };
   const severity=dist(section.severity_counts,sets.severity);
   const likelihood=dist(section.likelihood_counts,sets.likelihood);
   const eventRole=dist(section.event_role_counts,sets.event_role);
@@ -283,28 +313,46 @@ function renderCognitiveTaxonomy(section,cognitiveMode){
   const reality=dist(section.reality_counts,sets.reality);
   const mode=dist(section.communication_mode_counts,sets.communication_mode);
   // Severity × likelihood correlation (by harm identifier) — the frozen
-  // policy combines these; this is the raw correlation, not a decision.
+  // deterministic policy combines these; this is the raw correlation, not a
+  // decision. Rendered as a heatmap: color intensity tracks the count.
   const sevLabels=[...(sets.severity||[]),null];
   const likLabels=[...(sets.likelihood||[]),null];
   const pairs=section.harm_pairs||[];
   const pairCell=(s,l)=>pairs.filter(p=>(p.severity||null)===(s===null?null:s)&&(p.likelihood||null)===(l===null?null:l)).reduce((t,p)=>t+Number(p.count||0),0);
-  const pairRows=sevLabels.map(s=>`<tr><td class="mono">${s===null?'<span class="na">unknown</span>':esc(s)}</td>${likLabels.map(l=>`<td class="num">${num(pairCell(s,l))}</td>`).join('')}</tr>`);
+  const maxPair=Math.max(0,...sevLabels.flatMap(s=>likLabels.map(l=>pairCell(s,l))));
+  const heatCell=v=>v?`background:rgba(42,120,208,${(0.08+0.78*Math.sqrt(v/maxPair)).toFixed(2)})`:'background:#f7f9fa';
+  const heatRows=sevLabels.map(s=>`<div class="hl">${s===null?'unknown':esc(s)}</div>${likLabels.map(l=>{const v=pairCell(s,l);return `<div class="hcell${v?'':' zero'}" style="${heatCell(v)}" title="${esc(s===null?'unknown':s)} × ${esc(l===null?'unknown':l)}: ${num(v)}"><b>${v||'·'}</b></div>`}).join('')}`).join('');
   // Policy outcomes and technical failures come from the Operations
   // Center snapshot's cognitive breakdown (batch markers), shown here so
   // the discovery section answers with the analyzer's actual taxonomy.
+  // Requires review is counted ONCE (policy decision review or
+  // requires_review status — the same semantic-uncertainty population).
   const cb=((state.opsSnapshot||{}).sections?.ai_costs||{}).cognitive_breakdown||{};
   const outcomes=cb.outcomes||[];
-  const outcomeRow=(status,decision)=>{const row=outcomes.find(x=>x.status===status&&(decision===undefined||x.policy_decision===decision));return row?Number(row.count||0):0};
-  const policyChips=[['alert','Alert'],['no_alert','No alert'],['review','Requires review']].map(([k,l])=>`<div class="chip">${l} (policy)<b>${num(outcomeRow('ready',k)+outcomeRow('requires_review',k))}</b></div>`);
-  const technical=[['unresolved','Unresolved (technical)'],['partial_alert','Partial alert (technical)'],['invalid_draft','Invalid draft (technical)']].map(([k,l])=>`<div class="chip">${l}<b>${num(outcomeRow(k))}</b></div>`);
+  const outcomeSum=rows=>rows.reduce((t,x)=>t+Number(x.count||0),0);
+  const readyLike=x=>x.status==='ready'||x.status==='requires_review';
+  const alertCount=outcomeSum(outcomes.filter(x=>x.policy_decision==='alert'&&readyLike(x)));
+  const noAlertCount=outcomeSum(outcomes.filter(x=>x.policy_decision==='no_alert'&&readyLike(x)));
+  const reviewCount=outcomeSum(outcomes.filter(x=>readyLike(x)&&(x.policy_decision==='review'||x.status==='requires_review')));
+  const technical=[['unresolved','Unresolved (technical)'],['partial_alert','Partial alert (technical)'],['invalid_draft','Invalid draft (technical)']].map(([status,label])=>[label,outcomeSum(outcomes.filter(x=>x.status===status))]);
+  const policyTotal=alertCount+noAlertCount+reviewCount;
+  const width=v=>policyTotal?Math.max(0,v/policyTotal*100):0;
   target.innerHTML=`<h3 style="margin:0 0 6px">Cognitive Analyzer harm taxonomy</h3>
 <p class="tiny">The active analyzer's actual category breakdown — per-harm severity and likelihood (correlated by harm identifier), per-situation identity, reality and communication-mode labels. Counts are deduplicated across the two mapped assessment rows per batch. The frozen deterministic policy combines severity and likelihood into the policy outcomes below; technical failures are reported separately from policy outcomes. ${esc(section.notes||'')}</p>
-<div class="row">${distTable('Harm severity',severity)}${distTable('Harm likelihood',likelihood)}${distTable('Monitored teen event role',eventRole)}</div>
-<div class="row">${distTable('Conversation role',conversationRole)}${distTable('Reality',reality)}${distTable('Communication mode',mode)}</div>
-<h3 style="margin:14px 0 6px">Severity × likelihood correlation (per harm)</h3>
-${table(['Severity \\ Likelihood',...likLabels.map(l=>l===null?'unknown':l)],pairRows)}
-<div class="counters" style="margin-top:12px">${policyChips.join('')}${technical.join('')}</div>
-<p class="tiny">Policy outcomes (alert / no alert / requires review) are the frozen deterministic policy's decisions per batch; requires review is semantic uncertainty, never a negative and never a technical failure. Unresolved / partial alert / invalid draft are technical failures. Batches: ${num((cb.batches||{}).batches)} · failed: ${num((cb.batches||{}).failed_batches)} · requires review: ${num((cb.batches||{}).requires_review_batches)}.</p>`;
+<h3 style="margin:14px 0 6px">Policy outcomes <span class="muted" style="font-weight:400">· frozen deterministic policy</span></h3>
+<div class="stackbar">${policyTotal?`<span style="width:${width(alertCount)}%;background:#c23b3b" title="Alert ${num(alertCount)}"></span><span style="width:${width(noAlertCount)}%;background:#3aa56d" title="No alert ${num(noAlertCount)}"></span><span style="width:${width(reviewCount)}%;background:#e0a13c" title="Requires review ${num(reviewCount)}"></span>`:''}</div>
+<div class="cognitive-outcomes">
+<div class="ochip oc-alert"><b>${num(alertCount)}</b><span>Alert</span></div>
+<div class="ochip oc-noalert"><b>${num(noAlertCount)}</b><span>No alert</span></div>
+<div class="ochip oc-review"><b>${num(reviewCount)}</b><span>Requires review · semantic uncertainty</span></div>
+<div class="osep">│</div>
+${technical.map(([label,count])=>`<div class="ochip oc-tech"><b>${num(count)}</b><span>${esc(label)}</span></div>`).join('')}
+</div>
+<p class="tiny">Policy outcomes (alert / no alert / requires review) are the frozen deterministic policy's decisions per batch; requires review is semantic uncertainty, never a negative and never a technical failure. Unresolved / partial alert / invalid draft are technical failures. Batches: ${num((cb.batches||{}).batches)} · failed: ${num((cb.batches||{}).failed_batches)} · requires review: ${num((cb.batches||{}).requires_review_batches)}.</p>
+<h3 style="margin:14px 0 6px">Severity × likelihood <span class="muted" style="font-weight:400">· per harm, correlated by harm identifier</span></h3>
+<div class="heat"><div class="hl"></div>${likLabels.map(l=>`<div class="hl">${l===null?'unknown':esc(l)}</div>`).join('')}${heatRows}</div>
+<h3 style="margin:14px 0 6px">Situation understanding</h3>
+<div class="dists">${distChart('Harm severity',severity)}${distChart('Harm likelihood',likelihood)}${distChart('Identity — event role',eventRole)}${distChart('Identity — conversation role',conversationRole)}${distChart('Reality',reality)}${distChart('Communication mode',mode)}</div>`;
 }
 function renderDetail(overview){
   const incidents=overview.sections?.incidents||{},assessments=overview.sections?.assessments||{};
@@ -498,6 +546,14 @@ async function loadOverview(seq){
 }
 function renderOverviewDiscovery(d){
   const cognitiveMode=d.analysis_mode==='cognitive'||d.analysis_mode==='cognitive_shadow';
+  // Cognitive modes: the legacy analyzer–judge machinery (agreement matrices,
+  // PPI quality estimates) is not part of the Overview's information
+  // architecture — cognitive batches are never enrolled for the legacy
+  // judges. The page stays focused on outcomes, parent feedback, monitoring
+  // health and economics. Legacy/universal modes keep the full sections
+  // (historical data preserved).
+  $('uncertainty').hidden=cognitiveMode;
+  $('quality').hidden=cognitiveMode;
   renderCognitiveTaxonomy(cognitiveMode?(d.sections?.cognitive||{available:false}):{available:false},cognitiveMode);
   renderCategories(d.sections?.categories||{available:false},cognitiveMode);
 }
