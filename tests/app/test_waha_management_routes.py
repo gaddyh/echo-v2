@@ -226,6 +226,26 @@ def test_event_retryable_returns_503() -> None:
     assert response.status_code == 503
 
 
+def test_event_with_failure_object_passes_through() -> None:
+    """The agent 0.7 failure object (original whatsmeow error info)
+    rides the session_status event to the service unmodified."""
+    service = FakeService(outcome="ok")
+    client = _client(service)
+    event = _event()
+    event["failure"] = {"event": "LoggedOut", "code": 401}
+    response = client.post("/internal/waha/events", json=event, headers=_auth())
+    assert response.status_code == 200
+    assert service.events == [event]
+
+
+def test_event_with_malformed_failure_returns_400() -> None:
+    client = _client(FakeService(error=WahaCallbackBadRequestError("invalid failure")))
+    event = _event()
+    event["failure"] = {"event": "LoggedOut", "code": "not-an-int"}
+    response = client.post("/internal/waha/events", json=event, headers=_auth())
+    assert response.status_code == 400
+
+
 def test_event_oversized_body_rejected() -> None:
     client = _client(FakeService())
     big = _event()

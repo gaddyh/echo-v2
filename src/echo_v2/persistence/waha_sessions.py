@@ -28,6 +28,7 @@ from typing import Protocol, runtime_checkable
 from echo_v2.domain.waha import (
     WahaCommand,
     WahaSessionAssignment,
+    WahaSessionFailure,
     WahaTransitionOutcome,
 )
 
@@ -130,6 +131,7 @@ class WahaSessionRepository(Protocol):
         mapped_status: str,
         event_at: datetime,
         account_phone: str | None = None,
+        failure: WahaSessionFailure | None = None,
     ) -> WahaTransitionOutcome | None:
         """Fence-apply one lifecycle event and queue its side effect.
 
@@ -139,6 +141,15 @@ class WahaSessionRepository(Protocol):
         ``pending_effect`` so callers can retry it. A newer or changed event
         bumps ``event_seq``, updates the stored state, and queues the
         transition's effect (replacing any older unfinished one).
+
+        ``failure`` (agent 0.7+, classification enabled) carries the
+        classified failure observation for a FAILED status: it is
+        persisted in ``waha_session_failures`` in the same transaction
+        (idempotent on the agent's event identity; a new failure
+        supersedes an open one) and its ``notify_disconnected`` flag
+        gates the FAILED transition's parent-notification effect. A
+        WORKING transition closes any open failure records (successful
+        pairing clears the active failure).
 
         The mapped status is mirrored onto ``whatsapp_connections`` when the
         row exists (idempotent). Returns ``None`` for unknown sessions.

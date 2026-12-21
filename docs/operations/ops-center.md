@@ -119,6 +119,26 @@ surfaces. For AI-cost metric semantics, see
   `waha_infrastructure`, `users`, `ingestion`, `media`,
   `guard_analysis`, `notifications`, `management`, `ai_costs`, plus a
   derived `overview`.
+- **WAHA session failures** (System Health — inside the "WAHA
+  infrastructure" panel; data from `waha_session_failures`, written only
+  while `WAHA_FAILURE_CLASSIFICATION_ENABLED` is on): active classified
+  WhatsApp session failures with the original whatsmeow event name,
+  reason code, ban expiry, sanitized server message, the observing
+  worker + its agent version, downtime so far, and the required action
+  per canonical category (repair_required → parent must re-pair;
+  upgrade_required → upgrade the deployment; other_failure →
+  investigate). Recovered failures inside the reporting window show the
+  full downtime duration (`recovered_at` − `occurred_at`) — active
+  failures and recovered historical interruptions are visually distinct.
+  SELF_RECOVERABLE interruptions never appear here (whatsmeow
+  auto-reconnects through EOF / resets / stream 503 without a FAILED
+  status); they surface in the same panel's **connecting sessions**
+  list, where a session connecting longer than
+  `WAHA_CONNECTING_STALE_SECONDS` (default 600) is flagged stale — the
+  escalation path for self-recovery that exceeds the threshold. The
+  unified Errors & Incidents view also carries session failures as
+  `waha_session` rows (`failure_<category>` categories, `active` /
+  `recovered` states).
 - Auth: admin `wls` session cookie — token exchange at
   `GET /q/guard/operations/{token}`, resolved via
   `WaitingListTokenService.resolve_session`, gated by

@@ -156,8 +156,12 @@ credentials.
     (`get_qr`) or `status` payload (`get_status`) re-enters the state
     machine.
   - `session_status` — `{event_id, worker_id, session, type, status,
-    timestamp}` — a WAHA `session.status` transition observed by the
-    agent's local webhook listener.
+    failure?, timestamp}` — a WAHA `session.status` transition observed by
+    the agent's local webhook listener. FAILED statuses may carry a
+    `failure` object (agent 0.7+): the original whatsmeow error the agent
+    preserved from the webhook's `payload.data.reason` (`event` name,
+    reason `code`, TemporaryBan `expire_seconds`, server `message`; the
+    raw XML node is dropped). See "Failure classification" below.
   - `qr_ready` — `{event_id, worker_id, session, type, status, qr:
     {mimetype, data}, timestamp}` — a pairing QR the agent fetched from
     its local WAHA. `timestamp` is epoch seconds; it orders events (the
@@ -169,6 +173,63 @@ credentials.
   `waha_sessions.pending_effect` keeps a transition's effect queued until
   it completes — a failed confirmation/QR delivery is retried on the next
   event while the state stays committed.
+
+## WAHA session failure classification
+
+The failure category is a **separate dimension from the lifecycle
+status** (a FAILED session can be an infrastructure upgrade problem, a
+parental re-pair problem, or an investigation item; `STOPPED` alone
+never means re-pairing). Gated by `WAHA_FAILURE_CLASSIFICATION_ENABLED`
+(default false — zero behavior change; enable only after every worker
+runs agent >= 0.7, which is when `failure` objects start being
+reported).
+
+Verified against the deployed stack (WAHA 2026.10.1 GOWS, whatsmeow fork
+@49d95f13bf4a — `connectionevents.go`; the agent's webhook path and the
+FAILED-without-reason QR-timeout case verified live 2026-12-21):
+
+- **SELF_RECOVERABLE** — EOF, connection reset, stream error 503,
+  keepalive timeouts: whatsmeow auto-reconnects (`EnableAutoReconnect`
+  default true) and these never produce a FAILED status at all
+  (STARTING→WORKING only). No failure record, no parent notification, no
+  competing restart mechanism. Downtime surfaces as connecting-state
+  sessions in the Operations Center; a session connecting longer than
+  `WAHA_CONNECTING_STALE_SECONDS` (default 600) is flagged stale.
+- **UPGRADE_REQUIRED** — `ClientOutdated` (connect failure 405): the
+  server rejected this client build; re-pairing cannot help. Ops Center
+  correlates failures across workers (the failure rows carry worker +
+  agent version).
+- **REPAIR_REQUIRED** — `LoggedOut` (reasons 401/403/406): the only
+  failure with verified evidence that the credentials are unusable —
+  whatsmeow **deletes the session store** on it. Triggers the existing
+  parent reconnection workflow (`notify_disconnected` effect; duplicate
+  notifications prevented by the pending-effect queue).
+- **OTHER_FAILURE** — `TemporaryBan` (402; credentials intact, expiry
+  preserved, no auto-reconnect until a restart), `ConnectFailure`
+  (unmapped codes 400/409/415/418/501), `CATRefreshError`,
+  `StreamReplaced` (duplicate connection with the same session keys),
+  and unknown causes (FAILED without a reason: QR timeout, session
+  start errors, pre-0.7 agents). Operational investigation; never
+  automatically asks the parent to re-pair.
+
+Persistence (`waha_session_failures`, migration 0085): one record per
+failure with the original diagnostics (event name, reason code, ban
+expiry, sanitized message), the canonical category, the observing
+worker, and `recovered_at` — NULL while active, stamped by the next
+WORKING (successful pairing clears the active failure; a newer failure
+supersedes an open one). Records are idempotent on the agent's event
+identity; an unknown-cause FAILED never overwrites or closes a
+categorized open failure (reconciliation redeliveries cannot hide the
+original). The classification mapping is centralized in
+`echo_v2.domain.waha.classify_waha_failure` — the worker agent only
+preserves diagnostics, never classifies.
+
+Parent-notification policy (`parse_agent_failure`): REPAIR_REQUIRED
+notifies; UPGRADE_REQUIRED and OTHER_FAILURE never do; an unknown-cause
+FAILED notifies only during onboarding (session never connected — the
+parent's own QR scan is what resolves it), never on an established
+session. When the flag is off, every STOPPED/FAILED notifies exactly as
+before.
 - QR handling: the agent fetches and forwards QR images; Echo never fetches
   from WAHA. Delayed/stale QRs are discarded (status + event-generation
   re-checks after arrival) — never overwrite a newer QR or resurrect
@@ -192,7 +253,9 @@ credentials.
   `PermanentError`.
 - Env: `WAHA_ONBOARDING_ENABLED`, `WAHA_COMMAND_LEASE_SECONDS` (120),
   `WAHA_COMMAND_MAX_ATTEMPTS` (5), `WAHA_COMMAND_POLL_LIMIT` (10),
-  `WAHA_QR_TTL_SECONDS` (120), plus the existing heartbeat/batch vars.
+  `WAHA_QR_TTL_SECONDS` (120), `WAHA_FAILURE_CLASSIFICATION_ENABLED`
+  (false), `WAHA_CONNECTING_STALE_SECONDS` (600), plus the existing
+  heartbeat/batch vars.
   There are **no** Echo-side WAHA endpoints, API keys or webhook HMAC keys.
 - UpCloud agent requirements (implemented in the separate WAHA lab repo):
   poll `/internal/waha/commands` every ~2 s with the worker token;

@@ -59,6 +59,15 @@ __all__ = [
 
 _logger = logging.getLogger("echo_v2.services.ops_center_service")
 
+# The operational to-do per canonical WAHA failure category. Mirrors the
+# recovery policy: infrastructure upgrades and parental re-pairing are
+# distinct actions, and only verified credential loss asks the parent.
+_WAHA_FAILURE_ACTIONS = {
+    "upgrade_required": "upgrade the WAHA/GOWS deployment",
+    "repair_required": "parent must re-pair (credentials deleted)",
+    "other_failure": "investigate (original error preserved)",
+}
+
 PERIOD_SECONDS: dict[str, int] = {
     "15m": 15 * 60,
     "1h": 60 * 60,
@@ -203,6 +212,7 @@ class OpsCenterSettings:
     waha_message_lease_seconds: int = 60
     waha_command_max_attempts: int = 5
     waha_command_lease_seconds: int = 120
+    waha_connecting_stale_seconds: float = 600.0
     baileys_message_max_attempts: int = 10
     baileys_lease_seconds: int = 60
     inbox_backlog_warning_seconds: float = 3600.0
@@ -844,10 +854,14 @@ class OpsCenterService:
         summary["capacity_exhausted"] = (
             summary["eligible_workers"] > 0 and summary["remaining_capacity"] == 0
         )
+        session_failures = await self._waha_session_failures(session, since, now)
+        connecting = await self._waha_connecting_sessions(session, now)
         return {
             "available": True,
             "worker_summary": summary,
             "workers": workers,
+            "session_failures": session_failures,
+            "connecting_sessions": connecting,
             "notes": {
                 "assigned_vs_reported": (
                     "Echo-assigned session count (waha_sessions) is "
@@ -861,7 +875,143 @@ class OpsCenterService:
                     "and is not itself a health issue (unknown, not "
                     "critical)."
                 ),
+                "session_failures": (
+                    "Classified WhatsApp session failures "
+                    "(WAHA_FAILURE_CLASSIFICATION_ENABLED). Active = no "
+                    "WORKING observed since the failure; SELF_RECOVERABLE "
+                    "interruptions never reach this table — they surface "
+                    "as connecting-state downtime below."
+                ),
+                "connecting_sessions": (
+                    "Sessions in connecting state (whatsmeow "
+                    "auto-reconnect in progress — SELF_RECOVERABLE "
+                    "downtime). Stale = connecting longer than "
+                    "WAHA_CONNECTING_STALE_SECONDS."
+                ),
             },
+        }
+
+    async def _waha_session_failures(
+        self, session: AsyncSession, since: datetime, now: datetime
+    ) -> dict[str, Any]:
+        """Classified session failures: active + recently recovered.
+
+        Active failures (recovered_at IS NULL) are the operational to-do
+        list; recovered ones inside the reporting window show the
+        downtime duration (recovered_at - occurred_at) for
+        after-the-fact review. Correlation columns (worker, agent
+        version, event) support grouping worker-wide or version-wide
+        outages instead of per-session incident noise.
+        """
+        active_rows = await self._rows(
+            session,
+            """
+            SELECT f.session_name, f.worker_id, f.event_type, f.error_code,
+                   f.expire_seconds, f.reason, f.category, f.occurred_at,
+                   EXTRACT(EPOCH FROM (:now - f.occurred_at))
+                       AS age_seconds,
+                   w.agent_version
+              FROM waha_session_failures f
+              LEFT JOIN waha_workers w ON w.worker_id = f.worker_id
+             WHERE f.recovered_at IS NULL
+             ORDER BY f.occurred_at
+            """,
+            {"now": now},
+        )
+        recovered_rows = await self._rows(
+            session,
+            """
+            SELECT f.session_name, f.worker_id, f.event_type, f.error_code,
+                   f.category, f.occurred_at, f.recovered_at,
+                   EXTRACT(EPOCH FROM (f.recovered_at - f.occurred_at))
+                       AS downtime_seconds
+              FROM waha_session_failures f
+             WHERE f.recovered_at IS NOT NULL AND f.recovered_at >= :since
+             ORDER BY f.recovered_at DESC
+             LIMIT 200
+            """,
+            {"since": since},
+        )
+        active = [
+            {
+                "session": row["session_name"],
+                "worker_id": row["worker_id"],
+                "agent_version": row["agent_version"],
+                "event": row["event_type"] or None,
+                "error_code": row["error_code"],
+                "expire_seconds": row["expire_seconds"],
+                "reason": row["reason"],
+                "category": row["category"],
+                "occurred_at": row["occurred_at"],
+                "age_seconds": row["age_seconds"],
+                "required_action": _WAHA_FAILURE_ACTIONS.get(
+                    row["category"], "investigate"
+                ),
+            }
+            for row in active_rows
+        ]
+        recovered = [
+            {
+                "session": row["session_name"],
+                "worker_id": row["worker_id"],
+                "event": row["event_type"] or None,
+                "error_code": row["error_code"],
+                "category": row["category"],
+                "occurred_at": row["occurred_at"],
+                "recovered_at": row["recovered_at"],
+                "downtime_seconds": row["downtime_seconds"],
+            }
+            for row in recovered_rows
+        ]
+        by_category: dict[str, int] = {}
+        for item in active:
+            by_category[item["category"]] = by_category.get(item["category"], 0) + 1
+        return {
+            "active": active,
+            "recovered": recovered,
+            "active_by_category": by_category,
+        }
+
+    async def _waha_connecting_sessions(
+        self, session: AsyncSession, now: datetime
+    ) -> dict[str, Any]:
+        """SELF_RECOVERABLE downtime in progress (connecting sessions).
+
+        whatsmeow auto-reconnects through EOF / resets / stream 503
+        without ever producing a FAILED status — the only visible
+        symptom is a session stuck in connecting. Sessions connecting
+        longer than the staleness threshold are escalated here.
+        """
+        stale_seconds = self._settings.waha_connecting_stale_seconds
+        rows = await self._rows(
+            session,
+            """
+            SELECT session_name, worker_id, last_status_at,
+                   EXTRACT(EPOCH FROM (:now - last_status_at))
+                       AS connecting_seconds
+              FROM waha_sessions
+             WHERE status = 'connecting' AND last_status_at IS NOT NULL
+             ORDER BY last_status_at
+            """,
+            {"now": now},
+        )
+        items = [
+            {
+                "session": row["session_name"],
+                "worker_id": row["worker_id"],
+                "connecting_seconds": row["connecting_seconds"],
+                "since": row["last_status_at"],
+                "stale": (
+                    row["connecting_seconds"] is not None
+                    and row["connecting_seconds"] > stale_seconds
+                ),
+            }
+            for row in rows
+        ]
+        return {
+            "sessions": items,
+            "stale_count": sum(1 for item in items if item["stale"]),
+            "stale_threshold_seconds": stale_seconds,
         }
 
     # -- per-user monitoring health ------------------------------------------------------

@@ -5,6 +5,9 @@ Merges failure records from every subsystem into one paginated view:
 * WAHA inbox consumer failures (``waha_event_inbox``)
 * Baileys connector processing failures (ledger)
 * WAHA management command failures (``waha_commands``)
+* WAHA session failures (``waha_session_failures`` — classified
+  WhatsApp session failures with the original whatsmeow event
+  preserved; active vs recovered)
 * Media enrichment failures (``message_enrichments``)
 * Pipeline failure events (``pipeline_events``)
 * AI provider call errors (``ai_usage_events``)
@@ -88,6 +91,7 @@ class OpsErrorView:
                 self._waha_inbox_errors,
                 self._baileys_errors,
                 self._waha_command_errors,
+                self._waha_session_failure_errors,
                 self._enrichment_errors,
                 self._pipeline_event_errors,
                 self._ai_usage_errors,
@@ -236,6 +240,56 @@ class OpsErrorView:
             }
             for row in rows
         ]
+
+    async def _waha_session_failure_errors(
+        self, session: AsyncSession, since: datetime, cap: int
+    ) -> list[dict[str, Any]]:
+        """Classified WAHA session failures (active + recently recovered).
+
+        One row per failure record: the description preserves the
+        original whatsmeow event name and reason code. Active failures
+        state ``active``; recovered ones carry ``recovered`` — the
+        Errors & Incidents view distinguishes current to-dos from
+        historical interruptions.
+        """
+        rows = await self._rows(
+            session,
+            """
+            SELECT session_name, worker_id, event_type, error_code,
+                   expire_seconds, reason, category, occurred_at,
+                   recovered_at
+              FROM waha_session_failures
+             WHERE occurred_at >= :since OR recovered_at IS NULL
+             ORDER BY occurred_at DESC
+             LIMIT :cap
+            """,
+            {"since": since, "cap": cap},
+        )
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            event = row["event_type"] or "unknown"
+            detail = f"{event}"
+            if row["error_code"] is not None:
+                detail += f" code={row['error_code']}"
+            if row["expire_seconds"] is not None:
+                detail += f" expires_in={row['expire_seconds']}s"
+            if row["reason"]:
+                detail += f": {_sanitize(row['reason']) or ''}"
+            out.append(
+                {
+                    "timestamp": row["occurred_at"],
+                    "subsystem": "waha_session",
+                    "provider": "waha",
+                    "user_id": None,
+                    "worker_id": row["worker_id"],
+                    "category": f"failure_{row['category']}",
+                    "description": detail[:_MAX_DESCRIPTION],
+                    "state": ("recovered" if row["recovered_at"] else "active"),
+                    "attempt_count": None,
+                    "recovered": row["recovered_at"] is not None,
+                }
+            )
+        return out
 
     async def _waha_command_errors(
         self, session: AsyncSession, since: datetime, cap: int

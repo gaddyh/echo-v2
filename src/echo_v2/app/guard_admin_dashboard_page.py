@@ -206,7 +206,11 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 <section class="panel cognitive-perf" id="cognitive-performance"><h2>Cognitive Analyzer — Performance</h2><p class="muted">The active analyzer for private and group conversations. Batch latency is the marker row's end-to-end duration — stages run in parallel and are never summed. Requires review is semantic uncertainty, never a failure; technical failures are reported separately.</p><div id="cognitive-performance-body"></div></section>
 
 <section class="panel"><h2>WAHA infrastructure</h2><p class="muted">Echo-assigned session counts are authoritative; agent-reported counts are observational. CPU / RAM come from optional agent resource telemetry; missing telemetry shows N/A. Click a worker for secondary detail.</p>
-<div id="waha-summary" class="grid"></div><div id="workers"></div></section>
+<div id="waha-summary" class="grid"></div><div id="workers"></div>
+<h3>Session failures</h3><p class="muted">Classified WhatsApp session failures with the original whatsmeow error preserved (agent 0.7+, WAHA_FAILURE_CLASSIFICATION_ENABLED). Active = no WORKING observed since the failure. SELF_RECOVERABLE interruptions never appear here — they show as connecting-state downtime below.</p>
+<div id="waha-failures-summary" class="grid"></div><div id="waha-failures"></div>
+<h3>Connecting sessions (self-recovery in progress)</h3><p class="muted">Sessions in connecting state — whatsmeow auto-reconnect handling EOF / resets / stream 503. Stale = connecting longer than the escalation threshold.</p>
+<div id="waha-connecting"></div></section>
 
 <section class="panel"><h2>Per-user monitoring health</h2><p class="muted">Monitoring health and message inactivity are separate concepts. Click a row for full detail (no message content).</p>
 <div class="toolbar"><input id="q" placeholder="Search name or user ID"><select id="view"><option value="all">All users</option><option value="attention">Needs attention</option><option value="healthy">Healthy</option></select><select id="pfilter"><option value="">Provider: all</option><option value="waha">WAHA</option><option value="baileys">Baileys</option></select><span class="tiny count" id="ucount"></span></div>
@@ -505,7 +509,7 @@ function sessionsCell(x){
 }
 const hbCell=x=>agoCell(x.heartbeat_age_seconds!=null?new Date(Date.now()-x.heartbeat_age_seconds*1000).toISOString():null);
 function renderWaha(w){
-  if(!w.available){$('waha-summary').innerHTML='';$('workers').innerHTML=unavailable('WAHA infrastructure');state.workersCache=[];state.wahaNotes={};return}
+  if(!w.available){$('waha-summary').innerHTML='';$('workers').innerHTML=unavailable('WAHA infrastructure');$('waha-failures-summary').innerHTML='';$('waha-failures').innerHTML='';$('waha-connecting').innerHTML='';state.workersCache=[];state.wahaNotes={};return}
   const s=w.worker_summary||{};
   state.workersCache=w.workers||[];state.wahaNotes=w.notes||{};
   $('waha-summary').innerHTML=[['Registered',s.registered],['Starting',s.starting],['Degraded',s.degraded,'warn'],['Stale',s.stale,'bad'],['Mgmt capable',s.management_capable],['Eligible capacity',s.eligible_capacity],['Assigned (eligible)',s.assigned_sessions]]
@@ -515,6 +519,27 @@ function renderWaha(w){
   const ids=['',...workers.map(x=>x.worker_id)];
   if(sel.options.length!==ids.length||[...sel.options].every((o,i)=>o.value!==ids[i])){sel.innerHTML=ids.map(i=>`<option value="${esc(i)}">${i===''?'All workers':esc(i)}</option>`).join('');sel.value=cur}
   renderWorkersTable(workers,state.wahaNotes);
+  renderWahaFailures(w.session_failures||{});
+  renderWahaConnecting(w.connecting_sessions||{});
+}
+function renderWahaFailures(f){
+  const active=f.active||[],recovered=f.recovered||[],by=f.active_by_category||{};
+  $('waha-failures-summary').innerHTML=[['Repair required',by.repair_required||0,'bad'],['Upgrade required',by.upgrade_required||0,'warn'],['Other failure',by.other_failure||0,'warn'],['Recovered (window)',recovered.length,'good']]
+    .map(([l,v,c])=>`<div class="card ${v>0&&c==='bad'?'bad':v>0&&c==='warn'?'warn':'good'}"><span>${esc(l)}</span><strong>${num(v)}</strong></div>`).join('');
+  if(!active.length&&!recovered.length){$('waha-failures').innerHTML='<p class="empty">No session failure records.</p>';return}
+  const catPill=x=>pill(x,x?x.replace(/_/g,' '):'unknown');
+  const activeRows=active.map(x=>`<tr><td class="mono">${esc(x.session)}</td><td class="mono tiny">${esc(x.worker_id)}</td><td>${catPill(x.category)}</td><td class="mono">${cell(x.event)}</td><td class="num">${num(x.error_code)}</td><td class="tiny">${cell(x.reason)}</td><td class="num">${secs(x.age_seconds)}</td><td class="tiny">${esc(x.required_action||'')}</td></tr>`);
+  const recoveredRows=recovered.map(x=>`<tr><td class="mono">${esc(x.session)}</td><td class="mono tiny">${esc(x.worker_id)}</td><td>${catPill(x.category)}</td><td class="mono">${cell(x.event)}</td><td>${agoCell(x.occurred_at)}</td><td>${agoCell(x.recovered_at)}</td><td class="num">${secs(x.downtime_seconds)}</td></tr>`);
+  $('waha-failures').innerHTML=
+    (active.length?`<h4 class="tiny">Active failures</h4>`+table(['Session','Worker','Category','Event','Code','Reason','Downtime','Required action'],activeRows):'')+
+    (recovered.length?`<h4 class="tiny">Recovered (reporting window)</h4>`+table(['Session','Worker','Category','Event','Occurred','Recovered','Downtime'],recoveredRows):'');
+}
+function renderWahaConnecting(c){
+  const items=c.sessions||[];
+  if(!items.length){$('waha-connecting').innerHTML='<p class="empty">No sessions in connecting state.</p>';return}
+  const rows=items.map(x=>`<tr><td class="mono">${esc(x.session)}</td><td class="mono tiny">${esc(x.worker_id)}</td><td class="num">${secs(x.connecting_seconds)}</td><td>${x.stale?'<span class="pill bad">stale</span>':'<span class="pill warn">connecting</span>'}</td></tr>`);
+  $('waha-connecting').innerHTML=table(['Session','Worker','Connecting for','State'],rows)
+    +`<p class="tiny">${num(c.stale_count)} stale (threshold ${secs(c.stale_threshold_seconds)}). ${items.length} session(s) reconnecting; GOWS owns the retry loop.</p>`;
 }
 function renderWorkersTable(workers,notes){
   const rows=workers.map(x=>{

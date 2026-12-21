@@ -14,7 +14,14 @@ Event types (final contract — see AGENTS.md):
   ``{id, name}`` entries (``get_chat_metadata`` — group and newsletter
   display names applied to the existing chat rows).
 * ``session_status`` — a WAHA ``session.status`` lifecycle transition
-  observed by the agent's local webhook listener.
+  observed by the agent's local webhook listener. FAILED statuses may
+  carry a ``failure`` object (agent 0.7+) with the original whatsmeow
+  error information preserved from the webhook's
+  ``payload.data.reason``; it is validated and classified here into
+  one of the canonical failure categories (REPAIR_REQUIRED /
+  UPGRADE_REQUIRED / OTHER_FAILURE — SELF_RECOVERABLE interruptions
+  never produce a FAILED status). Failure records persist the original
+  diagnostics and stay open until WORKING is observed.
 * ``qr_ready`` — a pairing QR image the agent fetched from its local WAHA.
 
 Design rules:
@@ -48,10 +55,13 @@ from typing import Any, Protocol, runtime_checkable
 
 from echo_v2.domain.waha import (
     WahaCommandAction,
+    WahaFailureCategory,
     WahaLifecycleEffect,
     WahaSessionAssignment,
+    WahaSessionFailure,
     WahaSessionStatus,
     WahaTransitionOutcome,
+    classify_waha_failure,
     map_waha_session_status,
 )
 from echo_v2.integrations.waha.settings import WahaSettings
@@ -65,6 +75,7 @@ __all__ = [
     "WahaOnboardingHooks",
     "WahaSessionService",
     "event_datetime",
+    "parse_agent_failure",
 ]
 
 _logger = logging.getLogger("echo_v2.services.waha_session_service")
@@ -158,6 +169,77 @@ def extract_account_phone(payload: dict[str, Any]) -> str | None:
         if digits.isdigit():
             return digits
     return None
+
+
+def parse_agent_failure(
+    payload: dict[str, Any],
+    *,
+    worker_id: str,
+    previous_status: str | None,
+    classification_enabled: bool,
+) -> WahaSessionFailure | None:
+    """Validate and classify one FAILED session_status event.
+
+    Called for FAILED statuses only. The agent (0.7+) preserves the
+    original whatsmeow error information from the WAHA
+    ``session.status`` webhook (``payload.data.reason``); the canonical
+    category mapping is centralized here, never agent-side.
+
+    Returns ``None`` when classification is disabled (zero behavior
+    change). A FAILED with no ``failure`` object (QR timeout, session
+    start errors, or a pre-0.7 agent) classifies as OTHER_FAILURE with
+    an empty ``event_type`` — unknown cause, never assumed to need
+    re-pairing. Malformed values raise
+    :class:`WahaCallbackBadRequestError` (retrying cannot help).
+
+    The parent-notification policy is resolved here: only
+    REPAIR_REQUIRED failures notify — plus unknown-cause failures on
+    sessions that were never connected (onboarding: the parent's own
+    QR scan is what resolves them). UPGRADE_REQUIRED and
+    OTHER_FAILURE never ask the parent to re-pair, and a FAILED
+    without diagnostics on an established session is never assumed
+    to need re-pairing on that evidence alone.
+    """
+    if not classification_enabled:
+        return None
+    failure = payload.get("failure")
+    if failure is None:
+        return WahaSessionFailure(
+            event_type="",
+            category=WahaFailureCategory.OTHER_FAILURE,
+            worker_id=worker_id,
+            notify_disconnected=previous_status != "connected",
+        )
+    if not isinstance(failure, dict):
+        raise WahaCallbackBadRequestError("invalid failure")
+    event_type = failure.get("event")
+    if not isinstance(event_type, str) or not event_type or len(event_type) > 64:
+        raise WahaCallbackBadRequestError("invalid failure event")
+    error_code = failure.get("code")
+    if error_code is not None and (
+        not isinstance(error_code, int) or isinstance(error_code, bool)
+    ):
+        raise WahaCallbackBadRequestError("invalid failure code")
+    expire_seconds = failure.get("expire_seconds")
+    if expire_seconds is not None and (
+        not isinstance(expire_seconds, int)
+        or isinstance(expire_seconds, bool)
+        or expire_seconds < 0
+    ):
+        raise WahaCallbackBadRequestError("invalid failure expire_seconds")
+    reason = failure.get("message")
+    if reason is not None and (not isinstance(reason, str) or len(reason) > 200):
+        raise WahaCallbackBadRequestError("invalid failure message")
+    category = classify_waha_failure(event_type)
+    return WahaSessionFailure(
+        event_type=event_type,
+        category=category,
+        worker_id=worker_id,
+        error_code=error_code,
+        expire_seconds=expire_seconds,
+        reason=reason,
+        notify_disconnected=category == WahaFailureCategory.REPAIR_REQUIRED,
+    )
 
 
 class WahaSessionService:
@@ -327,11 +409,20 @@ class WahaSessionService:
         assignment = await self._resolve_session(session_name, worker_id)
         if assignment is None:
             return "unknown_session"
+        failure = None
+        if raw_status == "FAILED":
+            failure = parse_agent_failure(
+                payload,
+                worker_id=worker_id,
+                previous_status=assignment.status,
+                classification_enabled=(self._settings.failure_classification_enabled),
+            )
         return await self._apply_and_run_effects(
             assignment,
             raw_status=raw_status,
             event_at=event_datetime(payload.get("timestamp")),
             account_phone=extract_account_phone(payload),
+            failure=failure,
         )
 
     async def _handle_chat_metadata(
@@ -519,6 +610,7 @@ class WahaSessionService:
         raw_status: str,
         event_at: datetime,
         account_phone: str | None = None,
+        failure: WahaSessionFailure | None = None,
     ) -> str:
         mapped = map_waha_session_status(raw_status)
         if mapped is None:
@@ -535,13 +627,14 @@ class WahaSessionService:
             mapped_status=mapped.value,
             event_at=event_at,
             account_phone=account_phone,
+            failure=failure,
         )
         if outcome is None:
             return "unknown_session"
 
         _logger.info(
             "waha lifecycle session=%s worker=%s raw_status=%s status=%s "
-            "applied=%s previous=%s connection_updated=%s seq=%s",
+            "applied=%s previous=%s connection_updated=%s seq=%s%s",
             assignment.session_name,
             assignment.worker_id,
             raw_status,
@@ -550,6 +643,12 @@ class WahaSessionService:
             outcome.previous_status,
             outcome.connection_updated,
             outcome.event_seq,
+            (
+                f" failure={failure.event_type or 'unknown'}"
+                f" category={failure.category}"
+                if failure is not None
+                else ""
+            ),
         )
 
         if outcome.pending_effect is None:

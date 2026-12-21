@@ -40,7 +40,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from echo_v2.domain.waha import (
     WahaAllocationError,
     WahaCommand,
+    WahaLifecycleEffect,
     WahaSessionAssignment,
+    WahaSessionFailure,
     WahaTransitionOutcome,
     effect_for_waha_status,
 )
@@ -508,6 +510,7 @@ class PostgresWahaSessionRepository:
         mapped_status: str,
         event_at: datetime,
         account_phone: str | None = None,
+        failure: WahaSessionFailure | None = None,
     ) -> WahaTransitionOutcome | None:
         async with self._session_factory() as session:
             row = (
@@ -568,6 +571,36 @@ class PostgresWahaSessionRepository:
             # queued effect is what makes a failed delivery retryable on
             # the next (even identical) event.
             effect = effect_for_waha_status(raw_status)
+            if raw_status == "FAILED" and failure is not None:
+                # Failure classification resolved the parent-notification
+                # policy: only REPAIR_REQUIRED (and onboarding-phase
+                # unknown-cause) failures ask the parent to re-pair.
+                effect = (
+                    WahaLifecycleEffect.NOTIFY_DISCONNECTED
+                    if failure.notify_disconnected
+                    else None
+                )
+            if raw_status == "WORKING" and failure is None:
+                # Successful pairing clears the active failure; the
+                # update matches nothing when no failure is open (and is
+                # a no-op when classification never wrote records).
+                await session.execute(
+                    text(
+                        "UPDATE waha_session_failures SET recovered_at ="
+                        " :recovered_at, updated_at = :now WHERE"
+                        " session_name = :session_name AND recovered_at"
+                        " IS NULL"
+                    ),
+                    {
+                        "recovered_at": event_at,
+                        "now": datetime.now(timezone.utc),
+                        "session_name": session_name,
+                    },
+                )
+            if raw_status == "FAILED" and failure is not None:
+                await self._record_failure_locked(
+                    session, session_name, failure, event_at
+                )
             # Account identity rides the same transaction as the lifecycle
             # transition: any applied transition into a non-WORKING state
             # (re-pairing, stop, failure) clears it so a stale identity can
@@ -619,6 +652,68 @@ class PostgresWahaSessionRepository:
                 pending_effect_at=event_at if effect else None,
                 connection_updated=connection_updated,
             )
+
+    async def _record_failure_locked(
+        self,
+        session: AsyncSession,
+        session_name: str,
+        failure: WahaSessionFailure,
+        occurred_at: datetime,
+    ) -> None:
+        """Persist one classified failure observation (row lock held).
+
+        Idempotent on the agent's event identity (the composite key
+        session + occurred_at + event_type): a redelivered event writes
+        nothing. A categorized failure supersedes any open record (its
+        downtime ended when the new failure began). An unknown-cause
+        failure (empty ``event_type``) is recorded only when nothing is
+        open, so a reconciliation redelivery without diagnostics can
+        never hide the original categorized failure.
+        """
+        open_check = await session.execute(
+            text(
+                "SELECT event_type FROM waha_session_failures WHERE"
+                " session_name = :session_name AND recovered_at IS NULL"
+            ),
+            {"session_name": session_name},
+        )
+        open_event_type = open_check.scalar()
+        if failure.event_type == "" and open_event_type is not None:
+            return
+        if open_event_type is not None:
+            await session.execute(
+                text(
+                    "UPDATE waha_session_failures SET recovered_at ="
+                    " :occurred_at, updated_at = :now WHERE session_name ="
+                    " :session_name AND recovered_at IS NULL"
+                ),
+                {
+                    "occurred_at": occurred_at,
+                    "now": datetime.now(timezone.utc),
+                    "session_name": session_name,
+                },
+            )
+        await session.execute(
+            text(
+                "INSERT INTO waha_session_failures (session_name,"
+                " occurred_at, event_type, worker_id, error_code,"
+                " expire_seconds, reason, category)"
+                " VALUES (:session_name, :occurred_at, :event_type,"
+                " :worker_id, :error_code, :expire_seconds, :reason,"
+                " :category) ON CONFLICT (session_name, occurred_at,"
+                " event_type) DO NOTHING"
+            ),
+            {
+                "session_name": session_name,
+                "occurred_at": occurred_at,
+                "event_type": failure.event_type,
+                "worker_id": failure.worker_id,
+                "error_code": failure.error_code,
+                "expire_seconds": failure.expire_seconds,
+                "reason": failure.reason,
+                "category": failure.category,
+            },
+        )
 
     async def _set_account_identity(
         self,

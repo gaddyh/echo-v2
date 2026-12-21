@@ -30,6 +30,8 @@ class WahaSettings:
     chat_metadata_enabled: bool = False
     chat_metadata_refresh_seconds: float = 86400.0
     chat_metadata_poll_seconds: float = 300.0
+    failure_classification_enabled: bool = False
+    connecting_stale_seconds: float = 600.0
 
 
 def load_waha_settings(
@@ -55,5 +57,12 @@ def load_waha_settings(
         ),
         chat_metadata_poll_seconds=float(
             source.get("WAHA_CHAT_METADATA_POLL_SECONDS", "300")
+        ),
+        failure_classification_enabled=source.get(
+            "WAHA_FAILURE_CLASSIFICATION_ENABLED", "false"
+        ).lower()
+        in ("1", "true", "yes"),
+        connecting_stale_seconds=float(
+            source.get("WAHA_CONNECTING_STALE_SECONDS", "600")
         ),
     )
