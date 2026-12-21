@@ -1076,3 +1076,155 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
         capture_output=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_guard_overview_cognitive_discovery_renders_taxonomy_visualizations() -> None:
+    """Cognitive-mode discovery: colored policy outcomes (requires review
+    exactly once, technical failures separate), a severity × likelihood
+    heatmap, compact taxonomy bar charts, preserved Newsletter reporting —
+    and the legacy analyzer–judge sections hidden while cognitive is
+    active (they return for legacy/universal modes)."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is unavailable")
+    script = GUARD_OVERVIEW_PAGE.split("<script>", 1)[1].split("</script>", 1)[0]
+    result = subprocess.run(
+        [node, "--check", "-"],
+        check=False,
+        input=script,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    startup = (
+        "bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();"
+        "loadQualityEstimates(stats)});\n"
+        "$('judge-period').onchange=()=>{$('incident-browser').hidden=true;loadAll()};\n"
+        "$('quality-period-select').onchange=()=>{const stats=++statsSeq;"
+        "renderPeriodBadges();loadQualityEstimates(stats)};\n"
+        "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"
+        "$('candidate-source-filter').onchange=()=>loadRegressionCandidates();\n"
+        "$('candidate-status-filter').onchange=()=>loadRegressionCandidates();\n"
+        "loadAll();\n"
+        "setInterval(()=>{if(!state.paused)loadAll()},60000);"
+    )
+    executable_script = script.replace(startup, "")
+    assert executable_script != script
+    harness = """
+    const elements = new Map();
+    globalThis.document = {
+      getElementById(id) {
+        if (!elements.has(id)) elements.set(id, {
+          value: '',
+          options: [],
+          attrs: {},
+          hidden: false,
+          setAttribute(name, value) {this.attrs[name] = value;},
+          focus() {},
+          scrollIntoView() {},
+          closest() {return null;},
+          querySelector() {return null;},
+        });
+        return elements.get(id);
+      },
+      addEventListener() {},
+      querySelector() {return null;},
+    };
+    globalThis.setInterval = () => 0;
+    globalThis.setTimeout = () => 0;
+    globalThis.clearTimeout = () => 0;
+    """
+    render = """
+    state.opsSnapshot = {sections: {ai_costs: {available: true, cognitive_breakdown: {
+      batches: {batches: 42, failed_batches: 2, requires_review_batches: 4},
+      outcomes: [
+        {status: 'ready', policy_decision: 'alert', count: 12},
+        {status: 'ready', policy_decision: 'no_alert', count: 24},
+        {status: 'requires_review', policy_decision: 'review', count: 4},
+        {status: 'unresolved', policy_decision: 'unresolved', count: 2},
+      ],
+    }}}};
+    renderOverviewDiscovery({analysis_mode: 'cognitive', sections: {
+      cognitive: {
+        available: true,
+        label_sets: {
+          severity: ['none', 'low', 'moderate', 'high', 'uncertain'],
+          likelihood: ['unlikely', 'possible', 'likely', 'evident', 'uncertain'],
+          event_role: ['target', 'participant', 'witness'],
+          conversation_role: ['recipient', 'group_member'],
+          reality: ['occurred', 'planned'],
+          communication_mode: ['literal', 'joking'],
+        },
+        severity_counts: [{severity: 'high', count: 8}, {severity: 'low', count: 14}],
+        likelihood_counts: [{likelihood: 'evident', count: 3}, {likelihood: 'unlikely', count: 37}],
+        event_role_counts: [{label: 'target', count: 18}, {label: 'participant', count: 12}],
+        conversation_role_counts: [{label: 'recipient', count: 19}, {label: 'group_member', count: 21}],
+        reality_counts: [{label: 'occurred', count: 26}, {label: 'planned', count: 6}],
+        communication_mode_counts: [{label: 'literal', count: 32}, {label: 'joking', count: 7}],
+        harm_pairs: [{severity: 'high', likelihood: 'evident', count: 3},
+                     {severity: 'low', likelihood: 'unlikely', count: 14}],
+        notes: '',
+      },
+      categories: {
+        available: true,
+        rows: [{key: 'screen_time', label: 'Screen time & digital habits',
+                cells: {newsletter: {supported: true, category: 'screen_time', count: 3}}}],
+        totals: {newsletter: 3},
+      },
+    }});
+    const discovery = elements.get('category-table').innerHTML;
+    // Policy outcomes: colored chips, requires review exactly once,
+    // technical failures separate.
+    if (discovery.split('Requires review · semantic uncertainty').length !== 2 ||
+        discovery.includes('Requires review (policy)') || discovery.includes('(policy)')) {
+      throw new Error('requires review must render exactly once');
+    }
+    if (!discovery.includes('oc-alert') || !discovery.includes('oc-noalert') ||
+        !discovery.includes('oc-review') || !discovery.includes('oc-tech')) {
+      throw new Error('policy outcomes must render with distinct colors');
+    }
+    if (!discovery.includes('<b>12</b>') || !discovery.includes('<b>24</b>') ||
+        !discovery.includes('<b>4</b>') || !discovery.includes('<b>2</b>')) {
+      throw new Error('policy outcome counts did not render');
+    }
+    // Severity × likelihood heatmap with intensity-scaled cells.
+    if (!discovery.includes('class="heat"') ||
+        !discovery.includes('class="hcell"') || !discovery.includes('rgba(42,120,208,') ||
+        !discovery.includes('Severity × likelihood')) {
+      throw new Error('severity × likelihood must render as a heatmap');
+    }
+    const heatmap = discovery.slice(discovery.indexOf('class="heat"'));
+    if (heatmap.indexOf('<b>3</b>') < 0 || heatmap.indexOf('<b>14</b>') < 0) {
+      throw new Error('heatmap cells must carry the correlated pair counts');
+    }
+    // Compact taxonomy bar charts for every axis.
+    for (const axis of ['Harm severity', 'Harm likelihood', 'Identity — event role',
+                        'Identity — conversation role', 'Reality', 'Communication mode']) {
+      if (!discovery.includes(axis)) throw new Error('compact chart missing: ' + axis);
+    }
+    if (!discovery.includes('class="drow"') || !discovery.includes('class="db"')) {
+      throw new Error('taxonomy distributions must render as compact bar charts');
+    }
+    // Newsletter reporting preserved, in a collapsible.
+    if (!discovery.includes('Newsletter incidents (preserved reporting)') ||
+        !discovery.includes('data-alert-type="newsletter"')) {
+      throw new Error('newsletter incident reporting must be preserved');
+    }
+    // The legacy analyzer–judge sections are hidden in cognitive mode and
+    // restored for legacy modes (historical data preserved).
+    if (elements.get('uncertainty').hidden !== true || elements.get('quality').hidden !== true) {
+      throw new Error('legacy judge sections must be hidden in cognitive mode');
+    }
+    renderOverviewDiscovery({analysis_mode: 'legacy', sections: {categories: {available: false}}});
+    if (elements.get('uncertainty').hidden !== false || elements.get('quality').hidden !== false) {
+      throw new Error('legacy mode must restore the legacy sections');
+    }
+    """
+    result = subprocess.run(
+        [node, "-"],
+        check=False,
+        input=harness + executable_script + render,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr

@@ -1060,6 +1060,198 @@ def test_admin_page_four_section_structure() -> None:
     assert 'id="period"' in page and 'id="refresh"' in page
 
 
+def test_admin_page_cognitive_performance_panel_renders() -> None:
+    """Cognitive Analyzer is the primary presentation in cognitive modes: one
+    prominent performance panel (KPI cards, phase-grouped stage bars with a
+    metric switcher, colored policy outcomes with requires review counted
+    once and technical failures separate, detail in collapsibles) replacing
+    the three merged panels, with the legacy Security/Exposure analyzer
+    surfaces hidden."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is unavailable")
+    script = ADMIN_DASHBOARD_PAGE.split("<script>", 1)[1].split("</script>", 1)[0]
+    result = subprocess.run(
+        [node, "--check", "-"],
+        check=False,
+        input=script,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    startup = "loadSnapshot();loadErrors(false);loadJudges();loadAIHistory();syncTabsFromHash();"
+    executable_script = script.replace(startup, "")
+    assert executable_script != script
+    harness = """
+    const elements = new Map();
+    const listeners = {};
+    globalThis.document = {
+      getElementById(id) {
+        if (!elements.has(id)) elements.set(id, {
+          value: '',
+          options: [],
+          attrs: {},
+          hidden: false,
+          setAttribute(name, value) {this.attrs[name] = value;},
+          focus() {},
+          scrollIntoView() {},
+          closest() {return null;},
+          querySelector() {return {textContent: ''};},
+        });
+        return elements.get(id);
+      },
+      querySelectorAll() {return [];},
+      addEventListener(type, callback) {listeners[type] = callback;},
+    };
+    globalThis.setInterval = () => 0;
+    globalThis.setTimeout = () => 0;
+    globalThis.clearTimeout = () => 0;
+    """
+    render = """
+    render({
+      generated_at: '2026-12-21T10:00:00Z', period: '24h',
+      filters: {provider: 'all'},
+      ai_runtime_config: {active_mode: 'cognitive', cognitive: {
+        enabled: true, shadow: false, model: 'gpt-6-luna',
+        analyzer_version: 'cognitive-v1-hebrew-draft', prompt_version: 'cognitive-v1-hebrew-draft',
+        package_revision: '979a50c', prompt_hashes: {discovery: 'abc123def', parent_draft: '789abc'},
+        prompt_sha256: 'manifest-sha', timeout_seconds: 300, max_calls_per_batch: 250, max_concurrency: 8}},
+      sections: {
+        overview: {available: false}, waha_infrastructure: {available: false},
+        users: {available: false}, providers: {available: false}, ingestion: {available: false},
+        media: {available: false}, management: {available: false}, notifications: {available: false},
+        guard_analysis: {available: true, scheduled: {scheduled: 6, overdue: 1, significantly_overdue: 0, oldest_pending_since: null}},
+        ai_costs: {available: true, cognitive_breakdown: {
+          batches: {batches: 42, failed_batches: 2, requires_review_batches: 4,
+                    batch_latency_p50_ms: 9800, batch_latency_p95_ms: 13600},
+          model_calls: 517, calls_per_batch: 12.31,
+          per_stage: [
+            {stage: 'discovery', model: 'gpt-6-luna', calls: 42, input_tokens: 159600,
+             cached_tokens: null, output_tokens: 9240, cost_usd: 0.0176,
+             latency_avg_ms: 1740, latency_p95_ms: 2210, errors: 0, unknown_token_calls: 0},
+            {stage: 'harm_identification', model: 'gpt-6-luna', calls: 47, input_tokens: 249100,
+             cached_tokens: null, output_tokens: 7520, cost_usd: 0.0243,
+             latency_avg_ms: 2180, latency_p95_ms: 3120, errors: 1, unknown_token_calls: 0},
+            {stage: 'parent_draft', model: 'gpt-6-luna', calls: 14, input_tokens: 85400,
+             cached_tokens: null, output_tokens: 3360, cost_usd: 0.0168,
+             latency_avg_ms: 4120, latency_p95_ms: 5240, errors: 0, unknown_token_calls: 0},
+          ],
+          by_model: [{model: 'gpt-6-luna', calls: 517, cost_usd: 1.2842}],
+          by_channel: [{channel: 'private', calls: 322, cost_usd: 0.81}],
+          daily: [{day: '2026-12-21T00:00:00Z', calls: 517, cost_usd: 1.2842, input_tokens: 494100, output_tokens: 20120}],
+          stage_errors: [{stage: 'harm_identification', errors: 1, cost_usd: 0.02}],
+          outcomes: [
+            {status: 'ready', policy_decision: 'alert', count: 12},
+            {status: 'ready', policy_decision: 'no_alert', count: 24},
+            {status: 'requires_review', policy_decision: 'review', count: 4},
+            {status: 'unresolved', policy_decision: 'unresolved', count: 2},
+          ],
+          failure_codes: [{failure_code: 'pipeline_failure', count: 2}],
+        }},
+      },
+    });
+    const perf = elements.get('cognitive-performance-body').innerHTML;
+    // KPI cards: batches, calls per batch, P50-labeled latency (never "avg"),
+    // total cost, technical failure rate.
+    if (!perf.includes('Analyzed batches') || !perf.includes('<strong>42</strong>') ||
+        !perf.includes('Calls per batch') || !perf.includes('12.3') ||
+        !perf.includes('End-to-end latency') || !perf.includes('P50 (median)') ||
+        !perf.includes('P95 13.6s') ||
+        perf.includes('Avg / p95') ||
+        !perf.includes('Total cost') || !perf.includes('$0.0587') ||
+        !perf.includes('Technical failure rate') || !perf.includes('4.8%')) {
+      throw new Error('cognitive performance KPI cards are missing or mislabeled');
+    }
+    // All ten stages in execution order, grouped by the four phases.
+    const chart = elements.get('cognitive-stage-chart').innerHTML;
+    for (const stage of ['Situation Discovery', 'Latest Mapping', 'Previous Mapping', 'Identity',
+                         'Reality', 'Communication Mode', 'Harm Identification', 'Severity',
+                         'Likelihood', 'Parent Message']) {
+      if (!chart.includes(stage)) throw new Error('stage ' + stage + ' missing from the chart');
+    }
+    const order = chart.indexOf('Situation Discovery') < chart.indexOf('Latest Mapping') &&
+      chart.indexOf('Latest Mapping') < chart.indexOf('Previous Mapping') &&
+      chart.indexOf('Previous Mapping') < chart.indexOf('Identity') &&
+      chart.indexOf('Identity') < chart.indexOf('Parent Message');
+    if (!order) throw new Error('stages must render in execution order');
+    for (const phase of ['Perceive', 'Understand', 'Reason', 'Act']) {
+      if (!chart.includes('>' + phase + '<')) throw new Error('phase ' + phase + ' missing');
+    }
+    // Metric switcher: calls (default), then cost, latency and error rate.
+    for (const metric of ['data-metric="calls"', 'data-metric="cost"', 'data-metric="avg"',
+                          'data-metric="p95"', 'data-metric="err"']) {
+      if (!perf.includes(metric)) throw new Error('metric switcher missing ' + metric);
+    }
+    if (!chart.includes('>42</span>') && !chart.includes('>42<')) {
+      throw new Error('call counts must render in the chart');
+    }
+    setCognitiveStageMetric('cost');
+    if (!elements.get('cognitive-stage-chart').innerHTML.includes('$0.0176')) {
+      throw new Error('switching the metric to cost must re-render the chart with cost values');
+    }
+    setCognitiveStageMetric('err');
+    if (!elements.get('cognitive-stage-chart').innerHTML.includes('2.1%')) {
+      throw new Error('error-rate metric must render errors / calls');
+    }
+    setCognitiveStageMetric('calls');
+    // Policy outcomes: distinct colors, requires review exactly once,
+    // technical failures kept separate.
+    if (perf.split('Requires review · semantic uncertainty').length !== 2 ||
+        perf.includes('Requires review (policy)') || perf.includes('Requires review (status)')) {
+      throw new Error('requires review must be presented exactly once');
+    }
+    if (!perf.includes('oc-alert') || !perf.includes('oc-noalert') || !perf.includes('oc-review') ||
+        !perf.includes('oc-tech') || !perf.includes('Unresolved (technical)') ||
+        !perf.includes('Partial alert') || !perf.includes('Invalid draft')) {
+      throw new Error('policy outcome and technical failure chips did not render distinctly');
+    }
+    // Detail tables and prompt hashes stay available in collapsibles.
+    for (const detail of ['Frozen prompt sha256', 'abc123def', 'Per-stage detail table',
+                         'Unknown-token calls', 'Cost distribution across models',
+                         'Technical failure detail']) {
+      if (!perf.includes(detail)) throw new Error('collapsible detail missing: ' + detail);
+    }
+    // Cognitive mode hides the legacy Security/Exposure presentation.
+    if (elements.get('ai-funnel').hidden !== true ||
+        elements.get('judge-security-col').hidden !== true ||
+        elements.get('judge-exposure-col').hidden !== true ||
+        elements.get('judge-newsletter-col').hidden !== false) {
+      throw new Error('legacy analyzer panels must be hidden in cognitive mode');
+    }
+    const analyzers = elements.get('guard').innerHTML;
+    if (analyzers.includes('Security Guard') || analyzers.includes('Exposure Guard')) {
+      throw new Error('legacy Security/Exposure analyzer cards must not render in cognitive mode');
+    }
+    if (!analyzers.includes('Newsletter Guard') || !analyzers.includes('Waiting For Me')) {
+      throw new Error('Newsletter and WFM analyzers must keep rendering in cognitive mode');
+    }
+    if (judgeAgreementState.guards.join(',') !== 'newsletter') {
+      throw new Error('agreement matrices must restrict to the newsletter guard');
+    }
+    // Legacy modes keep the full legacy presentation.
+    render({generated_at: '2026-12-21T10:00:00Z', period: '24h', filters: {provider: 'all'},
+      ai_runtime_config: {active_mode: 'legacy'}, sections: {
+        overview: {available: false}, waha_infrastructure: {available: false},
+        users: {available: false}, providers: {available: false}, ingestion: {available: false},
+        media: {available: false}, management: {available: false}, notifications: {available: false},
+        guard_analysis: {available: true, scheduled: {}}, ai_costs: {available: false}}});
+    if (elements.get('ai-funnel').hidden !== false ||
+        elements.get('judge-security-col').hidden !== false ||
+        judgeAgreementState.guards.join(',') !== 'security,exposure,newsletter' ||
+        !elements.get('cognitive-performance-body').innerHTML.includes('not active')) {
+      throw new Error('legacy mode must restore the full legacy presentation');
+    }
+    """
+    result = subprocess.run(
+        [node, "-"],
+        check=False,
+        input=harness + executable_script + render,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 async def test_admin_session_forwards_admin_scope() -> None:
     sessions = InMemoryWaitingListSessionRepository()
     tokens = WaitingListTokenService(sessions)

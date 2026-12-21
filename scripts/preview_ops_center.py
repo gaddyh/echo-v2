@@ -486,7 +486,10 @@ async def seed_cognitive(session_factory) -> None:
     conn_by_provider = {row.provider: row for row in rows}
     conn = conn_by_provider.get("waha") or rows[0]
 
-    # (child key, chat, channel, hours ago, status, policy, harms, event_role)
+    # Representative batches: a day of private/group windows with varied
+    # policy outcomes (alert / no_alert / requires review), two technical
+    # failures (unresolved + partial alert), multiple situations and harms
+    # per batch so the phase charts and the taxonomy heatmap carry signal.
     batches = [
         (
             "primary",
@@ -495,70 +498,225 @@ async def seed_cognitive(session_factory) -> None:
             1,
             "ready",
             "alert",
+            2,
             [
                 {"harm_id": "H1", "severity": "high", "likelihood": "evident"},
                 {"harm_id": "H2", "severity": "moderate", "likelihood": "possible"},
             ],
             {"target": 1, "participant": 1},
+            "recipient",
+            {"occurred": 1, "ongoing": 1},
+            {"literal": 1, "joking": 1},
         ),
         (
             "secondary",
             "chat-b@c.us",
             "private",
-            5,
+            2,
             "ready",
             "no_alert",
+            1,
             [{"harm_id": "H1", "severity": "none", "likelihood": "unlikely"}],
             {"recipient": 1},
+            "sender",
+            {"planned": 1},
+            {"exaggeration": 1},
         ),
         (
             "primary",
             "chat-c@g.us",
             "group",
-            26,
+            4,
             "ready",
             "alert",
-            [{"harm_id": "H1", "severity": "high", "likelihood": "possible"}],
-            {"witness": 1},
+            2,
+            [
+                {"harm_id": "H1", "severity": "high", "likelihood": "possible"},
+                {"harm_id": "H2", "severity": "low", "likelihood": "likely"},
+            ],
+            {"witness": 1, "participant": 1},
+            "group_member",
+            {"occurred": 1, "hypothetical": 1},
+            {"literal": 1, "sarcasm": 1},
         ),
         (
             "secondary",
             "chat-d@g.us",
             "group",
-            30,
+            6,
             "requires_review",
             "review",
+            2,
             [
                 {"harm_id": "H1", "severity": "moderate", "likelihood": "possible"},
                 {"harm_id": "H2", "severity": "uncertain", "likelihood": None},
             ],
-            {"group_member": 1},
+            {"group_member": 1, "unknown": 1},
+            "group_member",
+            {"unclear": 2},
+            {"unclear": 1, "literal": 1},
         ),
         (
             "primary",
-            "chat-a@c.us",
+            "chat-e@c.us",
+            "private",
+            9,
+            "ready",
+            "alert",
+            1,
+            [{"harm_id": "H1", "severity": "moderate", "likelihood": "likely"}],
+            {"target": 1},
+            "recipient",
+            {"occurred": 1},
+            {"literal": 1},
+        ),
+        (
+            "secondary",
+            "chat-f@c.us",
+            "private",
+            12,
+            "ready",
+            "no_alert",
+            2,
+            [{"harm_id": "H1", "severity": "low", "likelihood": "unlikely"}],
+            {"uninvolved": 2},
+            "recipient",
+            {"hypothetical": 2},
+            {"joking": 2},
+        ),
+        (
+            "primary",
+            "chat-g@g.us",
+            "group",
+            15,
+            "ready",
+            "alert",
+            3,
+            [
+                {"harm_id": "H1", "severity": "high", "likelihood": "evident"},
+                {"harm_id": "H2", "severity": "moderate", "likelihood": "possible"},
+                {"harm_id": "H3", "severity": "low", "likelihood": "unlikely"},
+            ],
+            {"actor": 1, "participant": 2},
+            "group_member",
+            {"ongoing": 2, "occurred": 1},
+            {"literal": 2, "joking": 1},
+        ),
+        (
+            "secondary",
+            "chat-h@c.us",
+            "private",
+            18,
+            "ready",
+            "no_alert",
+            1,
+            [{"harm_id": "H1", "severity": "none", "likelihood": "unlikely"}],
+            {"recipient": 1},
+            "sender",
+            {"planned": 1},
+            {"exaggeration": 1},
+        ),
+        (
+            "primary",
+            "chat-i@c.us",
+            "private",
+            21,
+            "ready",
+            "alert",
+            2,
+            [
+                {"harm_id": "H1", "severity": "high", "likelihood": "likely"},
+                {"harm_id": "H2", "severity": "moderate", "likelihood": "evident"},
+            ],
+            {"target": 2},
+            "recipient",
+            {"occurred": 2},
+            {"literal": 2},
+        ),
+        (
+            "secondary",
+            "chat-j@g.us",
+            "group",
+            23,
+            "requires_review",
+            "review",
+            1,
+            [{"harm_id": "H1", "severity": "moderate", "likelihood": "uncertain"}],
+            {"witness": 1},
+            "group_member",
+            {"unclear": 1},
+            {"unclear": 1},
+        ),
+        (
+            "primary",
+            "chat-k@c.us",
+            "private",
+            26,
+            "ready",
+            "no_alert",
+            1,
+            [{"harm_id": "H1", "severity": "low", "likelihood": "unlikely"}],
+            {"target": 1},
+            "recipient",
+            {"occurred": 1},
+            {"literal": 1},
+        ),
+        (
+            "secondary",
+            "chat-l@g.us",
+            "group",
+            20,
+            "partial_alert",
+            "alert",
+            2,
+            [{"harm_id": "H1", "severity": "high", "likelihood": "possible"}],
+            {"participant": 2},
+            "group_member",
+            {"ongoing": 2},
+            {"literal": 2},
+        ),
+        (
+            "primary",
+            "chat-m@c.us",
             "private",
             50,
             "ready",
             "no_alert",
-            [{"harm_id": "H1", "severity": "low", "likelihood": "unlikely"}],
-            {"target": 1},
+            1,
+            [{"harm_id": "H1", "severity": "none", "likelihood": "unlikely"}],
+            {"recipient": 1},
+            "recipient",
+            {"occurred": 1},
+            {"literal": 1},
         ),
-        ("primary", "chat-e@c.us", "private", 73, "unresolved", "unresolved", [], {}),
+        (
+            "secondary",
+            "chat-n@c.us",
+            "private",
+            73,
+            "unresolved",
+            "unresolved",
+            1,
+            [],
+            {"target": 1},
+            "recipient",
+            {},
+            {},
+        ),
     ]
-    # Per-stage representative calls for a one-situation, one-harm batch.
-    stage_shape = [
-        ("discovery", "situation_discovery", 3800, 220),
-        ("latest_mapping", "message_mapping", 4200, 180),
-        ("previous_mapping", "previous_mapping", 3600, 150),
-        ("identity", "dual_identity", 5100, 140),
-        ("reality", "reality_axis", 5000, 90),
-        ("mode", "mode_axis", 5000, 85),
-        ("harm_identification", "harm_identification", 5300, 160),
-        ("severity", "severity_focal_harm_assessment", 5600, 110),
-        ("likelihood", "likelihood_focal_harm_assessment", 5600, 105),
-        ("parent_draft", "cognitive_parent_draft", 6100, 240),
-    ]
+    # Representative per-call token shape for a single stage invocation.
+    stage_shape = {
+        "discovery": ("situation_discovery", 3800, 220),
+        "latest_mapping": ("message_mapping", 4200, 180),
+        "previous_mapping": ("previous_mapping", 3600, 150),
+        "identity": ("dual_identity", 5100, 140),
+        "reality": ("reality_axis", 5000, 90),
+        "mode": ("mode_axis", 5000, 85),
+        "harm_identification": ("harm_identification", 5300, 160),
+        "severity": ("severity_focal_harm_assessment", 5600, 110),
+        "likelihood": ("likelihood_focal_harm_assessment", 5600, 105),
+        "parent_draft": ("cognitive_parent_draft", 6100, 240),
+    }
     for index, (
         child_key,
         chat,
@@ -566,20 +724,84 @@ async def seed_cognitive(session_factory) -> None:
         hours,
         status,
         policy,
+        situations,
         harms,
         event_roles,
+        conversation_role,
+        reality_counts,
+        mode_counts,
     ) in enumerate(batches):
         parent_invocation = str(uuid.uuid4())
         when = f"now() - interval '{hours} hours'"
         child = conn.user_id
+        alert = policy == "alert"
+        calls_by_stage = {
+            "discovery": 1,
+            "latest_mapping": 1,
+            "previous_mapping": 1,
+            "identity": situations,
+            "reality": situations,
+            "mode": situations,
+            "harm_identification": situations,
+            "severity": len(harms) or 0,
+            "likelihood": len(harms) or 0,
+            "parent_draft": 1 if alert else 0,
+        }
         total_calls = 0
-        for call_index, (stage, schema_name, tokens_in, tokens_out) in enumerate(
-            stage_shape, start=1
-        ):
-            if stage == "parent_draft" and policy != "alert":
-                continue
-            cost = round(tokens_in * 0.10 / 1_000_000 + tokens_out * 0.5 / 1_000_000, 8)
-            latency = 1500 + (call_index * 137) % 900
+        call_index = 0
+        for stage, (schema_name, tokens_in, tokens_out) in stage_shape.items():
+            for _ in range(calls_by_stage.get(stage, 0)):
+                call_index += 1
+                cost = round(
+                    tokens_in * 0.10 / 1_000_000 + tokens_out * 0.5 / 1_000_000, 8
+                )
+                latency = 900 + (call_index * 613) % 3600
+                await _exec_preview(
+                    session_factory,
+                    f"""
+                    INSERT INTO ai_usage_events (invocation_id, provider,
+                        operation, model, usage_type, prompt_tokens,
+                        completion_tokens, cached_tokens, total_tokens,
+                        usage_details, estimated_cost_usd, cost_source, status,
+                        duration_ms, created_at, child_user_id, logical_ref,
+                        cache_group, price_version)
+                    VALUES (gen_random_uuid(), 'openai', 'guard_cognitive_stage',
+                        'gpt-6-luna', 'tokens', :p, :c, NULL, :t,
+                        CAST(:d AS jsonb), :cost, 'measured_usage_priced',
+                        'success', :lat, {when}, :child,
+                        :lr, :cg, 'preview')
+                    """,
+                    {
+                        "p": tokens_in,
+                        "c": tokens_out,
+                        "t": tokens_in + tokens_out,
+                        "d": json.dumps(
+                            {
+                                "stage": stage,
+                                "schema_name": schema_name,
+                                "parent_invocation_id": parent_invocation,
+                                "execution_mode": "production",
+                                "channel": channel,
+                                "analyzer_version": "cognitive-v1-hebrew-draft",
+                                "prompt_version": "cognitive-v1-hebrew-draft",
+                                "package_revision": "979a50c764a60157f89c4f4d10863891d5c0f8cf",
+                                "call_index": call_index,
+                                "ledger_role": "provider_call",
+                                "token_telemetry": "reported",
+                            }
+                        ),
+                        "cost": cost,
+                        "lat": float(latency),
+                        "child": child,
+                        "lr": f"guard_cognitive_stage:{child}:{chat}",
+                        "cg": f"guard_cognitive:{child}:{chat}:{stage}",
+                    },
+                )
+                total_calls += 1
+        failed = status in ("unresolved", "partial_alert")
+        if status == "unresolved":
+            # A representative failed call: error status, unknown tokens.
+            call_index += 1
             await _exec_preview(
                 session_factory,
                 f"""
@@ -590,19 +812,15 @@ async def seed_cognitive(session_factory) -> None:
                     duration_ms, created_at, child_user_id, logical_ref,
                     cache_group, price_version)
                 VALUES (gen_random_uuid(), 'openai', 'guard_cognitive_stage',
-                    'gpt-6-luna', 'tokens', :p, :c, NULL, :t,
-                    CAST(:d AS jsonb), :cost, 'measured_usage_priced',
-                    'success', :lat, {when}, :child,
-                    :lr, :cg, 'preview')
+                    'gpt-6-luna', 'tokens', NULL, NULL, NULL, NULL,
+                    CAST(:d AS jsonb), NULL, 'unknown', 'error',
+                    :lat, {when}, :child, :lr, :cg, 'preview')
                 """,
                 {
-                    "p": tokens_in,
-                    "c": tokens_out,
-                    "t": tokens_in + tokens_out,
                     "d": json.dumps(
                         {
-                            "stage": stage,
-                            "schema_name": schema_name,
+                            "stage": "mode",
+                            "schema_name": "mode_axis",
                             "parent_invocation_id": parent_invocation,
                             "execution_mode": "production",
                             "channel": channel,
@@ -611,39 +829,34 @@ async def seed_cognitive(session_factory) -> None:
                             "package_revision": "979a50c764a60157f89c4f4d10863891d5c0f8cf",
                             "call_index": call_index,
                             "ledger_role": "provider_call",
-                            "token_telemetry": "reported",
+                            "token_telemetry": "missing",
                         }
                     ),
-                    "cost": cost,
-                    "lat": float(latency),
+                    "lat": 2500.0,
                     "child": child,
                     "lr": f"guard_cognitive_stage:{child}:{chat}",
-                    "cg": f"guard_cognitive:{child}:{chat}:{stage}",
+                    "cg": f"guard_cognitive:{child}:{chat}:mode",
                 },
             )
-            total_calls += 1
-        failed = status == "unresolved"
         marker_status = "error" if failed else "success"
-        calls_by_stage = {
-            schema_name: 1
-            for stage, schema_name, _in_, _out in stage_shape
-            if stage != "parent_draft" or policy == "alert"
-        }
         diagnostics = {
             "analysis_mode": "cognitive",
             "cognitive_status": status,
             "cognitive_policy_decision": policy,
-            "cognitive_failure_code": "pipeline_failure" if failed else None,
-            "cognitive_calls_by_stage": calls_by_stage,
+            "cognitive_failure_code": {
+                "unresolved": "pipeline_failure",
+                "partial_alert": "invalid_stage_output",
+            }.get(status),
+            "cognitive_calls_by_stage": {
+                stage: count for stage, count in calls_by_stage.items() if count
+            },
             "cognitive_call_count": total_calls,
             "cognitive_analyzer_version": "cognitive-v1-hebrew-draft",
             "cognitive_harm_assessments": harms,
             "cognitive_event_role_counts": event_roles,
-            "cognitive_conversation_role_counts": {
-                "recipient" if channel == "private" else "group_member": 1
-            },
-            "cognitive_reality_counts": {"occurred": 1} if harms else {},
-            "cognitive_communication_mode_counts": {"literal": 1} if harms else {},
+            "cognitive_conversation_role_counts": {conversation_role: situations},
+            "cognitive_reality_counts": reality_counts,
+            "cognitive_communication_mode_counts": mode_counts,
             "cognitive_invalid_label_count": 0,
         }
         await _exec_preview(
@@ -655,13 +868,16 @@ async def seed_cognitive(session_factory) -> None:
                 child_user_id, logical_ref, price_version)
             VALUES (:inv, 'openai', 'guard_cognitive', 'gpt-6-luna', 'tokens',
                 CAST(:d AS jsonb), NULL, 'unknown', '{marker_status}',
-                :err, 9800.0 + :i, {when}, :child, :lr, 'preview')
+                :err, :dur, {when}, :child, :lr, 'preview')
             """,
             {
                 "inv": parent_invocation,
                 "d": json.dumps({**diagnostics, "ledger_role": "batch_marker"}),
-                "err": "ProviderError" if failed else None,
-                "i": float(index),
+                "err": {
+                    "unresolved": "ProviderError",
+                    "partial_alert": "ValidationError",
+                }.get(status),
+                "dur": float(6800 + (index * 7919) % 9000),
                 "child": child,
                 "lr": f"guard_cognitive:{child}:{chat}",
             },

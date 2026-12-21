@@ -49,7 +49,12 @@ GUARD_AGREEMENT_JS = """
 // Shared single implementation (see guard_agreement_components.py). The
 // embedding page provides the generic helpers ($, esc, num, fmt, pill,
 // table, unavailable) and the elements with the ids referenced below.
-const judgeAgreementState={evaluationFilters:null,evaluationCursor:null,evaluationItems:[]};
+const judgeAgreementState={evaluationFilters:null,evaluationCursor:null,evaluationItems:[],guards:['security','exposure','newsletter']};
+// Cognitive-mode dashboards restrict the matrices to the guards that still
+// enroll assessments (Newsletter — cognitive batches are never judged);
+// legacy modes keep all three. Still ONE shared implementation: the
+// embedding page sets the guard list, it never forks the renderer.
+function setAgreementGuards(guards){judgeAgreementState.guards=guards&&guards.length?guards:['security','exposure','newsletter']}
 function judgeFilterParams(){
   const q=new URLSearchParams({period:$('judge-period').value});
   if($('judge-guard-filter').value)q.set('guard_type',$('judge-guard-filter').value);
@@ -69,7 +74,7 @@ async function loadJudgeAgreement(){
 }
 function renderJudgeAgreement(data){
   const selected=$('judge-guard-filter').value;
-  const guards=['security','exposure','newsletter'].filter(name=>!selected||name===selected);
+  const guards=judgeAgreementState.guards.filter(name=>!selected||name===selected);
   const decisions=['true','false'];
   $('judge-agreement').innerHTML=`<div class="agreement-matrices">${guards.map(guard=>{
     const matrix=data.matrices?.[guard]||{total:0,population:0,cells:[]};
