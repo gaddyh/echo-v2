@@ -661,17 +661,6 @@ class PostgresWahaSessionRepository:
                 )
             else:
                 working_sql = ""
-            if effective_failure is not None:
-                # Failure classification resolved the parent-notification
-                # policy: only REPAIR_REQUIRED (and onboarding-phase
-                # unknown-cause) failures ask the parent to re-pair.
-                effect = (
-                    WahaLifecycleEffect.NOTIFY_DISCONNECTED
-                    if effective_failure.notify_disconnected
-                    else None
-                )
-            elif raw_status == "STOPPED" and classification_enabled:
-                effect = None
             if record_failure and effective_failure is not None:
                 await self._record_failure_locked(
                     session, session_name, effective_failure, event_at

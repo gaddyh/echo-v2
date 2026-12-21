@@ -577,6 +577,11 @@ class WahaSessionService:
         before the create command completed) are applied to it now, and any
         still-pending effects run — if WORKING already arrived, onboarding
         completes correctly.
+
+        The configured classification flag applies here like on every
+        other lifecycle path: a stored FAILED/STOPPED is re-derived from
+        the open failure record (never regressed to pairing_required or
+        re-notified), and a stored STOPPED maps to degraded.
         """
         assignment = await self._sessions.get_by_user(user_id)
         if assignment is None:
@@ -591,6 +596,7 @@ class WahaSessionService:
             assignment,
             raw_status=assignment.raw_status,
             event_at=assignment.last_status_at,
+            classification_enabled=(self._settings.failure_classification_enabled),
         )
 
     # --- shared state machine -------------------------------------------------------

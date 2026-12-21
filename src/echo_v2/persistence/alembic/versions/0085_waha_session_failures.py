@@ -21,8 +21,14 @@ later reconciliations without diagnostics can never override it.
 timestamp of the last applied WORKING transition, never cleared by later
 non-WORKING states. It replaces any "current status == connected" test
 for whether a session has ever connected — an established session going
-WORKING → STARTING → FAILED is still established. Backfilled for
-currently-connected sessions from ``last_status_at``.
+WORKING → STARTING → FAILED is still established. Backfilled for every
+session with durable evidence of having been live: currently-connected
+rows, plus any session with ``waha_event_inbox`` rows (the inbox is the
+durable per-session delivery record — messages only flow while a
+session is connected, so its presence proves a past WORKING even for
+sessions that happen to be FAILED/STOPPED/connecting at deployment
+time). Onboarding sessions without inbox rows stay NULL (never
+connected) — the correct policy for them.
 
 SELF_RECOVERABLE interruptions (EOF, connection reset, stream 503,
 keepalive timeouts) never produce a FAILED status — whatsmeow
@@ -121,11 +127,17 @@ def upgrade() -> None:
             nullable=True,
         ),
     )
-    # Durable connection history for currently-connected sessions; rows
-    # in any other state start unknown (never-verified connected).
+    # Durable connection history: currently-connected sessions, plus any
+    # session with inbox rows (messages only flow while connected — the
+    # inbox proves a past WORKING even for sessions that are FAILED /
+    # STOPPED / connecting at deployment time). Onboarding sessions
+    # without inbox rows stay NULL (never connected).
     op.execute(
-        "UPDATE waha_sessions SET last_working_at = last_status_at"
-        " WHERE status = 'connected' AND last_status_at IS NOT NULL"
+        "UPDATE waha_sessions s SET last_working_at = s.last_status_at"
+        " WHERE s.last_status_at IS NOT NULL"
+        " AND (s.status = 'connected'"
+        "      OR EXISTS (SELECT 1 FROM waha_event_inbox i"
+        "                 WHERE i.session = s.session_name))"
     )
 
 

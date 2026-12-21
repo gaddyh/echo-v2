@@ -1961,6 +1961,75 @@ async def test_reconcile_connection_backfills_and_completes_pending_effect() -> 
     assert hooks.established == [USER]
 
 
+async def test_reconcile_connection_respects_classification() -> None:
+    """Regression (flag not threaded): the Echo-side reconcile path must
+    respect the configured classification flag — a stored FAILED with an
+    open classified record re-derives its status (blocked / suspended /
+    degraded) and never regresses to pairing_required or re-notifies, and
+    a stored STOPPED maps to degraded without notifying. Flag off keeps
+    today's behavior exactly."""
+    for failure, stored in (
+        ({"event": "ClientOutdated"}, "blocked"),
+        ({"event": "TemporaryBan", "code": 101}, "suspended"),
+        ({"event": "StreamReplaced"}, "degraded"),
+    ):
+        repo = FakeRepo()
+        assignment = await _assigned(repo)
+        hooks = HooksRecorder()
+        service = _failure_service(repo, hooks)
+        await _connect(service, assignment.session_name)
+        await _send(service, _failure_event(assignment.session_name, failure))
+        assert (await repo.get(assignment.session_name)).status == stored
+        # the connection row appears only later (early events) — the
+        # onboarding save path then reconciles from persisted state
+        assert await service.reconcile_connection(USER) == "ok"
+        row = await repo.get(assignment.session_name)
+        assert row is not None and row.status == stored, failure
+        assert hooks.disconnected == []
+
+    # STOPPED reconciles to degraded, no notification
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    hooks = HooksRecorder()
+    service = _failure_service(repo, hooks)
+    await _connect(service, assignment.session_name)
+    await _send(
+        service,
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="STOPPED",
+            timestamp=_EPOCH + 5,
+        ),
+    )
+    assert (await repo.get(assignment.session_name)).status == "degraded"
+    assert await service.reconcile_connection(USER) == "ok"
+    assert (await repo.get(assignment.session_name)).status == "degraded"
+    assert hooks.disconnected == []
+
+    # flag off: the same reconcile keeps today's pairing_required + notify
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    hooks = HooksRecorder()
+    service = _service(repo, hooks)
+    await _connect(service, assignment.session_name)
+    await _send(
+        service,
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="STOPPED",
+            timestamp=_EPOCH + 5,
+        ),
+    )
+    assert hooks.disconnected == [USER]
+    hooks.disconnected.clear()
+    assert await service.reconcile_connection(USER) == "ok"
+    row = await repo.get(assignment.session_name)
+    assert row is not None and row.status == "pairing_required"
+    assert hooks.disconnected == []
+
+
 async def test_reconcile_connection_without_state() -> None:
     repo = FakeRepo()
     service = _service(repo)

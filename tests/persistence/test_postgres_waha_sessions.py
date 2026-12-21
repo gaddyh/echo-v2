@@ -1112,6 +1112,90 @@ async def test_reconciliation_without_diagnostics_adopts_open_record(
     assert rows[0]["resolution"] is None
 
 
+async def test_reconciliation_of_executed_repair_failure_never_renotifies(
+    sessions: PostgresWahaSessionRepository,
+    workers: PostgresWahaWorkerRegistry,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Regression (redundant effect block): a LoggedOut failure whose
+    notification already executed, re-reported by reconciliation without
+    diagnostics, must NOT re-queue the notification and must keep the
+    pending_effect/pending_effect_at pair consistent (no effect without a
+    timestamp). An unfinished effect keeps its original fence."""
+    _, session_name = await _allocated_working_session(
+        sessions, workers, session_factory, "+972503333348"
+    )
+    t1 = datetime(2026, 11, 27, 22, 0, tzinfo=timezone.utc)
+    await sessions.apply_lifecycle(
+        session_name,
+        raw_status="WORKING",
+        mapped_status="connected",
+        event_at=t1,
+    )
+    failure = WahaSessionFailure(
+        event_type="LoggedOut",
+        category=WahaFailureCategory.REPAIR_REQUIRED,
+        worker_id="waha-1",
+        error_code=401,
+        notify_disconnected=True,
+    )
+    first = await sessions.apply_lifecycle(
+        session_name,
+        raw_status="FAILED",
+        mapped_status="pairing_required",
+        event_at=t1 + timedelta(minutes=1),
+        failure=failure,
+        classification_enabled=True,
+    )
+    assert first is not None
+    assert first.pending_effect == WahaLifecycleEffect.NOTIFY_DISCONNECTED
+    assert first.pending_effect_at == t1 + timedelta(minutes=1)
+    # the notification was delivered and its effect cleared
+    await sessions.clear_pending_effect(
+        session_name,
+        effect=WahaLifecycleEffect.NOTIFY_DISCONNECTED,
+        effect_at=t1 + timedelta(minutes=1),
+    )
+    # agent restart: FAILED re-reported, newer timestamp, no diagnostics —
+    # the executed notification must NOT be re-queued
+    executed = await sessions.apply_lifecycle(
+        session_name,
+        raw_status="FAILED",
+        mapped_status="pairing_required",
+        event_at=t1 + timedelta(minutes=10),
+        classification_enabled=True,
+    )
+    assert executed is not None
+    assert executed.status == "pairing_required"
+    assert executed.pending_effect is None, "executed notification re-queued"
+    assert executed.pending_effect_at is None, "orphaned effect timestamp"
+    # a new failure episode re-notifies (its own event, with diagnostics)
+    second = await sessions.apply_lifecycle(
+        session_name,
+        raw_status="FAILED",
+        mapped_status="pairing_required",
+        event_at=t1 + timedelta(minutes=11),
+        failure=failure,
+        classification_enabled=True,
+    )
+    assert second is not None and second.pending_effect is not None
+    assert second.pending_effect_at == t1 + timedelta(minutes=11)
+    # leave that effect unfinished, then reconcile without diagnostics:
+    # the pending notification keeps its ORIGINAL fence
+    reconciled = await sessions.apply_lifecycle(
+        session_name,
+        raw_status="FAILED",
+        mapped_status="pairing_required",
+        event_at=t1 + timedelta(minutes=20),
+        classification_enabled=True,
+    )
+    assert reconciled is not None
+    assert reconciled.pending_effect == (WahaLifecycleEffect.NOTIFY_DISCONNECTED)
+    assert reconciled.pending_effect_at == t1 + timedelta(minutes=11), (
+        "unfinished effect keeps its original fence"
+    )
+
+
 async def test_unknown_failed_uses_last_working_at_not_current_status(
     sessions: PostgresWahaSessionRepository,
     workers: PostgresWahaWorkerRegistry,
