@@ -286,6 +286,90 @@ async def test_snapshot_with_mixed_provider_fleet(session_factory, clean_db) -> 
     assert overview["healthy_workers"] == 1
 
 
+async def test_snapshot_waha_session_failures_and_connecting(
+    session_factory, clean_db
+) -> None:
+    """The failure dimension is separate from the lifecycle dimension:
+    classified failure records (active vs recovered, original event
+    preserved, required action per category) and connecting-state
+    downtime (SELF_RECOVERABLE — never a failure record) both surface
+    in the WAHA infrastructure section."""
+    child = await insert_user(session_factory, "+972500000011")
+    pairing_child = await insert_user(session_factory, "+972500000012")
+    await insert_worker(session_factory, "worker-1")
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO waha_sessions (session_name, user_id, worker_id, status,
+            raw_status, last_status_at, event_seq, created_at)
+        VALUES ('echo-failed', :user, 'worker-1', 'pairing_required',
+                'FAILED', :now - interval '30 minutes', 3,
+                :now - interval '2 hours'),
+               ('echo-connecting', :user2, 'worker-1', 'connecting',
+                'STARTING', :now - interval '20 minutes', 2,
+                :now - interval '2 hours')
+        """,
+        {"user": child, "user2": pairing_child, "now": NOW},
+    )
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO waha_session_failures (session_name, occurred_at,
+            event_type, worker_id, error_code, reason, category,
+            notify_disconnected, recovered_at, resolution, created_at,
+            updated_at)
+        VALUES ('echo-failed', :now - interval '30 minutes', 'LoggedOut',
+                'worker-1', 401, 'device removed', 'repair_required',
+                TRUE, NULL, NULL, :now - interval '30 minutes',
+                :now - interval '30 minutes'),
+               ('echo-failed', :now - interval '3 hours', 'TemporaryBan',
+                'worker-1', 101, NULL, 'other_failure', FALSE,
+                :now - interval '2 hours', 'recovered',
+                :now - interval '3 hours', :now - interval '2 hours'),
+               ('echo-failed', :now - interval '1 hour', 'StreamReplaced',
+                'worker-1', NULL, NULL, 'other_failure', FALSE,
+                :now - interval '30 minutes', 'superseded',
+                :now - interval '1 hour', :now - interval '30 minutes')
+        """,
+        {"now": NOW},
+    )
+
+    snapshot = await _service(session_factory).snapshot(period="24h")
+    waha = snapshot["sections"]["waha_infrastructure"]
+
+    failures = waha["session_failures"]
+    assert len(failures["active"]) == 1
+    active = failures["active"][0]
+    assert active["session"] == "echo-failed"
+    assert active["category"] == "repair_required"
+    assert active["event"] == "LoggedOut"
+    assert active["error_code"] == 401
+    assert active["reason"] == "device removed"
+    assert active["age_seconds"] is not None and active["age_seconds"] > 0
+    assert active["required_action"] == ("parent must re-pair (credentials deleted)")
+    assert failures["active_by_category"] == {"repair_required": 1}
+    assert len(failures["recovered"]) == 1
+    recovered = failures["recovered"][0]
+    assert recovered["category"] == "other_failure"
+    assert recovered["downtime_seconds"] is not None
+    assert recovered["downtime_seconds"] > 0
+    # superseded records are distinct from actual recoveries: only
+    # WORKING establishes recovery, a newer failure continued the downtime
+    assert len(failures["superseded"]) == 1
+    superseded = failures["superseded"][0]
+    assert superseded["event"] == "StreamReplaced"
+    assert superseded["category"] == "other_failure"
+
+    connecting = waha["connecting_sessions"]
+    assert connecting["stale_threshold_seconds"] == 600.0
+    assert len(connecting["sessions"]) == 1
+    entry = connecting["sessions"][0]
+    assert entry["session"] == "echo-connecting"
+    assert entry["connecting_seconds"] > 600
+    assert entry["stale"] is True
+    assert connecting["stale_count"] == 1
+
+
 async def test_snapshot_inbox_semantics_and_latency(session_factory, clean_db) -> None:
     child = await insert_user(session_factory, "+972500000010")
     conn = await insert_connection(

@@ -259,6 +259,8 @@ class MirroringSessionRepo:
         mapped_status: str,
         event_at: datetime,
         account_phone: str | None = None,
+        failure: Any | None = None,
+        classification_enabled: bool = False,
     ) -> WahaTransitionOutcome | None:
         async with self._lock:
             row = self.rows.get(session_name)

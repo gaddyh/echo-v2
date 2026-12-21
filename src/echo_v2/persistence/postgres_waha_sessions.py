@@ -40,9 +40,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from echo_v2.domain.waha import (
     WahaAllocationError,
     WahaCommand,
+    WahaFailureCategory,
+    WahaLifecycleEffect,
     WahaSessionAssignment,
+    WahaSessionFailure,
     WahaTransitionOutcome,
     effect_for_waha_status,
+    status_for_waha_failure,
 )
 
 __all__ = ["PostgresWahaSessionRepository"]
@@ -54,7 +58,7 @@ _COLUMNS = (
     "session_name, user_id, worker_id, status, raw_status, last_status_at, "
     "event_seq, pending_effect, pending_effect_at, last_qr_hash, "
     "last_qr_image, qr_updated_at, account_phone, account_identity_at, "
-    "chat_metadata_synced_at"
+    "chat_metadata_synced_at, last_working_at"
 )
 
 _SELECT_BY_SESSION = (
@@ -88,6 +92,7 @@ def _row_to_assignment(row: Any) -> WahaSessionAssignment:
         account_phone=row["account_phone"],
         account_identity_at=row["account_identity_at"],
         chat_metadata_synced_at=row["chat_metadata_synced_at"],
+        last_working_at=row["last_working_at"],
     )
 
 
@@ -508,6 +513,8 @@ class PostgresWahaSessionRepository:
         mapped_status: str,
         event_at: datetime,
         account_phone: str | None = None,
+        failure: WahaSessionFailure | None = None,
+        classification_enabled: bool = False,
     ) -> WahaTransitionOutcome | None:
         async with self._session_factory() as session:
             row = (
@@ -526,6 +533,45 @@ class PostgresWahaSessionRepository:
 
             previous_status = row["status"]
             stored_at = row["last_status_at"]
+            ever_connected = row["last_working_at"] is not None
+
+            # Classification resolves both dimensions of a FAILED (or, for
+            # the status only, STOPPED) transition atomically under the row
+            # lock — before the fence, so a redelivered event deduplicates
+            # against the *classified* stored status, not the legacy
+            # mapping. Events without diagnostics (reconciliation
+            # redeliveries, QR timeouts, pre-0.7 agents) adopt the open
+            # failure record's frozen policy — they can never override the
+            # classification or its notification decision.
+            effective_failure: WahaSessionFailure | None = None
+            record_failure = False
+            adopted_from_record = False
+            if classification_enabled and raw_status == "FAILED":
+                open_failure = await self._get_open_failure_locked(
+                    session, session_name
+                )
+                if failure is not None:
+                    effective_failure = failure
+                    record_failure = True
+                elif open_failure is not None:
+                    effective_failure = open_failure
+                    adopted_from_record = True
+                else:
+                    effective_failure = WahaSessionFailure(
+                        event_type="",
+                        category=WahaFailureCategory.OTHER_FAILURE,
+                        worker_id=row["worker_id"],
+                        notify_disconnected=not ever_connected,
+                    )
+                    record_failure = True
+                mapped_status = status_for_waha_failure(
+                    effective_failure, ever_connected=ever_connected
+                )
+            elif classification_enabled and raw_status == "STOPPED":
+                # An administrative stop keeps the credentials and needs no
+                # parental action: never pairing_required, no notify.
+                mapped_status = "degraded"
+
             stale = stored_at is not None and event_at < stored_at
             identical = (
                 not stale
@@ -568,6 +614,57 @@ class PostgresWahaSessionRepository:
             # queued effect is what makes a failed delivery retryable on
             # the next (even identical) event.
             effect = effect_for_waha_status(raw_status)
+            effect_at = event_at if effect else None
+            if adopted_from_record:
+                # A FAILED redelivered without diagnostics carries the
+                # stored pending effect forward untouched: an already
+                # executed notification is never re-queued (no duplicate
+                # parent notification), and an unfinished one keeps its
+                # original fence (still retried by the caller).
+                effect = row["pending_effect"]
+                effect_at = row["pending_effect_at"]
+            elif effective_failure is not None:
+                # Failure classification resolved the parent-notification
+                # policy: only REPAIR_REQUIRED (and onboarding-phase
+                # unknown-cause) failures ask the parent to re-pair.
+                effect = (
+                    WahaLifecycleEffect.NOTIFY_DISCONNECTED
+                    if effective_failure.notify_disconnected
+                    else None
+                )
+                effect_at = event_at if effect else None
+            elif raw_status == "STOPPED" and classification_enabled:
+                effect = None
+                effect_at = None
+            if raw_status == "WORKING":
+                # Durable connection history: the timestamp of the last
+                # applied WORKING transition, never cleared by later
+                # non-WORKING states — an established session going
+                # WORKING → STARTING → FAILED is still established.
+                working_sql = ", last_working_at = :event_at"
+                # Successful pairing / reconnect is the only thing that
+                # establishes recovery; the update matches nothing when no
+                # failure is open (a no-op when classification never wrote
+                # records).
+                await session.execute(
+                    text(
+                        "UPDATE waha_session_failures SET recovered_at ="
+                        " :recovered_at, resolution = 'recovered',"
+                        " updated_at = :now WHERE session_name ="
+                        " :session_name AND recovered_at IS NULL"
+                    ),
+                    {
+                        "recovered_at": event_at,
+                        "now": datetime.now(timezone.utc),
+                        "session_name": session_name,
+                    },
+                )
+            else:
+                working_sql = ""
+            if record_failure and effective_failure is not None:
+                await self._record_failure_locked(
+                    session, session_name, effective_failure, event_at
+                )
             # Account identity rides the same transaction as the lifecycle
             # transition: any applied transition into a non-WORKING state
             # (re-pairing, stop, failure) clears it so a stale identity can
@@ -588,7 +685,7 @@ class PostgresWahaSessionRepository:
                     " raw_status = :raw_status, last_status_at = :event_at,"
                     " event_seq = event_seq + 1, pending_effect = :effect,"
                     " pending_effect_at = :effect_at, updated_at = :now"
-                    f"{identity_sql}"
+                    f"{identity_sql}{working_sql}"
                     " WHERE session_name = :session_name"
                 ),
                 {
@@ -596,7 +693,7 @@ class PostgresWahaSessionRepository:
                     "raw_status": raw_status,
                     "event_at": event_at,
                     "effect": effect,
-                    "effect_at": event_at if effect else None,
+                    "effect_at": effect_at,
                     "now": datetime.now(timezone.utc),
                     "session_name": session_name,
                     "account_phone": account_phone,
@@ -616,9 +713,106 @@ class PostgresWahaSessionRepository:
                 event_seq=row["event_seq"] + 1,
                 event_at=event_at,
                 pending_effect=effect,
-                pending_effect_at=event_at if effect else None,
+                pending_effect_at=effect_at,
                 connection_updated=connection_updated,
             )
+
+    async def _get_open_failure_locked(
+        self, session: AsyncSession, session_name: str
+    ) -> WahaSessionFailure | None:
+        """The session's open failure record (row lock held), or None."""
+        row = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT event_type, category, worker_id, error_code,"
+                        " expire_seconds, reason, notify_disconnected FROM"
+                        " waha_session_failures WHERE session_name ="
+                        " :session_name AND recovered_at IS NULL"
+                    ),
+                    {"session_name": session_name},
+                )
+            )
+            .mappings()
+            .first()
+        )
+        if row is None:
+            return None
+        return WahaSessionFailure(
+            event_type=row["event_type"],
+            category=row["category"],
+            worker_id=row["worker_id"],
+            error_code=row["error_code"],
+            expire_seconds=row["expire_seconds"],
+            reason=row["reason"],
+            notify_disconnected=row["notify_disconnected"],
+        )
+
+    async def _record_failure_locked(
+        self,
+        session: AsyncSession,
+        session_name: str,
+        failure: WahaSessionFailure,
+        occurred_at: datetime,
+    ) -> None:
+        """Persist one classified failure observation (row lock held).
+
+        Idempotent on the agent's event identity (the composite key
+        session + occurred_at + event_type): a redelivered event writes
+        nothing. A categorized failure supersedes any open record with
+        ``resolution='superseded'`` (the downtime continued under the new
+        record — distinct from an actual recovery, which only a WORKING
+        transition establishes). An unknown-cause failure (empty
+        ``event_type``) is recorded only when nothing is open, so a
+        reconciliation redelivery without diagnostics can never hide the
+        original categorized failure.
+        """
+        open_check = await session.execute(
+            text(
+                "SELECT event_type FROM waha_session_failures WHERE"
+                " session_name = :session_name AND recovered_at IS NULL"
+            ),
+            {"session_name": session_name},
+        )
+        open_event_type = open_check.scalar()
+        if failure.event_type == "" and open_event_type is not None:
+            return
+        if open_event_type is not None:
+            await session.execute(
+                text(
+                    "UPDATE waha_session_failures SET recovered_at ="
+                    " :occurred_at, resolution = 'superseded',"
+                    " updated_at = :now WHERE session_name ="
+                    " :session_name AND recovered_at IS NULL"
+                ),
+                {
+                    "occurred_at": occurred_at,
+                    "now": datetime.now(timezone.utc),
+                    "session_name": session_name,
+                },
+            )
+        await session.execute(
+            text(
+                "INSERT INTO waha_session_failures (session_name,"
+                " occurred_at, event_type, worker_id, error_code,"
+                " expire_seconds, reason, category, notify_disconnected)"
+                " VALUES (:session_name, :occurred_at, :event_type,"
+                " :worker_id, :error_code, :expire_seconds, :reason,"
+                " :category, :notify) ON CONFLICT (session_name,"
+                " occurred_at, event_type) DO NOTHING"
+            ),
+            {
+                "session_name": session_name,
+                "occurred_at": occurred_at,
+                "event_type": failure.event_type,
+                "worker_id": failure.worker_id,
+                "error_code": failure.error_code,
+                "expire_seconds": failure.expire_seconds,
+                "reason": failure.reason,
+                "category": failure.category,
+                "notify": failure.notify_disconnected,
+            },
+        )
 
     async def _set_account_identity(
         self,

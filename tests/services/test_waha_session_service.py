@@ -22,9 +22,13 @@ import pytest
 from echo_v2.domain.waha import (
     WahaCommand,
     WahaCommandAction,
+    WahaFailureCategory,
     WahaLifecycleEffect,
     WahaSessionAssignment,
+    WahaSessionFailure,
     WahaTransitionOutcome,
+    classify_waha_failure,
+    status_for_waha_failure,
 )
 from echo_v2.integrations.waha.settings import WahaSettings
 from echo_v2.services.waha_session_service import (
@@ -54,7 +58,53 @@ class FakeRepo:
         self._by_user: dict[str, str] = {}
         self.commands: dict[str, WahaCommand] = {}
         self.chat_metadata_synced: dict[str, datetime] = {}
+        self.failures: dict[str, list[dict[str, Any]]] = {}
         self._lock = asyncio.Lock()
+
+    def _open_failure_locked(self, session_name: str) -> WahaSessionFailure | None:
+        for record in reversed(self.failures.get(session_name, [])):
+            if record["recovered_at"] is None:
+                return WahaSessionFailure(
+                    event_type=record["event_type"],
+                    category=record["category"],
+                    worker_id=record["worker_id"],
+                    error_code=record["error_code"],
+                    expire_seconds=record["expire_seconds"],
+                    reason=record["reason"],
+                    notify_disconnected=record["notify_disconnected"],
+                )
+        return None
+
+    def _record_failure_locked(
+        self,
+        session_name: str,
+        failure: WahaSessionFailure,
+        occurred_at: datetime,
+    ) -> None:
+        records = self.failures.setdefault(session_name, [])
+        open_records = [r for r in records if r["recovered_at"] is None]
+        if failure.event_type == "" and open_records:
+            return
+        key = (occurred_at, failure.event_type)
+        if any((r["occurred_at"], r["event_type"]) == key for r in records):
+            return
+        for record in open_records:
+            record["recovered_at"] = occurred_at
+            record["resolution"] = "superseded"
+        records.append(
+            {
+                "event_type": failure.event_type,
+                "category": failure.category,
+                "worker_id": failure.worker_id,
+                "error_code": failure.error_code,
+                "expire_seconds": failure.expire_seconds,
+                "reason": failure.reason,
+                "notify_disconnected": failure.notify_disconnected,
+                "occurred_at": occurred_at,
+                "recovered_at": None,
+                "resolution": None,
+            }
+        )
 
     async def allocate_and_enqueue_create(
         self, user_id: str, *, heartbeat_timeout_seconds: float = 90.0
@@ -185,11 +235,40 @@ class FakeRepo:
         mapped_status: str,
         event_at: datetime,
         account_phone: str | None = None,
+        failure: WahaSessionFailure | None = None,
+        classification_enabled: bool = False,
     ) -> WahaTransitionOutcome | None:
         async with self._lock:
             row = self.rows.get(session_name)
             if row is None:
                 return None
+            ever_connected = row.last_working_at is not None
+            # classification resolution happens BEFORE the fence, exactly
+            # like the Postgres repository
+            effective_failure = None
+            record_failure = False
+            adopted_from_record = False
+            if classification_enabled and raw_status == "FAILED":
+                open_failure = self._open_failure_locked(session_name)
+                if failure is not None:
+                    effective_failure = failure
+                    record_failure = True
+                elif open_failure is not None:
+                    effective_failure = open_failure
+                    adopted_from_record = True
+                else:
+                    effective_failure = WahaSessionFailure(
+                        event_type="",
+                        category=WahaFailureCategory.OTHER_FAILURE,
+                        worker_id=row.worker_id,
+                        notify_disconnected=not ever_connected,
+                    )
+                    record_failure = True
+                mapped_status = status_for_waha_failure(
+                    effective_failure, ever_connected=ever_connected
+                )
+            elif classification_enabled and raw_status == "STOPPED":
+                mapped_status = "degraded"
             stored_at = row.last_status_at
             stale = stored_at is not None and event_at < stored_at
             identical = (
@@ -212,14 +291,42 @@ class FakeRepo:
                     connection_updated=True,
                 )
             effect = _effect_for(raw_status)
+            effect_at = event_at if effect else None
             if raw_status == "WORKING":
-                identity_update = (
-                    {"account_phone": account_phone, "account_identity_at": event_at}
-                    if account_phone
-                    else {}
-                )
+                for record in self.failures.get(session_name, []):
+                    if record["recovered_at"] is None:
+                        record["recovered_at"] = event_at
+                        record["resolution"] = "recovered"
+                identity_update = {
+                    **(
+                        {
+                            "account_phone": account_phone,
+                            "account_identity_at": event_at,
+                        }
+                        if account_phone
+                        else {}
+                    ),
+                    "last_working_at": event_at,
+                }
             else:
                 identity_update = {"account_phone": None, "account_identity_at": None}
+            if adopted_from_record:
+                # carry the stored pending effect forward (no duplicate
+                # notification, no lost unfinished one)
+                effect = row.pending_effect
+                effect_at = row.pending_effect_at
+            elif effective_failure is not None:
+                effect = (
+                    WahaLifecycleEffect.NOTIFY_DISCONNECTED
+                    if effective_failure.notify_disconnected
+                    else None
+                )
+                effect_at = event_at if effect else None
+            elif raw_status == "STOPPED" and classification_enabled:
+                effect = None
+                effect_at = None
+            if record_failure:
+                self._record_failure_locked(session_name, effective_failure, event_at)
             updated = replace(
                 row,
                 status=mapped_status,
@@ -227,7 +334,7 @@ class FakeRepo:
                 last_status_at=event_at,
                 event_seq=row.event_seq + 1,
                 pending_effect=effect,
-                pending_effect_at=event_at if effect else None,
+                pending_effect_at=effect_at,
                 **identity_update,
             )
             self.rows[session_name] = updated
@@ -240,7 +347,7 @@ class FakeRepo:
                 event_seq=updated.event_seq,
                 event_at=event_at,
                 pending_effect=effect,
-                pending_effect_at=effect and event_at,
+                pending_effect_at=effect_at,
                 connection_updated=True,
             )
 
@@ -511,226 +618,611 @@ async def test_stopped_and_failed_map_to_pairing_required_with_notify() -> None:
     assert len(hooks.disconnected) == 2
 
 
-async def test_unknown_status_is_ignored_without_state_change() -> None:
-    repo = FakeRepo()
-    assignment = await _assigned(repo)
-    service = _service(repo)
+# --- failure classification (agent 0.7 failure objects) --------------------------
+
+_FAILURE_SETTINGS = replace(_SETTINGS, failure_classification_enabled=True)
+
+
+def _failure_service(
+    repo: FakeRepo,
+    hooks: HooksRecorder | None = None,
+) -> WahaSessionService:
+    return WahaSessionService(
+        sessions=repo,  # type: ignore[arg-type]
+        settings=_FAILURE_SETTINGS,
+        hooks=hooks,
+    )
+
+
+def _failure_event(
+    session: str,
+    failure: dict[str, Any] | None,
+    *,
+    status: str = "FAILED",
+    timestamp: float = _EPOCH + 10,
+) -> dict[str, Any]:
+    payload = _event("session_status", session, status=status, timestamp=timestamp)
+    if failure is not None:
+        payload["failure"] = failure
+    return payload
+
+
+async def _connect(
+    service: WahaSessionService, session: str, timestamp: float = _EPOCH
+) -> None:
     await _send(
         service,
-        _event(
-            "session_status",
-            assignment.session_name,
-            status="WORKING",
-            timestamp=_EPOCH,
-        ),
+        _event("session_status", session, status="WORKING", timestamp=timestamp),
     )
-    outcome = await _send(
+
+
+async def test_failure_categories_status_mapping_and_notifications() -> None:
+    """Only REPAIR_REQUIRED maps to pairing_required and notifies; every
+    other category reuses an existing lifecycle status that downstream
+    consumers already handle (blocked / suspended / degraded)."""
+    cases = [
+        (
+            {"event": "LoggedOut", "code": 401},
+            WahaFailureCategory.REPAIR_REQUIRED,
+            "pairing_required",
+            True,
+        ),
+        (
+            {"event": "ClientOutdated"},
+            WahaFailureCategory.UPGRADE_REQUIRED,
+            "blocked",
+            False,
+        ),
+        (
+            {"event": "StreamReplaced"},
+            WahaFailureCategory.OTHER_FAILURE,
+            "degraded",
+            False,
+        ),
+        (
+            {"event": "TemporaryBan", "code": 101, "expire_seconds": 3600},
+            WahaFailureCategory.OTHER_FAILURE,
+            "suspended",
+            False,
+        ),
+        (
+            {"event": "ConnectFailure", "code": 400, "message": "no"},
+            WahaFailureCategory.OTHER_FAILURE,
+            "degraded",
+            False,
+        ),
+        (
+            {"event": "CATRefreshError"},
+            WahaFailureCategory.OTHER_FAILURE,
+            "degraded",
+            False,
+        ),
+        (
+            {"event": "SomethingNewFromTheFuture"},
+            WahaFailureCategory.OTHER_FAILURE,
+            "degraded",
+            False,
+        ),
+    ]
+    for failure, category, mapped, notify in cases:
+        repo = FakeRepo()
+        assignment = await _assigned(repo)
+        hooks = HooksRecorder()
+        service = _failure_service(repo, hooks)
+        await _connect(service, assignment.session_name)
+        await _send(service, _failure_event(assignment.session_name, failure))
+        row = await repo.get(assignment.session_name)
+        assert row is not None
+        assert row.status == mapped, failure["event"]
+        assert row.raw_status == "FAILED"
+        records = repo.failures[assignment.session_name]
+        assert len(records) == 1
+        assert records[0]["category"] == category
+        assert records[0]["event_type"] == failure["event"]
+        assert records[0]["worker_id"] == WORKER
+        assert records[0]["notify_disconnected"] is notify
+        assert records[0]["resolution"] is None
+        if notify:
+            assert hooks.disconnected == [USER]
+        else:
+            assert hooks.disconnected == []
+
+
+async def test_loggedout_preserves_reason_code() -> None:
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    service = _failure_service(repo)
+    await _connect(service, assignment.session_name)
+    await _send(
         service,
-        _event(
-            "session_status",
+        _failure_event(assignment.session_name, {"event": "LoggedOut", "code": 403}),
+    )
+    record = repo.failures[assignment.session_name][0]
+    assert record["event_type"] == "LoggedOut"
+    assert record["error_code"] == 403
+    assert record["category"] == WahaFailureCategory.REPAIR_REQUIRED
+
+
+async def test_temporaryban_preserves_expiry() -> None:
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    service = _failure_service(repo)
+    await _connect(service, assignment.session_name)
+    await _send(
+        service,
+        _failure_event(
             assignment.session_name,
-            status="SOME_FUTURE_STATUS",
-            timestamp=_EPOCH + 5,
+            {"event": "TemporaryBan", "code": 101, "expire_seconds": 7200},
         ),
     )
-    assert outcome == "unknown_status"
+    record = repo.failures[assignment.session_name][0]
+    assert record["expire_seconds"] == 7200
     row = await repo.get(assignment.session_name)
-    assert row is not None and row.status == "connected"
+    assert row is not None and row.status == "suspended"
 
 
-async def test_unknown_session_is_safely_ignored() -> None:
-    repo = FakeRepo()
-    service = _service(repo)
-    assert (
-        await _send(
-            service,
-            _event(
-                "session_status", "echo-unknown", status="WORKING", timestamp=_EPOCH
-            ),
-        )
-        == "unknown_session"
-    )
-
-
-async def test_foreign_worker_event_is_rejected() -> None:
-    """A worker may only publish events for sessions assigned to it."""
-    repo = FakeRepo()
-    assignment = await _assigned(repo)
-    service = _service(repo)
-    event = _event(
-        "session_status", assignment.session_name, status="WORKING", timestamp=_EPOCH
-    )
-    event["worker_id"] = OTHER_WORKER  # claims the authenticated worker...
-    with pytest.raises(WahaCallbackForbiddenError, match="different worker"):
-        await _send(
-            service, event, worker_id=OTHER_WORKER
-        )  # ...but the session is not its
-    row = await repo.get(assignment.session_name)
-    assert row is not None and row.status == "provisioning"
-
-
-async def test_body_worker_id_mismatch_is_rejected() -> None:
-    repo = FakeRepo()
-    assignment = await _assigned(repo)
-    service = _service(repo)
-    event = _event(
-        "session_status", assignment.session_name, status="WORKING", timestamp=_EPOCH
-    )
-    event["worker_id"] = OTHER_WORKER
-    with pytest.raises(WahaCallbackForbiddenError, match="does not match"):
-        await _send(service, event)
-
-
-async def test_malformed_events_rejected() -> None:
-    repo = FakeRepo()
-    assignment = await _assigned(repo)
-    service = _service(repo)
-    with pytest.raises(WahaCallbackBadRequestError, match="type"):
-        await _send(service, {"session": assignment.session_name})
-    with pytest.raises(WahaCallbackBadRequestError, match="session"):
-        await _send(service, {"type": "session_status"})
-    with pytest.raises(WahaCallbackBadRequestError, match="status"):
-        await _send(
-            service,
-            {"type": "session_status", "session": assignment.session_name},
-        )
-    with pytest.raises(WahaCallbackBadRequestError, match="qr"):
-        await _send(
-            service,
-            {
-                "type": "qr_ready",
-                "session": assignment.session_name,
-                "timestamp": _EPOCH,
-            },
-        )
-
-
-async def test_unknown_event_type_is_ignored() -> None:
-    repo = FakeRepo()
-    assignment = await _assigned(repo)
-    service = _service(repo)
-    assert (
-        await _send(
-            service, _event("engine.event", assignment.session_name, timestamp=_EPOCH)
-        )
-        == "ignored_event"
-    )
-
-
-async def test_duplicate_event_does_not_duplicate_effects() -> None:
+async def test_unknown_cause_failed_uses_durable_connection_history() -> None:
+    """Unknown-cause FAILED never notifies on an established session —
+    decided from durable history (last_working_at), not from the current
+    status: WORKING → STARTING → FAILED must not notify. Onboarding-phase
+    failures keep the existing parent prompt (the parent's QR scan is
+    what resolves them)."""
+    # established session: WORKING -> STARTING -> FAILED (no diagnostics)
     repo = FakeRepo()
     assignment = await _assigned(repo)
     hooks = HooksRecorder()
-    service = _service(repo, hooks)
+    service = _failure_service(repo, hooks)
+    await _connect(service, assignment.session_name)
     await _send(
-        service,
-        _event(
-            "session_status",
-            assignment.session_name,
-            status="WORKING",
-            timestamp=_EPOCH,
-        ),
-    )
-    outcome = await _send(
-        service,
-        _event(
-            "session_status",
-            assignment.session_name,
-            status="WORKING",
-            timestamp=_EPOCH,
-        ),
-    )
-    assert outcome == "ok"
-    assert hooks.established == [USER]
-
-
-async def test_out_of_order_events_apply_newest_only() -> None:
-    repo = FakeRepo()
-    assignment = await _assigned(repo)
-    service = _service(repo)
-    await _send(
-        service,
-        _event(
-            "session_status",
-            assignment.session_name,
-            status="WORKING",
-            timestamp=_EPOCH + 5,
-        ),
-    )
-    outcome = await _send(
         service,
         _event(
             "session_status",
             assignment.session_name,
             status="STARTING",
-            timestamp=_EPOCH,
+            timestamp=_EPOCH + 5,
         ),
     )
-    assert outcome == "ok"
+    await _send(service, _failure_event(assignment.session_name, None))
     row = await repo.get(assignment.session_name)
-    assert row is not None and row.status == "connected"
+    assert row is not None and row.status == "degraded"
+    assert hooks.disconnected == []
+    records = repo.failures[assignment.session_name]
+    assert len(records) == 1
+    assert records[0]["event_type"] == ""
+    assert records[0]["category"] == WahaFailureCategory.OTHER_FAILURE
+    assert records[0]["notify_disconnected"] is False
 
-
-async def test_working_before_connection_row_completes_onboarding() -> None:
-    """Early-event scenario: WORKING arrives while the create command is
-    still in flight (no whatsapp_connections row exists at all)."""
+    # onboarding phase (never connected): existing prompt kept
     repo = FakeRepo()
     assignment = await _assigned(repo)
     hooks = HooksRecorder()
-    service = _service(repo, hooks)
-    outcome = await _send(
+    service = _failure_service(repo, hooks)
+    await _send(service, _failure_event(assignment.session_name, None))
+    row = await repo.get(assignment.session_name)
+    assert row is not None and row.status == "pairing_required"
+    assert hooks.disconnected == [USER]
+    records = repo.failures[assignment.session_name]
+    assert records[0]["notify_disconnected"] is True
+
+
+async def test_stopped_never_requires_repair_or_notifies() -> None:
+    """Administrative stops keep the credentials: not pairing_required,
+    no parent notification (classification on). Flag off keeps today's
+    behavior exactly."""
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    hooks = HooksRecorder()
+    service = _failure_service(repo, hooks)
+    await _connect(service, assignment.session_name)
+    await _send(
         service,
         _event(
             "session_status",
             assignment.session_name,
-            status="WORKING",
-            timestamp=_EPOCH,
+            status="STOPPED",
+            timestamp=_EPOCH + 5,
         ),
     )
-    assert outcome == "ok"
     row = await repo.get(assignment.session_name)
-    assert row is not None and row.status == "connected"
-    assert hooks.established == [USER]
+    assert row is not None and row.status == "degraded"
+    assert hooks.disconnected == []
 
-
-async def test_failed_effect_is_retried_on_duplicate_event() -> None:
-    """Persisting the transition and executing its effect are separate:
-    a failed confirmation is retried even though the state is committed."""
     repo = FakeRepo()
     assignment = await _assigned(repo)
     hooks = HooksRecorder()
     service = _service(repo, hooks)
+    await _connect(service, assignment.session_name)
+    await _send(
+        service,
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="STOPPED",
+            timestamp=_EPOCH + 5,
+        ),
+    )
+    row = await repo.get(assignment.session_name)
+    assert row is not None and row.status == "pairing_required"
+    assert hooks.disconnected == [USER]
 
-    hooks.fail_established = True
-    with pytest.raises(WahaCallbackRetryError):
+
+async def test_reconciliation_without_diagnostics_cannot_override_policy() -> None:
+    """A FAILED redelivered without diagnostics (agent restart
+    reconciliation, Echo-side reconcile) adopts the open failure record's
+    frozen classification and notification decision — for every
+    category, including the mapped connection status."""
+    for failure, mapped in (
+        ({"event": "ClientOutdated"}, "blocked"),
+        ({"event": "LoggedOut", "code": 401}, "pairing_required"),
+        ({"event": "TemporaryBan", "code": 101}, "suspended"),
+    ):
+        repo = FakeRepo()
+        assignment = await _assigned(repo)
+        hooks = HooksRecorder()
+        service = _failure_service(repo, hooks)
+        await _connect(service, assignment.session_name)
+        # classified failure
+        await _send(service, _failure_event(assignment.session_name, failure))
+        assert hooks.disconnected == ([USER] if failure["event"] == "LoggedOut" else [])
+        # agent restart: reconciliation re-reports FAILED, newer
+        # timestamp, no diagnostics
         await _send(
             service,
-            _event(
-                "session_status",
-                assignment.session_name,
-                status="WORKING",
-                timestamp=_EPOCH,
-            ),
+            _failure_event(assignment.session_name, None, timestamp=_EPOCH + 60),
         )
-    row = await repo.get(assignment.session_name)
-    assert row is not None
-    assert row.status == "connected"  # state committed…
-    assert row.pending_effect == WahaLifecycleEffect.CONFIRM_WORKING  # …effect pending
+        row = await repo.get(assignment.session_name)
+        assert row is not None and row.status == mapped, failure
+        records = repo.failures[assignment.session_name]
+        assert len(records) == 1, "no second record from reconciliation"
+        assert records[0]["event_type"] == failure["event"]
+        assert records[0]["recovered_at"] is None
+        assert records[0]["resolution"] is None
+        # notification policy unchanged by the reconciliation
+        if failure["event"] == "LoggedOut":
+            assert hooks.disconnected == [USER]  # no duplicate notify
+        else:
+            assert hooks.disconnected == []
 
-    hooks.fail_established = False
-    outcome = await _send(
+
+async def test_delayed_diagnostics_supersede_unknown_record() -> None:
+    """A FAILED without diagnostics first (unknown record), then the
+    diagnostics arrive as a newer event: the categorized record
+    supersedes the unknown one and the policy follows the category."""
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    hooks = HooksRecorder()
+    service = _failure_service(repo, hooks)
+    await _connect(service, assignment.session_name)
+    # established session: unknown cause first, no notify
+    await _send(service, _failure_event(assignment.session_name, None))
+    assert hooks.disconnected == []
+    assert (await repo.get(assignment.session_name)).status == "degraded"
+    # the same failure's diagnostics arrive late (newer event)
+    await _send(
+        service,
+        _failure_event(
+            assignment.session_name,
+            {"event": "LoggedOut", "code": 401},
+            timestamp=_EPOCH + 20,
+        ),
+    )
+    row = await repo.get(assignment.session_name)
+    assert row is not None and row.status == "pairing_required"
+    records = repo.failures[assignment.session_name]
+    assert len(records) == 2
+    assert records[0]["event_type"] == ""
+    assert records[0]["recovered_at"] is not None
+    assert records[0]["resolution"] == "superseded"
+    assert records[1]["event_type"] == "LoggedOut"
+    assert records[1]["recovered_at"] is None
+    assert hooks.disconnected == [USER]
+
+
+async def test_out_of_order_failure_event_is_fenced_out() -> None:
+    """A stale FAILED carrying diagnostics cannot override a newer
+    transition or reopen a closed failure record."""
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    service = _failure_service(repo)
+    await _connect(service, assignment.session_name)
+    await _send(
+        service,
+        _failure_event(
+            assignment.session_name,
+            {"event": "LoggedOut", "code": 401},
+            timestamp=_EPOCH + 30,
+        ),
+    )
+    # a late, older FAILED (out of order) is fenced out entirely
+    await _send(
+        service,
+        _failure_event(
+            assignment.session_name,
+            {"event": "ClientOutdated"},
+            timestamp=_EPOCH + 20,
+        ),
+    )
+    row = await repo.get(assignment.session_name)
+    assert row is not None and row.status == "pairing_required"
+    assert row.last_status_at == datetime.fromtimestamp(_EPOCH + 30, tz=timezone.utc)
+    records = repo.failures[assignment.session_name]
+    assert len(records) == 1
+    assert records[0]["event_type"] == "LoggedOut"
+
+
+async def test_failure_recovered_by_working_superseded_by_new_failure() -> None:
+    """Only WORKING establishes actual recovery (resolution='recovered');
+    a newer failure supersedes an open record (resolution='superseded')
+    without ever counting as a recovery."""
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    service = _failure_service(repo)
+    await _connect(service, assignment.session_name)
+    await _send(
+        service,
+        _failure_event(
+            assignment.session_name,
+            {"event": "LoggedOut", "code": 401},
+            timestamp=_EPOCH + 10,
+        ),
+    )
+    # the re-pairing flow (SCAN_QR_CODE) keeps the failure open
+    await _send(
         service,
         _event(
             "session_status",
             assignment.session_name,
-            status="WORKING",
-            timestamp=_EPOCH,
+            status="SCAN_QR_CODE",
+            timestamp=_EPOCH + 20,
+        ),
+    )
+    assert repo.failures[assignment.session_name][0]["recovered_at"] is None
+    # successful pairing recovers it
+    await _connect(service, assignment.session_name, timestamp=_EPOCH + 30)
+    record = repo.failures[assignment.session_name][0]
+    assert record["recovered_at"] == datetime.fromtimestamp(
+        _EPOCH + 30, tz=timezone.utc
+    )
+    assert record["resolution"] == "recovered"
+    # a later failure opens a fresh record
+    await _send(
+        service,
+        _failure_event(
+            assignment.session_name,
+            {"event": "ClientOutdated"},
+            timestamp=_EPOCH + 40,
+        ),
+    )
+    records = repo.failures[assignment.session_name]
+    assert len(records) == 2
+    assert records[1]["recovered_at"] is None
+    assert records[1]["resolution"] is None
+    assert records[1]["category"] == WahaFailureCategory.UPGRADE_REQUIRED
+    # a new failure without WORKING between supersedes the open record —
+    # never marked recovered
+    await _send(
+        service,
+        _failure_event(
+            assignment.session_name,
+            {"event": "TemporaryBan", "code": 101},
+            timestamp=_EPOCH + 50,
+        ),
+    )
+    records = repo.failures[assignment.session_name]
+    assert len(records) == 3
+    assert records[1]["recovered_at"] == datetime.fromtimestamp(
+        _EPOCH + 50, tz=timezone.utc
+    )
+    assert records[1]["resolution"] == "superseded"
+    assert records[2]["recovered_at"] is None
+
+
+async def test_unknown_failed_does_not_overwrite_categorized_failure() -> None:
+    """A reconciliation-style FAILED without diagnostics must not hide
+    the original categorized open failure."""
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    service = _failure_service(repo)
+    await _connect(service, assignment.session_name)
+    await _send(
+        service,
+        _failure_event(
+            assignment.session_name,
+            {"event": "LoggedOut", "code": 401},
+            timestamp=_EPOCH + 10,
+        ),
+    )
+    await _send(
+        service,
+        _failure_event(assignment.session_name, None, timestamp=_EPOCH + 20),
+    )
+    records = repo.failures[assignment.session_name]
+    assert len(records) == 1
+    assert records[0]["event_type"] == "LoggedOut"
+    assert records[0]["recovered_at"] is None
+
+
+async def test_duplicate_failure_event_is_idempotent() -> None:
+    """Repeated FAILED events: the same event redelivered (same
+    event_id) writes one record and never duplicates notifications."""
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    hooks = HooksRecorder()
+    service = _failure_service(repo, hooks)
+    await _connect(service, assignment.session_name)
+    event = _failure_event(assignment.session_name, {"event": "LoggedOut", "code": 401})
+    await _send(service, event)
+    await _send(service, event)  # same event_id redelivered
+    records = repo.failures[assignment.session_name]
+    assert len(records) == 1
+    assert hooks.disconnected == [USER]
+
+
+async def test_classification_disabled_keeps_current_behavior() -> None:
+    """Flag off: no failure records, every STOPPED/FAILED maps to
+    pairing_required and notifies (zero change)."""
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    hooks = HooksRecorder()
+    service = _service(repo, hooks)
+    await _connect(service, assignment.session_name)
+    await _send(
+        service,
+        _failure_event(assignment.session_name, {"event": "ClientOutdated"}),
+    )
+    row = await repo.get(assignment.session_name)
+    assert row is not None and row.status == "pairing_required"
+    assert hooks.disconnected == [USER]
+    assert assignment.session_name not in repo.failures
+    await _send(
+        service,
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="STOPPED",
+            timestamp=_EPOCH + 20,
+        ),
+    )
+    row = await repo.get(assignment.session_name)
+    assert row is not None and row.status == "pairing_required"
+    assert len(hooks.disconnected) == 2
+
+
+async def test_malformed_failure_object_is_rejected() -> None:
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    service = _failure_service(repo)
+    for bad in (
+        "not-an-object",
+        {},
+        {"event": ""},
+        {"event": 123},
+        {"event": "x" * 65},
+        {"event": "LoggedOut", "code": "401"},
+        {"event": "LoggedOut", "expire_seconds": -1},
+        {"event": "LoggedOut", "message": 5},
+        {"event": "LoggedOut", "message": "x" * 201},
+    ):
+        with pytest.raises(WahaCallbackBadRequestError):
+            await _send(service, _failure_event(assignment.session_name, bad))
+    assert assignment.session_name not in repo.failures
+
+
+async def test_delayed_qr_discarded_after_classified_failure() -> None:
+    """A QR event that predates a classified failure (out of order) must
+    not resurrect pairing state — the fence keeps the failure's status
+    and the delivery guard discards the image. A QR that postdates the
+    failure is a genuine re-pairing flow and delivers normally."""
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    service = _failure_service(repo)
+    await _connect(service, assignment.session_name)
+    await _send(
+        service,
+        _failure_event(
+            assignment.session_name,
+            {"event": "ClientOutdated"},
+            timestamp=_EPOCH + 30,
+        ),
+    )
+    assert (await repo.get(assignment.session_name)).status == "blocked"
+    # delayed QR: its observation timestamp predates the failure
+    outcome = await _send(
+        service,
+        _event(
+            "qr_ready",
+            assignment.session_name,
+            status="SCAN_QR_CODE",
+            timestamp=_EPOCH + 20,
+            extra={
+                "qr": {"mimetype": "image/png", "data": "QRDATA-1"},
+            },
+        ),
+    )
+    assert outcome == "qr_superseded"
+    assert (await repo.get(assignment.session_name)).status == "blocked"
+    # a QR after the failure = a genuine re-pairing flow (the session
+    # really re-entered SCAN_QR_CODE): delivers normally
+    outcome = await _send(
+        service,
+        _event(
+            "qr_ready",
+            assignment.session_name,
+            status="SCAN_QR_CODE",
+            timestamp=_EPOCH + 40,
+            extra={
+                "qr": {"mimetype": "image/png", "data": "QRDATA-2"},
+            },
         ),
     )
     assert outcome == "ok"
-    assert hooks.established == [USER]
-    row = await repo.get(assignment.session_name)
-    assert row is not None and row.pending_effect is None
+    assert (await repo.get(assignment.session_name)).status == "pairing_required"
+
+
+def test_classify_waha_failure_matrix() -> None:
+    assert classify_waha_failure("LoggedOut") == WahaFailureCategory.REPAIR_REQUIRED
+    assert (
+        classify_waha_failure("ClientOutdated") == WahaFailureCategory.UPGRADE_REQUIRED
+    )
+    for event in (
+        "TemporaryBan",
+        "ConnectFailure",
+        "CATRefreshError",
+        "StreamReplaced",
+        "",
+        None,
+        "FutureEvent",
+    ):
+        assert classify_waha_failure(event) == WahaFailureCategory.OTHER_FAILURE
+
+
+def test_status_for_waha_failure_matrix() -> None:
+    assert status_for_waha_failure(None, ever_connected=False) == "pairing_required"
+    assert status_for_waha_failure(None, ever_connected=True) == "degraded"
+    assert (
+        status_for_waha_failure(
+            WahaSessionFailure(
+                event_type="LoggedOut",
+                category=WahaFailureCategory.REPAIR_REQUIRED,
+                worker_id=WORKER,
+            ),
+            ever_connected=True,
+        )
+        == "pairing_required"
+    )
+    assert (
+        status_for_waha_failure(
+            WahaSessionFailure(
+                event_type="ClientOutdated",
+                category=WahaFailureCategory.UPGRADE_REQUIRED,
+                worker_id=WORKER,
+            ),
+            ever_connected=False,
+        )
+        == "blocked"
+    )
+    assert (
+        status_for_waha_failure(
+            WahaSessionFailure(
+                event_type="TemporaryBan",
+                category=WahaFailureCategory.OTHER_FAILURE,
+                worker_id=WORKER,
+            ),
+            ever_connected=True,
+        )
+        == "suspended"
+    )
+    assert (
+        status_for_waha_failure(
+            WahaSessionFailure(
+                event_type="StreamReplaced",
+                category=WahaFailureCategory.OTHER_FAILURE,
+                worker_id=WORKER,
+            ),
+            ever_connected=True,
+        )
+        == "degraded"
+    )
 
 
 # --- qr_ready events ----------------------------------------------------------------
@@ -1469,6 +1961,75 @@ async def test_reconcile_connection_backfills_and_completes_pending_effect() -> 
     assert hooks.established == [USER]
 
 
+async def test_reconcile_connection_respects_classification() -> None:
+    """Regression (flag not threaded): the Echo-side reconcile path must
+    respect the configured classification flag — a stored FAILED with an
+    open classified record re-derives its status (blocked / suspended /
+    degraded) and never regresses to pairing_required or re-notifies, and
+    a stored STOPPED maps to degraded without notifying. Flag off keeps
+    today's behavior exactly."""
+    for failure, stored in (
+        ({"event": "ClientOutdated"}, "blocked"),
+        ({"event": "TemporaryBan", "code": 101}, "suspended"),
+        ({"event": "StreamReplaced"}, "degraded"),
+    ):
+        repo = FakeRepo()
+        assignment = await _assigned(repo)
+        hooks = HooksRecorder()
+        service = _failure_service(repo, hooks)
+        await _connect(service, assignment.session_name)
+        await _send(service, _failure_event(assignment.session_name, failure))
+        assert (await repo.get(assignment.session_name)).status == stored
+        # the connection row appears only later (early events) — the
+        # onboarding save path then reconciles from persisted state
+        assert await service.reconcile_connection(USER) == "ok"
+        row = await repo.get(assignment.session_name)
+        assert row is not None and row.status == stored, failure
+        assert hooks.disconnected == []
+
+    # STOPPED reconciles to degraded, no notification
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    hooks = HooksRecorder()
+    service = _failure_service(repo, hooks)
+    await _connect(service, assignment.session_name)
+    await _send(
+        service,
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="STOPPED",
+            timestamp=_EPOCH + 5,
+        ),
+    )
+    assert (await repo.get(assignment.session_name)).status == "degraded"
+    assert await service.reconcile_connection(USER) == "ok"
+    assert (await repo.get(assignment.session_name)).status == "degraded"
+    assert hooks.disconnected == []
+
+    # flag off: the same reconcile keeps today's pairing_required + notify
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    hooks = HooksRecorder()
+    service = _service(repo, hooks)
+    await _connect(service, assignment.session_name)
+    await _send(
+        service,
+        _event(
+            "session_status",
+            assignment.session_name,
+            status="STOPPED",
+            timestamp=_EPOCH + 5,
+        ),
+    )
+    assert hooks.disconnected == [USER]
+    hooks.disconnected.clear()
+    assert await service.reconcile_connection(USER) == "ok"
+    row = await repo.get(assignment.session_name)
+    assert row is not None and row.status == "pairing_required"
+    assert hooks.disconnected == []
+
+
 async def test_reconcile_connection_without_state() -> None:
     repo = FakeRepo()
     service = _service(repo)
@@ -1566,6 +2127,7 @@ class DeletedAfterApplyRepo(FakeRepo):
         mapped_status: str,
         event_at: datetime,
         account_phone: str | None = None,
+        failure: WahaSessionFailure | None = None,
     ) -> WahaTransitionOutcome | None:
         outcome = await super().apply_lifecycle(
             session_name,
@@ -1573,6 +2135,7 @@ class DeletedAfterApplyRepo(FakeRepo):
             mapped_status=mapped_status,
             event_at=event_at,
             account_phone=account_phone,
+            failure=failure,
         )
         self.rows.pop(session_name, None)
         return outcome

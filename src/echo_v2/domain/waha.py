@@ -39,20 +39,25 @@ __all__ = [
     "WahaCommand",
     "WahaCommandAction",
     "WahaCommandStatus",
+    "WahaFailureCategory",
+    "WahaFailureResolution",
     "WahaInboxMessage",
     "WahaLifecycleEffect",
     "WahaMediaPayload",
     "WahaRegistrationResult",
     "WahaSessionAssignment",
+    "WahaSessionFailure",
     "WahaSessionStatus",
     "WahaTransitionOutcome",
     "WahaWorkerRegistration",
     "WahaWorkerStatus",
+    "classify_waha_failure",
     "effect_for_waha_status",
     "generate_worker_token",
     "hash_worker_token_secret",
     "map_waha_session_status",
     "parse_worker_token",
+    "status_for_waha_failure",
 ]
 
 
@@ -246,6 +251,124 @@ def effect_for_waha_status(raw: str | None) -> str | None:
     return None
 
 
+class WahaFailureCategory:
+    """Canonical WhatsApp session failure categories.
+
+    The mapping from raw whatsmeow events into these categories is
+    centralized here (Echo-side; the worker agent only preserves the
+    original diagnostic information). Verified against the deployed
+    whatsmeow fork @49d95f13bf4a (connectionevents.go):
+
+    - ``SELF_RECOVERABLE`` — GOWS/whatsmeow reconnects automatically
+      (EOF, connection reset, stream error 503, keepalive timeouts).
+      These never produce a FAILED status at all (STARTING → WORKING
+      only), so they never appear as failure records — they surface as
+      connecting-state downtime and are escalated only when the
+      recovery exceeds the staleness threshold.
+    - ``UPGRADE_REQUIRED`` — infrastructure intervention; re-pairing
+      cannot help.
+    - ``REPAIR_REQUIRED`` — the parent must reconnect WhatsApp
+      (verified evidence that the existing session credentials are no
+      longer usable).
+    - ``OTHER_FAILURE`` — operational investigation; do not silently
+      ignore and do not automatically ask the parent to re-pair.
+    """
+
+    SELF_RECOVERABLE = "self_recoverable"
+    UPGRADE_REQUIRED = "upgrade_required"
+    REPAIR_REQUIRED = "repair_required"
+    OTHER_FAILURE = "other_failure"
+
+
+class WahaFailureResolution:
+    """How an open failure record stopped being active.
+
+    ``RECOVERED`` — a WORKING transition was observed after the failure
+    (successful pairing / reconnect): the only thing that establishes
+    actual session recovery. ``SUPERSEDED`` — a newer failure replaced
+    the open record; the downtime continued under the new record.
+    """
+
+    RECOVERED = "recovered"
+    SUPERSEDED = "superseded"
+
+
+def classify_waha_failure(event_type: str | None) -> str:
+    """Map a whatsmeow failure event name to a canonical category.
+
+    ``event_type`` is the ``failure.event`` the agent extracted from the
+    WAHA session.status webhook's ``payload.data.reason`` — one of the
+    six whatsmeow failure events WAHA 2026.10.1 GOWS maps to FAILED,
+    ``""`` when the FAILED status carried no reason (QR timeout, session
+    start errors, or a pre-0.7 agent), or an unknown event name from a
+    newer deployment. Unknown causes classify as OTHER_FAILURE — never
+    assumed to need re-pairing on that evidence alone.
+    """
+    if event_type == "LoggedOut":
+        # reasons 401/403/406 only: whatsmeow deleted the session store
+        # — the existing credentials are provably unusable
+        return WahaFailureCategory.REPAIR_REQUIRED
+    if event_type == "ClientOutdated":
+        # connect failure 405: the server rejected this client build
+        return WahaFailureCategory.UPGRADE_REQUIRED
+    # TemporaryBan (402; credentials intact, Expire reported),
+    # ConnectFailure (unmapped codes 400/409/415/418/501),
+    # CATRefreshError, StreamReplaced (duplicate connection with the
+    # same session keys) and unknown causes
+    return WahaFailureCategory.OTHER_FAILURE
+
+
+def status_for_waha_failure(
+    failure: WahaSessionFailure | None, *, ever_connected: bool
+) -> str:
+    """The canonical connection status for a classified FAILED session.
+
+    Reuses the existing lifecycle vocabulary — no new statuses: only
+    REPAIR_REQUIRED (and unknown-cause failures during onboarding, where
+    the parent's own QR scan is what resolves them) map to
+    ``pairing_required``. UPGRADE_REQUIRED maps to ``blocked`` (the user
+    cannot act; the deployment must be upgraded), TemporaryBan to
+    ``suspended`` (a temporary restriction that lifts without
+    re-pairing), every other OTHER_FAILURE to ``degraded``. An
+    unknown-cause failure on an established session (durable connection
+    history says it has connected before) is ``degraded`` — never assumed
+    to need re-pairing on that evidence alone.
+    """
+    if failure is None or failure.event_type == "":
+        return "pairing_required" if not ever_connected else "degraded"
+    if failure.category == WahaFailureCategory.REPAIR_REQUIRED:
+        return "pairing_required"
+    if failure.category == WahaFailureCategory.UPGRADE_REQUIRED:
+        return "blocked"
+    if failure.event_type == "TemporaryBan":
+        return "suspended"
+    return "degraded"
+
+
+@dataclass(frozen=True)
+class WahaSessionFailure:
+    """One classified session-failure observation from an agent event.
+
+    Built by the session service (validation + classification +
+    notification policy) and persisted by the repository in the same
+    transaction as the lifecycle transition. ``notify_disconnected``
+    is the resolved parent-notification decision: only REPAIR_REQUIRED
+    failures (and unknown-cause failures during onboarding, where the
+    parent's own action — scanning the QR — is what resolves them)
+    notify; UPGRADE_REQUIRED and OTHER_FAILURE never ask the parent to
+    re-pair. The decision is persisted with the record so later
+    reconciliations without diagnostics can never override it.
+    """
+
+    event_type: str
+    category: str
+    worker_id: str
+    error_code: int | None = None
+    expire_seconds: int | None = None
+    reason: str | None = None
+    notify_disconnected: bool = False
+
+
 @dataclass(frozen=True)
 class WahaSessionAssignment:
     """Echo-owned mapping of one user to one WAHA session on one worker.
@@ -276,6 +399,7 @@ class WahaSessionAssignment:
     account_phone: str | None = None
     account_identity_at: datetime | None = None
     chat_metadata_synced_at: datetime | None = None
+    last_working_at: datetime | None = None
 
 
 @dataclass(frozen=True)

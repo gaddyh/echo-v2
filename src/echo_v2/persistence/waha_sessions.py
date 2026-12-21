@@ -28,6 +28,7 @@ from typing import Protocol, runtime_checkable
 from echo_v2.domain.waha import (
     WahaCommand,
     WahaSessionAssignment,
+    WahaSessionFailure,
     WahaTransitionOutcome,
 )
 
@@ -130,6 +131,8 @@ class WahaSessionRepository(Protocol):
         mapped_status: str,
         event_at: datetime,
         account_phone: str | None = None,
+        failure: WahaSessionFailure | None = None,
+        classification_enabled: bool = False,
     ) -> WahaTransitionOutcome | None:
         """Fence-apply one lifecycle event and queue its side effect.
 
@@ -139,6 +142,32 @@ class WahaSessionRepository(Protocol):
         ``pending_effect`` so callers can retry it. A newer or changed event
         bumps ``event_seq``, updates the stored state, and queues the
         transition's effect (replacing any older unfinished one).
+
+        With ``classification_enabled``, the repository resolves the
+        classified policy atomically under the row lock (before the
+        fence, so redeliveries deduplicate against the classified stored
+        status):
+
+        - FAILED: the canonical connection status comes from the failure
+          (``status_for_waha_failure`` — only REPAIR_REQUIRED and
+          onboarding-phase unknown-cause map to ``pairing_required``),
+          and only a REPAIR_REQUIRED-classified failure queues the
+          parent-notification effect. A FAILED without diagnostics
+          adopts the open failure record's frozen classification and
+          notification decision — a reconciliation redelivery can never
+          override either. Failure records persist in
+          ``waha_session_failures`` (idempotent on the agent's event
+          identity; a newer failure supersedes an open one with
+          ``resolution='superseded'``).
+        - STOPPED: an administrative stop never maps to
+          ``pairing_required`` and never notifies.
+        - WORKING: stamps ``last_working_at`` (durable connection
+          history — never cleared by later non-WORKING states) and closes
+          any open failure records (``resolution='recovered'`` — only
+          WORKING establishes actual recovery).
+
+        Without classification the legacy behavior applies exactly
+        (STOPPED/FAILED → pairing_required + notify, no records).
 
         The mapped status is mirrored onto ``whatsapp_connections`` when the
         row exists (idempotent). Returns ``None`` for unknown sessions.
