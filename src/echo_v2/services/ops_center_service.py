@@ -39,6 +39,12 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from echo_v2.services.guard_cognitive_taxonomy import (
+    COGNITIVE_BATCH_OPERATION,
+    COGNITIVE_STAGE_KEYS,
+    COGNITIVE_STAGE_OPERATION,
+    GUARD_AI_OPERATIONS,
+)
 from echo_v2.services.reporting.pricing_service import PricingService
 
 __all__ = [
@@ -103,6 +109,19 @@ _NOTIFICATION_KINDS = (
     "guard_newsletter_alert",
 )
 _NOTIFICATION_KINDS_SQL = ", ".join(f"'{kind}'" for kind in _NOTIFICATION_KINDS)
+# The Guard-product AI cost scope — every operation the Guard pipeline
+# spends on AI (analyzers, cognitive stages, incident matcher, judges,
+# WFM), excluding media enrichment and utility operations.
+_GUARD_AI_OPERATIONS_SQL = ", ".join(f"'{op}'" for op in GUARD_AI_OPERATIONS)
+# Non-billable cognitive batch markers (``ledger_role='batch_marker'``)
+# are batch dimension records, not provider calls: excluded from
+# provider-call counts, unknown-cost counts, priced-coverage denominators,
+# provider latency metrics and the monthly projection eligibility.
+# Historical pre-change marker rows carry no ``ledger_role`` and keep
+# their recorded costs — they stay in every aggregate.
+_EXCLUDE_BATCH_MARKERS_SQL = (
+    "(usage_details->>'ledger_role' IS DISTINCT FROM 'batch_marker')"
+)
 _NOTIFICATION_ACTION_FILTER_SQL = (
     "type IN ('send_bot_message', 'send_whatsapp_message') "
     f"AND payload->>'kind' IN ({_NOTIFICATION_KINDS_SQL})"
@@ -190,6 +209,7 @@ class OpsCenterSettings:
     analysis_overdue_seconds: float = 600.0
     analyzer_failure_threshold: int = 5
     analysis_backlog_threshold: int = 20
+    cognitive_failure_rate_warning: float = 0.2
     notification_overdue_seconds: float = 900.0
     media_url_expiry_seconds: float = 86400.0
     expired_lease_grace_seconds: float = 300.0
@@ -203,7 +223,7 @@ class OpsCenterService:
         session_factory: async_sessionmaker[AsyncSession],
         settings: OpsCenterSettings | None = None,
         clock: Callable[[], datetime] | None = None,
-        ai_runtime_config: dict[str, dict[str, Any]] | None = None,
+        ai_runtime_config: dict[str, Any] | None = None,
         pricing: PricingService | None = None,
     ) -> None:
         self._session_factory = session_factory
@@ -2334,7 +2354,7 @@ class OpsCenterService:
     ) -> dict[str, Any]:
         overview = await self._one(
             session,
-            """
+            f"""
             SELECT sum(estimated_cost_usd) AS total_cost_usd,
                    count(*) AS calls,
                    count(*) FILTER (WHERE status = 'success') AS successful_calls,
@@ -2357,28 +2377,31 @@ class OpsCenterService:
                        AS latency_p95_ms
               FROM ai_usage_events
              WHERE created_at >= :since
+               AND {_EXCLUDE_BATCH_MARKERS_SQL}
             """,
             {"since": since},
         )
         by_provider = await self._rows(
             session,
-            """
+            f"""
             SELECT provider, count(*) AS calls,
                    sum(estimated_cost_usd) AS cost_usd,
                    coalesce(sum(total_tokens), 0) AS total_tokens
               FROM ai_usage_events
              WHERE created_at >= :since
+               AND {_EXCLUDE_BATCH_MARKERS_SQL}
              GROUP BY provider
             """,
             {"since": since},
         )
         by_operation = await self._rows(
             session,
-            """
+            f"""
             SELECT operation, count(*) AS calls,
                    sum(estimated_cost_usd) AS cost_usd
               FROM ai_usage_events
              WHERE created_at >= :since
+               AND {_EXCLUDE_BATCH_MARKERS_SQL}
              GROUP BY operation
              ORDER BY cost_usd DESC
             """,
@@ -2386,7 +2409,7 @@ class OpsCenterService:
         )
         by_model = await self._rows(
             session,
-            """
+            f"""
             SELECT provider, model, price_version, count(*) AS calls,
                    sum(estimated_cost_usd) AS cost_usd,
                    coalesce(sum(prompt_tokens), 0) AS prompt_tokens,
@@ -2394,6 +2417,7 @@ class OpsCenterService:
                    coalesce(sum(cached_tokens), 0) AS cached_tokens
               FROM ai_usage_events
              WHERE created_at >= :since
+               AND {_EXCLUDE_BATCH_MARKERS_SQL}
              GROUP BY provider, model, price_version
              ORDER BY cost_usd DESC
             """,
@@ -2401,11 +2425,12 @@ class OpsCenterService:
         )
         by_cost_source = await self._rows(
             session,
-            """
+            f"""
             SELECT cost_source, count(*) AS calls,
                    sum(estimated_cost_usd) AS cost_usd
               FROM ai_usage_events
              WHERE created_at >= :since
+               AND {_EXCLUDE_BATCH_MARKERS_SQL}
              GROUP BY cost_source
              ORDER BY cost_usd DESC NULLS LAST
             """,
@@ -2415,13 +2440,16 @@ class OpsCenterService:
         cache_components, cache_elapsed = await self._cache_elapsed_metrics(
             session, since
         )
+        cognitive_breakdown = await self._cognitive_breakdown(session, since)
+        calendar = await self._calendar_windows(session, now)
         by_child = await self._rows(
             session,
-            """
+            f"""
             SELECT child_user_id::text AS child_user_id, count(*) AS calls,
                    coalesce(sum(estimated_cost_usd), 0) AS cost_usd
               FROM ai_usage_events
              WHERE created_at >= :since AND child_user_id IS NOT NULL
+               AND {_EXCLUDE_BATCH_MARKERS_SQL}
              GROUP BY child_user_id
              ORDER BY cost_usd DESC
              LIMIT 50
@@ -2430,12 +2458,13 @@ class OpsCenterService:
         )
         daily = await self._rows(
             session,
-            """
+            f"""
             SELECT date_trunc('day', created_at) AS day, count(*) AS calls,
                    sum(estimated_cost_usd) AS cost_usd,
                    sum(total_tokens) AS total_tokens
               FROM ai_usage_events
              WHERE created_at >= :since
+               AND {_EXCLUDE_BATCH_MARKERS_SQL}
              GROUP BY 1
              ORDER BY 1
             """,
@@ -2443,13 +2472,14 @@ class OpsCenterService:
         )
         run_rate = await self._one(
             session,
-            """
+            f"""
             SELECT sum(estimated_cost_usd) AS cost_usd,
                    count(*) AS calls,
                    count(estimated_cost_usd) AS priced_calls,
                    count(DISTINCT date_trunc('day', created_at)) AS active_days
               FROM ai_usage_events
              WHERE created_at >= :since
+               AND {_EXCLUDE_BATCH_MARKERS_SQL}
             """,
             {"since": now - timedelta(days=7)},
         )
@@ -2499,6 +2529,8 @@ class OpsCenterService:
             "cache_elapsed_components": cache_components,
             "by_child": by_child,
             "daily": daily,
+            "cognitive_breakdown": cognitive_breakdown,
+            "calendar": calendar,
             "monitored_users": int(monitored),
             "active_ai_users": int(active_ai_users),
             "cost_per_monitored_user_usd": (
@@ -2578,6 +2610,278 @@ class OpsCenterService:
             ),
         }
 
+    async def _cognitive_breakdown(
+        self, session: AsyncSession, since: datetime
+    ) -> dict[str, Any]:
+        """Cognitive Analyzer per-stage usage, costs and outcomes.
+
+        One ``guard_cognitive_stage`` ledger row exists per actual model
+        call (priced; ``cached_tokens`` is NULL — the provider interface
+        reports no cache telemetry, unknown not zero); the non-billable
+        ``guard_cognitive`` marker rows carry the batch dimensions
+        (end-to-end latency, policy outcome, failure codes). Stage metrics
+        are call-level; batch latency comes from the marker rows only —
+        stages run in parallel and are never summed.
+        """
+        per_stage = await self._rows(
+            session,
+            f"""
+            SELECT usage_details->>'stage' AS stage, model, count(*) AS calls,
+                   sum(prompt_tokens) AS input_tokens,
+                   sum(cached_tokens) AS cached_tokens,
+                   sum(completion_tokens) AS output_tokens,
+                   sum(estimated_cost_usd) AS cost_usd,
+                   avg(duration_ms) AS latency_avg_ms,
+                   percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)
+                       AS latency_p95_ms,
+                   count(*) FILTER (WHERE status = 'error') AS errors,
+                   count(*) FILTER (
+                       WHERE usage_details->>'token_telemetry' = 'missing'
+                   ) AS unknown_token_calls
+              FROM ai_usage_events
+             WHERE operation = '{COGNITIVE_STAGE_OPERATION}' AND created_at >= :since
+             GROUP BY 1, 2
+             ORDER BY cost_usd DESC NULLS LAST
+            """,
+            {"since": since},
+        )
+        # Complete the stage table with zero-count canonical stages when
+        # the cognitive analyzer ran in-window — a missing stage is then a
+        # true zero. With no stage rows at all the analyzer did not run in
+        # the window: no fabricated zero rows, per-row NULLs (cached
+        # tokens, latency without samples) stay NULL.
+        if per_stage:
+            seen_stages = {row["stage"] for row in per_stage}
+            for stage in COGNITIVE_STAGE_KEYS:
+                if stage not in seen_stages:
+                    per_stage.append(
+                        {
+                            "stage": stage,
+                            "model": None,
+                            "calls": 0,
+                            "input_tokens": 0,
+                            "cached_tokens": None,
+                            "output_tokens": 0,
+                            "cost_usd": None,
+                            "latency_avg_ms": None,
+                            "latency_p95_ms": None,
+                            "errors": 0,
+                            "unknown_token_calls": 0,
+                        }
+                    )
+        by_channel = await self._rows(
+            session,
+            f"""
+            SELECT usage_details->>'channel' AS channel, count(*) AS calls,
+                   sum(estimated_cost_usd) AS cost_usd
+              FROM ai_usage_events
+             WHERE operation = '{COGNITIVE_STAGE_OPERATION}' AND created_at >= :since
+             GROUP BY 1
+             ORDER BY 1
+            """,
+            {"since": since},
+        )
+        daily = await self._rows(
+            session,
+            f"""
+            SELECT date_trunc('day', created_at) AS day, count(*) AS calls,
+                   sum(estimated_cost_usd) AS cost_usd,
+                   sum(prompt_tokens) AS input_tokens,
+                   sum(completion_tokens) AS output_tokens
+              FROM ai_usage_events
+             WHERE operation = '{COGNITIVE_STAGE_OPERATION}' AND created_at >= :since
+             GROUP BY 1
+             ORDER BY 1
+            """,
+            {"since": since},
+        )
+        stage_errors = await self._rows(
+            session,
+            f"""
+            SELECT usage_details->>'stage' AS stage, count(*) AS errors,
+                   sum(estimated_cost_usd) AS cost_usd
+              FROM ai_usage_events
+             WHERE operation = '{COGNITIVE_STAGE_OPERATION}' AND created_at >= :since
+               AND status = 'error'
+             GROUP BY 1
+             ORDER BY 2 DESC
+            """,
+            {"since": since},
+        )
+        batches = await self._one(
+            session,
+            f"""
+            SELECT count(*) AS batches,
+                   count(*) FILTER (WHERE status = 'error') AS failed_batches,
+                   count(*) FILTER (
+                       WHERE usage_details->>'cognitive_status' = 'requires_review'
+                   ) AS requires_review_batches,
+                   percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms)
+                       AS batch_latency_p50_ms,
+                   percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)
+                       AS batch_latency_p95_ms
+              FROM ai_usage_events
+             WHERE operation = '{COGNITIVE_BATCH_OPERATION}' AND created_at >= :since
+            """,
+            {"since": since},
+        )
+        outcomes = await self._rows(
+            session,
+            f"""
+            SELECT usage_details->>'cognitive_status' AS status,
+                   usage_details->>'cognitive_policy_decision' AS policy_decision,
+                   count(*) AS count
+              FROM ai_usage_events
+             WHERE operation = '{COGNITIVE_BATCH_OPERATION}' AND created_at >= :since
+               AND usage_details->>'cognitive_status' IS NOT NULL
+             GROUP BY 1, 2
+             ORDER BY 3 DESC
+            """,
+            {"since": since},
+        )
+        failure_codes = await self._rows(
+            session,
+            f"""
+            SELECT usage_details->>'cognitive_failure_code' AS failure_code,
+                   count(*) AS count
+              FROM ai_usage_events
+             WHERE operation = '{COGNITIVE_BATCH_OPERATION}' AND created_at >= :since
+               AND usage_details->>'cognitive_failure_code' IS NOT NULL
+             GROUP BY 1
+             ORDER BY 2 DESC
+            """,
+            {"since": since},
+        )
+        # Model distribution across stage calls (client-side over the
+        # per-stage rows — one row per stage × model).
+        by_model: dict[str, dict[str, Any]] = {}
+        for row in per_stage:
+            model = row.get("model")
+            if not model:
+                continue
+            entry = by_model.setdefault(
+                model, {"model": model, "calls": 0, "cost_usd": None}
+            )
+            entry["calls"] += int(row["calls"] or 0)
+            if row.get("cost_usd") is not None:
+                entry["cost_usd"] = (entry["cost_usd"] or 0) + float(row["cost_usd"])
+        model_calls = sum(entry["calls"] for entry in by_model.values())
+        batch_count = int(batches["batches"] or 0)
+        return {
+            "per_stage": per_stage,
+            "by_model": sorted(by_model.values(), key=lambda r: -(r["cost_usd"] or 0)),
+            "by_channel": by_channel,
+            "daily": daily,
+            "stage_errors": stage_errors,
+            "batches": batches,
+            "outcomes": outcomes,
+            "failure_codes": failure_codes,
+            "model_calls": model_calls,
+            "calls_per_batch": (
+                round(model_calls / batch_count, 2) if batch_count else None
+            ),
+            "notes": (
+                "Per-stage metrics are individual model calls "
+                "(guard_cognitive_stage rows, priced); batch metrics come from "
+                "the non-billable guard_cognitive marker rows — end-to-end "
+                "batch latency is the marker's duration (stages run in "
+                "parallel and are never summed). cached_tokens is NULL: the "
+                "cognitive provider interface reports no cached-token "
+                "telemetry (unknown, not zero). unknown_token_calls counts "
+                "calls whose token usage is unknown (failed calls priced "
+                "via fallback assumptions — estimates, not measurements). "
+                "Retries are not separately countable: no stable batch "
+                "identity is persisted, and normal subsequent-message "
+                "batches in the same chat are not retries — failed batches "
+                "(retried by the worker's fixed 300 s backoff) are the "
+                "retryable signal, never a chat-reference approximation. "
+                "Non-billable markers are excluded from provider-call, "
+                "unknown-cost, latency and projection-eligibility metrics; "
+                "historical pre-change batch rows keep their recorded "
+                "costs."
+            ),
+        }
+
+    async def _calendar_windows(
+        self, session: AsyncSession, now: datetime
+    ) -> dict[str, Any]:
+        """Fixed calendar-window aggregates (UTC conventions).
+
+        Independent of the selected snapshot period: ``today`` is the UTC
+        calendar day and ``month_to_date`` runs from the UTC month start.
+        The Guard scope is the Guard-pipeline operation set; analyzed
+        batches are cognitive batch marker rows (one per analyzed window).
+        """
+        windows: dict[str, Any] = {}
+        month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        for name, start in (
+            ("today", datetime.combine(now.date(), time.min, tzinfo=timezone.utc)),
+            ("month_to_date", month_start),
+        ):
+            totals = await self._one(
+                session,
+                f"""
+                SELECT sum(estimated_cost_usd) AS total_cost_usd,
+                       count(*) AS model_calls
+                  FROM ai_usage_events
+                 WHERE created_at >= :since
+                   AND {_EXCLUDE_BATCH_MARKERS_SQL}
+                """,
+                {"since": start},
+            )
+            guard = await self._one(
+                session,
+                f"""
+                SELECT sum(estimated_cost_usd) AS guard_cost_usd,
+                       count(*) AS guard_model_calls,
+                       count(DISTINCT child_user_id) AS active_guard_children
+                  FROM ai_usage_events
+                 WHERE operation IN ({_GUARD_AI_OPERATIONS_SQL})
+                   AND created_at >= :since
+                   AND {_EXCLUDE_BATCH_MARKERS_SQL}
+                """,
+                {"since": start},
+            )
+            batches = await self._one(
+                session,
+                f"""
+                SELECT count(*) AS guard_batches
+                  FROM ai_usage_events
+                 WHERE operation = '{COGNITIVE_BATCH_OPERATION}' AND created_at >= :since
+                """,
+                {"since": start},
+            )
+            guard_cost = (
+                float(guard["guard_cost_usd"])
+                if guard["guard_cost_usd"] is not None
+                else None
+            )
+            batch_count = int(batches["guard_batches"] or 0)
+            windows[name] = {
+                "since": start,
+                "total_cost_usd": (
+                    float(totals["total_cost_usd"])
+                    if totals["total_cost_usd"] is not None
+                    else None
+                ),
+                "model_calls": int(totals["model_calls"] or 0),
+                "guard_cost_usd": guard_cost,
+                "guard_model_calls": int(guard["guard_model_calls"] or 0),
+                "active_guard_children": int(guard["active_guard_children"] or 0),
+                "guard_batches": batch_count,
+                "guard_cost_per_batch_usd": (
+                    round(guard_cost / batch_count, 6)
+                    if guard_cost is not None and batch_count
+                    else None
+                ),
+                "guard_cost_per_active_child_usd": (
+                    round(guard_cost / int(guard["active_guard_children"] or 0), 6)
+                    if guard_cost is not None and guard["active_guard_children"]
+                    else None
+                ),
+            }
+        return windows
+
     async def _cache_metrics(
         self, session: AsyncSession, since: datetime
     ) -> list[dict[str, Any]]:
@@ -2601,6 +2905,7 @@ class OpsCenterService:
                   FROM ai_usage_events
                  WHERE created_at >= :since
                    AND usage_type = 'tokens'
+                   AND {_EXCLUDE_BATCH_MARKERS_SQL}
             )
             SELECT operation, provider, model, price_version,
                    count(*) AS calls,
@@ -2744,6 +3049,7 @@ class OpsCenterService:
                  WHERE created_at >= :since
                    AND usage_type = 'tokens'
                    AND (cache_group IS NOT NULL OR logical_ref IS NOT NULL)
+                   AND {_EXCLUDE_BATCH_MARKERS_SQL}
             ), bucketed AS (
                 SELECT *,
                        CASE

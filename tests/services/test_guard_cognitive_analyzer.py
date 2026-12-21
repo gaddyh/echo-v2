@@ -17,10 +17,11 @@ import asyncio
 import hashlib
 import json
 import re
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 import tomllib
@@ -39,6 +40,9 @@ from echo_v2.services.guard_cognitive_analyzer import (
     CognitiveAnalysisError,
     GuardCognitiveAnalyzer,
     ShadowCognitiveAnalyzer,
+)
+from echo_v2.services.guard_cognitive_taxonomy import (
+    COGNITIVE_STAGE_KEYS,
 )
 from echo_v2.services.guard_universal_analyzer import (
     UNIVERSAL_GUARD_SCHEMA_SHA256,
@@ -363,19 +367,52 @@ async def test_private_positive_security_decision() -> None:
     assert diagnostics["cognitive_call_count"] == 10
     assert diagnostics["cognitive_calls_by_stage"]["cognitive_parent_draft"] == 1
     assert diagnostics["cognitive_latency_ms"] >= 0
-    # One usage event, success, with the cognitive operation and dimensions.
-    assert len(recorder.records) == 1
-    context, payload = recorder.records[0]
+    # Two-tier ledger: one billable row per actual model call (10 stages
+    # here) plus one non-billable batch marker, never both priced.
+    assert len(recorder.records) == 11
+    stage_contexts, stage_payloads = zip(*recorder.records[:10])
+    assert all(c.operation == "guard_cognitive_stage" for c in stage_contexts)
+    assert all(p.billable for p in stage_payloads)
+    assert all(p.status == "success" for p in stage_payloads)
+    assert all(
+        p.prompt_tokens == 2 and p.completion_tokens == 3 for p in stage_payloads
+    )
+    assert all(p.cached_tokens is None for p in stage_payloads)
+    assert {p.usage_details["stage"] for p in stage_payloads} == set(
+        COGNITIVE_STAGE_KEYS
+    )
+    context, payload = recorder.records[-1]
     assert context.operation == "guard_cognitive"
     assert context.model == "mock"
     assert payload.status == "success"
-    assert payload.prompt_tokens == 20
-    assert payload.completion_tokens == 30
+    # The marker is non-billable: no cost, no token columns — the batch
+    # totals live in usage_details so column sums never double count.
+    assert payload.billable is False
+    assert payload.prompt_tokens is None
+    assert payload.completion_tokens is None
+    assert payload.total_tokens is None
+    assert payload.usage_details["ledger_role"] == "batch_marker"
+    assert payload.usage_details["cognitive_input_tokens"] == 20
+    assert payload.usage_details["cognitive_output_tokens"] == 30
     assert payload.error_type is None
     assert payload.usage_details["cognitive_status"] == "ready"
     assert payload.usage_details["cognitive_policy_decision"] == "alert"
     assert payload.usage_details["cognitive_call_count"] == 10
     assert isinstance(payload.invocation_id, UUID)
+    # Every stage row links to the batch marker's invocation.
+    marker_invocation = payload.invocation_id
+    assert all(
+        p.usage_details["parent_invocation_id"] == str(marker_invocation)
+        for p in stage_payloads
+    )
+    # Severity and likelihood correlate by harm identifier.
+    harms = diagnostics["cognitive_harm_assessments"]
+    assert harms == [{"harm_id": "H1", "severity": "high", "likelihood": "evident"}]
+    assert diagnostics["cognitive_event_role_counts"] == {"target": 1}
+    assert diagnostics["cognitive_conversation_role_counts"] == {"recipient": 1}
+    assert diagnostics["cognitive_reality_counts"] == {"occurred": 1}
+    assert diagnostics["cognitive_communication_mode_counts"] == {"literal": 1}
+    assert diagnostics["cognitive_invalid_label_count"] == 0
 
 
 async def test_group_positive_security_decision() -> None:
@@ -404,9 +441,10 @@ async def test_negative_decision_contract() -> None:
     assert diagnostics["cognitive_policy_decision"] == "no_alert"
     # No draft call on negatives.
     assert "cognitive_parent_draft" not in diagnostics["cognitive_calls_by_stage"]
-    _context, payload = recorder.records[0]
+    _context, payload = recorder.records[-1]
     assert payload.status == "success"
     assert payload.usage_details["cognitive_policy_decision"] == "no_alert"
+    assert diagnostics["cognitive_harm_assessments"] == []
 
 
 async def test_output_matches_the_frozen_universal_schema() -> None:
@@ -453,10 +491,11 @@ async def test_requires_review_is_a_valid_unresolved_outcome_not_a_failure() -> 
     assert diagnostics["prompt_version"] == COGNITIVE_GUARD_PROMPT_VERSION
     assert diagnostics["analyzer_version"] == COGNITIVE_GUARD_ANALYZER_VERSION
     # The run completed — a successful billable analysis, not an error.
-    context, payload = recorder.records[0]
+    context, payload = recorder.records[-1]
     assert context.operation == "guard_cognitive"
     assert payload.status == "success"
     assert payload.error_type is None
+    assert payload.billable is False
     assert payload.usage_details["cognitive_status"] == "requires_review"
     assert payload.usage_details["cognitive_policy_decision"] == "review"
 
@@ -466,9 +505,14 @@ async def test_provider_failure_is_unresolved_not_negative() -> None:
     analyzer = make_analyzer(FakeProvider(fail="dual_identity"), recorder=recorder)
     with pytest.raises(CognitiveAnalysisError, match="unresolved"):
         await analyzer.analyze_with_raw(make_cognitive_input())
-    _, payload = recorder.records[0]
+    # Calls that completed before the failure stay in the ledger (per-call
+    # rows persisted as they complete), then the error marker.
+    assert len(recorder.records) > 1
+    _, payload = recorder.records[-1]
     assert payload.status == "error"
+    assert payload.billable is False
     assert payload.prompt_tokens is None
+    assert payload.usage_details["ledger_role"] == "batch_marker"
 
 
 async def test_invalid_draft_is_reported_not_negative() -> None:
@@ -478,7 +522,7 @@ async def test_invalid_draft_is_reported_not_negative() -> None:
     )
     with pytest.raises(CognitiveAnalysisError, match="invalid_draft"):
         await analyzer.analyze_with_raw(make_cognitive_input())
-    _, payload = recorder.records[0]
+    _, payload = recorder.records[-1]
     assert payload.status == "error"
     assert payload.error_type == "invalid_draft"
     assert payload.usage_details["cognitive_policy_decision"] == "alert"
@@ -509,7 +553,9 @@ async def test_call_budget_exhaustion_is_an_operational_failure() -> None:
     analyzer = make_analyzer(FakeProvider(), recorder=recorder, max_calls=2)
     with pytest.raises(CognitiveAnalysisError, match="unresolved"):
         await analyzer.analyze_with_raw(make_cognitive_input())
-    _, payload = recorder.records[0]
+    # The two metered calls persisted as they completed, then the marker.
+    assert len(recorder.records) == 3
+    _, payload = recorder.records[-1]
     assert payload.status == "error"
     assert payload.usage_details["cognitive_call_count"] == 2
 
@@ -572,6 +618,9 @@ async def test_shadow_analyze_ready_records_dimensions_only() -> None:
     assert summary["analyzer_version"] == COGNITIVE_VERSION
     assert summary["package_revision"] == COGNITIVE_PACKAGE_REVISION
     assert summary["call_count"] == 10
+    assert summary["cognitive_harm_assessments"] == [
+        {"harm_id": "H1", "severity": "high", "likelihood": "evident"}
+    ]
     # Dimensions only — no message content, reason or parent text.
     assert set(summary) <= {
         "status",
@@ -589,6 +638,12 @@ async def test_shadow_analyze_ready_records_dimensions_only() -> None:
         "output_tokens",
         "parent_should_know",
         "notification_type",
+        "cognitive_harm_assessments",
+        "cognitive_event_role_counts",
+        "cognitive_conversation_role_counts",
+        "cognitive_reality_counts",
+        "cognitive_communication_mode_counts",
+        "cognitive_invalid_label_count",
     }
 
 
@@ -681,3 +736,421 @@ async def test_shadow_composite_survives_cognitive_failure() -> None:
     shadow = (run.batch_diagnostics or {})["cognitive_shadow"]
     assert shadow["status"] == "unresolved"
     assert shadow["failure_code"] == "unresolved"
+
+
+# --- Per-stage telemetry (instrumented provider) -----------------------------
+
+
+def test_taxonomy_matches_the_pinned_runtime_schemas() -> None:
+    """The package-free taxonomy constants equal the pinned runtime's own
+    schema-building constants — categories are never invented."""
+    from guardmyteen_ai import cognitive as pkg
+
+    from echo_v2.services import guard_cognitive_taxonomy as tax
+
+    assert tax.COGNITIVE_SEVERITY_LABELS == pkg.base_AXES["severity"][1]
+    assert tax.COGNITIVE_LIKELIHOOD_LABELS == pkg.base_AXES["likelihood"][1]
+    assert tax.COGNITIVE_EVENT_ROLE_LABELS == pkg.identity_EVENT
+    assert tax.COGNITIVE_CONVERSATION_ROLE_LABELS == pkg.identity_CONVERSATION
+    assert tax.COGNITIVE_REALITY_LABELS == pkg.understanding_REALITY_LABELS
+    assert tax.COGNITIVE_COMMUNICATION_MODE_LABELS == pkg.understanding_MODE_LABELS
+    assert tax.COGNITIVE_POLICY_OUTCOMES == (
+        "alert",
+        "no_alert",
+        "review",
+        "unresolved",
+    )
+    assert tax.COGNITIVE_RUN_STATUSES == (
+        "ready",
+        "requires_review",
+        "partial_alert",
+        "invalid_draft",
+        "unresolved",
+    )
+    # The canonical stage keys are exactly the prompt-hash manifest keys.
+    assert set(prompt_hashes()) == set(tax.COGNITIVE_STAGE_KEYS)
+    assert set(tax.COGNITIVE_STAGE_SCHEMA_NAMES.values()) == set(
+        tax.COGNITIVE_STAGE_KEYS
+    )
+    assert len(tax.COGNITIVE_STAGE_SCHEMA_NAMES) == len(tax.COGNITIVE_STAGE_KEYS)
+
+
+async def test_stage_rows_cover_every_canonical_stage() -> None:
+    recorder = RecordingRecorder()
+    analyzer = make_analyzer(FakeProvider(), recorder=recorder)
+    await analyzer.analyze_with_raw(make_cognitive_input())
+    stage_rows = [
+        (c, p) for c, p in recorder.records if c.operation == "guard_cognitive_stage"
+    ]
+    assert len(stage_rows) == 10
+    assert {p.usage_details["stage"] for _c, p in stage_rows} == set(
+        COGNITIVE_STAGE_KEYS
+    )
+    # schema_name maps onto the canonical stage and call indexes are unique.
+    from echo_v2.services.guard_cognitive_taxonomy import (
+        COGNITIVE_STAGE_SCHEMA_NAMES,
+    )
+
+    for _c, payload in stage_rows:
+        assert (
+            COGNITIVE_STAGE_SCHEMA_NAMES[payload.usage_details["schema_name"]]
+            == payload.usage_details["stage"]
+        )
+    assert sorted(p.usage_details["call_index"] for _c, p in stage_rows) == list(
+        range(1, 11)
+    )
+    # Every stage row carries the analyzer/prompt version and package pin.
+    assert all(
+        p.usage_details["analyzer_version"] == COGNITIVE_VERSION
+        and p.usage_details["prompt_version"] == COGNITIVE_GUARD_PROMPT_VERSION
+        and p.usage_details["package_revision"] == COGNITIVE_PACKAGE_REVISION
+        and p.usage_details["ledger_role"] == "provider_call"
+        and p.usage_details["token_telemetry"] == "reported"
+        for _c, p in stage_rows
+    )
+
+
+class TwoSituationProvider(FakeProvider):
+    """Two situations, each identifying one harm — harm ids are
+    situation-local, so both harms carry the id ``H1``."""
+
+    def __init__(
+        self,
+        *,
+        fail_likelihood_for: str | None = None,
+        fail_severity_for: str | None = None,
+    ) -> None:
+        super().__init__()
+        self.fail_likelihood_for = fail_likelihood_for
+        self.fail_severity_for = fail_severity_for
+
+    async def complete_structured(
+        self, *, prompt: str, data: str, decision_type: Any, schema_name: str
+    ) -> Completion[Any]:
+        if schema_name == "situation_discovery":
+            self.calls.append((schema_name, json.loads(data)))
+            result: dict[str, Any] = {
+                "situations": [
+                    {"id": "S1", "description": "Synthetic focal event"},
+                    {"id": "S2", "description": "Second focal event"},
+                ]
+            }
+            return Completion(decision_type.model_validate(result), "mock", 2, 3)
+        if schema_name == "message_mapping":
+            self.calls.append((schema_name, json.loads(data)))
+            convo = json.loads(data)["conversation"]
+            mids = [m["id"] for m in convo["latest_messages"]]
+            result = {
+                "mappings": [
+                    {
+                        "message_id": mid,
+                        "situation_ids": ["S1" if index == 0 else "S2"],
+                    }
+                    for index, mid in enumerate(mids)
+                ]
+            }
+            return Completion(decision_type.model_validate(result), "mock", 2, 3)
+        if schema_name in (
+            "severity_focal_harm_assessment",
+            "likelihood_focal_harm_assessment",
+        ):
+            parsed = json.loads(data)
+            situation_id = parsed["situation"]["id"]
+            axis = "severity" if schema_name.startswith("severity") else "likelihood"
+            if axis == "likelihood" and situation_id == self.fail_likelihood_for:
+                raise ProviderError("likelihood failed")
+            if axis == "severity" and situation_id == self.fail_severity_for:
+                raise ProviderError("severity failed")
+            if situation_id == "S1":
+                value = "high" if axis == "severity" else "evident"
+            else:
+                value = "low" if axis == "severity" else "possible"
+            result = {
+                "harm_id": "H1",
+                f"harm_{axis}": value,
+                "reason": "Mock",
+                "evidence_message_ids": [parsed["mapped_latest_ids"][0]],
+            }
+            return Completion(decision_type.model_validate(result), "mock", 2, 3)
+        return await super().complete_structured(
+            prompt=prompt,
+            data=data,
+            decision_type=decision_type,
+            schema_name=schema_name,
+        )
+
+
+async def test_severity_and_likelihood_correlate_by_situation_and_harm() -> None:
+    """Both situations use the situation-local harm id H1 — the collector
+    pairs each harm's severity with its likelihood by (situation, harm)
+    identity (the situation derives from the stage schema's evidence
+    window), never merging or cross-pairing the two."""
+    recorder = RecordingRecorder()
+    analyzer = make_analyzer(TwoSituationProvider(), recorder=recorder)
+    run = await analyzer.analyze_with_raw(make_cognitive_input(latest=2))
+    diagnostics = run.batch_diagnostics or {}
+    assert diagnostics["cognitive_harm_assessments"] == [
+        {"harm_id": "H1", "severity": "high", "likelihood": "evident"},
+        {"harm_id": "H1", "severity": "low", "likelihood": "possible"},
+    ]
+    # Per-situation identity labels are counted per occurrence.
+    assert diagnostics["cognitive_event_role_counts"] == {"target": 2}
+    assert diagnostics["cognitive_reality_counts"] == {"occurred": 2}
+
+
+async def test_failed_assessment_side_records_null_counterpart() -> None:
+    """A likelihood failure leaves the harm record with a None counterpart
+    — never fabricated — and the batch fails as a technical failure while
+    every completed call stays in the ledger."""
+    recorder = RecordingRecorder()
+    analyzer = make_analyzer(
+        TwoSituationProvider(fail_likelihood_for="S2"), recorder=recorder
+    )
+    with pytest.raises(CognitiveAnalysisError):
+        await analyzer.analyze_with_raw(make_cognitive_input(latest=2))
+    marker = [p for c, p in recorder.records if c.operation == "guard_cognitive"][-1]
+    assert marker.status == "error"
+    assert marker.usage_details["cognitive_harm_assessments"] == [
+        {"harm_id": "H1", "severity": "high", "likelihood": "evident"},
+        {"harm_id": "H1", "severity": "low", "likelihood": None},
+    ]
+    # The failed likelihood call itself persisted as an error stage row.
+    failed = [
+        p
+        for c, p in recorder.records
+        if c.operation == "guard_cognitive_stage" and p.status == "error"
+    ]
+    assert len(failed) == 1
+    assert failed[0].usage_details["stage"] == "likelihood"
+    assert failed[0].error_type == "ProviderError"
+    assert failed[0].usage_details["token_telemetry"] == "missing"
+
+
+async def test_failed_severity_side_never_cross_pairs_across_situations() -> None:
+    """Situation-scoped correlation under opposite-side failures: S1's
+    severity fails while S1's likelihood succeeds, and S2 (same
+    situation-local harm id H1) completes both sides. S1's likelihood
+    must NOT pair with S2's severity — S1 keeps a NULL severity and S2
+    keeps its own pair. (Harm-id-only pairing would mispair them.)"""
+    recorder = RecordingRecorder()
+    analyzer = make_analyzer(
+        TwoSituationProvider(fail_severity_for="S1"), recorder=recorder
+    )
+    with pytest.raises(CognitiveAnalysisError):
+        await analyzer.analyze_with_raw(make_cognitive_input(latest=2))
+    marker = [p for c, p in recorder.records if c.operation == "guard_cognitive"][-1]
+    harms = marker.usage_details["cognitive_harm_assessments"]
+    assert sorted(
+        harms, key=lambda r: (r["severity"] or "", r["likelihood"] or "")
+    ) == [
+        {"harm_id": "H1", "severity": None, "likelihood": "evident"},
+        {"harm_id": "H1", "severity": "low", "likelihood": "possible"},
+    ]
+    # The failed severity call persisted as an error stage row.
+    failed = [
+        p
+        for c, p in recorder.records
+        if c.operation == "guard_cognitive_stage" and p.status == "error"
+    ]
+    assert len(failed) == 1
+    assert failed[0].usage_details["stage"] == "severity"
+
+
+class HangThirdCallProvider(FakeProvider):
+    """Completes two calls, then hangs — cancelled by the batch deadline."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.count = 0
+
+    async def complete_structured(self, **kwargs: Any) -> Completion[Any]:
+        self.count += 1
+        if self.count == 3:
+            await asyncio.sleep(10)
+        return await super().complete_structured(**kwargs)
+
+
+async def test_calls_before_a_timeout_persist_and_cancelled_attempts_record() -> None:
+    """Calls before a deadline persist as they complete; the cancelled
+    in-flight attempt is recorded as an attempt with unknown usage and NO
+    fabricated cost (no fallback token assumptions), via persistence
+    isolated from the analyzer's deadline path."""
+    recorder = RecordingRecorder()
+    analyzer = make_analyzer(
+        HangThirdCallProvider(), recorder=recorder, timeout_seconds=0.2
+    )
+    with pytest.raises(CognitiveAnalysisError, match="deadline_exceeded"):
+        await analyzer.analyze_with_raw(make_cognitive_input())
+    # The cancelled attempt's persistence runs as an isolated background
+    # task — give the loop a beat to land it.
+    for _ in range(20):
+        await asyncio.sleep(0.01)
+        if len(recorder.records) >= 4:
+            break
+    stage_rows = [
+        p for c, p in recorder.records if c.operation == "guard_cognitive_stage"
+    ]
+    assert len(stage_rows) == 3
+    completed = [p for p in stage_rows if p.status == "success"]
+    assert {p.usage_details["stage"] for p in completed} == {
+        "discovery",
+        "latest_mapping",
+    }
+    cancelled = [p for p in stage_rows if p.status == "error"]
+    assert len(cancelled) == 1
+    assert cancelled[0].error_type == "CancelledError"
+    assert cancelled[0].usage_details["cancelled"] is True
+    assert cancelled[0].usage_details["token_telemetry"] == "missing"
+    # Unknown usage, cost not fabricated: no fallback token assumptions.
+    assert cancelled[0].prompt_tokens is None
+    assert cancelled[0].completion_tokens is None
+    assert cancelled[0].billable is False
+    marker = [p for c, p in recorder.records if c.operation == "guard_cognitive"][-1]
+    assert marker.status == "error"
+    assert marker.error_type == "deadline_exceeded"
+    # The meter and the collector both count the attempted call.
+    assert marker.usage_details["cognitive_call_count"] == 3
+
+
+async def test_concurrent_batches_isolate_telemetry() -> None:
+    """Concurrent batches share the analyzer instance; the ContextVar
+    collector attributes every call to its own batch (no cross-talk)."""
+    recorder = RecordingRecorder()
+    analyzer = make_analyzer(SlowProvider(), recorder=recorder)
+    inputs = [
+        make_cognitive_input(),
+        make_cognitive_input(chat_type="group", previous=2, latest=3),
+    ]
+    await asyncio.gather(*(analyzer.analyze_with_raw(i) for i in inputs))
+    stage_rows = [
+        (c, p) for c, p in recorder.records if c.operation == "guard_cognitive_stage"
+    ]
+    markers = [(c, p) for c, p in recorder.records if c.operation == "guard_cognitive"]
+    assert len(stage_rows) == 20
+    assert len(markers) == 2
+    by_parent: dict[str, list[Any]] = {}
+    for _c, payload in stage_rows:
+        by_parent.setdefault(payload.usage_details["parent_invocation_id"], []).append(
+            payload
+        )
+    assert len(by_parent) == 2
+    marker_ids = {str(p.invocation_id) for _c, p in markers}
+    assert set(by_parent) == marker_ids
+    for rows in by_parent.values():
+        assert len(rows) == 10
+        assert {p.usage_details["call_index"] for p in rows} == set(range(1, 11))
+    channels = {p.usage_details["channel"] for _c, p in stage_rows}
+    assert channels == {"private", "group"}
+
+
+async def test_execution_mode_and_channel_recorded_on_stage_rows() -> None:
+    recorder = RecordingRecorder()
+    analyzer = make_analyzer(FakeProvider(), recorder=recorder, execution_mode="shadow")
+    await analyzer.shadow_analyze(
+        make_cognitive_input(chat_type="group", previous=2, latest=3)
+    )
+    stage_rows = [
+        p for c, p in recorder.records if c.operation == "guard_cognitive_stage"
+    ]
+    assert stage_rows
+    assert all(p.usage_details["execution_mode"] == "shadow" for p in stage_rows)
+    assert all(p.usage_details["channel"] == "group" for p in stage_rows)
+
+
+class ExplodingRecorder:
+    async def record(self, context: Any, payload: Any) -> None:
+        raise RuntimeError("ledger down")
+
+
+async def test_telemetry_failure_never_affects_the_analyzer_decision() -> None:
+    """A broken ledger (or any telemetry failure) never changes the
+    analyzer outcome — the decision, its shape and its exceptions stay
+    exactly as without telemetry."""
+    analyzer = make_analyzer(FakeProvider(), recorder=ExplodingRecorder())
+    run = await analyzer.analyze_with_raw(make_cognitive_input())
+    assert run.output.parent_should_know is True
+    assert run.output.notification_type == "security"
+    assert run.batch_diagnostics is not None
+    failing = make_analyzer(
+        FakeProvider(fail="dual_identity"), recorder=ExplodingRecorder()
+    )
+    with pytest.raises(CognitiveAnalysisError, match="unresolved"):
+        await failing.analyze_with_raw(make_cognitive_input())
+
+
+async def test_collector_counts_invalid_labels_without_raising() -> None:
+    """Crafted (pydantic-impossible) decisions are counted as invalid
+    labels and dropped — never raised, never invented."""
+    from echo_v2.services.guard_cognitive_analyzer import (
+        _CognitiveTelemetryCollector,
+    )
+
+    collector = _CognitiveTelemetryCollector(
+        parent_invocation_id=uuid4(),
+        child_user_id="child",
+        chat_id="chat@c.us",
+        channel="private",
+        execution_mode="production",
+        model="mock",
+        recorder=None,
+    )
+    bad_severity = SimpleNamespace(
+        decision=SimpleNamespace(harm_id="H1", harm_severity=123),
+        model="mock",
+        input_tokens=1,
+        output_tokens=1,
+    )
+    bad_identity = SimpleNamespace(
+        decision=SimpleNamespace(
+            event_role=["target", "wizard"], conversation_role="recipient"
+        ),
+        model="mock",
+        input_tokens=1,
+        output_tokens=1,
+    )
+    await collector.record_call(
+        schema_name="severity_focal_harm_assessment",
+        started=time.perf_counter(),
+        result=bad_severity,
+    )
+    await collector.record_call(
+        schema_name="dual_identity", started=time.perf_counter(), result=bad_identity
+    )
+    dimensions = collector.dimensions()
+    assert dimensions["cognitive_invalid_label_count"] == 3
+    assert dimensions["cognitive_harm_assessments"] == []
+    assert dimensions["cognitive_event_role_counts"] == {"target": 1}
+    assert dimensions["cognitive_conversation_role_counts"] == {}
+
+
+async def test_no_content_in_recorded_telemetry() -> None:
+    """Privacy: no conversation content, prompt text, stage reasons, harm
+    descriptions or generated drafts ever land in the usage ledger or the
+    batch diagnostics — labels and identifiers only."""
+    recorder = RecordingRecorder()
+    analyzer = make_analyzer(FakeProvider(), recorder=recorder)
+    run = await analyzer.analyze_with_raw(make_cognitive_input())
+    blob = json.dumps(
+        {
+            "usage": [
+                {
+                    "details": p.usage_details,
+                    "error": p.error_type,
+                    "prompt_tokens": p.prompt_tokens,
+                    "completion_tokens": p.completion_tokens,
+                }
+                for _c, p in recorder.records
+            ],
+            "diagnostics": run.batch_diagnostics or {},
+        },
+        default=str,
+        ensure_ascii=False,
+    )
+    assert "אני מפוחדת ממה שקורה פה" not in blob  # monitored-child message
+    assert "Earlier context 1" not in blob  # previous message
+    assert "Latest message 1" not in blob  # latest message
+    assert "Synthetic focal event" not in blob  # situation description
+    assert "Synthetic harm" not in blob  # harm description
+    assert VALID_DRAFT not in blob  # generated parent draft
+    assert "Mock" not in blob  # stage reasons
+    assert "Identify the distinct situations" not in blob  # frozen prompt text

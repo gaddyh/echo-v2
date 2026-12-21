@@ -164,23 +164,93 @@ surfaces. For AI-cost metric semantics, see
   `guard_newsletter_alert` kind.
 - Cognitive Analyzer modes (`GUARD_ANALYSIS_MODE=cognitive_shadow` /
   `cognitive`, default off — see `docs/architecture/guard.md`): the pinned
-  `guardmyteen_ai` runtime records one `ai_usage_events` row per batch
-  under the `guard_cognitive` operation (aggregated per-batch tokens, call
-  counts by stage, policy decision, runtime status and failure codes in
-  `usage_details` — a batch is many parallel LLM calls, not one).
-  `guard.analysis.completed` events carry `analyzer=cognitive` plus
-  `cognitive_*` metadata (or `cognitive_shadow_*` in shadow mode, where
-  the Universal analyzer stays authoritative and no additional
-  notifications are generated). Valid-but-unresolved `requires_review`
-  outcomes persist as operational-null assessments with the existing
-  `semantic_uncertainty` diagnostics marker — they surface in the
-  Guard analysis section's `parent_should_know_semantic_uncertain` null
-  bucket (never as negatives), with no notification and no automatic
-  retry of the same batch. Cognitive-mode batches are not enrolled
-  for the legacy judges, so they never appear in judge agreement matrices
-  or judge-based PPI estimates — judge agreement is not cognitive
-  accuracy. The AI runtime panel carries the configured model, timeout,
-  per-batch call budget and concurrency bound.
+  `guardmyteen_ai` runtime records a **two-tier ledger** — one billable
+  `guard_cognitive_stage` row per actual model call (stage, actual
+  model, tokens, duration, outcome, cost, `parent_invocation_id`,
+  execution mode, channel) persisted as each call completes, plus one
+  non-billable `guard_cognitive` batch marker per analyzed window
+  (`ledger_role='batch_marker'` — decision, runtime status, calls by
+  stage, end-to-end latency; no cost, no token columns; batch totals in
+  `usage_details`). Historical pre-change marker rows keep their recorded
+  costs — no batch is ever counted in both eras. `guard.analysis.completed`
+  events carry `analyzer=cognitive` plus `cognitive_*` metadata (or
+  `cognitive_shadow_*` in shadow mode, where the Universal analyzer stays
+  authoritative and no additional notifications are generated).
+  Valid-but-unresolved `requires_review` outcomes persist as
+  operational-null assessments with the existing `semantic_uncertainty`
+  diagnostics marker — they surface in the Guard analysis section's
+  `parent_should_know_semantic_uncertain` null bucket (never as
+  negatives), with no notification and no automatic retry of the same
+  batch. Cognitive-mode batches are not enrolled for the legacy judges,
+  so they never appear in judge agreement matrices or judge-based PPI
+  estimates — judge agreement is not cognitive accuracy. Known
+  telemetry limitations: per-call cached tokens are unavailable at the
+  provider interface (NULL, rendered N/A — never zero); retries are not
+  countable (no stable batch identity is persisted and normal
+  subsequent-message batches in the same chat are not retries — failed
+  batches, which the worker's fixed backoff re-attempts, are the
+  retryable signal); in-flight calls cancelled by the batch deadline
+  are recorded as attempts with unknown usage and no fabricated cost.
+  Non-billable batch markers are excluded from provider-call counts,
+  unknown-cost counts, provider latency metrics and the monthly
+  projection eligibility; historical priced marker rows keep their
+  aggregate treatment.
+- **Cognitive Analyzer dashboards** (cognitive is the active analyzer for
+  private/group conversations — the default presentation follows the
+  process's active mode via `ai_runtime_config.active_mode`; no
+  analyzer-selection controls; historical Security/Exposure/Universal
+  reporting is preserved wherever the process runs those modes):
+  - *System Health — "Cognitive Analyzer runtime"*: active mode,
+    analyzer/prompt versions, pinned package revision, per-stage frozen
+    prompt hashes + manifest sha256, configured and effective models,
+    timeout / per-batch call budget / concurrency; batches processed,
+    failed batches, requires-review batches, actual model calls,
+    calls per batch, avg/p50/p95 batch latency (marker duration — stages
+    run in parallel and are never summed), failed batches (retried by the
+    worker's fixed backoff — a per-attempt retry count is not available;
+    no stable batch identity is persisted and normal subsequent-message
+    batches in the same chat are not retries), pending scheduled chats
+    and oldest pending (guard_chat_state), and per-stage failure counts.
+    Health rules flag an abnormal cognitive technical-failure rate
+    (`cognitive_failure_rate`, ≥5 batches).
+  - *Costs & Performance — "Cognitive Analyzer breakdown"* (date-range =
+    the snapshot period): per-stage table (stage, model, calls, input /
+    cached (N/A) / output tokens, cost, avg + P95 latency, errors,
+    unknown-token calls), cost distribution across stages and models,
+    private vs group processing costs, daily cost trend, Parent Message
+    (`parent_draft`) stage cost, batch-level counters. `calendar`
+    fixed-window aggregates (independent of the selected period, UTC):
+    today (UTC calendar day) and month-to-date total + Guard-pipeline
+    cost, analyzed batches (batch markers), actual model calls, active
+    Guard children, and per-batch / per-active-child averages.
+  - *AI Quality — "Cognitive Analyzer outcomes"*: policy outcome
+    distribution (alert / no_alert / review from the frozen
+    deterministic policy) with technical failures (unresolved /
+    partial_alert / invalid_draft + failure codes) reported SEPARATELY —
+    semantic uncertainty is never conflated with technical errors or
+    negative decisions. Requires-review outcomes are exposed for
+    authorized investigation via the existing review/reconstruction
+    surfaces (`/debug/guard/operations`) — no automatic parent
+    notifications. There are no shadow-mode dashboards, no analyzer
+    agreement matrices and no Universal-vs-Cognitive comparisons.
+- **Guard Overview (cognitive mode)**: the "What have we discovered?"
+  section replaces the legacy Security/Exposure category breakdown with
+  the Cognitive Analyzer's actual harm taxonomy — per-harm severity and
+  likelihood distributions, the severity×likelihood correlation (by harm
+  identifier), monitored-teen event-role / conversation-role / reality /
+  communication-mode label occurrences, plus policy outcomes and
+  technical failures from the batch markers. Counts are deduplicated
+  across the two mapped assessment rows per batch (Security-mapped rows
+  only); the exact supported label values derive from the pinned runtime
+  schemas (`guard_cognitive_taxonomy.py`, contract-tested — categories
+  are never invented). Newsletter category reporting is preserved. The
+  Economics section adds fixed-calendar cards: total AI cost today
+  (UTC) / month-to-date, projected monthly cost (the documented 7-day
+  trailing run-rate ÷7 ×30, ≥3 active days — a projection, never an
+  expense), Guard AI cost today / month-to-date, monthly Guard cost per
+  active monitored teenager (month-to-date Guard cost ÷ distinct
+  children with attributed Guard usage in the month), analyzed batches,
+  actual model calls and average cost per batch.
 - Judge operations (same admin auth): `GET
   /api/debug/guard/admin/judges`, `/judge-agreement` (analyzer–judge
   agreement matrices), `/judge-evaluations`,

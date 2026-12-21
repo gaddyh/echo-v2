@@ -53,6 +53,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from echo_v2.domain.guard_exposure import ExposureCategory
 from echo_v2.domain.guard_newsletter import NewsletterCategory
 from echo_v2.domain.guard_simple import SecurityCategory
+from echo_v2.services.guard_cognitive_taxonomy import (
+    COGNITIVE_COMMUNICATION_MODE_LABELS,
+    COGNITIVE_CONVERSATION_ROLE_LABELS,
+    COGNITIVE_EVENT_ROLE_LABELS,
+    COGNITIVE_LIKELIHOOD_LABELS,
+    COGNITIVE_REALITY_LABELS,
+    COGNITIVE_SEVERITY_LABELS,
+)
 from echo_v2.services.ops_center_service import (
     _NOTIFICATION_ACTION_FILTER_SQL,
     _NOTIFICATION_SENT_SQL,
@@ -206,10 +214,19 @@ class GuardOverviewService:
         session_factory: async_sessionmaker[AsyncSession],
         cache_seconds: float = 15.0,
         clock: Callable[[], datetime] | None = None,
+        analysis_mode: str = "legacy",
     ) -> None:
+        if analysis_mode not in (
+            "legacy",
+            "universal",
+            "cognitive_shadow",
+            "cognitive",
+        ):
+            raise ValueError(f"Unsupported analysis mode: {analysis_mode!r}")
         self._session_factory = session_factory
         self._cache_seconds = cache_seconds
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._analysis_mode = analysis_mode
         self._cache: dict[str, dict[str, Any]] = {}
         self._cache_at: dict[str, datetime] = {}
         self._cache_lock = asyncio.Lock()
@@ -261,14 +278,17 @@ class GuardOverviewService:
         now = self._clock()
         bounds = self._window_bounds(period, now)
         sections: dict[str, dict[str, Any]] = {}
+        builders: list[tuple[str, Any]] = [
+            ("incidents", self._incidents),
+            ("categories", self._categories),
+            ("assessments", self._assessments),
+            ("feedback", self._feedback),
+            ("latency", self._latency),
+        ]
+        if self._analysis_mode in ("cognitive", "cognitive_shadow"):
+            builders.append(("cognitive", self._cognitive_taxonomy))
         async with self._session_factory() as session:
-            for name, builder in (
-                ("incidents", self._incidents),
-                ("categories", self._categories),
-                ("assessments", self._assessments),
-                ("feedback", self._feedback),
-                ("latency", self._latency),
-            ):
+            for name, builder in builders:
                 try:
                     sections[name] = await builder(session, bounds)
                 except Exception as exc:  # noqa: BLE001 — section isolation
@@ -286,6 +306,7 @@ class GuardOverviewService:
             "generated_at": now,
             "period": period,
             "period_since": bounds["since"],
+            "analysis_mode": self._analysis_mode,
             "sections": sections,
         }
         async with self._cache_lock:
@@ -729,5 +750,128 @@ class GuardOverviewService:
                 "notification send (provider acceptance, not device "
                 "delivery). Incidents with no eligible guardian or a failed "
                 "send are not included."
+            ),
+        }
+
+    async def _cognitive_taxonomy(
+        self, session: AsyncSession, bounds: dict[str, Any]
+    ) -> dict[str, Any]:
+        """The Cognitive Analyzer's actual harm taxonomy (its category
+        breakdown) for the active cognitive mode.
+
+        Populations — critical for correct counting:
+
+        - **Harm-level** (severity, likelihood, their correlation): one
+          record per assessed harm, correlated by the situation-local harm
+          identifier during the run. A failed assessment side leaves its
+          counterpart NULL — never fabricated.
+        - **Situation-level** (identity/reality/communication-mode label
+          occurrences): each label occurrence in a per-situation list
+          counts once.
+        - **Deduplication across mapped assessment rows**: every cognitive
+          batch persists one Security-mapped and one Exposure-mapped row
+          carrying the SAME ``cognitive_*`` diagnostics; these queries
+          read ``guard_simple_assessments`` only — exactly one
+          Security-mapped row per batch — so taxonomy counts are never
+          doubled.
+        - Policy outcomes and technical failures come from the
+          ``guard_cognitive`` batch marker rows in the Operations Center
+          snapshot (``ai_costs.cognitive_breakdown``), not from here.
+        """
+        since = bounds["since"]
+        harm_pairs = await self._rows(
+            session,
+            """
+            SELECT item->>'severity' AS severity, item->>'likelihood' AS likelihood,
+                   count(*) AS count
+              FROM guard_simple_assessments a,
+                   jsonb_array_elements(
+                       a.diagnostics->'cognitive_harm_assessments') AS item
+             WHERE a.created_at >= :since
+               AND a.diagnostics->>'cognitive_status' IS NOT NULL
+             GROUP BY 1, 2
+            """,
+            {"since": since},
+        )
+        severity_counts = await self._rows(
+            session,
+            """
+            SELECT item->>'severity' AS severity, count(*) AS count
+              FROM guard_simple_assessments a,
+                   jsonb_array_elements(
+                       a.diagnostics->'cognitive_harm_assessments') AS item
+             WHERE a.created_at >= :since
+               AND a.diagnostics->>'cognitive_status' IS NOT NULL
+             GROUP BY 1
+            """,
+            {"since": since},
+        )
+        likelihood_counts = await self._rows(
+            session,
+            """
+            SELECT item->>'likelihood' AS likelihood, count(*) AS count
+              FROM guard_simple_assessments a,
+                   jsonb_array_elements(
+                       a.diagnostics->'cognitive_harm_assessments') AS item
+             WHERE a.created_at >= :since
+               AND a.diagnostics->>'cognitive_status' IS NOT NULL
+             GROUP BY 1
+            """,
+            {"since": since},
+        )
+
+        async def _label_counts(column: str) -> list[dict[str, Any]]:
+            return await self._rows(
+                session,
+                f"""
+                SELECT key AS label, sum((value)::int) AS count
+                  FROM guard_simple_assessments a,
+                       jsonb_each_text(a.diagnostics->'{column}')
+                 WHERE a.created_at >= :since
+                   AND a.diagnostics->>'cognitive_status' IS NOT NULL
+                 GROUP BY key
+                 ORDER BY 2 DESC
+                """,
+                {"since": since},
+            )
+
+        return {
+            "available": True,
+            "harm_pairs": harm_pairs,
+            "severity_counts": severity_counts,
+            "likelihood_counts": likelihood_counts,
+            "event_role_counts": await _label_counts("cognitive_event_role_counts"),
+            "conversation_role_counts": await _label_counts(
+                "cognitive_conversation_role_counts"
+            ),
+            "reality_counts": await _label_counts("cognitive_reality_counts"),
+            "communication_mode_counts": await _label_counts(
+                "cognitive_communication_mode_counts"
+            ),
+            # The exact supported values, derived from the pinned runtime
+            # schemas — the page renders every supported row (a missing
+            # label is a true zero), never an invented category.
+            "label_sets": {
+                "severity": list(COGNITIVE_SEVERITY_LABELS),
+                "likelihood": list(COGNITIVE_LIKELIHOOD_LABELS),
+                "event_role": list(COGNITIVE_EVENT_ROLE_LABELS),
+                "conversation_role": list(COGNITIVE_CONVERSATION_ROLE_LABELS),
+                "reality": list(COGNITIVE_REALITY_LABELS),
+                "communication_mode": list(COGNITIVE_COMMUNICATION_MODE_LABELS),
+            },
+            "notes": (
+                "The Cognitive Analyzer's harm taxonomy replaces the legacy "
+                "Security/Exposure category breakdown while the cognitive "
+                "analyzer is active (cognitive assessments carry no legacy "
+                "category; Newsletter categories keep their own reporting). "
+                "Severity and likelihood are per-harm labels correlated by "
+                "harm identifier; a failed assessment side reports NULL "
+                "(unknown), never a fabricated value. Identity, reality and "
+                "communication-mode labels are per-situation occurrences. "
+                "Counts are deduplicated across the two mapped assessment "
+                "rows per batch (Security-mapped rows only). The frozen "
+                "deterministic policy combines severity and likelihood; "
+                "Echo never recomputes it — policy outcomes come from the "
+                "Operations Center snapshot's cognitive breakdown."
             ),
         }

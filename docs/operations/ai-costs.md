@@ -26,19 +26,75 @@ for where these numbers are rendered).
 - Usage persistence failure does NOT fail the AI analysis; it is logged
   and surfaced via the recorder's error path.
 - Cognitive Analyzer batches (`GUARD_ANALYSIS_MODE=cognitive_shadow` /
-  `cognitive`, default off) are multi-call: one `guard_cognitive` ledger
-  row per batch carries the aggregated input/output tokens, per-stage
-  call counts, runtime status and failure codes (`usage_details`) — a
-  single batch can consume dozens of provider calls bounded by
-  `GUARD_COGNITIVE_MAX_CALLS` (default 250) and `GUARD_COGNITIVE_TIMEOUT_SECONDS`
-  (default 300). A valid-but-unresolved `requires_review` outcome is a
-  COMPLETED analysis and records as a successful billable run with
-  `cognitive_status='requires_review'` (never an error, never a negative
-  in quality metrics). Shadow mode runs BOTH the Universal analyzer
-  (`guard_universal`) and the cognitive runtime per batch. The
-  `guardmyteen_ai` package transport (raw Responses API via its own
-  httpx client) does not report cached-token telemetry — `cached_tokens`
-  stays NULL for `guard_cognitive` rows (missing telemetry, not zero).
+  `cognitive`, default off) use a **two-tier ledger**:
+  - `guard_cognitive_stage` — one **billable row per actual model call**
+    (stage, actual model, input/output tokens, duration, outcome,
+    calculated cost; `parent_invocation_id` links the call to its batch;
+    `execution_mode` and `channel` in `usage_details`). Rows persist
+    independently as each call completes, so calls made before a batch
+    fails or times out stay in the ledger. `cached_tokens` is NULL on
+    every row — the package's `Completion` interface reports no
+    cached-token telemetry (missing, not zero; the exact missing
+    interface is a `cached_input_tokens` field on `Completion` — a
+    separate coordinated package change would be required, usage is
+    never inferred). Failed calls with unknown tokens are priced via the
+    standard fallback assumptions (`cost_source='fallback_estimate'`).
+  - `guard_cognitive` — one **non-billable batch marker** per batch
+    (`usage_details.ledger_role='batch_marker'`, `billable=False` → cost
+    NULL, `cost_source='unknown'`, no token columns): window processing,
+    the policy decision, runtime status, calls by stage and the
+    end-to-end `duration_ms`. Batch token totals live in
+    `usage_details.cognitive_input_tokens/cognitive_output_tokens`.
+  - **Double-count prevention**: from the change onward no batch has
+    both a priced marker and priced stage rows — all cost and token
+    columns live on the stage rows; historical pre-change marker rows
+    keep their recorded costs and tokens untouched, so window sums are
+    correct in both eras. Markers (not billable) stay explicitly
+    distinguishable from unknown-cost calls and fallback-estimated calls.
+  - **Marker exclusion from call metrics**: non-billable markers
+    (`ledger_role='batch_marker'`) are batch dimension records, not
+    provider calls — every Ops Center cost query excludes them from
+    provider-call counts, unknown-cost counts, priced-coverage
+    denominators, provider latency metrics and the monthly projection
+    eligibility (`monthly_run_rate_usd` stays eligible when all actual
+    calls are priced). Historical pre-change marker rows carry no
+    `ledger_role` and keep their aggregate treatment in every query.
+  - **Cancelled attempts**: in-flight calls cancelled by the batch
+    deadline are recorded as attempts with unknown usage
+    (`usage_details.cancelled=true`, tokens NULL, `billable=False` — no
+    fallback token assumptions, so no fabricated cost) via persistence
+    scheduled as an isolated background task that can never block or
+    extend the analyzer's deadline path. The marker's call count includes
+    the attempted call.
+  - A single batch can consume dozens of provider calls bounded by
+    `GUARD_COGNITIVE_MAX_CALLS` (default 250) and
+    `GUARD_COGNITIVE_TIMEOUT_SECONDS` (default 300); stage metrics count
+    individual calls, batch metrics come from the marker rows only
+    (stages run in parallel — end-to-end latency is never the sum of
+    stage durations). A valid-but-unresolved `requires_review` outcome is
+    a COMPLETED analysis and records as a successful billable run with
+    `cognitive_status='requires_review'` (never an error, never a
+    negative in quality metrics). Shadow mode runs BOTH the Universal
+    analyzer (`guard_universal`) and the cognitive runtime per batch
+    (shadow rows carry `execution_mode='shadow'` for data hygiene; there
+    are no shadow-specific dashboards or cost comparisons). Retries are
+    NOT counted from chat references — normal subsequent-message batches
+    in the same chat are not retries, and no stable batch identity is
+    persisted; failed batches (which the worker's fixed 300 s backoff
+    re-attempts) are the retryable signal, and no retry-volume metric or
+    health rule fabricates one.
+- Cognitive taxonomy dimensions are recorded per batch (labels and
+  identifiers only — never conversation content, prompts, harm
+  descriptions, reasons, evidence ids or generated drafts):
+  `cognitive_harm_assessments` (per-harm severity/likelihood correlated
+  by situation and harm identity — harm ids are situation-local, and the
+  situation is derived from the stage schema's evidence-window enum, so
+  repeated harm ids across situations never cross-pair, including when
+  one assessment side fails; a failed side records NULL, never a
+  fabricated value) plus per-situation identity/reality/communication-
+  mode label counts, on the mapped assessments' diagnostics (both rows)
+  and the batch marker's `usage_details`. The frozen deterministic
+  policy is never recomputed by Echo.
 
 ## Prompt-cache telemetry
 

@@ -456,3 +456,101 @@ def test_disconnected_user_has_no_verification_warning() -> None:
         i["category"] in ("awaiting_account_identity", "awaiting_account_verification")
         for i in result["issues"]
     )
+
+
+# --- Cognitive runtime rules -------------------------------------------------
+
+
+def _cognitive_snapshot(batches: int, failed: int) -> dict:
+    return _snapshot(
+        {
+            "guard_analysis": {
+                "available": True,
+                "scheduled": {"overdue": 0, "significantly_overdue": 0},
+                "analysis_events": [],
+            },
+            "ai_costs": {
+                "available": True,
+                "cognitive_breakdown": {
+                    "batches": {
+                        "batches": batches,
+                        "failed_batches": failed,
+                        "requires_review_batches": 0,
+                    }
+                },
+            },
+        }
+    )
+
+
+def test_cognitive_high_failure_rate_is_critical() -> None:
+    rules = OpsHealthRules(_settings(cognitive_failure_rate_warning=0.2))
+    result = rules.evaluate(_cognitive_snapshot(batches=10, failed=3))
+    assert result["status"] == "critical"
+    categories = {i["category"] for i in result["issues"]}
+    assert categories == {"cognitive_failure_rate"}
+
+
+def test_cognitive_failure_rate_ignored_below_min_batches() -> None:
+    rules = OpsHealthRules(_settings(cognitive_failure_rate_warning=0.2))
+    # Fewer than 5 batches — a single failure is not a rate signal.
+    result = rules.evaluate(_cognitive_snapshot(batches=3, failed=3))
+    assert result["status"] == "healthy"
+    assert result["issues"] == []
+
+
+def test_cognitive_requires_review_batches_are_never_failures() -> None:
+    rules = OpsHealthRules(_settings())
+    snapshot = _snapshot(
+        {
+            "guard_analysis": {
+                "available": True,
+                "scheduled": {},
+                "analysis_events": [],
+            },
+            "ai_costs": {
+                "available": True,
+                "cognitive_breakdown": {
+                    "batches": {
+                        "batches": 50,
+                        "failed_batches": 0,
+                        "requires_review_batches": 50,
+                    }
+                },
+            },
+        }
+    )
+    result = rules.evaluate(snapshot)
+    assert result["status"] == "healthy"
+    assert result["issues"] == []
+
+
+def test_cognitive_retries_are_not_approximated_from_chat_references() -> None:
+    """No stable batch identity is persisted and normal
+    subsequent-message batches in the same chat are not retries — there
+    is no retry-volume rule and no misleading retry metric, even with
+    many same-chat batches."""
+    rules = OpsHealthRules(_settings())
+    snapshot = _snapshot(
+        {
+            "guard_analysis": {
+                "available": True,
+                "scheduled": {},
+                "analysis_events": [],
+            },
+            "ai_costs": {
+                "available": True,
+                "cognitive_breakdown": {
+                    "batches": {
+                        "batches": 40,
+                        "failed_batches": 0,
+                        "requires_review_batches": 0,
+                    }
+                },
+            },
+        }
+    )
+    result = rules.evaluate(snapshot)
+    assert result["status"] == "healthy"
+    assert result["issues"] == []
+    assert not hasattr(rules._settings, "cognitive_retry_warning")

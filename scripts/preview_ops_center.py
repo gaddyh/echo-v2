@@ -468,6 +468,275 @@ async def seed(session_factory) -> None:
     )
 
 
+async def seed_cognitive(session_factory) -> None:
+    """Cognitive Analyzer ledger + taxonomy rows for the new panels.
+
+    Local preview only — representative dimensions (stage calls, batch
+    markers, mapped assessment pairs with taxonomy diagnostics); the
+    values are illustrative, not production telemetry.
+    """
+    async with session_factory() as session:
+        rows = (
+            await session.execute(
+                text("SELECT c.user_id, c.id, c.provider FROM whatsapp_connections c")
+            )
+        ).all()
+    if not rows:
+        return
+    conn_by_provider = {row.provider: row for row in rows}
+    conn = conn_by_provider.get("waha") or rows[0]
+
+    # (child key, chat, channel, hours ago, status, policy, harms, event_role)
+    batches = [
+        (
+            "primary",
+            "chat-a@c.us",
+            "private",
+            1,
+            "ready",
+            "alert",
+            [
+                {"harm_id": "H1", "severity": "high", "likelihood": "evident"},
+                {"harm_id": "H2", "severity": "moderate", "likelihood": "possible"},
+            ],
+            {"target": 1, "participant": 1},
+        ),
+        (
+            "secondary",
+            "chat-b@c.us",
+            "private",
+            5,
+            "ready",
+            "no_alert",
+            [{"harm_id": "H1", "severity": "none", "likelihood": "unlikely"}],
+            {"recipient": 1},
+        ),
+        (
+            "primary",
+            "chat-c@g.us",
+            "group",
+            26,
+            "ready",
+            "alert",
+            [{"harm_id": "H1", "severity": "high", "likelihood": "possible"}],
+            {"witness": 1},
+        ),
+        (
+            "secondary",
+            "chat-d@g.us",
+            "group",
+            30,
+            "requires_review",
+            "review",
+            [
+                {"harm_id": "H1", "severity": "moderate", "likelihood": "possible"},
+                {"harm_id": "H2", "severity": "uncertain", "likelihood": None},
+            ],
+            {"group_member": 1},
+        ),
+        (
+            "primary",
+            "chat-a@c.us",
+            "private",
+            50,
+            "ready",
+            "no_alert",
+            [{"harm_id": "H1", "severity": "low", "likelihood": "unlikely"}],
+            {"target": 1},
+        ),
+        ("primary", "chat-e@c.us", "private", 73, "unresolved", "unresolved", [], {}),
+    ]
+    # Per-stage representative calls for a one-situation, one-harm batch.
+    stage_shape = [
+        ("discovery", "situation_discovery", 3800, 220),
+        ("latest_mapping", "message_mapping", 4200, 180),
+        ("previous_mapping", "previous_mapping", 3600, 150),
+        ("identity", "dual_identity", 5100, 140),
+        ("reality", "reality_axis", 5000, 90),
+        ("mode", "mode_axis", 5000, 85),
+        ("harm_identification", "harm_identification", 5300, 160),
+        ("severity", "severity_focal_harm_assessment", 5600, 110),
+        ("likelihood", "likelihood_focal_harm_assessment", 5600, 105),
+        ("parent_draft", "cognitive_parent_draft", 6100, 240),
+    ]
+    for index, (
+        child_key,
+        chat,
+        channel,
+        hours,
+        status,
+        policy,
+        harms,
+        event_roles,
+    ) in enumerate(batches):
+        parent_invocation = str(uuid.uuid4())
+        when = f"now() - interval '{hours} hours'"
+        child = conn.user_id
+        total_calls = 0
+        for call_index, (stage, schema_name, tokens_in, tokens_out) in enumerate(
+            stage_shape, start=1
+        ):
+            if stage == "parent_draft" and policy != "alert":
+                continue
+            cost = round(tokens_in * 0.10 / 1_000_000 + tokens_out * 0.5 / 1_000_000, 8)
+            latency = 1500 + (call_index * 137) % 900
+            await _exec_preview(
+                session_factory,
+                f"""
+                INSERT INTO ai_usage_events (invocation_id, provider,
+                    operation, model, usage_type, prompt_tokens,
+                    completion_tokens, cached_tokens, total_tokens,
+                    usage_details, estimated_cost_usd, cost_source, status,
+                    duration_ms, created_at, child_user_id, logical_ref,
+                    cache_group, price_version)
+                VALUES (gen_random_uuid(), 'openai', 'guard_cognitive_stage',
+                    'gpt-6-luna', 'tokens', :p, :c, NULL, :t,
+                    CAST(:d AS jsonb), :cost, 'measured_usage_priced',
+                    'success', :lat, {when}, :child,
+                    :lr, :cg, 'preview')
+                """,
+                {
+                    "p": tokens_in,
+                    "c": tokens_out,
+                    "t": tokens_in + tokens_out,
+                    "d": json.dumps(
+                        {
+                            "stage": stage,
+                            "schema_name": schema_name,
+                            "parent_invocation_id": parent_invocation,
+                            "execution_mode": "production",
+                            "channel": channel,
+                            "analyzer_version": "cognitive-v1-hebrew-draft",
+                            "prompt_version": "cognitive-v1-hebrew-draft",
+                            "package_revision": "979a50c764a60157f89c4f4d10863891d5c0f8cf",
+                            "call_index": call_index,
+                            "ledger_role": "provider_call",
+                            "token_telemetry": "reported",
+                        }
+                    ),
+                    "cost": cost,
+                    "lat": float(latency),
+                    "child": child,
+                    "lr": f"guard_cognitive_stage:{child}:{chat}",
+                    "cg": f"guard_cognitive:{child}:{chat}:{stage}",
+                },
+            )
+            total_calls += 1
+        failed = status == "unresolved"
+        marker_status = "error" if failed else "success"
+        calls_by_stage = {
+            schema_name: 1
+            for stage, schema_name, _in_, _out in stage_shape
+            if stage != "parent_draft" or policy == "alert"
+        }
+        diagnostics = {
+            "analysis_mode": "cognitive",
+            "cognitive_status": status,
+            "cognitive_policy_decision": policy,
+            "cognitive_failure_code": "pipeline_failure" if failed else None,
+            "cognitive_calls_by_stage": calls_by_stage,
+            "cognitive_call_count": total_calls,
+            "cognitive_analyzer_version": "cognitive-v1-hebrew-draft",
+            "cognitive_harm_assessments": harms,
+            "cognitive_event_role_counts": event_roles,
+            "cognitive_conversation_role_counts": {
+                "recipient" if channel == "private" else "group_member": 1
+            },
+            "cognitive_reality_counts": {"occurred": 1} if harms else {},
+            "cognitive_communication_mode_counts": {"literal": 1} if harms else {},
+            "cognitive_invalid_label_count": 0,
+        }
+        await _exec_preview(
+            session_factory,
+            f"""
+            INSERT INTO ai_usage_events (invocation_id, provider, operation,
+                model, usage_type, usage_details, estimated_cost_usd,
+                cost_source, status, error_type, duration_ms, created_at,
+                child_user_id, logical_ref, price_version)
+            VALUES (:inv, 'openai', 'guard_cognitive', 'gpt-6-luna', 'tokens',
+                CAST(:d AS jsonb), NULL, 'unknown', '{marker_status}',
+                :err, 9800.0 + :i, {when}, :child, :lr, 'preview')
+            """,
+            {
+                "inv": parent_invocation,
+                "d": json.dumps({**diagnostics, "ledger_role": "batch_marker"}),
+                "err": "ProviderError" if failed else None,
+                "i": float(index),
+                "child": child,
+                "lr": f"guard_cognitive:{child}:{chat}",
+            },
+        )
+        if failed:
+            continue  # technical failure — no assessments persisted
+        positive = policy == "alert"
+        review = status == "requires_review"
+        await _exec_preview(
+            session_factory,
+            f"""
+            INSERT INTO guard_simple_assessments (id, child_user_id,
+                connection_id, chat_id, chat_type, timezone, window_start,
+                window_end, parent_should_know, child_role, summary, reason,
+                evidence_message_ids, input_message_ids, model,
+                prompt_version, analyzer_version, diagnostics, created_at)
+            VALUES (gen_random_uuid(), :child, :conn, :chat, :channel,
+                'Asia/Jerusalem', now() - interval '{hours + 1} hours',
+                now() - interval '{hours} hours', :psk, 'target', :summary,
+                :reason, '[]', '[]', 'gpt-6-luna',
+                'cognitive-v1-hebrew-draft', '2026-12-21.1',
+                CAST(:d AS jsonb), {when})
+            """,
+            {
+                "child": child,
+                "conn": conn.id,
+                "chat": chat,
+                "channel": channel,
+                "psk": None if review else positive,
+                "summary": "",
+                "reason": "requires_review" if review else "Cognitive policy decision",
+                "d": json.dumps(
+                    {
+                        **diagnostics,
+                        "semantic_uncertainty": True,
+                        "input_content_hash": uuid.uuid4().hex,
+                        "input_message_ids": [],
+                    }
+                    if review
+                    else diagnostics
+                ),
+            },
+        )
+        await _exec_preview(
+            session_factory,
+            f"""
+            INSERT INTO guard_exposure_assessments (id, child_user_id,
+                connection_id, chat_id, chat_type, timezone, window_start,
+                window_end, target_version, significant_exposure, category,
+                summary, reason, evidence_message_ids, input_message_ids,
+                model, prompt_version, analyzer_version, diagnostics,
+                created_at)
+            VALUES (gen_random_uuid(), :child, :conn, :chat, :channel,
+                'Asia/Jerusalem', now() - interval '{hours + 1} hours',
+                now() - interval '{hours} hours', 1, FALSE, NULL, '', :reason,
+                '[]', '[]', 'gpt-6-luna', 'cognitive-v1-hebrew-draft',
+                '2026-12-21.1', CAST(:d AS jsonb), {when})
+            """,
+            {
+                "child": child,
+                "conn": conn.id,
+                "chat": chat,
+                "channel": channel,
+                "reason": "requires_review" if review else "Cognitive policy decision",
+                "d": json.dumps(diagnostics),
+            },
+        )
+
+
+async def _exec_preview(session_factory, sql: str, params: dict) -> None:
+    async with session_factory() as session:
+        await session.execute(text(sql), params)
+        await session.commit()
+
+
 async def main() -> None:
     container = PostgresContainer("postgres:16-alpine", driver="psycopg")
     container.start()
@@ -485,6 +754,7 @@ async def main() -> None:
     engine = create_async_engine(url)
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
     await seed(session_factory)
+    await seed_cognitive(session_factory)
 
     sessions = InMemoryWaitingListSessionRepository()
     tokens = WaitingListTokenService(sessions)
@@ -494,11 +764,34 @@ async def main() -> None:
     ops = OpsCenterService(
         session_factory=session_factory,
         settings=OpsCenterSettings(),
+        ai_runtime_config={
+            "active_mode": "cognitive",
+            "cognitive": {
+                "enabled": True,
+                "shadow": False,
+                "provider": "openai",
+                "model": "gpt-6-luna",
+                "prompt_version": "cognitive-v1-hebrew-draft",
+                "analyzer_version": "2026-12-21.1",
+                "package_revision": "979a50c764a60157f89c4f4d10863891d5c0f8cf",
+                "prompt_sha256": "preview",
+                "prompt_hashes": {},
+                "timeout_seconds": 300.0,
+                "max_calls_per_batch": 250,
+                "max_concurrency": 8,
+            },
+        },
     )
     rules = OpsHealthRules()
     error_view = OpsErrorView(
         session_factory=session_factory,
         settings=OpsErrorViewSettings(),
+    )
+    from echo_v2.services.guard_overview_service import GuardOverviewService
+
+    overview = GuardOverviewService(
+        session_factory=session_factory,
+        analysis_mode="cognitive",
     )
 
     # A stand-in activity service (the ops center page itself is the target).
@@ -515,6 +808,7 @@ async def main() -> None:
             ops_center_service=ops,
             ops_health_rules=rules,
             ops_error_view=error_view,
+            guard_overview_service=overview,
         )
     )
 
@@ -523,8 +817,9 @@ async def main() -> None:
     print("=" * 70)
     print("1. Open this link once to set your admin session cookie:")
     print(f"   http://localhost:8765/q/guard/operations/{token}")
-    print("2. Then open the dashboard:")
+    print("2. Then open the dashboards:")
     print("   http://localhost:8765/debug/guard/admin")
+    print("   http://localhost:8765/debug/guard/overview (cognitive mode)")
     print(f"   (session id: {session_id})")
     print("=" * 70)
     sys.stdout.flush()

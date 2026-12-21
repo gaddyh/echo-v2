@@ -1097,7 +1097,10 @@ def create_app() -> FastAPI:
             )
             # One process-wide HTTP client + provider + analyzer, reused
             # across batches (the analyzer shares its concurrency semaphore
-            # across all batches); closed in the lifespan shutdown.
+            # across all batches); closed in the lifespan shutdown. The
+            # provider is instrumented inside the adapter — one billable
+            # ledger row per actual model call, plus the non-billable
+            # per-batch marker.
             cognitive_http_client = httpx.AsyncClient(timeout=cognitive_timeout_seconds)
             cognitive_analyzer = GuardCognitiveAnalyzer(
                 OpenAIProvider(
@@ -1111,6 +1114,9 @@ def create_app() -> FastAPI:
                 max_calls=cognitive_max_calls,
                 max_concurrency=cognitive_max_concurrency,
                 recorder=ai_usage_recorder,
+                execution_mode=(
+                    "shadow" if guard_cognitive_shadow_mode else "production"
+                ),
             )
             if guard_cognitive_mode:
                 universal_analyzer = cognitive_analyzer
@@ -1781,15 +1787,26 @@ def create_app() -> FastAPI:
         from echo_v2.services.guard_cognitive_analyzer import (
             COGNITIVE_GUARD_ANALYZER_VERSION,
             COGNITIVE_GUARD_PROMPT_VERSION,
+            COGNITIVE_PACKAGE_REVISION,
         )
+
+        cognitive_prompt_hashes: dict[str, str] = cognitive_analyzer.prompt_hashes
+        cognitive_prompt_sha256 = cognitive_analyzer.prompt_manifest_sha256
     else:
         COGNITIVE_GUARD_ANALYZER_VERSION = ""
         COGNITIVE_GUARD_PROMPT_VERSION = ""
+        COGNITIVE_PACKAGE_REVISION = ""
+        cognitive_prompt_hashes = {}
+        cognitive_prompt_sha256 = ""
     ops_center_service = OpsCenterService(
         session_factory=repos.session_factory,
         settings=ops_center_settings,
         pricing=pricing_service,
         ai_runtime_config={
+            # The process's active analysis mode — the dashboards default
+            # their presentation to it (legacy | universal |
+            # cognitive_shadow | cognitive).
+            "active_mode": guard_analysis_mode,
             "universal": {
                 "enabled": guard_universal_mode and not guard_cognitive_mode,
                 "provider": "openai",
@@ -1815,6 +1832,9 @@ def create_app() -> FastAPI:
                 "reasoning_effort": None,
                 "prompt_version": COGNITIVE_GUARD_PROMPT_VERSION,
                 "analyzer_version": COGNITIVE_GUARD_ANALYZER_VERSION,
+                "package_revision": COGNITIVE_PACKAGE_REVISION,
+                "prompt_hashes": cognitive_prompt_hashes,
+                "prompt_sha256": cognitive_prompt_sha256,
                 "schedule_seconds": float(
                     os.environ.get("GUARD_SIMPLE_ANALYSIS_POLL_INTERVAL", "10")
                 ),
@@ -1959,6 +1979,7 @@ def create_app() -> FastAPI:
 
     guard_overview_service = GuardOverviewService(
         session_factory=repos.session_factory,
+        analysis_mode=guard_analysis_mode,
     )
     from echo_v2.services.guard_regression_candidates import (
         GuardRegressionCandidatesService,
