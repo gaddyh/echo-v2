@@ -3412,3 +3412,73 @@ async def test_onboarding_qr_preparing_unavailable_after_retry():
     await asyncio.sleep(0.2)
     assert len(bot.sent_images) == 0
     assert (await user_repo.get_by_phone(PHONE))[1] == "failed"
+
+
+async def test_reconnect_qr_background_task_skips_waha_duplicate_delivery():
+    """Regression (double QR, verified live 2026-12-22): for a WAHA child
+    the agent's qr_ready events already deliver the pairing QR; the
+    reconnect flow's background poller must NOT send the stored QR image
+    again (two images ~3 s apart). It still handles the timeout outcome."""
+    from datetime import datetime, timezone
+
+    bot = FakeBot()
+    users = FakeUserRepo()
+    connections = InMemoryWhatsAppConnectionRepository()
+    links = InMemoryGuardianChildLinkRepository()
+    guardian = await users.create_user(PHONE, onboarding_status="active")
+    child = await users.create_user(
+        "+972546610654", first_name="ללוש", onboarding_status="active"
+    )
+    await links.upsert_active(
+        guardian_user_id=guardian, child_user_id=child, now=datetime.now(timezone.utc)
+    )
+    ref = ConnectionRef("waha", "echo-lalush")
+    await connections.save(
+        StoredConnection(
+            user_id=child,
+            ref=ref,
+            credentials=ProviderCredentials(data=b""),
+            webhook_token_hash=b"",
+            status=ConnectionStatus.PAIRING_REQUIRED,
+        )
+    )
+    conn = await connections.get_by_user(child)
+    request = {
+        "id": "reconnect-request",
+        "child_user_id": child,
+        "guardian_user_id": guardian,
+        "connection_id": conn.id,
+        "status": "open",
+        "first_name": "ללוש",
+    }
+    reconnect = FakeReconnectRepository(request)
+    provisioner = AsyncMock()
+    provisioner.get_pairing_qr.return_value = PairingResult(
+        outcome=PairingOutcome.PREPARING
+    )
+    service = OnboardingService(
+        bot=bot,
+        user_repo=users,
+        connection_repo=connections,
+        provisioner=provisioner,
+        webhook_base_url="https://echo.example.com",
+        guardian_child_links=links,
+        reconnect_requests=reconnect,
+        qr_retry_interval_seconds=0.01,
+        qr_retry_max_attempts=50,
+    )
+    await service.handle_guard_reconnect_qr(PHONE, "reconnect-request")
+    # PREPARING text went out; the background task is running
+    assert any("מכינים" in text for _phone, text in bot.sent)
+    # the stored QR appears (as if the qr_ready event path delivered it)
+    provisioner.get_pairing_qr.side_effect = None
+    provisioner.get_pairing_qr.return_value = PairingResult(
+        outcome=PairingOutcome.QR_READY,
+        qr=PairingQr(image_base64=base64.b64encode(b"qr-image").decode()),
+    )
+    task = service._reconnect_qr_tasks.get("reconnect-request")
+    assert task is not None
+    await asyncio.wait_for(task, timeout=5)
+    # NO image may be sent by the poller for a WAHA child: the qr_ready
+    # event path owns delivery
+    assert bot.sent_images == []
