@@ -1780,6 +1780,20 @@ class OnboardingService:
                 _safe_correlation_id(child_id),
             )
             return
+        if conn.ref.provider == "waha":
+            # WAHA delivers pairing QRs through the agent's qr_ready
+            # events (waha_session_service -> deliver_pairing_qr); the
+            # stored QR this poller fetched is the image that path
+            # already sent to the guardian. Sending it here too would
+            # duplicate the QR in the conversation (verified live
+            # 2026-12-22: two images ~3 s apart). The poller still
+            # guards the timeout and ALREADY_AUTHORIZED outcomes.
+            await self._record_reconnect_event(
+                "reconnect.qr_delivered_by_event",
+                child_id=child_id,
+                request_id=request_id,
+            )
+            return
         await self._deliver_reconnect_qr(
             phone=phone,
             request_id=request_id,
