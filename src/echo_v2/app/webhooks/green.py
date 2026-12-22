@@ -67,6 +67,7 @@ from echo_v2.ports.whatsapp import (
     ProviderMessageEvent,
 )
 from echo_v2.services.chat_ingestion import ChatIngestionService
+from echo_v2.services.onboarding import DisconnectNotificationError
 
 __all__ = [
     "ChatEventDispatcher",
@@ -221,7 +222,17 @@ class ChatEventDispatcher:
                 and event.status == ConnectionStatus.PAIRING_REQUIRED
                 and was_connected
             ):
-                await self._onboarding.handle_disconnect_notification(user_id)
+                try:
+                    await self._onboarding.handle_disconnect_notification(user_id)
+                except DisconnectNotificationError:
+                    # No retry mechanism on the Green webhook path: log and
+                    # continue (the WAHA path re-drives via the pending-effect
+                    # queue instead).
+                    _logger.exception(
+                        "green webhook: disconnect notification failed for"
+                        " user_hash=%s",
+                        user_id,
+                    )
         # ProviderMessageStatusEvent: no action in this milestone
 
     async def dispatch_state_changed(
@@ -249,7 +260,13 @@ class ChatEventDispatcher:
                     user_id,
                 )
         elif event.status == ConnectionStatus.PAIRING_REQUIRED and was_connected:
-            await self._onboarding.handle_disconnect_notification(user_id)
+            try:
+                await self._onboarding.handle_disconnect_notification(user_id)
+            except DisconnectNotificationError:
+                _logger.exception(
+                    "green webhook: disconnect notification failed for user_hash=%s",
+                    user_id,
+                )
 
 
 def _extract_token_from_header(authorization: str | None) -> str | None:

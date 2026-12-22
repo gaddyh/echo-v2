@@ -39,7 +39,10 @@ from echo_v2.ports.whatsapp import (
     PairingResult,
     ProviderCredentials,
 )
-from echo_v2.services.onboarding import OnboardingService
+from echo_v2.services.onboarding import (
+    DisconnectNotificationError,
+    OnboardingService,
+)
 
 __all__ = []
 
@@ -1069,11 +1072,11 @@ async def test_connection_established_by_id_no_phone_lookup():
 # --- handle_disconnect_notification --------------------------------------
 
 
-async def test_disconnect_notification_sends_reconnect_template():
-    """Active user -> the approved guard_reconnect_v1 template (UTILITY:
-    deliverable outside WhatsApp's 24h customer-service window, unlike
-    the old free-form text) with the child's name and the reconnect
-    quick-reply callback."""
+async def test_disconnect_notification_without_repo_sends_buttonless_text():
+    """No reconnect repository wired -> the plain-text notice: it carries
+    NO button, so no callback can ever resolve to an unrelated child's
+    open reconnect request (the bare guard:reconnect callback is never
+    emitted)."""
     service, bot, user_repo, _conn, _green_client = _make_service()
 
     user_id = await user_repo.create_user(
@@ -1083,14 +1086,10 @@ async def test_disconnect_notification_sends_reconnect_template():
 
     await service.handle_disconnect_notification(user_id)
 
-    assert len(bot.sent_templates) == 1
-    sent = bot.sent_templates[0]
-    assert sent["phone"] == PHONE
-    assert sent["template"] == "guard_reconnect_v1"
-    assert sent["language"] == "he"
-    assert sent["body_params"] == ["Dana"]
-    assert sent["quick_reply_payload"] == "guard:reconnect"
-    assert bot.sent == []
+    assert len(bot.sent_templates) == 0
+    assert len(bot.sent) == 1
+    _phone, msg = bot.sent[0]
+    assert "התנתק" in msg
 
 
 async def test_disconnect_notification_pending_user_suppressed():
@@ -1130,7 +1129,8 @@ async def test_disconnect_notification_no_phone_lookup():
 
 async def test_disconnect_notification_template_failure_falls_back_to_text():
     """Template send failure -> the plain-text notice is still attempted
-    (best effort; it may itself hit the 24h window)."""
+    (best effort; it may itself hit the 24h window) and nothing raises:
+    the notification counts as handled."""
     service, bot, user_repo, _conn, _green_client = _make_service()
     bot.send_template_should_fail = True
 
@@ -1144,6 +1144,24 @@ async def test_disconnect_notification_template_failure_falls_back_to_text():
     assert len(bot.sent) == 1
     _phone, msg = bot.sent[0]
     assert "התנתק" in msg
+
+
+async def test_disconnect_notification_double_failure_propagates():
+    """Both the template and the text fallback fail -> the failure
+    propagates (DisconnectNotificationError) so the WAHA pending-effect
+    mechanism keeps the notification queued and retries it; the
+    notification is never marked successfully handled."""
+    service, bot, user_repo, _conn, _green_client = _make_service()
+    bot.send_template_should_fail = True
+    bot.send_text_should_fail = True
+
+    user_id = await user_repo.create_user(
+        PHONE, onboarding_status="active", first_name="Dana"
+    )
+    await user_repo.update_onboarding_status(user_id, "active")
+
+    with pytest.raises(DisconnectNotificationError):
+        await service.handle_disconnect_notification(user_id)
 
 
 async def test_disconnect_notification_opens_reconnect_request():
@@ -1198,6 +1216,66 @@ async def test_disconnect_notification_opens_reconnect_request():
     first_id = reconnect_requests.request["id"]
     await service.handle_disconnect_notification(child_id)
     assert reconnect_requests.request["id"] == first_id
+
+
+async def test_disconnect_notification_never_reuses_other_child_request():
+    """The reconnect button callback always identifies THIS child's
+    request: an open request belonging to the same guardian but a
+    DIFFERENT child (different connection) is never reused — the
+    disconnect opens its own request for the failed child."""
+    bot = FakeBot()
+    user_repo = FakeUserRepo()
+    connection_repo = InMemoryWhatsAppConnectionRepository()
+    reconnect_requests = FakeReconnectRepository(
+        {
+            "id": "other-child-request",
+            "guardian_user_id": "none",
+            "child_user_id": "none",
+            "connection_id": "other-connection",
+            "status": "open",
+        }
+    )
+    service = OnboardingService(
+        bot=bot,
+        user_repo=user_repo,
+        connection_repo=connection_repo,
+        provisioner=GreenProvisioner(
+            client=FakeGreenClient(otp_code="87654321"),
+            credential_resolver=connection_repo,
+        ),
+        webhook_base_url="https://echo.example.com",
+        reconnect_requests=reconnect_requests,
+    )
+    guardian_id = await user_repo.create_user(
+        PHONE, onboarding_status="active", first_name="Gaddy"
+    )
+    await user_repo.update_onboarding_status(guardian_id, "active")
+    child_id = await user_repo.create_user(
+        "+972500000099", onboarding_status="active", first_name="Lalush"
+    )
+    await user_repo.update_onboarding_status(child_id, "active")
+    conn = StoredConnection(
+        user_id=child_id,
+        ref=ConnectionRef(provider="waha", provider_connection_id="echo-lalush"),
+        credentials=ProviderCredentials(data=b"tok"),
+        webhook_token_hash=b"\x00" * 32,
+        status=ConnectionStatus.PAIRING_REQUIRED,
+    )
+    await connection_repo.save(conn)
+
+    # make the OTHER child's open request belong to this guardian
+    reconnect_requests.request["guardian_user_id"] = guardian_id
+
+    await service.handle_disconnect_notification(child_id)
+
+    sent = bot.sent_templates[0]
+    assert sent["quick_reply_payload"] != "guard:reconnect:other-child-request"
+    assert sent["quick_reply_payload"].startswith("guard:reconnect:")
+    assert reconnect_requests.request["id"] != "other-child-request"
+    assert reconnect_requests.request["child_user_id"] == child_id
+    assert reconnect_requests.request["connection_id"] == str(
+        (await connection_repo.get_by_user(child_id)).id
+    )
 
 
 # --- handle_name_response: invalid phone / unknown / empty name ------------

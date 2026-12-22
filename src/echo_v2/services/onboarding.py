@@ -291,6 +291,16 @@ _RECONNECT_UNVERIFIED = "נראה שחובר חשבון WhatsApp, אבל מספ�
 _RECONNECT_BUTTON = {"id": "guard:reconnect", "title": "חיבור מחדש"}
 
 
+class DisconnectNotificationError(Exception):
+    """Both the disconnect template and the text fallback failed to send.
+
+    Raised so callers with a retry mechanism (the WAHA pending-effect
+    queue re-drives the notification on the agent's next event retry)
+    can keep the effect queued; callers without one (the Green webhook
+    dispatcher) catch and log it.
+    """
+
+
 def _reconnect_qr_button(request_id: str) -> dict[str, str]:
     return {"id": f"guard:reconnect_qr:{request_id}", "title": "הצג QR"}
 
@@ -2570,21 +2580,32 @@ class OnboardingService:
             return
 
         child_name = await self._child_name(await self._lookup_phone(user_id), user_id)
-        payload = await self._open_waha_reconnect_request(user_id, guardian_user_id)
-        try:
-            await self._bot.send_template(
-                phone,
-                self._disconnect_template_name,
-                "he",
-                [child_name or "הילד/ה"],
-                quick_reply_payload=payload,
-            )
-            return
-        except Exception:
-            _logger.exception(
-                "onboarding: failed to send disconnect template to %s,"
-                " falling back to text",
-                phone,
+        request_id = await self._open_waha_reconnect_request(user_id, guardian_user_id)
+        if request_id is not None:
+            try:
+                await self._bot.send_template(
+                    phone,
+                    self._disconnect_template_name,
+                    "he",
+                    [child_name or "הילד/ה"],
+                    quick_reply_payload=f"guard:reconnect:{request_id}",
+                )
+                return
+            except Exception:
+                _logger.exception(
+                    "onboarding: failed to send disconnect template to %s,"
+                    " falling back to text",
+                    phone,
+                )
+        else:
+            # No reconnect request could be opened (no repository wired,
+            # or no connection row yet): send the plain text notice — it
+            # carries no button, so no callback can ever resolve to an
+            # unrelated child's open reconnect request.
+            _logger.warning(
+                "onboarding: no reconnect request for child user_hash=%s,"
+                " sending the button-less disconnect notice",
+                _safe_correlation_id(user_id),
             )
         try:
             await self._bot.send_text(phone, _DISCONNECTED)
@@ -2592,6 +2613,12 @@ class OnboardingService:
             _logger.exception(
                 "onboarding: failed to send disconnect notification to %s", phone
             )
+            # Propagate: the WAHA pending-effect mechanism keeps the
+            # notification queued and retries it on the agent's next
+            # event redelivery instead of silently dropping it.
+            raise DisconnectNotificationError(
+                "both the disconnect template and the text fallback failed to send"
+            ) from None
 
     async def _open_waha_reconnect_request(
         self, child_user_id: str, guardian_user_id: str
@@ -2603,11 +2630,13 @@ class OnboardingService:
         infrastructure shared with the Baileys auth-loss flow, and this
         creation path never touches Baileys event processing.
 
-        Returns the ``guard:reconnect[:id]`` quick-reply payload for the
-        disconnect template's button, or the bare callback when no
-        request could be opened (no repository wired, or the connection
-        row does not exist yet — an early-event edge; the guardian then
-        lands in the generic reconnect entry).
+        Returns the request id for the disconnect template's
+        ``guard:reconnect:{id}`` quick-reply payload — the callback always
+        identifies THIS child's request explicitly, never a bare
+        callback that could resolve to an unrelated child's open request —
+        or ``None`` when no request could be opened (no repository
+        wired, or the connection row does not exist yet — an early-event
+        edge; the caller then sends the button-less notice).
 
         An already-open request for the same guardian and the CURRENT
         connection row is reused — repeated failures within one episode
@@ -2616,10 +2645,10 @@ class OnboardingService:
         previously closed request must never be resurrected.
         """
         if self._reconnect_requests is None:
-            return "guard:reconnect"
+            return None
         conn = await self._connection_repo.get_by_user(child_user_id)
         if conn is None or conn.id is None:
-            return "guard:reconnect"
+            return None
         connection_id = str(conn.id)
         for (
             request
@@ -2630,16 +2659,13 @@ class OnboardingService:
                 str(request.get("guardian_user_id")) == guardian_user_id
                 and str(request.get("connection_id")) == connection_id
             ):
-                return f"guard:reconnect:{request['id']}"
-        request_id = await self._reconnect_requests.open_reconnect_request(
+                return str(request["id"])
+        return await self._reconnect_requests.open_reconnect_request(
             child_user_id=child_user_id,
             guardian_user_id=guardian_user_id,
             episode_key=f"waha-disconnect:{connection_id}:{uuid4()}",
             connection_id=connection_id,
         )
-        if request_id is None:
-            return "guard:reconnect"
-        return f"guard:reconnect:{request_id}"
 
     # --- Onboarding check (for flow registry) -------------------------------
 

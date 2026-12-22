@@ -444,6 +444,7 @@ class HooksRecorder:
     qrs: list[tuple[str, str]] = field(default_factory=list)
     fail_established: bool = False
     fail_qr: bool = False
+    fail_disconnect: bool = False
 
     async def handle_connection_established_by_id(self, user_id: str) -> None:
         if self.fail_established:
@@ -451,6 +452,8 @@ class HooksRecorder:
         self.established.append(user_id)
 
     async def handle_disconnect_notification(self, user_id: str) -> None:
+        if self.fail_disconnect:
+            raise RuntimeError("disconnect send failed")
         self.disconnected.append(user_id)
 
     async def deliver_pairing_qr(self, user_id: str, image_base64: str) -> None:
@@ -1106,6 +1109,33 @@ async def test_malformed_failure_object_is_rejected() -> None:
         with pytest.raises(WahaCallbackBadRequestError):
             await _send(service, _failure_event(assignment.session_name, bad))
     assert assignment.session_name not in repo.failures
+
+
+async def test_disconnect_effect_failure_keeps_notification_pending() -> None:
+    """Both the template and the text fallback failing must keep the
+    notification queued (WahaCallbackRetryError -> 503 -> the agent
+    retries the same event) instead of silently dropping it; the retried
+    event delivers the notification exactly once."""
+    repo = FakeRepo()
+    assignment = await _assigned(repo)
+    hooks = HooksRecorder()
+    hooks.fail_disconnect = True
+    service = _failure_service(repo, hooks)
+    await _connect(service, assignment.session_name)
+    event = _failure_event(assignment.session_name, {"event": "LoggedOut", "code": 401})
+    with pytest.raises(WahaCallbackRetryError):
+        await _send(service, event)
+    # the transition is committed; the notification effect stays queued
+    row = await repo.get(assignment.session_name)
+    assert row is not None and row.status == "pairing_required"
+    assert row.pending_effect == WahaLifecycleEffect.NOTIFY_DISCONNECTED
+    assert hooks.disconnected == []
+    # the agent redelivers the same event (identical fence): the pending
+    # effect re-runs now that the transport recovered
+    hooks.fail_disconnect = False
+    assert await _send(service, event) == "ok"
+    assert hooks.disconnected == [USER]
+    assert (await repo.get(assignment.session_name)).pending_effect is None
 
 
 async def test_delayed_qr_discarded_after_classified_failure() -> None:
