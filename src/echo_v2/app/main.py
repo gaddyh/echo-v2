@@ -398,6 +398,9 @@ def create_app() -> FastAPI:
         reconnect_requests=repos.baileys_events,
         pipeline_events=repos.pipeline_events,
         waha_reconciler=waha_session_service,
+        disconnect_template_name=os.environ.get(
+            "DISCONNECT_TEMPLATE_NAME", "guard_reconnect_v1"
+        ),
     )
     # Late-bind: onboarding implements the lifecycle side-effect hooks
     # (QR delivery, connection-established, disconnect notification).

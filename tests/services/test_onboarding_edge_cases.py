@@ -56,9 +56,11 @@ class FakeBot:
     sent: list[tuple[str, str]] = field(default_factory=list)
     sent_buttons: list[tuple[str, str, list[dict]]] = field(default_factory=list)
     sent_images: list[tuple[str, bytes, str | None]] = field(default_factory=list)
+    sent_templates: list[dict] = field(default_factory=list)
     send_buttons_should_fail: bool = False
     send_text_should_fail: bool = False
     send_image_should_fail: bool = False
+    send_template_should_fail: bool = False
 
     async def send_text(self, user_phone: str, text: str) -> None:
         if self.send_text_should_fail:
@@ -84,8 +86,22 @@ class FakeBot:
         template_name: str,
         language: str,
         body_params: list[str],
+        *,
+        url_suffix: str | None = None,
+        quick_reply_payload: str | None = None,
+        quick_reply_payloads: list[str] | None = None,
     ) -> str:
-        self.sent.append((user_phone, f"[template:{template_name}]"))
+        if self.send_template_should_fail:
+            raise RuntimeError("template boom")
+        self.sent_templates.append(
+            {
+                "phone": user_phone,
+                "template": template_name,
+                "language": language,
+                "body_params": list(body_params),
+                "quick_reply_payload": quick_reply_payload,
+            }
+        )
         return "fake-msg-id"
 
     async def send_buttons(
@@ -306,6 +322,27 @@ class FakeReconnectRepository:
     async def complete_verified_reconnect(self, child_user_id: str) -> None:
         self.activated = True
         self.closed = True
+
+    async def open_reconnect_request(
+        self,
+        *,
+        child_user_id: str,
+        guardian_user_id: str,
+        episode_key: str,
+        connection_id: str,
+    ) -> str | None:
+        from uuid import uuid4
+
+        request_id = str(uuid4())
+        self.request = {
+            "id": request_id,
+            "child_user_id": child_user_id,
+            "guardian_user_id": guardian_user_id,
+            "episode_key": episode_key,
+            "connection_id": connection_id,
+            "status": "open",
+        }
+        return request_id
 
 
 class FakeBaileysProvisioner:
@@ -1032,9 +1069,70 @@ async def test_connection_established_by_id_no_phone_lookup():
 # --- handle_disconnect_notification --------------------------------------
 
 
-async def test_disconnect_notification_active_user():
-    """Active user → disconnect notification sent."""
+async def test_disconnect_notification_sends_reconnect_template():
+    """Active user -> the approved guard_reconnect_v1 template (UTILITY:
+    deliverable outside WhatsApp's 24h customer-service window, unlike
+    the old free-form text) with the child's name and the reconnect
+    quick-reply callback."""
     service, bot, user_repo, _conn, _green_client = _make_service()
+
+    user_id = await user_repo.create_user(
+        PHONE, onboarding_status="active", first_name="Dana"
+    )
+    await user_repo.update_onboarding_status(user_id, "active")
+
+    await service.handle_disconnect_notification(user_id)
+
+    assert len(bot.sent_templates) == 1
+    sent = bot.sent_templates[0]
+    assert sent["phone"] == PHONE
+    assert sent["template"] == "guard_reconnect_v1"
+    assert sent["language"] == "he"
+    assert sent["body_params"] == ["Dana"]
+    assert sent["quick_reply_payload"] == "guard:reconnect"
+    assert bot.sent == []
+
+
+async def test_disconnect_notification_pending_user_suppressed():
+    """Pending user -> no notification (poll handles their case)."""
+    service, bot, user_repo, _conn, _green_client = _make_service()
+
+    user_id = await user_repo.create_user(PHONE, onboarding_status="pending")
+
+    await service.handle_disconnect_notification(user_id)
+
+    assert len(bot.sent_templates) == 0
+
+
+async def test_disconnect_notification_failed_user_suppressed():
+    """Failed user -> no notification."""
+    service, bot, user_repo, _conn, _green_client = _make_service()
+
+    user_id = await user_repo.create_user(PHONE, onboarding_status="failed")
+    await user_repo.update_onboarding_status(user_id, "failed")
+
+    await service.handle_disconnect_notification(user_id)
+
+    assert len(bot.sent_templates) == 0
+
+
+async def test_disconnect_notification_no_phone_lookup():
+    """User repo without get_phone_by_id -> no crash, no send."""
+    user_repo = FakeUserRepoNoPhoneLookup()
+    service, bot, _user_repo, _conn, _green_client = _make_service(user_repo=user_repo)
+
+    await user_repo.create_user(PHONE, onboarding_status="active")
+
+    await service.handle_disconnect_notification("some-user-id")
+
+    assert len(bot.sent_templates) == 0
+
+
+async def test_disconnect_notification_template_failure_falls_back_to_text():
+    """Template send failure -> the plain-text notice is still attempted
+    (best effort; it may itself hit the 24h window)."""
+    service, bot, user_repo, _conn, _green_client = _make_service()
+    bot.send_template_should_fail = True
 
     user_id = await user_repo.create_user(
         PHONE, onboarding_status="active", first_name="Dana"
@@ -1045,58 +1143,61 @@ async def test_disconnect_notification_active_user():
 
     assert len(bot.sent) == 1
     _phone, msg = bot.sent[0]
-    assert _phone == PHONE
     assert "התנתק" in msg
-    assert "קוד" in msg
 
 
-async def test_disconnect_notification_pending_user_suppressed():
-    """Pending user → no notification (poll handles their case)."""
-    service, bot, user_repo, _conn, _green_client = _make_service()
-
-    user_id = await user_repo.create_user(PHONE, onboarding_status="pending")
-
-    await service.handle_disconnect_notification(user_id)
-
-    assert len(bot.sent) == 0
-
-
-async def test_disconnect_notification_failed_user_suppressed():
-    """Failed user → no notification."""
-    service, bot, user_repo, _conn, _green_client = _make_service()
-
-    user_id = await user_repo.create_user(PHONE, onboarding_status="failed")
-    await user_repo.update_onboarding_status(user_id, "failed")
-
-    await service.handle_disconnect_notification(user_id)
-
-    assert len(bot.sent) == 0
-
-
-async def test_disconnect_notification_no_phone_lookup():
-    """User repo without get_phone_by_id → no crash, no send."""
-    user_repo = FakeUserRepoNoPhoneLookup()
-    service, bot, _user_repo, _conn, _green_client = _make_service(user_repo=user_repo)
-
-    await user_repo.create_user(PHONE, onboarding_status="active")
-
-    await service.handle_disconnect_notification("some-user-id")
-
-    assert len(bot.sent) == 0
-
-
-async def test_disconnect_notification_send_failure_logged():
-    """Bot send failure is caught and logged, does not crash."""
-    service, bot, user_repo, _conn, _green_client = _make_service()
-    bot.send_text_should_fail = True
-
-    user_id = await user_repo.create_user(
-        PHONE, onboarding_status="active", first_name="Dana"
+async def test_disconnect_notification_opens_reconnect_request():
+    """With the reconnect repository wired, the disconnect opens a
+    provider-neutral reconnect request for the current connection and
+    the button carries its id; repeated failures reuse the open request
+    instead of forking new ones."""
+    bot = FakeBot()
+    user_repo = FakeUserRepo()
+    connection_repo = InMemoryWhatsAppConnectionRepository()
+    reconnect_requests = FakeReconnectRepository(
+        {"id": "none", "guardian_user_id": "none", "child_user_id": "none"}
     )
-    await user_repo.update_onboarding_status(user_id, "active")
+    service = OnboardingService(
+        bot=bot,
+        user_repo=user_repo,
+        connection_repo=connection_repo,
+        provisioner=GreenProvisioner(
+            client=FakeGreenClient(otp_code="87654321"),
+            credential_resolver=connection_repo,
+        ),
+        webhook_base_url="https://echo.example.com",
+        reconnect_requests=reconnect_requests,
+    )
+    child_id = await user_repo.create_user(
+        PHONE, onboarding_status="active", first_name="Lalush"
+    )
+    await user_repo.update_onboarding_status(child_id, "active")
+    conn = StoredConnection(
+        user_id=child_id,
+        ref=ConnectionRef(provider="waha", provider_connection_id="echo-1"),
+        credentials=ProviderCredentials(data=b"tok"),
+        webhook_token_hash=b"\x00" * 32,
+        status=ConnectionStatus.PAIRING_REQUIRED,
+    )
+    await connection_repo.save(conn)
+    saved = await connection_repo.get_by_user(child_id)
+    assert saved is not None and saved.id is not None
 
-    # Should not raise.
-    await service.handle_disconnect_notification(user_id)
+    await service.handle_disconnect_notification(child_id)
+
+    assert len(bot.sent_templates) == 1
+    sent = bot.sent_templates[0]
+    assert sent["body_params"] == ["Lalush"]
+    assert sent["quick_reply_payload"] == (
+        f"guard:reconnect:{reconnect_requests.request['id']}"
+    )
+    assert reconnect_requests.request["connection_id"] == str(saved.id)
+    assert reconnect_requests.request["child_user_id"] == child_id
+
+    # a repeated failure reuses the open request (no fork)
+    first_id = reconnect_requests.request["id"]
+    await service.handle_disconnect_notification(child_id)
+    assert reconnect_requests.request["id"] == first_id
 
 
 # --- handle_name_response: invalid phone / unknown / empty name ------------

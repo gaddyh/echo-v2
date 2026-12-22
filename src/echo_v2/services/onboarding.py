@@ -46,6 +46,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from uuid import uuid4
 
 from langsmith import traceable
 from langsmith.run_helpers import get_current_run_tree
@@ -390,6 +391,15 @@ class ReconnectRequestRepository(Protocol):
 
     async def close_open_reconnect_requests(self, child_user_id: str) -> None: ...
 
+    async def open_reconnect_request(
+        self,
+        *,
+        child_user_id: str,
+        guardian_user_id: str,
+        episode_key: str,
+        connection_id: str,
+    ) -> str | None: ...
+
     async def complete_verified_reconnect(self, child_user_id: str) -> None: ...
 
     async def mark_verified_child_connection(self, child_user_id: str) -> None: ...
@@ -430,6 +440,7 @@ class OnboardingService:
         qr_retry_interval_seconds: float = 2.0,
         qr_retry_max_attempts: int = 30,
         waha_reconciler: WahaConnectionReconciler | None = None,
+        disconnect_template_name: str = "guard_reconnect_v1",
     ) -> None:
         self._bot = bot
         self._user_repo = user_repo
@@ -447,6 +458,7 @@ class OnboardingService:
         self._qr_retry_interval = qr_retry_interval_seconds
         self._qr_retry_max_attempts = qr_retry_max_attempts
         self._waha_reconciler = waha_reconciler
+        self._disconnect_template_name = disconnect_template_name
         self._pending_contacts: dict[str, BotContact] = {}
         # Guardian USER ID of the most recent pairing requester for an
         # enrolled child, keyed by child_user_id. Routes asynchronous WAHA
@@ -2518,11 +2530,26 @@ class OnboardingService:
     async def handle_disconnect_notification(self, user_id: str) -> None:
         """Notify a user that their WhatsApp connection disconnected.
 
-        Called by the Green webhook dispatcher on a CONNECTED →
-        PAIRING_REQUIRED transition. Only sends if the user is ``active``.
-        For an enrolled child, the notice goes to the authorized requesting
-        guardian's conversation instead (the child has no Echo bot chat) —
-        never to the child or to an unauthorized guardian.
+        Called on a classified REPAIR_REQUIRED failure (the WAHA
+        LoggedOut path) and by the Green webhook dispatcher on a
+        CONNECTED → PAIRING_REQUIRED transition. Only sends if the user
+        is ``active``. For an enrolled child, the notice goes to the
+        authorized requesting guardian's conversation instead (the child
+        has no Echo bot chat) — never to the child or to an unauthorized
+        guardian.
+
+        The notice goes out as the approved ``guard_reconnect_v1``
+        WhatsApp template (UTILITY category) rather than free-form text:
+        templates are deliverable outside WhatsApp's 24-hour
+        customer-service window, which is exactly when an aged
+        connection tends to drop (verified live 2026-12-21: the plain
+        text send to a guardian whose window had expired was silently
+        rejected). The template's "חיבור מחדש" quick reply carries the
+        ``guard:reconnect`` callback, so the guardian lands in the
+        existing reconnect flow — a ``guard_reconnect_requests`` row is
+        opened here (provider-neutral, from the WAHA path) for the
+        resolved guardian. A template send failure falls back to the
+        plain-text notice.
         """
         phone = await self._child_system_message_recipient(user_id)
         if phone is None and not await self._is_enrolled_child(user_id):
@@ -2538,16 +2565,81 @@ class OnboardingService:
         existing = await self._user_repo.get_by_phone(phone)
         if existing is None:
             return
-        _uid, onboarding_status, _name = existing
+        guardian_user_id, onboarding_status, _name = existing
         if onboarding_status != "active":
             return
 
+        child_name = await self._child_name(await self._lookup_phone(user_id), user_id)
+        payload = await self._open_waha_reconnect_request(user_id, guardian_user_id)
+        try:
+            await self._bot.send_template(
+                phone,
+                self._disconnect_template_name,
+                "he",
+                [child_name or "הילד/ה"],
+                quick_reply_payload=payload,
+            )
+            return
+        except Exception:
+            _logger.exception(
+                "onboarding: failed to send disconnect template to %s,"
+                " falling back to text",
+                phone,
+            )
         try:
             await self._bot.send_text(phone, _DISCONNECTED)
         except Exception:
             _logger.exception(
                 "onboarding: failed to send disconnect notification to %s", phone
             )
+
+    async def _open_waha_reconnect_request(
+        self, child_user_id: str, guardian_user_id: str
+    ) -> str | None:
+        """Open a reconnect request for a failed child connection.
+
+        Called from the WAHA disconnect path (lalush-style children): the
+        ``guard_reconnect_requests`` table is provider-neutral
+        infrastructure shared with the Baileys auth-loss flow, and this
+        creation path never touches Baileys event processing.
+
+        Returns the ``guard:reconnect[:id]`` quick-reply payload for the
+        disconnect template's button, or the bare callback when no
+        request could be opened (no repository wired, or the connection
+        row does not exist yet — an early-event edge; the guardian then
+        lands in the generic reconnect entry).
+
+        An already-open request for the same guardian and the CURRENT
+        connection row is reused — repeated failures within one episode
+        must not fork requests. A failure after a recovery opens a fresh
+        episode (the episode key is unique per notification), because a
+        previously closed request must never be resurrected.
+        """
+        if self._reconnect_requests is None:
+            return "guard:reconnect"
+        conn = await self._connection_repo.get_by_user(child_user_id)
+        if conn is None or conn.id is None:
+            return "guard:reconnect"
+        connection_id = str(conn.id)
+        for (
+            request
+        ) in await self._reconnect_requests.list_open_reconnect_requests_for_child(
+            child_user_id
+        ):
+            if (
+                str(request.get("guardian_user_id")) == guardian_user_id
+                and str(request.get("connection_id")) == connection_id
+            ):
+                return f"guard:reconnect:{request['id']}"
+        request_id = await self._reconnect_requests.open_reconnect_request(
+            child_user_id=child_user_id,
+            guardian_user_id=guardian_user_id,
+            episode_key=f"waha-disconnect:{connection_id}:{uuid4()}",
+            connection_id=connection_id,
+        )
+        if request_id is None:
+            return "guard:reconnect"
+        return f"guard:reconnect:{request_id}"
 
     # --- Onboarding check (for flow registry) -------------------------------
 

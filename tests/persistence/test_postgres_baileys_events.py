@@ -848,3 +848,78 @@ async def test_message_event_claim_and_connection_resolution(session_factory, cl
     assert marked is not None
     # A stale re-complete (claim already consumed) must not re-mark or lie.
     assert await repository.complete_claimed_event(claimed[0]) is False
+
+
+async def test_open_reconnect_request_upsert_is_idempotent(session_factory, clean_db):
+    """The WAHA disconnect path's provider-neutral request creation: the
+    same (guardian, child, episode) upsert returns the SAME request id,
+    a different episode opens a new request, and a closed episode is
+    never resurrected by a re-open with the same key."""
+    child_id = str(uuid.uuid4())
+    guardian_id = str(uuid.uuid4())
+    connection_id = str(uuid.uuid4())
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO users(id, phone_number, first_name, onboarding_status)"
+                " VALUES (:id, :phone, 'Lalush', 'active')"
+            ),
+            {"id": child_id, "phone": "+972500000030"},
+        )
+        await session.execute(
+            text(
+                "INSERT INTO users(id, phone_number, onboarding_status)"
+                " VALUES (:id, :phone, 'active')"
+            ),
+            {"id": guardian_id, "phone": "+972500000031"},
+        )
+        await session.execute(
+            text(
+                "INSERT INTO whatsapp_connections(id, user_id, provider,"
+                " provider_connection_id, credentials, webhook_token_hash,"
+                " connection_status) VALUES (:id, :user_id, 'waha',"
+                " :provider_id, :credentials, :token, 'pairing_required')"
+            ),
+            {
+                "id": connection_id,
+                "user_id": child_id,
+                "provider_id": "echo-test",
+                "credentials": b"",
+                "token": b"",
+            },
+        )
+        await session.commit()
+    repository = BaileysEventRepository(session_factory)
+
+    first = await repository.open_reconnect_request(
+        child_user_id=child_id,
+        guardian_user_id=guardian_id,
+        episode_key="waha-disconnect:1",
+        connection_id=connection_id,
+    )
+    assert first is not None
+    again = await repository.open_reconnect_request(
+        child_user_id=child_id,
+        guardian_user_id=guardian_id,
+        episode_key="waha-disconnect:1",
+        connection_id=connection_id,
+    )
+    assert again == first, "same episode must not fork requests"
+
+    fresh = await repository.open_reconnect_request(
+        child_user_id=child_id,
+        guardian_user_id=guardian_id,
+        episode_key="waha-disconnect:2",
+        connection_id=connection_id,
+    )
+    assert fresh is not None and fresh != first
+
+    await repository.close_open_reconnect_requests(child_id)
+    async with session_factory() as session:
+        status = (
+            await session.execute(
+                text("SELECT status FROM guard_reconnect_requests WHERE id = :id"),
+                {"id": first},
+            )
+        ).scalar()
+    assert status == "closed"

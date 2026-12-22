@@ -711,6 +711,48 @@ class BaileysEventRepository:
                 {"child_user_id": child_user_id},
             )
 
+    async def open_reconnect_request(
+        self,
+        *,
+        child_user_id: str,
+        guardian_user_id: str,
+        episode_key: str,
+        connection_id: str,
+    ) -> str | None:
+        """Open (or refresh) a reconnect request for a disconnected child.
+
+        Provider-neutral upsert on the shared ``guard_reconnect_requests``
+        table: called by the WAHA disconnect-notification path (and usable
+        by any provider) — it does not touch Baileys event processing. The
+        unique (guardian, child, episode) constraint makes repeated
+        failures within one episode idempotent; returns the request id.
+        """
+        async with self._session_factory() as session, session.begin():
+            result = await session.execute(
+                text(
+                    """
+                    INSERT INTO guard_reconnect_requests(
+                        id, child_user_id, guardian_user_id, episode_key,
+                        connection_id, status, created_at, updated_at
+                    ) VALUES (
+                        :id, :child_user_id, :guardian_user_id, :episode_key,
+                        :connection_id, 'open', now(), now()
+                    )
+                    ON CONFLICT (guardian_user_id, child_user_id, episode_key)
+                    DO UPDATE SET updated_at = now()
+                    RETURNING id
+                    """
+                ),
+                {
+                    "id": uuid4(),
+                    "child_user_id": child_user_id,
+                    "guardian_user_id": guardian_user_id,
+                    "episode_key": episode_key,
+                    "connection_id": connection_id,
+                },
+            )
+            return str(result.scalar_one())
+
     async def record_reconnect_event(
         self,
         name: str,
