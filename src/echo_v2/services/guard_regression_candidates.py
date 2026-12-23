@@ -510,6 +510,7 @@ class GuardRegressionCandidatesService:
                j.analyzer_output, j.judge_result, j.serialized_input
         FROM latest l
         JOIN guard_judge_evaluations j ON j.id = l.evaluation_id
+        WHERE j.guard_type <> 'cognitive'
         """
         params: dict[str, Any] = {}
         if evaluation_id is not None:

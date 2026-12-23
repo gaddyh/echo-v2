@@ -27,6 +27,9 @@ __all__ = [
     "COGNITIVE_COMMUNICATION_MODE_LABELS",
     "COGNITIVE_CONVERSATION_ROLE_LABELS",
     "COGNITIVE_EVENT_ROLE_LABELS",
+    "COGNITIVE_JUDGE_FINAL_JUDGMENTS",
+    "COGNITIVE_JUDGE_OPERATION",
+    "COGNITIVE_JUDGE_STAGE_KEYS",
     "COGNITIVE_LIKELIHOOD_LABELS",
     "COGNITIVE_POLICY_OUTCOMES",
     "COGNITIVE_PROVIDER_CALL_LEDGER_ROLE",
@@ -163,6 +166,33 @@ COGNITIVE_POLICY_OUTCOMES: tuple[str, ...] = (
     "no_alert",
     "review",
     "unresolved",
+)
+
+#: The Cognitive Judge's ledger operation (one billable row per judged
+#: situation — same accounting path as the Security/Exposure/Newsletter
+#: Guard judges).
+COGNITIVE_JUDGE_OPERATION = "guard_cognitive_judge"
+
+#: The intermediate analyzer stages the Cognitive Judge reviews per
+#: situation. Situation discovery and message mapping are deliberately
+#: absent — the judge receives an already-discovered and mapped
+#: situation, so those stages are inputs, not reviewed decisions.
+COGNITIVE_JUDGE_STAGE_KEYS: tuple[str, ...] = (
+    "identity",
+    "reality",
+    "mode",
+    "harm_identification",
+    "severity",
+    "likelihood",
+)
+
+#: The Cognitive Judge's independent final judgments — the analyzer's
+#: situation-level policy outcomes minus the technical-failure outcome
+#: (never judged: nothing is persisted for technically failed batches).
+COGNITIVE_JUDGE_FINAL_JUDGMENTS: tuple[str, ...] = (
+    "alert",
+    "no_alert",
+    "review",
 )
 
 #: Runtime statuses. ``requires_review`` is a COMPLETED analysis with a

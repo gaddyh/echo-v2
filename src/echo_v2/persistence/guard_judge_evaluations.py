@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -98,6 +98,7 @@ async def enqueue_guard_judge_job(
             child_user_id=child_user_id,
             guard_type=payload.guard_type,
             assessment_id=assessment_id,
+            situation_key=payload.situation_key,
             serialized_input=payload.serialized_input,
             analyzer_output=_json_safe(payload.analyzer_output),
             analyzer_model=payload.analyzer_model,
@@ -110,7 +111,15 @@ async def enqueue_guard_judge_job(
             configured_judge_provider=payload.judge_provider,
             status="pending",
         )
-        .on_conflict_do_nothing(constraint="guard_judge_evaluations_assessment_key")
+        .on_conflict_do_nothing(
+            index_elements=[
+                GuardJudgeEvaluationRow.child_user_id,
+                GuardJudgeEvaluationRow.guard_type,
+                GuardJudgeEvaluationRow.assessment_id,
+                GuardJudgeEvaluationRow.judge_prompt_version,
+                text("COALESCE(situation_key, '')"),
+            ]
+        )
     )
 
 
@@ -474,6 +483,7 @@ class InMemoryGuardJudgeEvaluationRepository:
             payload.guard_type,
             assessment_id,
             payload.judge_prompt_version,
+            payload.situation_key or "",
         )
         if any(
             (
@@ -481,6 +491,7 @@ class InMemoryGuardJudgeEvaluationRepository:
                 job.guard_type,
                 job.assessment_id,
                 job.judge_prompt_version,
+                job.situation_key or "",
             )
             == key
             for job in self.jobs
@@ -492,6 +503,7 @@ class InMemoryGuardJudgeEvaluationRepository:
                 child_user_id=child_user_id,
                 guard_type=payload.guard_type,
                 assessment_id=assessment_id,
+                situation_key=payload.situation_key,
                 serialized_input=payload.serialized_input,
                 analyzer_output=payload.analyzer_output,
                 analyzer_model=payload.analyzer_model,
@@ -751,6 +763,7 @@ def _to_job(row: GuardJudgeEvaluationRow) -> GuardJudgeOutboxJob:
         child_user_id=str(row.child_user_id),
         guard_type=row.guard_type,
         assessment_id=str(row.assessment_id),
+        situation_key=row.situation_key,
         serialized_input=row.serialized_input,
         analyzer_output=row.analyzer_output,
         analyzer_model=row.analyzer_model,

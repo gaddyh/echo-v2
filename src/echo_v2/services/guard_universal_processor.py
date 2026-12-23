@@ -91,6 +91,11 @@ class GuardUniversalPreparedAnalysis:
     conversation: SimpleConversation
     universal_input: UniversalInput
     analyzer_run: UniversalAnalysisRun | None = None
+    # Per-situation Cognitive Judge payloads (content — never telemetry):
+    # carried alongside the assessments so the worker's commit enqueues
+    # judge jobs atomically with them. Empty for non-cognitive modes and
+    # when the Cognitive Judge is disabled.
+    judge_situations: tuple[dict[str, Any], ...] = ()
 
 
 def _media_diagnostics(conversation: SimpleConversation) -> dict[str, object]:
@@ -236,6 +241,9 @@ class GuardUniversalProcessor:
                 universal_input=universal_input,
                 target_version=target_version,
                 diagnostics=review.diagnostics,
+                judge_situations=tuple(
+                    dict(situation) for situation in review.judge_situations
+                ),
             )
         _logger.info(
             "universal analyzer complete child_user_id=%s chat_id=%s "
@@ -289,6 +297,9 @@ class GuardUniversalProcessor:
             conversation=conversation,
             universal_input=universal_input,
             analyzer_run=run,
+            judge_situations=tuple(
+                dict(situation) for situation in run.judge_situations or ()
+            ),
         )
 
     def _operational_null(
@@ -398,6 +409,7 @@ class GuardUniversalProcessor:
         universal_input: UniversalInput,
         target_version: int | None,
         diagnostics: dict[str, Any],
+        judge_situations: tuple[dict[str, Any], ...] = (),
     ) -> GuardUniversalPreparedAnalysis:
         """Persist a valid but unresolved policy outcome (requires_review).
 
@@ -507,6 +519,7 @@ class GuardUniversalProcessor:
             conversation=conversation,
             universal_input=universal_input,
             analyzer_run=None,
+            judge_situations=judge_situations,
         )
 
     async def _timezone(self, child_user_id: str) -> str:

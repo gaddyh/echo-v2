@@ -15,8 +15,10 @@ from pydantic import BaseModel, model_validator
 from echo_v2.app.guard_admin_dashboard_page import ADMIN_DASHBOARD_PAGE
 from echo_v2.app.guard_operations_page import GUARD_ACTIVITY_PAGE
 from echo_v2.app.guard_overview_page import GUARD_OVERVIEW_PAGE
+from echo_v2.services.guard_cognitive_taxonomy import COGNITIVE_JUDGE_STAGE_KEYS
 from echo_v2.services.guard_incident_review_service import GuardIncidentReviewService
 from echo_v2.services.guard_judges_service import (
+    GUARD_COGNITIVE_JUDGE_EXCLUSION_REASONS,
     GUARD_JUDGE_EXCLUSION_REASONS,
     GUARD_JUDGE_PERIODS,
     GuardJudgesService,
@@ -61,10 +63,12 @@ class GuardGroundTruthRequest(BaseModel):
     correction path — approvals never carry ground truth). The auxiliary
     labels follow the analyzer contracts: the harm ``category`` (all
     three guard types, positive decisions only) and the Security-only
-    ``child_role``.
+    ``child_role``. Cognitive (situation-level) reviews carry the
+    three-valued ``alert``/``no_alert``/``review`` situation decision
+    instead of the binary one and no auxiliary labels.
     """
 
-    decision: bool
+    decision: bool | Literal["alert", "no_alert", "review"]
     category: str | None = None
     child_role: str | None = None
 
@@ -440,6 +444,28 @@ def build_guard_operations_router(
         )
         return JSONResponse(content=jsonable_encoder(result), headers=_headers())
 
+    @router.get("/api/debug/guard/admin/cognitive-judge-agreement")
+    async def admin_cognitive_judge_agreement(
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+        period: str = Query(default="24h"),
+    ) -> JSONResponse:
+        """The situation-level Cognitive Analyzer–Judge agreement matrix.
+
+        Isolated from the binary judge populations: three decision
+        outcomes (alert / no_alert / review) at situation level, per-
+        stage agreement rates with drill-downs, and technical-failure /
+        pending exclusions reported separately — never counted as
+        disagreement. Agreement is analyzer–judge agreement, not
+        accuracy.
+        """
+        await _require_admin(wls)
+        if guard_judges_service is None:
+            raise HTTPException(status_code=503, detail="Guard judges unavailable")
+        if period not in GUARD_JUDGE_PERIODS:
+            raise HTTPException(status_code=422, detail="invalid time range")
+        result = await guard_judges_service.cognitive_agreement_matrix(period=period)
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
+
     @router.get("/api/debug/guard/admin/judge-evaluations")
     async def admin_judge_evaluations(
         wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
@@ -452,6 +478,7 @@ def build_guard_operations_router(
         analyzer_decision: str | None = Query(default=None),
         judge_decision: str | None = Query(default=None),
         exclusion_reason: str | None = Query(default=None, max_length=40),
+        stage: str | None = Query(default=None, max_length=32),
         limit: int = Query(default=50, ge=1, le=100),
         before_created_at: datetime | None = None,
         before_id: UUID | None = None,
@@ -461,7 +488,13 @@ def build_guard_operations_router(
             raise HTTPException(status_code=503, detail="Guard judges unavailable")
         if period not in GUARD_JUDGE_PERIODS:
             raise HTTPException(status_code=422, detail="invalid time range")
-        if guard_type not in (None, "security", "exposure", "newsletter"):
+        if guard_type not in (
+            None,
+            "security",
+            "exposure",
+            "newsletter",
+            "cognitive",
+        ):
             raise HTTPException(status_code=422, detail="invalid guard type")
         if verdict not in (None, "correct", "incorrect", "uncertain"):
             raise HTTPException(status_code=422, detail="invalid judge verdict")
@@ -473,6 +506,53 @@ def build_guard_operations_router(
             "potential_false_positive",
         ):
             raise HTTPException(status_code=422, detail="invalid potential category")
+        if (before_created_at is None) != (before_id is None):
+            raise HTTPException(status_code=422, detail="invalid evaluation cursor")
+        if guard_type == "cognitive":
+            # Situation-level population: three-valued decisions, the
+            # per-stage disagreement drill and the cognitive exclusion
+            # set; the binary-only filters are rejected.
+            if (
+                verdict is not None
+                or failure_category is not None
+                or analyzer_mode is not None
+                or potential_category is not None
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="binary judge filters do not apply to cognitive evaluations",
+                )
+            if analyzer_decision not in (None, "alert", "no_alert", "review"):
+                raise HTTPException(
+                    status_code=422, detail="invalid cognitive analyzer decision"
+                )
+            if judge_decision not in (None, "alert", "no_alert", "review"):
+                raise HTTPException(
+                    status_code=422, detail="invalid cognitive judge decision"
+                )
+            if exclusion_reason is not None and exclusion_reason not in (
+                GUARD_COGNITIVE_JUDGE_EXCLUSION_REASONS
+            ):
+                raise HTTPException(
+                    status_code=422, detail="invalid cognitive exclusion reason"
+                )
+            if stage is not None and stage not in COGNITIVE_JUDGE_STAGE_KEYS:
+                raise HTTPException(status_code=422, detail="invalid cognitive stage")
+            result = await guard_judges_service.cognitive_evaluations(
+                period=period,
+                analyzer_decision=analyzer_decision,
+                judge_decision=judge_decision,
+                stage=stage,
+                exclusion_reason=exclusion_reason,
+                limit=limit,
+                before_created_at=before_created_at,
+                before_id=str(before_id) if before_id is not None else None,
+            )
+            return JSONResponse(content=jsonable_encoder(result), headers=_headers())
+        if stage is not None:
+            raise HTTPException(
+                status_code=422, detail="stage filter requires cognitive"
+            )
         if analyzer_decision not in (None, "true", "false", "null"):
             raise HTTPException(status_code=422, detail="invalid analyzer decision")
         if judge_decision not in (None, "true", "false", "null"):
@@ -481,8 +561,6 @@ def build_guard_operations_router(
             GUARD_JUDGE_EXCLUSION_REASONS
         ):
             raise HTTPException(status_code=422, detail="invalid exclusion reason")
-        if (before_created_at is None) != (before_id is None):
-            raise HTTPException(status_code=422, detail="invalid evaluation cursor")
         result = await guard_judges_service.evaluations(
             period=period,
             guard_type=guard_type,

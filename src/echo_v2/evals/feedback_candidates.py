@@ -765,6 +765,23 @@ def validate_explicit_ground_truth(
     Returns a human-readable error for the API surface (422), or ``None``
     when the payload is a valid authoritative correction.
     """
+    if guard_type == "cognitive":
+        # Situation-level ground truth: the three-valued Cognitive
+        # Analyzer policy outcome. Cognitive reviews never enter the
+        # binary regression-candidate derivation (isolated population),
+        # so this validates the review-event payload only.
+        decision = ground_truth.get("decision")
+        if decision not in ("alert", "no_alert", "review"):
+            return (
+                "cognitive ground truth requires an explicit "
+                "alert/no_alert/review situation decision"
+            )
+        if (
+            ground_truth.get("category") is not None
+            or ground_truth.get("child_role") is not None
+        ):
+            return "cognitive ground truth carries no category or child role"
+        return None
     resolved = _explicit_ground_truth(guard_type, ground_truth)
     if isinstance(resolved, InvestigationRejection):
         return resolved.reason

@@ -97,7 +97,7 @@ function renderJudgeAgreement(data){
   }).join('')}</div>`;
 }
 async function loadJudgeEvaluations(filters,append=false){
-  if(!append){judgeAgreementState.evaluationFilters=filters;judgeAgreementState.evaluationCursor=null;$('judge-investigation').hidden=true;$('judge-investigation-body').innerHTML=''}
+  if(!append){judgeAgreementState.evaluationFilters=filters;judgeAgreementState.evaluationCursor=null;judgeAgreementState.listMode='binary';$('judge-investigation').hidden=true;$('judge-investigation-body').innerHTML=''}
   const active=judgeAgreementState.evaluationFilters||{},q=new URLSearchParams({period:$('judge-period').value,limit:50});
   for(const [key,value] of Object.entries(active))if(value!==undefined&&value!==null&&value!=='')q.set(key,value);
   if(append&&judgeAgreementState.evaluationCursor){q.set('before_created_at',judgeAgreementState.evaluationCursor.created_at);q.set('before_id',judgeAgreementState.evaluationCursor.id)}
@@ -126,6 +126,7 @@ async function openJudgeInvestigation(evaluationId){
   renderJudgeInvestigation(await response.json());panel.scrollIntoView({behavior:'smooth',block:'start'});
 }
 function renderJudgeInvestigation(d){
+  if(d.guard_type==='cognitive'&&typeof renderCognitiveJudgeInvestigation==='function'){renderCognitiveJudgeInvestigation(d);return}
   const analyzer=d.analyzer_output||{},judge=d.judge_result||{},correction=judge.expected_correction||{};
   let input={};try{input=JSON.parse(d.serialized_input)}catch{}
   const actual=d.guard_type==='exposure'?analyzer.significant_exposure:analyzer.parent_should_know;
@@ -157,8 +158,10 @@ function judgeGroundTruthText(gt){
   return parts.join(' · ')
 }
 function judgeGroundTruthValue(){
-  const decision=$('judge-gt-decision')?$('judge-gt-decision').value:'';
+  const select=$('judge-gt-decision');
+  const decision=select?select.value:'';
   if(decision==='')return null;
+  if(select&&select.dataset.decisionKind==='cognitive')return {decision};
   const gt={decision:decision==='true'};
   const category=$('judge-gt-category');
   if(category&&category.value)gt.category=category.value;
@@ -222,7 +225,11 @@ function handleAgreementClick(e){
   const judgeFilter=e.target.closest('[data-judge-filter]');
   if(judgeFilter){loadJudgeEvaluations(JSON.parse(decodeURIComponent(judgeFilter.dataset.judgeFilter)));return true}
   const moreEvaluations=e.target.closest('#judge-evaluation-more');
-  if(moreEvaluations){loadJudgeEvaluations(judgeAgreementState.evaluationFilters||{},true);return true}
+  if(moreEvaluations){
+    if(judgeAgreementState.listMode==='cognitive')loadCognitiveJudgeEvaluations(judgeAgreementState.evaluationFilters||{},true);
+    else loadJudgeEvaluations(judgeAgreementState.evaluationFilters||{},true);
+    return true
+  }
   const closeEvaluations=e.target.closest('#judge-evaluation-close');
   if(closeEvaluations){$('judge-evaluation-browser').hidden=true;return true}
   const closeInvestigation=e.target.closest('[data-close-judge-investigation]');
@@ -342,8 +349,133 @@ function handleGuardReviewClick(e){
 }
 """
 
+# Cognitive (situation-level) analyzer–judge agreement — shared single
+# implementation, embedded together with GUARD_AGREEMENT_JS by every page
+# that shows the Cognitive Judge matrix (the Guard Overview in cognitive
+# modes). Reuses the same drill-down browser (judge-evaluation-*), the
+# same investigation panel (judge-investigation) and the same human-review
+# flow; the embedding page routes clicks through
+# handleCognitiveAgreementClick(e) after handleAgreementClick(e) and calls
+# loadCognitiveJudgeAgreement() on refresh. The backend endpoints are the
+# existing /api/debug/guard/admin/judge-evaluations ones (guard_type
+# 'cognitive') plus /api/debug/guard/admin/cognitive-judge-agreement.
+GUARD_COGNITIVE_AGREEMENT_JS = """
+// Cognitive Analyzer–Judge agreement (situation level) + drill-downs.
+// One shared implementation (see guard_agreement_components.py). The
+// matrix compares the analyzer's per-situation policy decision with the
+// judge's independent final judgment over alert / no_alert / review.
+const COGNITIVE_DECISIONS=['alert','no_alert','review'];
+const COGNITIVE_STAGE_LABELS={identity:'Identity',reality:'Reality',mode:'Communication Mode',harm_identification:'Harm Identification',severity:'Severity',likelihood:'Likelihood'};
+async function loadCognitiveJudgeAgreement(){
+  const container=$('cognitive-judge-agreement');
+  if(!container)return;
+  const response=await fetch('/api/debug/guard/admin/cognitive-judge-agreement?period='+$('judge-period').value);
+  if(!response.ok){container.innerHTML=unavailable('Cognitive Analyzer–Judge Agreement');return}
+  const data=await response.json();
+  if(data.period!==undefined&&String(data.period)!==$('judge-period').value)return;
+  renderCognitiveJudgeAgreement(data);
+}
+function renderCognitiveJudgeAgreement(data){
+  const container=$('cognitive-judge-agreement');
+  if(!container)return;
+  const matrix=data.matrices?.cognitive||{total:0,population:0,cells:[],excluded:[],stage_agreement:{}};
+  const counts=new Map((matrix.cells||[]).map(cell=>[cell.analyzer_decision+'|'+cell.judge_decision,cell]));
+  const body=COGNITIVE_DECISIONS.map(analyzer=>`<tr><th scope="row">${esc(analyzer)}</th>${COGNITIVE_DECISIONS.map(judge=>{
+    const cell=counts.get(analyzer+'|'+judge)||{count:0,percent:null};
+    const percent=cell.percent===null||cell.percent===undefined?'—':Number(cell.percent).toFixed(1)+'%';
+    const agreement=analyzer===judge;
+    return `<td><button type="button" class="agreement-cell ${agreement?'agreement':'disagreement'}" data-cognitive-cell data-analyzer-decision="${esc(analyzer)}" data-judge-decision="${esc(judge)}" aria-label="Cognitive: analyzer ${esc(analyzer)}, judge ${esc(judge)}, ${num(cell.count)} situations, ${percent}"><strong>${num(cell.count)}</strong><span>${percent}</span></button></td>`;
+  }).join('')}</tr>`).join('');
+  const coverage=matrix.population>0?((100*matrix.total)/matrix.population).toFixed(1)+'%':'—';
+  const excluded=(matrix.excluded||[]).map(entry=>`<button type="button" class="judge-category" data-cognitive-exclusion data-exclusion-reason="${esc(entry.reason)}"><b>${num(entry.count)}</b> ${esc(entry.reason)}</button>`).join(' ')||'none';
+  const stages=Object.entries(matrix.stage_agreement||{}).map(([stage,stats])=>{
+    const rate=stats.agreement_rate===null||stats.agreement_rate===undefined?'—':Number(stats.agreement_rate).toFixed(1)+'%';
+    return `<button type="button" class="judge-category" data-cognitive-stage data-stage="${esc(stage)}" title="Open the situations where the judge disagreed on this stage"><b>${esc(COGNITIVE_STAGE_LABELS[stage]||stage)}</b> · ${num(stats.agreements)} agree / <b>${num(stats.disagreements)} disagree</b> (${rate})</button>`;
+  }).join(' ')||'no judged situations yet';
+  container.innerHTML=`<div class="agreement-matrix"><h3>Cognitive · ${num(matrix.total)} paired situation evaluations · population: ${num(matrix.population)} latest judge evaluations · paired coverage: ${coverage}</h3><p class="tiny">Situation-level agreement between the Cognitive Analyzer's final policy decision and the judge's independent final judgment. Agreement is not accuracy — the judge is itself a model under evaluation.</p><p class="tiny">Excluded, never counted as disagreement (select to inspect): ${excluded}</p><table><thead><tr><th scope="col">Analyzer ↓ / Judge →</th>${COGNITIVE_DECISIONS.map(value=>`<th scope="col">${esc(value)}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table><h4>Per-stage agreement</h4><p class="tiny">${stages}</p></div>`;
+}
+async function loadCognitiveJudgeEvaluations(filters,append=false){
+  if(!append){judgeAgreementState.evaluationFilters=filters;judgeAgreementState.evaluationCursor=null;judgeAgreementState.listMode='cognitive';$('judge-investigation').hidden=true;$('judge-investigation-body').innerHTML=''}
+  const active=judgeAgreementState.evaluationFilters||{},q=new URLSearchParams({period:$('judge-period').value,guard_type:'cognitive',limit:50});
+  for(const [key,value] of Object.entries(active))if(value!==undefined&&value!==null&&value!=='')q.set(key,value);
+  if(append&&judgeAgreementState.evaluationCursor){q.set('before_created_at',judgeAgreementState.evaluationCursor.created_at);q.set('before_id',judgeAgreementState.evaluationCursor.id)}
+  $('judge-evaluation-browser').hidden=false;$('judge-investigation').hidden=true;
+  const response=await fetch('/api/debug/guard/admin/judge-evaluations?'+q);
+  if(!response.ok){$('judge-evaluation-list').innerHTML=unavailable('filtered cognitive judge evaluations');$('judge-evaluation-more').hidden=true;return}
+  const data=await response.json();
+  judgeAgreementState.evaluationItems=append?(judgeAgreementState.evaluationItems||[]).concat(data.items||[]):(data.items||[]);
+  judgeAgreementState.evaluationCursor=data.next_cursor;
+  renderCognitiveJudgeEvaluationList(data);
+  $('judge-evaluation-browser').scrollIntoView({behavior:'smooth',block:'nearest'});
+}
+function renderCognitiveJudgeEvaluationList(data){
+  const filters=judgeAgreementState.evaluationFilters||{};
+  const decisionFilter=filters.analyzer_decision!==undefined||filters.judge_decision!==undefined;
+  $('judge-evaluation-title').textContent=`Cognitive situations${decisionFilter?` · Analyzer ${filters.analyzer_decision} / Judge ${filters.judge_decision}`:''}${filters.stage?` · stage disagreement: ${COGNITIVE_STAGE_LABELS[filters.stage]||filters.stage}`:''}${filters.exclusion_reason?` · excluded: ${filters.exclusion_reason}`:''}`;
+  const rows=judgeAgreementState.evaluationItems||[];
+  $('judge-evaluation-list').innerHTML=rows.length?table(['Timestamp','Situation','Assessment','Analyzer decision','Judge judgment','Agreement','Responsible stages','Analyzer / judge model','Status'],rows.map(x=>`<tr class="clickable" data-judge-evaluation-id="${esc(x.evaluation_id)}"><td>${fmt(x.created_at)}</td><td class="mono">${esc(x.situation_key||'N/A')}</td><td class="mono">${esc(x.assessment_id)}</td><td>${esc(x.analyzer_decision??'N/A')}</td><td>${esc(x.judge_decision??'N/A')}</td><td>${x.judge_decision===undefined||x.judge_decision===null?'<span class="pill na">N/A</span>':x.judge_decision===x.analyzer_decision?'<span class="pill ok">agree</span>':'<span class="pill warning">disagree</span>'}</td><td>${(x.responsible_stages||[]).map(esc).join(', ')||'—'}</td><td class="mono">${esc(x.analyzer_model||'N/A')} / ${esc(x.judge_model||'N/A')}</td><td>${pill(x.status)}</td></tr>`),{tall:true}):'<p class="empty">No persisted cognitive judge evaluations match these filters.</p>';
+  $('judge-evaluation-more').hidden=!judgeAgreementState.evaluationCursor;
+}
+function renderCognitiveJudgeInvestigation(d){
+  const analyzer=d.analyzer_output||{},judge=d.judge_result||{};
+  let input={};try{input=JSON.parse(d.serialized_input)}catch{}
+  const conversation=input.conversation||{};
+  const messages=[...(conversation.previous_messages||[]),...(conversation.latest_messages||[])];
+  const latestIds=new Set((input.mapped_latest_ids||[]));
+  // Evidence highlighting across all judge feedback + corrections.
+  const feedback=judge.stage_feedback||[];
+  const judgeIds=new Set();
+  for(const item of feedback){
+    for(const id of item.evidence_message_ids||[])judgeIds.add(id);
+    const correction=item.expected_correction;
+    if(correction)for(const missing of correction.missing_harms||[])for(const id of missing.evidence_message_ids||[])judgeIds.add(id);
+  }
+  const analyzerIds=new Set();
+  for(const harm of analyzer.identified_harms||[])for(const id of harm.evidence_message_ids||[])analyzerIds.add(id);
+  for(const assessment of analyzer.harm_assessments||[]){
+    for(const id of assessment.severity_evidence_message_ids||[])analyzerIds.add(id);
+    for(const id of assessment.likelihood_evidence_message_ids||[])analyzerIds.add(id);
+  }
+  const understanding=analyzer.understanding||{};
+  const identity=understanding.identity||{},reality=understanding.reality||{},mode=understanding.mode||{};
+  const stageRow=(stage,item)=>{
+    const agree=item&&item.agreement===true;
+    const correction=item&&item.expected_correction?`<div class="tiny">Expected correction: ${esc(JSON.stringify(item.expected_correction))}</div>`:'';
+    return `<div class="judge-diff ${agree?'':'changed'}"><b>${esc(stage)}${item&&item.harm_id?' · '+esc(item.harm_id):''}</b><div>${agree?'<span class="pill ok">agree</span>':'<span class="pill warning">disagree</span>'}${item&&item.reasoning?`<div class="tiny">${esc(item.reasoning)}</div>`:''}${correction}</div>`;
+  };
+  const feedbackBy=(stage,harmId)=>feedback.find(item=>item.stage===stage&&(harmId===undefined||item.harm_id===harmId));
+  const harmIds=(analyzer.identified_harms||[]).map(harm=>harm.harm_id);
+  const stageBlocks=[['identity'],['reality'],['mode'],['harm_identification']];
+  for(const harmId of harmIds){stageBlocks.push(['severity',harmId]);stageBlocks.push(['likelihood',harmId])}
+  const stageFeedbackHtml=stageBlocks.map(([stage,harmId])=>{
+    const item=feedbackBy(stage,harmId);
+    const label=COGNITIVE_STAGE_LABELS[stage]||stage;
+    return item?stageRow(harmId?stage+' ('+harmId+')':stage,item):`<div class="judge-diff"><b>${esc(label)}</b><div><span class="pill na">missing feedback</span></div></div>`;
+  }).join('');
+  const harms=(analyzer.harm_assessments||[]).map(h=>`<div class="judge-diff"><b>${esc(h.harm_id||'')}</b><div>${esc(h.description||'')}</div><div class="tiny">severity ${esc(h.harm_severity||'?')} · likelihood ${esc(h.harm_likelihood||'?')} · policy ${esc(h.policy_outcome||'?')}</div>${h.severity_reason?`<div class="tiny">Severity reasoning: ${esc(h.severity_reason)}</div>`:''}${h.likelihood_reason?`<div class="tiny">Likelihood reasoning: ${esc(h.likelihood_reason)}</div>`:''}</div>`).join('')||'<p class="empty">The analyzer identified no harms in this situation.</p>';
+  const kind=id=>analyzerIds.has(id)&&judgeIds.has(id)?'both':analyzerIds.has(id)?'analyzer-only':judgeIds.has(id)?'judge-only':'';
+  const context=messages.map(m=>{const evidence=kind(m.id),label=evidence==='both'?'Analyzer + judge evidence':evidence==='analyzer-only'?'Analyzer evidence':evidence==='judge-only'?'Judge evidence — missed by analyzer':latestIds.has(m.id)?'Mapped latest message':'Mapped context';return `<div class="judge-message ${evidence}"><b>${esc(label)} · ${esc(m.id||'No message ID')}</b><div>${esc(m.sender||'Unknown sender')}${m.timestamp?` · ${esc(m.timestamp)}`:''}</div><div>${esc(m.text??JSON.stringify(m))}</div></div>`}).join('')||'<p class="empty">No messages in the persisted situation snapshot.</p>';
+  const humanReviews=d.human_reviews||[];
+  const humanControls=[['analyzer_correct','Analyzer correct'],['judge_correct','Judge correct'],['both_incorrect','Both incorrect'],['insufficient_information','Insufficient information']].map(([value,label])=>`<button type="button" data-human-verdict="${value}" data-evaluation-id="${esc(d.evaluation_id)}">${label}</button>`).join('');
+  const groundTruthEditor=`<details id="judge-ground-truth-editor"><summary>Explicit ground truth — required for “Both incorrect”, optional authoritative correction otherwise</summary><div class="judge-actions"><label>Situation decision<select id="judge-gt-decision" data-decision-kind="cognitive"><option value="">Not supplied</option><option value="alert">alert</option><option value="no_alert">no_alert</option><option value="review">review</option></select></label></div><p class="tiny">The situation-level ground truth (alert / no_alert / review) is recorded on the review event itself. Cognitive reviews stay out of the binary regression-candidate flow.</p></details>`;
+  const json=v=>JSON.stringify(v,null,2);
+  const raw=[['judge-raw-input','Exact situation analyzer input',d.serialized_input],['judge-raw-analyzer-output','Persisted analyzer stage outputs',json(analyzer)],['judge-raw-judge-output','Persisted judge output JSON',json(judge)],['judge-raw-policy','Production cognitive analyzer policy',d.analyzer_policy],['judge-raw-metadata','Model, prompt, context hash and execution metadata',json({analyzer_model:d.analyzer_model,analyzer_prompt_version:d.analyzer_prompt_version,analyzer_version:d.analyzer_version,judge_model:d.judge_model,judge_provider:d.judge_provider,judge_prompt_version:d.judge_prompt_version,configured_judge_model:d.configured_judge_model,configured_judge_provider:d.configured_judge_provider,context_hash:d.context_hash,status:d.status,attempt_count:d.attempt_count,queue_attempt_count:d.queue_attempt_count,created_at:d.created_at,updated_at:d.updated_at,latency_ms:d.latency_ms,prompt_tokens:d.prompt_tokens,completion_tokens:d.completion_tokens,total_tokens:d.total_tokens,estimated_cost_usd:d.estimated_cost_usd,price_version:d.price_version})]];
+  $('judge-investigation-body').innerHTML=`<div class="panel-head"><div><h3>Cognitive situation investigation · ${esc(d.situation_key||'?')} <span class="mono">${esc(d.assessment_id)}</span></h3><p class="muted">The judge's stage feedback is a proposal, not confirmed ground truth. The judge never influenced the authoritative analyzer decision.</p></div><button type="button" data-close-judge-investigation>Close</button></div><h4>Situation and final decisions</h4><div class="judge-compare"><div class="judge-diff"><b>Situation</b><div>${esc(input.situation?.description||'Unavailable')}</div></div><div class="judge-diff ${judge.final_judgment!==analyzer.analyzer_situation_decision?'changed':''}"><b>Analyzer situation decision</b><div>${esc(analyzer.analyzer_situation_decision??'N/A')}</div><div class="tiny">Batch policy decision: ${esc(analyzer.batch_policy_decision||'N/A')}</div></div><div class="judge-diff ${judge.final_judgment!==analyzer.analyzer_situation_decision?'changed':''}"><b>Judge final judgment</b><div>${esc(judge.final_judgment||'N/A')}</div><div class="tiny">${judge.final_agreement?'Final decisions agree.':'Final decisions disagree. Responsible stages: '+esc((judge.responsible_stages||[]).join(', ')||'—')}</div></div></div><h4>Analyzer intermediate decisions</h4><div class="judge-compare"><div class="judge-diff"><b>Identity (conversation / event roles)</b><div>${esc(JSON.stringify(identity.conversation_role||[]))} / ${esc(JSON.stringify(identity.event_role||[]))}</div>${identity.conversation_reason?`<div class="tiny">${esc(identity.conversation_reason)}</div>`:''}${identity.event_reason?`<div class="tiny">${esc(identity.event_reason)}</div>`:''}</div><div class="judge-diff"><b>Reality</b><div>${esc(JSON.stringify(reality.reality_status||[]))}</div>${reality.reason?`<div class="tiny">${esc(reality.reason)}</div>`:''}</div><div class="judge-diff"><b>Communication mode</b><div>${esc(JSON.stringify(mode.communication_mode||[]))}</div>${mode.reason?`<div class="tiny">${esc(mode.reason)}</div>`:''}</div></div><h4>Identified harms and per-harm assessments</h4><div class="judge-compare">${harms}</div><h4>Judge feedback per stage</h4><div class="judge-compare">${stageFeedbackHtml}</div><div class="judge-diff"><b>Judge final explanation</b><div>${esc(judge.explanation||'Unavailable')}</div></div><h4>Situation conversation</h4><p class="tiny">Rendered only from the stored serialized situation input — the isolated conversation the analyzer stages received. Evidence markers: blue = analyzer, amber = judge evidence missed by analyzer, purple = both.</p>${context}<h4>Human validation</h4><div class="judge-actions">${humanControls}</div>${groundTruthEditor}<div id="judge-human-review-status"></div>${humanReviews.length?table(['Recorded at','Reviewer ID','Human verdict','Ground truth'],humanReviews.map(r=>`<tr><td>${fmt(r.created_at)}</td><td class="mono">${esc(r.reviewer_user_id)}</td><td>${esc(r.human_verdict)}</td><td>${esc(judgeGroundTruthText(r.ground_truth))}</td></tr>`)):'<p class="tiny">No human validation recorded.</p>'}<h4>Raw inspection</h4>${raw.map(([id,title,content])=>`<details><summary>${esc(title)} <button class="judge-copy" type="button" data-copy-target="${id}">Copy</button></summary><pre class="judge-raw" id="${id}">${esc(content||'Unavailable')}</pre></details>`).join('')}<p>${d.langsmith_url?`<a href="${esc(d.langsmith_url)}" target="_blank" rel="noopener noreferrer">Open LangSmith trace</a>`:'LangSmith trace unavailable; local snapshot is complete.'}</p>`;
+}
+function handleCognitiveAgreementClick(e){
+  const cell=e.target.closest('[data-cognitive-cell]');
+  if(cell){loadCognitiveJudgeEvaluations({analyzer_decision:cell.dataset.analyzerDecision,judge_decision:cell.dataset.judgeDecision});return true}
+  const stageDrill=e.target.closest('[data-cognitive-stage]');
+  if(stageDrill){loadCognitiveJudgeEvaluations({stage:stageDrill.dataset.stage});return true}
+  const exclusionDrill=e.target.closest('[data-cognitive-exclusion]');
+  if(exclusionDrill){loadCognitiveJudgeEvaluations({exclusion_reason:exclusionDrill.dataset.exclusionReason});return true}
+  return false
+}
+"""
+
 __all__ = [
     "GUARD_AGREEMENT_CSS",
     "GUARD_AGREEMENT_JS",
+    "GUARD_COGNITIVE_AGREEMENT_JS",
     "GUARD_REVIEW_PANEL_JS",
 ]

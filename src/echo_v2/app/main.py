@@ -924,10 +924,16 @@ def create_app() -> FastAPI:
     security_judge_enabled = _guard_judge_flag("GUARD_SECURITY_JUDGE_ENABLED")
     exposure_judge_enabled = _guard_judge_flag("GUARD_EXPOSURE_JUDGE_ENABLED")
     newsletter_judge_enabled = _guard_judge_flag("GUARD_NEWSLETTER_JUDGE_ENABLED")
+    # The situation-level Cognitive Judge — default off; zero behavior
+    # change when disabled (no trace collection, no judge jobs). Only
+    # meaningful in authoritative cognitive mode: shadow mode keeps the
+    # Universal judges and never enrolls cognitive situations.
+    cognitive_judge_enabled = _guard_judge_flag("GUARD_COGNITIVE_JUDGE_ENABLED")
     guard_prompt_caching = _guard_judge_flag("GUARD_PROMPT_CACHING_ENABLED")
     security_judge: Any | None = None
     exposure_judge: Any | None = None
     newsletter_judge: Any | None = None
+    cognitive_judge: Any | None = None
     google_judge_client: Any | None = None
     judge_provider = os.environ.get("GUARD_JUDGE_PROVIDER", "openai").lower()
     security_judge_model = (
@@ -944,6 +950,16 @@ def create_app() -> FastAPI:
     )
     newsletter_reasoning_effort = os.environ.get(
         "GUARD_NEWSLETTER_JUDGE_REASONING_EFFORT", "medium"
+    )
+    cognitive_judge_model = (
+        os.environ.get("GUARD_COGNITIVE_JUDGE_MODEL", "gpt-6-luna").strip()
+        or "gpt-6-luna"
+    )
+    cognitive_judge_reasoning_effort = os.environ.get(
+        "GUARD_COGNITIVE_JUDGE_REASONING_EFFORT", "medium"
+    )
+    cognitive_judge_sample_rate = _guard_judge_rate(
+        "GUARD_COGNITIVE_JUDGE_SAMPLE_RATE", 1.0
     )
     security_reasoning_effort = os.environ.get(
         "GUARD_SECURITY_JUDGE_REASONING_EFFORT", "medium"
@@ -984,7 +1000,12 @@ def create_app() -> FastAPI:
             "Guard judge lease increased to %d seconds to cover timeout/retries",
             judge_lease_seconds,
         )
-    if security_judge_enabled or exposure_judge_enabled or newsletter_judge_enabled:
+    if (
+        security_judge_enabled
+        or exposure_judge_enabled
+        or newsletter_judge_enabled
+        or cognitive_judge_enabled
+    ):
         from echo_v2.services.guard_judge import GuardJudge
 
         judge_client: Any | None = (
@@ -1047,6 +1068,27 @@ def create_app() -> FastAPI:
                 exposure_judge = _make_guard_judge(guard_type="exposure")
             if newsletter_judge_enabled:
                 newsletter_judge = _make_guard_judge(guard_type="newsletter")
+            # The Cognitive Judge shares the judge client/provider/config
+            # surface (its own prompt and per-situation contract); only
+            # constructed in authoritative cognitive mode — shadow mode
+            # keeps the Universal judges unchanged.
+            if cognitive_judge_enabled and guard_cognitive_mode:
+                from echo_v2.services.guard_cognitive_judge import CognitiveJudge
+
+                try:
+                    cognitive_judge = CognitiveJudge(
+                        client=judge_client,
+                        provider=judge_provider,
+                        model=cognitive_judge_model,
+                        reasoning_effort=cognitive_judge_reasoning_effort,
+                        recorder=ai_usage_recorder,
+                        max_retries=judge_retries,
+                        timeout_seconds=judge_timeout,
+                        prompt_caching=guard_prompt_caching,
+                    )
+                except ValueError:
+                    _logger.exception("invalid cognitive Guard judge configuration")
+                    cognitive_judge = None
 
     security_model = os.environ.get("GUARD_SIMPLE_LLM_MODEL", guard_model)
     exposure_model = os.environ.get("GUARD_EXPOSURE_LLM_MODEL", guard_model)
@@ -1119,6 +1161,13 @@ def create_app() -> FastAPI:
                 recorder=ai_usage_recorder,
                 execution_mode=(
                     "shadow" if guard_cognitive_shadow_mode else "production"
+                ),
+                # Judge trace (sensitive situation content) is requested
+                # only when the Cognitive Judge is active in authoritative
+                # cognitive mode — it flows exclusively into judge job
+                # snapshots, never diagnostics or telemetry.
+                collect_judge_trace=(
+                    cognitive_judge is not None and guard_cognitive_mode
                 ),
             )
             if guard_cognitive_mode:
@@ -1202,9 +1251,11 @@ def create_app() -> FastAPI:
         security_judge=security_judge,
         exposure_judge=exposure_judge,
         newsletter_judge=newsletter_judge,
+        cognitive_judge=cognitive_judge,
         security_judge_sample_rate=security_judge_sample_rate,
         exposure_judge_sample_rate=exposure_judge_sample_rate,
         newsletter_judge_sample_rate=newsletter_judge_sample_rate,
+        cognitive_judge_sample_rate=cognitive_judge_sample_rate,
         newsletter_processor=newsletter_processor,
         universal_processor=universal_processor,
         random_audit_sample_rate=_guard_judge_rate(
@@ -1957,6 +2008,16 @@ def create_app() -> FastAPI:
             provider=judge_provider,
             model=newsletter_judge_model,
             reasoning_effort=newsletter_reasoning_effort,
+            timeout_seconds=judge_timeout,
+            max_retries=judge_retries,
+            snapshot_retention_days=judge_retention_days,
+        ),
+        cognitive=GuardJudgeRuntimeConfig(
+            enabled=cognitive_judge is not None,
+            sampling_rate=cognitive_judge_sample_rate,
+            provider=judge_provider,
+            model=cognitive_judge_model,
+            reasoning_effort=cognitive_judge_reasoning_effort,
             timeout_seconds=judge_timeout,
             max_retries=judge_retries,
             snapshot_retention_days=judge_retention_days,

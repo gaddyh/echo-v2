@@ -36,6 +36,20 @@ GUARD_JUDGE_EXCLUSION_REASONS = (
     "judge_incorrect_no_correction",
 )
 _EXCLUSION_REASONS = GUARD_JUDGE_EXCLUSION_REASONS
+# The Cognitive Judge's situation-level population is isolated from the
+# binary matrices: three decision outcomes (alert / no_alert / review —
+# review is a first-class analyzer outcome, never an excluded null), and
+# only technical/operational exclusions. Semantic-uncertainty situations
+# (analyzer decision 'review') are judged and counted.
+_COGNITIVE_MATRIX_DECISIONS = ("alert", "no_alert", "review")
+GUARD_COGNITIVE_JUDGE_EXCLUSION_REASONS = (
+    "execution_failure",
+    "judgment_skipped",
+    "judgment_pending",
+    "judgment_not_completed",
+    "missing_assessment",
+    "judge_incomplete_result",
+)
 _POPULATION_BASIS = "latest_judge_evaluation_per_assessment"
 # The candidate/classification/exclusion pipeline below is shared by the
 # agreement-matrix population (latest judgment per assessment — the
@@ -216,6 +230,50 @@ def all_judged_evaluations_cte(analyzer_mode: str | None = None) -> str:
     )
 
 
+def cognitive_evaluations_cte() -> str:
+    """The situation-level Cognitive Judge population.
+
+    One row per (assessment, situation) — the latest judgment per
+    situation (an assessment batch can judge several situations, and the
+    same assessment can be re-judged under a newer judge prompt; the
+    latest row per situation key wins). The analyzer decision is the
+    situation-level policy outcome recorded on the job's analyzer
+    output; the judge decision is the persisted final judgment.
+    Exclusions are technical/operational only — pending, failed,
+    skipped, not-completed and missing-assessment situations are
+    reported separately and never enter the semantic agreement counts.
+    """
+    return """
+WITH latest AS (
+    SELECT DISTINCT ON (j.assessment_id, j.situation_key)
+        j.id, j.assessment_id, j.situation_key, j.created_at, j.updated_at,
+        j.status, j.analyzer_model, j.analyzer_prompt_version,
+        j.analyzer_version, j.judge_model, j.judge_prompt_version,
+        j.judge_result, j.analyzer_output,
+        (a.id IS NOT NULL) AS has_assessment,
+        j.analyzer_output->>'analyzer_situation_decision' AS analyzer_decision,
+        j.judge_result->>'final_judgment' AS judge_decision,
+        CASE
+            WHEN j.judge_result IS NULL AND j.status = 'failed'
+                THEN 'execution_failure'
+            WHEN j.status = 'skipped' THEN 'judgment_skipped'
+            WHEN j.judge_result IS NULL THEN 'judgment_pending'
+            WHEN j.status <> 'completed' THEN 'judgment_not_completed'
+            WHEN NOT (a.id IS NOT NULL) THEN 'missing_assessment'
+            WHEN j.judge_result->>'final_judgment' IS NULL
+                THEN 'judge_incomplete_result'
+            ELSE NULL
+        END AS exclusion_reason
+    FROM guard_judge_evaluations AS j
+    LEFT JOIN guard_simple_assessments AS a ON j.assessment_id = a.id
+    WHERE j.guard_type = 'cognitive'
+      AND j.created_at >= :cognitive_since
+    ORDER BY j.assessment_id, j.situation_key, j.created_at DESC,
+             j.updated_at DESC, j.id DESC
+)
+"""
+
+
 @dataclass(frozen=True)
 class GuardJudgeRuntimeConfig:
     enabled: bool
@@ -243,6 +301,7 @@ class GuardJudgesService:
         langsmith_workspace_id: str = "",
         langsmith_project_id: str = "",
         newsletter: GuardJudgeRuntimeConfig | None = None,
+        cognitive: GuardJudgeRuntimeConfig | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._config: dict[str, GuardJudgeRuntimeConfig] = {
@@ -257,6 +316,20 @@ class GuardJudgesService:
             # not configured — a disabled config with the exposure
             # retention window.
             self._config["newsletter"] = GuardJudgeRuntimeConfig(
+                enabled=False,
+                sampling_rate=0.0,
+                provider="openai",
+                model="",
+                reasoning_effort="medium",
+                timeout_seconds=60.0,
+                max_retries=1,
+                snapshot_retention_days=exposure.snapshot_retention_days,
+            )
+        if cognitive is not None:
+            self._config["cognitive"] = cognitive
+        else:
+            # Same safe default for the situation-level Cognitive Judge.
+            self._config["cognitive"] = GuardJudgeRuntimeConfig(
                 enabled=False,
                 sampling_rate=0.0,
                 provider="openai",
@@ -651,6 +724,217 @@ class GuardJudgesService:
             }
         return {"period": period, "matrices": matrices}
 
+    async def cognitive_agreement_matrix(
+        self,
+        *,
+        period: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """The situation-level Cognitive Analyzer–Judge agreement matrix.
+
+        Compares the analyzer's final situation decision with the
+        judge's independent final judgment over three outcomes
+        (alert / no_alert / review). Technical failures and pending
+        evaluations are excluded from the semantic agreement counts and
+        reported separately; every matrix cell and every per-stage
+        disagreement count is drillable through
+        :meth:`cognitive_evaluations`. Agreement is NOT accuracy — the
+        judge is itself a model under evaluation.
+        """
+        now = now or datetime.now(timezone.utc)
+        since = self._since(period, now)
+        cognitive_since = max(
+            since,
+            now - timedelta(days=self._config["cognitive"].snapshot_retention_days),
+        )
+        async with self._session_factory() as session:
+            rows = await self._rows(
+                session,
+                cognitive_evaluations_cte()
+                + """
+                SELECT latest.analyzer_decision, latest.judge_decision,
+                       latest.exclusion_reason,
+                       count(*) AS count
+                FROM latest
+                GROUP BY latest.analyzer_decision, latest.judge_decision,
+                         latest.exclusion_reason
+                """,
+                {"cognitive_since": cognitive_since},
+            )
+            stage_rows = await self._rows(
+                session,
+                cognitive_evaluations_cte()
+                + """
+                SELECT stage_feedback.stage AS stage,
+                       count(DISTINCT stage_feedback.evaluation_id) AS evaluations,
+                       count(DISTINCT stage_feedback.evaluation_id)
+                           FILTER (WHERE stage_feedback.disagreed) AS disagreements
+                FROM (
+                    SELECT latest.id AS evaluation_id,
+                           f.feedback->>'stage' AS stage,
+                           NOT COALESCE(
+                               (f.feedback->>'agreement')::boolean, true
+                           ) AS disagreed
+                    FROM latest
+                    CROSS JOIN LATERAL jsonb_array_elements(
+                        COALESCE(
+                            latest.judge_result->'stage_feedback', '[]'::jsonb
+                        )
+                    ) AS f(feedback)
+                    WHERE latest.exclusion_reason IS NULL
+                ) AS stage_feedback
+                GROUP BY stage_feedback.stage
+                ORDER BY stage_feedback.stage
+                """,
+                {"cognitive_since": cognitive_since},
+            )
+
+        counts: dict[tuple[str | None, str | None], int] = {}
+        for row in rows:
+            if row["exclusion_reason"] is None:
+                counts[(row["analyzer_decision"], row["judge_decision"])] = int(
+                    row["count"]
+                )
+        total = sum(counts.values())
+        excluded: dict[str, int] = {}
+        for row in rows:
+            reason = row["exclusion_reason"]
+            if reason is not None:
+                excluded[reason] = excluded.get(reason, 0) + int(row["count"])
+        population = sum(int(row["count"]) for row in rows)
+        stage_stats: dict[str, dict[str, Any]] = {}
+        for row in stage_rows:
+            evaluations = int(row["evaluations"] or 0)
+            disagreements = int(row["disagreements"] or 0)
+            stage_stats[row["stage"]] = {
+                "evaluations": evaluations,
+                "disagreements": disagreements,
+                "agreements": evaluations - disagreements,
+                "agreement_rate": self._percent(
+                    evaluations - disagreements, evaluations
+                ),
+            }
+        return {
+            "period": period,
+            "matrices": {
+                "cognitive": {
+                    "population": population,
+                    "population_basis": (
+                        "latest_judge_evaluation_per_assessment_and_situation"
+                    ),
+                    "total": total,
+                    "cells": [
+                        {
+                            "analyzer_decision": analyzer,
+                            "judge_decision": judge,
+                            "count": counts.get((analyzer, judge), 0),
+                            "percent": self._percent(
+                                counts.get((analyzer, judge), 0), total
+                            ),
+                        }
+                        for analyzer in _COGNITIVE_MATRIX_DECISIONS
+                        for judge in _COGNITIVE_MATRIX_DECISIONS
+                    ],
+                    "excluded": [
+                        {"reason": reason, "count": excluded[reason]}
+                        for reason in GUARD_COGNITIVE_JUDGE_EXCLUSION_REASONS
+                        if reason in excluded
+                    ],
+                    "stage_agreement": stage_stats,
+                }
+            },
+        }
+
+    async def cognitive_evaluations(
+        self,
+        *,
+        period: str,
+        analyzer_decision: str | None = None,
+        judge_decision: str | None = None,
+        stage: str | None = None,
+        exclusion_reason: str | None = None,
+        limit: int = 50,
+        before_created_at: datetime | None = None,
+        before_id: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """The situation-level drill-down browser population.
+
+        Filters mirror the matrix axes (three-valued analyzer and judge
+        decisions), the per-stage disagreement drill (evaluations where
+        the judge disagreed on that stage) and the exclusion buckets.
+        """
+        now = now or datetime.now(timezone.utc)
+        since = self._since(period, now)
+        cognitive_since = max(
+            since,
+            now - timedelta(days=self._config["cognitive"].snapshot_retention_days),
+        )
+        limit = min(max(limit, 1), 100)
+        async with self._session_factory() as session:
+            rows = await self._rows(
+                session,
+                cognitive_evaluations_cte()
+                + """
+                SELECT l.id::text AS evaluation_id,
+                       l.assessment_id::text AS assessment_id,
+                       l.situation_key, l.guard_type, l.created_at, l.status,
+                       l.analyzer_model, l.analyzer_prompt_version,
+                       l.analyzer_version, l.judge_model,
+                       l.judge_result->>'final_judgment' AS final_judgment,
+                       l.analyzer_decision, l.judge_decision,
+                       l.exclusion_reason
+                FROM latest AS l
+                WHERE (CAST(:analyzer_decision AS text) IS NULL OR
+                       l.analyzer_decision = :analyzer_decision)
+                  AND (CAST(:judge_decision AS text) IS NULL OR
+                       l.judge_decision = :judge_decision)
+                  AND (CAST(:exclusion_reason AS text) IS NULL OR
+                       l.exclusion_reason = :exclusion_reason)
+                  AND (
+                       CAST(:stage AS text) IS NULL
+                       OR EXISTS (
+                           SELECT 1 FROM jsonb_array_elements(
+                               COALESCE(
+                                   l.judge_result->'stage_feedback',
+                                   '[]'::jsonb
+                               )
+                           ) AS f(feedback)
+                           WHERE f.feedback->>'stage' = :stage
+                             AND NOT COALESCE(
+                                 (f.feedback->>'agreement')::boolean, true
+                             )
+                       )
+                  )
+                  AND (CAST(:before_created_at AS timestamptz) IS NULL OR
+                       (l.created_at, l.id) <
+                       (:before_created_at, CAST(:before_id AS uuid)))
+                ORDER BY l.created_at DESC, l.id DESC
+                LIMIT :limit
+                """,
+                {
+                    "cognitive_since": cognitive_since,
+                    "analyzer_decision": analyzer_decision,
+                    "judge_decision": judge_decision,
+                    "stage": stage,
+                    "exclusion_reason": exclusion_reason,
+                    "before_created_at": before_created_at,
+                    "before_id": before_id,
+                    "limit": limit + 1,
+                },
+            )
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        for row in rows:
+            row["created_at"] = row["created_at"].isoformat()
+        next_cursor = None
+        if has_more and rows:
+            next_cursor = {
+                "created_at": rows[-1]["created_at"],
+                "id": rows[-1]["evaluation_id"],
+            }
+        return {"period": period, "items": rows, "next_cursor": next_cursor}
+
     async def evaluations(
         self,
         *,
@@ -816,6 +1100,7 @@ class GuardJudgesService:
                 "evaluation_id": str(row.id),
                 "assessment_id": str(row.assessment_id),
                 "guard_type": row.guard_type,
+                "situation_key": row.situation_key,
                 "serialized_input": row.serialized_input,
                 "analyzer_output": row.analyzer_output,
                 "analyzer_policy": row.analyzer_policy,

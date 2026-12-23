@@ -36,6 +36,10 @@ from echo_v2.persistence.guard_simple_repositories import (
     GuardSimpleAssessmentCommitRepository,
 )
 from echo_v2.persistence.pipeline_events import PipelineEventRepository
+from echo_v2.services.guard_cognitive_judge import (
+    CognitiveJudge,
+    CognitiveJudgeEvaluation,
+)
 from echo_v2.services.guard_conversation_payload import serialize_production_input
 from echo_v2.services.guard_judge import GuardJudge
 from echo_v2.services.guard_newsletter_processor import (
@@ -163,9 +167,11 @@ class GuardSimpleAnalysisWorker:
         security_judge: GuardJudge | None = None,
         exposure_judge: GuardJudge | None = None,
         newsletter_judge: GuardJudge | None = None,
+        cognitive_judge: CognitiveJudge | None = None,
         security_judge_sample_rate: float = 1.0,
         exposure_judge_sample_rate: float = 1.0,
         newsletter_judge_sample_rate: float = 1.0,
+        cognitive_judge_sample_rate: float = 1.0,
         random_audit_sample_rate: float = 0.05,
         potential_missed_queue_id: str = "",
         disagreement_queue_id: str = "",
@@ -207,6 +213,7 @@ class GuardSimpleAnalysisWorker:
             security_judge_sample_rate,
             exposure_judge_sample_rate,
             newsletter_judge_sample_rate,
+            cognitive_judge_sample_rate,
             random_audit_sample_rate,
         ):
             if not 0.0 <= rate <= 1.0:
@@ -214,9 +221,13 @@ class GuardSimpleAnalysisWorker:
         self._security_judge = security_judge
         self._exposure_judge = exposure_judge
         self._newsletter_judge = newsletter_judge
+        # The situation-level Cognitive Judge (guard_type='cognitive'):
+        # None keeps cognitive batches unjudged exactly as before.
+        self._cognitive_judge = cognitive_judge
         self._security_judge_sample_rate = security_judge_sample_rate
         self._exposure_judge_sample_rate = exposure_judge_sample_rate
         self._newsletter_judge_sample_rate = newsletter_judge_sample_rate
+        self._cognitive_judge_sample_rate = cognitive_judge_sample_rate
         self._random_audit_sample_rate = random_audit_sample_rate
         self._potential_missed_queue_id = potential_missed_queue_id
         self._disagreement_queue_id = disagreement_queue_id
@@ -663,16 +674,23 @@ class GuardSimpleAnalysisWorker:
         universal_input = prepared.universal_input
         diagnostics = assessment.diagnostics or {}
         cognitive_mode = diagnostics.get("analysis_mode") == "cognitive"
-        # Cognitive batches stay unjudged: the Security/Exposure judges are
-        # contracted to the Universal/legacy analyzer policies, and their
-        # verdicts on cognitive decisions must never be presented as
-        # cognitive accuracy (judge redesign is deliberately out of scope).
-        # The existing sampling/review infrastructure is unchanged for
-        # universal populations.
+        # Cognitive batches stay unenrolled for the Security/Exposure
+        # judges: those judges are contracted to the Universal/legacy
+        # analyzer policies, and their verdicts on cognitive decisions
+        # must never be presented as cognitive accuracy. The
+        # situation-level Cognitive Judge (guard_type='cognitive')
+        # reviews the cognitive reasoning itself, one job per completed
+        # situation — never blocking or influencing the authoritative
+        # decision. The existing sampling/review infrastructure is
+        # unchanged for universal populations.
         if cognitive_mode:
             security_judge_job = None
             exposure_judge_job = None
+            cognitive_judge_jobs = self._make_cognitive_judge_jobs(
+                prepared=prepared, chat=chat
+            )
         else:
+            cognitive_judge_jobs = None
             # Judge snapshots must carry the exact analyzer policy the batch
             # ran under — group batches run the exposure-threshold variant.
             analyzer_policy = (
@@ -745,6 +763,7 @@ class GuardSimpleAnalysisWorker:
             exposure_assessment=exposure,
             exposure_judge_job=exposure_judge_job,
             parent_should_know=assessment.parent_should_know,
+            cognitive_judge_jobs=cognitive_judge_jobs,
         )
         status = outcome.status
         assessment_id = outcome.security_assessment_id
@@ -1077,6 +1096,87 @@ class GuardSimpleAnalysisWorker:
             )
             return None
 
+    def _make_cognitive_judge_jobs(
+        self,
+        *,
+        prepared: GuardUniversalPreparedAnalysis,
+        chat: GuardChatState,
+    ) -> list[GuardJudgeJobPayload] | None:
+        """One Cognitive Judge job per completed situation in the batch.
+
+        Judge every situation — including situations with no identified
+        harms — under the configurable sample rate (100% coverage by
+        default). The jobs carry the situation's isolated analyzer input
+        and complete stage outputs, and enroll atomically with the
+        mapped assessments through ``commit_batch_outcome``. A job-build
+        failure never touches the assessment: the situations stay
+        unjudged (reported as missing coverage), never fabricated.
+        """
+        judge = self._cognitive_judge
+        if (
+            judge is None
+            or self._judge_evaluations is None
+            or not prepared.judge_situations
+        ):
+            return None
+        try:
+            from echo_v2.services.guard_cognitive_analyzer import (
+                cognitive_judge_policy,
+            )
+
+            policy = cognitive_judge_policy()
+        except Exception:
+            _logger.exception(
+                "failed to build the cognitive judge policy; cognitive "
+                "situations stay unjudged"
+            )
+            return None
+        assessment = prepared.security_assessment
+        jobs: list[GuardJudgeJobPayload] = []
+        for situation in prepared.judge_situations:
+            situation_key = situation.get("situation_key")
+            serialized_input = situation.get("serialized_input")
+            analyzer_output = situation.get("analyzer_output")
+            if (
+                not isinstance(situation_key, str)
+                or not situation_key
+                or not isinstance(serialized_input, str)
+                or not isinstance(analyzer_output, dict)
+            ):
+                continue
+            if not _sampled(
+                f"{chat.child_user_id}:{chat.activity_version}:{situation_key}",
+                "cognitive",
+                self._cognitive_judge_sample_rate,
+            ):
+                continue
+            try:
+                jobs.append(
+                    GuardJudgeJobPayload(
+                        guard_type="cognitive",
+                        situation_key=situation_key,
+                        serialized_input=serialized_input,
+                        analyzer_output=analyzer_output,
+                        analyzer_model=assessment.model,
+                        analyzer_prompt_version=assessment.prompt_version,
+                        analyzer_version=assessment.analyzer_version,
+                        analyzer_policy=policy,
+                        context_hash=hashlib.sha256(
+                            serialized_input.encode("utf-8")
+                        ).hexdigest(),
+                        judge_prompt_version=judge.prompt_version,
+                        judge_model=judge.model,
+                        judge_provider=judge.provider,
+                    )
+                )
+            except Exception:
+                _logger.exception(
+                    "failed to prepare Cognitive judge job situation=%s; "
+                    "preserving assessment",
+                    situation_key,
+                )
+        return jobs or None
+
     async def _dispatch_judge_jobs(self) -> bool:
         if (
             self._judge_evaluations is None
@@ -1084,6 +1184,7 @@ class GuardSimpleAnalysisWorker:
                 self._security_judge is None
                 and self._exposure_judge is None
                 and self._newsletter_judge is None
+                and self._cognitive_judge is None
             )
             or self._judge_tasks
         ):
@@ -1112,6 +1213,9 @@ class GuardSimpleAnalysisWorker:
         assert self._judge_evaluations is not None
         if job.judge_result is not None:
             await self._route_saved_judgment(job)
+            return
+        if job.guard_type == "cognitive":
+            await self._evaluate_cognitive_judge_job(job)
             return
 
         judge = (
@@ -1243,6 +1347,224 @@ class GuardSimpleAnalysisWorker:
             job,
             status="completed" if queue_id is None else "judged",
             result=result,
+        )
+
+    async def _evaluate_cognitive_judge_job(self, job: GuardJudgeOutboxJob) -> None:
+        """Evaluate one situation-level Cognitive Judge outbox job.
+
+        Same outbox semantics as the binary judges — lease, budget
+        reservation, bounded retry, result persistence and annotation-
+        queue routing — with the situation-level judge contract. The
+        verdict is non-blocking telemetry and never influences the
+        authoritative analyzer decision.
+        """
+        assert self._judge_evaluations is not None
+        judge = self._cognitive_judge
+        if (
+            judge is None
+            or judge.model != job.configured_judge_model
+            or judge.provider != job.configured_judge_provider
+            or judge.prompt_version != job.judge_prompt_version
+        ):
+            await self._judge_evaluations.skip(
+                job, reason="configured judge changed or disabled"
+            )
+            await self._record_cognitive_judge_event(job, status="skipped")
+            return
+
+        async with self._judge_call_semaphore:
+            try:
+                estimated_call_cost = judge.estimate_max_call_cost(
+                    serialized_input=job.serialized_input,
+                    analyzer_output=job.analyzer_output,
+                    analyzer_policy=job.analyzer_policy,
+                )
+                reserved_cost = estimated_call_cost * 2 * (judge.max_retries + 1)
+                if not await self._judge_evaluations.reserve_daily_budget(
+                    job,
+                    daily_limit_usd=(
+                        float(self._daily_cost_limit)
+                        if self._daily_cost_limit is not None
+                        else None
+                    ),
+                    reservation_usd=reserved_cost,
+                ):
+                    deferred = await self._judge_evaluations.defer_for_budget(job)
+                    if deferred:
+                        await self._record_cognitive_judge_event(
+                            job, status="cost_limit_deferred"
+                        )
+                    return
+                result = await judge.evaluate(
+                    serialized_input=job.serialized_input,
+                    analyzer_output=job.analyzer_output,
+                    assessment_id=job.assessment_id,
+                    analyzer_model=job.analyzer_model,
+                    analyzer_prompt_version=job.analyzer_prompt_version,
+                    analyzer_version=job.analyzer_version,
+                    analyzer_policy=job.analyzer_policy,
+                    policy_version=job.analyzer_prompt_version,
+                    context_hash=job.context_hash,
+                    situation_key=job.situation_key or "",
+                    session_id=self._langsmith_project_id or None,
+                    child_user_id=job.child_user_id,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                _logger.exception(
+                    "Guard cognitive judge failed assessment_id=%s situation=%s",
+                    job.assessment_id,
+                    job.situation_key,
+                )
+                await self._judge_evaluations.retry_or_fail(
+                    job,
+                    error=type(exc).__name__,
+                    max_attempts=2,
+                    backoff_seconds=30,
+                )
+                await self._record_cognitive_judge_event(
+                    job, status="failed", error=exc
+                )
+                return
+
+        queue_id = self._cognitive_queue_for_result(result)
+        if not result.run_id or not result.run_start_time:
+            queue_id = None
+        try:
+            saved = await self._judge_evaluations.save_judgment(
+                job.id,
+                lease_token=job.lease_token or "",
+                result=result.judge_result_payload(),
+                judge_model=result.model,
+                judge_provider=result.provider,
+                judge_run_id=result.run_id,
+                judge_run_start_time=result.run_start_time,
+                latency_ms=result.latency_ms or 0,
+                prompt_tokens=result.prompt_tokens,
+                completion_tokens=result.completion_tokens,
+                total_tokens=result.total_tokens,
+                estimated_cost_usd=result.estimated_cost_usd,
+                price_version=result.price_version,
+                queue_id=queue_id,
+            )
+            if not saved:
+                _logger.warning(
+                    "Guard cognitive judge lost lease before result save job_id=%s",
+                    job.id,
+                )
+                return
+        except Exception as exc:
+            _logger.exception(
+                "failed to persist Guard cognitive judge result job_id=%s", job.id
+            )
+            await self._judge_evaluations.retry_or_fail(
+                job,
+                error=type(exc).__name__,
+                max_attempts=2,
+                backoff_seconds=30,
+            )
+            await self._record_cognitive_judge_event(
+                job, status="result_persist_failed", error=exc
+            )
+            return
+        if result.run_id:
+            try:
+                await asyncio.to_thread(
+                    tracing_client.create_feedback,
+                    run_id=result.run_id,
+                    key="guard_cognitive_judge_final_judgment",
+                    score=1.0 if result.final_agreement else 0.0,
+                    comment=result.explanation,
+                    session_id=self._langsmith_project_id or None,
+                )
+            except Exception:
+                _logger.exception("Guard cognitive judge LangSmith feedback failed")
+        await self._record_cognitive_judge_event(
+            job,
+            status="completed" if queue_id is None else "judged",
+            result=result,
+        )
+
+    def _cognitive_queue_for_result(
+        self, result: CognitiveJudgeEvaluation
+    ) -> str | None:
+        """Annotation-queue routing for one judged situation.
+
+        Potential-missed queue: the judge's final judgment is alert
+        while the analyzer's situation decision is not (the situation-
+        level analogue of the binary judges' potential false negative).
+        Disagreement queue: any other final-decision disagreement.
+        Random audit: sampled agreement.
+        """
+        if (
+            result.final_judgment == "alert"
+            and result.analyzer_situation_decision != "alert"
+        ):
+            return self._potential_missed_queue_id or None
+        if not result.final_agreement:
+            return self._disagreement_queue_id or None
+        return (
+            self._random_audit_queue_id
+            if _sampled(
+                f"{result.assessment_id}:{result.situation_key}",
+                "cognitive:audit",
+                self._random_audit_sample_rate,
+            )
+            else None
+        )
+
+    async def _record_cognitive_judge_event(
+        self,
+        job: GuardJudgeOutboxJob,
+        *,
+        status: str,
+        result: CognitiveJudgeEvaluation | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        await self._record_event(
+            PipelineEvent(
+                event_name=(
+                    "guard.judge.failed"
+                    if error is not None
+                    else "guard.judge.completed"
+                    if result is not None
+                    else "guard.judge.queue"
+                    if status.startswith("queue_")
+                    else "guard.judge.skipped"
+                ),
+                pipeline="guard_judge",
+                status=status,
+                duration_ms=result.latency_ms if result is not None else None,
+                error_type=type(error).__name__ if error else None,
+                user_id_hash=job.child_user_id,
+                metadata={
+                    "guard_type": job.guard_type,
+                    "assessment_id": job.assessment_id,
+                    "situation_key": job.situation_key,
+                    "final_judgment": result.final_judgment if result else None,
+                    "final_agreement": result.final_agreement if result else None,
+                    "responsible_stages": list(result.responsible_stages)
+                    if result
+                    else [],
+                    "judge_model": result.model
+                    if result
+                    else job.configured_judge_model,
+                    "judge_provider": result.provider
+                    if result
+                    else job.configured_judge_provider,
+                    "judge_prompt_version": job.judge_prompt_version,
+                    "analyzer_model": job.analyzer_model,
+                    "analyzer_prompt_version": job.analyzer_prompt_version,
+                    "analyzer_version": job.analyzer_version,
+                    "context_hash": job.context_hash,
+                    "run_id": result.run_id if result else job.judge_run_id,
+                    "total_tokens": result.total_tokens if result else None,
+                    "estimated_cost_usd": result.estimated_cost_usd if result else None,
+                    "price_version": result.price_version if result else None,
+                    "queue_id": job.queue_id,
+                },
+            )
         )
 
     async def _route_saved_judgment(self, job: GuardJudgeOutboxJob) -> None:

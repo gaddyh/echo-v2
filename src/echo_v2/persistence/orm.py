@@ -1342,6 +1342,10 @@ class GuardJudgeEvaluationRow(Base):
     )
     guard_type: Mapped[str] = mapped_column(Text, nullable=False)
     assessment_id: Mapped[str] = mapped_column(Uuid, nullable=False)
+    # Situation discriminator for per-situation judge jobs (Cognitive
+    # Judge): NULL for assessment-level jobs (Security/Exposure/
+    # Newsletter) — dedup keys on COALESCE(situation_key, '').
+    situation_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     serialized_input: Mapped[str] = mapped_column(Text, nullable=False)
     analyzer_output: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     analyzer_model: Mapped[str] = mapped_column(Text, nullable=False)
@@ -1394,19 +1398,24 @@ class GuardJudgeEvaluationRow(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "guard_type IN ('security', 'exposure', 'newsletter')",
+            "guard_type IN ('security', 'exposure', 'newsletter', 'cognitive')",
             name="guard_judge_evaluations_guard_type_check",
         ),
         CheckConstraint(
             "status IN ('pending', 'running', 'queue_pending', 'completed', 'failed', 'skipped')",
             name="guard_judge_evaluations_status_check",
         ),
-        UniqueConstraint(
+        # 4-column assessment-level dedup for legacy guards; the
+        # situation-key COALESCE keeps NULL keys equivalent for legacy
+        # rows while discriminating per-situation Cognitive Judge jobs.
+        Index(
+            "guard_judge_evaluations_assessment_key",
             "child_user_id",
             "guard_type",
             "assessment_id",
             "judge_prompt_version",
-            name="guard_judge_evaluations_assessment_key",
+            text("COALESCE(situation_key, '')"),
+            unique=True,
         ),
         Index("ix_guard_judge_evaluations_due", "status", "next_attempt_at"),
         Index("ix_guard_judge_evaluations_created", "status", "created_at"),
