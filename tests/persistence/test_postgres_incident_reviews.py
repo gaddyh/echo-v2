@@ -158,6 +158,7 @@ async def _insert_message(
     sender_id: str | None = None,
     text_body: str = "message text",
     processed_at: datetime | None = None,
+    direction: str = "inbound",
 ) -> str:
     message_id = uuid.uuid4()
     await _exec(
@@ -166,7 +167,7 @@ async def _insert_message(
         INSERT INTO messages (id, user_id, connection_id, chat_id,
             provider_message_id, direction, sender_name, sender_id, timestamp,
             message_type, text, guard_processed_at, created_at)
-        VALUES (:id, :child, :conn, :chat, :pmid, 'inbound', :sender, :sid, :at,
+        VALUES (:id, :child, :conn, :chat, :pmid, :direction, :sender, :sid, :at,
                 'text', :body, :processed, :at)
         """,
         {
@@ -175,6 +176,7 @@ async def _insert_message(
             "conn": conn,
             "chat": chat,
             "pmid": f"pm-{uuid.uuid4()}",
+            "direction": direction,
             "sender": sender_name,
             "sid": sender_id,
             "at": created_at,
@@ -197,6 +199,12 @@ def _cognitive_diagnostics(harms: list[dict[str, Any]]) -> str:
             "cognitive_communication_mode_counts": {"literal": 1},
         }
     )
+
+
+def _identity_diagnostics(identity_mode: str) -> str:
+    """Non-cognitive assessment diagnostics carrying the recorded
+    participant-identity mode (the Phase 1 recorder contract)."""
+    return json.dumps({"identity_mode": identity_mode})
 
 
 async def _insert_security_assessment(
@@ -1478,3 +1486,557 @@ async def test_incident_review_service_validation_branches(
             "feedback_text": None,
         },
     )
+
+
+# --------------------------------------------------------------------------
+# Participant identity mode — Phase 1 regression (stable-mode incident
+# reviews containing monitored-child messages)
+# --------------------------------------------------------------------------
+
+
+async def _insert_exposure_assessment(
+    session_factory,
+    *,
+    child: str,
+    conn: str,
+    chat: str,
+    created_at: datetime,
+    evidence: list[str],
+    inputs: list[str],
+    window_start: datetime,
+    window_end: datetime,
+    diagnostics: str,
+) -> str:
+    assessment_id = uuid.uuid4()
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO guard_exposure_assessments (id, child_user_id, connection_id,
+            chat_id, chat_type, chat_name, timezone, window_start, window_end,
+            target_version, significant_exposure, summary, reason,
+            evidence_message_ids, input_message_ids, model, prompt_version,
+            analyzer_version, diagnostics, created_at)
+        VALUES (:id, :child, :conn, :chat, 'group', 'group', 'Asia/Jerusalem',
+                :ws, :we, 1, TRUE, 'Exposure summary', 'reason',
+                CAST(:evidence AS jsonb), CAST(:inputs AS jsonb),
+                'gpt-6-luna', 'exposure-b-v4', 'ex-1',
+                CAST(:diagnostics AS jsonb), :at)
+        """,
+        {
+            "id": assessment_id,
+            "child": child,
+            "conn": conn,
+            "chat": chat,
+            "ws": window_start,
+            "we": window_end,
+            "evidence": json.dumps(evidence),
+            "inputs": json.dumps(inputs),
+            "diagnostics": diagnostics,
+            "at": created_at,
+        },
+    )
+    return str(assessment_id)
+
+
+async def _seed_stable_security_incident(
+    session_factory, *, phone: str, child_name: str
+) -> dict[str, str]:
+    """A stable_pseudonymized security incident: third-party messages
+    carry P pseudonyms as ``sender_name`` (the Phase 2C upstream
+    contract) AND the batch contains the monitored child's own
+    outbound messages — the Phase 1 regression shape."""
+    child = await _insert_user(session_factory, phone, child_name)
+    conn = await _insert_connection(session_factory, child)
+    chat = "stable-group@g.us"
+    peer = await _insert_message(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(hours=3, minutes=40),
+        sender_name="P7",
+        sender_id="972501234567@s.whatsapp.net",
+        text_body="P7 message with a P19 reference",
+    )
+    other_peer = await _insert_message(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(hours=3, minutes=30),
+        sender_name="P19",
+        sender_id="9876543210@lid",
+        text_body="P19 message",
+    )
+    child_message = await _insert_message(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(hours=3, minutes=20),
+        sender_name=child_name,
+        sender_id=None,
+        text_body="the monitored child's own message",
+        direction="outbound",
+    )
+    assessment = await _insert_security_assessment(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(hours=3),
+        evidence=[other_peer],
+        inputs=[peer, other_peer, child_message],
+        window_start=NOW - timedelta(hours=4),
+        window_end=NOW - timedelta(hours=3),
+        diagnostics=_identity_diagnostics("stable_pseudonymized"),
+    )
+    incident = f"inc-{uuid.uuid4()}"
+    await _insert_incident(
+        session_factory,
+        incident_id=incident,
+        child=child,
+        chat=chat,
+        alert_type="security",
+        assessment_ids=[assessment],
+        created_at=NOW - timedelta(hours=3),
+        evidence_ids=[other_peer],
+    )
+    return {
+        "child": child,
+        "incident": incident,
+        "assessment": assessment,
+        "chat": chat,
+        "peer": peer,
+        "other_peer": other_peer,
+        "child_message": child_message,
+    }
+
+
+async def test_stable_incident_review_accepts_monitored_child_messages(
+    session_factory, clean_db
+) -> None:
+    """The Phase 1 regression: a stable-mode incident review whose
+    batch contains the monitored child's own (outbound) messages must
+    SUCCEED — P identifier validation applies to third-party
+    participants only, the child is identified by authoritative
+    direction and keeps its identity. Before the fix, the child's
+    non-P sender name failed the third-party P contract and refused
+    the review."""
+    seeded = await _seed_stable_security_incident(
+        session_factory, phone="+972500000640", child_name="Shay"
+    )
+    reviewer = await _insert_user(session_factory, "+972500000641", "Reviewer")
+    overview, _candidates, reviews = _services(session_factory)
+    submitted = await reviews.record_review(
+        incident_id=seeded["incident"],
+        assessment_id=seeded["assessment"],
+        reviewer_user_id=reviewer,
+        verdict="correct_alert",
+    )
+    assert submitted is not None
+    assert submitted["candidate"]["status"] == "awaiting_approval"
+    async with session_factory() as session:
+        snapshot = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT conversation_snapshot FROM guard_incident_reviews "
+                        "WHERE incident_id = :i"
+                    ),
+                    {"i": seeded["incident"]},
+                )
+            )
+            .mappings()
+            .one()["conversation_snapshot"]
+        )
+    # Third-party senders keep their stable P identities; the child's
+    # own message preserves the child's identity verbatim with its
+    # authoritative direction.
+    assert [(m["sender"], m["direction"]) for m in snapshot["messages"]] == [
+        ("P7", "inbound"),
+        ("P19", "inbound"),
+        ("Shay", "outbound"),
+    ]
+    # The child's identity block is the authoritative incident child.
+    assert snapshot["monitored_child"]["name"] == "Shay"
+    # P references inside message text stay consistent with the
+    # senders (never rewritten).
+    assert snapshot["messages"][0]["text"] == "P7 message with a P19 reference"
+    assert overview is not None
+
+
+async def test_stable_incident_review_child_without_display_name(
+    session_factory, clean_db
+) -> None:
+    """A child message with no display name falls back exactly like
+    the legacy snapshot (sender_id, then 'unknown') — still never
+    P-validated, still never refused."""
+    child = await _insert_user(session_factory, "+972500000642", "Roni")
+    conn = await _insert_connection(session_factory, child)
+    chat = "stable-no-name@lid"
+    child_message = await _insert_message(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=30),
+        sender_name=None,
+        sender_id=None,
+        text_body="child message without a name",
+        direction="outbound",
+    )
+    assessment = await _insert_security_assessment(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=20),
+        evidence=[child_message],
+        inputs=[child_message],
+        window_start=NOW - timedelta(hours=1),
+        window_end=NOW - timedelta(minutes=20),
+        diagnostics=_identity_diagnostics("stable_pseudonymized"),
+    )
+    incident = f"inc-{uuid.uuid4()}"
+    await _insert_incident(
+        session_factory,
+        incident_id=incident,
+        child=child,
+        chat=chat,
+        alert_type="security",
+        assessment_ids=[assessment],
+        created_at=NOW - timedelta(minutes=20),
+    )
+    reviewer = await _insert_user(session_factory, "+972500000643", "Reviewer")
+    _overview, _candidates, reviews = _services(session_factory)
+    submitted = await reviews.record_review(
+        incident_id=incident,
+        assessment_id=assessment,
+        reviewer_user_id=reviewer,
+        verdict="correct_alert",
+    )
+    assert submitted is not None
+    async with session_factory() as session:
+        snapshot = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT conversation_snapshot FROM guard_incident_reviews "
+                        "WHERE incident_id = :i"
+                    ),
+                    {"i": incident},
+                )
+            )
+            .mappings()
+            .one()["conversation_snapshot"]
+        )
+    assert [(m["sender"], m["direction"]) for m in snapshot["messages"]] == [
+        ("unknown", "outbound")
+    ]
+
+
+async def test_stable_incident_review_still_refuses_invalid_third_parties(
+    session_factory, clean_db
+) -> None:
+    """The existing third-party refusal is preserved: an inbound
+    message whose sender identity violates the P contract (a raw JID,
+    phone number or display name) still refuses the review — the
+    snapshot cannot be pinned faithfully, with no raw value in the
+    error."""
+    child = await _insert_user(session_factory, "+972500000644", "Dana")
+    conn = await _insert_connection(session_factory, child)
+    chat = "stable-invalid@g.us"
+    peer = await _insert_message(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=30),
+        sender_name="972501234567@s.whatsapp.net",
+        sender_id="972501234567@s.whatsapp.net",
+        text_body="raw identity as sender name",
+    )
+    assessment = await _insert_security_assessment(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=20),
+        evidence=[peer],
+        inputs=[peer],
+        window_start=NOW - timedelta(hours=1),
+        window_end=NOW - timedelta(minutes=20),
+        diagnostics=_identity_diagnostics("stable_pseudonymized"),
+    )
+    incident = f"inc-{uuid.uuid4()}"
+    await _insert_incident(
+        session_factory,
+        incident_id=incident,
+        child=child,
+        chat=chat,
+        alert_type="security",
+        assessment_ids=[assessment],
+        created_at=NOW - timedelta(minutes=20),
+    )
+    reviewer = await _insert_user(session_factory, "+972500000645", "Reviewer")
+    _overview, _candidates, reviews = _services(session_factory)
+    with pytest.raises(ValueError, match="P-format participant identifier") as excinfo:
+        await reviews.record_review(
+            incident_id=incident,
+            assessment_id=assessment,
+            reviewer_user_id=reviewer,
+            verdict="correct_alert",
+        )
+    assert "972501234567" not in str(excinfo.value)
+    history = await reviews.review_history(
+        incident_id=incident, assessment_id=assessment
+    )
+    assert history is None
+
+
+async def test_incident_review_reconstructs_per_assessment_recorded_mode(
+    session_factory, clean_db
+) -> None:
+    """Historical reconstruction follows each assessment's OWN recorded
+    identity mode, never the current global configuration: within one
+    incident, a legacy assessment (raw display-name senders, including
+    the child's own outbound message) reviews verbatim while a
+    stable-mode assessment validates P senders — even though the
+    deployment-level GUARD_IDENTITY_MODE is no longer plumbed into
+    the service at all."""
+    child = await _insert_user(session_factory, "+972500000646", "Alex")
+    conn = await _insert_connection(session_factory, child)
+    chat = "mixed-modes@g.us"
+    legacy_peer = await _insert_message(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=50),
+        sender_name="Daniel",
+        sender_id="972501234567@s.whatsapp.net",
+        text_body="legacy display-name message",
+    )
+    legacy_child = await _insert_message(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=45),
+        sender_name="Alex",
+        sender_id=None,
+        text_body="legacy child message",
+        direction="outbound",
+    )
+    stable_peer = await _insert_message(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=40),
+        sender_name="P3",
+        sender_id="9876543210@lid",
+        text_body="stable pseudonym message",
+    )
+    stable_child = await _insert_message(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=35),
+        sender_name="Alex",
+        sender_id=None,
+        text_body="stable child message",
+        direction="outbound",
+    )
+    legacy_assessment = await _insert_security_assessment(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=44),
+        evidence=[legacy_peer],
+        inputs=[legacy_peer, legacy_child],
+        window_start=NOW - timedelta(hours=2),
+        window_end=NOW - timedelta(minutes=44),
+        diagnostics=_identity_diagnostics("legacy"),
+    )
+    stable_assessment = await _insert_security_assessment(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=30),
+        evidence=[stable_peer],
+        inputs=[stable_peer, stable_child],
+        window_start=NOW - timedelta(hours=1),
+        window_end=NOW - timedelta(minutes=30),
+        diagnostics=_identity_diagnostics("stable_pseudonymized"),
+    )
+    incident = f"inc-{uuid.uuid4()}"
+    await _insert_incident(
+        session_factory,
+        incident_id=incident,
+        child=child,
+        chat=chat,
+        alert_type="security",
+        assessment_ids=[legacy_assessment, stable_assessment],
+        created_at=NOW - timedelta(minutes=30),
+    )
+    reviewer = await _insert_user(session_factory, "+972500000647", "Reviewer")
+    _overview, _candidates, reviews = _services(session_factory)
+    # The legacy assessment reviews with verbatim display names (the
+    # child's outbound message included) — unchanged legacy behavior.
+    await reviews.record_review(
+        incident_id=incident,
+        assessment_id=legacy_assessment,
+        reviewer_user_id=reviewer,
+        verdict="correct_alert",
+    )
+    # The stable assessment reviews with validated P senders while
+    # the child's message keeps the child's identity.
+    await reviews.record_review(
+        incident_id=incident,
+        assessment_id=stable_assessment,
+        reviewer_user_id=reviewer,
+        verdict="correct_alert",
+    )
+    async with session_factory() as session:
+        rows = {
+            row["assessment_id"]: row["conversation_snapshot"]
+            for row in (
+                (
+                    await session.execute(
+                        text(
+                            "SELECT assessment_id, conversation_snapshot "
+                            "FROM guard_incident_reviews WHERE incident_id = :i"
+                        ),
+                        {"i": incident},
+                    )
+                )
+                .mappings()
+                .all()
+            )
+        }
+    assert [
+        (m["sender"], m["direction"]) for m in rows[legacy_assessment]["messages"]
+    ] == [("Daniel", "inbound"), ("Alex", "outbound")]
+    assert [
+        (m["sender"], m["direction"]) for m in rows[stable_assessment]["messages"]
+    ] == [("P3", "inbound"), ("Alex", "outbound")]
+
+
+async def test_stable_incident_review_candidate_preserves_p_identifiers(
+    session_factory, clean_db
+) -> None:
+    """Stable identifiers survive into the derived regression
+    candidate: the approved fragment carries the same P senders and
+    P references as the reviewed snapshot (identity references stay
+    consistent with message content through the export)."""
+    seeded = await _seed_stable_security_incident(
+        session_factory, phone="+972500000648", child_name="Shay"
+    )
+    reviewer = await _insert_user(session_factory, "+972500000649", "Reviewer")
+    _overview, candidates, reviews = _services(session_factory)
+    submitted = await reviews.record_review(
+        incident_id=seeded["incident"],
+        assessment_id=seeded["assessment"],
+        reviewer_user_id=reviewer,
+        verdict="correct_alert",
+        corrections={"category": "bullying", "expected_policy_decision": "alert"},
+    )
+    approved = await candidates.decide(
+        evaluation_id=submitted["review"]["id"],
+        reviewer_user_id=reviewer,
+        decision="approved",
+    )
+    assert approved["status"] == "approved"
+    fragment = approved["proposed_case"]
+    assert [(m["sender"], m["text"]) for m in fragment["messages"]] == [
+        ("P7", "P7 message with a P19 reference"),
+        ("P19", "P19 message"),
+        ("Shay", "the monitored child's own message"),
+    ]
+
+
+async def test_stable_exposure_incident_review_accepts_child_messages(
+    session_factory, clean_db
+) -> None:
+    """The recorded-mode reconstruction covers every assessment
+    stream: a stable-mode EXPOSURE incident review containing the
+    monitored child's outbound message succeeds with validated P
+    third-party senders."""
+    child = await _insert_user(session_factory, "+972500000650", "Noa")
+    conn = await _insert_connection(session_factory, child)
+    chat = "stable-group@g.us"
+    peer = await _insert_message(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=40),
+        sender_name="P2",
+        sender_id="9876543210@lid",
+        text_body="exposure peer message",
+    )
+    child_message = await _insert_message(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=30),
+        sender_name="Noa",
+        sender_id=None,
+        text_body="child message in exposure batch",
+        direction="outbound",
+    )
+    assessment = await _insert_exposure_assessment(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=20),
+        evidence=[peer],
+        inputs=[peer, child_message],
+        window_start=NOW - timedelta(hours=1),
+        window_end=NOW - timedelta(minutes=20),
+        diagnostics=_identity_diagnostics("stable_pseudonymized"),
+    )
+    incident = f"inc-{uuid.uuid4()}"
+    await _insert_incident(
+        session_factory,
+        incident_id=incident,
+        child=child,
+        chat=chat,
+        alert_type="exposure",
+        assessment_ids=[assessment],
+        created_at=NOW - timedelta(minutes=20),
+    )
+    reviewer = await _insert_user(session_factory, "+972500000651", "Reviewer")
+    _overview, _candidates, reviews = _services(session_factory)
+    submitted = await reviews.record_review(
+        incident_id=incident,
+        assessment_id=assessment,
+        reviewer_user_id=reviewer,
+        verdict="correct_alert",
+    )
+    assert submitted is not None
+    async with session_factory() as session:
+        snapshot = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT conversation_snapshot FROM guard_incident_reviews "
+                        "WHERE incident_id = :i"
+                    ),
+                    {"i": incident},
+                )
+            )
+            .mappings()
+            .one()["conversation_snapshot"]
+        )
+    assert [(m["sender"], m["direction"]) for m in snapshot["messages"]] == [
+        ("P2", "inbound"),
+        ("Noa", "outbound"),
+    ]

@@ -47,7 +47,10 @@ from echo_v2.services.guard_conversation import (
     SimpleGuardConversationBuilder,
     resolve_sender_labels,
 )
-from echo_v2.services.guard_incident_review_service import GuardIncidentReviewService
+from echo_v2.services.guard_incident_review_service import (
+    GuardIncidentReviewService,
+    _assessment_identity_mode,
+)
 from echo_v2.services.guard_parent_feedback_review_payload import (
     RecoveredReviewContext,
     ReviewNotificationView,
@@ -1328,17 +1331,18 @@ def test_stable_candidate_fragment_is_canonical_gold_valid() -> None:
 # --------------------------------------------------------------------------
 
 
-def _incident_service(identity_mode: str) -> GuardIncidentReviewService:
+def _incident_service() -> GuardIncidentReviewService:
+    # No identity-mode configuration: reviews reconstruct under the
+    # reviewed assessment's own recorded mode, never a global setting.
     return GuardIncidentReviewService(
         session_factory=None,
         overview=None,
         candidates=None,
-        identity_mode=identity_mode,
     )
 
 
 def test_incident_review_stable_sender_passes_valid_pseudonym_through() -> None:
-    service = _incident_service(STABLE)
+    service = _incident_service()
     assert service._stable_sender({"id": "m1", "sender_name": "P7"}) == "P7"
 
 
@@ -1348,13 +1352,109 @@ def test_incident_review_stable_sender_passes_valid_pseudonym_through() -> None:
 def test_incident_review_stable_sender_rejects_raw_identities(
     raw_identity: str,
 ) -> None:
-    service = _incident_service(STABLE)
+    service = _incident_service()
     with pytest.raises(ValueError) as excinfo:
         service._stable_sender({"id": "m1", "sender_name": raw_identity})
     assert raw_identity not in str(excinfo.value)
 
 
 def test_incident_review_stable_sender_rejects_missing_identity() -> None:
-    service = _incident_service(STABLE)
+    service = _incident_service()
     with pytest.raises(ValueError):
         service._stable_sender({"id": "m1", "sender_name": None})
+
+
+# The Phase 1 incident-review regression: P identifier validation
+# applies to THIRD-PARTY (inbound) participants only. The monitored
+# child's own messages are identified authoritatively by direction
+# (outbound) and preserved verbatim in both modes — a stable-mode
+# review containing monitored-child messages must succeed, preserve
+# the child's identity and never reject the snapshot.
+
+
+def test_incident_review_stable_snapshot_preserves_monitored_child_messages() -> None:
+    service = _incident_service()
+    child_row = {
+        "id": "m1",
+        "direction": "outbound",
+        "sender_name": "Noa",
+        "sender_id": None,
+    }
+    # The child's sender is preserved verbatim — not P-validated,
+    # not replaced, not refused.
+    assert service._snapshot_sender(child_row, STABLE) == "Noa"
+    # A child message with NO display name falls back exactly like
+    # the legacy snapshot did (sender_id, then "unknown").
+    assert (
+        service._snapshot_sender(
+            {
+                "id": "m2",
+                "direction": "outbound",
+                "sender_name": None,
+                "sender_id": None,
+            },
+            STABLE,
+        )
+        == "unknown"
+    )
+    assert (
+        service._snapshot_sender(
+            {
+                "id": "m3",
+                "direction": "outbound",
+                "sender_name": None,
+                "sender_id": "972500111222",
+            },
+            STABLE,
+        )
+        == "972500111222"
+    )
+
+
+def test_incident_review_stable_snapshot_validates_third_party_senders() -> None:
+    service = _incident_service()
+    peer_row = {"id": "m1", "direction": "inbound", "sender_name": "P7"}
+    assert service._snapshot_sender(peer_row, STABLE) == "P7"
+    with pytest.raises(ValueError) as excinfo:
+        service._snapshot_sender(
+            {"id": "m2", "direction": "inbound", "sender_name": "Dana"}, STABLE
+        )
+    assert "Dana" not in str(excinfo.value)
+
+
+def test_incident_review_legacy_snapshot_unchanged_for_all_directions() -> None:
+    service = _incident_service()
+    assert (
+        service._snapshot_sender(
+            {
+                "id": "m1",
+                "direction": "inbound",
+                "sender_name": "Dana",
+                "sender_id": "x",
+            },
+            LEGACY,
+        )
+        == "Dana"
+    )
+    assert (
+        service._snapshot_sender(
+            {
+                "id": "m2",
+                "direction": "outbound",
+                "sender_name": "Dana",
+                "sender_id": "x",
+            },
+            LEGACY,
+        )
+        == "Dana"
+    )
+
+
+def test_incident_review_assessment_recorded_mode_drives_reconstruction() -> None:
+    # Historical rows without a recorded mode and unknown values fail
+    # safe to legacy — never the current global configuration.
+    assert _assessment_identity_mode({}) == LEGACY
+    assert _assessment_identity_mode({"identity_mode": None}) == LEGACY
+    assert _assessment_identity_mode({"identity_mode": "tomorrow"}) == LEGACY
+    assert _assessment_identity_mode({"identity_mode": "legacy"}) == LEGACY
+    assert _assessment_identity_mode({"identity_mode": STABLE}) == STABLE

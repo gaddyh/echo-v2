@@ -245,9 +245,17 @@ guarantees — record measurements in dated docs (e.g.
 The following are planned changes. Do not document or treat them as
 existing behavior:
 
-- Pseudonymization Phase 2 (upstream pseudonymization): the persistent
-  identity mapping and ingestion-side pseudonym assignment. Phase 1
-  (implemented, default off) is the
+- Pseudonymization Phase 2C (ingestion wiring): committing identity
+  registry mappings atomically with message ingestion and feeding the
+  persisted P labels into the stable-mode analysis pipeline. Phase 2A
+  (implemented, standalone, default off — nothing in production reads
+  it) is the persistent participant identity registry:
+  `services/guard_identity_registry.py`,
+  `persistence/postgres_guard_identity.py`, migrations `0089`
+  (registry) and `0090` (HMAC key verification), the
+  `GUARD_IDENTITY_HMAC_SECRET` configuration — see
+  `docs/architecture/guard.md` → "Participant identity registry".
+  Phase 1 (implemented, default off) is the
   `GUARD_IDENTITY_MODE=stable_pseudonymized` pipeline passthrough with
   P-contract validation — see `docs/architecture/guard.md` →
   "Participant identity mode".
