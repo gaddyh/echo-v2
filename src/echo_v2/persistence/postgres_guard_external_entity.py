@@ -137,6 +137,10 @@ class PostgresGuardExternalEntityRepository:
                 runtime_version="",
                 alias_hashes={},
                 next_entity_number=1,
+                # Bound to THIS repository's verified key: the service
+                # rejects the state before the model if its own
+                # configured secret disagrees.
+                key_fingerprint=self._key_fingerprint,
             )
         if str(snapshot["monitored_child_id"]) != monitored_child_id:
             raise GuardExternalEntityConflictError(
@@ -153,6 +157,8 @@ class PostgresGuardExternalEntityRepository:
                 str(alias_hash): str(label) for alias_hash, label in aliases.items()
             },
             next_entity_number=int(snapshot["next_entity_number"]),
+            # Bound to THIS repository's verified key.
+            key_fingerprint=self._key_fingerprint,
         )
 
     async def commit_staged(
@@ -173,6 +179,18 @@ class PostgresGuardExternalEntityRepository:
         """
         if not isinstance(staging, GuardExternalEntityStaging):
             raise GuardExternalEntityStateError("invalid staged entity state")
+        if staging.key_fingerprint != self._key_fingerprint:
+            # The staging is bound to a different HMAC key than this
+            # repository's verified secret — the service and the
+            # repository disagree on key material. Refused BEFORE any
+            # lock or write (never silently persisted under a foreign
+            # key's fingerprint space).
+            raise GuardIdentitySecretMismatchError(
+                "the staged external-entity state is bound to a different "
+                "GUARD_IDENTITY_HMAC_SECRET than this repository — refusing "
+                "to persist it (the pseudonymization service and the "
+                "repository must share one secret)"
+            )
         scope_hash = self._scope_hash(staging.scope)
         if session is not None:
             return await self._commit_locked(

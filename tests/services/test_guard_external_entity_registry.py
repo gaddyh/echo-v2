@@ -231,3 +231,45 @@ def test_error_messages_never_embed_names_or_fingerprints() -> None:
     message = str(excinfo.value)
     assert "דני" not in message
     assert next(iter(loaded)) not in message
+
+
+def test_mappings_require_verified_key_provenance() -> None:
+    """A state carrying mappings without a verified key fingerprint is
+    refused at package construction — durable fingerprints must be
+    attributable to the key that computed them."""
+    state = _state(
+        version=1,
+        runtime_version=RUNTIME_VERSION,
+        alias_hashes=_aliases("דני"),
+        next_entity_number=2,
+    )
+    assert state.key_fingerprint == ""
+    with pytest.raises(GuardExternalEntityStateError, match="key fingerprint"):
+        package_external_entity_state(SECRET, state)
+    # An invalid fingerprint shape is refused too.
+    with pytest.raises(GuardExternalEntityStateError, match="key fingerprint"):
+        package_external_entity_state(
+            SECRET,
+            _state(
+                version=1,
+                runtime_version=RUNTIME_VERSION,
+                alias_hashes=_aliases("דני"),
+                next_entity_number=2,
+                key_fingerprint="not-hex",
+            ),
+        )
+
+
+def test_staging_inherits_the_state_key_binding() -> None:
+    loaded = _aliases("דני")
+    state = _state(
+        version=1,
+        runtime_version=RUNTIME_VERSION,
+        alias_hashes=loaded,
+        next_entity_number=2,
+        key_fingerprint="ab" * 32,
+    )
+    staging = staged_external_entity_state(
+        state, _snapshot(state, entities=loaded, next_e=2)
+    )
+    assert staging.key_fingerprint == "ab" * 32

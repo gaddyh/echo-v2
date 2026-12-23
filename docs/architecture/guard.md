@@ -400,15 +400,23 @@ external-entity state types and staging contract),
 the `guard_external_entity_states` + `guard_external_entities` tables
 (migration `0091`).
 
-- **Single HMAC-secret authority**: the service is constructed with
-  the dedicated `GUARD_IDENTITY_HMAC_SECRET` and uses it EXCLUSIVELY
-  — the request contract carries no secret, so the service and both
-  registries (participant + external-entity) can never diverge on key
-  material. A state loaded under a different secret diverges
-  detectably (its alias fingerprints no longer match), and the
-  repository's key verification refuses the load/commit outright. The
-  secret is stored representation-suppressed and appears in no log,
-  error or representation.
+- **Single HMAC-secret authority (key-fingerprint binding)**: the
+  service is constructed with the dedicated `GUARD_IDENTITY_HMAC_SECRET`
+  and uses it EXCLUSIVELY — the request contract carries no secret.
+  Every registry state the repository loads is STAMPED with the
+  verified key fingerprint of the secret its fingerprints were
+  computed under, and the staging inherits that binding: the service
+  rejects a state bound to a different key BEFORE invoking the model
+  (`registry_key_mismatch` — zero provider calls), and the repository
+  rejects a staging bound to a different key BEFORE any lock or write
+  (`GuardIdentitySecretMismatchError` — nothing persisted). A state
+  carrying mappings without a key binding is refused at package
+  construction (durable fingerprints must be attributable), and a
+  foreign-key repository load is refused outright by the pinned
+  key-verification row. The service and both registries therefore can
+  never diverge on key material. The secret is stored
+  representation-suppressed and appears in no log, error or
+  representation.
 - **Reused runtime, not a redesign**: the service wraps the pinned
   `guardmyteen_ai` identity-pseudonymization runtime
   (`IdentityPseudonymizer` — the frozen
@@ -500,6 +508,23 @@ the `guard_external_entity_states` + `guard_external_entities` tables
   classification and the review contract). Same-name collision
   detection is unchanged: an alias or name shared with a roster
   participant stays ambiguous.
+- **Known Hebrew-prefix ambiguity (documented, deliberately
+  unchanged)**: when a roster participant's genuine name is a
+  participant-name-shaped extension of the monitored child's name
+  through a preposition-looking initial letter — e.g. the child is
+  אור and a participant is genuinely named לאור — the deterministic
+  child guard conservatively treats a mention of the participant's
+  name as overlapping the configured child name (the surface
+  matches the child name behind a Hebrew prefix) and REFUSES the
+  plan ("would replace configured child name" → repair →
+  unresolved). This is the pinned runtime's deliberate direction —
+  never risk replacing the child's name — at the cost of refusing
+  to pseudonymize that participant's name in such scopes; the batch
+  is held (never a wrong replacement, never a raw-name commit).
+  Resolving it safely would require disambiguating a genuine initial
+  letter from a preposition with corroborated identity evidence
+  (the pinned runtime's `_canonical_surface` does this only within
+  one plan); no change is made.
 - **Deterministic ambiguity resolution (no model call)**: exactly the
   two ambiguity classes the validated runtime defines as safe are
   settled automatically — (1) an ambiguous mention corroborated as a

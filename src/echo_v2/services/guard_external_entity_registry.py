@@ -160,6 +160,12 @@ class GuardExternalEntityState:
     ``runtime_version`` pins the identity-pseudonymization runtime
     version the fingerprints were computed under — a changed runtime
     refuses loudly instead of silently forking the entity namespace.
+    ``key_fingerprint`` binds the state to the VERIFIED HMAC key
+    fingerprint it was loaded (and its fingerprints computed) under:
+    a repository stamps it on load, the service rejects a mismatch
+    BEFORE invoking the model, and the repository rejects a staged
+    mismatch BEFORE persisting. Blank means unattributed provenance —
+    allowed only while the state carries no mappings (a fresh scope).
     """
 
     scope: str
@@ -167,16 +173,25 @@ class GuardExternalEntityState:
     runtime_version: str
     alias_hashes: Mapping[str, str] = field(default_factory=dict)
     next_entity_number: int = 1
+    key_fingerprint: str = ""
 
 
-def empty_external_entity_state(scope: str) -> GuardExternalEntityState:
-    """The state of a scope with no entities yet (version 0)."""
+def empty_external_entity_state(
+    scope: str, *, key_fingerprint: str = ""
+) -> GuardExternalEntityState:
+    """The state of a scope with no entities yet (version 0).
+
+    ``key_fingerprint`` optionally attributes the state to a verified
+    HMAC key (repositories stamp it on load; manual evaluation
+    constructions may leave it blank — blank is only valid without
+    mappings)."""
     return GuardExternalEntityState(
         scope=scope,
         version=0,
         runtime_version="",
         alias_hashes={},
         next_entity_number=1,
+        key_fingerprint=key_fingerprint,
     )
 
 
@@ -218,6 +233,16 @@ def package_external_entity_state(
         raise GuardExternalEntityStateError("an external-entity scope is required")
     if state.version < 0:
         raise GuardExternalEntityStateError("invalid external-entity state version")
+    if state.key_fingerprint and not _FINGERPRINT_PATTERN.fullmatch(
+        state.key_fingerprint
+    ):
+        raise GuardExternalEntityStateError("invalid key fingerprint binding")
+    if state.alias_hashes and not state.key_fingerprint:
+        # Mappings require verified key provenance — an unattributed
+        # state cannot carry durable fingerprints.
+        raise GuardExternalEntityStateError(
+            "external-entity mappings require a verified key fingerprint"
+        )
     _validate_labels(state.alias_hashes, state.next_entity_number)
     # A loaded durable state must carry the pinned runtime's version;
     # the empty state (no runtime provenance yet) is the only state
@@ -255,7 +280,10 @@ class GuardExternalEntityStaging:
     run is ``ready``: the caller commits it through the repository's
     version compare-and-swap inside the transaction that persists the
     transformed messages. Committing a staging built against a version
-    that has since moved is refused as stale.
+    that has since moved is refused as stale. ``key_fingerprint``
+    carries the state's verified key binding: the repository refuses a
+    staged mismatch BEFORE persisting (the service and the repository
+    can never disagree on the HMAC secret).
     """
 
     scope: str
@@ -263,6 +291,7 @@ class GuardExternalEntityStaging:
     runtime_version: str
     alias_hashes: Mapping[str, str]
     next_entity_number: int
+    key_fingerprint: str = ""
 
 
 def staged_external_entity_state(
@@ -319,6 +348,7 @@ def staged_external_entity_state(
         runtime_version=str(_RUNTIME_VERSION),
         alias_hashes=dict(entities),
         next_entity_number=next_entity_number,
+        key_fingerprint=state.key_fingerprint,
     )
 
 

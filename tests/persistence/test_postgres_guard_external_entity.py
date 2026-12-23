@@ -55,6 +55,15 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 SECRET = parse_guard_identity_hmac_secret("5f" * 32)
 ROTATED_SECRET = parse_guard_identity_hmac_secret("6e" * 32)
 
+
+def _key_fingerprint(secret: bytes = SECRET) -> str:
+    from echo_v2.services.guard_identity_registry import (
+        key_verification_fingerprint,
+    )
+
+    return key_verification_fingerprint(secret)
+
+
 RUNTIME_VERSION = "identity-pseudonymization-v3"
 
 SCOPE = "scope-e2e-external-entity"
@@ -262,7 +271,9 @@ async def test_empty_scope_loads_empty_state_without_writing(
     state = await _repo(session_factory).load_state(
         monitored_child_id=child, scope=SCOPE
     )
-    assert state == empty_external_entity_state(SCOPE)
+    assert state == empty_external_entity_state(
+        SCOPE, key_fingerprint=_key_fingerprint()
+    )
     async with session_factory() as session:
         rows = await session.execute(text("SELECT * FROM guard_external_entities"))
         assert rows.fetchall() == []
@@ -347,6 +358,7 @@ async def test_conflicting_alias_reassignment_is_refused(
         runtime_version=RUNTIME_VERSION,
         alias_hashes={alias: "E9"},
         next_entity_number=10,
+        key_fingerprint=_key_fingerprint(),
     )
     with pytest.raises(GuardExternalEntityConflictError):
         await repo.commit_staged(monitored_child_id=child, staging=conflicting)
@@ -376,6 +388,7 @@ async def test_scope_ownership_is_enforced(session_factory, clean_db) -> None:
                 runtime_version=RUNTIME_VERSION,
                 alias_hashes={},
                 next_entity_number=2,
+                key_fingerprint=_key_fingerprint(),
             ),
         )
 
@@ -421,7 +434,9 @@ async def test_caller_managed_transaction_rollback_and_retry(
         # (message persistence) — everything rolls back together.
         await session.rollback()
     reloaded = await repo.load_state(monitored_child_id=child, scope=SCOPE)
-    assert reloaded == empty_external_entity_state(SCOPE)
+    assert reloaded == empty_external_entity_state(
+        SCOPE, key_fingerprint=_key_fingerprint()
+    )
     # The retry (a fresh staging on the unchanged version) commits.
     retry = _staging(reloaded, _entity_aliases(SCOPE, "דני"), 2)
     assert await repo.commit_staged(monitored_child_id=child, staging=retry) == 1
@@ -481,11 +496,14 @@ async def test_inconsistent_counter_refuses_to_commit(
         runtime_version=RUNTIME_VERSION,
         alias_hashes=_entity_aliases(SCOPE, "דני"),
         next_entity_number=1,
+        key_fingerprint=_key_fingerprint(),
     )
     with pytest.raises(GuardExternalEntityStateError):
         await repo.commit_staged(monitored_child_id=child, staging=rogue)
     reloaded = await repo.load_state(monitored_child_id=child, scope=SCOPE)
-    assert reloaded == empty_external_entity_state(SCOPE)
+    assert reloaded == empty_external_entity_state(
+        SCOPE, key_fingerprint=_key_fingerprint()
+    )
 
 
 # --------------------------------------------------------------------------
@@ -522,6 +540,7 @@ async def test_missing_key_record_with_entity_mappings_refuses(
                 runtime_version=RUNTIME_VERSION,
                 alias_hashes=_entity_aliases(OTHER_SCOPE, "רוני"),
                 next_entity_number=2,
+                key_fingerprint=_key_fingerprint(),
             ),
         )
 
@@ -675,6 +694,7 @@ async def test_staged_snapshot_omitting_an_existing_mapping_is_refused(
         runtime_version=RUNTIME_VERSION,
         alias_hashes={surviving: "E1"},
         next_entity_number=2,
+        key_fingerprint=_key_fingerprint(),
     )
     with pytest.raises(GuardExternalEntityStateError):
         await repo.commit_staged(monitored_child_id=child, staging=rogue)
@@ -702,6 +722,7 @@ async def test_commit_lowering_the_entity_counter_is_refused(
             _alias_fingerprint(SCOPE, "טל"): "E3",
         },
         next_entity_number=2,  # below the durable counter (3)
+        key_fingerprint=_key_fingerprint(),
     )
     with pytest.raises(GuardExternalEntityStateError):
         await repo.commit_staged(monitored_child_id=child, staging=lowered)
@@ -785,7 +806,9 @@ async def test_caller_managed_rollback_preserves_append_only_state(
         )
         await session.rollback()
     reloaded = await repo.load_state(monitored_child_id=child, scope=SCOPE)
-    assert reloaded == empty_external_entity_state(SCOPE)
+    assert reloaded == empty_external_entity_state(
+        SCOPE, key_fingerprint=_key_fingerprint()
+    )
     retry = _staging(reloaded, _entity_aliases(SCOPE, "דני"), 2)
     async with session_factory() as session:
         await repo.commit_staged(
@@ -795,3 +818,175 @@ async def test_caller_managed_rollback_preserves_append_only_state(
     final = await repo.load_state(monitored_child_id=child, scope=SCOPE)
     assert set(final.alias_hashes.values()) == {"E1"}
     assert final.next_entity_number == 2
+
+
+# ---------------------------------------------------------------------------
+# HMAC key-fingerprint binding (service ↔ repository consistency)
+# ---------------------------------------------------------------------------
+
+
+async def test_loaded_state_carries_the_verified_key_fingerprint(
+    session_factory, clean_db
+) -> None:
+    """Every load (empty or populated) stamps the repository's verified
+    key fingerprint, binding the state to the key material its
+    fingerprints were computed under."""
+    child = await _insert_user(session_factory)
+    repo = _repo(session_factory)
+    empty = await repo.load_state(monitored_child_id=child, scope=SCOPE)
+    assert empty.key_fingerprint == _key_fingerprint()
+    staging = _staging(empty, _entity_aliases(SCOPE, "דני"), 2)
+    await repo.commit_staged(monitored_child_id=child, staging=staging)
+    loaded = await repo.load_state(monitored_child_id=child, scope=SCOPE)
+    assert loaded.key_fingerprint == _key_fingerprint()
+    assert loaded.alias_hashes
+
+
+async def test_repository_refuses_a_staging_bound_to_a_different_key(
+    session_factory, clean_db
+) -> None:
+    """A staging whose key binding does not match the repository's
+    verified secret is refused BEFORE any lock or write (the service
+    and the repository can never disagree on the HMAC secret)."""
+    child = await _insert_user(session_factory)
+    repo = _repo(session_factory)
+    state = await repo.load_state(monitored_child_id=child, scope=SCOPE)
+    foreign_staging = GuardExternalEntityStaging(
+        scope=SCOPE,
+        base_version=state.version,
+        runtime_version=RUNTIME_VERSION,
+        alias_hashes=_entity_aliases(SCOPE, "דני"),
+        next_entity_number=2,
+        key_fingerprint=_key_fingerprint(ROTATED_SECRET),
+    )
+    with pytest.raises(GuardIdentitySecretMismatchError):
+        await repo.commit_staged(monitored_child_id=child, staging=foreign_staging)
+    # Nothing was written.
+    reloaded = await repo.load_state(monitored_child_id=child, scope=SCOPE)
+    assert reloaded == empty_external_entity_state(
+        SCOPE, key_fingerprint=_key_fingerprint()
+    )
+
+
+async def test_service_refuses_state_loaded_by_a_mismatched_repository(
+    session_factory, clean_db
+) -> None:
+    """End-to-end mismatch: a state loaded by a repository keyed with
+    secret B, handed to a service configured with secret A, is refused
+    BEFORE any model call — never a divergent E allocation."""
+    from dataclasses import dataclass
+    from typing import Any
+
+    from echo_v2.services.guard_pseudonymization import (
+        GuardPseudonymizationService,
+    )
+
+    child = await _insert_user(session_factory)
+    # First establish durable mappings under the SERVICE's secret.
+    good_repo = _repo(session_factory)
+    state = await good_repo.load_state(monitored_child_id=child, scope=SCOPE)
+    staging = _staging(state, _entity_aliases(SCOPE, "דני"), 2)
+    await good_repo.commit_staged(monitored_child_id=child, staging=staging)
+
+    # A MISCONFIGURED worker loads the same scope with a different
+    # secret: the pinned key-verification row refuses the load outright
+    # (the hard failure), so simulate the divergent state directly —
+    # the repository-stamped binding of a foreign key.
+    foreign_repo = _repo(session_factory, secret=ROTATED_SECRET)
+    with pytest.raises(GuardIdentitySecretMismatchError):
+        await foreign_repo.load_state(monitored_child_id=child, scope=SCOPE)
+
+    # The service-side guard: any state bound to a foreign fingerprint
+    # is rejected before the model, with zero provider calls.
+    @dataclass(frozen=True)
+    class _Completion:
+        decision: Any
+        model: str
+        input_tokens: int
+        output_tokens: int
+
+    class CountingProvider:
+        calls = 0
+
+        async def complete_structured(self, **kwargs: Any) -> Any:
+            CountingProvider.calls += 1
+            raise AssertionError("the model must never be invoked")
+
+    foreign_state = await _repo(session_factory).load_state(
+        monitored_child_id=child, scope=SCOPE
+    )
+    foreign_bound = GuardExternalEntityState(
+        scope=SCOPE,
+        version=foreign_state.version,
+        runtime_version=RUNTIME_VERSION,
+        alias_hashes=dict(foreign_state.alias_hashes),
+        next_entity_number=foreign_state.next_entity_number,
+        key_fingerprint=_key_fingerprint(ROTATED_SECRET),
+    )
+    service = GuardPseudonymizationService(
+        CountingProvider(), model="mismatch-model", hmac_secret=SECRET
+    )
+    from echo_v2.services.guard_pseudonymization import (
+        MONITORED_CHILD_SENDER,
+        GuardPseudonymizationMessage,
+        GuardPseudonymizationRequest,
+    )
+
+    request = GuardPseudonymizationRequest(
+        monitored_child_name="מיקה",
+        chat_type="group",
+        scope=SCOPE,
+        new_messages=(
+            GuardPseudonymizationMessage(message_id="w1", sender="P1", text="דני בא"),
+        ),
+        external_entity_state=foreign_bound,
+    )
+    assert MONITORED_CHILD_SENDER  # imported contract marker
+    result = await service.pseudonymize(request)
+    assert result.status == "unresolved"
+    assert result.failure_code == "registry_key_mismatch"
+    assert result.messages is None
+    assert CountingProvider.calls == 0
+
+
+async def test_matching_key_binding_flows_end_to_end(session_factory, clean_db) -> None:
+    """The positive path: repo-loaded state (stamped) + same-secret
+    service → ready, staged state carries the binding, commit accepts."""
+    from echo_v2.services.guard_pseudonymization import (
+        GuardPseudonymizationMessage,
+        GuardPseudonymizationRequest,
+        GuardPseudonymizationService,
+    )
+    from tests.services.test_guard_pseudonymization_service import (
+        MODEL,
+        ScriptedPlansProvider,
+        _mention,
+        _plan,
+    )
+
+    child = await _insert_user(session_factory)
+    repo = _repo(session_factory)
+    state = await repo.load_state(monitored_child_id=child, scope=SCOPE)
+    provider = ScriptedPlansProvider()
+    provider.script(_plan(_mention("M1", "דני", 1, "other_person", "E1")))
+    service = GuardPseudonymizationService(provider, model=MODEL, hmac_secret=SECRET)
+    result = await service.pseudonymize(
+        GuardPseudonymizationRequest(
+            monitored_child_name="מיקה",
+            chat_type="group",
+            scope=SCOPE,
+            new_messages=(
+                GuardPseudonymizationMessage(
+                    message_id="w1", sender="P1", text="דני בא"
+                ),
+            ),
+            external_entity_state=state,
+        )
+    )
+    assert result.status == "ready"
+    assert result.staged_entity_state is not None
+    assert result.staged_entity_state.key_fingerprint == _key_fingerprint()
+    version = await repo.commit_staged(
+        monitored_child_id=child, staging=result.staged_entity_state
+    )
+    assert version == 1
