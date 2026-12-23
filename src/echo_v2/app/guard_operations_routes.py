@@ -396,6 +396,7 @@ def build_guard_operations_router(
         classification: str | None = Query(default=None),
         stage: str | None = Query(default=None, max_length=32),
         source: str | None = Query(default=None),
+        level: str | None = Query(default=None),
         window: str = Query(default="all"),
         limit: int = Query(default=50, ge=1, le=100),
         before_reviewed_at: datetime | None = None,
@@ -406,7 +407,9 @@ def build_guard_operations_router(
         The same deduplicated units behind the section's counts: the
         clicked count always equals the listed total. Human-confirmed
         analyzer correctness only — never judge opinions, never parent
-        usefulness, never a representative sample.
+        usefulness, never a representative sample. ``level`` separates
+        the situation-level reviews from the batch-level incident
+        reviews (never mixed into one count).
         """
         await _require_admin(wls)
         if guard_overview_service is None:
@@ -417,10 +420,14 @@ def build_guard_operations_router(
             "confirmed_false_positive",
             "confirmed_false_negative",
             "insufficient_information",
+            "incident_alert_confirmed",
+            "incident_false_positive",
         ):
             raise HTTPException(status_code=422, detail="invalid classification")
         if source not in (None, "cognitive_judge", "incident_review"):
             raise HTTPException(status_code=422, detail="invalid feedback source")
+        if level not in (None, "situation", "incident"):
+            raise HTTPException(status_code=422, detail="invalid feedback level")
         if stage is not None and stage not in (
             "identity",
             "reality",
@@ -442,6 +449,7 @@ def build_guard_operations_router(
                 classification=classification,
                 stage=stage,
                 source=source,
+                level=level,
                 window=window,
                 limit=limit,
                 before_reviewed_at=before_reviewed_at,
@@ -779,6 +787,7 @@ def build_guard_operations_router(
         guard_type: str | None = Query(default=None),
         status: str | None = Query(default=None),
         source: str | None = Query(default=None),
+        population: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=100),
         before_reviewed_at: datetime | None = None,
         before_evaluation_id: UUID | None = None,
@@ -809,6 +818,13 @@ def build_guard_operations_router(
             "cognitive_judge",
         ):
             raise HTTPException(status_code=422, detail="invalid candidate source")
+        if population not in (None, "current", "legacy"):
+            raise HTTPException(status_code=422, detail="invalid candidate population")
+        if population is not None and guard_type is not None:
+            raise HTTPException(
+                status_code=422,
+                detail="population and guard_type filters are mutually exclusive",
+            )
         if (before_reviewed_at is None) != (before_evaluation_id is None):
             raise HTTPException(status_code=422, detail="invalid candidate cursor")
         try:
@@ -816,6 +832,7 @@ def build_guard_operations_router(
                 guard_type=guard_type,
                 status=status,
                 source=source,
+                population=population,
                 limit=limit,
                 before_reviewed_at=before_reviewed_at,
                 before_evaluation_id=(

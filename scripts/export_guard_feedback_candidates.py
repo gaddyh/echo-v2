@@ -55,6 +55,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tests"))
 
+from dataclasses import replace
+
 from langsmith import Client
 
 from echo_v2.evals.canonical import load_canonical_gold
@@ -65,10 +67,14 @@ from echo_v2.evals.feedback_candidates import (
     ResolvedGroundTruth,
     assemble_investigation_fragments,
     build_export_report,
+    cognitive_situation_snapshot,
     dump_proposal,
     fetch_completed_annotations,
     investigation_expectation,
     merge_ground_truths,
+    remap_stage_evidence,
+    resolve_cognitive_ground_truth,
+    resolve_cognitive_incident_ground_truth,
     resolve_investigation_ground_truth,
     resolve_representative_ground_truth,
     validate_candidates_against_gold,
@@ -144,12 +150,20 @@ def _load_candidate_fragments() -> tuple[list[dict[str, Any]], list[str], list[s
             SELECT l.evaluation_id::text, l.human_verdict, l.ground_truth,
                    l.reviewer_user_id::text, l.created_at,
                    j.guard_type, j.analyzer_output, j.judge_result,
-                   j.serialized_input
+                   j.serialized_input, a.chat_id
             FROM latest l
             JOIN guard_judge_evaluations j ON j.id = l.evaluation_id
+            LEFT JOIN guard_simple_assessments a ON a.id = j.assessment_id
             """
         )
         all_reviews: list[InvestigationReview] = []
+        labels: dict[tuple[str, str], list[ResolvedGroundTruth]] = {}
+        # Situation-level cognitive ground truths (the Cognitive Judge
+        # panel reviews): the situation's staged input is normalized to
+        # the shared snapshot shape BEFORE fingerprinting, exactly like
+        # the derivation — never mixed into the binary investigation
+        # population.
+        cognitive_labels: dict[tuple[str, str], ResolvedGroundTruth] = {}
         for (
             evaluation_id,
             human_verdict,
@@ -160,7 +174,30 @@ def _load_candidate_fragments() -> tuple[list[dict[str, Any]], list[str], list[s
             analyzer_output,
             judge_result,
             serialized_input,
+            chat_id,
         ) in cur.fetchall():
+            if str(guard_type) == "cognitive":
+                resolved = resolve_cognitive_ground_truth(
+                    verdict=str(human_verdict),
+                    ground_truth=dict(ground_truth) if ground_truth else None,
+                    analyzer_output=dict(analyzer_output or {}),
+                    judge_result=dict(judge_result or {}),
+                )
+                if isinstance(resolved, InvestigationRejection):
+                    continue
+                chat_type = (
+                    "group" if str(chat_id or "").endswith("@g.us") else "private"
+                )
+                try:
+                    snapshot = cognitive_situation_snapshot(
+                        _json.loads(serialized_input), chat_type
+                    )
+                    fingerprint = snapshot_content_fingerprint(snapshot)
+                except (TypeError, ValueError):
+                    continue
+                cognitive_labels[(fingerprint, "cognitive")] = resolved
+                labels.setdefault((fingerprint, "cognitive"), []).append(resolved)
+                continue
             try:
                 snapshot = sanitize_conversation_snapshot(_json.loads(serialized_input))
             except (TypeError, ValueError):
@@ -187,7 +224,6 @@ def _load_candidate_fragments() -> tuple[list[dict[str, Any]], list[str], list[s
         # label is never a contradiction; only merge failures (different
         # decisions, or two different explicitly-assigned auxiliary
         # values) fail the identity closed (never silently exported).
-        labels: dict[tuple[str, str], list[ResolvedGroundTruth]] = {}
         for review in all_reviews:
             resolved = resolve_investigation_ground_truth(review)
             if isinstance(resolved, InvestigationRejection):
@@ -253,22 +289,24 @@ def _load_candidate_fragments() -> tuple[list[dict[str, Any]], list[str], list[s
                        ) AS rn
                   FROM guard_incident_reviews r
             )
-            SELECT l.guard_type, l.ground_truth, l.conversation_snapshot
+            SELECT l.guard_type, l.ground_truth, l.corrections,
+                   l.conversation_snapshot,
+                   (a.diagnostics->>'cognitive_status') IS NOT NULL
+                       AS assessment_cognitive
               FROM latest l
+              LEFT JOIN guard_simple_assessments a
+                ON l.guard_type = 'security' AND a.id::text = l.assessment_id
              WHERE l.rn = 1
             """
         )
         incident_review_labels: dict[tuple[str, str], ResolvedGroundTruth] = {}
-        for guard_type, ground_truth, conversation_snapshot in cur.fetchall():
-            payload = dict(ground_truth or {})
-            if "decision" not in payload:
-                continue
-            resolved = ResolvedGroundTruth(
-                decision=bool(payload["decision"]),
-                category=payload.get("category"),
-                child_role=payload.get("child_role"),
-                source="incident_review",
-            )
+        for (
+            guard_type,
+            ground_truth,
+            corrections,
+            conversation_snapshot,
+            assessment_cognitive,
+        ) in cur.fetchall():
             try:
                 snapshot = _json.loads(
                     conversation_snapshot
@@ -278,6 +316,28 @@ def _load_candidate_fragments() -> tuple[list[dict[str, Any]], list[str], list[s
                 fingerprint = snapshot_content_fingerprint(snapshot)
             except (TypeError, ValueError):
                 continue
+            if assessment_cognitive:
+                # A review of a COGNITIVE assessment resolves through
+                # the shared cognitive incident resolver — batch-level
+                # verdicts never invent situation truth — and is keyed
+                # as a 'cognitive' identity, never a binary security one.
+                resolved = resolve_cognitive_incident_ground_truth(
+                    dict(corrections) if corrections else None
+                )
+                if isinstance(resolved, InvestigationRejection):
+                    continue
+                labels.setdefault((fingerprint, "cognitive"), []).append(resolved)
+                incident_review_labels[("cognitive", fingerprint)] = resolved
+                continue
+            payload = dict(ground_truth or {})
+            if "decision" not in payload:
+                continue
+            resolved = ResolvedGroundTruth(
+                decision=bool(payload["decision"]),
+                category=payload.get("category"),
+                child_role=payload.get("child_role"),
+                source="incident_review",
+            )
             labels.setdefault((fingerprint, str(guard_type)), []).append(resolved)
             incident_review_labels[(str(guard_type), fingerprint)] = resolved
         conflicts: set[tuple[str, str]] = set()
@@ -393,10 +453,15 @@ def _load_candidate_fragments() -> tuple[list[dict[str, Any]], list[str], list[s
                     if row is None:
                         cur.execute(
                             """
-                            SELECT ground_truth
-                              FROM guard_incident_reviews
-                             WHERE incident_id = %s AND assessment_id = %s
-                             ORDER BY created_at DESC
+                            SELECT r.ground_truth, r.corrections,
+                                   (a.diagnostics->>'cognitive_status')
+                                       IS NOT NULL AS assessment_cognitive
+                              FROM guard_incident_reviews r
+                              LEFT JOIN guard_simple_assessments a
+                                ON r.guard_type = 'security'
+                               AND a.id::text = r.assessment_id
+                             WHERE r.incident_id = %s AND r.assessment_id = %s
+                             ORDER BY r.created_at DESC
                              LIMIT 1
                             """,
                             (incident_id, review_assessment_id),
@@ -406,19 +471,36 @@ def _load_candidate_fragments() -> tuple[list[dict[str, Any]], list[str], list[s
                             expired_verified.append(case_id)
                             fragments.append(fragment)
                             continue
-                        payload = dict(current[0] or {})
-                        if "decision" not in payload:
-                            excluded.append(
-                                f"{case_id}: approval superseded — the "
-                                "current incident review carries no decision"
+                        if current[2]:
+                            # A cognitive incident review re-verifies
+                            # through the cognitive resolver — batch-level
+                            # verdicts never invent situation truth.
+                            row = resolve_cognitive_incident_ground_truth(
+                                dict(current[1]) if current[1] else None
                             )
-                            continue
-                        row = ResolvedGroundTruth(
-                            decision=bool(payload["decision"]),
-                            category=payload.get("category"),
-                            child_role=payload.get("child_role"),
-                            source="incident_review",
-                        )
+                            if isinstance(row, InvestigationRejection):
+                                excluded.append(
+                                    f"{case_id}: approval superseded — the "
+                                    "current incident review carries no "
+                                    "situation-level ground truth "
+                                    "(batch-level feedback without an "
+                                    "explicit expected policy decision)"
+                                )
+                                continue
+                        else:
+                            payload = dict(current[0] or {})
+                            if "decision" not in payload:
+                                excluded.append(
+                                    f"{case_id}: approval superseded — the "
+                                    "current incident review carries no decision"
+                                )
+                                continue
+                            row = ResolvedGroundTruth(
+                                decision=bool(payload["decision"]),
+                                category=payload.get("category"),
+                                child_role=payload.get("child_role"),
+                                source="incident_review",
+                            )
                     effective = row
                 if investigation_expectation(str(guard_type), effective) != (
                     fragment.get("expectation")
@@ -449,6 +531,19 @@ def _load_candidate_fragments() -> tuple[list[dict[str, Any]], list[str], list[s
                     "longer yields a candidate"
                 )
                 continue
+            if str(guard_type) == "cognitive":
+                # Cognitive re-verification compares the LIVE stage
+                # expectations against the approval-time fragment — the
+                # fragment's evidence ids are the case's opaque ids, so
+                # the live ones are remapped through the stored
+                # approval-time id map first (same ids, same labels).
+                effective = replace(
+                    effective,
+                    stage_expectations=remap_stage_evidence(
+                        effective.stage_expectations,
+                        dict(fragment.get("evidence_id_map") or {}),
+                    ),
+                )
             if investigation_expectation(str(guard_type), effective) != fragment.get(
                 "expectation"
             ):

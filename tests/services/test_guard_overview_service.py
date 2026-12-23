@@ -1919,12 +1919,17 @@ async def test_learning_section_summarizes_and_reconciles() -> None:
     learning = result["sections"]["learning"]
     assert learning["available"] is True
     summary = learning["human_summary"]
-    assert summary["reviewed_situations"] == 5
-    assert summary["confirmed_correct"] == 2
-    assert summary["confirmed_false_positives"] == 2
+    # Situation-level counts cover ONLY the situation units; the
+    # batch-level incident reviews are a separate group.
+    assert summary["reviewed_situations"] == 3
+    assert summary["confirmed_correct"] == 1
+    assert summary["confirmed_false_positives"] == 1
     assert summary["confirmed_false_negatives"] == 1
     assert summary["insufficient_information"] == 0
-    assert summary["situations_with_stage_corrections"] == 2
+    assert summary["incident_reviews"] == 2
+    assert summary["incident_alerts_confirmed"] == 1
+    assert summary["incident_false_positives"] == 1
+    assert summary["units_with_stage_corrections"] == 2
     assert summary["by_source"] == {"cognitive_judge": 3, "incident_review": 2}
     stages = {row["stage"]: row for row in learning["stage_corrections"]}
     assert set(stages) == {
@@ -1999,12 +2004,20 @@ async def test_list_human_feedback_matches_the_summary_counts() -> None:
     result = await service.overview(period="24h")
     summary = result["sections"]["learning"]["human_summary"]
 
-    all_units = await service.list_human_feedback(window="24h")
-    assert all_units["total_matching"] == summary["reviewed_situations"]
+    # Situation-level counts drill into the situation-level listing —
+    # batch-level incident reviews never inflate them.
+    situations_only = await service.list_human_feedback(level="situation", window="24h")
+    assert situations_only["total_matching"] == summary["reviewed_situations"]
+    incidents_only = await service.list_human_feedback(level="incident", window="24h")
+    assert incidents_only["total_matching"] == summary["incident_reviews"]
     fp = await service.list_human_feedback(
         classification="confirmed_false_positive", window="24h"
     )
     assert fp["total_matching"] == summary["confirmed_false_positives"]
+    incident_fp = await service.list_human_feedback(
+        classification="incident_false_positive", window="24h"
+    )
+    assert incident_fp["total_matching"] == summary["incident_false_positives"]
     correct = await service.list_human_feedback(
         classification="confirmed_correct", window="24h"
     )
@@ -2018,12 +2031,14 @@ async def test_list_human_feedback_matches_the_summary_counts() -> None:
     severity = await service.list_human_feedback(stage="severity", window="24h")
     assert severity["total_matching"] == 0
     any_stage = await service.list_human_feedback(stage="any", window="24h")
-    assert any_stage["total_matching"] == summary["situations_with_stage_corrections"]
+    assert any_stage["total_matching"] == summary["units_with_stage_corrections"]
     # Invalid filters are rejected.
     with pytest.raises(ValueError, match="invalid classification"):
         await service.list_human_feedback(classification="confirmed_great")
     with pytest.raises(ValueError, match="invalid feedback stage"):
         await service.list_human_feedback(stage="discovery")
+    with pytest.raises(ValueError, match="invalid feedback level"):
+        await service.list_human_feedback(level="batch")
     with pytest.raises(ValueError, match="cursor requires"):
         await service.list_human_feedback(before_reviewed_at=_NOW, before_unit_id=None)
 
@@ -2125,9 +2140,12 @@ async def test_learning_multiple_sources_same_assessment_stay_distinct() -> None
     service, maker = _service(rows, analysis_mode="cognitive")
     result = await service.overview(period="24h")
     summary = result["sections"]["learning"]["human_summary"]
-    # Two units: one situation, one incident — no double-counting of the
-    # same unit, no merging of different granularities.
-    assert summary["reviewed_situations"] == 2
+    # Two units — one situation, one incident — counted SEPARATELY: no
+    # double-counting, no merging of granularities, and the incident
+    # review never inflates the reviewed-situations count.
+    assert summary["reviewed_situations"] == 1
+    assert summary["incident_reviews"] == 1
+    assert summary["incident_false_positives"] == 1
     assert summary["by_source"] == {"cognitive_judge": 1, "incident_review": 1}
     units = await service.list_human_feedback(window="24h")
     assert sorted(item["unit_id"] for item in units["items"]) == [
@@ -2267,12 +2285,16 @@ async def test_learning_unit_dedup_and_missing_decisions() -> None:
     service, _maker = _service(rows, analysis_mode="cognitive")
     result = await service.overview(period="24h")
     summary = result["sections"]["learning"]["human_summary"]
-    # Two units: the situation (newest review wins) and the incident
-    # (newest review wins) — the missing-decision situation is its own
-    # unit and classifies as insufficient information.
-    assert summary["reviewed_situations"] == 3
+    # Two situation units (the newest review wins per unit — the two
+    # same-unit rows collapse) plus one batch-level incident review,
+    # counted separately; the missing-decision situation classifies as
+    # insufficient information.
+    assert summary["reviewed_situations"] == 2
+    assert summary["incident_reviews"] == 1
+    # The newest review of the deduplicated unit (analyzer_correct)
+    # wins: one confirmation, no stale false positive.
     assert summary["confirmed_correct"] == 1
-    assert summary["confirmed_false_positives"] == 1
+    assert summary["confirmed_false_positives"] == 0
     assert summary["insufficient_information"] == 1
     units = await service.list_human_feedback(window="24h")
     by_unit = {item["unit_id"]: item for item in units["items"]}

@@ -464,8 +464,12 @@ async def test_incident_review_lifecycle_from_messages_to_candidate(
     item = listing["items"][0]
     # A Cognitive incident review derives a COGNITIVE candidate — the
     # three-valued situation decision, never a binary security label.
+    # The situation decision comes ONLY from the operator's explicit
+    # expected-policy correction (this review supplies 'alert'); the
+    # batch-level verdict never invents situation-level ground truth,
+    # and no analyzer situation decision is fabricated for the batch.
     assert item["guard_type"] == "cognitive"
-    assert item["analyzer_decision"] == "alert"
+    assert item["analyzer_decision"] is None
     assert item["judge_decision"] is None
     assert item["human_ground_truth"]["situation_decision"] == "alert"
     assert item["human_ground_truth"]["decision"] is None
@@ -502,7 +506,26 @@ async def test_incident_review_lifecycle_from_messages_to_candidate(
         feedback_text="On reflection this was banter",
     )
     assert edited is not None
-    assert edited["candidate"]["status"] == "conflict"
+    # The edited review carries no explicit expected-policy correction,
+    # so it yields no situation-level candidate (batch-level feedback
+    # never invents situation truth) — and the prior approval is
+    # DURABLY superseded: it can never export again.
+    assert edited["candidate"]["status"] == "no_candidate"
+    async with session_factory() as session:
+        superseded = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT labeling_version->>'superseded' "
+                        "FROM guard_regression_candidate_decisions "
+                        "WHERE guard_type = 'cognitive'"
+                    )
+                )
+            )
+            .scalars()
+            .first()
+        )
+    assert superseded == "true"
     history = await reviews.review_history(
         incident_id=seeded["incident"], assessment_id=seeded["assessment"]
     )
@@ -1083,6 +1106,7 @@ async def test_review_and_candidate_supersession_are_atomic(
         assessment_id=seeded["assessment"],
         reviewer_user_id=reviewer,
         verdict="correct_alert",
+        corrections={"expected_policy_decision": "alert"},
     )
     approved = await candidates.decide(
         evaluation_id=first["review"]["id"],
@@ -1119,7 +1143,10 @@ async def test_review_and_candidate_supersession_are_atomic(
         assessment_id=seeded["assessment"],
         reviewer_user_id=reviewer,
         verdict="false_positive",
-        corrections={"situation_understanding": "banter"},
+        corrections={
+            "expected_policy_decision": "no_alert",
+            "situation_understanding": "banter",
+        },
     )
     assert second["candidate"]["status"] == "conflict"
 
@@ -1256,7 +1283,7 @@ async def test_approved_gold_candidate_reproduces_the_reviewed_input(
         assessment_id=seeded["assessment"],
         reviewer_user_id=reviewer,
         verdict="correct_alert",
-        corrections={"category": "bullying"},
+        corrections={"category": "bullying", "expected_policy_decision": "alert"},
     )
     approved = await candidates.decide(
         evaluation_id=submitted["review"]["id"],
@@ -1303,3 +1330,151 @@ async def test_approved_gold_candidate_reproduces_the_reviewed_input(
     assert [(m["sender"], m["text"]) for m in stored["messages"]] == expected
     assert stored["review"]["incident_id"] == seeded["incident"]
     assert stored["review"]["assessment_id"] == seeded["assessment"]
+
+
+async def test_cognitive_incident_review_without_explicit_policy_is_batch_level(
+    session_factory, clean_db
+) -> None:
+    """A Cognitive incident review WITHOUT an explicit expected-policy
+    correction is BATCH-level feedback: it yields no situation-level
+    ground truth (never invented from the verdict) — but its structured
+    stage corrections are preserved, and its batch-level verdict shows
+    in the learning section's separate incident group."""
+    seeded = await _seed_security_incident(session_factory, phone="+972500000627")
+    reviewer = await _insert_user(session_factory, "+972500000628", "R")
+    _overview, candidates, reviews = _services(session_factory)
+    submitted = await reviews.record_review(
+        incident_id=seeded["incident"],
+        assessment_id=seeded["assessment"],
+        reviewer_user_id=reviewer,
+        verdict="false_positive",
+        corrections={"severity": "low"},
+    )
+    assert submitted is not None
+    candidate = submitted["candidate"]
+    # No situation-level ground truth is invented from the batch verdict.
+    assert candidate["status"] == "no_candidate"
+    assert candidate["status_reason"] == (
+        "batch-level incident feedback — no situation-level ground truth "
+        "without an explicit expected policy decision"
+    )
+    assert candidate["human_ground_truth"] is None
+    # The batch-level review IS counted in the learning section — as an
+    # incident review, never as a reviewed situation.
+    overview = _overview
+    learning = await overview.overview(period="all")
+    summary = learning["sections"]["learning"]["human_summary"]
+    assert summary["incident_reviews"] == 1
+    assert summary["incident_false_positives"] == 1
+    assert summary["reviewed_situations"] == 0
+    units = await overview.list_human_feedback(level="incident", window="all")
+    assert units["total_matching"] == 1
+    unit = units["items"][0]
+    assert unit["classification"] == "incident_false_positive"
+    # The structured stage corrections ride the unit (human-confirmed
+    # feedback) even though no situation decision was invented.
+    assert unit["stage_corrections"] == {
+        "severity": [{"expected": {"harm_severity": "low"}}]
+    }
+    assert unit["human_decision"] is None
+    assert candidates is not None
+
+
+async def test_incident_review_service_validation_branches(
+    session_factory, clean_db
+) -> None:
+    """The incident review service's remaining validation branches: the
+    newsletter channel classification, the category/child-role fills
+    from corrections into the explicit ground truth, the no-input-ids
+    refusal, and the string-payload _same_payload fallback."""
+    seeded = await _seed_security_incident(session_factory, phone="+972500000637")
+    reviewer = await _insert_user(session_factory, "+972500000638", "R")
+    _overview, candidates, reviews = _services(session_factory)
+
+    # Category and child-role corrections fill the explicit ground truth
+    # (the review event carries them even when no ground truth was
+    # supplied explicitly).
+    submitted = await reviews.record_review(
+        incident_id=seeded["incident"],
+        assessment_id=seeded["assessment"],
+        reviewer_user_id=reviewer,
+        verdict="correct_alert",
+        corrections={"category": "bullying", "child_role": "target"},
+    )
+    assert submitted["review"]["ground_truth"]["category"] == "bullying"
+    assert submitted["review"]["ground_truth"]["child_role"] == "target"
+    assert candidates is not None
+
+    # An assessment with NO recorded analyzer input ids refuses the
+    # review (the snapshot cannot be pinned faithfully).
+    child = await _insert_user(session_factory, "+972500000639", "Noa")
+    conn = await _insert_connection(session_factory, child)
+    no_input = await _insert_security_assessment(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat="empty@lid",
+        created_at=NOW - timedelta(hours=2),
+        evidence=[],
+        inputs=[],
+        window_start=NOW - timedelta(hours=3),
+        window_end=NOW - timedelta(hours=2),
+        diagnostics=_cognitive_diagnostics([]),
+    )
+    async with session_factory() as session:
+        incident_row = (
+            (
+                await session.execute(
+                    text(
+                        "INSERT INTO alerted_incidents (id, alert_type, child_user_id,"
+                        " chat_id, summary, severity_summary, created_at,"
+                        " last_seen_at, assessment_ids, evidence_message_ids)"
+                        " VALUES ("
+                        "'inc-empty', 'security', CAST(:child AS uuid), 'empty@lid',"
+                        " 's', 's', now(), now(), CAST(:assessment AS jsonb),"
+                        " '[]'::jsonb) RETURNING id"
+                    ),
+                    {"child": child, "assessment": json.dumps([no_input])},
+                )
+            )
+            .scalars()
+            .one()
+        )
+        await session.commit()
+    with pytest.raises(ValueError, match="no analyzer input messages"):
+        await reviews.record_review(
+            incident_id=str(incident_row),
+            assessment_id=no_input,
+            reviewer_user_id=reviewer,
+            verdict="correct_alert",
+        )
+
+    # The _same_payload JSON-string fallback: a stored latest event whose
+    # JSONB columns come back as strings compares equal to the same
+    # payload (idempotent resubmission detection).
+    from echo_v2.services.guard_incident_review_service import _same_payload
+
+    assert _same_payload(
+        {
+            "ground_truth": json.dumps({"decision": True}),
+            "corrections": json.dumps({"severity": "low"}),
+            "feedback_text": None,
+        },
+        {
+            "ground_truth": {"decision": True},
+            "corrections": {"severity": "low"},
+            "feedback_text": None,
+        },
+    )
+    assert not _same_payload(
+        {
+            "ground_truth": "not-json{",
+            "corrections": "{}",
+            "feedback_text": None,
+        },
+        {
+            "ground_truth": {"decision": True},
+            "corrections": {},
+            "feedback_text": None,
+        },
+    )

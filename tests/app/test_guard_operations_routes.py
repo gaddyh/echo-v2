@@ -316,6 +316,8 @@ class FakeRegressionCandidatesService:
                 "in_gold": 0,
                 "rejected_or_unavailable": 0,
             },
+            "population": kwargs.get("population"),
+            "total_matching": 1,
             "gold_source": {
                 "available": True,
                 "sha256": "deadbeef",
@@ -516,6 +518,8 @@ class FakeReviewSamplingService:
         self.label_calls.append(kwargs)
         if kwargs["label"] not in ("true", "false", "insufficient_information"):
             raise ValueError("invalid human label")
+        if not kwargs["sample_id"].startswith("11111111"):
+            return None
         return self.reveal_payload
 
 
@@ -2521,3 +2525,101 @@ async def test_judge_agreement_route_validation_guards() -> None:
     assert unauthorized.status_code == 401
     assert unwired.status_code == 503
     assert cognitive_unwired.status_code == 503
+
+
+async def test_review_sample_and_judge_route_guards() -> None:
+    """The remaining review-samples and judge route guards: invalid
+    cursors/statuses, unwired services (503), missing samples (404) and
+    binary judge filter validation."""
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    sampling = FakeReviewSamplingService()
+    judges = FakeGuardJudgesService()
+    candidates = FakeRegressionCandidatesService()
+    async with _client(
+        FakeOperationsService(),
+        tokens,
+        {"admin"},
+        FakeOpsSnapshot(),
+        judges=judges,
+        review_sampling=sampling,
+        candidates=candidates,
+    ) as client:
+        bad_status = await client.get(
+            "/api/debug/guard/admin/review-samples",
+            params={"status": "maybe"},
+            cookies={"wls": admin_session},
+        )
+        bad_guard = await client.get(
+            "/api/debug/guard/admin/review-samples",
+            params={"guard_type": "cognitive"},
+            cookies={"wls": admin_session},
+        )
+        bad_cursor = await client.get(
+            "/api/debug/guard/admin/review-samples",
+            params={"before_created_at": "2026-12-14T00:00:00+00:00"},
+            cookies={"wls": admin_session},
+        )
+        missing = await client.get(
+            "/api/debug/guard/admin/review-samples/22222222-2222-2222-2222-222222222222",
+            cookies={"wls": admin_session},
+        )
+        label_missing = await client.post(
+            "/api/debug/guard/admin/review-samples/"
+            "22222222-2222-2222-2222-222222222222/label",
+            json={"label": "true"},
+            cookies={"wls": admin_session},
+        )
+        bad_binary_mode = await client.get(
+            "/api/debug/guard/admin/judge-evaluations",
+            params={"analyzer_mode": "cognitive"},
+            cookies={"wls": admin_session},
+        )
+        bad_binary_decision = await client.get(
+            "/api/debug/guard/admin/judge-evaluations",
+            params={"judge_decision": "maybe"},
+            cookies={"wls": admin_session},
+        )
+        unauthorized = await client.get(
+            "/api/debug/guard/admin/review-samples",
+        )
+    async with _client(
+        FakeOperationsService(), tokens, {"admin"}, FakeOpsSnapshot()
+    ) as client:
+        unwired_queue = await client.get(
+            "/api/debug/guard/admin/review-samples",
+            cookies={"wls": admin_session},
+        )
+        unwired_detail = await client.get(
+            "/api/debug/guard/admin/review-samples/11111111-1111-1111-1111-111111111111",
+            cookies={"wls": admin_session},
+        )
+        unwired_label = await client.post(
+            "/api/debug/guard/admin/review-samples/"
+            "11111111-1111-1111-1111-111111111111/label",
+            json={"label": "true"},
+            cookies={"wls": admin_session},
+        )
+        unwired_quality = await client.get(
+            "/api/debug/guard/admin/quality-estimates",
+            cookies={"wls": admin_session},
+        )
+        unwired_judges_snapshot = await client.get(
+            "/api/debug/guard/admin/judges",
+            cookies={"wls": admin_session},
+        )
+
+    assert bad_status.status_code == 422
+    assert bad_guard.status_code == 422
+    assert bad_cursor.status_code == 422
+    assert missing.status_code == 404
+    assert label_missing.status_code == 404
+    assert bad_binary_mode.status_code == 422
+    assert bad_binary_decision.status_code == 422
+    assert unauthorized.status_code == 401
+    assert unwired_queue.status_code == 503
+    assert unwired_detail.status_code == 503
+    assert unwired_label.status_code == 503
+    assert unwired_quality.status_code == 503
+    assert unwired_judges_snapshot.status_code == 503

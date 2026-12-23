@@ -416,6 +416,10 @@ async def test_correction_latest_verdict_wins_with_full_audit(
             "incident_review": 0,
             "cognitive_judge": 0,
         },
+        "by_population": {
+            "current": {"awaiting_approval": 0, "approved": 0},
+            "legacy": {"awaiting_approval": 0, "approved": 0},
+        },
     }
     assert len(listing["items"]) == 1
     item = listing["items"][0]
@@ -692,6 +696,10 @@ async def test_approved_candidate_survives_evaluation_deletion(
             "representative": 0,
             "incident_review": 0,
             "cognitive_judge": 0,
+        },
+        "by_population": {
+            "current": {"awaiting_approval": 0, "approved": 0},
+            "legacy": {"awaiting_approval": 0, "approved": 0},
         },
     }
     async with session_factory() as session:

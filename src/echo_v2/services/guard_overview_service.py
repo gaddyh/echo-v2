@@ -247,15 +247,20 @@ COGNITIVE_SITUATION_STAGE = "dual_identity"
 GUARD_OVERVIEW_FAILURE_STATUSES = ("terminal", "pending")
 
 #: The human-confirmation classifications of the learning section. The
-#: three confirmations are mutually exclusive per reviewed unit and are
-#: always HUMAN-confirmed analyzer correctness — never judge opinions and
-#: never parent-perceived usefulness (a negative parent rating is not a
-#: false-positive label).
+#: situation-level confirmations are mutually exclusive per reviewed
+#: situation and are always HUMAN-confirmed analyzer correctness — never
+#: judge opinions and never parent-perceived usefulness (a negative
+#: parent rating is not a false-positive label). The incident-level
+#: labels are BATCH-level verdicts (an incident review confirms the
+#: incident's alert for the batch) and are presented separately — never
+#: counted as situation confirmations.
 GUARD_HUMAN_FEEDBACK_CLASSIFICATIONS = (
     "confirmed_correct",
     "confirmed_false_positive",
     "confirmed_false_negative",
     "insufficient_information",
+    "incident_alert_confirmed",
+    "incident_false_positive",
 )
 
 #: The feedback sources of the learning section's reviewed units.
@@ -854,7 +859,7 @@ class GuardOverviewService:
                    u.first_name AS child_name
             FROM reviewed r
             LEFT JOIN users u ON u.id = r.child_user_id::uuid
-            WHERE (:since IS NULL OR reviewed_at >= :since)
+            WHERE (CAST(:since AS timestamptz) IS NULL OR reviewed_at >= :since)
             ORDER BY assessment_id, situation_key, reviewed_at DESC
             """,
             {"since": since},
@@ -884,7 +889,7 @@ class GuardOverviewService:
                 ON l.guard_type = 'security' AND a.id::text = l.assessment_id
               LEFT JOIN users u ON u.id = i.child_user_id::uuid
              WHERE l.rn = 1
-               AND (:since IS NULL OR l.created_at >= :since)
+               AND (CAST(:since AS timestamptz) IS NULL OR l.created_at >= :since)
             """,
             {"since": since},
         )
@@ -966,14 +971,18 @@ class GuardOverviewService:
         }
 
     def _incident_unit(self, row: dict[str, Any]) -> dict[str, Any]:
-        """One reviewed incident unit from an operator incident review."""
+        """One reviewed incident unit from an operator incident review.
+
+        Batch-level feedback, kept strictly separate from situation-level
+        reviews: the verdict confirms the incident's ALERT for the batch
+        (alert confirmed / false positive) — no situation-level ground
+        truth is invented from it. The structured corrections are
+        stage-level human feedback and ride the unit; the explicit
+        expected-policy correction is shown as the batch-level policy
+        expectation, never as a situation decision.
+        """
         verdict = str(row["verdict"])
         corrections = row["corrections"] if isinstance(row["corrections"], dict) else {}
-        classification = (
-            "confirmed_false_positive"
-            if verdict == "false_positive"
-            else "confirmed_correct"
-        )
         cognitive = bool(row["assessment_cognitive"])
         return {
             "kind": "incident",
@@ -984,10 +993,15 @@ class GuardOverviewService:
             "child_user_id": str(row["child_user_id"]),
             "child_name": row["child_name"],
             "verdict": verdict,
-            "classification": classification,
+            "classification": (
+                "incident_false_positive"
+                if verdict == "false_positive"
+                else "incident_alert_confirmed"
+            ),
             "analyzer_decision": "alert",
             "judge_decision": None,
-            "human_decision": (
+            "human_decision": None,
+            "expected_policy_decision": (
                 corrections.get("expected_policy_decision") if cognitive else None
             ),
             "stage_corrections": (
@@ -1008,16 +1022,21 @@ class GuardOverviewService:
         opinions (the Cognitive Judge's stage feedback — a model under
         evaluation, rendered in the investigation panels and the
         agreement matrix, never here), human-confirmed analyzer
-        correctness (this section's confirmations, from incident reviews
-        and Cognitive Judge panel reviews) and parent-perceived
+        correctness (this section's confirmations) and parent-perceived
         notification usefulness (the parent feedback subsection — a
-        rating is never an analyzer-correctness label). Targeted
-        reviews are NOT representative samples: nothing here enters the
-        representative sampling frame, the PPI estimates or the
-        agreement matrices.
+        rating is never an analyzer-correctness label). Batch-level
+        incident reviews and situation-level reviews are counted and
+        presented SEPARATELY — an incident review confirms the
+        incident's alert for the batch and never invents situation-level
+        ground truth. Targeted reviews are NOT representative samples:
+        nothing here enters the representative sampling frame, the PPI
+        estimates or the agreement matrices.
         """
         units = await self._human_feedback_units(session, bounds["since"])
-        by_classification = Counter(unit["classification"] for unit in units)
+        situations = [unit for unit in units if unit["kind"] == "situation"]
+        incidents = [unit for unit in units if unit["kind"] == "incident"]
+        by_classification = Counter(unit["classification"] for unit in situations)
+        by_incident = Counter(unit["classification"] for unit in incidents)
         by_source = Counter(unit["source"] for unit in units)
         stage_situations: Counter[str] = Counter()
         stage_corrections: Counter[str] = Counter()
@@ -1033,7 +1052,7 @@ class GuardOverviewService:
         return {
             "available": True,
             "human_summary": {
-                "reviewed_situations": len(units),
+                "reviewed_situations": len(situations),
                 "confirmed_correct": by_classification["confirmed_correct"],
                 "confirmed_false_positives": by_classification[
                     "confirmed_false_positive"
@@ -1044,7 +1063,10 @@ class GuardOverviewService:
                 "insufficient_information": by_classification[
                     "insufficient_information"
                 ],
-                "situations_with_stage_corrections": len(
+                "incident_reviews": len(incidents),
+                "incident_alerts_confirmed": by_incident["incident_alert_confirmed"],
+                "incident_false_positives": by_incident["incident_false_positive"],
+                "units_with_stage_corrections": len(
                     {unit["unit_id"] for unit in units if unit["stage_corrections"]}
                 ),
                 "by_source": {
@@ -1061,28 +1083,30 @@ class GuardOverviewService:
                 for stage in COGNITIVE_FEEDBACK_STAGES
             ],
             "notes": (
-                "Reviewed situations are deduplicated review units: "
-                "situation-level Cognitive Judge panel reviews (one per "
-                "assessment + situation — repeated reviews and re-judged "
-                "situations count once) and operator incident reviews "
-                "(one per incident + assessment — incidents persist no "
-                "situation key, so an incident review is its own unit and "
-                "never merges with a situation review of the same batch). "
-                "Confirmed correct / false positive / false negative are "
-                "HUMAN-confirmed analyzer correctness, resolved exactly "
-                "like the regression-candidate ground truth (explicit "
-                "ground truth wins; analyzer_correct endorses the "
-                "analyzer; judge_correct endorses the judge's final "
+                "Reviewed situations are DEDUPLICATED SITUATION-LEVEL "
+                "reviews: Cognitive Judge panel reviews, one per "
+                "assessment + situation (repeated reviews and re-judged "
+                "situations count once). Operator incident reviews are "
+                "BATCH-LEVEL feedback and are counted separately — an "
+                "incident review confirms the incident's alert for the "
+                "batch (alert confirmed / false positive) and never "
+                "invents situation-level ground truth; it is its own unit "
+                "(incidents persist no situation key) and never merges "
+                "with a situation review of the same batch. Situation "
+                "confirmations (correct / false positive / false negative) "
+                "are HUMAN-confirmed analyzer correctness, resolved "
+                "exactly like the regression-candidate ground truth "
+                "(explicit ground truth wins; analyzer_correct endorses "
+                "the analyzer; judge_correct endorses the judge's final "
                 "judgment) — never judge opinions and never parent "
                 "usefulness. A human 'review' ground truth that disagrees "
                 "with a determinable analyzer outcome counts as "
                 "insufficient information, never a forced confirmation. "
                 "Stage counts are human-confirmed corrections only — "
                 "judge-suggested corrections stay in the investigation "
-                "panels, clearly separate. Incident reviews can only "
-                "confirm correct alerts or false positives (they review "
-                "incidents); false negatives are confirmed through "
-                "situation-level reviews of no-alert/review situations. "
+                "panels, clearly separate. False negatives are confirmed "
+                "through situation-level reviews of no-alert/review "
+                "situations (incident reviews only review alerts). "
                 "Historical Security/Exposure/Universal reviews are "
                 "excluded from this population (accessible via the "
                 "regression-candidates view). Targeted reviews are not "
@@ -1098,6 +1122,7 @@ class GuardOverviewService:
         classification: str | None = None,
         stage: str | None = None,
         source: str | None = None,
+        level: str | None = None,
         window: str = "all",
         limit: int = 50,
         before_reviewed_at: datetime | None = None,
@@ -1107,7 +1132,10 @@ class GuardOverviewService:
 
         The exact population behind the learning section's counts (the
         same unit derivation and the same filters), so every chip count
-        equals its drill-down total by construction.
+        equals its drill-down total by construction. ``level`` selects
+        the review granularity (``situation`` / ``incident`` — batch and
+        situation reviews are never mixed into one count); a situation
+        classification filter implies the situation level.
         """
         if window not in ("today", "24h", "7d", "30d", "all"):
             raise ValueError(f"invalid human-feedback window: {window}")
@@ -1123,6 +1151,8 @@ class GuardOverviewService:
             raise ValueError(f"invalid feedback stage: {stage}")
         if source is not None and source not in GUARD_HUMAN_FEEDBACK_SOURCES:
             raise ValueError(f"invalid feedback source: {source}")
+        if level is not None and level not in ("situation", "incident"):
+            raise ValueError(f"invalid feedback level: {level}")
         if (before_reviewed_at is None) != (before_unit_id is None):
             raise ValueError(
                 "cursor requires both before_reviewed_at and before_unit_id"
@@ -1131,10 +1161,25 @@ class GuardOverviewService:
         since = period_since(window, now) if window != "all" else None
         async with self._session_factory() as session:
             units = await self._human_feedback_units(session, since)
+        if level is not None:
+            units = [u for u in units if u["kind"] == level]
         if classification is not None:
-            units = [u for u in units if u["classification"] == classification]
+            # Situation classifications apply to situation-level reviews
+            # only; incident classifications to batch-level incident
+            # reviews — the two granularities never mix in one count.
+            units = [
+                u
+                for u in units
+                if u["classification"] == classification
+                and u["kind"]
+                == (
+                    "incident"
+                    if classification.startswith("incident_")
+                    else "situation"
+                )
+            ]
         if stage == "any":
-            # The "situations with stage corrections" chip: every unit
+            # The "units with stage corrections" chip: every unit
             # carrying at least one human-confirmed stage correction.
             units = [u for u in units if u["stage_corrections"]]
         elif stage is not None:
@@ -1167,6 +1212,7 @@ class GuardOverviewService:
             "classification": classification,
             "stage": stage,
             "source": source,
+            "level": level,
             "window": window,
             "since": since,
             "total_matching": total_matching,

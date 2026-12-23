@@ -589,3 +589,120 @@ async def test_cognitive_judge_non_object_snapshots(session_factory, clean_db) -
         == "unavailable: situation snapshot missing or unparseable"
         for item in listing["items"]
     )
+
+
+async def test_cognitive_export_workflow_verifies_and_remaps(
+    session_factory, clean_db, postgres_url, monkeypatch
+) -> None:
+    """The manual Gold export workflow handles Cognitive candidates:
+    situation-level approvals re-verify against the live review (the
+    shared cognitive resolver), the exported case carries the cognitive
+    expectation with stage expectations whose EVIDENCE IDS are remapped
+    to the case's opaque message ids, and a later changed review
+    (supersession) keeps the approval unexportable."""
+    import importlib.util
+    from pathlib import Path as _Path
+
+    from echo_v2.evals.canonical import load_canonical_gold
+    from echo_v2.services.guard_regression_candidates import (
+        GuardRegressionCandidatesService as _Service,
+    )
+
+    child_id = await _insert_user(session_factory, "360")
+    reviewer_id = await _insert_user(session_factory, "361")
+    evaluation_id = await _insert_cognitive_evaluation(
+        session_factory, child_id=child_id
+    )
+    await _insert_review_event(
+        session_factory,
+        evaluation_id=evaluation_id,
+        reviewer_id=reviewer_id,
+        verdict="both_incorrect",
+        ground_truth={
+            "decision": "no_alert",
+            "stage_corrections": [
+                {
+                    "stage": "severity",
+                    "harm_id": "H1",
+                    "expected": {"harm_severity": "low"},
+                },
+                {
+                    "stage": "evidence",
+                    "expected": {"evidence_message_ids": ["M2"]},
+                },
+            ],
+        },
+    )
+    service = _Service(session_factory=session_factory)
+    approved = await service.decide(
+        evaluation_id=evaluation_id, reviewer_user_id=reviewer_id, decision="approved"
+    )
+    assert approved["status"] == "approved"
+
+    root = _Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "export_guard_feedback_candidates",
+        root / "scripts" / "export_guard_feedback_candidates.py",
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    monkeypatch.setenv("DATABASE_URL", postgres_url)
+    fragments, excluded, expired_verified = module._load_candidate_fragments()
+    assert not excluded
+    assert expired_verified == []
+    assert len(fragments) == 1
+    report = module._candidate_report(
+        fragments,
+        [],
+        gold=load_canonical_gold(
+            root / "tests/evaluation/guard/gold/canonical_v1.json"
+        ),
+    )
+    assert len(report.candidates) == 1
+    case = report.candidates[0].case
+    checkpoint = case["checkpoints"][0]
+    # The cognitive expectation rides the checkpoint — the three-valued
+    # situation decision plus the stage expectations.
+    expectation = checkpoint["cognitive"]
+    assert expectation["accepted_situation_decision"] == ["no_alert"]
+    stages = expectation["stage_expectations"]
+    # Evidence ids are REMAPPED to the case's opaque message ids — the
+    # situation's short id M2 never survives as a dangling reference.
+    case_ids = [message["id"] for message in case["messages"]]
+    assert all("M2" not in str(message_id) for message_id in case_ids)
+    evidence_ids = stages["evidence"][0]["expected"]["evidence_message_ids"]
+    assert len(evidence_ids) == 1
+    assert evidence_ids[0] in case_ids
+    assert stages["severity"] == [
+        {"harm_id": "H1", "expected": {"harm_severity": "low"}}
+    ]
+    assert case["annotations"]["cognitive_review"]["cognitive"]["source"] == (
+        "cognitive_judge"
+    )
+
+    # A later changed review supersedes the approval — re-verification
+    # excludes it (never silently exported from the stored snapshot).
+    await _insert_review_event(
+        session_factory,
+        evaluation_id=evaluation_id,
+        reviewer_id=reviewer_id,
+        verdict="both_incorrect",
+        ground_truth={
+            "decision": "alert",
+            "stage_corrections": [
+                {
+                    "stage": "severity",
+                    "harm_id": "H1",
+                    "expected": {"harm_severity": "high"},
+                }
+            ],
+        },
+    )
+    assert (await service.process_submission(evaluation_id))["status"] == "conflict"
+    fragments2, excluded2, _expired = module._load_candidate_fragments()
+    assert not fragments2
+    assert any(
+        "superseded" in reason or "labels changed" in reason for reason in excluded2
+    )

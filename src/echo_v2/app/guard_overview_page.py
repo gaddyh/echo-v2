@@ -190,6 +190,7 @@ tr.clickable:hover td{background:#f3f8ff}
 <p class="caption" id="candidates-caption">Human validations from BOTH feedback sources — investigation panels and blind representative reviews — become canonical-Gold regression candidates immediately and synchronously. Approval records the decision only — Gold incorporation stays the manual export → PR merge → <code>sync_guard_datasets.py</code> workflow. Approving or rejecting a candidate never affects the quality estimates above the estimator.</p>
 <div id="candidate-summary"></div>
 <div class="toolbar"><label for="candidate-guard-filter">Guard</label><select id="candidate-guard-filter"><option value="">All guards</option><option value="cognitive">Cognitive</option><option value="security">Security</option><option value="exposure">Exposure</option><option value="newsletter">Newsletter</option></select>
+<label for="candidate-population-filter">Population</label><select id="candidate-population-filter"><option value="">All populations</option><option value="current">Current analyzers (Cognitive + Newsletter)</option><option value="legacy">Legacy (Security / Exposure)</option></select>
 <label for="candidate-source-filter">Source</label><select id="candidate-source-filter"><option value="">All sources</option><option value="investigation">Investigation</option><option value="representative">Representative</option><option value="incident_review">Incident review</option><option value="cognitive_judge">Cognitive Judge review</option></select>
 <label for="candidate-status-filter">Status</label><select id="candidate-status-filter"><option value="">All statuses</option><option value="awaiting_approval">Awaiting approval</option><option value="approved">Approved</option><option value="conflict">Conflicts</option><option value="in_gold">In Gold</option><option value="rejected">Rejected</option><option value="no_candidate">No candidate</option><option value="unavailable">Unavailable</option></select></div>
 <div id="candidate-list"></div>
@@ -571,7 +572,7 @@ function renderValue(overview,ops){
 // judge suggestion is never a human confirmation, and a parent rating
 // is never an analyzer-correctness label.
 const STAGE_LABELS={identity:'Identity',reality:'Reality',mode:'Communication mode',harm_identification:'Harm identification',severity:'Severity',likelihood:'Likelihood',evidence:'Evidence selection',final:'Final decision'};
-const CLASSIFICATION_LABELS={confirmed_correct:'Confirmed correct',confirmed_false_positive:'Confirmed false positives',confirmed_false_negative:'Confirmed false negatives',insufficient_information:'Insufficient information'};
+const CLASSIFICATION_LABELS={confirmed_correct:'Confirmed correct',confirmed_false_positive:'Confirmed false positives',confirmed_false_negative:'Confirmed false negatives',insufficient_information:'Insufficient information',incident_alert_confirmed:'Incident alerts confirmed',incident_false_positive:'Incident false positives'};
 function learningLink(count,filters){
   const zero=count===0;
   const attrs=Object.entries(filters||{}).filter(([,v])=>v!==null&&v!==undefined&&v!=='').map(([k,v])=>`data-hf-${k}="${esc(v)}"`).join(' ');
@@ -584,20 +585,35 @@ function renderLearning(overview,ops){
   if(!learning.available){body.innerHTML=`<p class="empty">Human feedback learning unavailable (${esc(learning.error||'cognitive modes only')}).</p>`;return}
   const s=learning.human_summary||{};
   const stages=learning.stage_corrections||[];
-  const stageHtml=stages.map(st=>`<div class="chip" title="${esc(STAGE_LABELS[st.stage]||st.stage)} — situations with human-confirmed corrections at this stage (judge suggestions excluded)"><b>${learningLink(st.situations,{stage:st.stage})}</b> ${esc(STAGE_LABELS[st.stage]||st.stage)} · ${num(st.corrections)} correction(s)</div>`).join('');
+  const stageHtml=stages.map(st=>`<div class="chip" title="${esc(STAGE_LABELS[st.stage]||st.stage)} — reviewed units with human-confirmed corrections at this stage (judge suggestions excluded)"><b>${learningLink(st.situations,{stage:st.stage})}</b> ${esc(STAGE_LABELS[st.stage]||st.stage)} · ${num(st.corrections)} correction(s)</div>`).join('');
   const helpful=feedback.available?(feedback.helpful||0):null,notHelpful=feedback.available?(feedback.not_helpful||0):null;
   const parentFeedbackChip=(count,rating)=>`<b>${count===null?'<span class="na">N/A</span>':`<button type="button" class="count-link" data-parent-feedback-drill data-rating="${esc(rating)}" data-window="${esc($('judge-period').value)}">${count.toLocaleString()}</button>`}</b>`;
+  // Pending/approved Gold candidate counts are scoped to the CURRENT
+  // analyzer population (Cognitive + Newsletter) and clickable into the
+  // candidate table with the same filters; legacy candidates stay
+  // accessible through the candidate filters below.
+  const byPopulation=(state.candidateSummary&&state.candidateSummary.by_population)||{};
+  const currentPending=(byPopulation.current||{}).awaiting_approval;
+  const currentApproved=(byPopulation.current||{}).approved;
+  const goldChip=(count,status)=>count===null||count===undefined?'<b>—</b>':`<b><button type="button" class="count-link" data-gold-candidate-drill data-status="${esc(status)}" data-population="current" title="Open these candidates in the regression-candidate table (current analyzer population)">${count.toLocaleString()}</button></b>`;
   body.innerHTML=`
 <h3>Human Reviews</h3>
-<p class="tiny">Human-confirmed analyzer correctness from incident reviews and Cognitive Judge panel reviews — deduplicated review units; never judge opinions, never parent usefulness, never a representative sample (nothing here enters the accuracy estimates).</p>
+<p class="tiny">Human-confirmed analyzer correctness — never judge opinions, never parent usefulness, never a representative sample (nothing here enters the accuracy estimates). Situation-level reviews (Cognitive Judge panels) and batch-level incident reviews are counted and presented SEPARATELY: an incident review confirms the incident's alert for the batch and never invents situation-level ground truth.</p>
 <div class="counters">
-<div class="chip">Reviewed situations<b>${learningLink(s.reviewed_situations,{})}</b></div>
+<div class="chip">Reviewed situations<b>${learningLink(s.reviewed_situations,{level:'situation'})}</b></div>
 <div class="chip">Confirmed correct decisions<b>${learningLink(s.confirmed_correct,{classification:'confirmed_correct'})}</b></div>
 <div class="chip">Confirmed false positives<b>${learningLink(s.confirmed_false_positives,{classification:'confirmed_false_positive'})}</b></div>
 <div class="chip">Confirmed false negatives<b>${learningLink(s.confirmed_false_negatives,{classification:'confirmed_false_negative'})}</b></div>
-<div class="chip">Situations with stage corrections<b>${learningLink(s.situations_with_stage_corrections,{stage:'any'})}</b></div>
-<div class="chip">Pending Gold candidates<b id="learning-pending">—</b></div>
-<div class="chip">Approved Gold candidates<b id="learning-approved">—</b></div>
+<div class="chip">Insufficient information<b>${learningLink(s.insufficient_information,{classification:'insufficient_information'})}</b></div>
+<div class="chip">Reviewed units with stage corrections<b>${learningLink(s.units_with_stage_corrections,{stage:'any'})}</b></div>
+<div class="chip">Pending Gold candidates · current analyzers${goldChip(currentPending,'awaiting_approval')}</div>
+<div class="chip">Approved Gold candidates · current analyzers${goldChip(currentApproved,'approved')}</div>
+</div>
+<h4>Incident reviews · batch-level</h4>
+<div class="counters">
+<div class="chip">Incident reviews (batch)<b>${learningLink(s.incident_reviews,{level:'incident'})}</b></div>
+<div class="chip">Incident alerts confirmed<b>${learningLink(s.incident_alerts_confirmed,{classification:'incident_alert_confirmed'})}</b></div>
+<div class="chip">Incident false positives<b>${learningLink(s.incident_false_positives,{classification:'incident_false_positive'})}</b></div>
 </div>
 <h3>Learning by cognitive stage</h3>
 <p class="tiny">Human-confirmed corrections per stage — judge-suggested corrections are shown separately inside each investigation panel and never counted here. Click a stage to open the situations with the original analyzer decision, the judge opinion when available, and the human-approved correction.</p>
@@ -619,6 +635,7 @@ async function loadHumanFeedback(filters,append=false){
   if(active.classification)q.set('classification',active.classification);
   if(active.stage)q.set('stage',active.stage);
   if(active.source)q.set('source',active.source);
+  if(active.level)q.set('level',active.level);
   if(append&&humanFeedbackCursor){q.set('before_reviewed_at',humanFeedbackCursor.reviewed_at);q.set('before_unit_id',humanFeedbackCursor.unit_id)}
   const r=await fetch('/api/debug/guard/admin/overview/human-feedback?'+q);
   if(!r.ok){if(!append&&seq===humanFeedbackSeq)$('human-feedback-list').innerHTML=unavailable('human feedback list');return}
@@ -627,6 +644,8 @@ async function loadHumanFeedback(filters,append=false){
   humanFeedbackItems=append?humanFeedbackItems.concat(d.items||[]):(d.items||[]);
   humanFeedbackCursor=d.next_cursor;
   const titleBits=['Human feedback'];
+  if(active.level==='situation')titleBits.push('situation-level');
+  if(active.level==='incident')titleBits.push('batch-level incident reviews');
   if(active.classification)titleBits.push(CLASSIFICATION_LABELS[active.classification]||active.classification);
   if(active.stage)titleBits.push(STAGE_LABELS[active.stage]||active.stage);
   if(active.source)titleBits.push(active.source==='cognitive_judge'?'Cognitive Judge reviews':'Incident reviews');
@@ -634,7 +653,7 @@ async function loadHumanFeedback(filters,append=false){
   $('human-feedback-title').textContent=titleBits.join(' · ');
   $('human-feedback-browser').hidden=false;
   const correctionText=sc=>sc?Object.entries(sc).map(([stage,items])=>`${STAGE_LABELS[stage]||stage}: ${items.map(item=>item.harm_id?`${item.harm_id} ${JSON.stringify(item.expected)}`:JSON.stringify(item.expected)).join('; ')}`).join(' · '):'—';
-  const rows=humanFeedbackItems.map(x=>`<tr class="clickable"${x.evaluation_id?` data-judge-evaluation-id="${esc(x.evaluation_id)}"`:` data-incident-id="${esc(x.incident_id)}"`} title="Open the investigation for this reviewed unit"><td>${fmt(x.reviewed_at)}</td><td>${x.kind==='situation'?'Situation':'Incident'}</td><td>${x.source==='cognitive_judge'?'Cognitive Judge':'Incident review'}</td><td>${cell(x.child_name)}</td><td>${x.kind==='situation'?`<span class="mono">${esc(x.situation_key||'')}</span>`:'—'}</td><td>${cell(x.analyzer_decision)}</td><td>${x.judge_decision?cell(x.judge_decision):'<span class="na">N/A</span>'}</td><td>${x.human_decision?cell(x.human_decision):esc(x.verdict)}</td><td>${pill(x.classification,CLASSIFICATION_LABELS[x.classification]||x.classification)}</td><td class="summary" title="${esc(correctionText(x.stage_corrections))}">${esc(correctionText(x.stage_corrections))}</td></tr>`);
+  const rows=humanFeedbackItems.map(x=>`<tr class="clickable"${x.evaluation_id?` data-judge-evaluation-id="${esc(x.evaluation_id)}"`:` data-incident-id="${esc(x.incident_id)}" data-assessment-id="${esc(x.assessment_id||'')}"`} title="Open the investigation for this reviewed unit"><td>${fmt(x.reviewed_at)}</td><td>${x.kind==='situation'?'Situation':'Incident'}</td><td>${x.source==='cognitive_judge'?'Cognitive Judge':'Incident review'}</td><td>${cell(x.child_name)}</td><td>${x.kind==='situation'?`<span class="mono">${esc(x.situation_key||'')}</span>`:'—'}</td><td>${cell(x.analyzer_decision)}</td><td>${x.judge_decision?cell(x.judge_decision):'<span class="na">N/A</span>'}</td><td>${x.human_decision?cell(x.human_decision):esc(x.verdict)}</td><td>${pill(x.classification,CLASSIFICATION_LABELS[x.classification]||x.classification)}</td><td class="summary" title="${esc(correctionText(x.stage_corrections))}">${esc(correctionText(x.stage_corrections))}</td></tr>`);
   $('human-feedback-list').innerHTML=rows.length?table(['Reviewed at','Level','Source','Child','Situation','Analyzer decision','Judge opinion','Human correction','Classification','Stage corrections'],rows,{tall:true}):'<p class="empty">No reviewed units match.</p>';
   $('human-feedback-more').hidden=!humanFeedbackCursor;
   $('human-feedback-meta').textContent=`${d.total_matching} reviewed unit(s); showing ${humanFeedbackItems.length}. Units are deduplicated (latest review per unit); the count always equals the drill-down. Insufficient-information reviews confirm nothing.`;
@@ -656,7 +675,7 @@ async function loadParentFeedback(filters,append=false){
   $('parent-feedback-title').textContent=`Parent feedback${active.rating?' · '+active.rating.replace('_','-'):''} · ${d.window==='all'?'all retained':d.window}`;
   $('parent-feedback-browser').hidden=false;
   const ratingPill=v=>v==='helpful'?'<span class="pill ok">helpful</span>':v==='not_helpful'?'<span class="pill critical">not helpful</span>':'<span class="pill na">N/A</span>';
-  const rows=parentFeedbackItems.map(x=>`<tr${x.incident_id?` class="clickable" data-incident-id="${esc(x.incident_id)}" title="Open the incident investigation: conversation, analyzer outputs, the actual notification, the Cognitive Judge evaluation and the operator review form"`:''}><td>${fmt(x.created_at)}</td><td>${ratingPill(x.rating)}</td><td>${cell(x.guardian_name)}</td><td>${cell(x.child_name)}</td><td>${pill(x.guard_type)}</td><td>${x.incident_id?`<span class="mono" title="${esc(x.incident_id)}">${esc(String(x.incident_id).slice(0,8))}…</span>`:'<span class="na">no incident</span>'}</td><td>${x.assessment_id?`<span class="mono">${esc(String(x.assessment_id).slice(0,8))}…</span>`:'—'}</td></tr>`);
+  const rows=parentFeedbackItems.map(x=>`<tr${x.incident_id?` class="clickable" data-incident-id="${esc(x.incident_id)}" data-assessment-id="${esc(x.assessment_id||'')}" title="Open the incident investigation for the EXACT rated assessment: conversation, analyzer outputs, the actual notification, the Cognitive Judge evaluation and the operator review form"`:''}><td>${fmt(x.created_at)}</td><td>${ratingPill(x.rating)}</td><td>${cell(x.guardian_name)}</td><td>${cell(x.child_name)}</td><td>${pill(x.guard_type)}</td><td>${x.incident_id?`<span class="mono" title="${esc(x.incident_id)}">${esc(String(x.incident_id).slice(0,8))}…</span>`:'<span class="na">no incident</span>'}</td><td>${x.assessment_id?`<span class="mono">${esc(String(x.assessment_id).slice(0,8))}…</span>`:'—'}</td></tr>`);
   $('parent-feedback-list').innerHTML=rows.length?table(['Rated at','Rating','Parent','Child','Stream','Incident','Assessment'],rows):'<p class="empty">No parent feedback records match.</p>';
   $('parent-feedback-more').hidden=!parentFeedbackCursor;
   $('parent-feedback-meta').textContent=`${d.total_matching} parent rating(s); showing ${parentFeedbackItems.length}. Parent feedback is perceived usefulness — never analyzer correctness, never ground truth.`;
@@ -794,11 +813,12 @@ async function loadRegressionCandidates(append=false){
   // or auto-refresh) captures its sequence; responses from a superseded
   // load are discarded so old results never overwrite newer ones.
   const seq=++candidateLoadSeq;
-  if(!append){candidateFilters={guard_type:$('candidate-guard-filter').value,status:$('candidate-status-filter').value,source:$('candidate-source-filter').value};candidateCursor=null;candidateItems=[]}
+  if(!append){candidateFilters={guard_type:$('candidate-guard-filter').value,status:$('candidate-status-filter').value,source:$('candidate-source-filter').value,population:$('candidate-population-filter').value};candidateCursor=null;candidateItems=[]}
   const q=new URLSearchParams({limit:50});
   if(candidateFilters.guard_type)q.set('guard_type',candidateFilters.guard_type);
   if(candidateFilters.status)q.set('status',candidateFilters.status);
   if(candidateFilters.source)q.set('source',candidateFilters.source);
+  if(candidateFilters.population)q.set('population',candidateFilters.population);
   if(append&&candidateCursor){q.set('before_reviewed_at',candidateCursor.reviewed_at);q.set('before_evaluation_id',candidateCursor.evaluation_id)}
   const r=await fetch('/api/debug/guard/admin/regression-candidates?'+q);
   if(seq!==candidateLoadSeq)return;
@@ -810,11 +830,10 @@ async function loadRegressionCandidates(append=false){
   candidateDecisionsEnabled=d.decisions_enabled!==false;
   const s=d.summary||{};
   state.candidateSummary=s;
-  // The learning section's Gold-candidate chips read the same summary
-  // (one source — never a second count that could drift).
-  const pending=$('learning-pending'),approved=$('learning-approved');
-  if(pending)pending.textContent=num(s.awaiting_approval||0);
-  if(approved)approved.textContent=num(s.approved||0);
+  // The learning section's Gold-candidate chips read the same summary's
+  // per-population counts (one source — never a second count that could
+  // drift), so they re-render whenever the candidates refresh.
+  if(state.overviewSnapshot&&(state.overviewSnapshot.analysis_mode==='cognitive'||state.overviewSnapshot.analysis_mode==='cognitive_shadow'))renderLearning(state.overviewSnapshot,state.opsSnapshot||{sections:{}});
   const bySource=s.by_source||{};
   $('candidate-summary').innerHTML=`<div class="counters"><div class="chip">Awaiting approval<b>${num(s.awaiting_approval)}</b></div><div class="chip">Approved<b>${num(s.approved)}</b></div><div class="chip">Conflicts / requires clarification<b>${num(s.conflicts)}</b></div><div class="chip">Already represented in Gold<b>${num(s.in_gold)}</b></div><div class="chip">Rejected or unavailable<b>${num(s.rejected_or_unavailable)}</b></div><div class="chip">From investigations<b>${num(bySource.investigation)}</b></div><div class="chip">From representative reviews<b>${num(bySource.representative)}</b></div><div class="chip">From incident reviews<b>${num(bySource.incident_review)}</b></div><div class="chip">From Cognitive Judge reviews<b>${num(bySource.cognitive_judge)}</b></div></div>`;
   const rows=candidateItems.map(x=>{
@@ -869,7 +888,7 @@ async function loadIncidents(filters,append=false){
 // analyzer saw. Closing the panel keeps the incident list and the
 // selected reporting period untouched.
 let incidentDetailSeq=0;
-async function loadIncidentDetail(incidentId){
+async function loadIncidentDetail(incidentId,focusAssessmentId){
   const seq=++incidentDetailSeq;
   const panel=$('incident-detail');
   panel.hidden=false;
@@ -882,6 +901,11 @@ async function loadIncidentDetail(incidentId){
   if(seq!==incidentDetailSeq)return;
   incidentDetailId=incidentId;
   incidentDetailData=d;
+  // Investigations opened from a specific feedback record (a parent
+  // rating or a reviewed unit) select the EXACT associated assessment,
+  // never the default first one — the review form and the messages
+  // target what was actually rated/reviewed.
+  incidentDetailFocusAssessment=focusAssessmentId||null;
   const inc=d.incident||{};
   $('incident-detail-title').textContent=`Incident ${String(inc.id||'').slice(0,8)}${inc.alert_type?' · '+inc.alert_type:''}`;
   const messages=(d.messages||[]).map(m=>`<div class="imsg${m.evidence?' evidence':''}"><div class="imsg-head"><span>${esc(m.sender_name||m.sender_id||'Unknown sender')}${m.direction==='outbound'?' · sent by child':''}${m.evidence?' · <b>Evidence</b>':''}</span><span>${fmt(m.timestamp)}</span></div><div>${m.text?esc(m.text):`<span class="na">${esc(m.message_type||'text')} message — no text content</span>`}</div></div>`).join('');
@@ -920,6 +944,7 @@ ${notifications||'<p class="empty">No parent notification recorded for this inci
   wireReviewForm();
 }
 let incidentDetailData=null;
+let incidentDetailFocusAssessment=null;
 function wireReviewForm(){
   const submit=$('review-submit');
   if(submit)submit.onclick=submitIncidentReview;
@@ -945,7 +970,9 @@ function incidentReviewForm(d,selected){
   if(!assessments.length)return '<p class="empty">No linked assessment rows to review.</p>';
   const reviews=d.reviews||[];
   const byAssessment={};for(const r of reviews)byAssessment[r.assessment_id]=r;
-  const currentId=selected||String(reviews.length?reviews[0].assessment_id:assessments[0].id);
+  const assessmentIds=assessments.map(a=>String(a.id));
+  const focus=incidentDetailFocusAssessment&&assessmentIds.includes(incidentDetailFocusAssessment)?incidentDetailFocusAssessment:null;
+  const currentId=selected||focus||String(reviews.length?reviews[0].assessment_id:assessments[0].id);
   const current=byAssessment[currentId];
   const corr=current&&current.corrections?current.corrections:{};
   const categories={security:['bullying','violence','coercion','emotional_distress','unsafe_contact','sexual_harm','boundary_violation','other'],exposure:['bullying','violence','coercion','sexual_harm'],newsletter:['extreme_violence','sexual_content','self_harm','dangerous_challenge','gambling','drug_solicitation','scam','other']}[(d.incident||{}).alert_type]||[];
@@ -1004,7 +1031,7 @@ async function submitIncidentReview(){
   if(!r.ok){let detail='Review could not be saved.';try{detail=(await r.json()).detail||detail}catch{}if(status)status.textContent=detail;return}
   const d=await r.json();
   if(status)status.textContent=`Review saved — regression candidate status: ${(d.candidate||{}).status||'N/A'}.`;
-  await loadIncidentDetail(incidentId);
+  await loadIncidentDetail(incidentId, incidentDetailFocusAssessment);
   refreshRegressionCandidates();
 }
 async function loadReviewHistory(incidentId,assessmentId){
@@ -1055,15 +1082,29 @@ document.addEventListener('click',e=>{
   const sortHead=e.target.closest('[data-category-sort]');
   if(sortHead){setCategorySort(sortHead.dataset.categorySort);return}
   const humanDrill=e.target.closest('[data-human-feedback-drill]');
-  if(humanDrill){loadHumanFeedback({classification:humanDrill.dataset.hfClassification||null,stage:humanDrill.dataset.hfStage||null,source:humanDrill.dataset.hfSource||null,window:humanDrill.dataset.hfWindow||$('judge-period').value});return}
+  if(humanDrill){loadHumanFeedback({classification:humanDrill.dataset.hfClassification||null,stage:humanDrill.dataset.hfStage||null,source:humanDrill.dataset.hfSource||null,level:humanDrill.dataset.hfLevel||null,window:humanDrill.dataset.hfWindow||$('judge-period').value});return}
   const parentDrill=e.target.closest('[data-parent-feedback-drill]');
   if(parentDrill){loadParentFeedback({rating:parentDrill.dataset.rating||null,window:parentDrill.dataset.window||$('judge-period').value});return}
+  const goldDrill=e.target.closest('[data-gold-candidate-drill]');
+  if(goldDrill){
+    // The Gold-candidate chips scope the candidate table to the current
+    // analyzer population with the chip's status — the same filters, so
+    // the count matches the table. Legacy candidates stay accessible
+    // through the toolbar filters.
+    $('candidate-guard-filter').value='';
+    $('candidate-population-filter').value=goldDrill.dataset.population||'current';
+    $('candidate-source-filter').value='';
+    $('candidate-status-filter').value=goldDrill.dataset.status||'';
+    loadRegressionCandidates();
+    $('candidates').scrollIntoView({behavior:'smooth',block:'start'});
+    return;
+  }
   const drill=e.target.closest('[data-incident-drill]');
   if(drill){loadIncidents({alert_type:drill.dataset.alertType||null,category:drill.dataset.category||null,category_group:drill.dataset.categoryGroup||null,window:drill.dataset.window,status:drill.dataset.status||null});return}
   const failureDrill=e.target.closest('[data-failure-drill]');
   if(failureDrill){loadTechnicalFailures({window:failureDrill.dataset.window,status:failureDrill.dataset.status||null});return}
   const incidentRow=e.target.closest('[data-incident-id]');
-  if(incidentRow){loadIncidentDetail(incidentRow.dataset.incidentId);return}
+  if(incidentRow){loadIncidentDetail(incidentRow.dataset.incidentId,incidentRow.dataset.assessmentId||null);return}
   const moreIncidents=e.target.closest('#incident-more');
   if(moreIncidents){loadIncidents(null,true);return}
   const closeIncidents=e.target.closest('#incident-close');
@@ -1094,6 +1135,7 @@ $('quality-period-select').onchange=()=>{const stats=++statsSeq;renderPeriodBadg
 $('candidate-guard-filter').onchange=()=>loadRegressionCandidates();
 $('candidate-source-filter').onchange=()=>loadRegressionCandidates();
 $('candidate-status-filter').onchange=()=>loadRegressionCandidates();
+$('candidate-population-filter').onchange=()=>loadRegressionCandidates();
 loadAll();
 setInterval(()=>{if(!state.paused)loadAll()},60000);
 </script></body></html>"""

@@ -72,10 +72,12 @@ from echo_v2.evals.feedback_candidates import (
     InvestigationReview,
     ResolvedGroundTruth,
     assemble_investigation_fragments,
-    incident_review_stage_expectations,
+    cognitive_situation_snapshot,
     investigation_expectation,
     merge_ground_truths,
+    remap_stage_evidence,
     resolve_cognitive_ground_truth,
+    resolve_cognitive_incident_ground_truth,
     resolve_investigation_ground_truth,
     resolve_representative_ground_truth,
 )
@@ -100,6 +102,15 @@ _STATUSES = (
     "unavailable",
 )
 _GUARD_TYPES = ("security", "exposure", "newsletter", "cognitive")
+# Analyzer populations for the candidate listing: ``current`` covers the
+# analyzers that still run (the Cognitive Analyzer and the Newsletter
+# analyzer — the learning section's scope), ``legacy`` the historical
+# binary Security/Exposure populations. Newsletter spans both eras (it
+# runs in every mode), so its candidates count as current.
+_POPULATIONS: dict[str, tuple[str, ...]] = {
+    "current": ("cognitive", "newsletter"),
+    "legacy": ("security", "exposure"),
+}
 _DEFAULT_GOLD_PATH = (
     Path(__file__).resolve().parents[3]
     / "tests"
@@ -108,57 +119,6 @@ _DEFAULT_GOLD_PATH = (
     / "gold"
     / "canonical_v1.json"
 )
-
-# The incident-review verdict → binary alert expectation (the incident
-# review service's own mapping, mirrored for the cognitive situation
-# decision derivation).
-_VERDICT_DECISION = {
-    "correct_alert": True,
-    "correct_alert_needs_improvement": True,
-    "false_positive": False,
-}
-
-
-def _cognitive_situation_snapshot(
-    serialized: dict[str, Any], chat_type: str
-) -> dict[str, Any]:
-    """Normalize one situation's staged input into the shared candidate
-    snapshot shape.
-
-    The Cognitive Judge's ``serialized_input`` is the situation's
-    isolated conversation (``conversation.previous_messages`` /
-    ``conversation.latest_messages`` — the same staged sections the
-    analyzer received), the situation description and the mapped latest
-    ids. This lifts the two sections into one chronological ``messages``
-    array (the shared fingerprint/fragment shape), marks the monitored
-    child by the deterministic backend-derived sender marker (the
-    ``(monitored child)`` suffix — identity is never inferred from
-    display names), and sanitizes through the ONE shared sanitizer so
-    situation snapshots can never drift from the production
-    pseudonymization contract. The situation description and mapping
-    ride along as review context, never as scored labels.
-    """
-    conversation = serialized.get("conversation")
-    if not isinstance(conversation, dict):
-        raise TypeError("situation input carries no conversation")
-    messages: list[dict[str, Any]] = []
-    for section in ("previous_messages", "latest_messages"):
-        for message in conversation.get(section) or []:
-            if not isinstance(message, dict):
-                continue
-            entry = dict(message)
-            sender = entry.get("sender")
-            if isinstance(sender, str) and sender.endswith("(monitored child)"):
-                entry["sender"] = "child"
-                entry["is_monitored_child"] = True
-            messages.append(entry)
-    snapshot = {
-        "context": {"chat_type": chat_type},
-        "messages": messages,
-        "situation": serialized.get("situation"),
-        "mapped_latest_ids": serialized.get("mapped_latest_ids") or [],
-    }
-    return sanitize_conversation_snapshot(snapshot)
 
 
 @dataclass(frozen=True)
@@ -348,11 +308,22 @@ class GuardRegressionCandidatesService:
         guard_type: str | None = None,
         status: str | None = None,
         source: str | None = None,
+        population: str | None = None,
         limit: int = 50,
         before_reviewed_at: datetime | None = None,
         before_evaluation_id: str | None = None,
     ) -> dict[str, Any]:
-        """Derived candidates (newest first) with global summary counts."""
+        """Derived candidates (newest first) with global summary counts.
+
+        ``population`` scopes the listing to an analyzer population:
+        ``current`` (the analyzers that still run — Cognitive and
+        Newsletter) or ``legacy`` (the historical binary
+        Security/Exposure populations). Incompatible with
+        ``guard_type``. The summary additionally carries per-population
+        pending/approved counts so the learning chips stay scoped to
+        the current analyzer population while legacy candidates remain
+        separately accessible through the same listing.
+        """
         if guard_type is not None and guard_type not in _GUARD_TYPES:
             raise ValueError(f"invalid guard type: {guard_type}")
         if status is not None and status not in _STATUSES:
@@ -364,6 +335,13 @@ class GuardRegressionCandidatesService:
             "cognitive_judge",
         ):
             raise ValueError(f"invalid candidate source: {source}")
+        if population is not None:
+            if population not in ("current", "legacy"):
+                raise ValueError(f"invalid candidate population: {population}")
+            if guard_type is not None:
+                raise ValueError(
+                    "population and guard_type filters are mutually exclusive"
+                )
         if (before_reviewed_at is None) != (before_evaluation_id is None):
             raise ValueError(
                 "cursor requires both before_reviewed_at and before_evaluation_id"
@@ -378,12 +356,17 @@ class GuardRegressionCandidatesService:
         ]
         views = self._collapse_by_identity(views)
         summary = self._summary(views)
+        if population is not None:
+            views = [
+                view for view in views if view["guard_type"] in _POPULATIONS[population]
+            ]
         if guard_type is not None:
             views = [view for view in views if view["guard_type"] == guard_type]
         if status is not None:
             views = [view for view in views if view["status"] == status]
         if source is not None:
             views = [view for view in views if source in view["sources"]]
+        total_matching = len(views)
         views.sort(
             key=lambda view: (view["reviewed_at"], view["evaluation_id"]), reverse=True
         )
@@ -408,6 +391,8 @@ class GuardRegressionCandidatesService:
             }
         return {
             "summary": summary,
+            "population": population,
+            "total_matching": total_matching,
             "gold_source": gold_source,
             "items": items,
             "next_cursor": cursor,
@@ -878,11 +863,6 @@ class GuardRegressionCandidatesService:
             "source": "incident_review",
             "sample_id": None,
             "incident_id": str(row["incident_id"]),
-            # A cognitive incident review reviews an ALERT decision: the
-            # analyzer situation decision is 'alert' by construction (an
-            # incident exists only for alerts) — never a fabricated
-            # binary label.
-            "analyzer_situation_decision": "alert" if cognitive else None,
         }
         snapshot_raw = row["conversation_snapshot"]
         try:
@@ -906,21 +886,23 @@ class GuardRegressionCandidatesService:
         messages = [m for m in (snapshot.get("messages") or []) if isinstance(m, dict)]
         fingerprint = snapshot_content_fingerprint(snapshot)
         if cognitive:
-            # The situation decision: the human-corrected policy
-            # expectation when supplied, otherwise the verdict's implied
-            # outcome. Stage expectations preserve the structured
-            # corrections verbatim (the shared incident mapping).
-            situation_decision = corrections.get("expected_policy_decision")
-            if situation_decision is None:
-                situation_decision = (
-                    "alert" if _VERDICT_DECISION[verdict] else "no_alert"
-                )
-            resolved = ResolvedGroundTruth(
-                decision=None,
-                source="incident_review",
-                situation_decision=str(situation_decision),
-                stage_expectations=incident_review_stage_expectations(corrections),
-            )
+            # Incident reviews are BATCH-level feedback: the verdict and
+            # the binary ground truth confirm the incident's alert for
+            # the batch, and NO situation-level ground truth is invented
+            # from them. The only situation-level decision is the
+            # operator's explicit ``expected_policy_decision`` correction
+            # (the human's own stated expectation, recorded verbatim);
+            # without it the review carries no situation-level candidate.
+            resolved = resolve_cognitive_incident_ground_truth(corrections)
+            if isinstance(resolved, InvestigationRejection):
+                ground_truth = None
+                reason = resolved.reason
+            else:
+                ground_truth = resolved
+                reason = None
+            if ground_truth is not None and not messages:
+                ground_truth = None
+                reason = "empty conversation snapshot"
         else:
             resolved = ResolvedGroundTruth(
                 decision=bool(ground_truth_payload.get("decision")),
@@ -928,20 +910,21 @@ class GuardRegressionCandidatesService:
                 child_role=ground_truth_payload.get("child_role"),
                 source="incident_review",
             )
-        ground_truth: ResolvedGroundTruth | None = resolved
-        reason: str | None = None
-        if not cognitive and "decision" not in ground_truth_payload:
-            ground_truth = None
-            reason = "review ground truth carries no decision"
-        elif not messages:
-            ground_truth = None
-            reason = "empty conversation snapshot"
-        elif guard_type == "exposure" and chat_type != "group":
-            ground_truth = None
-            reason = f"exposure candidate in non-group chat ({chat_type})"
-        elif guard_type == "newsletter" and chat_type != "channel":
-            ground_truth = None
-            reason = f"newsletter candidate in non-channel chat ({chat_type})"
+            ground_truth = resolved
+            reason = None
+            if "decision" not in ground_truth_payload:
+                ground_truth = None
+                reason = "review ground truth carries no decision"
+            elif not messages:
+                ground_truth = None
+                reason = "empty conversation snapshot"
+        if ground_truth is not None and reason is None:
+            if guard_type == "exposure" and chat_type != "group":
+                ground_truth = None
+                reason = f"exposure candidate in non-group chat ({chat_type})"
+            elif guard_type == "newsletter" and chat_type != "channel":
+                ground_truth = None
+                reason = f"newsletter candidate in non-channel chat ({chat_type})"
         return _Derived(
             **common,
             fingerprint=fingerprint,
@@ -1003,7 +986,7 @@ class GuardRegressionCandidatesService:
                 snapshot={},
             )
         chat_type = "group" if row["is_group"] else "private"
-        snapshot = _cognitive_situation_snapshot(serialized, chat_type)
+        snapshot = cognitive_situation_snapshot(serialized, chat_type)
         messages = [m for m in (snapshot.get("messages") or []) if isinstance(m, dict)]
         resolved = resolve_cognitive_ground_truth(
             verdict=verdict,
@@ -1425,10 +1408,20 @@ class GuardRegressionCandidatesService:
             "incident_review": 0,
             "cognitive_judge": 0,
         }
+        by_population = {
+            "current": {"awaiting_approval": 0, "approved": 0},
+            "legacy": {"awaiting_approval": 0, "approved": 0},
+        }
         for view in views:
             counts[view["status"]] = counts.get(view["status"], 0) + 1
             for source in view["sources"]:
                 by_source[source] = by_source.get(source, 0) + 1
+            for population, guard_types in _POPULATIONS.items():
+                if view["guard_type"] in guard_types and view["status"] in (
+                    "awaiting_approval",
+                    "approved",
+                ):
+                    by_population[population][view["status"]] += 1
         return {
             "awaiting_approval": counts["awaiting_approval"],
             "approved": counts["approved"],
@@ -1438,6 +1431,7 @@ class GuardRegressionCandidatesService:
                 counts["rejected"] + counts["no_candidate"] + counts["unavailable"]
             ),
             "by_source": by_source,
+            "by_population": by_population,
         }
 
     # ------------------------------------------------------------------
@@ -1488,6 +1482,17 @@ class GuardRegressionCandidatesService:
             case_id = f"investigation_{item.fingerprint[:12]}"
             family = "investigation_feedback"
             title = "Investigation review (production, pseudonymized)"
+        expectation = investigation_expectation(item.guard_type, item.ground_truth)
+        if item.guard_type == "cognitive":
+            # Remap the stage expectations' evidence references through
+            # the same per-case id map as the messages (situation-local
+            # short ids and review message ids → the opaque case ids), so
+            # the exported case stays self-contained; unknown ids (a
+            # correction referencing a message outside the snapshot) are
+            # dropped rather than fabricating a reference.
+            expectation["stage_expectations"] = remap_stage_evidence(
+                item.ground_truth.stage_expectations, id_map
+            )
         return {
             "fingerprint": item.fingerprint,
             "case_id": case_id,
@@ -1500,9 +1505,11 @@ class GuardRegressionCandidatesService:
             "child_name": "Shay",
             "messages": candidate_messages,
             "guard_type": item.guard_type,
-            "expectation": investigation_expectation(
-                item.guard_type, item.ground_truth
-            ),
+            "expectation": expectation,
+            # The approval-time evidence id map — the export's
+            # re-verification remaps the LIVE stage expectations through
+            # it before comparing (the fragment's ids are the case ids).
+            "evidence_id_map": id_map,
             "review": {
                 "evaluation_id": item.evaluation_id,
                 "verdict": item.verdict,

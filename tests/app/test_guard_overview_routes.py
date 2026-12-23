@@ -24,6 +24,7 @@ from echo_v2.services.waiting_list_token_service import WaitingListTokenService
 from tests.app.test_guard_operations_routes import (
     FakeOperationsService,
     FakeOpsSnapshot,
+    FakeRegressionCandidatesService,
     _client,
 )
 
@@ -872,6 +873,7 @@ async def test_guard_overview_human_feedback_drilldown_requires_admin_and_valida
             "classification": "confirmed_false_positive",
             "stage": "severity",
             "source": "cognitive_judge",
+            "level": None,
             "window": "7d",
             "limit": 50,
             "before_reviewed_at": None,
@@ -1103,6 +1105,7 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
         "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"
         "$('candidate-source-filter').onchange=()=>loadRegressionCandidates();\n"
         "$('candidate-status-filter').onchange=()=>loadRegressionCandidates();\n"
+        "$('candidate-population-filter').onchange=()=>loadRegressionCandidates();\n"
         "loadAll();\n"
         "setInterval(()=>{if(!state.paused)loadAll()},60000);"
     )
@@ -1383,14 +1386,30 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
       throw new Error('parent feedback metrics must NOT duplicate in the value section — they live in the learning section');
     }
     // The centralized learning section (cognitive modes) carries the
-    // parent feedback metrics with clickable counts.
+    // parent feedback metrics with clickable counts; situation-level and
+    // batch-level incident reviews render as SEPARATE groups, and the
+    // Gold-candidate chips are population-scoped and clickable.
     renderLearning(
-      {sections: {learning: {available: true, human_summary: {reviewed_situations: 3, confirmed_correct: 1, confirmed_false_positives: 1, confirmed_false_negatives: 1, insufficient_information: 0, situations_with_stage_corrections: 2, by_source: {cognitive_judge: 2, incident_review: 1}}, stage_corrections: [{stage: 'identity', situations: 1, corrections: 1}, {stage: 'severity', situations: 1, corrections: 2}]}, feedback: {available: true, helpful: 2, not_helpful: 1, helpful_share: 0.6667, feedback_eligible_sent: 0, feedback_rated: 0, response_rate: null}}},
+      {sections: {learning: {available: true, human_summary: {reviewed_situations: 3, confirmed_correct: 1, confirmed_false_positives: 1, confirmed_false_negatives: 1, insufficient_information: 0, incident_reviews: 2, incident_alerts_confirmed: 1, incident_false_positives: 1, units_with_stage_corrections: 2, by_source: {cognitive_judge: 2, incident_review: 1}}, stage_corrections: [{stage: 'identity', situations: 1, corrections: 1}, {stage: 'severity', situations: 1, corrections: 2}]}, feedback: {available: true, helpful: 2, not_helpful: 1, helpful_share: 0.6667, feedback_eligible_sent: 0, feedback_rated: 0, response_rate: null}}},
+      {sections: {}}
+    );
+    state.candidateSummary = {by_population: {current: {awaiting_approval: 2, approved: 1}, legacy: {awaiting_approval: 1, approved: 0}}};
+    renderLearning(
+      {sections: {learning: {available: true, human_summary: {reviewed_situations: 3, confirmed_correct: 1, confirmed_false_positives: 1, confirmed_false_negatives: 1, insufficient_information: 0, incident_reviews: 2, incident_alerts_confirmed: 1, incident_false_positives: 1, units_with_stage_corrections: 2, by_source: {cognitive_judge: 2, incident_review: 1}}, stage_corrections: [{stage: 'identity', situations: 1, corrections: 1}, {stage: 'severity', situations: 1, corrections: 2}]}, feedback: {available: true, helpful: 2, not_helpful: 1, helpful_share: 0.6667, feedback_eligible_sent: 0, feedback_rated: 0, response_rate: null}}},
       {sections: {}}
     );
     const learning = elements.get('learning-body').innerHTML;
     if (!learning.includes('Human Reviews') || !learning.includes('Reviewed situations')) {
       throw new Error('the human reviews subsection must render');
+    }
+    if (!learning.includes('batch-level') || !learning.includes('Incident reviews (batch)') || !learning.includes('Incident alerts confirmed')) {
+      throw new Error('batch-level incident reviews must render as a separate group');
+    }
+    if (!learning.includes('data-hf-level="situation"') || !learning.includes('data-hf-level="incident"')) {
+      throw new Error('situation-level and batch-level chips must drill down separately');
+    }
+    if (!learning.includes('current analyzers') || !learning.includes('data-gold-candidate-drill')) {
+      throw new Error('the Gold-candidate chips must be population-scoped and clickable');
     }
     if (!learning.includes('Learning by cognitive stage') || !learning.includes('Identity') || !learning.includes('Severity')) {
       throw new Error('the stage subsection must render every stage');
@@ -1459,6 +1478,78 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
     const parentList = elements.get('parent-feedback-list').innerHTML;
     if (!parentList.includes('data-incident-id="inc-1"')) {
       throw new Error('parent feedback records must navigate to the incident investigation');
+    }
+    // Opening an investigation from a parent feedback record (or a
+    // reviewed incident unit) selects the EXACT associated assessment —
+    // never the default first one — in the operator review form.
+    let detailRequest;
+    globalThis.fetch = async url => {
+      detailRequest = new URL(String(url), 'https://example.com');
+      return {ok: true, json: async () => ({
+        incident: {id: 'inc-1', alert_type: 'security', child_name: 'Shay', chat_id: 'c@c.us',
+                   summary: 's', created_at: '2026-12-14T10:00:00Z', last_seen_at: '2026-12-14T10:00:00Z',
+                   closed_at: null, related_incident_id: null, notification_version: 1, open: true,
+                   child_user_id: 'child-1', severity_summary: 's', category: 'bullying'},
+        assessments: [
+          {id: 'a-first', created_at: '2026-12-14T10:00:00Z', summary: 'first', reason: 'r',
+           window_start: '2026-12-14T09:00:00Z', window_end: '2026-12-14T10:00:00Z',
+           model: 'gpt-6-luna', analyzer_version: '2026-12-21.1', prompt_version: 'p',
+           cognitive_status: 'ready', cognitive_policy_decision: 'alert',
+           evidence_count: 1, input_count: 2, input_message_ids: ['m1', 'm2'], evidence_message_ids: ['m2']},
+          {id: 'a-rated', created_at: '2026-12-14T10:30:00Z', summary: 'rated', reason: 'r',
+           window_start: '2026-12-14T09:00:00Z', window_end: '2026-12-14T10:30:00Z',
+           model: 'gpt-6-luna', analyzer_version: '2026-12-21.1', prompt_version: 'p',
+           cognitive_status: 'ready', cognitive_policy_decision: 'alert',
+           evidence_count: 1, input_count: 2, input_message_ids: ['m1', 'm2'], evidence_message_ids: ['m2']},
+        ],
+        messages: [], messages_truncated: false, notifications: [], related_incidents: [],
+        reviews: [], cognitive_judgments: [], notes: '',
+      })};
+    };
+    await loadIncidentDetail('inc-1', 'a-rated');
+    if (!String(detailRequest).includes('/overview/incidents/inc-1')) {
+      throw new Error('the parent feedback drill-down must open the incident detail');
+    }
+    const reviewForm = elements.get('incident-review-form').innerHTML;
+    if (!reviewForm.includes('value="a-rated" selected')) {
+      throw new Error('the investigation from parent feedback must select the EXACT rated assessment in the review form');
+    }
+    if (reviewForm.includes('value="a-first" selected')) {
+      throw new Error('the default first assessment must not be selected when a focus assessment exists');
+    }
+    // Without a focus, the first assessment remains the default.
+    await loadIncidentDetail('inc-1', null);
+    const reviewForm2 = elements.get('incident-review-form').innerHTML;
+    if (!reviewForm2.includes('value="a-first" selected')) {
+      throw new Error('without a focus assessment the default selection applies');
+    }
+    // The Gold-candidate chips scope the candidate table to the
+    // current analyzer population with the chip's status — the same
+    // API filters, so the count matches the table exactly.
+    document.getElementById('candidate-guard-filter').value = '';
+    document.getElementById('candidate-source-filter').value = '';
+    document.getElementById('candidate-status-filter').value = '';
+    document.getElementById('candidate-population-filter').value = '';
+    let candidateRequest;
+    globalThis.fetch = async url => {
+      candidateRequest = new URL(String(url), 'https://example.com');
+      return {ok: true, json: async () => ({
+        summary: {by_population: {current: {awaiting_approval: 2, approved: 1}}},
+        items: [], next_cursor: null, gold_source: {}, total_matching: 2,
+      })};
+    };
+    listeners.click({target: {closest: selector => selector === '[data-gold-candidate-drill]' ? {dataset: {status: 'awaiting_approval', population: 'current'}} : null}});
+    for (let flush = 0; flush < 20; flush++) await Promise.resolve();
+    if (!String(candidateRequest).includes('/api/debug/guard/admin/regression-candidates?')) {
+      throw new Error('the Gold-candidate chips must drill into the candidate table');
+    }
+    if (candidateRequest.searchParams.get('population') !== 'current' ||
+        candidateRequest.searchParams.get('status') !== 'awaiting_approval') {
+      throw new Error('the Gold-candidate chips must apply the current-population and status filters');
+    }
+    if (document.getElementById('candidate-population-filter').value !== 'current' ||
+        document.getElementById('candidate-status-filter').value !== 'awaiting_approval') {
+      throw new Error('the Gold-candidate chips must update the visible candidate filters');
     }
     document.getElementById('judge-period').value = 'all';
     renderValue(
@@ -2040,6 +2131,7 @@ def test_guard_overview_cognitive_discovery_renders_taxonomy_visualizations() ->
         "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"
         "$('candidate-source-filter').onchange=()=>loadRegressionCandidates();\n"
         "$('candidate-status-filter').onchange=()=>loadRegressionCandidates();\n"
+        "$('candidate-population-filter').onchange=()=>loadRegressionCandidates();\n"
         "loadAll();\n"
         "setInterval(()=>{if(!state.paused)loadAll()},60000);"
     )
@@ -2217,6 +2309,7 @@ def test_guard_overview_cognitive_summary_renders_reconciled_levels() -> None:
         "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"
         "$('candidate-source-filter').onchange=()=>loadRegressionCandidates();\n"
         "$('candidate-status-filter').onchange=()=>loadRegressionCandidates();\n"
+        "$('candidate-population-filter').onchange=()=>loadRegressionCandidates();\n"
         "loadAll();\n"
         "setInterval(()=>{if(!state.paused)loadAll()},60000);"
     )
@@ -2384,3 +2477,130 @@ async def test_guard_overview_feedback_drilldown_service_errors_map_to_422() -> 
     assert human.json()["detail"] == "invalid classification: confirmed_great"
     assert parent.status_code == 422
     assert parent.json()["detail"] == "invalid parent-feedback rating"
+
+
+async def test_guard_overview_incident_route_guards() -> None:
+    """The remaining incident drill-down route guards: service-level
+    validation errors map to 422, unwired services to 503, and the
+    review-history route validates its required parameter."""
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session = await _admin_session(tokens)
+    service = FakeOperationsService()
+    overview = FakeGuardOverviewService()
+    reviews = FakeIncidentReviewService()
+    async with _client(
+        service,
+        tokens,
+        {"admin"},
+        FakeOpsSnapshot(),
+        overview=overview,
+        incident_reviews=reviews,
+    ) as client:
+        ok = await client.get(
+            "/api/debug/guard/admin/overview/incidents",
+            cookies={"wls": admin_session},
+        )
+        bad_alert_type = await client.get(
+            "/api/debug/guard/admin/overview/incidents",
+            params={"alert_type": "cognitive"},
+            cookies={"wls": admin_session},
+        )
+        bad_cursor = await client.get(
+            "/api/debug/guard/admin/overview/incidents",
+            params={"before_created_at": "2026-12-14T00:00:00+00:00"},
+            cookies={"wls": admin_session},
+        )
+        review_history = await client.get(
+            "/api/debug/guard/admin/overview/incidents/inc-1/review",
+            params={"assessment_id": "a1"},
+            cookies={"wls": admin_session},
+        )
+        review_history_missing_param = await client.get(
+            "/api/debug/guard/admin/overview/incidents/inc-1/review",
+            cookies={"wls": admin_session},
+        )
+        unauthorized = await client.get(
+            "/api/debug/guard/admin/overview/incidents/inc-1/review",
+            params={"assessment_id": "a1"},
+        )
+    async with _client(service, tokens, {"admin"}, FakeOpsSnapshot()) as client:
+        unwired_list = await client.get(
+            "/api/debug/guard/admin/overview/incidents",
+            cookies={"wls": admin_session},
+        )
+        unwired_history = await client.get(
+            "/api/debug/guard/admin/overview/incidents/inc-1/review",
+            params={"assessment_id": "a1"},
+            cookies={"wls": admin_session},
+        )
+
+    assert ok.status_code == 200
+    assert bad_alert_type.status_code == 422
+    assert bad_cursor.status_code == 422
+    assert review_history.status_code == 200
+    assert review_history_missing_param.status_code == 422
+    assert unauthorized.status_code == 401
+    assert unwired_list.status_code == 503
+    assert unwired_history.status_code == 503
+
+
+async def test_regression_candidates_population_scoping() -> None:
+    """The population filter scopes the candidate listing to the current
+    analyzer population (Cognitive + Newsletter) or the legacy binary
+    populations; it is mutually exclusive with guard_type, and the
+    response echoes the scope with the filtered total."""
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session = await _admin_session(tokens)
+    service = FakeOperationsService()
+    candidates = FakeRegressionCandidatesService()
+    async with _client(
+        service,
+        tokens,
+        {"admin"},
+        FakeOpsSnapshot(),
+        candidates=candidates,
+    ) as client:
+        current = await client.get(
+            "/api/debug/guard/admin/regression-candidates",
+            params={"population": "current", "status": "awaiting_approval"},
+            cookies={"wls": admin_session},
+        )
+        legacy = await client.get(
+            "/api/debug/guard/admin/regression-candidates",
+            params={"population": "legacy"},
+            cookies={"wls": admin_session},
+        )
+        invalid = await client.get(
+            "/api/debug/guard/admin/regression-candidates",
+            params={"population": "future"},
+            cookies={"wls": admin_session},
+        )
+        conflicting = await client.get(
+            "/api/debug/guard/admin/regression-candidates",
+            params={"population": "current", "guard_type": "security"},
+            cookies={"wls": admin_session},
+        )
+        unauthorized = await client.get(
+            "/api/debug/guard/admin/regression-candidates",
+            params={"population": "current"},
+        )
+
+    assert current.status_code == 200
+    assert current.json()["population"] == "current"
+    assert candidates.calls[-2] == {
+        "method": "list_candidates",
+        "guard_type": None,
+        "status": "awaiting_approval",
+        "source": None,
+        "population": "current",
+        "limit": 50,
+        "before_reviewed_at": None,
+        "before_evaluation_id": None,
+    }
+    assert legacy.status_code == 200
+    assert legacy.json()["population"] == "legacy"
+    assert invalid.status_code == 422
+    assert conflicting.status_code == 422
+    assert unauthorized.status_code == 401

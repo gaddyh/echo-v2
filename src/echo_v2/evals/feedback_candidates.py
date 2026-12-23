@@ -54,6 +54,7 @@ __all__ = [
     "assemble_investigation_fragments",
     "build_export_report",
     "build_investigation_export_report",
+    "cognitive_situation_snapshot",
     "dump_proposal",
     "fetch_completed_annotations",
     "incident_review_stage_expectations",
@@ -61,7 +62,9 @@ __all__ = [
     "investigation_identity_conflicts",
     "merge_ground_truths",
     "normalize_cognitive_stage_expectations",
+    "remap_stage_evidence",
     "resolve_cognitive_ground_truth",
+    "resolve_cognitive_incident_ground_truth",
     "resolve_investigation_ground_truth",
     "resolve_representative_ground_truth",
     "validate_candidates_against_gold",
@@ -1290,6 +1293,164 @@ def investigation_identity_conflicts(
         if isinstance(merged, InvestigationRejection):
             conflicts.add(key)
     return conflicts
+
+
+def cognitive_situation_snapshot(
+    serialized: dict[str, Any], chat_type: str
+) -> dict[str, Any]:
+    """Normalize one situation's staged input into the shared candidate
+    snapshot shape.
+
+    The Cognitive Judge's ``serialized_input`` is the situation's
+    isolated conversation (``conversation.previous_messages`` /
+    ``conversation.latest_messages`` — the same staged sections the
+    analyzer received), the situation description and the mapped latest
+    ids. This lifts the two sections into one chronological ``messages``
+    array (the shared fingerprint/fragment shape), marks the monitored
+    child by the deterministic backend-derived sender marker (the
+    ``(monitored child)`` suffix — identity is never inferred from
+    display names), and sanitizes through the ONE shared sanitizer so
+    situation snapshots can never drift from the production
+    pseudonymization contract. The situation description and mapping
+    ride along as review context, never as scored labels.
+    """
+    from echo_v2.services.guard_parent_feedback_review_payload import (
+        sanitize_conversation_snapshot,
+    )
+
+    conversation = serialized.get("conversation")
+    if not isinstance(conversation, dict):
+        raise TypeError("situation input carries no conversation")
+    messages: list[dict[str, Any]] = []
+    for section in ("previous_messages", "latest_messages"):
+        for message in conversation.get(section) or []:
+            if not isinstance(message, dict):
+                continue
+            entry = dict(message)
+            sender = entry.get("sender")
+            if isinstance(sender, str) and sender.endswith("(monitored child)"):
+                entry["sender"] = "child"
+                entry["is_monitored_child"] = True
+            messages.append(entry)
+    snapshot = {
+        "context": {"chat_type": chat_type},
+        "messages": messages,
+        "situation": serialized.get("situation"),
+        "mapped_latest_ids": serialized.get("mapped_latest_ids") or [],
+    }
+    return sanitize_conversation_snapshot(snapshot)
+
+
+def resolve_cognitive_incident_ground_truth(
+    corrections: dict[str, Any] | None,
+) -> ResolvedGroundTruth | InvestigationRejection:
+    """Resolve the situation-level ground truth of an operator incident
+    review of a Cognitive assessment.
+
+    Incident reviews are BATCH-level feedback: the verdict and the
+    binary ground truth confirm the incident's alert decision for the
+    batch, and no situation-level ground truth is invented from them.
+    The ONLY situation-level decision carried into a cognitive candidate
+    is the operator's explicit ``expected_policy_decision`` correction —
+    the human's own stated expectation, recorded verbatim. Stage
+    corrections ride alongside it. Without the explicit correction the
+    review yields no situation-level candidate (the reason states the
+    batch-level nature).
+    """
+    corrections = corrections or {}
+    decision = corrections.get("expected_policy_decision")
+    if decision not in ("alert", "no_alert", "review"):
+        return InvestigationRejection(
+            "batch-level incident feedback — no situation-level ground truth "
+            "without an explicit expected policy decision"
+        )
+    return ResolvedGroundTruth(
+        decision=None,
+        source="incident_review",
+        situation_decision=str(decision),
+        stage_expectations=incident_review_stage_expectations(corrections),
+    )
+
+
+def _remap_stage_evidence(
+    stage_expectations: dict[str, Any] | None,
+    id_map: dict[str, str],
+) -> dict[str, Any] | None:
+    """Remap stage-expectation evidence references to the case's ids.
+
+    The exported canonical case remaps every message id to an opaque
+    per-case id; the human-confirmed stage expectations' evidence
+    references (the situation's short ids, or the incident review's
+    message ids) are translated through the same map so the case stays
+    self-contained. Corrections referencing ids outside the snapshot
+    (evidence a human selected that is not part of the exported
+    conversation) are dropped from the reference list — never silently
+    kept as dangling ids, never fabricated.
+    """
+
+    def _remap(key: str, value: Any) -> Any:
+        # Only evidence-id lists are remapped — label lists (roles,
+        # reality statuses) pass through verbatim.
+        if key == "evidence_message_ids" and isinstance(value, list):
+            return [id_map[str(item)] for item in value if str(item) in id_map]
+        if isinstance(value, dict):
+            return {k: _remap(k, item) for k, item in value.items()}
+        if isinstance(value, list):
+            return [_remap(key, item) for item in value]
+        return value
+
+    if not stage_expectations:
+        return stage_expectations
+    return {
+        stage: [
+            {
+                **correction,
+                "expected": _remap("expected", correction.get("expected")),
+            }
+            for correction in corrections
+        ]
+        for stage, corrections in stage_expectations.items()
+    }
+
+
+def remap_stage_evidence(
+    stage_expectations: dict[str, Any] | None,
+    id_map: dict[str, str],
+) -> dict[str, Any] | None:
+    """Remap stage-expectation evidence references to the case's ids.
+
+    The exported canonical case remaps every message id to an opaque
+    per-case id; the human-confirmed stage expectations' evidence
+    references (the situation's short ids, or the incident review's
+    message ids) are translated through the same map so the case stays
+    self-contained. Corrections referencing ids outside the snapshot
+    (evidence a human selected that is not part of the exported
+    conversation) are dropped from the reference list — never silently
+    kept as dangling ids, never fabricated. Label lists (roles, reality
+    statuses) pass through verbatim — only evidence-id lists remap.
+    """
+
+    def _remap(key: str, value: Any) -> Any:
+        if key == "evidence_message_ids" and isinstance(value, list):
+            return [id_map[str(item)] for item in value if str(item) in id_map]
+        if isinstance(value, dict):
+            return {k: _remap(k, item) for k, item in value.items()}
+        if isinstance(value, list):
+            return [_remap(key, item) for item in value]
+        return value
+
+    if not stage_expectations:
+        return stage_expectations
+    return {
+        stage: [
+            {
+                **correction,
+                "expected": _remap("expected", correction.get("expected")),
+            }
+            for correction in corrections
+        ]
+        for stage, corrections in stage_expectations.items()
+    }
 
 
 def investigation_expectation(
