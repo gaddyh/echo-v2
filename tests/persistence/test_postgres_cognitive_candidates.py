@@ -706,3 +706,122 @@ async def test_cognitive_export_workflow_verifies_and_remaps(
     assert any(
         "superseded" in reason or "labels changed" in reason for reason in excluded2
     )
+
+
+async def test_cognitive_incident_export_remaps_and_verifies(
+    session_factory, clean_db, postgres_url, monkeypatch, tmp_path
+) -> None:
+    """A cognitive INCIDENT-review approval re-verifies with the same
+    evidence-id remapping as judge-review approvals: the exported case
+    carries stage expectations whose evidence ids are the case's opaque
+    message ids (never the review's raw message UUIDs), and the live
+    re-verification passes — no false supersession."""
+    import importlib.util
+    from pathlib import Path as _Path
+
+    from tests.persistence.test_postgres_incident_reviews import (
+        _seed_security_incident,
+        _services,
+    )
+
+    seeded = await _seed_security_incident(session_factory, phone="+972500000647")
+    reviewer = await _insert_user(session_factory, "+972500000648")
+    _overview, candidates, reviews = _services(session_factory)
+    submitted = await reviews.record_review(
+        incident_id=seeded["incident"],
+        assessment_id=seeded["assessment"],
+        reviewer_user_id=reviewer,
+        verdict="false_positive",
+        corrections={
+            "expected_policy_decision": "no_alert",
+            "evidence_message_ids": [seeded["evidence"]],
+        },
+    )
+    approved = await candidates.decide(
+        evaluation_id=submitted["review"]["id"],
+        reviewer_user_id=reviewer,
+        decision="approved",
+    )
+    assert approved["status"] == "approved"
+    fragment = approved["proposed_case"]
+    # The fragment's stage expectations reference the CASE's opaque ids —
+    # never the raw review message UUIDs.
+    stage_evidence = fragment["expectation"]["stage_expectations"]["evidence"][0][
+        "expected"
+    ]["evidence_message_ids"]
+    case_ids = {message["id"] for message in fragment["messages"]}
+    assert set(stage_evidence) <= case_ids
+    assert seeded["evidence"] not in stage_evidence
+
+    root = _Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "export_guard_feedback_candidates",
+        root / "scripts" / "export_guard_feedback_candidates.py",
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setenv("DATABASE_URL", postgres_url)
+
+    fragments, excluded, expired_verified = module._load_candidate_fragments()
+    # The incident approval re-verifies against the live review: no false
+    # supersession (the remapped labels compare equal), and it exports.
+    assert fragments, (
+        f"expected the cognitive incident approval to export; got {excluded}"
+    )
+    assert expired_verified == []
+    exported = next(f for f in fragments if f["guard_type"] == "cognitive")
+    assert exported["expectation"]["accepted_situation_decision"] == ["no_alert"]
+
+    # The Gold merge-proposal guard types include 'cognitive': a
+    # cognitive fragment whose conversation is already in Gold becomes
+    # an 'add cognitive expectation' merge proposal, never a duplicate
+    # case.
+    import json as _json
+
+    from echo_v2.evals.canonical import load_canonical_gold
+
+    gold_path = tmp_path / "gold_probe.json"
+    gold_path.write_text(
+        _json.dumps(
+            {
+                "schema_version": "guard-canonical-v1",
+                "cases": [
+                    {
+                        "case_id": "gold_probe",
+                        "title": "Gold probe",
+                        "family": "investigation_feedback",
+                        "chat_type": "group",
+                        "split": "candidate",
+                        "origin": "real_pseudonymized",
+                        "source": "test",
+                        "child_name": "Shay",
+                        "messages": exported["messages"],
+                        "checkpoints": [
+                            {
+                                "after_message_id": exported["messages"][-1]["id"],
+                                "security": {
+                                    "accepted_parent_should_know": [False],
+                                    "required_evidence_message_ids": [],
+                                },
+                                "exposure": {
+                                    "accepted_significant_exposure": [False],
+                                    "required_evidence_message_ids": [],
+                                },
+                            }
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    gold = load_canonical_gold(gold_path)
+    report = module._candidate_report(fragments, excluded, gold=gold)
+    assert not report.candidates
+    cognitive_proposals = [
+        p
+        for p in report.merge_proposals
+        if "add cognitive expectation" in p["proposal"]
+    ]
+    assert cognitive_proposals, "cognitive expectations must merge-proposal onto Gold"

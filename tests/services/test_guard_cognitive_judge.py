@@ -888,3 +888,82 @@ def test_invalid_judge_configuration_fails_loudly() -> None:
         CognitiveJudge(client=MagicMock(), model="m", provider="bedrock")
     with pytest.raises(ValueError):
         CognitiveJudge(client=MagicMock(), model="m", max_retries=-1)
+
+
+@pytest.mark.asyncio
+async def test_google_provider_path_parses_structured_output() -> None:
+    """The Google (genai) provider path: the request is sent through
+    generate_content with the pydantic response schema, the JSON text is
+    parsed into the strict output, and the usage metadata is
+    normalized. An empty structured output raises."""
+    from types import SimpleNamespace
+
+    analyzer = analyzer_output(harms=[{"harm_id": "H1"}], decision="no_alert")
+    output = judge_output(
+        harms=[{"harm_id": "H1"}],
+        final_judgment="alert",
+        responsible_stages=["severity"],
+        harm_disagreements={("severity", "H1"): {"harm_severity": "high"}},
+    )
+
+    def google_client(payloads: list[str]) -> MagicMock:
+        client = MagicMock()
+        responses = []
+        for payload in payloads:
+            response = MagicMock()
+            response.text = payload
+            response.usage_metadata = SimpleNamespace(
+                prompt_token_count=11,
+                candidates_token_count=7,
+                total_token_count=18,
+                cached_content_token_count=3,
+            )
+            responses.append(response)
+        client.aio.models.generate_content = AsyncMock(side_effect=responses)
+        return client
+
+    valid_json = output.model_dump_json()
+    client = google_client([valid_json])
+    judge = CognitiveJudge(
+        client=client, model="gemini-x", provider="google", max_retries=0
+    )
+    result = await judge.evaluate(
+        serialized_input=situation_input(),
+        analyzer_output=analyzer,
+        assessment_id="assessment-1",
+        analyzer_model="cognitive-model",
+        analyzer_prompt_version="cognitive-v1",
+        analyzer_version="2026-12-21.1",
+        analyzer_policy="policy",
+        policy_version="cognitive-v1",
+        context_hash="hash",
+        situation_key="S1",
+    )
+    assert result.final_judgment == "alert"
+    assert result.final_agreement is False
+    # The structured-output schema rides the generate_content config.
+    call_kwargs = client.aio.models.generate_content.call_args.kwargs
+    assert call_kwargs["model"] == "gemini-x"
+    from echo_v2.services.guard_cognitive_judge import _COGNITIVE_JUDGE_PROMPT
+
+    assert call_kwargs["contents"][0] == _COGNITIVE_JUDGE_PROMPT
+    assert call_kwargs["config"].response_schema is CognitiveJudgeOutput
+
+    # An empty structured output raises (never a fabricated judgment).
+    empty_client = google_client([None])
+    empty_judge = CognitiveJudge(
+        client=empty_client, model="gemini-x", provider="google", max_retries=0
+    )
+    with pytest.raises(ValueError, match="empty structured output"):
+        await empty_judge.evaluate(
+            serialized_input=situation_input(),
+            analyzer_output=analyzer,
+            assessment_id="assessment-1",
+            analyzer_model="cognitive-model",
+            analyzer_prompt_version="cognitive-v1",
+            analyzer_version="2026-12-21.1",
+            analyzer_policy="policy",
+            policy_version="cognitive-v1",
+            context_hash="hash",
+            situation_key="S1",
+        )

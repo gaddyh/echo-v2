@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -631,3 +632,66 @@ async def test_private_exposure_gets_no_exposure_judge_job() -> None:
     # The exposure-mapped row still persists for delivery and ops.
     assert len(harness.exposure_assessments.assessments) == 1
     assert harness.exposure_assessments.assessments[0].significant_exposure is True
+
+
+@dataclass
+class _FailingIncidentEvaluator:
+    """An IncidentTracker stand-in whose security/exposure evaluation
+    fails — the worker must mark the evaluation failed and propagate
+    (the failure backoff path), never silently drop the alert."""
+
+    failures: list[str] = field(default_factory=list)
+
+    async def reconcile_pending(self, *, limit: int) -> int:
+        return 0
+
+    async def evaluate_security(self, *, assessment, assessment_id) -> None:
+        raise RuntimeError("incident evaluator unavailable")
+
+    async def evaluate_exposure(self, **kwargs) -> None:
+        raise RuntimeError("incident evaluator unavailable")
+
+    async def mark_evaluation_failed(self, *, assessment_id, error) -> None:
+        self.failures.append(str(assessment_id))
+
+
+async def test_incident_evaluator_failure_marks_and_propagates() -> None:
+    harness = WorkerHarness()
+    await harness.seed()
+    evaluator = _FailingIncidentEvaluator()
+    harness.worker.set_incident_evaluator(evaluator)
+    # The chat is processed; the incident evaluation failure is recorded
+    # (mark_evaluation_failed) and the error surfaces through the
+    # worker's per-chat failure handling (backoff — run_once still
+    # completes the poll).
+    assert await harness.worker.run_once() is True
+    assert evaluator.failures, "the failed incident evaluation must be marked"
+    # The analysis itself committed — the failure is in the evaluation
+    # layer, not the persistence layer.
+    assert harness.assessments.assessments
+
+
+@dataclass
+class _FailingDelivery:
+    """The legacy parent-attention delivery stand-in whose evaluation
+    fails — the same mark-and-propagate contract."""
+
+    failures: list[str] = field(default_factory=list)
+
+    async def reconcile_pending(self, *, limit: int) -> int:
+        return 0
+
+    async def evaluate_committed(self, *, assessment, assessment_id) -> None:
+        raise RuntimeError("delivery evaluator unavailable")
+
+    async def mark_evaluation_failed(self, *, assessment_id, error) -> None:
+        self.failures.append(str(assessment_id))
+
+
+async def test_legacy_delivery_failure_marks_and_propagates() -> None:
+    harness = WorkerHarness()
+    await harness.seed()
+    delivery = _FailingDelivery()
+    harness.worker.set_delivery(delivery)
+    assert await harness.worker.run_once() is True
+    assert delivery.failures

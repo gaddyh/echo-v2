@@ -502,6 +502,20 @@ def _load_candidate_fragments() -> tuple[list[dict[str, Any]], list[str], list[s
                                 source="incident_review",
                             )
                     effective = row
+                if str(guard_type) == "cognitive":
+                    # Cognitive incident approvals re-verify with the
+                    # SAME evidence-id remapping as judge-review
+                    # approvals: the fragment's evidence ids are the
+                    # case's opaque message ids, so the live stage
+                    # expectations are remapped through the stored
+                    # approval-time id map first (same ids, same labels).
+                    effective = replace(
+                        effective,
+                        stage_expectations=remap_stage_evidence(
+                            effective.stage_expectations,
+                            dict(fragment.get("evidence_id_map") or {}),
+                        ),
+                    )
                 if investigation_expectation(str(guard_type), effective) != (
                     fragment.get("expectation")
                 ):
@@ -581,7 +595,7 @@ def _candidate_report(
         if candidate.fingerprint in gold_fingerprints:
             guard_types = [
                 key
-                for key in ("security", "exposure", "newsletter")
+                for key in ("security", "exposure", "newsletter", "cognitive")
                 if key in candidate.case["checkpoints"][0]
             ]
             for guard_type in guard_types:
