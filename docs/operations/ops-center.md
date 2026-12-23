@@ -86,18 +86,27 @@ surfaces. For AI-cost metric semantics, see
 - **Technical failures** (Cognitive Analysis Summary): unresolved
   LOGICAL OPERATIONS — child + chat analysis batches grouped by their
   ledger `logical_ref` (`guard_cognitive:{child}:{chat}`) — never
-  individual failed attempts. A failure is resolved when a later
-  successful batch marker for the same logical operation exists (the
-  worker's fixed 300 s backoff retry, or reprocessing of the same
-  pending messages) and is then excluded; an unresolved operation is
-  `pending` while `guard_chat_state.next_analysis_at` still schedules
-  its analysis and `terminal` when nothing schedules its reprocessing.
-  The primary metric counts terminal failures; pending retries render
-  as a separate chip; the per-attempt transient history stays in the
-  Operations Center (its attempt-level counts are labeled as such).
-  Reconciliation: failed attempts attributed by the per-operation
-  query must equal the batch-marker failure count, else the section
-  fails loudly.
+  individual failed attempts. Resolution is VERIFIED against the
+  durable per-message checkpoint (`messages.guard_processed_at`), never
+  inferred from a later successful ledger marker: a failed batch
+  commits nothing, so its pending messages stayed pending, and they
+  are only marked processed inside a committed analysis (the
+  never-processed-without-analysis integrity contract). A failed
+  attempt at time T is resolved iff every message of that chat ingested
+  before T (`messages.created_at <= T`) is now marked processed — a
+  success marker without a commit (the analyzer records its marker
+  before the worker commits) or a later successful batch that did not
+  cover those messages never resolves it; messages ingested after T
+  are a different backlog and never block resolution. An unresolved
+  operation is `pending` while `guard_chat_state.next_analysis_at`
+  still schedules its analysis and `terminal` when nothing schedules
+  its reprocessing. The primary metric counts terminal failures;
+  pending retries render as a separate chip; attempt-level history
+  (including the Operations Center's unresolved / partial alert /
+  invalid draft attempt chips) stays in the Operations Center only —
+  the Overview renders no attempt counts. Reconciliation: failed
+  attempts attributed by the per-operation query must equal the
+  batch-marker failure count, else the section fails loudly.
 - Drill-down: `GET /api/debug/guard/admin/overview/incidents?alert_type=
   &status=open|closed&category=&category_group=&window=today|24h|7d|30d|all&limit=`
   lists incident records (Incident Tracker records — not necessarily
@@ -122,7 +131,8 @@ surfaces. For AI-cost metric semantics, see
   last failure code and scheduled retry), cursor-paginated by the
   `(last_failed_at, logical_ref)` keyset (`before_last_failed_at` +
   `before_ref`, both or neither). Both chips and the endpoint derive
-  from the same classification query, so the count always equals the
+  from the same classification query — resolution verified against the
+  per-message processing checkpoint — so the count always equals the
   records listed after clicking; resolved operations never appear.
 - The page composes existing APIs rather than duplicating them:
   notification delivery, AI costs and health gauges come from the
@@ -325,13 +335,15 @@ surfaces. For AI-cost metric semantics, see
     + incomplete severity/likelihood assessments). The analysis level's
     failure chips count unresolved LOGICAL OPERATIONS (child + chat
     batches), never attempts: Technical failures · unresolved terminal
-    (the primary metric) and Pending retries · worker backoff are
+    (the primary metric) and Pending retries · retry scheduled are
     separate clickable chips drilling into the technical-failure
-    browser (failures resolved by a later successful batch of the same
-    operation are excluded; per-attempt transient history stays in the
-    Operations Center). Below it: colored
-    policy-outcome chips (requires review once, technical failures
-    separate, same semantics as the Operations Center panel), the
+    browser (a failure is resolved only when every message ingested
+    before it was covered by committed analyses — verified against the
+    per-message checkpoint, never a success marker; attempt-level
+    history stays in the Operations Center). Below it: colored
+    policy-outcome chips (requires review rendered exactly once, no
+    attempt-level failure chips — those stay in the Operations Center
+    panel), the
     severity × likelihood correlation as a heatmap (color intensity
     tracks the count; the matrix, the severity distribution and the
     likelihood distribution all sum to the harm total), and compact

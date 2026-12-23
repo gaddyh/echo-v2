@@ -20,10 +20,13 @@ Connected users counts Guard users only (monitored children with an active
 guardian link — the admin account and Waiting-For-Me-only users are
 excluded from both counts) out of the total, degraded-styled when not all
 are connected. Technical failures count unresolved logical operations
-(child + chat analysis batches), never attempts: failures resolved by a
-later successful batch of the same operation are excluded and pending
-retries are distinguished from terminal failures; per-attempt transient
-history stays in the Operations Center.
+(child + chat analysis batches), never attempts: a failure is resolved only
+when every message ingested before it was covered by committed analyses
+(verified against the per-message processing checkpoint — a later
+successful run alone proves nothing, since the analyzer records its ledger
+marker before the worker commits); pending retries are distinguished from
+terminal failures, and attempt-level history stays in the Operations
+Center.
 The "How accurate are we?" section is the one exception: its estimates are
 population-bound, not news-bound, so it carries its own estimation-period
 selector (default: since the 50-message bounded-window architecture
@@ -377,20 +380,19 @@ function renderCognitiveTaxonomy(section,cognitiveMode){
   const alertCount=outcomeSum(outcomes.filter(x=>x.policy_decision==='alert'&&readyLike(x)));
   const noAlertCount=outcomeSum(outcomes.filter(x=>x.policy_decision==='no_alert'&&readyLike(x)));
   const reviewCount=outcomeSum(outcomes.filter(x=>readyLike(x)&&(x.policy_decision==='review'||x.status==='requires_review')));
-  const technical=[['unresolved','Unresolved (technical)'],['partial_alert','Partial alert (technical)'],['invalid_draft','Invalid draft (technical)']].map(([status,label])=>[label,outcomeSum(outcomes.filter(x=>x.status===status))]);
   const policyTotal=alertCount+noAlertCount+reviewCount;
   const width=v=>policyTotal?Math.max(0,v/policyTotal*100):0;
   const levelChips=(title,unit,chips,note)=>`<div class="cog-level"><h4>${esc(title)} <span class="tiny" style="font-weight:400">· ${esc(unit)}</span></h4><div class="cognitive-outcomes">${chips.map(([label,value,cls])=>`<div class="ochip ${cls||'oc-tech'}"><b>${value==null?'<span class="na">N/A</span>':(typeof value==='string'&&value.includes('<')?value:num(value))}</b><span>${esc(label)}</span></div>`).join('')}</div>${note?`<p class="tiny">${esc(note)}</p>`:''}</div>`;
   const sf=section.summary?(section.summary.failures||null):null;
   const summaryBlock=section.summary?`
 <h3 style="margin:14px 0 6px">Cognitive Analysis Summary</h3>
-<p class="tiny">Analysis batches, situations and harms are distinct counting units: each batch analyzes a message window, extracts situations, and assessed harms carry one severity and one likelihood. All metrics share the selected time range. Technical failures and pending retries count unresolved logical operations (child + chat batches) — never attempts: failures resolved by a later successful retry of the same operation are excluded, and per-attempt transient history stays in the <a href="/debug/guard/admin">Operations Center</a>.</p>
+<p class="tiny">Analysis batches, situations and harms are distinct counting units: each batch analyzes a message window, extracts situations, and assessed harms carry one severity and one likelihood. All metrics share the selected time range. Technical failures and pending retries count unresolved logical operations (child + chat batches) — never attempts: a failure is resolved only when every message ingested before it was covered by committed analyses (a later successful run alone proves nothing — its result must have committed), and attempt-level history stays in the <a href="/debug/guard/admin">Operations Center</a>.</p>
 ${levelChips('Analysis level','one per analyzed window',[
   ['Total analysis batches',sb.total,'oc-tech'],
   ['Successful analyses',sb.successful,'oc-noalert'],
   ['Technical failures · unresolved terminal',sf&&sf.terminal!=null?failureLink(sf.terminal,{window,status:'terminal'}):null,'oc-alert'],
-  ['Pending retries · worker backoff',sf&&sf.pending_retry!=null?failureLink(sf.pending_retry,{window,status:'pending'}):null,'oc-review'],
-],sb.requires_review!=null&&sb.requires_review?`Includes ${num(sb.requires_review)} valid-but-unresolved batch(es) persisted for human review (semantic uncertainty).`:''+(sf&&sf.attempts?` ${num(sf.attempts)} failed attempt(s) in window were resolved by later successful batches of the same operation.`:''))}
+  ['Pending retries · retry scheduled',sf&&sf.pending_retry!=null?failureLink(sf.pending_retry,{window,status:'pending'}):null,'oc-review'],
+],sb.requires_review!=null&&sb.requires_review?`Includes ${num(sb.requires_review)} valid-but-unresolved batch(es) persisted for human review (semantic uncertainty).`:'')}
 ${levelChips('Situation level','one per extracted situation',[
   ['Total extracted situations',ss.total,'oc-tech'],
   ['Situations with harms',ss.with_harms,'oc-alert'],
@@ -411,10 +413,8 @@ ${summaryBlock}
 <div class="ochip oc-alert"><b>${num(alertCount)}</b><span>Alert</span></div>
 <div class="ochip oc-noalert"><b>${num(noAlertCount)}</b><span>No alert</span></div>
 <div class="ochip oc-review"><b>${num(reviewCount)}</b><span>Requires review · semantic uncertainty</span></div>
-<div class="osep">│</div>
-${technical.map(([label,count])=>`<div class="ochip oc-tech"><b>${num(count)}</b><span>${esc(label)}</span></div>`).join('')}
 </div>
-<p class="tiny">Policy outcomes (alert / no alert / requires review) are the frozen deterministic policy's decisions per batch; requires review is semantic uncertainty, never a negative and never a technical failure. Policy outcomes cover the Cognitive Analyzer's private/group conversation batches only — "Incident records detected" above counts every alert stream (security, exposure, newsletter), so the two need not match (newsletter channel incidents, for example, have no cognitive policy batch). The unresolved / partial alert / invalid draft chips are attempt counts (transient history retried by the worker's fixed backoff) — unlike the unresolved-operation Technical failures metric in the summary above. Batches: ${num((cb.batches||{}).batches)} · failed attempts: ${num((cb.batches||{}).failed_batches)} · requires review: ${num((cb.batches||{}).requires_review_batches)}.</p>
+<p class="tiny">Policy outcomes (alert / no alert / requires review) are the frozen deterministic policy's decisions per batch; requires review is semantic uncertainty, never a negative and never a technical failure. Policy outcomes cover the Cognitive Analyzer's private/group conversation batches only — "Incident records detected" above counts every alert stream (security, exposure, newsletter), so the two need not match (newsletter channel incidents, for example, have no cognitive policy batch). Technical failures (unresolved operations) and their attempt-level history are reported separately — attempts stay in the <a href="/debug/guard/admin">Operations Center</a>. Batches: ${num((cb.batches||{}).batches)} · requires review: ${num((cb.batches||{}).requires_review_batches)}.</p>
 <h3 style="margin:14px 0 6px">Severity × likelihood <span class="muted" style="font-weight:400">· per harm, correlated by harm identifier · ${num(totalHarms)} harms</span></h3>
 <div class="heat"><div class="hl"></div>${likLabels.map(l=>`<div class="hl">${l===null?'unknown':esc(l)}</div>`).join('')}${heatRows}</div>
 <h3 style="margin:14px 0 6px">Situation understanding</h3>
@@ -739,7 +739,7 @@ async function loadTechnicalFailures(filters,append=false){
   const rows=failureItems.map(x=>`<tr><td>${fmt(x.last_failed_at)}</td><td>${cell(x.child_name)}</td><td class="mono">${esc(x.chat_id)}</td><td>${failureStatusPill[x.status]||esc(x.status)}</td><td class="num">${num(x.failed_attempts)}</td><td>${cell(x.last_failure_code)}</td><td>${x.retry_scheduled_at?fmt(x.retry_scheduled_at):'—'}</td></tr>`);
   $('failure-list').innerHTML=rows.length?table(['Last failed','Child','Chat','Status','Failed attempts (window)','Failure code','Retry scheduled'],rows):'<p class="empty">No unresolved technical failures match.</p>';
   $('failure-more').hidden=!failureCursor;
-  $('failure-meta').textContent=`${d.total_matching} unresolved technical failure(s); showing ${failureItems.length}. One row per logical operation (child + chat analysis batches), never per failed attempt — failures resolved by a later successful batch of the same operation are excluded.`;
+  $('failure-meta').textContent=`${d.total_matching} unresolved technical failure(s); showing ${failureItems.length}. One row per logical operation (child + chat analysis batches), never per failed attempt — a failure is resolved only when every message ingested before it was covered by committed analyses; attempt-level history stays in the Operations Center.`;
   if(!append)$('technical-failure-browser').scrollIntoView({behavior:'smooth',block:'nearest'});
 }
 async function loadAll(){

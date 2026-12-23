@@ -1331,6 +1331,12 @@ def test_guard_overview_cognitive_discovery_renders_taxonomy_visualizations() ->
     renderOverviewDiscovery({analysis_mode: 'cognitive', sections: {
       cognitive: {
         available: true,
+        summary: {
+          batches: {total: 42, successful: 40, technical_failures: 2, requires_review: 4},
+          failures: {unresolved: 2, pending_retry: 1, terminal: 1},
+          situations: {total: 0, with_harms: 0, without_harms: 0, unknown: 0},
+          harms: {total: 0, complete: 0, incomplete: 0, missing_severity: 0, missing_likelihood: 0},
+        },
         label_sets: {
           severity: ['none', 'low', 'moderate', 'high', 'uncertain'],
           likelihood: ['unlikely', 'possible', 'likely', 'evident', 'uncertain'],
@@ -1368,8 +1374,15 @@ def test_guard_overview_cognitive_discovery_renders_taxonomy_visualizations() ->
       throw new Error('policy outcomes must render with distinct colors');
     }
     if (!discovery.includes('<b>12</b>') || !discovery.includes('<b>24</b>') ||
-        !discovery.includes('<b>4</b>') || !discovery.includes('<b>2</b>')) {
+        !discovery.includes('<b>4</b>')) {
       throw new Error('policy outcome counts did not render');
+    }
+    // Attempt-level failure counts stay in the Operations Center: the
+    // unresolved attempt outcome (count 2) must NOT render as a chip
+    // here, and the footnote must not carry a failed-attempts number.
+    if (discovery.includes('<b>2</b>') || discovery.includes('Unresolved (technical)') ||
+        discovery.includes('failed attempts:')) {
+      throw new Error('attempt-level technical-failure metrics must stay in the Operations Center');
     }
     // Severity × likelihood heatmap with intensity-scaled cells.
     if (!discovery.includes('class="heat"') ||
@@ -1484,7 +1497,7 @@ def test_guard_overview_cognitive_summary_renders_reconciled_levels() -> None:
         available: true,
         summary: {
           batches: {total: 5, successful: 4, technical_failures: 1, requires_review: 0},
-          failures: {attempts: 1, resolved: 0, unresolved: 1, pending_retry: 0, terminal: 1},
+          failures: {unresolved: 1, pending_retry: 0, terminal: 1},
           situations: {total: 7, with_harms: 3, without_harms: 3, unknown: 1},
           harms: {total: 4, complete: 2, incomplete: 2, missing_severity: 1, missing_likelihood: 1},
         },
@@ -1516,7 +1529,7 @@ def test_guard_overview_cognitive_summary_renders_reconciled_levels() -> None:
       if (!discovery.includes(level)) throw new Error('summary level missing: ' + level);
     }
     for (const chip of ['Total analysis batches', 'Successful analyses', 'Technical failures · unresolved terminal',
-                        'Pending retries · worker backoff',
+                        'Pending retries · retry scheduled',
                         'Total extracted situations', 'Situations with harms', 'Situations without harms',
                         'Harm status unknown', 'Total detected harms', 'Complete severity + likelihood',
                         'Incomplete assessments']) {

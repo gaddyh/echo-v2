@@ -239,15 +239,19 @@ def _positive_row(**overrides: Any) -> dict[str, Any]:
 
 
 def _failure_op(**overrides: Any) -> dict[str, Any]:
-    """One failed logical operation row (the failure-resolution query)."""
+    """One failed logical operation row (the failure-resolution query).
+
+    ``resolved`` mirrors the query's coverage verification: every
+    message of the chat ingested before the failure is marked processed
+    (``messages.guard_processed_at``). A success marker alone never
+    sets it."""
     row: dict[str, Any] = {
         "logical_ref": "guard_cognitive:child-1:chat-1@c.us",
         "child_user_id": "child-1",
         "chat_id": "chat-1@c.us",
         "failed_attempts": 1,
         "last_failed_at": _NOW - timedelta(hours=1),
-        "last_success_at": None,
-        "unresolved": True,
+        "resolved": False,
         "retry_scheduled_at": None,
         "retry_reason": None,
         "child_name": "Shay",
@@ -879,14 +883,13 @@ async def test_overview_cognitive_mode_builds_the_reconciled_taxonomy_section() 
             }
         ],
         "cognitive_failure_ops": [
-            # The failed attempt was resolved by a later successful batch
-            # of the same logical operation — excluded from the Overview
-            # failure metric, its situation stays unknown.
+            # The failed attempt's pending messages were covered by
+            # committed analyses (verified against the per-message
+            # checkpoint) — excluded from the Overview failure metric,
+            # its situation stays unknown.
             _failure_op(
                 failed_attempts=1,
-                unresolved=False,
-                last_failed_at=_NOW - timedelta(hours=3),
-                last_success_at=_NOW - timedelta(hours=2),
+                resolved=True,
             )
         ],
         "cognitive_persisted_situations": [{"situations": 6}],
@@ -916,11 +919,9 @@ async def test_overview_cognitive_mode_builds_the_reconciled_taxonomy_section() 
         "requires_review": 1,
     }
     # Failure resolution counts logical operations, never attempts: the
-    # single failed attempt belongs to an operation a later batch of the
-    # same chat resolved, so nothing is unresolved.
+    # single failed attempt's backlog was verifiably covered by
+    # committed analyses, so nothing is unresolved.
     assert summary["failures"] == {
-        "attempts": 1,
-        "resolved": 1,
         "unresolved": 0,
         "pending_retry": 0,
         "terminal": 0,
@@ -1052,8 +1053,6 @@ async def test_overview_cognitive_summary_survives_batches_without_situations() 
         "requires_review": 0,
     }
     assert section["summary"]["failures"] == {
-        "attempts": 3,
-        "resolved": 0,
         "unresolved": 1,
         "pending_retry": 0,
         "terminal": 1,
@@ -1286,23 +1285,23 @@ async def test_overview_cognitive_failure_resolution_distinguishes_pending_termi
     None
 ):
     """The failure metric counts unresolved LOGICAL OPERATIONS — a
-    resolved operation (later successful batch of the same operation) is
-    excluded, repeated failed attempts of one operation count once, and
-    unresolved operations split into pending (retry still scheduled)
-    and terminal (nothing schedules the reprocessing)."""
+    resolved operation (its pending messages verifiably covered by
+    committed analyses) is excluded, repeated failed attempts of one
+    operation count once, and unresolved operations split into pending
+    (retry still scheduled) and terminal (nothing schedules the
+    reprocessing)."""
     rows = {
         "cognitive_batches": [
             {"total": 9, "technical_failures": 6, "requires_review": 0, "situations": 0}
         ],
         "cognitive_failure_ops": [
-            # Three failed attempts, then a success: resolved, counted
-            # once, never as three failures.
+            # Three failed attempts, all covered by committed analyses
+            # afterwards: resolved, counted once, never as three
+            # failures.
             _failure_op(
                 logical_ref="guard_cognitive:child-1:chat-1@c.us",
                 failed_attempts=3,
-                unresolved=False,
-                last_failed_at=_NOW - timedelta(hours=3),
-                last_success_at=_NOW - timedelta(hours=2),
+                resolved=True,
             ),
             # Unresolved with the worker's failure backoff scheduled.
             _failure_op(
@@ -1324,8 +1323,6 @@ async def test_overview_cognitive_failure_resolution_distinguishes_pending_termi
     section = result["sections"]["cognitive"]
     assert section["available"] is True
     assert section["summary"]["failures"] == {
-        "attempts": 6,
-        "resolved": 1,
         "unresolved": 2,
         "pending_retry": 1,
         "terminal": 1,
@@ -1369,9 +1366,7 @@ async def test_list_technical_failures_matches_the_summary_counts() -> None:
         _failure_op(
             logical_ref="guard_cognitive:child-1:chat-1@c.us",
             failed_attempts=3,
-            unresolved=False,
-            last_failed_at=_NOW - timedelta(hours=3),
-            last_success_at=_NOW - timedelta(hours=2),
+            resolved=True,
         ),
     ]
     service, _maker = _service({"cognitive_failure_ops": ops})
@@ -1450,6 +1445,32 @@ async def test_list_technical_failures_uses_the_selected_window() -> None:
         for query, params in zip(session.queries, session.params, strict=False):
             if "WITH ops AS" in query:
                 assert params == {"since": _NOW - timedelta(days=7)}
+
+
+def test_failure_resolution_is_verified_against_the_message_checkpoint() -> None:
+    """Resolution semantics at the query level: a failed attempt is
+    resolved ONLY by verified per-message coverage — every message of
+    the chat ingested before the failure (``messages.created_at <=
+    last_failed_at``) must be marked processed
+    (``guard_processed_at IS NOT NULL``). A later successful ledger
+    marker is NEVER consulted: the analyzer writes its marker before
+    the worker commits, so an uncommitted or unrelated successful
+    invocation must not resolve a failure."""
+    sql = guard_overview_service._UNRESOLVED_FAILURES_SQL
+    # Resolution reads the per-message checkpoint...
+    assert "guard_processed_at IS NULL" in sql
+    assert "FROM messages m" in sql
+    # ...bounded by ingestion before the failure (a backlog that
+    # arrived after the failed attempt never blocks resolution)...
+    assert "m.created_at <= o.last_failed_at" in sql
+    # ...scoped to the failed operation's chat...
+    assert "m.chat_id = split_part(o.logical_ref, ':', 3)" in sql
+    # ...and decided by NOT EXISTS (no unprocessed pre-failure message).
+    assert "NOT EXISTS" in sql
+    # The marker-based heuristic is gone: no last-success comparison
+    # and no status-based resolution of the operation.
+    assert "last_success_at" not in sql
+    assert "e.status <> 'error'" not in sql
 
 
 async def test_incident_drilldown_count_matches_the_overview_period_count() -> None:

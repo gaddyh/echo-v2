@@ -44,8 +44,13 @@ Semantic boundaries this service deliberately preserves:
   status, current state independent of the reporting period.
 - Technical failures count unresolved LOGICAL OPERATIONS (child + chat
   analysis batches grouped by their ledger logical_ref), never individual
-  failed attempts: a failure resolved by a later successful batch of the
-  same operation is excluded, pending retries (the worker still
+  failed attempts. Resolution is VERIFIED against the per-message
+  processing checkpoint (``messages.guard_processed_at``) — a failure is
+  resolved only when every message ingested before it was covered by
+  committed analyses; a later successful ledger marker alone never
+  resolves it (the analyzer records its marker before the worker
+  commits, and an uncommitted or unrelated successful batch proves
+  nothing about the failed backlog). Pending retries (the worker still
   schedules the retry) are distinguished from terminal failures, and
   per-attempt transient history stays in the Operations Center.
 """
@@ -234,32 +239,41 @@ GUARD_OVERVIEW_FAILURE_STATUSES = ("terminal", "pending")
 
 # One row per failed logical operation (its ``guard_cognitive`` batch
 # markers share the ``guard_cognitive:{child}:{chat}`` logical_ref):
-# failed attempts in the window, the last failed / last successful attempt
-# timestamps, the scheduled retry from the Guard chat state, and the child
-# display name. Resolution is decided from the marker ledger itself — a
-# later successful marker for the same logical_ref is a successful retry
-# or reprocessing of the same operation.
+# failed attempts in the window, the last failed attempt timestamp, the
+# scheduled retry from the Guard chat state, and the child display name.
+# Resolution is VERIFIED against the durable per-message checkpoint
+# (``messages.guard_processed_at``), never inferred from a later
+# successful ledger marker: a failed batch commits nothing, so its
+# pending messages stayed pending, and they are only marked processed
+# inside a committed analysis (the never-processed-without-analysis
+# integrity contract). The failed attempt at ``last_failed_at`` is
+# resolved iff every message of the chat ingested before that failure
+# (``created_at <= last_failed_at``) is now processed — messages
+# ingested later are a different backlog and never block resolution.
 _UNRESOLVED_FAILURES_SQL = f"""
     WITH ops AS (
         SELECT e.logical_ref,
-               count(*) FILTER (WHERE e.status = 'error') AS failed_attempts,
-               max(e.created_at) FILTER (WHERE e.status = 'error')
-                   AS last_failed_at,
-               max(e.created_at) FILTER (WHERE e.status <> 'error')
-                   AS last_success_at
+               count(*) AS failed_attempts,
+               max(e.created_at) AS last_failed_at
           FROM ai_usage_events e
          WHERE e.operation = '{COGNITIVE_BATCH_OPERATION}'
            AND e.created_at >= :since
            AND e.logical_ref IS NOT NULL
+           AND e.status = 'error'
          GROUP BY e.logical_ref
-        HAVING count(*) FILTER (WHERE e.status = 'error') > 0
     )
     SELECT o.logical_ref,
            split_part(o.logical_ref, ':', 2) AS child_user_id,
            split_part(o.logical_ref, ':', 3) AS chat_id,
-           o.failed_attempts, o.last_failed_at, o.last_success_at,
-           (o.last_success_at IS NULL OR o.last_failed_at > o.last_success_at)
-               AS unresolved,
+           o.failed_attempts, o.last_failed_at,
+           NOT EXISTS (
+               SELECT 1
+                 FROM messages m
+                WHERE m.user_id = split_part(o.logical_ref, ':', 2)::uuid
+                  AND m.chat_id = split_part(o.logical_ref, ':', 3)
+                  AND m.created_at <= o.last_failed_at
+                  AND m.guard_processed_at IS NULL
+           ) AS resolved,
            g.next_analysis_at AS retry_scheduled_at,
            g.next_analysis_reason AS retry_reason,
            u.first_name AS child_name,
@@ -286,16 +300,18 @@ _UNRESOLVED_FAILURES_SQL = f"""
 def _classify_failure_row(row: dict[str, Any]) -> str:
     """Classify one failed logical operation.
 
-    ``resolved`` — a later successful batch marker for the same logical
-    operation exists (successful retry or reprocessing of the same
-    operation, so the failure is excluded from the Overview metric).
-    ``pending`` — unresolved, and the Guard chat state still schedules
-    the operation (the worker's failure backoff, or new activity
-    re-establishing the schedule): a retry is pending, never terminal.
-    ``terminal`` — unresolved with nothing scheduled: the operation will
-    not be retried.
+    ``resolved`` — the messages pending at the failed attempt were
+    verifiably covered by committed analyses (the per-message
+    checkpoint): a success marker alone never proves this, because the
+    analyzer writes its ledger marker before the worker commits, and a
+    later successful batch only counts once its committed analysis
+    actually processed those messages. ``pending`` — unresolved, and
+    the Guard chat state still schedules the operation (the worker's
+    failure backoff or a bounded-backlog reschedule): a retry is
+    pending, never terminal. ``terminal`` — unresolved with nothing
+    scheduled: the operation will not be retried.
     """
-    if not row["unresolved"]:
+    if row["resolved"]:
         return "resolved"
     if row["retry_scheduled_at"] is not None:
         return "pending"
@@ -660,13 +676,18 @@ class GuardOverviewService:
         never individual failed attempts — over the selected window,
         classified with the same rules as the Overview summary section
         (the same query), so the drill-down always matches the count it
-        was opened from. ``status=terminal`` lists unresolved operations
-        with no scheduled retry; ``status=pending`` lists unresolved
-        operations the worker still has scheduled for retry; without a
-        status both unresolved populations are listed with their status
-        per row. Resolved operations (a later successful batch for the
-        same logical operation exists) are never listed here — their
-        attempt history stays in the Operations Center.
+        was opened from. Resolution is verified against the per-message
+        processing checkpoint: an operation is resolved only when every
+        message ingested before its last failed attempt is marked
+        processed (covered by committed analyses) — a later successful
+        ledger marker alone never resolves it (the analyzer writes its
+        marker before the worker commits). ``status=terminal`` lists
+        unresolved operations with no scheduled retry;
+        ``status=pending`` lists unresolved operations the worker still
+        has scheduled; without a status both unresolved populations are
+        listed with their status per row. Resolved operations never
+        appear here — attempt-level history stays in the Operations
+        Center.
         """
         now = self._clock()
         if window not in ("today", "24h", "7d", "30d", "all"):
@@ -1121,16 +1142,23 @@ class GuardOverviewService:
           list counts once — occurrences, not unique situations.
         - **Failure resolution** (``summary.failures``): failed LOGICAL
           OPERATIONS — child + chat analysis batches grouped by their
-          ledger ``logical_ref`` — never individual failed attempts. A
-          failure is resolved when a later successful batch marker for
-          the same logical operation exists (the worker's fixed-backoff
-          retry or a reprocessing of the same pending messages); an
-          unresolved operation is ``pending`` while the Guard chat state
-          still schedules its analysis and ``terminal`` when nothing
-          schedules its reprocessing. The Overview's primary
+          ledger ``logical_ref`` — never individual failed attempts.
+          Resolution is VERIFIED against the durable per-message
+          checkpoint (``messages.guard_processed_at``), never inferred
+          from a later successful ledger marker: a failed batch commits
+          nothing, so its pending messages stayed pending, and they are
+          only marked processed inside a committed analysis. The failed
+          attempt at ``last_failed_at`` is resolved iff every message
+          of the chat ingested before that failure is now processed —
+          a success marker without a commit (the analyzer records its
+          marker before the worker commits) or a later successful batch
+          that did not cover those messages never resolves it. An
+          unresolved operation is ``pending`` while the Guard chat
+          state still schedules its analysis and ``terminal`` when
+          nothing schedules its reprocessing. The Overview's primary
           technical-failures metric counts only unresolved terminal
-          operations; the per-attempt transient history stays in the
-          Operations Center.
+          operations; attempt-level history stays in the Operations
+          Center.
         - Policy outcomes come from the Operations Center snapshot
           (``ai_costs.cognitive_breakdown``), not from here; this section
           reconciles its own batch counts against the same marker rows.
@@ -1238,13 +1266,13 @@ class GuardOverviewService:
             },
             # Failure resolution counts LOGICAL OPERATIONS (child + chat
             # analysis batches grouped by their ledger logical_ref), never
-            # individual failed attempts: a failure resolved by a later
-            # successful batch for the same operation is excluded; an
-            # unresolved operation is pending (the worker still schedules
-            # its retry) or terminal (nothing schedules its reprocessing).
+            # individual failed attempts, and only UNRESOLVED operations
+            # are reported (resolved-by-verified-coverage operations are
+            # excluded; attempt-level history stays in the Operations
+            # Center). An unresolved operation is pending (the worker
+            # still schedules its retry) or terminal (nothing schedules
+            # its reprocessing).
             "failures": {
-                "attempts": technical_failures,
-                "resolved": failure_status["resolved"],
                 "unresolved": failure_status["pending"] + failure_status["terminal"],
                 "pending_retry": failure_status["pending"],
                 "terminal": failure_status["terminal"],
@@ -1271,7 +1299,7 @@ class GuardOverviewService:
             technical_failures
         ):
             raise ValueError("cognitive failure resolution does not reconcile")
-        if summary["failures"]["resolved"] + summary["failures"]["unresolved"] != len(
+        if failure_status["resolved"] + summary["failures"]["unresolved"] != len(
             failure_rows
         ):
             raise ValueError("cognitive failure summary does not reconcile")
@@ -1364,11 +1392,14 @@ class GuardOverviewService:
                 "every alert stream (security, exposure, newsletter) — "
                 "the two are different populations and need not match. "
                 "Technical failures count unresolved logical operations "
-                "(child + chat batches), never attempts: failures resolved "
-                "by a later successful batch of the same operation are "
-                "excluded, pending retries (worker backoff still "
-                "scheduled) are distinguished from terminal ones, and the "
-                "per-attempt transient history stays in the Operations "
-                "Center."
+                "(child + chat batches), never attempts: a failure is "
+                "resolved only when every message ingested before it was "
+                "covered by committed analyses (verified against the "
+                "per-message processing checkpoint — a later successful "
+                "ledger marker alone never resolves it, because the "
+                "analyzer records its marker before the worker commits). "
+                "Pending retries (a retry still scheduled) are "
+                "distinguished from terminal ones, and attempt-level "
+                "history stays in the Operations Center."
             ),
         }

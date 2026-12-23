@@ -987,12 +987,11 @@ async def test_cognitive_taxonomy_reconciles_batches_situations_and_harms(
         "technical_failures": 1,
         "requires_review": 1,
     }
-    # Failure resolution: the failed attempt belongs to the same logical
-    # operation (child + chat) as the successful batches, so it is a
-    # resolved transient attempt — nothing unresolved.
+    # Failure resolution: the fixture seeds no chat messages, so the
+    # failed attempt's backlog is vacuously covered — nothing unresolved
+    # (resolution is verified against the per-message checkpoint; the
+    # marker-based cases are covered by the dedicated failure tests).
     assert summary["failures"] == {
-        "attempts": 1,
-        "resolved": 1,
         "unresolved": 0,
         "pending_retry": 0,
         "terminal": 0,
@@ -1181,6 +1180,42 @@ async def test_monitoring_counts_connected_guard_users(
 # --- Technical-failure resolution (unresolved logical operations) ------------
 
 
+async def _insert_message(
+    session_factory,
+    *,
+    child: str,
+    conn: str,
+    chat: str,
+    created_at: datetime,
+    processed_at: datetime | None = None,
+    provider_message_id: str | None = None,
+) -> None:
+    """One message row with its Guard processing checkpoint.
+
+    ``processed_at`` mirrors ``messages.guard_processed_at`` — NULL means
+    the message is still pending Guard analysis (only a committed batch
+    marks it, per the never-processed-without-analysis contract)."""
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO messages (id, user_id, connection_id, chat_id,
+            provider_message_id, direction, timestamp, message_type,
+            guard_processed_at, created_at)
+        VALUES (:id, :child, :conn, :chat, :pmid, 'inbound', :at, 'text',
+            :processed, :at)
+        """,
+        {
+            "id": uuid.uuid4(),
+            "child": child,
+            "conn": conn,
+            "chat": chat,
+            "pmid": provider_message_id or f"pm-{uuid.uuid4()}",
+            "at": created_at,
+            "processed": processed_at,
+        },
+    )
+
+
 async def _insert_chat_state(
     session_factory,
     *,
@@ -1210,17 +1245,39 @@ async def test_cognitive_failure_resolution_and_drilldown_match(
     session_factory, clean_db
 ) -> None:
     """The Overview technical-failures metric counts unresolved LOGICAL
-    OPERATIONS (child + chat batches), never attempts: a failure later
-    resolved by a successful batch of the same operation is excluded,
-    repeated failed attempts count once, unresolved operations split into
-    pending (the worker still schedules a retry) and terminal (nothing
-    schedules the reprocessing), and the drill-down lists exactly the
-    population behind each count."""
+    OPERATIONS (child + chat batches), never attempts: a failure is
+    resolved only when every message ingested before it was covered by
+    committed analyses (verified against the per-message checkpoint —
+    the successful retry marker below is not what resolves it), and
+    repeated failed attempts count once. Unresolved operations split
+    into pending (the worker still schedules a retry) and terminal
+    (nothing schedules the reprocessing), and the drill-down lists
+    exactly the population behind each count."""
     resolved_child = await _insert_user(session_factory, "+972500000411", "Noa")
     pending_child = await _insert_user(session_factory, "+972500000412", "Roni")
     terminal_child = await _insert_user(session_factory, "+972500000413", "Dana")
-    # Two failed attempts, then a successful retry of the same operation:
-    # resolved — one operation, never two failures.
+    resolved_conn = await _insert_connection(session_factory, resolved_child)
+    pending_conn = await _insert_connection(session_factory, pending_child)
+    terminal_conn = await _insert_connection(session_factory, terminal_child)
+    # Two failed attempts, then a successful retry of the same operation
+    # whose committed analysis processed the pending messages (marked
+    # after the failure): resolved — one operation, never two failures.
+    await _insert_message(
+        session_factory,
+        child=resolved_child,
+        conn=resolved_conn,
+        chat="resolved@c.us",
+        created_at=NOW - timedelta(hours=4),
+        processed_at=NOW - timedelta(hours=2),
+    )
+    await _insert_message(
+        session_factory,
+        child=resolved_child,
+        conn=resolved_conn,
+        chat="resolved@c.us",
+        created_at=NOW - timedelta(hours=3, minutes=30),
+        processed_at=NOW - timedelta(hours=2),
+    )
     await _insert_cognitive_marker(
         session_factory,
         child=resolved_child,
@@ -1257,7 +1314,16 @@ async def test_cognitive_failure_resolution_and_drilldown_match(
         chat="resolved@c.us",
     )
     # Unresolved, but the worker's failure backoff still schedules the
-    # retry — pending, never terminal.
+    # retry — pending, never terminal. The failed batch's pending
+    # messages remain unprocessed (guard_processed_at NULL).
+    await _insert_message(
+        session_factory,
+        child=pending_child,
+        conn=pending_conn,
+        chat="pending@g.us",
+        created_at=NOW - timedelta(hours=2),
+        processed_at=None,
+    )
     await _insert_cognitive_marker(
         session_factory,
         child=pending_child,
@@ -1278,6 +1344,14 @@ async def test_cognitive_failure_resolution_and_drilldown_match(
         next_analysis_reason="analysis_failure_backoff",
     )
     # Unresolved with nothing scheduling its reprocessing — terminal.
+    await _insert_message(
+        session_factory,
+        child=terminal_child,
+        conn=terminal_conn,
+        chat="terminal@lid",
+        created_at=NOW - timedelta(minutes=45),
+        processed_at=None,
+    )
     await _insert_cognitive_marker(
         session_factory,
         child=terminal_child,
@@ -1300,8 +1374,6 @@ async def test_cognitive_failure_resolution_and_drilldown_match(
     section = result["sections"]["cognitive"]
     assert section["available"] is True
     assert section["summary"]["failures"] == {
-        "attempts": 4,
-        "resolved": 1,
         "unresolved": 2,
         "pending_retry": 1,
         "terminal": 1,
@@ -1332,6 +1404,158 @@ async def test_cognitive_failure_resolution_and_drilldown_match(
     # A narrower window excludes the older failures entirely.
     tight = await service.list_technical_failures(window="30d")
     assert tight["total_matching"] == 2
+
+
+async def test_failure_resolution_requires_coverage_not_success_markers(
+    session_factory, clean_db
+) -> None:
+    """Regression: a later SUCCESSFUL cognitive batch in the same chat
+    never resolves a failure by itself. The analyzer writes its ledger
+    marker before the worker commits, so a success marker can exist for
+    an invocation whose result was never committed, or for a batch that
+    did not cover the failed attempt's pending messages. Resolution is
+    proven only by the per-message processing checkpoint
+    (``messages.guard_processed_at``)."""
+    uncommitted_child = await _insert_user(session_factory, "+972500000421", "Noa")
+    covered_child = await _insert_user(session_factory, "+972500000422", "Roni")
+    markerless_child = await _insert_user(session_factory, "+972500000423", "Dana")
+    latebacklog_child = await _insert_user(session_factory, "+972500000424", "Eli")
+    uncommitted_conn = await _insert_connection(session_factory, uncommitted_child)
+    covered_conn = await _insert_connection(session_factory, covered_child)
+    markerless_conn = await _insert_connection(session_factory, markerless_child)
+    latebacklog_conn = await _insert_connection(session_factory, latebacklog_child)
+
+    async def _failure(child: str, chat: str, at: datetime) -> None:
+        await _insert_cognitive_marker(
+            session_factory,
+            child=child,
+            status="error",
+            cognitive_status="unresolved",
+            policy="unresolved",
+            situations=1,
+            harms=[],
+            created_at=at,
+            chat=chat,
+            failure_code="ProviderError",
+        )
+
+    # 1) A failed batch, then a SUCCESS MARKER in the same chat whose
+    # invocation was never committed (the pending messages stay
+    # unprocessed) — the failure must stay unresolved even though a
+    # later successful marker exists. The chat is still scheduled, so
+    # it is pending, never resolved.
+    await _insert_message(
+        session_factory,
+        child=uncommitted_child,
+        conn=uncommitted_conn,
+        chat="uncommitted@c.us",
+        created_at=NOW - timedelta(hours=5),
+        processed_at=None,
+    )
+    await _failure(uncommitted_child, "uncommitted@c.us", NOW - timedelta(hours=4))
+    await _insert_cognitive_marker(
+        session_factory,
+        child=uncommitted_child,
+        status="success",
+        cognitive_status="ready",
+        policy="no_alert",
+        situations=1,
+        harms=[],
+        created_at=NOW - timedelta(hours=3, minutes=30),
+        chat="uncommitted@c.us",
+    )
+    await _insert_chat_state(
+        session_factory,
+        child=uncommitted_child,
+        chat="uncommitted@c.us",
+        next_analysis_at=NOW + timedelta(minutes=5),
+        next_analysis_reason="analysis_failure_backoff",
+    )
+
+    # 2) The same shape, but the later successful batch's committed
+    # analysis processed the failed batch's pending messages — resolved.
+    await _insert_message(
+        session_factory,
+        child=covered_child,
+        conn=covered_conn,
+        chat="covered@c.us",
+        created_at=NOW - timedelta(hours=5),
+        processed_at=NOW - timedelta(hours=3),
+    )
+    await _failure(covered_child, "covered@c.us", NOW - timedelta(hours=4))
+    await _insert_cognitive_marker(
+        session_factory,
+        child=covered_child,
+        status="success",
+        cognitive_status="ready",
+        policy="no_alert",
+        situations=1,
+        harms=[],
+        created_at=NOW - timedelta(hours=3),
+        chat="covered@c.us",
+    )
+
+    # 3) Coverage WITHOUT any success marker (marker writes are
+    # best-effort telemetry — the commit is the truth): the committed
+    # retry processed the messages but its marker never persisted.
+    # Resolved by coverage alone.
+    await _insert_message(
+        session_factory,
+        child=markerless_child,
+        conn=markerless_conn,
+        chat="markerless@c.us",
+        created_at=NOW - timedelta(hours=5),
+        processed_at=NOW - timedelta(hours=2),
+    )
+    await _failure(markerless_child, "markerless@c.us", NOW - timedelta(hours=4))
+
+    # 4) The failed batch's messages were covered, but a NEW message
+    # arrived after the failure and is still pending — a different
+    # backlog, never blocking resolution of the failed operation.
+    await _insert_message(
+        session_factory,
+        child=latebacklog_child,
+        conn=latebacklog_conn,
+        chat="latebacklog@c.us",
+        created_at=NOW - timedelta(hours=5),
+        processed_at=NOW - timedelta(hours=3),
+    )
+    await _failure(latebacklog_child, "latebacklog@c.us", NOW - timedelta(hours=4))
+    await _insert_message(
+        session_factory,
+        child=latebacklog_child,
+        conn=latebacklog_conn,
+        chat="latebacklog@c.us",
+        created_at=NOW - timedelta(hours=2),
+        processed_at=None,
+    )
+
+    service = GuardOverviewService(
+        session_factory=session_factory,
+        clock=lambda: NOW,
+        analysis_mode="cognitive",
+    )
+    result = await service.overview(period="24h")
+    section = result["sections"]["cognitive"]
+    assert section["available"] is True
+    assert section["summary"]["failures"] == {
+        "unresolved": 1,
+        "pending_retry": 1,
+        "terminal": 0,
+    }
+
+    # The uncommitted success is the only unresolved operation — the
+    # marker-based heuristic would have wrongly resolved it.
+    pending = await service.list_technical_failures(status="pending", window="24h")
+    assert [item["chat_id"] for item in pending["items"]] == ["uncommitted@c.us"]
+    terminal = await service.list_technical_failures(status="terminal", window="24h")
+    assert terminal["total_matching"] == 0
+    everything = await service.list_technical_failures(window="24h")
+    assert everything["total_matching"] == 1
+    assert everything["items"][0]["child_name"] == "Noa"
+    # All other operations (covered, markerless, late-backlog) are
+    # resolved by verified coverage and never listed.
+    assert {item["chat_id"] for item in everything["items"]} == {"uncommitted@c.us"}
 
 
 async def test_cognitive_unattributable_failed_marker_fails_section_loudly(
