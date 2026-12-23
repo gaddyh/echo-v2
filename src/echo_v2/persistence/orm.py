@@ -1681,6 +1681,78 @@ class GuardRegressionCandidateDecisionRow(Base):
     )
 
 
+class GuardIncidentReviewRow(Base):
+    """One operator incident review submission (append-only event).
+
+    Reviews are targeted investigations from the Guard Overview incident
+    drill-down — never representative samples: they never enter the review
+    sampling queue, the quality estimator or analyzer-judge agreement
+    metrics, and they never require a judge evaluation (the sanitized
+    conversation snapshot travels with the review). The LATEST event per
+    (incident, assessment) pair is the current review; every edit appends
+    a new event so the full review history is preserved. ``ground_truth``
+    is the resolved effective binary + auxiliary labels in the shared
+    regression-candidate shape; ``corrections`` carries the structured
+    per-field corrections; the snapshot is read from the stored messages
+    of the reviewed assessment's analysis window — never reconstructed
+    from the current conversation state.
+    """
+
+    __tablename__ = "guard_incident_reviews"
+
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    incident_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("alerted_incidents.id", ondelete="CASCADE"), nullable=False
+    )
+    assessment_id: Mapped[str] = mapped_column(Text, nullable=False)
+    reviewer_user_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    guard_type: Mapped[str] = mapped_column(Text, nullable=False)
+    verdict: Mapped[str] = mapped_column(Text, nullable=False)
+    ground_truth: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    corrections: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    feedback_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    conversation_snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    analyzer_model: Mapped[str | None] = mapped_column(Text, nullable=True)
+    analyzer_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+    prompt_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "guard_type IN ('security', 'exposure', 'newsletter')",
+            name="guard_incident_reviews_guard_type_check",
+        ),
+        CheckConstraint(
+            "verdict IN ('correct_alert', 'false_positive', "
+            "'correct_alert_needs_improvement')",
+            name="guard_incident_reviews_verdict_check",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(ground_truth) = 'object' "
+            "AND jsonb_typeof(corrections) = 'object' "
+            "AND jsonb_typeof(conversation_snapshot) = 'object'",
+            name="guard_incident_reviews_payload_check",
+        ),
+        Index(
+            "ix_guard_incident_reviews_incident_assessment_created",
+            "incident_id",
+            "assessment_id",
+            "created_at",
+        ),
+        Index(
+            "ix_guard_incident_reviews_reviewer_created",
+            "reviewer_user_id",
+            "created_at",
+        ),
+    )
+
+
 class GuardExposureDeliveryRow(Base):
     """Exposure-only delivery state, separate from Security delivery."""
 

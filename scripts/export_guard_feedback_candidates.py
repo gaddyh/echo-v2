@@ -240,6 +240,46 @@ def _load_candidate_fragments() -> tuple[list[dict[str, Any]], list[str], list[s
             fingerprint = snapshot_content_fingerprint(snapshot)
             labels.setdefault((fingerprint, str(guard_type)), []).append(resolved)
             representative_labels[str(sample_id)] = resolved
+        # Operator incident reviews: latest per (incident, assessment) —
+        # the same cross-source identity reconciliation (the sanitized
+        # snapshot travels with the review, so no evaluation join).
+        cur.execute(
+            """
+            WITH latest AS (
+                SELECT r.*,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY r.incident_id, r.assessment_id
+                           ORDER BY r.created_at DESC
+                       ) AS rn
+                  FROM guard_incident_reviews r
+            )
+            SELECT l.guard_type, l.ground_truth, l.conversation_snapshot
+              FROM latest l
+             WHERE l.rn = 1
+            """
+        )
+        incident_review_labels: dict[tuple[str, str], ResolvedGroundTruth] = {}
+        for guard_type, ground_truth, conversation_snapshot in cur.fetchall():
+            payload = dict(ground_truth or {})
+            if "decision" not in payload:
+                continue
+            resolved = ResolvedGroundTruth(
+                decision=bool(payload["decision"]),
+                category=payload.get("category"),
+                child_role=payload.get("child_role"),
+                source="incident_review",
+            )
+            try:
+                snapshot = _json.loads(
+                    conversation_snapshot
+                    if isinstance(conversation_snapshot, str)
+                    else _json.dumps(conversation_snapshot or {})
+                )
+                fingerprint = snapshot_content_fingerprint(snapshot)
+            except (TypeError, ValueError):
+                continue
+            labels.setdefault((fingerprint, str(guard_type)), []).append(resolved)
+            incident_review_labels[(str(guard_type), fingerprint)] = resolved
         conflicts: set[tuple[str, str]] = set()
         for key, items in labels.items():
             merged, _provenance = merge_ground_truths(items)
@@ -323,6 +363,63 @@ def _load_candidate_fragments() -> tuple[list[dict[str, Any]], list[str], list[s
                         )
                         continue
                     effective = current
+                if investigation_expectation(str(guard_type), effective) != (
+                    fragment.get("expectation")
+                ):
+                    excluded.append(
+                        f"{case_id}: approval superseded — the effective "
+                        "labels changed; re-approval required"
+                    )
+                    continue
+                fragments.append(fragment)
+                continue
+            if review_meta.get("source") == "incident_review":
+                # Incident approvals re-verify against the identity's
+                # effective labels; the review's own latest ground truth
+                # (which survives evaluation retention — the snapshot and
+                # labels live on the review row) anchors verification when
+                # no loadable identity labels remain.
+                incident_id = review_meta.get("incident_id")
+                review_assessment_id = review_meta.get("assessment_id")
+                if not incident_id or not review_assessment_id:
+                    excluded.append(
+                        f"{case_id}: incident fragment has no incident reference"
+                    )
+                    continue
+                if effective is None:
+                    row = incident_review_labels.get(
+                        (str(guard_type), str(fingerprint))
+                    )
+                    if row is None:
+                        cur.execute(
+                            """
+                            SELECT ground_truth
+                              FROM guard_incident_reviews
+                             WHERE incident_id = %s AND assessment_id = %s
+                             ORDER BY created_at DESC
+                             LIMIT 1
+                            """,
+                            (incident_id, review_assessment_id),
+                        )
+                        current = cur.fetchone()
+                        if current is None:
+                            expired_verified.append(case_id)
+                            fragments.append(fragment)
+                            continue
+                        payload = dict(current[0] or {})
+                        if "decision" not in payload:
+                            excluded.append(
+                                f"{case_id}: approval superseded — the "
+                                "current incident review carries no decision"
+                            )
+                            continue
+                        row = ResolvedGroundTruth(
+                            decision=bool(payload["decision"]),
+                            category=payload.get("category"),
+                            child_role=payload.get("child_role"),
+                            source="incident_review",
+                        )
+                    effective = row
                 if investigation_expectation(str(guard_type), effective) != (
                     fragment.get("expectation")
                 ):

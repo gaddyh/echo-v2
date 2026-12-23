@@ -7,7 +7,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Cookie, HTTPException, Query
+from fastapi import APIRouter, Cookie, HTTPException, Path, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, model_validator
@@ -15,6 +15,7 @@ from pydantic import BaseModel, model_validator
 from echo_v2.app.guard_admin_dashboard_page import ADMIN_DASHBOARD_PAGE
 from echo_v2.app.guard_operations_page import GUARD_ACTIVITY_PAGE
 from echo_v2.app.guard_overview_page import GUARD_OVERVIEW_PAGE
+from echo_v2.services.guard_incident_review_service import GuardIncidentReviewService
 from echo_v2.services.guard_judges_service import (
     GUARD_JUDGE_EXCLUSION_REASONS,
     GUARD_JUDGE_PERIODS,
@@ -91,6 +92,37 @@ class GuardRegressionCandidateDecisionRequest(BaseModel):
     note: str | None = None
 
 
+class GuardIncidentReviewCorrections(BaseModel):
+    """Independent structured corrections on one incident review.
+
+    Every field is optional and corrected independently — multiple
+    corrections within one review are the norm. Category and child role
+    ride into the effective candidate ground truth; severity,
+    likelihood, expected policy decision, evidence selection and
+    situation understanding are persisted as review detail.
+    """
+
+    category: str | None = None
+    severity: str | None = None
+    likelihood: str | None = None
+    child_role: str | None = None
+    expected_policy_decision: Literal["alert", "no_alert", "review"] | None = None
+    evidence_message_ids: list[str] | None = None
+    situation_understanding: str | None = None
+
+
+class GuardIncidentReviewRequest(BaseModel):
+    """One operator incident review submission (appends to the history)."""
+
+    assessment_id: str
+    verdict: Literal[
+        "correct_alert", "false_positive", "correct_alert_needs_improvement"
+    ]
+    ground_truth: GuardGroundTruthRequest | None = None
+    corrections: GuardIncidentReviewCorrections | None = None
+    feedback_text: str | None = None
+
+
 class GuardReviewSampleLabelRequest(BaseModel):
     """A blind representative review label.
 
@@ -131,6 +163,7 @@ def build_guard_operations_router(
     guard_overview_service: GuardOverviewService | None = None,
     guard_regression_candidates: GuardRegressionCandidatesService | None = None,
     guard_quality_estimation: GuardQualityEstimationService | None = None,
+    incident_review_service: GuardIncidentReviewService | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -221,6 +254,75 @@ def build_guard_operations_router(
             before_created_at=before_created_at,
             before_id=before_id,
         )
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
+
+    @router.get("/api/debug/guard/admin/overview/incidents/{incident_id}")
+    async def admin_guard_overview_incident_detail(
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+        incident_id: str = Path(max_length=64),
+    ) -> JSONResponse:
+        await _require_admin(wls)
+        if guard_overview_service is None:
+            raise HTTPException(status_code=503, detail="guard overview unavailable")
+        result = await guard_overview_service.incident_detail(incident_id=incident_id)
+        if result is None:
+            raise HTTPException(status_code=404, detail="incident not found")
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
+
+    @router.post("/api/debug/guard/admin/overview/incidents/{incident_id}/review")
+    async def admin_guard_overview_incident_review(
+        body: GuardIncidentReviewRequest,
+        incident_id: str = Path(max_length=64),
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+    ) -> JSONResponse:
+        reviewer_user_id = await _require_admin(wls)
+        if incident_review_service is None or guard_overview_service is None:
+            raise HTTPException(status_code=503, detail="incident reviews unavailable")
+        try:
+            # ONE transaction (the representative-review pattern): the
+            # review event, its snapshot and the regression-candidate
+            # reconciliation — including the durable supersession of any
+            # approval the new review invalidates — commit atomically.
+            async with incident_review_service.session_factory() as session:
+                result = await incident_review_service.record_review(
+                    incident_id=incident_id,
+                    assessment_id=body.assessment_id,
+                    reviewer_user_id=reviewer_user_id,
+                    verdict=body.verdict,
+                    ground_truth=(
+                        body.ground_truth.model_dump() if body.ground_truth else None
+                    ),
+                    corrections=(
+                        body.corrections.model_dump(exclude_none=True)
+                        if body.corrections
+                        else None
+                    ),
+                    feedback_text=body.feedback_text,
+                    session=session,
+                )
+                await session.commit()
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if result is None:
+            raise HTTPException(status_code=404, detail="incident not found")
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
+
+    @router.get("/api/debug/guard/admin/overview/incidents/{incident_id}/review")
+    async def admin_guard_overview_incident_review_history(
+        incident_id: str = Path(max_length=64),
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+        assessment_id: str = Query(default=None, max_length=64),
+    ) -> JSONResponse:
+        await _require_admin(wls)
+        if incident_review_service is None:
+            raise HTTPException(status_code=503, detail="incident reviews unavailable")
+        if not assessment_id:
+            raise HTTPException(status_code=422, detail="assessment_id is required")
+        result = await incident_review_service.review_history(
+            incident_id=incident_id, assessment_id=assessment_id
+        )
+        if result is None:
+            raise HTTPException(status_code=404, detail="no review recorded")
         return JSONResponse(content=jsonable_encoder(result), headers=_headers())
 
     @router.get("/api/debug/guard/admin/overview/technical-failures")

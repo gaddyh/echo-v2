@@ -2003,6 +2003,15 @@ def create_app() -> FastAPI:
         session_factory=repos.session_factory,
         sampling=guard_review_sampling_service,
     )
+    from echo_v2.services.guard_incident_review_service import (
+        GuardIncidentReviewService,
+    )
+
+    incident_review_service = GuardIncidentReviewService(
+        session_factory=repos.session_factory,
+        overview=guard_overview_service,
+        candidates=guard_regression_candidates_service,
+    )
     ops_health_rules = OpsHealthRules(ops_center_settings)
     ops_error_view = OpsErrorView(
         session_factory=repos.session_factory,
@@ -2025,6 +2034,7 @@ def create_app() -> FastAPI:
         guard_overview_service=guard_overview_service,
         guard_regression_candidates=guard_regression_candidates_service,
         guard_quality_estimation=guard_quality_estimation_service,
+        incident_review_service=incident_review_service,
     )
     guard_demo_router = build_guard_demo_router(live_compare=guard_live_compare)
 

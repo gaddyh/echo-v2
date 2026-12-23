@@ -755,6 +755,280 @@ class GuardOverviewService:
             "next_cursor": next_cursor,
         }
 
+    async def incident_detail(self, *, incident_id: str) -> dict[str, Any] | None:
+        """Read-only single-incident drill-down for the Overview browser.
+
+        Returns the stored conversation messages in chronological order
+        (sender, timestamps, text) around the analyzer's evidence window
+        with the incident's evidence messages highlighted, the analyzer
+        reasoning and detected harms from the linked assessments
+        (Security/Cognitive, Exposure and Newsletter streams), and the
+        parent notification(s) scheduled for the incident with their
+        rendered template copy. Works for every alert type — Cognitive
+        incidents are Security-stream assessments carrying cognitive
+        diagnostics. Returns ``None`` when the incident does not exist.
+        """
+        async with self._session_factory() as session:
+            incidents = await self._rows(
+                session,
+                """
+                SELECT i.id, i.alert_type, i.category, i.child_user_id, i.chat_id,
+                       u.first_name AS child_name, g.chat_name,
+                       i.summary, i.severity_summary, i.created_at, i.last_seen_at,
+                       i.closed_at, i.related_incident_id, i.notification_version,
+                       i.assessment_ids, i.evidence_message_ids
+                  FROM alerted_incidents i
+                  LEFT JOIN users u ON u.id = i.child_user_id::uuid
+                  LEFT JOIN guard_chat_state g
+                    ON g.child_user_id = i.child_user_id::uuid AND g.chat_id = i.chat_id
+                 WHERE i.id = :incident_id
+                """,
+                {"incident_id": incident_id},
+            )
+            if not incidents:
+                return None
+            incident = incidents[0]
+            assessment_ids = [
+                str(value) for value in (incident["assessment_ids"] or [])
+            ]
+            evidence_ids = {
+                str(value) for value in (incident["evidence_message_ids"] or [])
+            }
+
+            assessment_columns = """
+                id, created_at, summary, reason, category, window_start,
+                window_end, evidence_message_ids, input_message_ids, model,
+                prompt_version, analyzer_version
+            """
+            assessments: list[dict[str, Any]] = []
+            if assessment_ids:
+                if incident["alert_type"] == "security":
+                    rows = await self._rows(
+                        session,
+                        f"""
+                        SELECT {assessment_columns}, parent_should_know, child_role,
+                               diagnostics->>'cognitive_status' AS cognitive_status,
+                               diagnostics->>'cognitive_policy_decision'
+                                   AS cognitive_policy_decision,
+                               diagnostics->'cognitive_harm_assessments'
+                                   AS cognitive_harms,
+                               diagnostics->'cognitive_event_role_counts'
+                                   AS cognitive_event_role_counts,
+                               diagnostics->'cognitive_reality_counts'
+                                   AS cognitive_reality_counts,
+                               diagnostics->'cognitive_communication_mode_counts'
+                                   AS cognitive_communication_mode_counts
+                          FROM guard_simple_assessments
+                         WHERE id::text = ANY(:ids)
+                         ORDER BY created_at
+                        """,
+                        {"ids": assessment_ids},
+                    )
+                elif incident["alert_type"] == "exposure":
+                    rows = await self._rows(
+                        session,
+                        f"""
+                        SELECT {assessment_columns}, significant_exposure
+                          FROM guard_exposure_assessments
+                         WHERE id::text = ANY(:ids)
+                         ORDER BY created_at
+                        """,
+                        {"ids": assessment_ids},
+                    )
+                else:
+                    rows = await self._rows(
+                        session,
+                        f"""
+                        SELECT {assessment_columns}, parent_should_know
+                          FROM guard_newsletter_assessments
+                         WHERE id::text = ANY(:ids)
+                         ORDER BY created_at
+                        """,
+                        {"ids": assessment_ids},
+                    )
+                for row in rows:
+                    assessment = {
+                        key: row[key]
+                        for key in row
+                        if key not in ("evidence_message_ids", "input_message_ids")
+                    }
+                    # The exact analyzer input and evidence identities are
+                    # preserved per assessment: an incident may carry
+                    # several assessments with different inputs, and each
+                    # review must pin the reviewed assessment's own set.
+                    assessment["evidence_message_ids"] = [
+                        str(value) for value in (row["evidence_message_ids"] or [])
+                    ]
+                    assessment["input_message_ids"] = [
+                        str(value) for value in (row["input_message_ids"] or [])
+                    ]
+                    assessment["evidence_count"] = len(
+                        assessment["evidence_message_ids"]
+                    )
+                    assessment["input_count"] = len(assessment["input_message_ids"])
+                    harms = row.get("cognitive_harms")
+                    assessment["cognitive_harms"] = (
+                        [
+                            {
+                                "harm_id": harm.get("harm_id"),
+                                "severity": harm.get("severity"),
+                                "likelihood": harm.get("likelihood"),
+                            }
+                            for harm in harms
+                        ]
+                        if isinstance(harms, list)
+                        else None
+                    )
+                    assessments.append(assessment)
+
+            # The conversation context: the analysis window(s) of the
+            # incident's assessments (the calendar-day window the analyzer
+            # saw), falling back to a range around the incident's own
+            # timestamps when no assessment rows survive.
+            window_starts = [
+                row["window_start"] for row in assessments if row["window_start"]
+            ]
+            window_ends = [
+                row["window_end"] for row in assessments if row["window_end"]
+            ]
+            window_start = (
+                min(window_starts)
+                if window_starts
+                else incident["created_at"] - timedelta(hours=24)
+            )
+            window_end = (
+                max(window_ends)
+                if window_ends
+                else max(
+                    incident["last_seen_at"] or incident["created_at"],
+                    incident["created_at"],
+                )
+                + timedelta(hours=1)
+            )
+            messages = await self._rows(
+                session,
+                """
+                SELECT m.id::text, m.sender_name, m.sender_id, m.direction,
+                       m.timestamp, m.created_at, m.message_type, m.text
+                  FROM messages m
+                 WHERE m.user_id = CAST(:child_user_id AS uuid)
+                   AND m.chat_id = :chat_id
+                   AND m.timestamp >= :window_start
+                   AND m.timestamp <= :window_end
+                 ORDER BY m.timestamp, m.created_at, m.id
+                 LIMIT 301
+                """,
+                {
+                    "child_user_id": incident["child_user_id"],
+                    "chat_id": incident["chat_id"],
+                    "window_start": window_start,
+                    "window_end": window_end,
+                },
+            )
+            messages_truncated = len(messages) > 300
+            messages = messages[:300]
+
+            notifications = await self._rows(
+                session,
+                f"""
+                SELECT a.id::text, a.user_id::text AS guardian_user_id, a.status,
+                       a.execute_at_utc, a.executed_at, a.created_at, a.error,
+                       a.payload->>'kind' AS kind,
+                       a.payload->'template'->>'name' AS template_name,
+                       a.payload->'template'->>'language' AS template_language,
+                       a.payload->'template'->'body_params'
+                           AS template_body_params,
+                       a.result->>'provider_message_id' AS provider_message_id
+                  FROM scheduled_actions a
+                 WHERE a.payload->>'incident_id' = :incident_id
+                   AND {_NOTIFICATION_ACTION_FILTER_SQL}
+                 ORDER BY a.created_at
+                """,
+                {"incident_id": incident_id},
+            )
+            # Escalation history: the parent this incident recurred from
+            # (if any) and every later recurrence linked to this one.
+            related_incidents = await self._rows(
+                session,
+                """
+                SELECT c.id, c.alert_type, c.category, c.created_at, c.last_seen_at,
+                       c.closed_at, c.notification_version, c.related_incident_id,
+                       c.summary
+                  FROM alerted_incidents c
+                 WHERE c.id = COALESCE(:related, :incident_id)
+                    OR c.related_incident_id = :incident_id
+                 ORDER BY c.created_at
+                """,
+                {
+                    "incident_id": incident_id,
+                    "related": incident["related_incident_id"],
+                },
+            )
+            # Operator review state: the LATEST incident review per
+            # assessment (every edit appends an event, so the history is
+            # preserved), plus the full per-assessment history counts.
+            review_rows = await self._rows(
+                session,
+                """
+                WITH latest AS (
+                    SELECT r.*,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY r.assessment_id
+                               ORDER BY r.created_at DESC
+                           ) AS rn
+                      FROM guard_incident_reviews r
+                     WHERE r.incident_id = :incident_id
+                )
+                SELECT l.id::text, l.assessment_id, l.verdict, l.ground_truth,
+                       l.corrections, l.feedback_text,
+                       l.reviewer_user_id::text AS reviewer_user_id,
+                       l.created_at AS reviewed_at, counts.history_events
+                  FROM latest l
+                  JOIN (
+                      SELECT assessment_id, count(*) AS history_events
+                        FROM guard_incident_reviews
+                       WHERE incident_id = :incident_id
+                       GROUP BY 1
+                  ) counts ON counts.assessment_id = l.assessment_id
+                 WHERE l.rn = 1
+                 ORDER BY l.created_at
+                """,
+                {"incident_id": incident_id},
+            )
+
+        for message in messages:
+            message["evidence"] = message["id"] in evidence_ids
+        return {
+            "available": True,
+            "incident": {
+                key: incident[key]
+                for key in incident
+                if key not in ("assessment_ids", "evidence_message_ids")
+            }
+            | {"open": incident["closed_at"] is None},
+            "assessments": assessments,
+            "messages": messages,
+            "messages_truncated": messages_truncated,
+            "notifications": notifications,
+            "related_incidents": related_incidents,
+            "reviews": review_rows,
+            "notes": (
+                "Messages are the stored conversation rows in the analysis "
+                "window of the incident's assessments (chronological; "
+                "evidence rows highlighted) — the same window the analyzer "
+                "saw, never reconstructed. Assessment reasoning and harms "
+                "come from the linked assessment rows (cognitive harms "
+                "carry severity and likelihood). Notifications are the "
+                "scheduled parent-notification actions for this incident "
+                "with their rendered template copy and delivery status; "
+                "guardian phone numbers are never exposed. Reviews are "
+                "operator incident reviews (targeted investigations — never "
+                "representative samples, never part of quality estimation); "
+                "the latest per assessment is shown and every edit appends "
+                "to the preserved history."
+            ),
+        }
+
     # -- sections -------------------------------------------------------------
 
     async def _incidents(

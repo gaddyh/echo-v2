@@ -28,6 +28,77 @@ from tests.app.test_guard_operations_routes import (
 )
 
 
+class FakeIncidentReviewService:
+    """Static incident-review service for route-level tests."""
+
+    def __init__(self) -> None:
+        self.review_calls: list[dict[str, object]] = []
+        self.history_calls: list[dict[str, object]] = []
+
+        class _Session:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+            async def commit(self) -> None:
+                return None
+
+        self.session_factory = _Session
+
+    async def record_review(self, **kwargs):
+        self.review_calls.append(kwargs)
+        if kwargs.get("incident_id") == "inc-404":
+            return None
+        if kwargs.get("verdict") == "false_positive" and kwargs.get("ground_truth"):
+            raise ValueError(
+                "the expected policy decision contradicts the overall verdict"
+            )
+        return {
+            "available": True,
+            "review": {
+                "id": "review-1",
+                "incident_id": kwargs.get("incident_id"),
+                "assessment_id": kwargs.get("assessment_id"),
+                "guard_type": "security",
+                "verdict": kwargs.get("verdict"),
+                "ground_truth": {
+                    "decision": True,
+                    "category": "bullying",
+                    "child_role": None,
+                    "source": "incident_review",
+                },
+                "corrections": kwargs.get("corrections") or {},
+                "feedback_text": kwargs.get("feedback_text"),
+                "reviewer_user_id": kwargs.get("reviewer_user_id"),
+                "reviewed_at": "2026-12-14T12:30:00+00:00",
+            },
+            "candidate": {"status": "awaiting_approval", "source": "incident_review"},
+        }
+
+    async def review_history(self, **kwargs):
+        self.history_calls.append(kwargs)
+        return {
+            "available": True,
+            "incident_id": kwargs.get("incident_id"),
+            "assessment_id": kwargs.get("assessment_id"),
+            "latest": {
+                "verdict": "correct_alert",
+                "created_at": "2026-12-14T12:30:00+00:00",
+                "reviewer_user_id": "admin",
+            },
+            "history": [
+                {
+                    "verdict": "correct_alert",
+                    "created_at": "2026-12-14T12:30:00+00:00",
+                    "reviewer_user_id": "admin",
+                    "feedback_text": "looked right",
+                }
+            ],
+        }
+
+
 class FakeGuardOverviewService:
     """Static guard-overview service for route-level tests."""
 
@@ -35,6 +106,7 @@ class FakeGuardOverviewService:
         self.overview_calls: list[dict[str, object]] = []
         self.incident_calls: list[dict[str, object]] = []
         self.failure_calls: list[dict[str, object]] = []
+        self.detail_calls: list[dict[str, object]] = []
         self.payload = {
             "generated_at": "2026-12-14T12:00:00+00:00",
             "period": "24h",
@@ -226,6 +298,104 @@ class FakeGuardOverviewService:
                     "last_failure_code": "ProviderError",
                 }
             ],
+        }
+
+    async def incident_detail(self, **kwargs):
+        self.detail_calls.append(kwargs)
+        if kwargs.get("incident_id") == "inc-404":
+            return None
+        return {
+            "available": True,
+            "incident": {
+                "id": kwargs.get("incident_id"),
+                "alert_type": "security",
+                "category": "bullying",
+                "child_user_id": "child-1",
+                "chat_id": "c@c.us",
+                "child_name": "Shay",
+                "chat_name": "Best friends",
+                "summary": "summary",
+                "severity_summary": "summary",
+                "created_at": "2026-12-14T10:00:00+00:00",
+                "last_seen_at": "2026-12-14T11:00:00+00:00",
+                "closed_at": None,
+                "related_incident_id": None,
+                "notification_version": 1,
+                "open": True,
+            },
+            "assessments": [
+                {
+                    "id": "a1",
+                    "created_at": "2026-12-14T10:20:00+00:00",
+                    "parent_should_know": True,
+                    "child_role": "target",
+                    "category": "bullying",
+                    "summary": "Bullying messages detected",
+                    "reason": "Repeated insults",
+                    "window_start": "2026-12-14T09:00:00+00:00",
+                    "window_end": "2026-12-14T10:00:00+00:00",
+                    "model": "gpt-6-luna",
+                    "analyzer_version": "2026-12-21.1",
+                    "prompt_version": "cognitive-v1-hebrew-draft",
+                    "cognitive_status": "ready",
+                    "cognitive_policy_decision": "alert",
+                    "evidence_count": 1,
+                    "input_count": 2,
+                    "cognitive_harms": [
+                        {"harm_id": "H1", "severity": "high", "likelihood": "evident"}
+                    ],
+                    "cognitive_event_role_counts": {"target": 1},
+                    "cognitive_reality_counts": {"occurred": 1},
+                    "cognitive_communication_mode_counts": {"literal": 1},
+                }
+            ],
+            "messages": [
+                {
+                    "id": "m1",
+                    "sender_name": "Peer",
+                    "sender_id": "peer-1",
+                    "direction": "inbound",
+                    "timestamp": "2026-12-14T09:00:00+00:00",
+                    "created_at": "2026-12-14T09:00:05+00:00",
+                    "message_type": "text",
+                    "text": "stored message text",
+                    "evidence": False,
+                }
+            ],
+            "messages_truncated": False,
+            "notifications": [],
+            "related_incidents": [
+                {
+                    "id": kwargs.get("incident_id"),
+                    "alert_type": "security",
+                    "category": "bullying",
+                    "created_at": "2026-12-14T10:00:00+00:00",
+                    "last_seen_at": "2026-12-14T11:00:00+00:00",
+                    "closed_at": None,
+                    "notification_version": 1,
+                    "related_incident_id": None,
+                    "summary": "summary",
+                }
+            ],
+            "reviews": [
+                {
+                    "id": "review-1",
+                    "assessment_id": "a1",
+                    "verdict": "correct_alert",
+                    "ground_truth": {
+                        "decision": True,
+                        "category": "bullying",
+                        "child_role": None,
+                        "source": "incident_review",
+                    },
+                    "corrections": {"severity": "high"},
+                    "feedback_text": "prior feedback",
+                    "reviewer_user_id": "admin",
+                    "reviewed_at": "2026-12-14T11:30:00+00:00",
+                    "history_events": 1,
+                }
+            ],
+            "notes": "stored rows",
         }
 
     async def list_incidents(self, **kwargs):
@@ -573,6 +743,134 @@ async def test_guard_overview_technical_failures_drilldown_validates_and_filters
     assert unwired.status_code == 503
 
 
+async def test_guard_overview_incident_detail_requires_admin_and_serves_stored_rows() -> (
+    None
+):
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session = await _admin_session(tokens)
+    service = FakeOperationsService()
+    overview = FakeGuardOverviewService()
+    async with _client(
+        service, tokens, {"admin"}, FakeOpsSnapshot(), overview=overview
+    ) as client:
+        ok = await client.get(
+            "/api/debug/guard/admin/overview/incidents/inc-1",
+            cookies={"wls": admin_session},
+        )
+        missing = await client.get(
+            "/api/debug/guard/admin/overview/incidents/inc-404",
+            cookies={"wls": admin_session},
+        )
+        unauthorized = await client.get(
+            "/api/debug/guard/admin/overview/incidents/inc-1"
+        )
+    async with _client(service, tokens, {"admin"}, FakeOpsSnapshot()) as client:
+        unwired = await client.get(
+            "/api/debug/guard/admin/overview/incidents/inc-1",
+            cookies={"wls": admin_session},
+        )
+
+    assert ok.status_code == 200
+    assert ok.json()["incident"]["id"] == "inc-1"
+    assert ok.json()["incident"]["open"] is True
+    assert ok.json()["messages"][0]["text"] == "stored message text"
+    assert overview.detail_calls == [
+        {"incident_id": "inc-1"},
+        {"incident_id": "inc-404"},
+    ]
+    assert missing.status_code == 404
+    assert unauthorized.status_code == 401
+    assert unwired.status_code == 503
+
+
+async def test_guard_overview_incident_review_endpoints_require_admin_and_validate() -> (
+    None
+):
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session = await _admin_session(tokens)
+    service = FakeOperationsService()
+    overview = FakeGuardOverviewService()
+    reviews = FakeIncidentReviewService()
+    async with _client(
+        service,
+        tokens,
+        {"admin"},
+        FakeOpsSnapshot(),
+        overview=overview,
+        incident_reviews=reviews,
+    ) as client:
+        ok = await client.post(
+            "/api/debug/guard/admin/overview/incidents/inc-1/review",
+            json={
+                "assessment_id": "a1",
+                "verdict": "correct_alert_needs_improvement",
+                "corrections": {
+                    "severity": "moderate",
+                    "expected_policy_decision": "alert",
+                    "evidence_message_ids": ["m2"],
+                    "situation_understanding": "banter, not harassment",
+                },
+                "feedback_text": "Right call, wrong severity",
+            },
+            cookies={"wls": admin_session},
+        )
+        duplicate = await client.post(
+            "/api/debug/guard/admin/overview/incidents/inc-1/review",
+            json={"assessment_id": "a1", "verdict": "correct_alert"},
+            cookies={"wls": admin_session},
+        )
+        missing = await client.post(
+            "/api/debug/guard/admin/overview/incidents/inc-404/review",
+            json={"assessment_id": "a1", "verdict": "correct_alert"},
+            cookies={"wls": admin_session},
+        )
+        unauthorized = await client.post(
+            "/api/debug/guard/admin/overview/incidents/inc-1/review",
+            json={"assessment_id": "a1", "verdict": "correct_alert"},
+        )
+        bad_verdict = await client.post(
+            "/api/debug/guard/admin/overview/incidents/inc-1/review",
+            json={"assessment_id": "a1", "verdict": "maybe"},
+            cookies={"wls": admin_session},
+        )
+        history = await client.get(
+            "/api/debug/guard/admin/overview/incidents/inc-1/review",
+            params={"assessment_id": "a1"},
+            cookies={"wls": admin_session},
+        )
+        history_missing_param = await client.get(
+            "/api/debug/guard/admin/overview/incidents/inc-1/review",
+            cookies={"wls": admin_session},
+        )
+    async with _client(service, tokens, {"admin"}, FakeOpsSnapshot()) as client:
+        unwired = await client.post(
+            "/api/debug/guard/admin/overview/incidents/inc-1/review",
+            json={"assessment_id": "a1", "verdict": "correct_alert"},
+            cookies={"wls": admin_session},
+        )
+
+    assert ok.status_code == 200
+    assert ok.json()["review"]["verdict"] == "correct_alert_needs_improvement"
+    assert ok.json()["candidate"]["source"] == "incident_review"
+    assert reviews.review_calls[0]["corrections"] == {
+        "severity": "moderate",
+        "expected_policy_decision": "alert",
+        "evidence_message_ids": ["m2"],
+        "situation_understanding": "banter, not harassment",
+    }
+    assert reviews.review_calls[0]["reviewer_user_id"] == "admin"
+    assert duplicate.status_code == 200
+    assert missing.status_code == 404
+    assert unauthorized.status_code == 401
+    assert bad_verdict.status_code == 422
+    assert history.status_code == 200
+    assert history.json()["history"][0]["verdict"] == "correct_alert"
+    assert history_missing_param.status_code == 422
+    assert unwired.status_code == 503
+
+
 def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
     node = shutil.which("node")
     if node is None:
@@ -590,7 +888,8 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
         "bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();"
         "loadQualityEstimates(stats)});\n"
         "$('judge-period').onchange=()=>{$('incident-browser').hidden=true;"
-        "$('technical-failure-browser').hidden=true;loadAll()};\n"
+        "$('technical-failure-browser').hidden=true;$('incident-detail').hidden=true;"
+        "loadAll()};\n"
         "$('quality-period-select').onchange=()=>{const stats=++statsSeq;"
         "renderPeriodBadges();loadQualityEstimates(stats)};\n"
         "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"
@@ -619,6 +918,7 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
       },
       addEventListener(type, callback) {listeners[type] = callback;},
       querySelector() {return null;},
+      querySelectorAll() {return [];},
     };
     globalThis.setInterval = () => 0;
     globalThis.setTimeout = () => 0;
@@ -1149,6 +1449,172 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
       if (!elements.get('failure-list').innerHTML.includes('pending retry')) {
         throw new Error('pending rows must render their status distinctly from terminal ones');
       }
+      // Incident detail: every incident row is clickable and opens the
+      // stored conversation (evidence highlighted), the analyzer
+      // reasoning with detected harms, and the parent notification;
+      // closing the panel keeps the incident list and period intact.
+      globalThis.fetch = async url => {
+        if (String(url).includes('overview/incidents?')) {
+          return {ok: true, json: async () => ({window: '24h', alert_type: null, category: null,
+            category_group: null, status: null, total_matching: 1, next_cursor: null,
+            items: [{id: 'inc-1', alert_type: 'security', category: 'bullying', child_user_id: 'c1',
+              chat_id: 'chat-1@c.us', child_name: 'Shay', summary: 's', severity_summary: 's',
+              created_at: '2026-12-14T10:00:00Z', last_seen_at: '2026-12-14T11:00:00Z', closed_at: null,
+              related_incident_id: null, notification_version: 1, assessment_count: 1, evidence_count: 1}]})};
+        }
+        if (String(url).includes('/overview/incidents/inc-1')) {
+          return {ok: true, json: async () => ({
+            available: true,
+            incident: {id: 'inc-1', alert_type: 'security', category: 'bullying', child_user_id: 'c1',
+              chat_id: 'chat-1@c.us', child_name: 'Shay', chat_name: 'Best friends', summary: 'Bullying detected',
+              severity_summary: 's', created_at: '2026-12-14T10:00:00Z', last_seen_at: '2026-12-14T11:00:00Z',
+              closed_at: null, related_incident_id: null, notification_version: 1, open: true},
+            assessments: [{id: 'a1', created_at: '2026-12-14T10:20:00Z', parent_should_know: true, child_role: 'target',
+              category: 'bullying', summary: 'Bullying messages detected', reason: 'Repeated insults',
+              window_start: '2026-12-14T09:00:00Z', window_end: '2026-12-14T10:00:00Z', model: 'gpt-6-luna',
+              prompt_version: 'cognitive-v1-hebrew-draft', cognitive_status: 'ready', cognitive_policy_decision: 'alert',
+              evidence_message_ids: ['m2'], input_message_ids: ['m1', 'm2'], evidence_count: 1, input_count: 2,
+              cognitive_harms: [{harm_id: 'H1', severity: 'high', likelihood: 'evident'}]}],
+            messages: [
+              {id: 'm1', sender_name: 'Peer', sender_id: 'p1', direction: 'inbound', timestamp: '2026-12-14T09:10:00Z',
+               created_at: '2026-12-14T09:10:05Z', message_type: 'text', text: 'context message'},
+              {id: 'm2', sender_name: 'Peer', sender_id: 'p1', direction: 'inbound', timestamp: '2026-12-14T09:20:00Z',
+               created_at: '2026-12-14T09:20:05Z', message_type: 'text', text: 'evidence message', evidence: true},
+            ],
+            messages_truncated: false,
+            notifications: [{id: 'act-1', guardian_user_id: 'g1', status: 'succeeded',
+              execute_at_utc: '2026-12-14T10:30:00Z', executed_at: '2026-12-14T10:30:05Z', created_at: '2026-12-14T10:25:00Z',
+              error: null, kind: 'guard_parent_attention', template_name: 'guard_parent_attention', template_language: 'he',
+              template_body_params: ['Shay', 'Bullying messages detected'], provider_message_id: 'wamid.XYZ'}],
+            related_incidents: [],
+            reviews: [{id: 'review-1', assessment_id: 'a1', verdict: 'correct_alert_needs_improvement',
+              ground_truth: {decision: true, category: 'bullying', child_role: null, source: 'incident_review'},
+              corrections: {severity: 'high'}, feedback_text: 'prior feedback', reviewer_user_id: 'admin',
+              reviewed_at: '2026-12-14T11:30:00Z', history_events: 1}],
+            notes: 'stored rows',
+          })};
+        }
+        return {ok: true, json: async () => ({})};
+      };
+      await loadIncidents({window: '24h'});
+      const incidentRows = elements.get('incident-list').innerHTML;
+      if (!incidentRows.includes('data-incident-id="inc-1"') || !incidentRows.includes('class="clickable"')) {
+        throw new Error('every incident row must be clickable with its incident id');
+      }
+      // Simulate a row click through the delegated document handler.
+      listeners.click({target: {closest: selector => selector === '[data-incident-id]'
+        ? {dataset: {incidentId: 'inc-1'}} : null}});
+      for (let flush = 0; flush < 20; flush++) await Promise.resolve();
+      if (elements.get('incident-detail').hidden) {
+        throw new Error('clicking an incident row must open the detail panel');
+      }
+      const detailHtml = elements.get('incident-detail-body').innerHTML;
+      if (!detailHtml.includes('context message') || !detailHtml.includes('evidence message')) {
+        throw new Error('the detail must render the stored conversation messages');
+      }
+      if (!detailHtml.includes('imsg evidence') || !detailHtml.includes('<b>Evidence</b>')) {
+        throw new Error('evidence messages must be highlighted distinctly from context');
+      }
+      if (!detailHtml.includes('Bullying messages detected') || !detailHtml.includes('Repeated insults')
+          || !detailHtml.includes('H1') || !detailHtml.includes('high')) {
+        throw new Error('the analyzer reasoning and detected harms must render');
+      }
+      if (!detailHtml.includes('guard_parent_attention') || !detailHtml.includes('wamid.XYZ')
+          || !detailHtml.includes('Bullying messages detected')) {
+        throw new Error('the parent notification and its rendered copy must render');
+      }
+      // Closing the panel keeps the incident list and the period intact.
+      listeners.click({target: {closest: selector => selector === '#incident-detail-close'
+        ? {} : null}});
+      if (!elements.get('incident-detail').hidden) {
+        throw new Error('closing the detail panel must hide it');
+      }
+      if (!elements.get('incident-list').innerHTML.includes('data-incident-id="inc-1"')) {
+        throw new Error('closing the detail panel must preserve the incident list');
+      }
+      if (elements.get('incident-title').textContent !== 'Incidents · 24h') {
+        throw new Error('closing the detail panel must preserve the incident list period');
+      }
+      // Operator review form: prefilled from the existing review, submit
+      // posts the structured corrections, and the synchronous candidate
+      // outcome renders; the review history loads on demand.
+      let reviewPosted = null;
+      globalThis.fetch = async (url, options) => {
+        const target = String(url);
+        if (target.includes('/overview/incidents/inc-1/review') && options && options.method === 'POST') {
+          reviewPosted = JSON.parse(options.body);
+          return {ok: true, json: async () => ({available: true,
+            review: {id: 'review-2', verdict: reviewPosted.verdict, ground_truth: {decision: true, source: 'incident_review'},
+              corrections: reviewPosted.corrections, feedback_text: reviewPosted.feedback_text,
+              reviewer_user_id: 'admin', reviewed_at: '2026-12-14T12:31:00Z'},
+            candidate: {status: 'awaiting_approval', source: 'incident_review'}})};
+        }
+        if (target.includes('/overview/incidents/inc-1/review')) {
+          return {ok: true, json: async () => ({available: true, latest: {verdict: 'correct_alert'},
+            history: [{verdict: 'correct_alert_needs_improvement', created_at: '2026-12-14T11:30:00Z',
+              reviewer_user_id: 'admin', feedback_text: 'prior feedback'}]})};
+        }
+        if (target.includes('/overview/incidents/inc-1')) {
+          return {ok: true, json: async () => ({available: true,
+            incident: {id: 'inc-1', alert_type: 'security', category: 'bullying', child_user_id: 'c1',
+              chat_id: 'chat-1@c.us', child_name: 'Shay', chat_name: 'Best friends', summary: 'Bullying detected',
+              created_at: '2026-12-14T10:00:00Z', last_seen_at: '2026-12-14T11:00:00Z', closed_at: null,
+              related_incident_id: null, notification_version: 1, open: true},
+            assessments: [{id: 'a1', created_at: '2026-12-14T10:20:00Z', parent_should_know: true, child_role: 'target',
+              category: 'bullying', summary: 'Bullying messages detected', reason: 'Repeated insults',
+              window_start: '2026-12-14T09:00:00Z', window_end: '2026-12-14T10:00:00Z', model: 'gpt-6-luna',
+              analyzer_version: '2026-12-21.1', prompt_version: 'cognitive-v1-hebrew-draft', cognitive_status: 'ready',
+              cognitive_policy_decision: 'alert', evidence_message_ids: ['m2'], input_message_ids: ['m1', 'm2'],
+              evidence_count: 1, input_count: 2,
+              cognitive_harms: [{harm_id: 'H1', severity: 'high', likelihood: 'evident'}]}],
+            messages: [
+              {id: 'm1', sender_name: 'Peer', sender_id: 'p1', direction: 'inbound', timestamp: '2026-12-14T09:10:00Z',
+               created_at: '2026-12-14T09:10:05Z', message_type: 'text', text: 'context message'},
+              {id: 'm2', sender_name: 'Peer', sender_id: 'p1', direction: 'inbound', timestamp: '2026-12-14T09:20:00Z',
+               created_at: '2026-12-14T09:20:05Z', message_type: 'text', text: 'evidence message', evidence: true},
+            ],
+            messages_truncated: false, notifications: [], related_incidents: [],
+            reviews: [{id: 'review-1', assessment_id: 'a1', verdict: 'correct_alert_needs_improvement',
+              ground_truth: {decision: true, category: 'bullying', child_role: null, source: 'incident_review'},
+              corrections: {severity: 'high'}, feedback_text: 'prior feedback', reviewer_user_id: 'admin',
+              reviewed_at: '2026-12-14T11:30:00Z', history_events: 1}],
+            notes: 'stored rows'})};
+        }
+        return {ok: true, json: async () => ({})};
+      };
+      await loadIncidentDetail('inc-1');
+      const formHtml = elements.get('incident-review-form').innerHTML;
+      if (!formHtml.includes('review-verdict') || !formHtml.includes('Assessment under review')
+          || !formHtml.includes('review-category') || !formHtml.includes('review-severity')
+          || !formHtml.includes('review-likelihood') || !formHtml.includes('review-child-role')
+          || !formHtml.includes('review-policy') || !formHtml.includes('review-situation')
+          || !formHtml.includes('review-feedback') || !formHtml.includes('data-review-evidence')) {
+        throw new Error('the review form must offer the verdict and every structured correction');
+      }
+      if (!formHtml.includes('1 event(s) in history')) {
+        throw new Error('the existing review and its history count must render');
+      }
+      document.getElementById('review-assessment').value = 'a1';
+      document.getElementById('review-verdict').value = 'correct_alert_needs_improvement';
+      document.getElementById('review-category').value = 'bullying';
+      document.getElementById('review-severity').value = 'moderate';
+      document.getElementById('review-feedback').value = 'right call, wrong severity';
+      await submitIncidentReview();
+      for (let flush = 0; flush < 20; flush++) await Promise.resolve();
+      if (!reviewPosted || reviewPosted.assessment_id !== 'a1'
+          || reviewPosted.verdict !== 'correct_alert_needs_improvement'
+          || reviewPosted.corrections.severity !== 'moderate'
+          || reviewPosted.corrections.category !== 'bullying'
+          || reviewPosted.feedback_text !== 'right call, wrong severity') {
+        throw new Error('submitting must post the assessment, verdict, corrections and feedback');
+      }
+      if (!elements.get('review-status').textContent.includes('awaiting_approval')) {
+        throw new Error('the synchronous candidate outcome must render in the review status');
+      }
+      await loadReviewHistory('inc-1', 'a1');
+      if (!elements.get('review-history').innerHTML.includes('prior feedback')) {
+        throw new Error('the review history must render the preserved prior feedback');
+      }
       // Stale-response guard: a superseded regression-candidate response
       // (filter change, pagination, decision or auto-refresh) is discarded
       // instead of rendering over the newer one.
@@ -1283,7 +1749,8 @@ def test_guard_overview_cognitive_discovery_renders_taxonomy_visualizations() ->
         "bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();"
         "loadQualityEstimates(stats)});\n"
         "$('judge-period').onchange=()=>{$('incident-browser').hidden=true;"
-        "$('technical-failure-browser').hidden=true;loadAll()};\n"
+        "$('technical-failure-browser').hidden=true;$('incident-detail').hidden=true;"
+        "loadAll()};\n"
         "$('quality-period-select').onchange=()=>{const stats=++statsSeq;"
         "renderPeriodBadges();loadQualityEstimates(stats)};\n"
         "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"
@@ -1449,7 +1916,8 @@ def test_guard_overview_cognitive_summary_renders_reconciled_levels() -> None:
         "bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();"
         "loadQualityEstimates(stats)});\n"
         "$('judge-period').onchange=()=>{$('incident-browser').hidden=true;"
-        "$('technical-failure-browser').hidden=true;loadAll()};\n"
+        "$('technical-failure-browser').hidden=true;$('incident-detail').hidden=true;"
+        "loadAll()};\n"
         "$('quality-period-select').onchange=()=>{const stats=++statsSeq;"
         "renderPeriodBadges();loadQualityEstimates(stats)};\n"
         "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"

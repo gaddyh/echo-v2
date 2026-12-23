@@ -91,6 +91,12 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .pill.unknown,.pill.na{background:#eef1f3;color:#7c8a94}
 .mono{font-family:ui-monospace,monospace;font-size:.74rem;word-break:break-all}
 .empty{padding:14px 0;color:#6d7b86;font-size:.84rem}
+tr.clickable{cursor:pointer}
+tr.clickable:hover td{background:#f3f8ff}
+.incident-messages{display:grid;gap:7px;margin-top:8px}
+.imsg{background:#f6f8fa;border-radius:8px;padding:9px 11px;font-size:.86rem;white-space:pre-wrap;overflow-wrap:anywhere}
+.imsg.evidence{border-left:4px solid #c23b3b;background:#fdf3f4}
+.imsg-head{display:flex;justify-content:space-between;gap:10px;color:#6d7b86;font-size:.73rem;margin-bottom:3px;flex-wrap:wrap}
 .na{color:#9aa7b0;font-style:italic}
 .summary{max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .counters{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 4px}
@@ -163,6 +169,8 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 
 <section class="panel" id="technical-failure-browser" hidden><div class="section-head"><h3 id="failure-title">Technical failures</h3><div style="display:flex;gap:8px"><button type="button" class="btn" id="failure-more" hidden>Load more</button><button type="button" class="btn" id="failure-close">Close</button></div></div><div id="failure-list"></div><p class="tiny" id="failure-meta"></p></section>
 
+<section class="panel" id="incident-detail" hidden><div class="section-head"><h3 id="incident-detail-title">Incident detail</h3><button type="button" class="btn" id="incident-detail-close">Close</button></div><div id="incident-detail-body"></div></section>
+
 <section class="panel" id="uncertainty">
 <div class="section-head"><h2>Where might we be wrong?</h2><span class="tiny" id="uncertainty-period"></span></div>
 <p class="caption">Analyzer–judge agreement, not human ground-truth accuracy.</p>
@@ -179,7 +187,7 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 <p class="caption">Human validations from BOTH feedback sources — investigation panels and blind representative reviews — become canonical-Gold regression candidates immediately and synchronously. Approval records the decision only — Gold incorporation stays the manual export → PR merge → <code>sync_guard_datasets.py</code> workflow. Approving or rejecting a candidate never affects the quality estimates above the estimator.</p>
 <div id="candidate-summary"></div>
 <div class="toolbar"><label for="candidate-guard-filter">Guard</label><select id="candidate-guard-filter"><option value="">All guards</option><option value="security">Security</option><option value="exposure">Exposure</option><option value="newsletter">Newsletter</option></select>
-<label for="candidate-source-filter">Source</label><select id="candidate-source-filter"><option value="">Both sources</option><option value="investigation">Investigation</option><option value="representative">Representative</option></select>
+<label for="candidate-source-filter">Source</label><select id="candidate-source-filter"><option value="">All sources</option><option value="investigation">Investigation</option><option value="representative">Representative</option><option value="incident_review">Incident review</option></select>
 <label for="candidate-status-filter">Status</label><select id="candidate-status-filter"><option value="">All statuses</option><option value="awaiting_approval">Awaiting approval</option><option value="approved">Approved</option><option value="conflict">Conflicts</option><option value="in_gold">In Gold</option><option value="rejected">Rejected</option><option value="no_candidate">No candidate</option><option value="unavailable">Unavailable</option></select></div>
 <div id="candidate-list"></div>
 <button type="button" class="btn" id="candidate-more" hidden>Load more</button>
@@ -675,7 +683,7 @@ async function loadRegressionCandidates(append=false){
   $('candidate-summary').innerHTML=`<div class="counters"><div class="chip">Awaiting approval<b>${num(s.awaiting_approval)}</b></div><div class="chip">Approved<b>${num(s.approved)}</b></div><div class="chip">Conflicts / requires clarification<b>${num(s.conflicts)}</b></div><div class="chip">Already represented in Gold<b>${num(s.in_gold)}</b></div><div class="chip">Rejected or unavailable<b>${num(s.rejected_or_unavailable)}</b></div><div class="chip">From investigations<b>${num(bySource.investigation)}</b></div><div class="chip">From representative reviews<b>${num(bySource.representative)}</b></div></div>`;
   const rows=candidateItems.map(x=>{
     const statusHtml=CANDIDATE_STATUS_PILLS[x.status]||esc(x.status);
-    const sourceHtml=(x.sources||[x.source]).map(source=>source==='representative'?'<span class="pill exposure">representative</span>':'<span class="pill security">investigation</span>').join(' ');
+    const sourceHtml=(x.sources||[x.source]).map(source=>source==='representative'?'<span class="pill exposure">representative</span>':source==='incident_review'?'<span class="pill critical">incident review</span>':'<span class="pill security">investigation</span>').join(' ');
     const actions=x.human_ground_truth?(candidateDecisionsEnabled?`<button type="button" class="btn" data-candidate-decision="approved" data-evaluation-id="${esc(x.evaluation_id)}">Approve</button> <button type="button" class="btn" data-candidate-decision="rejected" data-evaluation-id="${esc(x.evaluation_id)}">Reject</button>`:'<span class="tiny">decisions disabled pending retention approval</span>'):'';
     return `<tr class="clickable" data-judge-evaluation-id="${esc(x.evaluation_id)}" title="Open the investigation panel for this validation"><td>${fmt(x.reviewed_at)}</td><td>${pill(x.guard_type)}</td><td>${sourceHtml}</td><td>${cell(x.analyzer_decision)}</td><td>${cell(x.judge_decision)}</td><td>${candidateGroundTruthText(x.human_ground_truth)}</td><td>${(x.failure_categories||[]).map(esc).join(', ')||'—'}</td><td>${statusHtml}${x.status_reason?`<div class="tiny">${esc(x.status_reason)}</div>`:''}</td><td>${actions}</td></tr>`
   });
@@ -714,11 +722,151 @@ async function loadIncidents(filters,append=false){
   incidentCursor=d.next_cursor;
   $('incident-title').textContent=`Incidents${d.alert_type?' · '+d.alert_type:''}${d.category?' · category: '+categoryLabel(d.category):''}${d.category_group?' · '+categoryLabel(d.category_group):''}${d.status?' · '+d.status:''} · ${d.window==='all'?'all retained':d.window}`;
   $('incident-browser').hidden=false;
-  const rows=incidentItems.map(x=>`<tr><td>${fmt(x.created_at)}</td><td class="mono" title="${esc(x.id)}">${esc(String(x.id||'').slice(0,8))}</td><td>${pill(x.alert_type)}</td><td>${x.category?esc(categoryLabel(x.category)):'<span class="na">Unclassified</span>'}</td><td>${cell(x.child_name)}</td><td>${pill(x.closed_at?'closed':'open')}</td><td class="num">${num(x.notification_version)}</td><td>${x.related_incident_id?'recurrence':'—'}</td><td class="num">${num(x.assessment_count)}</td><td class="num">${num(x.evidence_count)}</td><td>${ago(x.last_seen_at)||'—'}</td><td class="summary" title="${esc(x.summary)}">${esc(x.summary)}</td></tr>`);
+  const rows=incidentItems.map(x=>`<tr class="clickable" data-incident-id="${esc(x.id)}" title="Open the stored conversation, reasoning and notification for this incident"><td>${fmt(x.created_at)}</td><td class="mono" title="${esc(x.id)}">${esc(String(x.id||'').slice(0,8))}</td><td>${pill(x.alert_type)}</td><td>${x.category?esc(categoryLabel(x.category)):'<span class="na">Unclassified</span>'}</td><td>${cell(x.child_name)}</td><td>${pill(x.closed_at?'closed':'open')}</td><td class="num">${num(x.notification_version)}</td><td>${x.related_incident_id?'recurrence':'—'}</td><td class="num">${num(x.assessment_count)}</td><td class="num">${num(x.evidence_count)}</td><td>${ago(x.last_seen_at)||'—'}</td><td class="summary" title="${esc(x.summary)}">${esc(x.summary)}</td></tr>`);
   $('incident-list').innerHTML=rows.length?table(['Created','ID','Type','Category','Child','Status','Notified v','Recurrence','Assessments','Evidence','Last seen','Summary'],rows):'<p class="empty">No incident records match.</p>';
   $('incident-more').hidden=!incidentCursor;
   $('incident-meta').textContent=`${d.total_matching} matching incident record(s); showing ${incidentItems.length}. Counts are unique incident records, not assessments.`;
   if(!append)$('incident-browser').scrollIntoView({behavior:'smooth',block:'nearest'});
+}
+// Incident detail: one row per stored message, evidence highlighted,
+// rendered from the incident's analysis window — the same window the
+// analyzer saw. Closing the panel keeps the incident list and the
+// selected reporting period untouched.
+let incidentDetailSeq=0;
+async function loadIncidentDetail(incidentId){
+  const seq=++incidentDetailSeq;
+  const panel=$('incident-detail');
+  panel.hidden=false;
+  $('incident-detail-body').innerHTML='<p class="empty">Loading incident detail…</p>';
+  panel.scrollIntoView({behavior:'smooth',block:'nearest'});
+  const r=await fetch('/api/debug/guard/admin/overview/incidents/'+encodeURIComponent(incidentId));
+  if(seq!==incidentDetailSeq)return;
+  if(!r.ok){$('incident-detail-body').innerHTML=r.status===404?'<p class="empty">Incident not found.</p>':unavailable('incident detail');return}
+  const d=await r.json();
+  if(seq!==incidentDetailSeq)return;
+  incidentDetailId=incidentId;
+  incidentDetailData=d;
+  const inc=d.incident||{};
+  $('incident-detail-title').textContent=`Incident ${String(inc.id||'').slice(0,8)}${inc.alert_type?' · '+inc.alert_type:''}`;
+  const messages=(d.messages||[]).map(m=>`<div class="imsg${m.evidence?' evidence':''}"><div class="imsg-head"><span>${esc(m.sender_name||m.sender_id||'Unknown sender')}${m.direction==='outbound'?' · sent by child':''}${m.evidence?' · <b>Evidence</b>':''}</span><span>${fmt(m.timestamp)}</span></div><div>${m.text?esc(m.text):`<span class="na">${esc(m.message_type||'text')} message — no text content</span>`}</div></div>`).join('');
+  const harms=a=>(a.cognitive_harms||[]).map(h=>`<span class="pill warning">${esc(h.harm_id||'?')} · ${esc(h.severity||'?')} / ${esc(h.likelihood||'?')}</span>`).join(' ');
+  const assessments=(d.assessments||[]).map((a,i)=>`<div class="detail" open><summary>Assessment ${i+1} · ${fmt(a.created_at)}${a.cognitive_status?` · ${esc(a.cognitive_status)}`:''}${a.cognitive_policy_decision?` · policy: ${esc(a.cognitive_policy_decision)}`:''}</summary><p>${esc(a.summary||'')}</p>${a.reason?`<p class="tiny">${esc(a.reason)}</p>`:''}${harms(a)?`<p class="tiny">Detected harms (id · severity / likelihood): ${harms(a)}</p>`:''}<p class="tiny">${esc(a.model||'—')} · ${esc(a.prompt_version||'—')} · evidence ${num(a.evidence_count)} of ${num(a.input_count)} input messages${a.category?` · category ${esc(categoryLabel(a.category))}`:''}${a.child_role?` · child role ${esc(a.child_role)}`:''}</p></div>`).join('');
+  const notifications=(d.notifications||[]).map(n=>`<div class="detail"><summary>${pill(n.status)} ${esc(n.kind||'notification')} · ${fmt(n.executed_at||n.execute_at_utc)}</summary><p class="tiny">Template ${esc(n.template_name||'—')} (${esc(n.template_language||'—')}) to guardian ${esc(String(n.guardian_user_id||'').slice(0,8))}…${n.provider_message_id?` · provider message ${esc(String(n.provider_message_id).slice(0,16))}…`:''}${n.error?` · error: ${esc(n.error)}`:''}</p>${(n.template_body_params||[]).length?`<div class="caption">${(n.template_body_params||[]).map(esc).join(' · ')}</div>`:''}</div>`).join('');
+  const chips=[
+    `<div class="chip">${inc.alert_type==='security'?'Security':inc.alert_type==='exposure'?'Exposure':'Newsletter'} incident<b>${pill(inc.closed_at?'closed':'open')}</b></div>`,
+    `<div class="chip">Category<b>${inc.category?esc(categoryLabel(inc.category)):'Unclassified'}</b></div>`,
+    `<div class="chip">Child<b>${cell(inc.child_name)}</b></div>`,
+    `<div class="chip">Chat<b class="mono">${esc(inc.chat_name||inc.chat_id||'—')}</b></div>`,
+    `<div class="chip">Created (last evidence)<b>${fmt(inc.created_at)}</b></div>`,
+    `<div class="chip">Last seen<b>${fmt(inc.last_seen_at)}</b></div>`,
+    `<div class="chip">Notified<b>version ${num(inc.notification_version)}</b></div>`,
+  ];
+  $('incident-detail-body').innerHTML=`<div class="counters">${chips.join('')}</div>
+<p>${esc(inc.summary||'')}</p>
+${(d.related_incidents||[]).length>1?`<h3>Escalation history</h3>${(d.related_incidents||[]).map(x=>`<p class="tiny">${fmt(x.created_at)} · ${pill(x.closed_at?'closed':'open')} · notified v${num(x.notification_version)}${x.id===inc.id?' · <b>this incident</b>':''}${x.related_incident_id?' · recurrence':''} — ${esc(x.summary)}</p>`).join('')}`:''}
+<h3>Conversation · analysis window (evidence highlighted)</h3>
+${messages||'<p class="empty">No stored messages in the analysis window.</p>'}
+${d.messages_truncated?'<p class="tiny">Showing the first 300 stored messages of the window.</p>':''}
+<h3>Analyzer reasoning and detected harms</h3>
+${assessments||'<p class="empty">No linked assessment rows survive for this incident.</p>'}
+<h3>Parent notification</h3>
+${notifications||'<p class="empty">No parent notification recorded for this incident.</p>'}
+<h3>Operator review · regression candidate feedback</h3>
+<div id="incident-review-form"></div>
+<p class="tiny">${esc(d.notes||'')}</p>`;
+  $('incident-review-form').innerHTML=incidentReviewForm(d);
+  wireReviewForm();
+}
+let incidentDetailData=null;
+function wireReviewForm(){
+  const submit=$('review-submit');
+  if(submit)submit.onclick=submitIncidentReview;
+  const select=$('review-assessment');
+  if(select)select.onchange=()=>{
+    if(!incidentDetailData)return;
+    $('incident-review-form').innerHTML=incidentReviewForm(incidentDetailData,select.value);
+    wireReviewForm();
+  };
+  const history=$('review-history-btn');
+  if(history&&incidentDetailId){
+    history.hidden=false;
+    history.onclick=()=>loadReviewHistory(incidentDetailId,select.value);
+  }
+}
+// The operator review form: one review per (incident, assessment) — the
+// assessment under review is explicit (an incident may carry several).
+// The verdict sets the binary ground truth; every correction is
+// independent; edits append to the preserved review history.
+let incidentDetailId=null;
+function incidentReviewForm(d,selected){
+  const assessments=d.assessments||[];
+  if(!assessments.length)return '<p class="empty">No linked assessment rows to review.</p>';
+  const reviews=d.reviews||[];
+  const byAssessment={};for(const r of reviews)byAssessment[r.assessment_id]=r;
+  const currentId=selected||String(reviews.length?reviews[0].assessment_id:assessments[0].id);
+  const current=byAssessment[currentId];
+  const corr=current&&current.corrections?current.corrections:{};
+  const categories={security:['bullying','violence','coercion','emotional_distress','unsafe_contact','sexual_harm','boundary_violation','other'],exposure:['bullying','violence','coercion','sexual_harm'],newsletter:['extreme_violence','sexual_content','self_harm','dangerous_challenge','gambling','drug_solicitation','scam','other']}[(d.incident||{}).alert_type]||[];
+  const option=(list,value,label)=>`<option value="${esc(value)}"${corr&&corr[list]==value||(list==='verdict'&&current&&current.verdict===value)?' selected':''}>${esc(label)}</option>`;
+  const sel=(id,label,opts)=>`<label for="${id}">${esc(label)}<select id="${id}"><option value="">—</option>${opts}</select></label>`;
+  const pre=(id,label,value)=>`<label for="${id}" style="flex:1 1 260px">${esc(label)}<textarea id="${id}" style="width:100%;min-height:52px;border:1px solid #cbd5dc;border-radius:8px;padding:6px 8px;font:inherit;font-size:.8rem">${esc(value||'')}</textarea></label>`;
+  // Evidence selection is assessment-specific: only the reviewed
+  // assessment's exact analyzer input messages are offered, pre-checked
+  // with its own evidence (or the current review's correction).
+  const assessment=(assessments||[]).find(a=>String(a.id)===currentId)||{};
+  const inputIds=assessment.input_message_ids||[];
+  const messageById={};for(const m of (d.messages||[]))messageById[m.id]=m;
+  const checkedEvidence=new Set(corr.evidence_message_ids||assessment.evidence_message_ids||[]);
+  const evidence=inputIds.map(id=>{const m=messageById[id];return `<label style="display:block;font-size:.78rem;margin:2px 0"><input type="checkbox" data-review-evidence="${esc(id)}"${checkedEvidence.has(id)?' checked':''}> <span class="mono">${esc(String(id).slice(0,8))}…</span> ${esc(((m&&m.text)||'no text').slice(0,60))}</label>`}).join('');
+  return `
+  <div class="toolbar">
+  <label for="review-assessment">Assessment under review</label>
+  <select id="review-assessment">${assessments.map(a=>`<option value="${esc(a.id)}"${String(a.id)===currentId?' selected':''}>${fmt(a.created_at)}${a.cognitive_status?' · '+esc(a.cognitive_status):''}</option>`).join('')}</select>
+  <label for="review-verdict">Overall verdict</label>
+  <select id="review-verdict">${['correct_alert|Correct alert','false_positive|False positive','correct_alert_needs_improvement|Correct alert, but needs improvement'].map(o=>{const[v,l]=o.split('|');return option('verdict',v,l)}).join('')}</select>
+  </div>
+  <div class="toolbar">
+  ${sel('review-category','Harm category',categories.map(c=>`<option value="${c}"${corr.category===c?' selected':''}>${esc(categoryLabel(c))}</option>`).join(''))}
+  ${sel('review-severity','Severity',['high','moderate','low','uncertain','none'].map(v=>`<option value="${v}"${corr.severity===v?' selected':''}>${esc(v)}</option>`).join(''))}
+  ${sel('review-likelihood','Likelihood',['evident','likely','possible','unlikely','uncertain'].map(v=>`<option value="${v}"${corr.likelihood===v?' selected':''}>${esc(v)}</option>`).join(''))}
+  ${sel('review-child-role','Child identity / role',['target','participant','bystander','unknown'].map(v=>`<option value="${v}"${corr.child_role===v?' selected':''}>${esc(v)}</option>`).join(''))}
+  ${sel('review-policy','Expected policy decision',['alert','no_alert','review'].map(v=>`<option value="${v}"${corr.expected_policy_decision===v?' selected':''}>${esc(v)}</option>`).join(''))}
+  </div>
+  ${pre('review-situation','Situation understanding correction',corr.situation_understanding)}
+  ${pre('review-feedback','What the analyzer misunderstood · expected interpretation',(current&&current.feedback_text)||'')}
+  <details class="detail"><summary>Expected evidence selection</summary>${evidence||'<p class="empty">No messages to select.</p>'}</details>
+  <div class="toolbar"><button type="button" class="btn" id="review-submit">${current?'Update review (appends to history)':'Submit review'}</button>
+  <button type="button" class="btn" id="review-history-btn" hidden>Load review history</button>
+  <span class="tiny" id="review-status">${current?`Current review: ${esc(current.verdict)} · ${fmt(current.reviewed_at)} · ${num(current.history_events)} event(s) in history`:'No review recorded yet for this assessment.'}</span></div>
+  <div id="review-history"></div>`;
+}
+async function submitIncidentReview(){
+  const incidentId=incidentDetailId;
+  if(!incidentId)return;
+  const corrections={};
+  const value=id=>$(id)?$(id).value:'';
+  if(value('review-category'))corrections.category=value('review-category');
+  if(value('review-severity'))corrections.severity=value('review-severity');
+  if(value('review-likelihood'))corrections.likelihood=value('review-likelihood');
+  if(value('review-child-role'))corrections.child_role=value('review-child-role');
+  if(value('review-policy'))corrections.expected_policy_decision=value('review-policy');
+  if(value('review-situation'))corrections.situation_understanding=value('review-situation');
+  const evidence=[...document.querySelectorAll('[data-review-evidence]:checked')].map(x=>x.dataset.reviewEvidence);
+  if(evidence.length)corrections.evidence_message_ids=evidence;
+  const status=$('review-status');if(status)status.textContent='Saving review…';
+  const r=await fetch('/api/debug/guard/admin/overview/incidents/'+encodeURIComponent(incidentId)+'/review',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({assessment_id:value('review-assessment'),verdict:value('review-verdict'),corrections,feedback_text:value('review-feedback')||null})});
+  if(!r.ok){let detail='Review could not be saved.';try{detail=(await r.json()).detail||detail}catch{}if(status)status.textContent=detail;return}
+  const d=await r.json();
+  if(status)status.textContent=`Review saved — regression candidate status: ${(d.candidate||{}).status||'N/A'}.`;
+  await loadIncidentDetail(incidentId);
+  refreshRegressionCandidates();
+}
+async function loadReviewHistory(incidentId,assessmentId){
+  const target=$('review-history');
+  const r=await fetch('/api/debug/guard/admin/overview/incidents/'+encodeURIComponent(incidentId)+'/review?assessment_id='+encodeURIComponent(assessmentId));
+  if(!r.ok){target.innerHTML='<p class="empty">No review history recorded.</p>';return}
+  const d=await r.json();
+  target.innerHTML=(d.history||[]).map((h,i)=>`<p class="tiny">${i+1}. ${fmt(h.created_at)} · ${esc(h.verdict)} · reviewer ${esc(String(h.reviewer_user_id||'').slice(0,8))}…${h.feedback_text?` — ${esc(h.feedback_text)}`:''}</p>`).join('');
 }
 let failureFilters=null,failureCursor=null,failureItems=[],failureSeq=0;
 const failureStatusPill={terminal:'<span class="pill failed">terminal</span>',pending:'<span class="pill warning">pending retry</span>'};
@@ -763,10 +911,14 @@ document.addEventListener('click',e=>{
   if(drill){loadIncidents({alert_type:drill.dataset.alertType||null,category:drill.dataset.category||null,category_group:drill.dataset.categoryGroup||null,window:drill.dataset.window,status:drill.dataset.status||null});return}
   const failureDrill=e.target.closest('[data-failure-drill]');
   if(failureDrill){loadTechnicalFailures({window:failureDrill.dataset.window,status:failureDrill.dataset.status||null});return}
+  const incidentRow=e.target.closest('[data-incident-id]');
+  if(incidentRow){loadIncidentDetail(incidentRow.dataset.incidentId);return}
   const moreIncidents=e.target.closest('#incident-more');
   if(moreIncidents){loadIncidents(null,true);return}
   const closeIncidents=e.target.closest('#incident-close');
   if(closeIncidents){$('incident-browser').hidden=true;return}
+  const closeIncidentDetail=e.target.closest('#incident-detail-close');
+  if(closeIncidentDetail){$('incident-detail').hidden=true;return}
   const moreFailures=e.target.closest('#failure-more');
   if(moreFailures){loadTechnicalFailures(null,true);return}
   const closeFailures=e.target.closest('#failure-close');
@@ -778,7 +930,7 @@ $('refresh').onclick=loadAll;
 $('pause').onclick=()=>{state.paused=!state.paused;$('pause').textContent=state.paused?'Resume auto':'Pause auto';$('clock').textContent=state.paused?'auto-refresh paused':''};
 guardReviewBindClose(()=>{$('quality-review-detail').hidden=true});
 bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();loadQualityEstimates(stats)});
-$('judge-period').onchange=()=>{$('incident-browser').hidden=true;$('technical-failure-browser').hidden=true;loadAll()};
+$('judge-period').onchange=()=>{$('incident-browser').hidden=true;$('technical-failure-browser').hidden=true;$('incident-detail').hidden=true;loadAll()};
 $('quality-period-select').onchange=()=>{const stats=++statsSeq;renderPeriodBadges();loadQualityEstimates(stats)};
 $('candidate-guard-filter').onchange=()=>loadRegressionCandidates();
 $('candidate-source-filter').onchange=()=>loadRegressionCandidates();
