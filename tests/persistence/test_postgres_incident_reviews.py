@@ -155,6 +155,7 @@ async def _insert_message(
     chat: str,
     created_at: datetime,
     sender_name: str = "Peer",
+    sender_id: str | None = None,
     text_body: str = "message text",
     processed_at: datetime | None = None,
 ) -> str:
@@ -163,9 +164,9 @@ async def _insert_message(
         session_factory,
         """
         INSERT INTO messages (id, user_id, connection_id, chat_id,
-            provider_message_id, direction, sender_name, timestamp,
+            provider_message_id, direction, sender_name, sender_id, timestamp,
             message_type, text, guard_processed_at, created_at)
-        VALUES (:id, :child, :conn, :chat, :pmid, 'inbound', :sender, :at,
+        VALUES (:id, :child, :conn, :chat, :pmid, 'inbound', :sender, :sid, :at,
                 'text', :body, :processed, :at)
         """,
         {
@@ -175,6 +176,7 @@ async def _insert_message(
             "chat": chat,
             "pmid": f"pm-{uuid.uuid4()}",
             "sender": sender_name,
+            "sid": sender_id,
             "at": created_at,
             "body": text_body,
             "processed": processed_at,
@@ -407,6 +409,7 @@ async def _seed_security_incident(session_factory, *, phone: str) -> dict[str, s
         "incident": incident,
         "assessment": assessment,
         "chat": chat,
+        "context": context,
         "evidence": evidence,
     }
 
@@ -511,8 +514,10 @@ async def test_incident_review_lifecycle_from_messages_to_candidate(
             feedback_text="On reflection this was banter",
         )
 
-    # The review snapshot is the stored analysis-window conversation,
-    # sanitized — never reconstructed from the live chat state.
+    # The review snapshot is the reviewed assessment's EXACT analyzer
+    # input (input_message_ids, in order, its own evidence), with
+    # upstream identities preserved verbatim — never the combined
+    # incident window, never reconstructed from the live chat state.
     async with session_factory() as session:
         row = (
             (
@@ -529,11 +534,17 @@ async def test_incident_review_lifecycle_from_messages_to_candidate(
             .one()
         )
     snapshot = row["conversation_snapshot"]
-    assert snapshot["context"]["chat_type"] == "private"
+    assert snapshot["chat"]["type"] == "private"
+    assert [m["id"] for m in snapshot["messages"]] == [
+        seeded["context"],
+        seeded["evidence"],
+    ]
     assert [m["text"] for m in snapshot["messages"]] == [
         "context message",
         "evidence message",
     ]
+    assert snapshot["review"]["evidence_message_ids"] == [seeded["evidence"]]
+    assert snapshot["monitored_child"]["user_id"] == seeded["child"]
     assert row["analyzer_model"] == "gpt-6-luna"
     assert row["prompt_version"] == "cognitive-v1-hebrew-draft"
 
@@ -715,7 +726,7 @@ async def test_incident_review_missing_incident_and_validation(
             verdict="false_positive",
             ground_truth={"decision": True},
         )
-    with pytest.raises(ValueError, match="outside the reviewed conversation"):
+    with pytest.raises(ValueError, match="outside the reviewed assessment"):
         await reviews.record_review(
             incident_id=seeded["incident"],
             assessment_id=seeded["assessment"],
@@ -723,3 +734,525 @@ async def test_incident_review_missing_incident_and_validation(
             verdict="correct_alert",
             corrections={"evidence_message_ids": ["not-a-message"]},
         )
+
+
+async def test_review_snapshot_is_assessment_specific_input(
+    session_factory, clean_db
+) -> None:
+    """Each review snapshot is the SELECTED assessment's exact
+    input_message_ids in its own order with its own evidence — not the
+    combined incident window. An incident carrying two assessments with
+    overlapping-but-different inputs pins two distinct snapshots."""
+    child = await _insert_user(session_factory, "+972500000610", "Noa")
+    conn = await _insert_connection(session_factory, child)
+    chat = "multi@lid"
+    m = {}
+    for index, (minutes, sender) in enumerate(
+        [(50, "Peer"), (40, "Peer"), (30, "Other"), (20, "Peer")]
+    ):
+        m[f"m{index}"] = await _insert_message(
+            session_factory,
+            child=child,
+            conn=conn,
+            chat=chat,
+            created_at=NOW - timedelta(minutes=minutes),
+            sender_name=sender,
+            text_body=f"message {index}",
+        )
+    first = await _insert_security_assessment(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=45),
+        evidence=[m["m1"]],
+        # The analyzer input order is preserved verbatim — m0 first.
+        inputs=[m["m0"], m["m1"], m["m2"]],
+        window_start=NOW - timedelta(hours=2),
+        window_end=NOW - timedelta(minutes=45),
+        diagnostics=_cognitive_diagnostics(
+            [{"harm_id": "H1", "severity": "high", "likelihood": "evident"}]
+        ),
+    )
+    second = await _insert_security_assessment(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=15),
+        evidence=[m["m3"]],
+        inputs=[m["m2"], m["m3"]],
+        window_start=NOW - timedelta(minutes=60),
+        window_end=NOW - timedelta(minutes=15),
+        diagnostics=_cognitive_diagnostics(
+            [{"harm_id": "H1", "severity": "moderate", "likelihood": "likely"}]
+        ),
+    )
+    incident = f"inc-{uuid.uuid4()}"
+    await _insert_incident(
+        session_factory,
+        incident_id=incident,
+        child=child,
+        chat=chat,
+        alert_type="security",
+        assessment_ids=[first, second],
+        created_at=NOW - timedelta(minutes=15),
+        evidence_ids=[m["m1"], m["m3"]],
+    )
+    reviewer = await _insert_user(session_factory, "+972500000690", "Reviewer")
+    overview, _candidates, reviews = _services(session_factory)
+
+    # The detail exposes each assessment's own input and evidence ids.
+    detail = await overview.incident_detail(incident_id=incident)
+    by_id = {str(row["id"]): row for row in detail["assessments"]}
+    assert by_id[first]["input_message_ids"] == [m["m0"], m["m1"], m["m2"]]
+    assert by_id[first]["evidence_message_ids"] == [m["m1"]]
+    assert by_id[second]["input_message_ids"] == [m["m2"], m["m3"]]
+
+    first_review = await reviews.record_review(
+        incident_id=incident,
+        assessment_id=first,
+        reviewer_user_id=reviewer,
+        verdict="correct_alert",
+    )
+    second_review = await reviews.record_review(
+        incident_id=incident,
+        assessment_id=second,
+        reviewer_user_id=reviewer,
+        verdict="false_positive",
+    )
+    async with session_factory() as session:
+        rows = {
+            row["assessment_id"]: row["conversation_snapshot"]
+            for row in (
+                (
+                    await session.execute(
+                        text(
+                            "SELECT assessment_id, conversation_snapshot "
+                            "FROM guard_incident_reviews WHERE incident_id = :i",
+                        ),
+                        {"i": incident},
+                    )
+                )
+                .mappings()
+                .all()
+            )
+        }
+    assert [msg["id"] for msg in rows[first]["messages"]] == [
+        m["m0"],
+        m["m1"],
+        m["m2"],
+    ]
+    assert rows[first]["review"]["evidence_message_ids"] == [m["m1"]]
+    assert [msg["id"] for msg in rows[second]["messages"]] == [m["m2"], m["m3"]]
+    assert rows[second]["review"]["evidence_message_ids"] == [m["m3"]]
+    assert first_review["review"]["id"] != second_review["review"]["id"]
+
+
+async def test_review_refused_when_input_messages_missing(
+    session_factory, clean_db
+) -> None:
+    """Missing analyzer input messages are detected explicitly: the
+    review is refused rather than pinning an unfaithful snapshot."""
+    child = await _insert_user(session_factory, "+972500000611", "Roni")
+    conn = await _insert_connection(session_factory, child)
+    chat = "missing@lid"
+    stored = await _insert_message(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=30),
+        text_body="stored message",
+    )
+    vanished = str(uuid.uuid4())
+    assessment = await _insert_security_assessment(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=20),
+        evidence=[stored],
+        inputs=[stored, vanished],
+        window_start=NOW - timedelta(hours=1),
+        window_end=NOW - timedelta(minutes=20),
+        diagnostics=_cognitive_diagnostics([]),
+    )
+    incident = f"inc-{uuid.uuid4()}"
+    await _insert_incident(
+        session_factory,
+        incident_id=incident,
+        child=child,
+        chat=chat,
+        alert_type="security",
+        assessment_ids=[assessment],
+        created_at=NOW - timedelta(minutes=20),
+        evidence_ids=[stored],
+    )
+    reviewer = await _insert_user(session_factory, "+972500000689", "Reviewer")
+    _overview, _candidates, reviews = _services(session_factory)
+    with pytest.raises(ValueError, match="1 of the reviewed assessment's 2"):
+        await reviews.record_review(
+            incident_id=incident,
+            assessment_id=assessment,
+            reviewer_user_id=reviewer,
+            verdict="correct_alert",
+        )
+    # Nothing was recorded.
+    history = await reviews.review_history(
+        incident_id=incident, assessment_id=assessment
+    )
+    assert history is None
+
+
+async def test_review_snapshot_preserves_upstream_identities(
+    session_factory, clean_db
+) -> None:
+    """Upstream identities are preserved verbatim (no local
+    pseudonymization): message IDs, per-message sender_id (distinct
+    participants with the SAME display name stay distinct), the display
+    name as provided, the direction (outbound = the monitored child)
+    and the authoritative monitored_child block. Identity is never
+    inferred from display names."""
+    child = await _insert_user(session_factory, "+972500000612", "Dana")
+    conn = await _insert_connection(session_factory, child)
+    chat = "identity@lid"
+    first_peer = await _insert_message(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=40),
+        sender_name="Alex",
+        sender_id="peer-1@s.whatsapp.net",
+        text_body="first participant",
+    )
+    second_peer = await _insert_message(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=30),
+        sender_name="Alex",
+        sender_id="peer-2@s.whatsapp.net",
+        text_body="second participant with the same display name",
+    )
+    child_message = await _insert_message(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=20),
+        sender_name="Alex",
+        sender_id="child-device@s.whatsapp.net",
+        text_body="sent by the monitored child",
+    )
+    # The child's message is outbound (authoritative device identity) —
+    # fix the seeded direction for that row.
+    await _exec(
+        session_factory,
+        "UPDATE messages SET direction = 'outbound' WHERE id = CAST(:id AS uuid)",
+        {"id": child_message},
+    )
+    assessment = await _insert_security_assessment(
+        session_factory,
+        child=child,
+        conn=conn,
+        chat=chat,
+        created_at=NOW - timedelta(minutes=10),
+        evidence=[first_peer],
+        inputs=[first_peer, second_peer, child_message],
+        window_start=NOW - timedelta(hours=1),
+        window_end=NOW - timedelta(minutes=10),
+        diagnostics=_cognitive_diagnostics([]),
+    )
+    incident = f"inc-{uuid.uuid4()}"
+    await _insert_incident(
+        session_factory,
+        incident_id=incident,
+        child=child,
+        chat=chat,
+        alert_type="security",
+        assessment_ids=[assessment],
+        created_at=NOW - timedelta(minutes=10),
+        evidence_ids=[first_peer],
+    )
+    reviewer = await _insert_user(session_factory, "+972500000688", "Reviewer")
+    _overview, _candidates, reviews = _services(session_factory)
+    await reviews.record_review(
+        incident_id=incident,
+        assessment_id=assessment,
+        reviewer_user_id=reviewer,
+        verdict="correct_alert",
+    )
+    async with session_factory() as session:
+        snapshot = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT conversation_snapshot FROM guard_incident_reviews "
+                        "WHERE incident_id = :i"
+                    ),
+                    {"i": incident},
+                )
+            )
+            .mappings()
+            .one()["conversation_snapshot"]
+        )
+    messages = snapshot["messages"]
+    # Distinct participants remain distinct: same display name, three
+    # distinct sender identities (two peers + the child), message ids
+    # preserved verbatim.
+    sender_ids = [msg["sender_id"] for msg in messages]
+    assert len(set(sender_ids)) == 3
+    assert [msg["id"] for msg in messages] == [
+        first_peer,
+        second_peer,
+        child_message,
+    ]
+    assert all(msg["sender"] == "Alex" for msg in messages)
+    # The authoritative monitored-child identity: the outbound message
+    # and the monitored_child block carry it — never display names.
+    assert messages[2]["direction"] == "outbound"
+    assert messages[0]["direction"] == "inbound"
+    assert snapshot["monitored_child"] == {
+        "user_id": child,
+        "name": "Dana",
+    }
+
+
+async def test_review_and_candidate_supersession_are_atomic(
+    session_factory, clean_db
+) -> None:
+    """The review insert and the regression-candidate reconciliation
+    share ONE transaction (the representative-review pattern): a
+    rollback leaves NEITHER the review event NOR the supersession
+    invalidation of a previously approved candidate."""
+    seeded = await _seed_security_incident(session_factory, phone="+972500000613")
+    reviewer = await _insert_user(session_factory, "+972500000687", "Reviewer")
+    _overview, candidates, reviews = _services(session_factory)
+    first = await reviews.record_review(
+        incident_id=seeded["incident"],
+        assessment_id=seeded["assessment"],
+        reviewer_user_id=reviewer,
+        verdict="correct_alert",
+    )
+    approved = await candidates.decide(
+        evaluation_id=first["review"]["id"],
+        reviewer_user_id=reviewer,
+        decision="approved",
+    )
+    assert approved["status"] == "approved"
+
+    # A second review that would supersede the approval, executed inside
+    # a caller-owned transaction that is ROLLED BACK.
+    service = reviews
+    async with service.session_factory() as session:
+        try:
+            await service.record_review(
+                incident_id=seeded["incident"],
+                assessment_id=seeded["assessment"],
+                reviewer_user_id=reviewer,
+                verdict="false_positive",
+                corrections={"situation_understanding": "banter"},
+                session=session,
+            )
+        finally:
+            await session.rollback()
+    # Neither the new review event nor the supersession happened.
+    history = await service.review_history(
+        incident_id=seeded["incident"], assessment_id=seeded["assessment"]
+    )
+    assert [row["verdict"] for row in history["history"]] == ["correct_alert"]
+    still = await candidates.outcome_for_evaluation(first["review"]["id"])
+    assert still["status"] == "approved"
+    # The committed path (own transaction) works unchanged.
+    second = await service.record_review(
+        incident_id=seeded["incident"],
+        assessment_id=seeded["assessment"],
+        reviewer_user_id=reviewer,
+        verdict="false_positive",
+        corrections={"situation_understanding": "banter"},
+    )
+    assert second["candidate"]["status"] == "conflict"
+
+
+async def test_verdict_policy_decision_ground_truth_consistency(
+    session_factory, clean_db
+) -> None:
+    """The overall verdict, the expected policy decision correction and
+    the structured ground truth must be mutually consistent."""
+    seeded = await _seed_security_incident(session_factory, phone="+972500000614")
+    reviewer = await _insert_user(session_factory, "+972500000686", "Reviewer")
+    _overview, _candidates, reviews = _services(session_factory)
+    base = {
+        "incident_id": seeded["incident"],
+        "assessment_id": seeded["assessment"],
+        "reviewer_user_id": reviewer,
+    }
+    with pytest.raises(ValueError, match="contradicts the overall verdict"):
+        await reviews.record_review(
+            **base,
+            verdict="correct_alert",
+            corrections={"expected_policy_decision": "no_alert"},
+        )
+    with pytest.raises(ValueError, match="contradicts the overall verdict"):
+        await reviews.record_review(
+            **base,
+            verdict="false_positive",
+            corrections={"expected_policy_decision": "alert"},
+        )
+    with pytest.raises(ValueError, match="contradicts the overall verdict"):
+        await reviews.record_review(
+            **base,
+            verdict="false_positive",
+            ground_truth={"decision": True},
+        )
+    # 'review' is a valid-but-unresolved expectation — compatible with
+    # either verdict, and a matching explicit ground truth is accepted.
+    accepted = await reviews.record_review(
+        **base,
+        verdict="correct_alert_needs_improvement",
+        corrections={"expected_policy_decision": "review"},
+        ground_truth={"decision": True, "category": "bullying"},
+    )
+    assert accepted is not None
+    assert accepted["review"]["ground_truth"]["decision"] is True
+
+
+async def test_incident_reviews_retention_cascades(session_factory, clean_db) -> None:
+    """Retention semantics: incident reviews (and their stored
+    conversation snapshots) live exactly as long as their incident —
+    the incident FK cascades on incident deletion (child-account removal
+    deletes incidents explicitly through the removal script, which
+    reaches these rows through the same cascade); deleting a reviewer's
+    account removes their review events (the reviewer FK cascade, the
+    guard_judge_review_events convention); nothing else deletes them
+    (no TTL)."""
+    seeded = await _seed_security_incident(session_factory, phone="+972500000615")
+    reviewer = await _insert_user(session_factory, "+972500000685", "Reviewer")
+    _overview, _candidates, reviews = _services(session_factory)
+    await reviews.record_review(
+        incident_id=seeded["incident"],
+        assessment_id=seeded["assessment"],
+        reviewer_user_id=reviewer,
+        verdict="correct_alert",
+    )
+
+    async def _count(incident_id: str | None = None) -> int:
+        async with session_factory() as session:
+            return int(
+                (
+                    await session.execute(
+                        text(
+                            "SELECT count(*) FROM guard_incident_reviews"
+                            " WHERE (CAST(:i AS text) IS NULL"
+                            " OR incident_id = CAST(:i AS text))"
+                        ),
+                        {"i": incident_id},
+                    )
+                ).scalar_one()
+            )
+
+    assert await _count() == 1
+    # Deleting the incident removes its reviews and snapshots (the
+    # child-account removal script deletes incidents explicitly — the
+    # reviews cascade from there).
+    await _exec(
+        session_factory,
+        "DELETE FROM alerted_incidents WHERE id = :id",
+        {"id": seeded["incident"]},
+    )
+    assert await _count() == 0
+
+    # Deleting the reviewer's account removes their review events while
+    # the incident (and any other reviewer's reviews) survive.
+    seeded = await _seed_security_incident(session_factory, phone="+972500000616")
+    other_reviewer = await _insert_user(session_factory, "+972500000683", "Other")
+    await reviews.record_review(
+        incident_id=seeded["incident"],
+        assessment_id=seeded["assessment"],
+        reviewer_user_id=reviewer,
+        verdict="correct_alert",
+    )
+    await reviews.record_review(
+        incident_id=seeded["incident"],
+        assessment_id=seeded["assessment"],
+        reviewer_user_id=other_reviewer,
+        verdict="correct_alert",
+    )
+    assert await _count() == 2
+    await _exec(
+        session_factory,
+        "DELETE FROM users WHERE id = CAST(:id AS uuid)",
+        {"id": reviewer},
+    )
+    assert await _count() == 1
+    remaining = await reviews.review_history(
+        incident_id=seeded["incident"], assessment_id=seeded["assessment"]
+    )
+    assert [row["reviewer_user_id"] for row in remaining["history"]] == [other_reviewer]
+
+
+async def test_approved_gold_candidate_reproduces_the_reviewed_input(
+    session_factory, clean_db
+) -> None:
+    """The exported Gold candidate faithfully reproduces the original
+    reviewed analyzer input: same messages, same order, same senders
+    and texts, evidence preserved — only the message IDs are remapped
+    to the opaque per-case ids."""
+    seeded = await _seed_security_incident(session_factory, phone="+972500000617")
+    reviewer = await _insert_user(session_factory, "+972500000684", "Reviewer")
+    overview, candidates, reviews = _services(session_factory)
+    submitted = await reviews.record_review(
+        incident_id=seeded["incident"],
+        assessment_id=seeded["assessment"],
+        reviewer_user_id=reviewer,
+        verdict="correct_alert",
+        corrections={"category": "bullying"},
+    )
+    approved = await candidates.decide(
+        evaluation_id=submitted["review"]["id"],
+        reviewer_user_id=reviewer,
+        decision="approved",
+    )
+    assert approved["status"] == "approved"
+    fragment = approved["proposed_case"]
+
+    # The exact reviewed analyzer input, in order, with senders/texts.
+    detail = await overview.incident_detail(incident_id=seeded["incident"])
+    assessment = detail["assessments"][0]
+    input_ids = assessment["input_message_ids"]
+    messages_by_id = {message["id"]: message for message in detail["messages"]}
+    expected = [
+        (messages_by_id[value]["sender_name"], messages_by_id[value]["text"])
+        for value in input_ids
+    ]
+    assert [(m["sender"], m["text"]) for m in fragment["messages"]] == expected
+    assert len(fragment["messages"]) == len(input_ids)
+    # IDs are opaque per-case remappings, stable and distinct.
+    fragment_ids = [m["id"] for m in fragment["messages"]]
+    assert len(set(fragment_ids)) == len(fragment_ids)
+    assert all(
+        fragment_id != original
+        for fragment_id, original in zip(fragment_ids, input_ids, strict=True)
+    )
+    # The persisted approval snapshot (what the export reads) matches.
+    async with session_factory() as session:
+        stored = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT candidate_case FROM "
+                        "guard_regression_candidate_decisions "
+                        "WHERE fingerprint = :f AND guard_type = 'security'"
+                    ),
+                    {"f": fragment["fingerprint"]},
+                )
+            )
+            .mappings()
+            .one()["candidate_case"]
+        )
+    assert [(m["sender"], m["text"]) for m in stored["messages"]] == expected
+    assert stored["review"]["incident_id"] == seeded["incident"]
+    assert stored["review"]["assessment_id"] == seeded["assessment"]

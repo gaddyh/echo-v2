@@ -852,10 +852,20 @@ class GuardOverviewService:
                         for key in row
                         if key not in ("evidence_message_ids", "input_message_ids")
                     }
+                    # The exact analyzer input and evidence identities are
+                    # preserved per assessment: an incident may carry
+                    # several assessments with different inputs, and each
+                    # review must pin the reviewed assessment's own set.
+                    assessment["evidence_message_ids"] = [
+                        str(value) for value in (row["evidence_message_ids"] or [])
+                    ]
+                    assessment["input_message_ids"] = [
+                        str(value) for value in (row["input_message_ids"] or [])
+                    ]
                     assessment["evidence_count"] = len(
-                        row["evidence_message_ids"] or []
+                        assessment["evidence_message_ids"]
                     )
-                    assessment["input_count"] = len(row["input_message_ids"] or [])
+                    assessment["input_count"] = len(assessment["input_message_ids"])
                     harms = row.get("cognitive_harms")
                     assessment["cognitive_harms"] = (
                         [

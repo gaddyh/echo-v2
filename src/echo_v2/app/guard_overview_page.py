@@ -810,7 +810,14 @@ function incidentReviewForm(d,selected){
   const option=(list,value,label)=>`<option value="${esc(value)}"${corr&&corr[list]==value||(list==='verdict'&&current&&current.verdict===value)?' selected':''}>${esc(label)}</option>`;
   const sel=(id,label,opts)=>`<label for="${id}">${esc(label)}<select id="${id}"><option value="">—</option>${opts}</select></label>`;
   const pre=(id,label,value)=>`<label for="${id}" style="flex:1 1 260px">${esc(label)}<textarea id="${id}" style="width:100%;min-height:52px;border:1px solid #cbd5dc;border-radius:8px;padding:6px 8px;font:inherit;font-size:.8rem">${esc(value||'')}</textarea></label>`;
-  const evidence=(d.messages||[]).map(m=>`<label style="display:block;font-size:.78rem;margin:2px 0"><input type="checkbox" data-review-evidence="${esc(m.id)}"${m.evidence?' checked':''}> <span class="mono">${esc(String(m.id).slice(0,8))}…</span> ${esc((m.text||'no text').slice(0,60))}</label>`).join('');
+  // Evidence selection is assessment-specific: only the reviewed
+  // assessment's exact analyzer input messages are offered, pre-checked
+  // with its own evidence (or the current review's correction).
+  const assessment=(assessments||[]).find(a=>String(a.id)===currentId)||{};
+  const inputIds=assessment.input_message_ids||[];
+  const messageById={};for(const m of (d.messages||[]))messageById[m.id]=m;
+  const checkedEvidence=new Set(corr.evidence_message_ids||assessment.evidence_message_ids||[]);
+  const evidence=inputIds.map(id=>{const m=messageById[id];return `<label style="display:block;font-size:.78rem;margin:2px 0"><input type="checkbox" data-review-evidence="${esc(id)}"${checkedEvidence.has(id)?' checked':''}> <span class="mono">${esc(String(id).slice(0,8))}…</span> ${esc(((m&&m.text)||'no text').slice(0,60))}</label>`}).join('');
   return `
   <div class="toolbar">
   <label for="review-assessment">Assessment under review</label>

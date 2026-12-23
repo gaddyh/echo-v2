@@ -35,6 +35,18 @@ class FakeIncidentReviewService:
         self.review_calls: list[dict[str, object]] = []
         self.history_calls: list[dict[str, object]] = []
 
+        class _Session:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+            async def commit(self) -> None:
+                return None
+
+        self.session_factory = _Session
+
     async def record_review(self, **kwargs):
         self.review_calls.append(kwargs)
         if kwargs.get("incident_id") == "inc-404":
@@ -1461,7 +1473,7 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
               category: 'bullying', summary: 'Bullying messages detected', reason: 'Repeated insults',
               window_start: '2026-12-14T09:00:00Z', window_end: '2026-12-14T10:00:00Z', model: 'gpt-6-luna',
               prompt_version: 'cognitive-v1-hebrew-draft', cognitive_status: 'ready', cognitive_policy_decision: 'alert',
-              evidence_count: 1, input_count: 2,
+              evidence_message_ids: ['m2'], input_message_ids: ['m1', 'm2'], evidence_count: 1, input_count: 2,
               cognitive_harms: [{harm_id: 'H1', severity: 'high', likelihood: 'evident'}]}],
             messages: [
               {id: 'm1', sender_name: 'Peer', sender_id: 'p1', direction: 'inbound', timestamp: '2026-12-14T09:10:00Z',
@@ -1552,7 +1564,8 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
               category: 'bullying', summary: 'Bullying messages detected', reason: 'Repeated insults',
               window_start: '2026-12-14T09:00:00Z', window_end: '2026-12-14T10:00:00Z', model: 'gpt-6-luna',
               analyzer_version: '2026-12-21.1', prompt_version: 'cognitive-v1-hebrew-draft', cognitive_status: 'ready',
-              cognitive_policy_decision: 'alert', evidence_count: 1, input_count: 2,
+              cognitive_policy_decision: 'alert', evidence_message_ids: ['m2'], input_message_ids: ['m1', 'm2'],
+              evidence_count: 1, input_count: 2,
               cognitive_harms: [{harm_id: 'H1', severity: 'high', likelihood: 'evident'}]}],
             messages: [
               {id: 'm1', sender_name: 'Peer', sender_id: 'p1', direction: 'inbound', timestamp: '2026-12-14T09:10:00Z',

@@ -279,21 +279,28 @@ def build_guard_operations_router(
         if incident_review_service is None or guard_overview_service is None:
             raise HTTPException(status_code=503, detail="incident reviews unavailable")
         try:
-            result = await incident_review_service.record_review(
-                incident_id=incident_id,
-                assessment_id=body.assessment_id,
-                reviewer_user_id=reviewer_user_id,
-                verdict=body.verdict,
-                ground_truth=(
-                    body.ground_truth.model_dump() if body.ground_truth else None
-                ),
-                corrections=(
-                    body.corrections.model_dump(exclude_none=True)
-                    if body.corrections
-                    else None
-                ),
-                feedback_text=body.feedback_text,
-            )
+            # ONE transaction (the representative-review pattern): the
+            # review event, its snapshot and the regression-candidate
+            # reconciliation — including the durable supersession of any
+            # approval the new review invalidates — commit atomically.
+            async with incident_review_service.session_factory() as session:
+                result = await incident_review_service.record_review(
+                    incident_id=incident_id,
+                    assessment_id=body.assessment_id,
+                    reviewer_user_id=reviewer_user_id,
+                    verdict=body.verdict,
+                    ground_truth=(
+                        body.ground_truth.model_dump() if body.ground_truth else None
+                    ),
+                    corrections=(
+                        body.corrections.model_dump(exclude_none=True)
+                        if body.corrections
+                        else None
+                    ),
+                    feedback_text=body.feedback_text,
+                    session=session,
+                )
+                await session.commit()
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if result is None:
