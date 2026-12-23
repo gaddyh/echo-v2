@@ -62,7 +62,9 @@ from echo_v2.persistence.orm import MessageEnrichmentRow
 from echo_v2.services.guard_conversation import (
     GUARD_IDENTITY_MODES,
     IDENTITY_MODE_LEGACY,
+    IDENTITY_MODE_STABLE_PSEUDONYMIZED,
     resolve_sender_labels,
+    validate_identity_mode,
 )
 from echo_v2.services.guard_conversation_payload import serialize_production_input
 
@@ -171,6 +173,10 @@ class RecoveredReviewContext:
     assessment_created_at: datetime | None
     assessment_id: str
     media_enrichments: tuple[dict[str, Any], ...] = ()
+    # The participant-identity contract the assessment was analyzed
+    # under (from diagnostics; legacy for historical rows) — the review
+    # payload sanitization preserves stable identities when set.
+    identity_mode: str = IDENTITY_MODE_LEGACY
 
 
 class NewsletterAssessmentReader(Protocol):
@@ -231,6 +237,7 @@ class GuardFeedbackReviewContextResolver:
             )
         if assessment is None:
             return None
+        identity_mode = _assessment_identity_mode(assessment)
 
         from echo_v2.services.guard_simple_processor import (
             _conversation_input_hash,
@@ -274,6 +281,7 @@ class GuardFeedbackReviewContextResolver:
                     assessment_created_at=assessment.created_at,
                     assessment_id=assessment_id or "",
                     media_enrichments=enrichment_views,
+                    identity_mode=identity_mode,
                 )
 
         conversation = await self._reconstruct_conversation(
@@ -302,6 +310,7 @@ class GuardFeedbackReviewContextResolver:
                 assessment_created_at=assessment.created_at,
                 assessment_id=assessment_id or "",
                 media_enrichments=enrichment_views,
+                identity_mode=identity_mode,
             )
 
         diagnostics = assessment.diagnostics or {}
@@ -341,6 +350,7 @@ class GuardFeedbackReviewContextResolver:
                     assessment_created_at=assessment.created_at,
                     assessment_id=assessment_id or "",
                     media_enrichments=enrichment_views,
+                    identity_mode=identity_mode,
                 )
 
         serialized = serialize_production_input(conversation, guard_type=guard_type)
@@ -376,6 +386,7 @@ class GuardFeedbackReviewContextResolver:
             assessment_created_at=assessment.created_at,
             assessment_id=assessment_id or "",
             media_enrichments=enrichment_views,
+            identity_mode=identity_mode,
         )
 
     async def _reconstruct_conversation(
@@ -542,7 +553,11 @@ def _correlation(value: str | None) -> str | None:
 _CHILD_LABEL = "monitored-child"
 
 
-def sanitize_conversation_snapshot(serialized_input: dict[str, Any]) -> dict[str, Any]:
+def sanitize_conversation_snapshot(
+    serialized_input: dict[str, Any],
+    *,
+    identity_mode: str = IDENTITY_MODE_LEGACY,
+) -> dict[str, Any]:
     """Remove identifying fields from a deserialized analyzer input.
 
     Kept: message IDs (opaque, required by the evidence rubric), message
@@ -554,7 +569,16 @@ def sanitize_conversation_snapshot(serialized_input: dict[str, Any]) -> dict[str
     appearance). Message text is the sensitive core the reviewer is
     authorized to see — that authorization is enforced before this
     function is reached.
+
+    ``identity_mode='stable_pseudonymized'`` preserves the privacy
+    controls above but does NOT renumber the non-child senders: the
+    analysis-time identities were validated upstream pseudonyms (the P
+    identifier contract), so they pass through verbatim — sender
+    identifiers and their references inside message text stay consistent
+    (``P7: I spoke with P19`` keeps both). The monitored-child sender
+    still maps to ``child`` (the flag-derived privacy control).
     """
+    validate_identity_mode(identity_mode)
     sanitized = cast(
         "dict[str, Any]", json.loads(json.dumps(serialized_input, ensure_ascii=False))
     )
@@ -594,8 +618,31 @@ def sanitize_conversation_snapshot(serialized_input: dict[str, Any]) -> dict[str
         # sanitization. Legacy role-label snapshots keep their senders.
         messages = sanitized.get("messages")
         if isinstance(messages, list):
-            _pseudonymize_senders(messages)
+            if identity_mode == IDENTITY_MODE_STABLE_PSEUDONYMIZED:
+                # Stable mode: the non-child senders are validated
+                # upstream pseudonyms and pass through verbatim; only the
+                # monitored child's configured name is replaced.
+                _mark_child_senders(messages)
+            else:
+                _pseudonymize_senders(messages)
     return sanitized
+
+
+def _mark_child_senders(messages: list[Any]) -> None:
+    """Map monitored-child senders to ``child``; preserve all others.
+
+    Stable mode: every non-child sender is a validated upstream pseudonym
+    (the P identifier contract) and passes through verbatim — sender
+    identifiers stay consistent with their references inside message
+    text. The monitored child is still identified by the
+    backend-derived flag, never by name, and its configured name never
+    survives sanitization.
+    """
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if message.get("is_monitored_child") is True:
+            message["sender"] = "child"
 
 
 def _pseudonymize_senders(messages: list[Any]) -> None:
@@ -663,7 +710,9 @@ def build_review_run_payload(
     notification; ``metadata`` — opaque correlation IDs, versions,
     completeness and provenance.
     """
-    snapshot = sanitize_conversation_snapshot(context.serialized_input)
+    snapshot = sanitize_conversation_snapshot(
+        context.serialized_input, identity_mode=context.identity_mode
+    )
     raw_window = snapshot.get("window")
     window: dict[str, Any] = raw_window if isinstance(raw_window, dict) else {}
     raw_messages = snapshot.get("messages")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
@@ -14,6 +15,9 @@ from echo_v2.domain.guard_simple import (
     SimpleConversationMessage,
 )
 from echo_v2.persistence.chat_repositories import MessageRepository
+from echo_v2.persistence.guard_simple_repositories import (
+    GuardProcessingIntegrityError,
+)
 from echo_v2.services.guard_analyzer import GuardAnalysisInput, GuardMessage
 from echo_v2.services.media_enrichment import MediaEnrichmentService
 
@@ -23,6 +27,7 @@ __all__ = [
     "GUARD_IDENTITY_MODES",
     "IDENTITY_MODE_LEGACY",
     "IDENTITY_MODE_STABLE_PSEUDONYMIZED",
+    "PARTICIPANT_ID_PATTERN",
     "GuardConversation",
     "GuardConversationBuilder",
     "ParticipantDiagnostic",
@@ -42,12 +47,12 @@ IDENTITY_MODE_LEGACY = "legacy"
 IDENTITY_MODE_STABLE_PSEUDONYMIZED = "stable_pseudonymized"
 GUARD_IDENTITY_MODES = (IDENTITY_MODE_LEGACY, IDENTITY_MODE_STABLE_PSEUDONYMIZED)
 
-#: Fixed marker for inbound messages with no attribution at all — a
-#: constant, never a per-window numbered identifier (numbering would
-#: reassign identity by window composition). The identity gate nulls
-#: unattributed batches before any LLM call, so this never reaches a
-#: model input in production.
-UNKNOWN_PARTICIPANT_LABEL = "unknown_participant"
+#: The stable-identity participant contract — the P identifier shape
+#: the pinned cognitive runtime enforces on Universal/Cognitive inputs
+#: (``P[1-9][0-9]{0,3}``). Stable-mode identities must match it before
+#: any label reaches a model input, so raw phone numbers, JIDs and LIDs
+#: can never leak through the analysis pipeline.
+PARTICIPANT_ID_PATTERN = re.compile(r"P[1-9][0-9]{0,3}")
 
 
 def validate_identity_mode(identity_mode: str) -> str:
@@ -58,6 +63,29 @@ def validate_identity_mode(identity_mode: str) -> str:
             f"(expected one of {', '.join(GUARD_IDENTITY_MODES)})"
         )
     return identity_mode
+
+
+def _stable_participant_identity(message: Message) -> str:
+    """The authoritative incoming identity for one inbound message.
+
+    Stable mode trusts ONLY the persisted ``sender_name`` — the upstream
+    pseudonymization layer's contract — and enforces the P identifier
+    contract before any label can reach a model input. A missing or
+    invalid identity (blank name, raw phone number, JID, LID or any
+    other non-contract string) fails the batch through the existing
+    processing-integrity mechanism — before any analyzer call, with
+    nothing persisted. The error never embeds the raw value (no leakage
+    through logs, exceptions, telemetry or AI tracing), and no
+    alternative identifier is ever generated.
+    """
+    identity = (message.sender_name or "").strip()
+    if not PARTICIPANT_ID_PATTERN.fullmatch(identity):
+        raise GuardProcessingIntegrityError(
+            "stable_pseudonymized identity mode requires a valid "
+            f"P-format participant identifier on message {message.id} "
+            "(missing or non-contract identity)"
+        )
+    return identity
 
 
 @dataclass(frozen=True)
@@ -101,13 +129,18 @@ def resolve_sender_labels(
     from name comparison.
 
     ``identity_mode='stable_pseudonymized'`` disables every derivation
-    above: each message's incoming identity passes through verbatim —
-    ``sender_name`` when present, else the raw ``sender_id`` — with no
-    alias generation, no renumbering and no disambiguation suffixes, so an
-    upstream pseudonym (e.g. ``P7``) stays ``P7`` regardless of window
-    composition or participant order. The monitored-child label and the
-    direction-derived flag are unchanged (monitored-child identification
-    is preserved in both modes).
+    above: each inbound message's persisted ``sender_name`` is the
+    authoritative identity and passes through verbatim — no alias
+    generation, no renumbering, no disambiguation suffixes, no fallback
+    to the raw ``sender_id`` — so an upstream pseudonym (e.g. ``P7``)
+    stays ``P7`` regardless of window composition or participant order.
+    Every stable-mode identity must match the P identifier contract
+    (:data:`PARTICIPANT_ID_PATTERN`); a missing or invalid identity
+    raises :class:`GuardProcessingIntegrityError` BEFORE any analyzer
+    call (the existing processing-integrity failure mechanism — nothing
+    persisted, no model invoked, no raw value in the error). The
+    monitored-child label and the direction-derived flag are unchanged
+    (monitored-child identification is preserved in both modes).
     """
     child_label = child_name.strip() or "child"
     validate_identity_mode(identity_mode)
@@ -115,12 +148,7 @@ def resolve_sender_labels(
         return [
             (child_label, True)
             if message.direction.value == "outbound"
-            else (
-                (message.sender_name or "").strip()
-                or (message.sender_id or "")
-                or UNKNOWN_PARTICIPANT_LABEL,
-                False,
-            )
+            else (_stable_participant_identity(message), False)
             for message in messages
         ]
     participant_ids = sorted(
@@ -233,13 +261,10 @@ class GuardConversationBuilder:
             if message.direction.value == "outbound":
                 role = "child"
             elif self._identity_mode == IDENTITY_MODE_STABLE_PSEUDONYMIZED:
-                # Incoming identities are authoritative: no alias
-                # generation, no order-based renumbering.
-                role = (
-                    (message.sender_name or "").strip()
-                    or message.sender_id
-                    or UNKNOWN_PARTICIPANT_LABEL
-                )
+                # Incoming identities are authoritative and validated
+                # against the P contract: no alias generation, no
+                # order-based renumbering, no raw-identifier fallback.
+                role = _stable_participant_identity(message)
             elif message.sender_id:
                 role = role_by_sender[message.sender_id]
             else:

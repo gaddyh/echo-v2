@@ -44,9 +44,13 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from echo_v2.domain.guard_simple import SimpleConversation
+from echo_v2.persistence.guard_simple_repositories import (
+    GuardProcessingIntegrityError,
+)
 from echo_v2.services.guard_conversation import (
     IDENTITY_MODE_LEGACY,
     IDENTITY_MODE_STABLE_PSEUDONYMIZED,
+    PARTICIPANT_ID_PATTERN,
     validate_identity_mode,
 )
 
@@ -122,7 +126,11 @@ def build_universal_input(
     ``P1..Pn`` renumbering: each non-child message's sender is the
     conversation label verbatim, so an upstream pseudonym (e.g. ``P7``)
     keeps its identity regardless of which participants appear in the
-    current window. The monitored child keeps the explicit
+    current window. The label must satisfy the P identifier contract —
+    a missing or invalid identity raises
+    ``GuardProcessingIntegrityError`` before any model call (no raw
+    phone numbers, JIDs or LIDs in the payload, and no raw value in
+    the error). The monitored child keeps the explicit
     ``"{child name} (monitored child)"`` marker, and the short message
     ids ``M1..Mn`` stay request-local and deterministic in both modes
     (evidence ids are unchanged).
@@ -164,7 +172,10 @@ def build_universal_input(
     # chronological first-appearance order over the serialized sections.
     # In stable_pseudonymized mode the incoming identity is authoritative:
     # the conversation label passes through verbatim — no renumbering by
-    # window composition or participant order.
+    # window composition or participant order — and must satisfy the P
+    # identifier contract, so a raw phone number, JID or LID can never
+    # reach the model input (defense in depth behind the validated
+    # conversation builder; the pinned cognitive runtime re-validates).
     participant_index = 0
     participant_ids: dict[str, str] = {}
     rendered_messages = []
@@ -175,6 +186,11 @@ def build_universal_input(
             sender = "monitored_child"
         elif identity_mode == IDENTITY_MODE_STABLE_PSEUDONYMIZED:
             sender = message.sender
+            if not PARTICIPANT_ID_PATTERN.fullmatch(sender):
+                raise GuardProcessingIntegrityError(
+                    "stable_pseudonymized identity mode requires a valid "
+                    f"P-format participant identifier on message {message.id}"
+                )
         else:
             if message.sender not in participant_ids:
                 participant_index += 1

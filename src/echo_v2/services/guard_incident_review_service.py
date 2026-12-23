@@ -52,6 +52,12 @@ from echo_v2.evals.feedback_candidates import (
     ResolvedGroundTruth,
     validate_explicit_ground_truth,
 )
+from echo_v2.services.guard_conversation import (
+    IDENTITY_MODE_LEGACY,
+    IDENTITY_MODE_STABLE_PSEUDONYMIZED,
+    PARTICIPANT_ID_PATTERN,
+    validate_identity_mode,
+)
 
 __all__ = ["GuardIncidentReviewService"]
 
@@ -104,15 +110,35 @@ class GuardIncidentReviewService:
         session_factory: async_sessionmaker[AsyncSession],
         overview: Any,
         candidates: Any,
+        identity_mode: str = IDENTITY_MODE_LEGACY,
     ) -> None:
         self._session_factory = session_factory
         self._overview = overview
         self._candidates = candidates
+        self._identity_mode = validate_identity_mode(identity_mode)
 
     @property
     def session_factory(self) -> async_sessionmaker[AsyncSession]:
         """The shared factory — routes wrap submissions in one transaction."""
         return self._session_factory
+
+    def _stable_sender(self, row: dict[str, Any]) -> str:
+        """The validated stable-mode participant identity for one message row.
+
+        The persisted ``sender_name`` is the authoritative pseudonym and
+        must satisfy the P identifier contract; a missing or invalid
+        identity refuses the review (the existing unfaithful-snapshot
+        refusal mechanism) with no raw value in the error.
+        """
+        identity = str(row.get("sender_name") or "").strip()
+        if not PARTICIPANT_ID_PATTERN.fullmatch(identity):
+            raise ValueError(
+                "stable_pseudonymized identity mode requires a valid "
+                f"P-format participant identifier on message {row.get('id')} "
+                "— the conversation snapshot cannot be pinned faithfully "
+                "and the review is refused"
+            )
+        return identity
 
     async def record_review(
         self,
@@ -285,9 +311,22 @@ class GuardIncidentReviewService:
                     {
                         "id": str(row["id"]),
                         # The display name is upstream data, preserved
-                        # verbatim; identity decisions never read it.
-                        "sender": str(
-                            row.get("sender_name") or row.get("sender_id") or "unknown"
+                        # verbatim; identity decisions never read it. In
+                        # stable_pseudonymized mode the display name IS
+                        # the upstream pseudonym and must satisfy the P
+                        # identifier contract — a missing or invalid
+                        # identity refuses the review (no raw phone
+                        # number, JID or LID can flow into the snapshot
+                        # or its derived candidates, and no raw value
+                        # appears in the error).
+                        "sender": (
+                            self._stable_sender(row)
+                            if self._identity_mode == IDENTITY_MODE_STABLE_PSEUDONYMIZED
+                            else str(
+                                row.get("sender_name")
+                                or row.get("sender_id")
+                                or "unknown"
+                            )
                         ),
                         "sender_id": (
                             str(row["sender_id"]) if row.get("sender_id") else None

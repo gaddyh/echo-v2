@@ -62,8 +62,12 @@ pseudonymization architecture, default `legacy`, not activated in
 production until Phase 2 upstream pseudonymization is complete) instead
 passes the incoming persisted identities through the analysis pipeline
 verbatim — it presumes the upstream pseudonymization layer (Phase 2)
-already replaced display names and technical sender ids with stable
-pseudonyms before persistence. No other redaction exists.
+already replaced display names with stable P-identifier pseudonyms
+before persistence, validates every identity against that contract
+before any AI call (a missing or invalid identity — including raw phone
+numbers, JIDs and LIDs — fails the batch with no raw value in the
+error), and preserves the same stable identities through review
+payloads, candidate exports and Gold cases. No other redaction exists.
 
 **Guard judge evaluation (new, default off):** when enabled, each judge receives
 both the exact current analyzer input and its complete assessment output. The judge

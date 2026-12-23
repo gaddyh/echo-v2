@@ -219,6 +219,10 @@ class GuardNewsletterProcessor:
             created_at=datetime.now(timezone.utc),
             diagnostics={
                 **current.diagnostics,
+                # The participant-identity contract this assessment was
+                # analyzed under — the feedback-review reconstruction and
+                # the candidate sanitization read it to stay consistent.
+                "identity_mode": self._identity_mode,
                 "incomplete_media_evidence": conversation.incomplete_media_evidence,
                 "retryable_media_evidence": any(
                     message.enrichment_status in {"pending", "processing", "failed"}

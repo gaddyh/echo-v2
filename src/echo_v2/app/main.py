@@ -2119,6 +2119,7 @@ def create_app() -> FastAPI:
         session_factory=repos.session_factory,
         overview=guard_overview_service,
         candidates=guard_regression_candidates_service,
+        identity_mode=guard_identity_mode,
     )
     ops_health_rules = OpsHealthRules(ops_center_settings)
     ops_error_view = OpsErrorView(
