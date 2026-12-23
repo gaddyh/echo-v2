@@ -220,15 +220,115 @@ change with immediate rollback.
   `child` label is reserved), so stable identifiers are export-compatible.
   In legacy mode every one of these surfaces keeps the historical
   `child`/`other_N` renumbering exactly.
-- **Incident review snapshots**: `GuardIncidentReviewService` accepts
-  the mode; in stable mode the snapshot's message sender is the validated
-  P-format `sender_name` (a missing or invalid identity refuses the
-  review — the existing unfaithful-snapshot refusal — with no raw value
-  in the error), so incident-review-derived candidates inherit the same
-  stable identities. The operator-facing `sender_id` field (mirroring the
-  stored messages rows for authorized operator investigation) is
-  unchanged in both modes and never reaches candidate exports (fragments
-  carry only `id`/`sender`/`text`).
+- **Incident review snapshots**: `GuardIncidentReviewService`
+  reconstructs under the reviewed assessment's OWN recorded identity
+  mode (its analysis-time diagnostics; historical rows without it and
+  unknown values fail safe to legacy — the same convention as the
+  feedback-review resolver and the candidate derivations), never the
+  currently-deployed `GUARD_IDENTITY_MODE`: a historical review always
+  reproduces the identity contract its analyzer actually ran under.
+  In stable mode the snapshot's third-party (inbound) message sender
+  is the validated P-format `sender_name` (a missing or invalid
+  identity refuses the review — the existing unfaithful-snapshot
+  refusal — with no raw value in the error), while the monitored
+  child's own (outbound) messages are identified by authoritative
+  direction, preserved verbatim and never validated against the
+  third-party P contract — the child never receives a P label and is
+  never rejected by third-party identity validation. Legacy mode
+  preserves every sender verbatim exactly as before. Incident-review
+  derived candidates therefore inherit the same stable identities.
+  The operator-facing `sender_id` field (mirroring the stored messages
+  rows for authorized operator investigation) is unchanged in both
+  modes and never reaches candidate exports (fragments carry only
+  `id`/`sender`/`text`).
+
+### Participant identity registry (pseudonymization Phase 2A)
+
+A persistent, deterministic, privacy-preserving participant identity
+registry — implemented and standalone, NOT wired into production
+ingestion yet (Phase 2C wires it; `GUARD_IDENTITY_MODE=legacy` remains
+the default and no production behavior changes). Components:
+`services/guard_identity_registry.py` (the service),
+`persistence/postgres_guard_identity.py` (the repository) and the
+`guard_participant_identities` table (migration `0089`).
+
+- **Scope and labels**: each participant identity is scoped to
+  (monitored child, canonical chat). Within a scope, every
+  authoritative third-party sender identity receives a permanent
+  participant label `P1, P2, P3, …` obeying the P identifier contract
+  (`P[1-9][0-9]{0,3}`, the Cognitive Analyzer participant-identifier
+  shape — max `P9999`). The mapping is independent of message order,
+  analysis windows, batch boundaries, wall-clock time, display names,
+  WAHA worker assignment, WAHA session identity and application
+  restarts. Labels are never rotated and never recycled; identifier
+  exhaustion (a scope holding `P1..P9999`) fails allocation loudly
+  (`GuardIdentityExhaustionError`) — labels are never widened,
+  recycled or silently reused.
+- **The monitored child is never a registry participant**: the child
+  is identified explicitly and authoritatively by message direction
+  (outbound on the monitored connection) — the existing contract.
+  Callers must not submit the child's own identity for allocation;
+  the registry maps third-party participants only.
+- **Privacy-preserving keys**: scope and participant identities are
+  keyed by domain-separated HMAC-SHA256 fingerprints computed with a
+  dedicated secret (`GUARD_IDENTITY_HMAC_SECRET`; see `.env.example`
+  for generation, storage, backup and rotation requirements). The
+  canonical serialization is a compact JSON array with the domain tag
+  first (`guard-participant-scope-v1` /
+  `guard-participant-v1`), so a scope fingerprint can never collide
+  with a participant fingerprint and no component value can shift
+  field boundaries. The participant fingerprint is bound to its scope
+  hash, so the persisted registry exposes no cross-scope participant
+  correlation. Unkeyed hashes are never used. The registry NEVER
+  persists original phone numbers, JIDs, LIDs, participant names or
+  any reversible identity mapping — its columns carry only the HMAC
+  fingerprints, the label, the monitored-child UUID (for the deletion
+  cascade) and `created_at`; errors never embed raw values.
+- **Secret handling**: `parse_guard_identity_hmac_secret` rejects
+  missing, blank and under-32-byte secrets — the registry refuses to
+  construct rather than silently creating a new identity namespace.
+  Legacy deployments run without the secret (nothing constructs the
+  registry until Phase 2C). Rotation is NOT implemented and NOT
+  automatic: a different secret starts a new identity namespace
+  (every participant receives fresh labels; prior mappings become
+  unreachable), so rotation is a deliberate, planned procedure.
+- **Canonical sender identity** (`canonicalize_participant_identity`):
+  authoritative equivalences merge into one canonical identity —
+  case/whitespace folding, per-device suffix stripping
+  (`972…:70@s.whatsapp.net` → `972…@s.whatsapp.net`,
+  `123:0@lid` → `123@lid`), the `@c.us` rendering equals the
+  `@s.whatsapp.net` server form (verified against the WAHA session
+  `me` object, which reports one account as both), and a bare
+  ASCII-digit token (a phone number) equals its phone JID.
+  **Documented limitation**: WhatsApp addresses the same person over
+  two namespaces — phone-number JIDs and LIDs — and Echo holds no
+  authoritative LID↔phone roster for third-party participants, so the
+  same human observed once per namespace receives two distinct labels
+  (never silently merged; merging would require identity-equivalence
+  evidence Echo does not have). Display names are never identities
+  (identity is never inferred from names); a blank/unresolvable
+  sender resolves to an explicit `missing` status and allocation is
+  refused (`GuardIdentityResolutionError`).
+- **Concurrency-safe allocation**: the repository allocates inside a
+  per-scope transaction-scoped advisory lock
+  (`pg_advisory_xact_lock`, keyed from the scope fingerprint — the
+  Incident Tracker precedent), so the next-label computation is a
+  PROTECTED read (never an unprotected `MAX+1`), concurrent requests
+  for the same participant return the same label, and concurrent
+  requests for different participants in the same scope can never
+  allocate duplicate labels — across processes and application
+  instances. The database unique constraints
+  (`scope_hash + participant_hash` and `scope_hash +
+  participant_label`) are the backstop. Every allocation method
+  accepts a caller-managed `session` (the advisory lock releases at
+  the caller's commit/rollback), so Phase 2C can commit identity
+  mappings and messages atomically. A rolled-back allocation never
+  happened: nothing persists, and the retry allocates the same label.
+- **Lifecycle**: registry rows cascade with the monitored child's
+  account deletion (the messages lifecycle — `monitored_child_id`
+  FK `ON DELETE CASCADE`). Batch allocation
+  (`resolve_or_allocate_batch`) is idempotent, ordered and
+  all-or-nothing at the resolution layer.
 
 ### Atomic batch commit and duplicate prevention
 

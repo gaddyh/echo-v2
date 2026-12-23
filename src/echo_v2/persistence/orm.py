@@ -1766,6 +1766,58 @@ class GuardIncidentReviewRow(Base):
     )
 
 
+class GuardParticipantIdentityRow(Base):
+    """One permanent participant label in one registry scope (Phase 2A).
+
+    A scope is (monitored child, canonical chat), identified ONLY by
+    its domain-separated HMAC fingerprint — the raw chat JID, phone
+    numbers, LIDs and participant names are never persisted here, and
+    the participant is keyed by a scope-bound HMAC fingerprint (no
+    reversible mapping). Labels obey the P identifier contract and are
+    never rotated or recycled. Rows cascade with the monitored child's
+    account deletion, matching the messages lifecycle. The table is
+    written only by the participant identity registry allocation path
+    (nothing reads it until Phase 2C wires ingestion).
+    """
+
+    __tablename__ = "guard_participant_identities"
+
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    monitored_child_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    scope_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    participant_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    participant_label: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "scope_hash",
+            "participant_hash",
+            name="guard_participant_identities_scope_participant_key",
+        ),
+        UniqueConstraint(
+            "scope_hash",
+            "participant_label",
+            name="guard_participant_identities_scope_label_key",
+        ),
+        CheckConstraint(
+            "participant_label ~ '^P[1-9][0-9]{0,3}$'",
+            name="guard_participant_identities_label_check",
+        ),
+        CheckConstraint(
+            "scope_hash ~ '^[0-9a-f]{64}$' AND participant_hash ~ '^[0-9a-f]{64}$'",
+            name="guard_participant_identities_fingerprint_check",
+        ),
+        Index("ix_guard_participant_identities_child", "monitored_child_id"),
+    )
+
+
 class GuardExposureDeliveryRow(Base):
     """Exposure-only delivery state, separate from Security delivery."""
 

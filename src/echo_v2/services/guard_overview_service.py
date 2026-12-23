@@ -1393,11 +1393,18 @@ class GuardOverviewService:
             """
             assessments: list[dict[str, Any]] = []
             if assessment_ids:
+                # The assessment's recorded participant-identity mode
+                # (diagnostics at analysis time; NULL/unknown on
+                # historical rows = legacy) drives incident-review
+                # snapshot reconstruction — never the current global
+                # configuration.
+                identity_mode_column = "diagnostics->>'identity_mode' AS identity_mode"
                 if incident["alert_type"] == "security":
                     rows = await self._rows(
                         session,
                         f"""
                         SELECT {assessment_columns}, parent_should_know, child_role,
+                               {identity_mode_column},
                                diagnostics->>'cognitive_status' AS cognitive_status,
                                diagnostics->>'cognitive_policy_decision'
                                    AS cognitive_policy_decision,
@@ -1419,7 +1426,8 @@ class GuardOverviewService:
                     rows = await self._rows(
                         session,
                         f"""
-                        SELECT {assessment_columns}, significant_exposure
+                        SELECT {assessment_columns}, significant_exposure,
+                               {identity_mode_column}
                           FROM guard_exposure_assessments
                          WHERE id::text = ANY(:ids)
                          ORDER BY created_at
@@ -1430,7 +1438,8 @@ class GuardOverviewService:
                     rows = await self._rows(
                         session,
                         f"""
-                        SELECT {assessment_columns}, parent_should_know
+                        SELECT {assessment_columns}, parent_should_know,
+                               {identity_mode_column}
                           FROM guard_newsletter_assessments
                          WHERE id::text = ANY(:ids)
                          ORDER BY created_at

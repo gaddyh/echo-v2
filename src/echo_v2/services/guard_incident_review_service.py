@@ -20,7 +20,14 @@ Snapshot semantics (faithful reproduction of the reviewed analyzer input):
   stay distinct — identity is NEVER inferred from display names), the
   display name as provided, the message direction (outbound = the
   monitored child, the authoritative device-side identity) and the
-  authoritative ``monitored_child`` block from the incident.
+  authoritative ``monitored_child`` block from the incident. Identity
+  contracts follow the reviewed assessment's OWN recorded identity mode
+  (analysis-time diagnostics; historical rows reconstruct as legacy —
+  never the currently-deployed global configuration): third-party
+  senders in a ``stable_pseudonymized`` assessment must satisfy the P
+  identifier contract, while the monitored child's own (outbound)
+  messages are preserved verbatim in both modes and never validated
+  against the third-party P contract.
 
 Every submission appends an immutable ``guard_incident_reviews`` event
 (latest per (incident, assessment) = the current review; the full history
@@ -53,15 +60,31 @@ from echo_v2.evals.feedback_candidates import (
     validate_explicit_ground_truth,
 )
 from echo_v2.services.guard_conversation import (
+    GUARD_IDENTITY_MODES,
     IDENTITY_MODE_LEGACY,
     IDENTITY_MODE_STABLE_PSEUDONYMIZED,
     PARTICIPANT_ID_PATTERN,
-    validate_identity_mode,
 )
 
 __all__ = ["GuardIncidentReviewService"]
 
 _logger = logging.getLogger("echo_v2.services.guard_incident_review_service")
+
+
+def _assessment_identity_mode(assessment: dict[str, Any]) -> str:
+    """The reviewed assessment's recorded identity mode; legacy fallback.
+
+    The mode is read from the assessment's own diagnostics (recorded at
+    analysis time by every arm); historical rows without it and
+    unknown values fail safe to ``legacy`` — the same convention as
+    the feedback-review resolver and the regression-candidate
+    derivation. A historical review therefore reconstructs under the
+    mode the analyzer actually ran in, never the currently-deployed
+    global configuration.
+    """
+    mode = str(assessment.get("identity_mode") or "").strip()
+    return mode if mode in GUARD_IDENTITY_MODES else IDENTITY_MODE_LEGACY
+
 
 _VERDICTS = ("correct_alert", "false_positive", "correct_alert_needs_improvement")
 _VERDICT_DECISION = {
@@ -110,12 +133,10 @@ class GuardIncidentReviewService:
         session_factory: async_sessionmaker[AsyncSession],
         overview: Any,
         candidates: Any,
-        identity_mode: str = IDENTITY_MODE_LEGACY,
     ) -> None:
         self._session_factory = session_factory
         self._overview = overview
         self._candidates = candidates
-        self._identity_mode = validate_identity_mode(identity_mode)
 
     @property
     def session_factory(self) -> async_sessionmaker[AsyncSession]:
@@ -128,7 +149,10 @@ class GuardIncidentReviewService:
         The persisted ``sender_name`` is the authoritative pseudonym and
         must satisfy the P identifier contract; a missing or invalid
         identity refuses the review (the existing unfaithful-snapshot
-        refusal mechanism) with no raw value in the error.
+        refusal mechanism) with no raw value in the error. Third-party
+        (inbound) messages only — the monitored child's own messages
+        are identified by direction and never validated against the
+        third-party P contract.
         """
         identity = str(row.get("sender_name") or "").strip()
         if not PARTICIPANT_ID_PATTERN.fullmatch(identity):
@@ -139,6 +163,24 @@ class GuardIncidentReviewService:
                 "and the review is refused"
             )
         return identity
+
+    def _snapshot_sender(self, row: dict[str, Any], identity_mode: str) -> str:
+        """The snapshot sender for one message row under ``identity_mode``.
+
+        Outbound rows are the monitored child's own messages — the
+        authoritative device-side identity — and are preserved verbatim
+        in BOTH modes (never validated against the third-party P
+        contract, never pseudonymized here: the monitored child keeps
+        its identity). Inbound (third-party) rows pass through
+        verbatim in legacy mode; in ``stable_pseudonymized`` mode the
+        persisted ``sender_name`` is the authoritative upstream
+        pseudonym and must satisfy the P identifier contract.
+        """
+        if str(row.get("direction")) == "outbound":
+            return str(row.get("sender_name") or row.get("sender_id") or "unknown")
+        if identity_mode == IDENTITY_MODE_STABLE_PSEUDONYMIZED:
+            return self._stable_sender(row)
+        return str(row.get("sender_name") or row.get("sender_id") or "unknown")
 
     async def record_review(
         self,
@@ -270,6 +312,13 @@ class GuardIncidentReviewService:
                     "reviewed assessment's analyzer input"
                 )
 
+        # The reviewed assessment's OWN recorded identity mode (from
+        # its analysis-time diagnostics) drives snapshot
+        # reconstruction — never the currently-deployed global
+        # configuration, so a historical review reconstructs exactly
+        # the identity contract its analyzer ran under.
+        identity_mode = _assessment_identity_mode(matched)
+
         async def _build(active: AsyncSession) -> dict[str, Any]:
             messages = await self._fetch_input_messages(
                 active,
@@ -310,24 +359,23 @@ class GuardIncidentReviewService:
                 "messages": [
                     {
                         "id": str(row["id"]),
-                        # The display name is upstream data, preserved
-                        # verbatim; identity decisions never read it. In
-                        # stable_pseudonymized mode the display name IS
-                        # the upstream pseudonym and must satisfy the P
-                        # identifier contract — a missing or invalid
-                        # identity refuses the review (no raw phone
-                        # number, JID or LID can flow into the snapshot
-                        # or its derived candidates, and no raw value
-                        # appears in the error).
-                        "sender": (
-                            self._stable_sender(row)
-                            if self._identity_mode == IDENTITY_MODE_STABLE_PSEUDONYMIZED
-                            else str(
-                                row.get("sender_name")
-                                or row.get("sender_id")
-                                or "unknown"
-                            )
-                        ),
+                        # Outbound = the monitored child's own message
+                        # (the authoritative device-side identity):
+                        # preserved verbatim in both modes, never
+                        # validated against the third-party P contract
+                        # — the monitored child keeps its identity and
+                        # is never rejected by third-party identity
+                        # validation. Inbound rows in
+                        # stable_pseudonymized mode carry the
+                        # upstream pseudonym as ``sender_name`` and
+                        # must satisfy the P identifier contract — a
+                        # missing or invalid identity refuses the
+                        # review (no raw phone number, JID or LID can
+                        # flow into the snapshot or its derived
+                        # candidates, and no raw value appears in the
+                        # error). Legacy mode preserves the display
+                        # name / sender id verbatim as before.
+                        "sender": self._snapshot_sender(row, identity_mode),
                         "sender_id": (
                             str(row["sender_id"]) if row.get("sender_id") else None
                         ),

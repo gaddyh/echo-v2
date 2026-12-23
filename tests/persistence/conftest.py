@@ -193,6 +193,7 @@ async def clean_db(engine) -> AsyncIterator[None]:
             "guard_parent_feedback, "
             "guard_parent_feedback_review_jobs, "
             "guard_daily_stats, "
+            "guard_participant_identities, "
             "alerted_incidents, "
             "messages, "
             "chats, "
