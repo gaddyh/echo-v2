@@ -98,6 +98,7 @@ async def enqueue_guard_judge_job(
             child_user_id=child_user_id,
             guard_type=payload.guard_type,
             assessment_id=assessment_id,
+            situation_key=payload.situation_key or "",
             serialized_input=payload.serialized_input,
             analyzer_output=_json_safe(payload.analyzer_output),
             analyzer_model=payload.analyzer_model,
@@ -474,6 +475,7 @@ class InMemoryGuardJudgeEvaluationRepository:
             payload.guard_type,
             assessment_id,
             payload.judge_prompt_version,
+            payload.situation_key or "",
         )
         if any(
             (
@@ -481,6 +483,7 @@ class InMemoryGuardJudgeEvaluationRepository:
                 job.guard_type,
                 job.assessment_id,
                 job.judge_prompt_version,
+                job.situation_key or "",
             )
             == key
             for job in self.jobs
@@ -492,6 +495,7 @@ class InMemoryGuardJudgeEvaluationRepository:
                 child_user_id=child_user_id,
                 guard_type=payload.guard_type,
                 assessment_id=assessment_id,
+                situation_key=payload.situation_key,
                 serialized_input=payload.serialized_input,
                 analyzer_output=payload.analyzer_output,
                 analyzer_model=payload.analyzer_model,
@@ -751,6 +755,9 @@ def _to_job(row: GuardJudgeEvaluationRow) -> GuardJudgeOutboxJob:
         child_user_id=str(row.child_user_id),
         guard_type=row.guard_type,
         assessment_id=str(row.assessment_id),
+        # '' (the legacy assessment-level sentinel) reads as no situation
+        # in the domain; Cognitive Judge rows carry the real key.
+        situation_key=row.situation_key or None,
         serialized_input=row.serialized_input,
         analyzer_output=row.analyzer_output,
         analyzer_model=row.analyzer_model,

@@ -256,7 +256,8 @@ class GuardReviewSamplingService:
         processed: set[UUID] | None = None,
     ) -> list[dict[str, Any]]:
         anti_join = """
-                    WHERE NOT EXISTS (
+                    WHERE l.guard_type <> 'cognitive'
+                      AND NOT EXISTS (
                         SELECT 1 FROM guard_review_samples AS s
                         WHERE s.evaluation_id = l.id
                           AND (s.inclusion_probability IS NOT NULL

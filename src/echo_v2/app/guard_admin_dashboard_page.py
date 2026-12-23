@@ -29,6 +29,7 @@ already-loaded data — no additional polling or API calls are introduced.
 from echo_v2.app.guard_agreement_components import (
     GUARD_AGREEMENT_CSS,
     GUARD_AGREEMENT_JS,
+    GUARD_COGNITIVE_AGREEMENT_JS,
     GUARD_REVIEW_PANEL_JS,
 )
 
@@ -264,6 +265,7 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 </main><script>
 """
     + GUARD_AGREEMENT_JS
+    + GUARD_COGNITIVE_AGREEMENT_JS
     + GUARD_REVIEW_PANEL_JS
     + r"""
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&','<':'<','>':'>','"':'"',"'":'&#39;'}[c]));

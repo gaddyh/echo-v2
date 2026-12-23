@@ -41,6 +41,7 @@ sort) with Unclassified pinned right above the Total row.
 from echo_v2.app.guard_agreement_components import (
     GUARD_AGREEMENT_CSS,
     GUARD_AGREEMENT_JS,
+    GUARD_COGNITIVE_AGREEMENT_JS,
     GUARD_REVIEW_PANEL_JS,
 )
 
@@ -174,10 +175,11 @@ tr.clickable:hover td{background:#f3f8ff}
 <section class="panel" id="uncertainty">
 <div class="section-head"><h2>Where might we be wrong?</h2><span class="tiny" id="uncertainty-period"></span></div>
 <p class="caption">Analyzer–judge agreement, not human ground-truth accuracy.</p>
-<div class="toolbar"><label for="judge-guard-filter">Guard</label><select id="judge-guard-filter"><option value="">All guards</option><option value="security">Security</option><option value="exposure">Exposure</option><option value="newsletter">Newsletter</option></select>
+<div class="toolbar" id="judge-binary-toolbar"><label for="judge-guard-filter">Guard</label><select id="judge-guard-filter"><option value="">All guards</option><option value="security">Security</option><option value="exposure">Exposure</option><option value="newsletter">Newsletter</option></select>
 <label for="judge-verdict-filter">Verdict</label><select id="judge-verdict-filter"><option value="">Incorrect and uncertain</option><option value="incorrect">Incorrect</option><option value="uncertain">Uncertain</option></select>
 <label for="judge-category-filter">Failure category</label><select id="judge-category-filter"><option value="">All categories</option></select></div>
 <div id="judge-agreement"></div>
+<div id="cognitive-judge-agreement"></div>
 </section>
 <section id="judge-evaluation-browser" class="panel" hidden><div class="section-head"><h3 id="judge-evaluation-title">Filtered evaluations</h3><button type="button" class="btn" id="judge-evaluation-close">Close</button></div><div id="judge-evaluation-list"></div><button type="button" class="btn" id="judge-evaluation-more" hidden>Load more</button></section>
 <section id="judge-investigation" class="panel" hidden><div id="judge-investigation-body"></div></section>
@@ -221,6 +223,7 @@ tr.clickable:hover td{background:#f3f8ff}
 </main><script>
 """
     + GUARD_AGREEMENT_JS
+    + GUARD_COGNITIVE_AGREEMENT_JS
     + GUARD_REVIEW_PANEL_JS
     + r"""
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&','<':'<','>':'>','"':'"',"'":'&#39;'}[c]));
@@ -623,15 +626,36 @@ async function loadOverview(seq){
   renderHero(d,state.opsSnapshot||{sections:{}});
   $('sub').textContent=`Product snapshot · ${labelForPeriod(d.period)}`;
 }
+// The active judge surface follows the process analysis mode (constant
+// per deployment): the situation-level Cognitive Judge matrix in
+// cognitive modes, the binary matrices otherwise. Keyed on
+// (mode, period, load cycle) so every load refreshes exactly once even
+// though both the overview and ops snapshots re-render this section.
+let overviewJudgeKey=null;
 function renderOverviewDiscovery(d){
   const cognitiveMode=d.analysis_mode==='cognitive'||d.analysis_mode==='cognitive_shadow';
-  // Cognitive modes: the legacy analyzer–judge machinery (agreement matrices,
-  // PPI quality estimates) is not part of the Overview's information
-  // architecture — cognitive batches are never enrolled for the legacy
-  // judges. The page stays focused on outcomes, parent feedback, monitoring
-  // health and economics. Legacy/universal modes keep the full sections
-  // (historical data preserved).
-  $('uncertainty').hidden=cognitiveMode;
+  // Cognitive modes: the situation-level Cognitive Judge agreement
+  // matrix replaces the legacy binary matrices (cognitive batches are
+  // never enrolled for the Security/Exposure judges) and the binary PPI
+  // quality estimates (cognitive populations have no judge-based
+  // coverage). Everything else stays focused on outcomes, parent
+  // feedback, monitoring health and economics. Legacy/universal modes
+  // keep the full sections (historical data preserved).
+  $('uncertainty').hidden=false;
+  $('judge-binary-toolbar').hidden=cognitiveMode;
+  $('judge-agreement').hidden=cognitiveMode;
+  $('cognitive-judge-agreement').hidden=!cognitiveMode;
+  const key=(cognitiveMode?'cognitive':'binary')+':'+$('judge-period').value+':'+overviewSeq;
+  if(overviewJudgeKey!==key){
+    overviewJudgeKey=key;
+    if(cognitiveMode){
+      setAgreementGuards([]);
+      loadCognitiveJudgeAgreement();
+    }else{
+      setAgreementGuards(['security','exposure','newsletter']);
+      loadJudgeAgreement();
+    }
+  }
   $('quality').hidden=cognitiveMode;
   renderCognitiveTaxonomy(cognitiveMode?(d.sections?.cognitive||{available:false}):{available:false},cognitiveMode);
   renderCategories(d.sections?.categories||{available:false},cognitiveMode);
@@ -893,7 +917,7 @@ async function loadTechnicalFailures(filters,append=false){
 async function loadAll(){
   const seq=++overviewSeq,stats=++statsSeq;
   renderPeriodBadges();
-  await Promise.all([loadOverview(seq),loadOpsSnapshot(seq),loadJudgeAgreement(),loadQualityEstimates(stats),loadRegressionCandidates()]);
+  await Promise.all([loadOverview(seq),loadOpsSnapshot(seq),loadQualityEstimates(stats),loadRegressionCandidates()]);
   if(seq!==overviewSeq)return;
   renderHero(state.overviewSnapshot||{sections:{}},state.opsSnapshot||{sections:{}});
   $('clock').textContent='generated '+new Date(state.overviewSnapshot?.generated_at||Date.now()).toLocaleTimeString();
@@ -902,6 +926,7 @@ document.addEventListener('click',e=>{
   const decision=e.target.closest('[data-candidate-decision]');
   if(decision){decideRegressionCandidate(decision.dataset.evaluationId,decision.dataset.candidateDecision);return}
   if(handleAgreementClick(e))return;
+  if(handleCognitiveAgreementClick(e))return;
   if(handleGuardReviewClick(e))return;
   const reviewNext=e.target.closest('#review-next');
   if(reviewNext){reviewNextSample();return}

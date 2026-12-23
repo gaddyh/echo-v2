@@ -66,11 +66,13 @@ class GuardSimpleAssessmentCommitRepository(Protocol):
         exposure_assessment: ExposureAssessment | None = None,
         exposure_judge_job: GuardJudgeJobPayload | None = None,
         parent_should_know: bool | None = None,
+        cognitive_judge_jobs: list[GuardJudgeJobPayload] | None = None,
     ) -> BatchCommitOutcome:
         """Atomically persist one analysis-batch outcome.
 
         Committed batches persist both required assessments, their judge
-        outbox jobs and the processing checkpoint (mark + reschedule/drain)
+        outbox jobs (including the per-situation Cognitive Judge jobs when
+        supplied) and the processing checkpoint (mark + reschedule/drain)
         in a single transaction — a failure anywhere rolls back everything,
         so a retry starts clean and cannot duplicate assessments or judge
         jobs. Retryable (media-deferral) batches insert neither a new row
@@ -360,6 +362,7 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
         exposure_assessment: ExposureAssessment | None = None,
         exposure_judge_job: GuardJudgeJobPayload | None = None,
         parent_should_know: bool | None = None,
+        cognitive_judge_jobs: list[GuardJudgeJobPayload] | None = None,
     ) -> BatchCommitOutcome:
         state: GuardChatState | None = await self._state.get(child_user_id, chat_id)
         if state is None:
@@ -437,6 +440,13 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
                     assessment_id=assessment_id,
                     payload=judge_job,
                 )
+            for cognitive_job in cognitive_judge_jobs or []:
+                if self._judge_evaluations is not None:
+                    await self._judge_evaluations.enqueue(
+                        child_user_id=child_user_id,
+                        assessment_id=assessment_id,
+                        payload=cognitive_job,
+                    )
             if (
                 exposure_judge_job is not None
                 and exposure_id is not None

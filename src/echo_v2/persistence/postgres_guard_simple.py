@@ -269,19 +269,21 @@ class PostgresGuardSimpleAssessmentRepository:
         exposure_assessment: ExposureAssessment | None = None,
         exposure_judge_job: GuardJudgeJobPayload | None = None,
         parent_should_know: bool | None = None,
+        cognitive_judge_jobs: list[GuardJudgeJobPayload] | None = None,
     ) -> BatchCommitOutcome:
         """Atomically persist one analysis-batch outcome in one transaction.
 
         Committed batches insert the Security assessment (and its judge
         job), the Exposure assessment (and its judge job) when required,
-        and advance the processing checkpoint (mark the selected pendings
-        with the rowcount validation, reschedule or drain). A failure
-        anywhere rolls back everything, so the retry starts clean and can
-        never duplicate assessments or judge jobs. Retryable
-        (media-deferral) batches insert neither a new row nor a new judge
-        job when an assessment with the same window ids and content hash
-        already exists; a materially changed assessment gets a new
-        immutable row and a fresh judgment.
+        the per-situation Cognitive Judge jobs when supplied, and advance
+        the processing checkpoint (mark the selected pendings with the
+        rowcount validation, reschedule or drain). A failure anywhere
+        rolls back everything, so the retry starts clean and can never
+        duplicate assessments or judge jobs. Retryable (media-deferral)
+        batches insert neither a new row nor a new judge job when an
+        assessment with the same window ids and content hash already
+        exists; a materially changed assessment gets a new immutable row
+        and a fresh judgment.
 
         Serialized by the per-(child, chat) advisory lock the worker holds
         across analysis and persistence.
@@ -367,6 +369,13 @@ class PostgresGuardSimpleAssessmentRepository:
                                 assessment_id=security_id,
                                 judge_job=judge_job,
                             )
+                        for cognitive_job in cognitive_judge_jobs or []:
+                            await self._enqueue_judge_job(
+                                session,
+                                child_user_id=child_user_id,
+                                assessment_id=security_id,
+                                judge_job=cognitive_job,
+                            )
                     exposure_id: str | None = None
                     if exposure_assessment is not None:
                         exposure_id = await self._insert_or_existing_exposure(
@@ -410,6 +419,13 @@ class PostgresGuardSimpleAssessmentRepository:
                         child_user_id=child_user_id,
                         assessment_id=security_id,
                         judge_job=judge_job,
+                    )
+                for cognitive_job in cognitive_judge_jobs or []:
+                    await self._enqueue_judge_job(
+                        session,
+                        child_user_id=child_user_id,
+                        assessment_id=security_id,
+                        judge_job=cognitive_job,
                     )
                 if exposure_assessment is not None:
                     exposure_id = await insert_exposure_in_session(

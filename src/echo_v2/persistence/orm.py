@@ -1342,6 +1342,13 @@ class GuardJudgeEvaluationRow(Base):
     )
     guard_type: Mapped[str] = mapped_column(Text, nullable=False)
     assessment_id: Mapped[str] = mapped_column(Uuid, nullable=False)
+    # Situation discriminator for per-situation judge jobs (Cognitive
+    # Judge): '' for assessment-level jobs (Security/Exposure/
+    # Newsletter). NOT NULL with '' server default so the 5-column
+    # unique constraint below is a plain constraint (the deployed
+    # worker's ON CONFLICT ON CONSTRAINT arbiter stays valid across a
+    # rolling deploy) and legacy dedup semantics are unchanged.
+    situation_key: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
     serialized_input: Mapped[str] = mapped_column(Text, nullable=False)
     analyzer_output: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     analyzer_model: Mapped[str] = mapped_column(Text, nullable=False)
@@ -1394,18 +1401,24 @@ class GuardJudgeEvaluationRow(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "guard_type IN ('security', 'exposure', 'newsletter')",
+            "guard_type IN ('security', 'exposure', 'newsletter', 'cognitive')",
             name="guard_judge_evaluations_guard_type_check",
         ),
         CheckConstraint(
             "status IN ('pending', 'running', 'queue_pending', 'completed', 'failed', 'skipped')",
             name="guard_judge_evaluations_status_check",
         ),
+        # 5-column dedup: assessment-level for the legacy guards
+        # (situation_key '' for every legacy row), per-situation for
+        # Cognitive Judge jobs. A same-named plain unique constraint —
+        # not an expression index — so the deployed worker's
+        # ON CONFLICT ON CONSTRAINT arbiter survives a rolling deploy.
         UniqueConstraint(
             "child_user_id",
             "guard_type",
             "assessment_id",
             "judge_prompt_version",
+            "situation_key",
             name="guard_judge_evaluations_assessment_key",
         ),
         Index("ix_guard_judge_evaluations_due", "status", "next_attempt_at"),

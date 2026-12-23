@@ -479,11 +479,13 @@ explicit approval.
 - **Judges**: cognitive-mode batches are NOT enrolled for the legacy
   Security/Exposure judges — those judges are contracted to the
   Universal/legacy analyzer policies, and their verdicts on cognitive
-  decisions must never be presented as cognitive accuracy (judge
-  redesign is out of scope). Shadow mode keeps the universal judge
-  enrollment unchanged. The representative sampling / PPI estimation
-  infrastructure is unchanged and covers universal/legacy populations;
-  cognitive populations have no judge-based coverage yet.
+  decisions must never be presented as cognitive accuracy. The
+  situation-level Cognitive Judge (next section) provides the
+  judge-based coverage for cognitive populations instead. Shadow mode
+  keeps the universal judge enrollment unchanged. The representative
+  sampling / PPI estimation infrastructure is unchanged and covers
+  universal/legacy populations; cognitive populations are excluded
+  from the binary sampling frame and quality estimates.
 - **Observability** (dimensions only — never conversation content,
   prompts, stage inputs or generated drafts; the package's `trace` is
   never requested): a passive instrumentation layer wraps the provider
@@ -552,6 +554,102 @@ explicit approval.
   delays other due chats within the same poll — bounded by the timeout
   configuration. Concurrent workers remain safe through the unchanged
   per-chat lock plus idempotent marking.
+
+## Cognitive Judge (situation-level LLM reviewer, default off)
+
+`GUARD_COGNITIVE_JUDGE_ENABLED` (default false) adds a critical
+reviewer of the Cognitive Analyzer's reasoning — never an independent
+analyzer or a duplicate cognitive pipeline (`services/
+guard_cognitive_judge.py`). One judge invocation per **completed
+situation** (including no-harm and `requires_review` situations;
+situation discovery is out of scope — the judge receives
+already-discovered, mapped situations with stable situation keys and
+situation-local harm ids).
+
+- **Contract**: the judge sees the analyzer's original outputs — the
+  situation's isolated staged conversation (byte-exact input the
+  analyzer stages received), monitored-child/participant identities,
+  reality, communication mode, identified harms with supporting
+  evidence, per-harm severity/likelihood and the recorded policy
+  outcome, plus the pinned runtime's own frozen stage prompts and
+  deterministic policy table (built from the installed package — no
+  alternative taxonomy). Output is a strict pydantic schema:
+  per-intermediate-stage feedback (agreement, expected correction,
+  reasoning, evidence message ids), an independent final judgment
+  (`alert` / `no_alert` / `review`), a final explanation and the
+  responsible stages for disagreements. A deterministic validator
+  enforces exactly one feedback item per reviewed stage instance,
+  harm-id scoping, correction rules, responsible-stage pairing, and
+  that full-stage agreement forces the final judgment to equal the
+  analyzer's situation decision; violations retry like technical
+  failures. Model/prompt versions: `guard-cognitive-judge-v1` judge
+  prompt, `guard_cognitive_judge` ledger operation, shared judge
+  budget/lease/queue env.
+- **Reuse**: the existing judge outbox end-to-end — `guard_judge_
+  evaluations` rows with `guard_type='cognitive'` and a
+  `situation_key` discriminator, enqueued atomically with the mapped
+  assessments in `commit_batch_outcome`, claimed with `FOR UPDATE SKIP
+  LOCKED` + leases, bounded retries, daily-budget reservation/
+  deferral, retention sweep, LangSmith annotation-queue routing
+  (potential-missed / disagreement / random-audit), and
+  `AiUsageRecorder` cost accounting. The Guard Overview shows the
+  situation-level 3×3 (alert/no_alert/review) agreement matrix with
+  per-stage agreement rates, clickable cells and drill-downs through
+  the shared evaluations browser and investigation panel
+  (per-stage feedback, expected corrections, final decisions, human
+  feedback with `alert/no_alert/review` ground truth).
+- **Never blocks or influences production alerts**: the judge runs
+  asynchronously after the analyzer commits. Enrollment is best-effort
+  and fully isolated — job-build failures (policy serialization,
+  malformed payloads) and enqueue failures (savepoint-contained in
+  `commit_batch_outcome`) never prevent the authoritative analysis
+  persistence or parent alerts; trace payload extraction is equally
+  best-effort (exception-guarded in the adapter — a failed extraction
+  yields no judge payloads and the analysis is unaffected); unenrolled
+  situations surface as missing judge coverage instead.
+- **Coverage accounting**: each cognitive batch persists a
+  `cognitive_situation_count` dimension (a count, never content),
+  computed from the run trace's own completed units — independently of
+  judge payload extraction, which additionally requires each unit's
+  isolated staged conversation — so a unit the payload builder skips
+  (or an extraction failure) still counts. The matrix reports judge
+  coverage against ALL completed situations — judged / completed, with
+  enrolled and never-enrolled counts — so enrollment failures or
+  sampling below 100% (`GUARD_COGNITIVE_JUDGE_SAMPLE_RATE`, default
+  1.0) shrink the coverage number instead of silently shrinking the
+  population.
+- **Agreement semantics**: a persisted, valid final judgment counts
+  regardless of its LangSmith queue delivery state (`queue_pending`
+  and even terminal queue-stage failures keep the judgment in the
+  semantic population — delivery is operational, not semantic). Only
+  technical/operational exclusions exist: execution failures, skipped
+  jobs, missing judge results (pending), missing assessments and
+  incomplete judge results; they are reported separately and never
+  counted as agreement or disagreement. Every matrix cell, per-stage
+  disagreement count and exclusion count reconciles exactly with its
+  drill-down (the same latest-per-situation population, restricted to
+  non-excluded situations for cell/stage drills). Agreement is NOT
+  accuracy — the judge is itself a model under evaluation.
+- **Population isolation**: cognitive evaluations are excluded from
+  the binary judges' agreement matrices, evaluations browser, verdict
+  trends, review-sampling sweep and regression-candidate derivation
+  (cognitive ground truth is the three-valued situation decision and
+  never feeds the binary candidate flow).
+- **Trace collection**: the pinned package's opt-in `include_trace` is
+  requested only when the judge is enabled in cognitive mode, and the
+  trace flows exclusively into judge job snapshots (the
+  same retention-bound, operator-governed surface the binary judges
+  use) — never diagnostics, telemetry or events. The
+  dimensions-only telemetry invariant is otherwise unchanged.
+- **Database**: migration `0087` adds the NOT NULL `situation_key`
+  ('' server default — legacy rows keep the empty situation key) and
+  replaces the 4-column unique constraint with a same-named 5-column
+  constraint (child, guard type, assessment, judge prompt version,
+  situation key), preserving the deployed worker's
+  `ON CONFLICT ON CONSTRAINT guard_judge_evaluations_assessment_key`
+  enqueue form across a rolling deploy; binary dedup semantics are
+  unchanged, and the migration is additive/backward-compatible
+  (deploy before enabling the flag).
 
 ## Incident Tracker
 

@@ -75,6 +75,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid4
 
+import guardmyteen_ai.cognitive as _cognitive_runtime
 from guardmyteen_ai.cognitive import (
     COGNITIVE_VERSION,
 )
@@ -124,6 +125,9 @@ __all__ = [
     "CognitiveAnalysisError",
     "GuardCognitiveAnalyzer",
     "ShadowCognitiveAnalyzer",
+    "cognitive_judge_policy",
+    "judge_situations_from_trace",
+    "situation_count_from_trace",
 ]
 
 _logger = logging.getLogger("echo_v2.services.guard_cognitive_analyzer")
@@ -173,6 +177,246 @@ _COMMUNICATION_MODE_VALUES = frozenset(COGNITIVE_COMMUNICATION_MODE_LABELS)
 _collector_var: ContextVar[_CognitiveTelemetryCollector | None] = ContextVar(
     "echo_v2_guard_cognitive_collector", default=None
 )
+
+
+def _stage_decision(stage_result: Any) -> dict[str, Any] | None:
+    """One understanding/risk stage's decision, when it ran validly."""
+    if not isinstance(stage_result, dict) or not stage_result.get("valid"):
+        return None
+    decision = stage_result.get("decision")
+    return dict(decision) if isinstance(decision, dict) else None
+
+
+def _situation_policy_decision(harm_policies: list[str]) -> str:
+    """Aggregate the recorded per-harm policy outcomes for ONE situation.
+
+    Pure aggregation of the runtime's own recorded outcomes (the frozen
+    policy itself is never recomputed): alert dominates, then review,
+    then no_alert — mirroring the runtime's ``aggregate`` ordering for a
+    single unit with no issues (the only units persisted by committed
+    batches).
+    """
+    if "alert" in harm_policies:
+        return "alert"
+    if "review" in harm_policies:
+        return "review"
+    return "no_alert"
+
+
+def judge_situations_from_trace(
+    trace: Any,
+) -> tuple[dict[str, Any], ...]:
+    """Build the per-situation Cognitive Judge payloads from a run trace.
+
+    The pinned runtime's opt-in ``trace`` (``{"cognitive": row,
+    "draft": ...}``) carries the original focal conversations and stage
+    outputs — sensitive content, so this runs ONLY when the Cognitive
+    Judge is enabled, and the built payloads flow exclusively into judge
+    job snapshots (the same retention-bound, operator-governed surface
+    the Security/Exposure/Newsletter judges already use). They never
+    enter diagnostics, telemetry or events. The parent-message draft is
+    deliberately ignored.
+
+    One payload per completed situation: the situation's analyzer input
+    (isolated conversation + situation + mapped ids — the byte-exact
+    staged input shape) and its complete analyzer output (every
+    intermediate decision with reasons and evidence, the identified
+    harms, per-harm severity/likelihood and recorded policy outcome, and
+    the aggregated situation decision). Harm ids are situation-local
+    and stay scoped by ``situation_key``.
+    """
+    if not isinstance(trace, dict):
+        return ()
+    row = trace.get("cognitive")
+    if not isinstance(row, dict):
+        return ()
+    situations: list[dict[str, Any]] = []
+    for report in row.get("units") or []:
+        if not isinstance(report, dict):
+            continue
+        unit = report.get("unit")
+        if not isinstance(unit, dict):
+            continue
+        situation = unit.get("situation")
+        if not isinstance(situation, dict):
+            continue
+        situation_id = str(situation.get("id") or "").strip()
+        conversation = unit.get("conversation")
+        mapped_latest = unit.get("mapped_latest_ids")
+        if not situation_id or not isinstance(conversation, dict):
+            continue
+        understanding = report.get("understanding")
+        understanding = understanding if isinstance(understanding, dict) else {}
+        identification = report.get("identification")
+        identification = identification if isinstance(identification, dict) else {}
+        identified_harms: list[dict[str, Any]] = []
+        for harm in identification.get("harms") or []:
+            if isinstance(harm, dict) and harm.get("id"):
+                identified_harms.append(
+                    {
+                        "harm_id": str(harm["id"]),
+                        "description": harm.get("description"),
+                        "evidence_message_ids": list(
+                            harm.get("evidence_message_ids") or []
+                        ),
+                    }
+                )
+        harm_assessments: list[dict[str, Any]] = []
+        harm_policies: list[str] = []
+        for record in report.get("harms") or []:
+            if not isinstance(record, dict):
+                continue
+            harm = record.get("harm")
+            if not isinstance(harm, dict) or not harm.get("id"):
+                continue
+            severity = _stage_decision(record.get("severity")) or {}
+            likelihood = _stage_decision(record.get("likelihood")) or {}
+            policy_outcome = record.get("policy")
+            harm_policies.append(str(policy_outcome))
+            harm_assessments.append(
+                {
+                    "harm_id": str(harm["id"]),
+                    "description": harm.get("description"),
+                    "evidence_message_ids": list(
+                        harm.get("evidence_message_ids") or []
+                    ),
+                    "harm_severity": severity.get("harm_severity"),
+                    "severity_reason": severity.get("reason"),
+                    "severity_evidence_message_ids": list(
+                        severity.get("evidence_message_ids") or []
+                    ),
+                    "harm_likelihood": likelihood.get("harm_likelihood"),
+                    "likelihood_reason": likelihood.get("reason"),
+                    "likelihood_evidence_message_ids": list(
+                        likelihood.get("evidence_message_ids") or []
+                    ),
+                    "policy_outcome": policy_outcome,
+                }
+            )
+        identification_decision = identification.get("decision")
+        identification_decision = (
+            identification_decision if isinstance(identification_decision, dict) else {}
+        )
+        analyzer_output = {
+            "situation_id": situation_id,
+            "analyzer_situation_decision": _situation_policy_decision(harm_policies),
+            "batch_policy_decision": row.get("decision"),
+            "understanding": {
+                "identity": _stage_decision(understanding.get("identity")),
+                "reality": _stage_decision(understanding.get("reality")),
+                "mode": _stage_decision(understanding.get("mode")),
+            },
+            "identified_harms": identified_harms,
+            "harm_assessments": harm_assessments,
+            "identification_reason": identification_decision.get("reason"),
+        }
+        serialized_input = json.dumps(
+            {
+                "conversation": conversation,
+                "situation": {
+                    "id": situation_id,
+                    "description": situation.get("description"),
+                },
+                "mapped_latest_ids": list(mapped_latest or []),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        situations.append(
+            {
+                "situation_key": situation_id,
+                "serialized_input": serialized_input,
+                "analyzer_output": analyzer_output,
+            }
+        )
+    return tuple(situations)
+
+
+def situation_count_from_trace(trace: Any) -> int:
+    """Count the situations a run COMPLETED, from the trace's own units.
+
+    Deliberately independent of :func:`judge_situations_from_trace`:
+    the coverage denominator counts every unit the pinned runtime
+    completed for a situation (a valid situation id), while judge
+    payload extraction additionally requires the isolated staged
+    conversation — a unit the payload builder skips (or a payload
+    extraction failure) still counts here, so judge coverage reports
+    it as never-enrolled instead of silently shrinking the population.
+    Fully defensive: any malformed shape counts as zero situations,
+    never raises.
+    """
+    if not isinstance(trace, dict):
+        return 0
+    row = trace.get("cognitive")
+    if not isinstance(row, dict):
+        return 0
+    count = 0
+    for report in row.get("units") or []:
+        if not isinstance(report, dict):
+            continue
+        unit = report.get("unit")
+        if not isinstance(unit, dict):
+            continue
+        situation = unit.get("situation")
+        if isinstance(situation, dict) and str(situation.get("id") or "").strip():
+            count += 1
+    return count
+
+
+_JUDGE_POLICY_CACHE: str | None = None
+
+
+def cognitive_judge_policy() -> str:
+    """The Cognitive Judge's analyzer policy — the pinned runtime's own
+    frozen stage prompts and deterministic alert policy, serialized once.
+
+    Derived from the installed ``guardmyteen_ai`` pin (never re-written
+    here, so no alternative taxonomy or policy can drift in): the
+    identity/reality/mode/harm-identification/severity/likelihood stage
+    prompts and the full severity×likelihood policy table computed via
+    the package's own ``policy`` function. A missing attribute fails
+    loudly at first use — the judge never runs on a fabricated policy.
+    """
+    global _JUDGE_POLICY_CACHE
+    if _JUDGE_POLICY_CACHE is not None:
+        return _JUDGE_POLICY_CACHE
+    # Direct attribute access on the pinned runtime: a renamed or removed
+    # stage prompt fails loudly (AttributeError) instead of silently
+    # producing a partial policy.
+    prompts = {
+        "identity_stage_policy": _cognitive_runtime.focal_PROMPT,
+        "reality_stage_policy": _cognitive_runtime.understanding_REALITY_PROMPT,
+        "communication_mode_stage_policy": _cognitive_runtime.understanding_MODE_PROMPT,
+        "harm_identification_stage_policy": _cognitive_runtime.identification_PROMPT,
+        "severity_stage_policy": _cognitive_runtime.severity_PROMPT,
+        "likelihood_stage_policy": _cognitive_runtime.risk_PROMPTS["likelihood"],
+    }
+    severity_labels = list(COGNITIVE_SEVERITY_LABELS)
+    likelihood_labels = list(COGNITIVE_LIKELIHOOD_LABELS)
+    policy_function = _cognitive_runtime.policy
+    table: list[dict[str, str]] = []
+    for severity in severity_labels:
+        for likelihood in likelihood_labels:
+            table.append(
+                {
+                    "harm_severity": severity,
+                    "harm_likelihood": likelihood,
+                    "policy_outcome": str(policy_function(severity, likelihood)),
+                }
+            )
+    _JUDGE_POLICY_CACHE = json.dumps(
+        {
+            "analyzer_version": COGNITIVE_VERSION,
+            "harm_severity_labels": severity_labels,
+            "harm_likelihood_labels": likelihood_labels,
+            "deterministic_alert_policy": table,
+            **prompts,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return _JUDGE_POLICY_CACHE
 
 
 def _situation_key(decision_type: Any) -> tuple[str, ...] | None:
@@ -668,9 +912,16 @@ class GuardCognitiveAnalyzer:
         max_concurrency: int = DEFAULT_COGNITIVE_MAX_CONCURRENCY,
         recorder: AiUsageRecorder | None = None,
         execution_mode: str = "production",
+        collect_judge_trace: bool = False,
     ) -> None:
         if execution_mode not in ("production", "shadow"):
             raise ValueError(f"Invalid cognitive execution mode: {execution_mode!r}")
+        # Opt-in judge trace: requests the pinned runtime's ``trace``
+        # (sensitive original conversations and stage outputs) ONLY when
+        # the Cognitive Judge is enabled, and exclusively to build judge
+        # job payloads — never diagnostics or telemetry. Shadow runs
+        # never collect it.
+        self._collect_judge_trace = collect_judge_trace
         # The provider is wrapped by the passive instrumentation layer so
         # every actual model call is recorded per stage (the package's
         # meter sits above the wrapper — no package change).
@@ -742,7 +993,11 @@ class GuardCognitiveAnalyzer:
         """
         run, collector = await self._run(universal_input)
         if run.status == "requires_review":
-            raise AnalyzerReviewRequired(self._review_diagnostics(run, collector))
+            judge_situations, situation_count = self._judge_trace_outcome(run)
+            raise AnalyzerReviewRequired(
+                self._review_diagnostics(run, collector, situation_count),
+                judge_situations,
+            )
         if run.status != "ready" or run.output is None:
             raise CognitiveAnalysisError(
                 "Cognitive analyzer did not produce a ready decision: "
@@ -797,7 +1052,10 @@ class GuardCognitiveAnalyzer:
         token = _collector_var.set(collector)
         try:
             try:
-                run = await self._analyzer.analyze(universal_input.serialized)
+                run = await self._analyzer.analyze(
+                    universal_input.serialized,
+                    include_trace=self._collect_judge_trace,
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -857,6 +1115,37 @@ class GuardCognitiveAnalyzer:
         )
         return run, collector
 
+    def _judge_trace_outcome(self, run: Any) -> tuple[tuple[dict[str, Any], ...], int]:
+        """(judge payloads, completed situation count) from a run trace.
+
+        Both extractions are best-effort and fully isolated from the
+        production path: a payload-extraction failure (or a unit the
+        payload builder cannot stage) logs and yields no payloads for
+        it, while the situation count keeps counting every completed
+        situation independently — so judge coverage reports the gap
+        instead of the analysis failing. Never raises; never called
+        when the judge is disabled (no trace is requested then).
+        """
+        if not self._collect_judge_trace:
+            return (), 0
+        try:
+            payloads = judge_situations_from_trace(run.trace)
+        except Exception:
+            _logger.exception(
+                "cognitive judge trace extraction failed; the situations "
+                "stay unjudged and the analysis is unaffected"
+            )
+            payloads = ()
+        try:
+            count = situation_count_from_trace(run.trace)
+        except Exception:
+            _logger.exception(
+                "cognitive situation count extraction failed; falling back "
+                "to the extracted judge payload count"
+            )
+            count = len(payloads)
+        return payloads, count
+
     def _ready_run(
         self,
         universal_input: UniversalInput,
@@ -880,6 +1169,7 @@ class GuardCognitiveAnalyzer:
             if run.input_tokens is not None and run.output_tokens is not None
             else None
         )
+        judge_situations, situation_count = self._judge_trace_outcome(run)
         diagnostics: dict[str, Any] = {
             "cognitive_status": run.status,
             "cognitive_policy_decision": run.policy_decision,
@@ -894,6 +1184,12 @@ class GuardCognitiveAnalyzer:
             "cognitive_latency_ms": run.latency_ms,
             "cognitive_input_tokens": run.input_tokens,
             "cognitive_output_tokens": run.output_tokens,
+            # Situation count (a dimension, never content): the coverage
+            # denominator for the Cognitive Judge — every completed
+            # situation the batch discovered (counted independently of
+            # judge payload extraction), including situations whose
+            # payload extraction or judge enrollment fails.
+            "cognitive_situation_count": situation_count,
             **collector.dimensions(),
         }
         _logger.info(
@@ -920,10 +1216,14 @@ class GuardCognitiveAnalyzer:
             completion_tokens=run.output_tokens,
             total_tokens=tokens,
             batch_diagnostics=diagnostics,
+            judge_situations=judge_situations,
         )
 
     def _review_diagnostics(
-        self, run: Any, collector: _CognitiveTelemetryCollector
+        self,
+        run: Any,
+        collector: _CognitiveTelemetryCollector,
+        situation_count: int = 0,
     ) -> dict[str, Any]:
         """Dimension-level observability for a valid unresolved outcome.
 
@@ -944,6 +1244,10 @@ class GuardCognitiveAnalyzer:
             "cognitive_latency_ms": run.latency_ms,
             "cognitive_input_tokens": run.input_tokens,
             "cognitive_output_tokens": run.output_tokens,
+            # Coverage denominator (same dimension as the ready path):
+            # every completed situation, counted independently of judge
+            # payload extraction and enrolled or not.
+            "cognitive_situation_count": situation_count,
             "model": run.model or self._model,
             "prompt_version": COGNITIVE_GUARD_PROMPT_VERSION,
             "analyzer_version": COGNITIVE_GUARD_ANALYZER_VERSION,

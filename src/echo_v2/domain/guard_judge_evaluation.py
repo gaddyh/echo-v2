@@ -27,6 +27,9 @@ class GuardJudgeJobPayload:
     judge_prompt_version: str
     judge_model: str
     judge_provider: str
+    # Situation discriminator for per-situation judge jobs (Cognitive
+    # Judge); None for assessment-level jobs.
+    situation_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,7 @@ class GuardJudgeOutboxJob:
     child_user_id: str
     guard_type: str
     assessment_id: str
+    situation_key: str | None
     serialized_input: str
     analyzer_output: dict[str, Any]
     analyzer_model: str

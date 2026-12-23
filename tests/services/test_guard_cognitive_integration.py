@@ -13,11 +13,15 @@ reconstruction, and shadow mode (no additional notifications).
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
+from guardmyteen_ai.providers.openai import Completion, ProviderError
 
 from echo_v2.domain.chat import Message
 from echo_v2.domain.scheduling import ScheduledAction, ScheduledActionStatus
@@ -58,6 +62,82 @@ from tests.services.test_guard_cognitive_analyzer import (
     VALID_DRAFT,
     FakeProvider,
 )
+
+
+class TwoSituationProvider(FakeProvider):
+    """A FakeProvider variant discovering TWO situations per batch.
+
+    Latest messages map alternately to S1/S2 (each situation keeps at
+    least one mapped latest message); every other stage behaves exactly
+    like the base provider, so each situation gets its own situation-local
+    harm H1.
+    """
+
+    async def complete_structured(self, **kwargs: Any) -> Any:
+        schema_name = kwargs["schema_name"]
+        if schema_name == "situation_discovery":
+            self.calls.append((schema_name, json.loads(kwargs["data"])))
+            if self.fail == schema_name:
+                raise ProviderError("Mock failure")
+            return Completion(
+                kwargs["decision_type"].model_validate(
+                    {
+                        "situations": [
+                            {"id": "S1", "description": "First situation"},
+                            {"id": "S2", "description": "Second situation"},
+                        ]
+                    }
+                ),
+                "mock",
+                2,
+                3,
+            )
+        if schema_name == "message_mapping":
+            self.calls.append((schema_name, json.loads(kwargs["data"])))
+            parsed = json.loads(kwargs["data"])
+            latest = [
+                message["id"] for message in parsed["conversation"]["latest_messages"]
+            ]
+            mappings = [
+                {
+                    "message_id": message_id,
+                    "situation_ids": ["S1"] if index % 2 == 0 else ["S2"],
+                }
+                for index, message_id in enumerate(latest)
+            ]
+            return Completion(
+                kwargs["decision_type"].model_validate({"mappings": mappings}),
+                "mock",
+                2,
+                3,
+            )
+        return await super().complete_structured(**kwargs)
+
+
+class FakeCognitiveJudge:
+    """The worker-facing CognitiveJudge seam (no model calls)."""
+
+    model = "cognitive-judge-model"
+    provider = "openai"
+    prompt_version = "guard-cognitive-judge-v1"
+    max_retries = 0
+
+    def __init__(
+        self, results: list[Any] | None = None, error: Exception | None = None
+    ) -> None:
+        self.results = list(results or [])
+        self.error = error
+        self.calls: list[dict[str, Any]] = []
+
+    def estimate_max_call_cost(self, **kwargs: Any) -> float:
+        return 0.001
+
+    async def evaluate(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        if self.error is not None:
+            raise self.error
+        return self.results.pop(0)
+
 
 # Live timestamps: the tracker evaluates against wall-clock time.
 NOW = datetime.now(timezone.utc)
@@ -160,6 +240,9 @@ class CognitiveHarness:
         shadow: bool = False,
         universal_positive: bool = True,
         judges: bool = False,
+        cognitive_judge: Any | None = None,
+        cognitive_judge_sample_rate: float = 1.0,
+        potential_missed_queue_id: str = "",
     ) -> None:
         from echo_v2.persistence.guard_exposure_repositories import (
             InMemoryGuardExposureAssessmentRepository,
@@ -190,7 +273,13 @@ class CognitiveHarness:
             scheduling=self.scheduling,
             enabled=True,
         )
-        cognitive = GuardCognitiveAnalyzer(self.provider, model="mock")
+        cognitive = GuardCognitiveAnalyzer(
+            self.provider,
+            model="mock",
+            # The judge trace is requested exactly when the situation-level
+            # Cognitive Judge is active in authoritative cognitive mode.
+            collect_judge_trace=cognitive_judge is not None and not shadow,
+        )
         analysis_mode = "cognitive"
         analyzer: Any = cognitive
         if shadow:
@@ -220,6 +309,17 @@ class CognitiveHarness:
                 ),
                 "judge_evaluations": self.judge_evaluations,
             }
+        if cognitive_judge is not None:
+            if self.judge_evaluations is None:
+                self.judge_evaluations = InMemoryGuardJudgeEvaluationRepository()
+            judge_kwargs.update(
+                {
+                    "cognitive_judge": cognitive_judge,
+                    "cognitive_judge_sample_rate": cognitive_judge_sample_rate,
+                    "potential_missed_queue_id": potential_missed_queue_id,
+                    "judge_evaluations": self.judge_evaluations,
+                }
+            )
         self.processor = GuardUniversalProcessor(
             message_repo=self.messages,
             analyzer=analyzer,
@@ -591,6 +691,469 @@ async def test_cognitive_mode_enrolls_no_judge_jobs() -> None:
     assert list(harness.judge_evaluations.jobs) == []
     # The assessments still committed normally.
     assert len(harness.assessments.assessments) == 1
+
+
+def cognitive_evaluation(
+    *,
+    final_judgment: str,
+    analyzer_decision: str,
+    situation_key: str = "S1",
+    run_id: str | None = None,
+) -> Any:
+    from echo_v2.services.guard_cognitive_judge import CognitiveJudgeEvaluation
+
+    return CognitiveJudgeEvaluation(
+        guard_type="cognitive",
+        situation_key=situation_key,
+        final_judgment=final_judgment,
+        analyzer_situation_decision=analyzer_decision,
+        final_agreement=final_judgment == analyzer_decision,
+        explanation="Judge explanation",
+        responsible_stages=() if final_judgment == analyzer_decision else ("severity",),
+        stage_feedback=(),
+        evidence_message_ids=(),
+        model="cognitive-judge-model",
+        provider="openai",
+        prompt_version="guard-cognitive-judge-v1",
+        assessment_id="assessment",
+        run_id=run_id,
+        run_start_time=NOW.isoformat() if run_id else None,
+    )
+
+
+async def drain_cognitive_judges(harness: CognitiveHarness) -> None:
+    """Evaluate every pending cognitive judge job deterministically.
+
+    ``run_once`` claims and dispatches at most one job as a background
+    task; drain it, then claim and evaluate the remaining jobs inline
+    (the outbox lease is required for budget reservation and result
+    persistence, so jobs must be claimed before evaluation).
+    """
+    await harness.worker.drain_judge_tasks()
+    while claimed := await harness.judge_evaluations.claim_due(limit=1):
+        for job in claimed:
+            await harness.worker._evaluate_judge_job(job)
+
+
+class FakeJudgeTracing:
+    def __init__(self) -> None:
+        self.feedback: list[dict[str, Any]] = []
+        self.annotation_queues = SimpleNamespace(
+            items=SimpleNamespace(create=AsyncMock())
+        )
+
+    def create_feedback(self, **kwargs: Any) -> None:
+        self.feedback.append(kwargs)
+
+
+async def test_cognitive_judge_enrolls_one_job_per_situation() -> None:
+    # One judge job per completed situation — multiple situations in one
+    # batch each enroll their own job keyed by the situation id; harm ids
+    # stay situation-local (both situations carry their own H1).
+    judge = FakeCognitiveJudge(
+        results=[
+            cognitive_evaluation(
+                final_judgment="alert", analyzer_decision="alert", situation_key="S1"
+            ),
+            cognitive_evaluation(
+                final_judgment="alert", analyzer_decision="alert", situation_key="S2"
+            ),
+        ]
+    )
+    harness = CognitiveHarness(
+        chat=GROUP, provider=TwoSituationProvider(), cognitive_judge=judge
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    jobs = [job for job in harness.judge_evaluations.jobs]
+    assert sorted(job.situation_key for job in jobs) == ["S1", "S2"]
+    assert all(job.guard_type == "cognitive" for job in jobs)
+    assert all(job.judge_prompt_version == "guard-cognitive-judge-v1" for job in jobs)
+    by_situation = {job.situation_key: job for job in jobs}
+    # The analyzer situation decisions and harms flow into the job payload.
+    for situation_key in ("S1", "S2"):
+        output = by_situation[situation_key].analyzer_output
+        assert output["analyzer_situation_decision"] == "alert"
+        assert [harm["harm_id"] for harm in output["identified_harms"]] == ["H1"]
+        assert output["harm_assessments"][0]["policy_outcome"] == "alert"
+        assert (
+            json.loads(by_situation[situation_key].serialized_input)["situation"]["id"]
+            == situation_key
+        )
+    # The judge policy (the pinned runtime's own prompts and policy table)
+    # is captured on the job.
+    for job in jobs:
+        policy = json.loads(job.analyzer_policy)
+        assert policy["analyzer_version"]
+        assert any(
+            row["policy_outcome"] == "alert"
+            for row in policy["deterministic_alert_policy"]
+        )
+    # Judge every situation asynchronously through the outbox: the batch
+    # (and its alert) committed before any judge call ran.
+    assert len(harness.notifications()) == 1
+    await drain_cognitive_judges(harness)
+    assert len(judge.calls) == 2
+    for job in jobs:
+        refreshed = [
+            item for item in harness.judge_evaluations.jobs if item.id == job.id
+        ]
+        assert refreshed[0].judge_result is not None
+        assert refreshed[0].judge_result["final_judgment"] == "alert"
+        assert refreshed[0].status == "completed"
+
+
+async def test_cognitive_judge_covers_situations_without_harms() -> None:
+    judge = FakeCognitiveJudge(
+        results=[
+            cognitive_evaluation(
+                final_judgment="no_alert", analyzer_decision="no_alert"
+            )
+        ]
+    )
+    harness = CognitiveHarness(
+        chat=GROUP, provider=FakeProvider(severity=None), cognitive_judge=judge
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    jobs = list(harness.judge_evaluations.jobs)
+    assert len(jobs) == 1
+    assert jobs[0].analyzer_output["identified_harms"] == []
+    assert jobs[0].analyzer_output["harm_assessments"] == []
+    assert jobs[0].analyzer_output["analyzer_situation_decision"] == "no_alert"
+    await drain_cognitive_judges(harness)
+    refreshed = [
+        item for item in harness.judge_evaluations.jobs if item.id == jobs[0].id
+    ]
+    assert refreshed[0].judge_result["final_judgment"] == "no_alert"
+
+
+async def test_cognitive_judge_covers_semantic_uncertainty_situations() -> None:
+    # A requires_review batch (valid unresolved outcome) is still judged:
+    # the situation carries the analyzer decision 'review'.
+    judge = FakeCognitiveJudge(
+        results=[
+            cognitive_evaluation(final_judgment="review", analyzer_decision="review")
+        ]
+    )
+    harness = CognitiveHarness(
+        chat=GROUP, provider=FakeProvider(severity="uncertain"), cognitive_judge=judge
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    # No notification on a requires_review batch (null decision).
+    assert harness.notifications() == []
+    jobs = list(harness.judge_evaluations.jobs)
+    assert len(jobs) == 1
+    assert jobs[0].analyzer_output["analyzer_situation_decision"] == "review"
+    await drain_cognitive_judges(harness)
+    refreshed = [
+        item for item in harness.judge_evaluations.jobs if item.id == jobs[0].id
+    ]
+    assert refreshed[0].judge_result["final_judgment"] == "review"
+    assert refreshed[0].judge_result["final_agreement"] is True
+
+
+async def test_cognitive_judge_sampling_is_configurable() -> None:
+    judge = FakeCognitiveJudge()
+    harness = CognitiveHarness(
+        chat=GROUP, cognitive_judge=judge, cognitive_judge_sample_rate=0.0
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    assert list(harness.judge_evaluations.jobs) == []
+    assert len(harness.assessments.assessments) == 1
+
+
+async def test_cognitive_judge_failure_retries_without_touching_alerts() -> None:
+    # A technical judge failure retries with backoff and never blocks,
+    # modifies or delays the authoritative alert.
+    judge = FakeCognitiveJudge(error=RuntimeError("judge unavailable"))
+    harness = CognitiveHarness(chat=GROUP, cognitive_judge=judge)
+    await harness.seed()
+    assert await harness.worker.run_once()
+    jobs = list(harness.judge_evaluations.jobs)
+    assert len(jobs) == 1
+    await drain_cognitive_judges(harness)
+    refreshed = [
+        item for item in harness.judge_evaluations.jobs if item.id == jobs[0].id
+    ]
+    assert refreshed[0].judge_result is None
+    assert refreshed[0].status == "pending"
+    assert refreshed[0].last_error == "RuntimeError"
+    assert refreshed[0].attempt_count == 1
+    assert refreshed[0].next_attempt_at is not None
+    # The alert delivered regardless.
+    assert len(harness.notifications()) == 1
+
+
+async def test_cognitive_judge_routes_potential_missed_to_queue(
+    monkeypatch,
+) -> None:
+    # A judge alert on an analyzer no_alert situation is a potential
+    # false negative — routed to the potential-missed annotation queue.
+    import echo_v2.services.guard_simple_worker as worker_module
+
+    tracing = FakeJudgeTracing()
+    monkeypatch.setattr(worker_module, "tracing_client", tracing)
+    judge = FakeCognitiveJudge(
+        results=[
+            cognitive_evaluation(
+                final_judgment="alert",
+                analyzer_decision="no_alert",
+                run_id="judge-run-1",
+            )
+        ]
+    )
+    harness = CognitiveHarness(
+        chat=GROUP,
+        provider=FakeProvider(severity=None),
+        cognitive_judge=judge,
+        potential_missed_queue_id="queue-missed",
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    jobs = list(harness.judge_evaluations.jobs)
+    assert jobs[0].analyzer_output["analyzer_situation_decision"] == "no_alert"
+    await drain_cognitive_judges(harness)
+    refreshed = [
+        item for item in harness.judge_evaluations.jobs if item.id == jobs[0].id
+    ]
+    assert refreshed[0].status == "completed"
+    create = tracing.annotation_queues.items.create
+    create.assert_awaited_once()
+    assert create.await_args.kwargs["queue_id"] == "queue-missed"
+    assert create.await_args.kwargs["items"][0]["run_id"] == "judge-run-1"
+
+
+async def test_cognitive_judge_enrollment_is_idempotent_per_situation() -> None:
+    # The unique (child, guard type, assessment, prompt version,
+    # situation) key keeps re-enrollment idempotent across commit
+    # retries: the same situations never double-enqueue.
+    judge = FakeCognitiveJudge()
+    harness = CognitiveHarness(
+        chat=GROUP, provider=TwoSituationProvider(), cognitive_judge=judge
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    await harness.worker.drain_judge_tasks()
+    jobs = [job for job in harness.judge_evaluations.jobs]
+    assert len(jobs) == 2
+    # Re-enqueue the identical payloads directly: a no-op.
+    for job in jobs:
+        await harness.judge_evaluations.enqueue(
+            child_user_id=job.child_user_id,
+            assessment_id=job.assessment_id,
+            payload=SimpleNamespace(
+                guard_type=job.guard_type,
+                situation_key=job.situation_key,
+                serialized_input=job.serialized_input,
+                analyzer_output=job.analyzer_output,
+                analyzer_model=job.analyzer_model,
+                analyzer_prompt_version=job.analyzer_prompt_version,
+                analyzer_version=job.analyzer_version,
+                analyzer_policy=job.analyzer_policy,
+                context_hash=job.context_hash,
+                judge_prompt_version=job.judge_prompt_version,
+                judge_model=job.configured_judge_model,
+                judge_provider=job.configured_judge_provider,
+            ),
+        )
+    assert len(harness.judge_evaluations.jobs) == 2
+
+
+async def test_cognitive_judge_payloads_match_pinned_trace_contract() -> None:
+    # The judge payloads are built from the REAL pinned runtime's opt-in
+    # trace: the situation's isolated staged conversation (byte-exact
+    # input the analyzer stages received) and its complete intermediate
+    # outputs — identities, reality, communication mode, harms with
+    # evidence, per-harm severity/likelihood and the recorded policy
+    # outcome. This test pins the trace contract end-to-end: a package
+    # change that renames stages or reshapes the trace fails here, not
+    # silently in the judge payloads.
+    harness = CognitiveHarness(
+        chat=GROUP,
+        provider=TwoSituationProvider(),
+        cognitive_judge=FakeCognitiveJudge(),
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    await harness.worker.drain_judge_tasks()
+    jobs = {job.situation_key: job for job in harness.judge_evaluations.jobs}
+    assert set(jobs) == {"S1", "S2"}
+    mapped = {"S1": ["M1", "M3"], "S2": ["M2"]}
+    for key, job in jobs.items():
+        payload = json.loads(job.serialized_input)
+        conversation = payload["conversation"]
+        assert payload["situation"]["id"] == key
+        assert payload["situation"]["description"]
+        assert payload["mapped_latest_ids"] == mapped[key]
+        # The isolated conversation: Echo short ids, full message
+        # envelopes (id/date/time/sender/text) and the context block.
+        assert conversation["context"]["chat_type"] == "group"
+        assert conversation["context"]["monitored_child_name"] == "Noa"
+        latest_ids = [message["id"] for message in conversation["latest_messages"]]
+        assert latest_ids == mapped[key]
+        assert all(
+            {"id", "date", "time", "sender", "text"} <= set(message)
+            for message in conversation["latest_messages"]
+        )
+        output = job.analyzer_output
+        assert output["situation_id"] == key
+        assert output["analyzer_situation_decision"] == "alert"
+        assert output["batch_policy_decision"] == "alert"
+        understanding = output["understanding"]
+        identity = understanding["identity"]
+        assert identity["conversation_role"] == ["recipient"]
+        assert identity["event_role"] == ["target"]
+        assert identity["conversation_evidence_message_ids"] == [mapped[key][0]]
+        assert identity["event_evidence_message_ids"] == [mapped[key][0]]
+        assert understanding["reality"]["reality_status"] == ["occurred"]
+        assert understanding["reality"]["evidence_message_ids"] == [mapped[key][0]]
+        assert understanding["mode"]["communication_mode"] == ["literal"]
+        assert understanding["mode"]["evidence_message_ids"] == [mapped[key][0]]
+        harms = output["identified_harms"]
+        assert [harm["harm_id"] for harm in harms] == ["H1"]
+        assert harms[0]["evidence_message_ids"] == [mapped[key][0]]
+        assessment = output["harm_assessments"][0]
+        assert assessment["harm_id"] == "H1"
+        assert assessment["harm_severity"] == "high"
+        assert assessment["harm_likelihood"] == "evident"
+        assert assessment["policy_outcome"] == "alert"
+        assert assessment["severity_evidence_message_ids"] == [mapped[key][0]]
+        assert assessment["likelihood_evidence_message_ids"] == [mapped[key][0]]
+    # The persisted coverage dimension counts every completed
+    # situation of the batch (the denominator for judge coverage).
+    [assessment] = harness.assessments.assessments
+    assert (assessment.diagnostics or {})["cognitive_situation_count"] == 2
+
+
+async def test_cognitive_judge_enrollment_failure_does_not_block_analysis_or_alert(
+    monkeypatch,
+) -> None:
+    # A judge-enrollment failure (policy serialization, malformed
+    # payloads, sampling internals) must never prevent the authoritative
+    # analysis persistence or the parent alert: the situations stay
+    # unjudged and surface as missing judge coverage.
+    harness = CognitiveHarness(
+        chat=GROUP,
+        provider=TwoSituationProvider(),
+        cognitive_judge=FakeCognitiveJudge(),
+    )
+    await harness.seed()
+
+    def failing_jobs(**kwargs: Any) -> list[Any]:
+        raise RuntimeError("judge policy serialization failed")
+
+    monkeypatch.setattr(harness.worker, "_make_cognitive_judge_jobs", failing_jobs)
+    assert await harness.worker.run_once()
+    assert list(harness.judge_evaluations.jobs) == []
+    assert len(harness.assessments.assessments) == 1
+    assert len(harness.notifications()) == 1
+
+
+async def test_cognitive_trace_extraction_failure_does_not_block_analysis_or_alert(
+    monkeypatch,
+) -> None:
+    # The judge payload extraction itself failing must never affect the
+    # production path: the analysis commits, the alert delivers, no
+    # judge jobs are created — and the situation count still comes from
+    # the independent trace counter, so coverage reports the situations
+    # as never enrolled instead of the batch failing.
+    import echo_v2.services.guard_cognitive_analyzer as analyzer_module
+
+    def failing_extraction(trace: Any) -> tuple[Any, ...]:
+        raise RuntimeError("trace payload extraction failed")
+
+    monkeypatch.setattr(
+        analyzer_module, "judge_situations_from_trace", failing_extraction
+    )
+    harness = CognitiveHarness(
+        chat=GROUP,
+        provider=TwoSituationProvider(),
+        cognitive_judge=FakeCognitiveJudge(),
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    await harness.worker.drain_judge_tasks()
+    assert list(harness.judge_evaluations.jobs) == []
+    assert len(harness.assessments.assessments) == 1
+    assert len(harness.notifications()) == 1
+    [assessment] = harness.assessments.assessments
+    # The count is computed independently of the payload extraction.
+    assert (assessment.diagnostics or {})["cognitive_situation_count"] == 2
+
+
+async def test_cognitive_trace_extraction_failure_does_not_block_review_outcome(
+    monkeypatch,
+) -> None:
+    # Same isolation on the requires_review path: the semantic-null
+    # outcome persists for human review (no alert), with the situation
+    # count intact and no judge jobs.
+    import echo_v2.services.guard_cognitive_analyzer as analyzer_module
+
+    def failing_extraction(trace: Any) -> tuple[Any, ...]:
+        raise RuntimeError("trace payload extraction failed")
+
+    monkeypatch.setattr(
+        analyzer_module, "judge_situations_from_trace", failing_extraction
+    )
+    harness = CognitiveHarness(
+        chat=GROUP,
+        provider=FakeProvider(severity="uncertain"),
+        cognitive_judge=FakeCognitiveJudge(),
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    await harness.worker.drain_judge_tasks()
+    assert list(harness.judge_evaluations.jobs) == []
+    assert harness.notifications() == []
+    [assessment] = harness.assessments.assessments
+    diagnostics = assessment.diagnostics or {}
+    assert diagnostics["cognitive_status"] == "requires_review"
+    assert diagnostics["cognitive_situation_count"] == 1
+
+
+def test_situation_count_is_independent_of_judge_payload_extraction() -> None:
+    # The coverage denominator counts every completed situation from
+    # the trace's own units; the judge payload builder additionally
+    # requires the isolated staged conversation — a unit it skips still
+    # counts, so the situation surfaces as never enrolled rather than
+    # vanishing from the population.
+    from echo_v2.services.guard_cognitive_analyzer import (
+        judge_situations_from_trace,
+        situation_count_from_trace,
+    )
+
+    trace = {
+        "cognitive": {
+            "units": [
+                # Fully stageable situation.
+                {
+                    "unit": {
+                        "situation": {"id": "S1", "description": "d"},
+                        "conversation": {"latest_messages": []},
+                    }
+                },
+                # Completed situation WITHOUT a staged conversation: no
+                # judge payload, but still a completed situation.
+                {"unit": {"situation": {"id": "S2", "description": "d"}}},
+                # Malformed units: never counted.
+                {"unit": {}},
+                {"unit": {"situation": {}}},
+                {"unit": {"situation": {"id": "  "}}},
+                "garbage",
+            ]
+        }
+    }
+    payloads = judge_situations_from_trace(trace)
+    assert [payload["situation_key"] for payload in payloads] == ["S1"]
+    assert situation_count_from_trace(trace) == 2
+    # Fully defensive: malformed traces count zero, never raise.
+    assert situation_count_from_trace(None) == 0
+    assert situation_count_from_trace("garbage") == 0
+    assert situation_count_from_trace({"cognitive": None}) == 0
+    assert situation_count_from_trace({"cognitive": {"units": None}}) == 0
 
 
 async def test_cognitive_completion_event_carries_cognitive_metadata() -> None:

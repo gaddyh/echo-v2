@@ -186,6 +186,13 @@ class UniversalAnalysisRun:
     # processor (the Universal analyzer never sets it; the cognitive
     # adapter records its stage/call/token telemetry here).
     batch_diagnostics: Mapping[str, Any] | None = None
+    # Per-situation judge payloads (Cognitive Judge): the complete
+    # processed situations — isolated conversation, mapped context and
+    # every intermediate analyzer decision — built from the cognitive
+    # runtime's opt-in trace. Content, never telemetry: consumed only by
+    # judge-job construction, never diagnostics. None/empty when the
+    # judge is disabled.
+    judge_situations: tuple[Mapping[str, Any], ...] = ()
 
 
 class UniversalAnalyzerProtocol(Protocol):
@@ -218,12 +225,19 @@ class AnalyzerReviewRequired(RuntimeError):
     outcome as operational-null assessments for later authorized human
     review — never as a negative decision, never with an automatic
     notification, and without automatically retrying the same batch.
-    Carries dimension-level diagnostics only (never conversation content).
+    Carries dimension-level diagnostics only (never conversation content)
+    plus optional per-situation judge payloads (content, consumed only by
+    Cognitive Judge job construction).
     """
 
-    def __init__(self, diagnostics: Mapping[str, Any]) -> None:
+    def __init__(
+        self,
+        diagnostics: Mapping[str, Any],
+        judge_situations: tuple[Mapping[str, Any], ...] = (),
+    ) -> None:
         super().__init__("Analyzer reached an unresolved policy outcome")
         self.diagnostics: dict[str, Any] = dict(diagnostics)
+        self.judge_situations: tuple[Mapping[str, Any], ...] = judge_situations
 
 
 class UniversalResponsesClient(Protocol):
