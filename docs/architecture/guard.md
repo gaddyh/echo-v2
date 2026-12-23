@@ -169,8 +169,9 @@ change with immediate rollback.
   the Universal Builder V2's request-local `P1..Pn` renumbering in
   chronological first-appearance order. Zero behavior change.
 - `stable_pseudonymized` (Phase 1, **not activated in production until
-  Phase 2 — upstream pseudonymization — is complete**; startup logs an
-  operational warning when active): the incoming participant identity is
+  the Phase 2D verification and the Phase 2E cutover approval — the
+  upstream pseudonymization wiring landed with Phase 2C**; startup logs
+  an operational warning when active): the incoming participant identity is
   the persisted `sender_name` — the upstream pseudonym — and it is
   authoritative. No alias generation, no renumbering, no disambiguation
   suffixes, no fallback to the raw technical `sender_id`, no reassignment
@@ -245,9 +246,11 @@ change with immediate rollback.
 ### Participant identity registry (pseudonymization Phase 2A)
 
 A persistent, deterministic, privacy-preserving participant identity
-registry — implemented and standalone, NOT wired into production
-ingestion yet (Phase 2C wires it; `GUARD_IDENTITY_MODE=legacy` remains
-the default and no production behavior changes). Components:
+registry — implemented and wired into the stable-mode WAHA ingestion
+pipeline by Phase 2C (see `docs/architecture/whatsapp-ingestion.md` →
+"WAHA stable-pseudonymized ingestion (Phase 2C)");
+`GUARD_IDENTITY_MODE=legacy` remains the default and no production
+behavior changes. Components:
 `services/guard_identity_registry.py` (the service),
 `persistence/postgres_guard_identity.py` (the repository) and the
 `guard_participant_identities` table (migration `0089`) plus the
@@ -303,8 +306,9 @@ single-row `guard_identity_key_checks` HMAC-key verification table
 - **Secret handling**: `parse_guard_identity_hmac_secret` rejects
   missing, blank and under-32-byte secrets — the registry refuses to
   construct rather than silently creating a new identity namespace.
-  Legacy deployments run without the secret (nothing constructs the
-  registry until Phase 2C). Rotation is NOT implemented and NOT
+  Legacy deployments run without the secret (only the stable-mode
+  ingestion path constructed by Phase 2C constructs the registry).
+  Rotation is NOT implemented and NOT
   automatic: rotation requires the documented deliberate procedure
   (update the verification row and accept a new identity namespace —
   prior mappings become unreachable, which is exactly why the
@@ -389,11 +393,14 @@ single-row `guard_identity_key_checks` HMAC-key verification table
 
 ### Identity pseudonymization service (pseudonymization Phase 2B)
 
-Implemented and standalone — NOT wired into production ingestion
-(Phase 2C connects it ahead of the first durable database write;
-`GUARD_IDENTITY_MODE=legacy` remains the default, nothing in the
-running pipeline constructs the service, and no production model
-calls occur). Components: `services/guard_pseudonymization.py` (the
+Implemented and wired into the stable-mode WAHA ingestion pipeline by
+Phase 2C — ahead of the first durable database write, including the
+media-derived-text boundary (see
+`docs/architecture/whatsapp-ingestion.md` → "WAHA stable-pseudonymized
+ingestion (Phase 2C)"). `GUARD_IDENTITY_MODE=legacy` remains the
+default, nothing in the running pipeline constructs the service, and no
+production model calls occur. Components:
+`services/guard_pseudonymization.py` (the
 service), `services/guard_external_entity_registry.py` (the durable
 external-entity state types and staging contract),
 `persistence/postgres_guard_external_entity.py` (the repository) and
@@ -561,7 +568,8 @@ the `guard_external_entity_states` + `guard_external_entities` tables
   a known child alias (nickname) with a P/E label, using the pinned
   runtime's own surface-matching semantics.
 - **Model calls stay outside database transactions** (the Phase 2C
-  commit contract): load state → pseudonymize with no transaction
+  commit contract, implemented by the stable WAHA ingestion path):
+  load state → pseudonymize with no transaction
   open → when (and only when) `ready`, commit the staged entity
   state and the transformed messages in ONE caller-managed
   transaction (repository methods join the caller's session); a
@@ -578,18 +586,28 @@ the `guard_external_entity_states` + `guard_external_entities` tables
   and reuses `GUARD_IDENTITY_HMAC_SECRET` for all fingerprints. The
   raw-name detection stage is NEVER wrapped with a tracing client
   and never routed to an unapproved provider; the AI usage ledger
-  wiring lands with Phase 2C (result-level token reporting is
-  implemented).
-- **Redaction requirements deferred to Phase 2C (explicit)**: this
-  stage pseudonymizes PERSON NAMES only. Phone numbers, URLs,
-  addresses and locations INSIDE message text, chat display names
-  and media-derived content are out of scope (the validated
-  runtime's documented boundary) and flow as authorized
-  analyzer-input message content — pinned by a passthrough test.
-  Phase 2C must decide and implement any additional text redaction
-  BEFORE the first durable database write if the privacy policy
-  requires it; the identity channels (senders, roster, aliases,
-  scope) are already identifier-free by validation.
+  wiring landed with Phase 2C (the stable ingestion path records one
+  `guard_pseudonymization` ledger row per pseudonymization run —
+  tokens, latency, outcome; `None` = missing telemetry, never zero).
+- **Redaction requirements (Phase 2C decision, implemented)**: the
+  Phase 2B stage pseudonymizes PERSON NAMES only; phone numbers,
+  JIDs and LIDs inside message text, chat display names and
+  media-derived content are out of the runtime's scope (the
+  validated runtime's documented boundary — pinned by a passthrough
+  test). Phase 2C resolved the decision at the ingestion boundary:
+  identifier-shaped text runs (phone numbers, JIDs, LIDs — ≥9
+  digits) are replaced by deterministic domain-separated HMAC
+  tokens (`#<8hex>`, `guard-text-identifier-v1`) BEFORE the model
+  call and in the persisted text (same number → same token, no
+  plaintext mapping stored); chat display names are never persisted
+  in stable mode; media-derived text passes the same
+  pseudonymization boundary before durable storage (see
+  `docs/architecture/whatsapp-ingestion.md` → "WAHA
+  stable-pseudonymized ingestion (Phase 2C)"). URLs, addresses and
+  locations inside text remain authorized analyzer-input message
+  content (the privacy policy does not require their removal); the
+  identity channels (senders, roster, aliases, scope) were already
+  identifier-free by validation.
 - **Evaluation**: CI covers the service adapter with mocked
   providers (participant references, child nicknames/typos,
   same-name participants, Hebrew homonyms/prefixes/elongations,

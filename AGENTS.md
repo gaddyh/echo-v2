@@ -98,8 +98,15 @@ Migrations: `src/echo_v2/persistence/alembic/versions/` (head
   durable external-entity registry on the pinned runtime —
   `GUARD_PSEUDONYMIZATION_MODEL` unset by default: zero AI calls in
   legacy operation; nothing in the production pipeline constructs it)
-  are implemented; Phase 2C (ingestion wiring before the first durable
-  database write) is not.
+  are implemented. Phase 2C (the stable-mode WAHA ingestion wiring
+  before the first durable database write —
+  `services/waha_stable_ingestion.py`, the sanitized inbox contract,
+  `waha_ingestion_failures` with migration `0092`, the
+  media-derived-text pseudonymization boundary and fail-closed startup
+  validation under `GUARD_IDENTITY_MODE=stable_pseudonymized`; the
+  legacy default keeps byte-identical ingestion with zero AI calls) is
+  implemented and default-off, pending the Phase 2D verification and
+  the Phase 2E production cutover approval.
 - Full procedures: `docs/engineering-procedures.md`
   (investigation, planning, implementation, evaluation, datasets,
   production investigation, database safety, documentation
