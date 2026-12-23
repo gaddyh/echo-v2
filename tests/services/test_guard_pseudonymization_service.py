@@ -57,6 +57,14 @@ SECRET = b"0123456789abcdef0123456789abcdef"  # 32 bytes — never a real secret
 MODEL = "pseudo-test-model"
 
 
+def _key_fingerprint(secret: bytes = SECRET) -> str:
+    from echo_v2.services.guard_identity_registry import (
+        key_verification_fingerprint,
+    )
+
+    return key_verification_fingerprint(secret)
+
+
 @dataclass(frozen=True)
 class _FakeCompletion:
     decision: Any
@@ -130,7 +138,7 @@ def _request(
         context_messages=context,
         external_entity_state=state
         if state is not None
-        else empty_external_entity_state(scope),
+        else empty_external_entity_state(scope, key_fingerprint=_key_fingerprint()),
     )
 
 
@@ -248,7 +256,8 @@ async def test_external_person_keeps_the_same_label_across_batches() -> None:
 
 def _state_after_commit(staging: Any) -> Any:
     """The durable state the repository loads after committing a
-    staging (version bumped, staged mappings and counter applied)."""
+    staging (version bumped, staged mappings and counter applied —
+    and the same verified key binding)."""
     from echo_v2.services.guard_external_entity_registry import (
         GuardExternalEntityState,
     )
@@ -259,6 +268,7 @@ def _state_after_commit(staging: Any) -> Any:
         runtime_version=staging.runtime_version,
         alias_hashes=dict(staging.alias_hashes),
         next_entity_number=staging.next_entity_number,
+        key_fingerprint=staging.key_fingerprint,
     )
 
 
@@ -871,41 +881,34 @@ def test_request_contract_carries_no_secret() -> None:
     assert "secret" not in fields
 
 
-async def test_foreign_secret_fingerprints_diverge_detectably() -> None:
-    """Single key authority: alias fingerprints are secret-keyed. A
-    state committed under a DIFFERENT secret carries fingerprints the
-    service's secret cannot reproduce — a same-name mention stages as
-    a NEW entity (a detectable divergence, never a silent merge), and
-    the repository's key verification is the hard refusal (covered in
-    the persistence suite: changed secret → load/commit refused)."""
-    from guardmyteen_ai.identity_pseudonymizer import ChatIdentityRegistry
+async def test_foreign_secret_state_is_refused_before_the_model() -> None:
+    """Key-binding refusal: a state loaded (and fingerprint-bound)
+    under a DIFFERENT verified HMAC key is rejected before any model
+    call — the service and the repository can never silently
+    disagree on key material (no divergent E allocation)."""
+    from echo_v2.services.guard_identity_registry import (
+        key_verification_fingerprint,
+    )
 
     foreign = b"9" * 32
-    foreign_registry = ChatIdentityRegistry(key=foreign, scope="scope-x")
-    foreign_registry.entity_id(["דני"])
-    foreign_entities = dict(foreign_registry.snapshot()["entities"])
-    provider = ScriptedPlansProvider()
-    provider.script(_plan(_mention("M1", "דני", 1, "other_person", "E1")))
-    service = GuardPseudonymizationService(provider, model=MODEL, hmac_secret=SECRET)
     request = _request(
         new_messages=(_message("w1", "P1", "דני בא"),),
-        scope="scope-x",
         state=GuardExternalEntityState(
-            scope="scope-x",
+            scope="scope-test",
             version=1,
             runtime_version="identity-pseudonymization-v3",
-            alias_hashes=foreign_entities,
-            next_entity_number=2,
+            alias_hashes={},
+            next_entity_number=1,
+            key_fingerprint=key_verification_fingerprint(foreign),
         ),
     )
+    provider = ScriptedPlansProvider()
+    service = GuardPseudonymizationService(provider, model=MODEL, hmac_secret=SECRET)
     result = await service.pseudonymize(request)
-    assert result.status == "ready"
-    assert result.staged_entity_state is not None
-    # The foreign fingerprint did not match: the mention allocated a
-    # NEW label instead of reusing the foreign E1 — the divergence is
-    # observable, and committing it would be refused by the
-    # repository's key verification under the real secret.
-    assert set(result.staged_entity_state.alias_hashes.values()) == {"E1", "E2"}
+    assert result.status == "unresolved"
+    assert result.failure_code == "registry_key_mismatch"
+    assert result.messages is None
+    assert provider.calls == []  # refused BEFORE any model invocation
 
 
 def test_service_representation_never_exposes_the_secret() -> None:
@@ -1541,3 +1544,38 @@ async def test_staged_conversion_failure_is_registry_state_invalid(
     )
     assert result.status == "unresolved"
     assert result.failure_code == "registry_state_invalid"
+
+
+async def test_hebrew_prefix_participant_child_name_overlap_is_refused() -> None:
+    """DOCUMENTED known ambiguity (behavior deliberately unchanged):
+    a roster participant genuinely named לאור while the monitored
+    child is named אור — the deterministic child guard conservatively
+    sees the child's name behind the preposition-shaped initial letter
+    and refuses the replacement (never risk replacing the child's
+    name). The batch is held: no wrong replacement, no raw-name
+    commit."""
+    provider = ScriptedPlansProvider()
+    bad = _plan(_mention("M1", "לאור", 1, "participant", "P1"))
+    provider.script(bad, bad, bad)  # initial + 2 repairs, all refused
+    service = _service(provider)
+    result = await service.pseudonymize(
+        _request(
+            new_messages=(_message("w1", "P2", "לאור בא היום"),),
+            roster={"P1": ["לאור"]},
+            child="אור",
+        )
+    )
+    assert result.status == "unresolved"
+    assert result.messages is None
+    assert result.staged_entity_state is None
+    # The child's own prefixed mention is still preserved normally.
+    provider2 = ScriptedPlansProvider()
+    provider2.script(_plan(_mention("M1", "אור", 1, "monitored_child")))
+    result2 = await _service(provider2).pseudonymize(
+        _request(
+            new_messages=(_message("w1", "P2", "אמרתי לאור לבוא"),),
+            child="אור",
+        )
+    )
+    assert result2.status == "ready"
+    assert [m.text for m in result2.messages or ()] == ["אמרתי לאור לבוא"]

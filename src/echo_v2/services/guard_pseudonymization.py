@@ -116,6 +116,7 @@ from echo_v2.services.guard_external_entity_registry import (
     package_external_entity_state,
     staged_external_entity_state,
 )
+from echo_v2.services.guard_identity_registry import key_verification_fingerprint
 
 __all__ = [
     "DEFAULT_GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY",
@@ -399,6 +400,11 @@ class GuardPseudonymizationService:
         )
         self._model = model
         self._hmac_secret = _HmacSecretKey(hmac_secret)
+        # The verified fingerprint of the configured secret: every
+        # loaded/staged registry state must be bound to exactly this
+        # key, so the service and both repositories can never
+        # disagree on key material.
+        self._key_fingerprint = key_verification_fingerprint(hmac_secret)
         self._timeout_seconds = timeout_seconds
         self._max_concurrency = max_concurrency
         self._auto_resolve_ambiguities = auto_resolve_ambiguities
@@ -709,6 +715,12 @@ class GuardPseudonymizationService:
             return "invalid_input"
         if state.scope != scope:
             return "invalid_input"
+        if state.key_fingerprint and state.key_fingerprint != self._key_fingerprint:
+            # The loaded state is bound to a different verified HMAC
+            # key than this service's configured secret — refused
+            # BEFORE any model call (the repository that loaded it
+            # disagrees with this service on key material).
+            return "registry_key_mismatch"
         if state.runtime_version and state.runtime_version != str(
             IDENTITY_RUNTIME_VERSION
         ):
