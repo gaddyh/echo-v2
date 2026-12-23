@@ -1874,13 +1874,23 @@ def test_guard_overview_cognitive_discovery_renders_taxonomy_visualizations() ->
         !discovery.includes('data-alert-type="newsletter"')) {
       throw new Error('newsletter incident reporting must be preserved');
     }
-    // The legacy analyzer–judge sections are hidden in cognitive mode and
-    // restored for legacy modes (historical data preserved).
-    if (elements.get('uncertainty').hidden !== true || elements.get('quality').hidden !== true) {
-      throw new Error('legacy judge sections must be hidden in cognitive mode');
+    // The legacy analyzer–judge sections are replaced by the
+    // situation-level Cognitive Judge matrix in cognitive mode and
+    // restored for legacy modes (historical data preserved): the
+    // section itself stays visible — it hosts the cognitive matrix.
+    if (elements.get('uncertainty').hidden !== false ||
+        elements.get('judge-binary-toolbar').hidden !== true ||
+        elements.get('judge-agreement').hidden !== true ||
+        elements.get('cognitive-judge-agreement').hidden !== false ||
+        elements.get('quality').hidden !== true) {
+      throw new Error('cognitive mode must swap the legacy judge surface for the cognitive matrix');
     }
     renderOverviewDiscovery({analysis_mode: 'legacy', sections: {categories: {available: false}}});
-    if (elements.get('uncertainty').hidden !== false || elements.get('quality').hidden !== false) {
+    if (elements.get('uncertainty').hidden !== false ||
+        elements.get('judge-binary-toolbar').hidden !== false ||
+        elements.get('judge-agreement').hidden !== false ||
+        elements.get('cognitive-judge-agreement').hidden !== true ||
+        elements.get('quality').hidden !== false) {
       throw new Error('legacy mode must restore the legacy sections');
     }
     """

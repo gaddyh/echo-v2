@@ -63,14 +63,20 @@ function judgeFilterParams(){
   return q;
 }
 async function loadJudgeAgreement(){
-  const response=await fetch('/api/debug/guard/admin/judge-agreement?'+judgeFilterParams());
-  if(!response.ok){$('judge-agreement').innerHTML=unavailable('Analyzer–Judge Agreement');return}
-  const data=await response.json();
-  // Stale-response guard: if the selected period changed while this
-  // response was in flight, discard it instead of rendering a foreign
-  // period over the current one (the response echoes its period).
-  if(data.period!==undefined&&String(data.period)!==$('judge-period').value)return;
-  renderJudgeAgreement(data);
+  // Fetch failures (offline, network errors, no base URL) render the
+  // unavailable state — never an unhandled rejection.
+  try{
+    const response=await fetch('/api/debug/guard/admin/judge-agreement?'+judgeFilterParams());
+    if(!response.ok){$('judge-agreement').innerHTML=unavailable('Analyzer–Judge Agreement');return}
+    const data=await response.json();
+    // Stale-response guard: if the selected period changed while this
+    // response was in flight, discard it instead of rendering a foreign
+    // period over the current one (the response echoes its period).
+    if(data.period!==undefined&&String(data.period)!==$('judge-period').value)return;
+    renderJudgeAgreement(data);
+  }catch{
+    $('judge-agreement').innerHTML=unavailable('Analyzer–Judge Agreement');
+  }
 }
 function renderJudgeAgreement(data){
   const selected=$('judge-guard-filter').value;
@@ -369,11 +375,17 @@ const COGNITIVE_STAGE_LABELS={identity:'Identity',reality:'Reality',mode:'Commun
 async function loadCognitiveJudgeAgreement(){
   const container=$('cognitive-judge-agreement');
   if(!container)return;
-  const response=await fetch('/api/debug/guard/admin/cognitive-judge-agreement?period='+$('judge-period').value);
-  if(!response.ok){container.innerHTML=unavailable('Cognitive Analyzer–Judge Agreement');return}
-  const data=await response.json();
-  if(data.period!==undefined&&String(data.period)!==$('judge-period').value)return;
-  renderCognitiveJudgeAgreement(data);
+  // Fetch failures (offline, network errors, no base URL) render the
+  // unavailable state — never an unhandled rejection.
+  try{
+    const response=await fetch('/api/debug/guard/admin/cognitive-judge-agreement?period='+$('judge-period').value);
+    if(!response.ok){container.innerHTML=unavailable('Cognitive Analyzer–Judge Agreement');return}
+    const data=await response.json();
+    if(data.period!==undefined&&String(data.period)!==$('judge-period').value)return;
+    renderCognitiveJudgeAgreement(data);
+  }catch{
+    container.innerHTML=unavailable('Cognitive Analyzer–Judge Agreement');
+  }
 }
 function renderCognitiveJudgeAgreement(data){
   const container=$('cognitive-judge-agreement');
@@ -443,7 +455,7 @@ function renderCognitiveJudgeInvestigation(d){
   const identity=understanding.identity||{},reality=understanding.reality||{},mode=understanding.mode||{};
   const stageRow=(stage,item)=>{
     const agree=item&&item.agreement===true;
-    const correction=item&&item.expected_correction?`<div class="tiny">Expected correction: ${esc(JSON.stringify(item.expected_correction))}</div>`:'';
+    const correction=item&&item.expected_correction?`<div class="tiny">Judge-proposed correction: ${esc(JSON.stringify(item.expected_correction))}</div>`:'';
     return `<div class="judge-diff ${agree?'':'changed'}"><b>${esc(stage)}${item&&item.harm_id?' · '+esc(item.harm_id):''}</b><div>${agree?'<span class="pill ok">agree</span>':'<span class="pill warning">disagree</span>'}${item&&item.reasoning?`<div class="tiny">${esc(item.reasoning)}</div>`:''}${correction}</div>`;
   };
   const feedbackBy=(stage,harmId)=>feedback.find(item=>item.stage===stage&&(harmId===undefined||item.harm_id===harmId));
