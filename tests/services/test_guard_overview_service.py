@@ -109,6 +109,11 @@ _ONE_ROW_DEFAULTS: dict[str, list[dict[str, Any]]] = {
     "cognitive_persisted_situations": [{"situations": 0}],
     "cognitive_harm_records": [],
     "monitoring_totals": [{"guard_users": 0, "connected_users": 0}],
+    "incident_assessments": [],
+    "incident_messages": [],
+    "incident_notifications": [],
+    "incident_related": [],
+    "incident_reviews": [],
 }
 
 
@@ -126,6 +131,18 @@ class _Session:
             key = "incident_count"
         elif "ORDER BY i.created_at DESC" in sql:
             key = "incident_list"
+        elif "WHERE i.id = :incident_id" in sql:
+            key = "incident_detail_row"
+        elif "ANY(:ids)" in sql:
+            key = "incident_assessments"
+        elif "m.timestamp >= :window_start" in sql:
+            key = "incident_messages"
+        elif "payload->>'incident_id' = :incident_id" in sql:
+            key = "incident_notifications"
+        elif "FROM alerted_incidents c" in sql:
+            key = "incident_related"
+        elif "guard_incident_reviews" in sql:
+            key = "incident_reviews"
         elif "WITH first_sends" in sql:
             key = "latency"
         elif "GROUP BY alert_type, category" in sql:
@@ -1507,3 +1524,256 @@ async def test_incident_drilldown_count_matches_the_overview_period_count() -> N
     assert "i.alert_type = :alert_type" not in list_sql
     assert "i.closed_at IS NULL" not in list_sql
     assert "i.category = :category" not in list_sql
+
+
+# --- Incident detail (single-incident drill-down) -----------------------------
+
+
+def _incident_detail_row(**overrides: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "id": "inc-1",
+        "alert_type": "security",
+        "category": "bullying",
+        "child_user_id": "child-1",
+        "chat_id": "chat-1@c.us",
+        "child_name": "Shay",
+        "chat_name": "Best friends",
+        "summary": "summary",
+        "severity_summary": "summary",
+        "created_at": _NOW - timedelta(hours=2),
+        "last_seen_at": _NOW - timedelta(hours=1),
+        "closed_at": None,
+        "related_incident_id": None,
+        "notification_version": 1,
+        "assessment_ids": ["assessment-1"],
+        "evidence_message_ids": ["m2"],
+    }
+    row.update(overrides)
+    return row
+
+
+async def test_incident_detail_returns_stored_messages_reasoning_and_notification() -> (
+    None
+):
+    """The single-incident drill-down renders the STORED conversation
+    (chronological messages with senders, timestamps and text; evidence
+    highlighted), the analyzer reasoning and detected harms from the
+    linked assessments, and the parent notification with its rendered
+    template copy."""
+    window_start = _NOW - timedelta(hours=3)
+    window_end = _NOW - timedelta(hours=1, minutes=30)
+    rows = {
+        "incident_detail_row": [_incident_detail_row()],
+        "incident_assessments": [
+            {
+                "id": "assessment-1",
+                "created_at": _NOW - timedelta(hours=1, minutes=45),
+                "parent_should_know": True,
+                "child_role": "target",
+                "category": "bullying",
+                "summary": "Bullying messages detected",
+                "reason": "Repeated insults directed at the child",
+                "window_start": window_start,
+                "window_end": window_end,
+                "evidence_message_ids": ["m2"],
+                "input_message_ids": ["m1", "m2", "m3"],
+                "model": "gpt-6-luna",
+                "prompt_version": "cognitive-v1-hebrew-draft",
+                "cognitive_status": "ready",
+                "cognitive_policy_decision": "alert",
+                "cognitive_harms": [
+                    {
+                        "harm_id": "H1",
+                        "severity": "high",
+                        "likelihood": "evident",
+                    }
+                ],
+            }
+        ],
+        "incident_messages": [
+            {
+                "id": "m1",
+                "sender_name": "Peer",
+                "sender_id": "peer-1",
+                "direction": "inbound",
+                "timestamp": _NOW - timedelta(hours=2, minutes=50),
+                "created_at": _NOW - timedelta(hours=2, minutes=49),
+                "message_type": "text",
+                "text": "context message",
+            },
+            {
+                "id": "m2",
+                "sender_name": "Peer",
+                "sender_id": "peer-1",
+                "direction": "inbound",
+                "timestamp": _NOW - timedelta(hours=2, minutes=40),
+                "created_at": _NOW - timedelta(hours=2, minutes=39),
+                "message_type": "text",
+                "text": "evidence message",
+            },
+        ],
+        "incident_notifications": [
+            {
+                "id": "action-1",
+                "guardian_user_id": "guardian-1",
+                "status": "succeeded",
+                "execute_at_utc": _NOW - timedelta(hours=1, minutes=40),
+                "executed_at": _NOW - timedelta(hours=1, minutes=39),
+                "created_at": _NOW - timedelta(hours=1, minutes=44),
+                "error": None,
+                "kind": "guard_parent_attention",
+                "template_name": "guard_parent_attention",
+                "template_language": "he",
+                "template_body_params": ["Shay", "Bullying messages detected"],
+                "provider_message_id": "wamid.XYZ",
+            }
+        ],
+        "incident_related": [
+            {
+                "id": "inc-1",
+                "alert_type": "security",
+                "category": "bullying",
+                "created_at": _NOW - timedelta(hours=2),
+                "last_seen_at": _NOW - timedelta(hours=1),
+                "closed_at": None,
+                "notification_version": 1,
+                "related_incident_id": None,
+                "summary": "summary",
+            },
+            {
+                "id": "inc-recurrence",
+                "alert_type": "security",
+                "category": "bullying",
+                "created_at": _NOW - timedelta(minutes=30),
+                "last_seen_at": _NOW - timedelta(minutes=30),
+                "closed_at": None,
+                "notification_version": 1,
+                "related_incident_id": "inc-1",
+                "summary": "recurrence summary",
+            },
+        ],
+        "incident_reviews": [
+            {
+                "id": "review-1",
+                "assessment_id": "assessment-1",
+                "verdict": "correct_alert_needs_improvement",
+                "ground_truth": {
+                    "decision": True,
+                    "category": "bullying",
+                    "child_role": None,
+                    "source": "incident_review",
+                },
+                "corrections": {
+                    "severity": "high",
+                    "expected_policy_decision": "alert",
+                },
+                "feedback_text": "Right call, wrong severity framing",
+                "reviewer_user_id": "admin-1",
+                "reviewed_at": _NOW - timedelta(minutes=10),
+                "history_events": 2,
+            }
+        ],
+    }
+    service, maker = _service(rows)
+    detail = await service.incident_detail(incident_id="inc-1")
+    assert detail is not None
+    incident = detail["incident"]
+    assert incident["open"] is True
+    assert incident["child_name"] == "Shay"
+    assert incident["chat_name"] == "Best friends"
+    assert "assessment_ids" not in incident and "evidence_message_ids" not in incident
+    # Stored messages, chronological, evidence flagged.
+    assert [m["id"] for m in detail["messages"]] == ["m1", "m2"]
+    assert [m["evidence"] for m in detail["messages"]] == [False, True]
+    assert detail["messages"][0]["text"] == "context message"
+    assert detail["messages"][1]["sender_name"] == "Peer"
+    # Reasoning and detected harms from the linked assessment.
+    assessment = detail["assessments"][0]
+    assert assessment["summary"] == "Bullying messages detected"
+    assert assessment["cognitive_policy_decision"] == "alert"
+    assert assessment["cognitive_harms"] == [
+        {"harm_id": "H1", "severity": "high", "likelihood": "evident"}
+    ]
+    assert assessment["evidence_count"] == 1 and assessment["input_count"] == 3
+    # The parent notification with its rendered copy.
+    notification = detail["notifications"][0]
+    assert notification["template_body_params"] == [
+        "Shay",
+        "Bullying messages detected",
+    ]
+    assert notification["provider_message_id"] == "wamid.XYZ"
+    # Escalation history: the incident itself plus its linked recurrence.
+    assert [row["id"] for row in detail["related_incidents"]] == [
+        "inc-1",
+        "inc-recurrence",
+    ]
+    # The operator review state: latest per assessment with the
+    # preserved-history count.
+    review = detail["reviews"][0]
+    assert review["assessment_id"] == "assessment-1"
+    assert review["verdict"] == "correct_alert_needs_improvement"
+    assert review["history_events"] == 2
+    assert review["corrections"]["severity"] == "high"
+    # The conversation window is the assessment's analysis window (the
+    # window the analyzer saw) — never reconstructed.
+    for session in maker.sessions:
+        for query, params in zip(session.queries, session.params, strict=False):
+            if "FROM messages m" in query:
+                assert params == {
+                    "child_user_id": "child-1",
+                    "chat_id": "chat-1@c.us",
+                    "window_start": window_start,
+                    "window_end": window_end,
+                }
+
+
+async def test_incident_detail_reads_the_stream_specific_assessment_table() -> None:
+    """Newsletter incidents read the Newsletter assessment table;
+    Cognitive (Security-stream) incidents read the Security table with
+    their cognitive diagnostics."""
+    service, maker = _service(
+        {
+            "incident_detail_row": [
+                _incident_detail_row(
+                    alert_type="newsletter",
+                    category="dangerous_challenge",
+                    assessment_ids=["nl-1"],
+                )
+            ]
+        }
+    )
+    detail = await service.incident_detail(incident_id="inc-1")
+    assert detail is not None
+    assessment_sql = next(
+        query
+        for session in maker.sessions
+        for query in session.queries
+        if "ANY(:ids)" in query
+    )
+    assert "guard_newsletter_assessments" in assessment_sql
+    assert "guard_simple_assessments" not in assessment_sql
+
+
+async def test_incident_detail_window_falls_back_without_assessments() -> None:
+    """When no assessment rows survive, the conversation window falls
+    back to a range around the incident's own timestamps."""
+    service, maker = _service(
+        {
+            "incident_detail_row": [
+                _incident_detail_row(assessment_ids=[], evidence_message_ids=[])
+            ]
+        }
+    )
+    detail = await service.incident_detail(incident_id="inc-1")
+    assert detail is not None
+    assert detail["assessments"] == []
+    for session in maker.sessions:
+        for params in session.params:
+            if isinstance(params, dict) and "window_start" in params:
+                assert params["window_start"] == _NOW - timedelta(hours=26)
+                assert params["window_end"] == _NOW
+
+
+async def test_incident_detail_missing_returns_none() -> None:
+    service, _maker = _service({"incident_detail_row": []})
+    assert await service.incident_detail(incident_id="nope") is None

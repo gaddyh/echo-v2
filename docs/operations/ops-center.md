@@ -134,6 +134,46 @@ surfaces. For AI-cost metric semantics, see
   from the same classification query — resolution verified against the
   per-message processing checkpoint — so the count always equals the
   records listed after clicking; resolved operations never appear.
+- **Incident detail drill-down**: every incident row in the incident
+  browser is clickable and opens a detail panel with the stored
+  conversation messages of the reviewed assessment's analysis window
+  (chronological, sender names + timestamps, evidence rows
+  highlighted), the analyzer reasoning and detected harms (cognitive
+  harms carry severity and likelihood; situation identity/reality/mode
+  labels), the escalation history (the recurrence chain and
+  notification versions), the parent notification(s) with their
+  rendered template copy and delivery status, and the operator review
+  state per assessment. Closing the panel keeps the incident list and
+  the selected reporting period intact.
+- **Operator incident reviews** (`guard_incident_reviews`, append-only
+  events — latest per (incident, assessment) is the current review,
+  every edit appends so the history is preserved): a review form
+  inside the incident detail panel collects the overall verdict
+  (correct alert / false positive / correct alert, but needs
+  improvement) plus independent structured corrections — harm
+  category, severity, likelihood, child identity/role, expected
+  policy decision, expected evidence selection, situation
+  understanding — and free-text feedback. Each review links to the
+  incident, the reviewed assessment (explicit — an incident may carry
+  several), the reviewer and timestamp, the analyzer model/version
+  and prompt version, and a SANITIZED conversation snapshot read from
+  the stored messages of the assessment's analysis window (never
+  reconstructed from the current chat state). No judge evaluation is
+  required — Cognitive batches run without judges. Reviews are
+  targeted investigations: they NEVER enter representative sampling,
+  PPI or analyzer–judge agreement, and parent usefulness feedback
+  (`guard_parent_feedback`) stays a separate stream.
+- **Incident-review regression candidates**: the shared regression
+  candidate lifecycle derives an `incident_review`-source candidate
+  from every review (correct AND incorrect alerts are both eligible;
+  the incident alert implies the analyzer decision, there is no judge
+  decision) — the same approval, rejection, deduplication,
+  identity-conflict semantics and manual Gold export workflow as the
+  investigation and representative sources, gated by
+  `GUARD_REGRESSION_CANDIDATES_ENABLED`. Approval re-verification in
+  the export reads the latest incident review for the fragment's
+  (incident, assessment). The canonical Gold dataset is never modified
+  automatically.
 - The page composes existing APIs rather than duplicating them:
   notification delivery, AI costs and health gauges come from the
   Operations Center snapshot API (which additionally accepts the

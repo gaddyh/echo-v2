@@ -410,7 +410,7 @@ async def test_correction_latest_verdict_wins_with_full_audit(
         "conflicts": 0,
         "in_gold": 1,
         "rejected_or_unavailable": 0,
-        "by_source": {"investigation": 1, "representative": 0},
+        "by_source": {"investigation": 1, "representative": 0, "incident_review": 0},
     }
     assert len(listing["items"]) == 1
     item = listing["items"][0]
@@ -682,7 +682,7 @@ async def test_approved_candidate_survives_evaluation_deletion(
         "conflicts": 0,
         "in_gold": 0,
         "rejected_or_unavailable": 0,
-        "by_source": {"investigation": 0, "representative": 0},
+        "by_source": {"investigation": 0, "representative": 0, "incident_review": 0},
     }
     async with session_factory() as session:
         rows = (
@@ -1068,6 +1068,7 @@ async def test_representative_label_becomes_candidate(session_factory, clean_db)
     assert listing["summary"]["by_source"] == {
         "investigation": 0,
         "representative": 1,
+        "incident_review": 0,
     }
     assert len(listing["items"]) == 1
     item = listing["items"][0]
@@ -1156,6 +1157,7 @@ async def test_cross_source_same_conversation_one_row_both_sources(
     assert listing["summary"]["by_source"] == {
         "investigation": 1,
         "representative": 1,
+        "incident_review": 0,
     }
     # Both source filters find the shared row.
     representative = await _service(session_factory).list_candidates(
