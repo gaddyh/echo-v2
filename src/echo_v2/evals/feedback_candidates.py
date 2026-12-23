@@ -1296,7 +1296,10 @@ def investigation_identity_conflicts(
 
 
 def cognitive_situation_snapshot(
-    serialized: dict[str, Any], chat_type: str
+    serialized: dict[str, Any],
+    chat_type: str,
+    *,
+    identity_mode: str = "legacy",
 ) -> dict[str, Any]:
     """Normalize one situation's staged input into the shared candidate
     snapshot shape.
@@ -1311,8 +1314,12 @@ def cognitive_situation_snapshot(
     ``(monitored child)`` suffix — identity is never inferred from
     display names), and sanitizes through the ONE shared sanitizer so
     situation snapshots can never drift from the production
-    pseudonymization contract. The situation description and mapping
-    ride along as review context, never as scored labels.
+    pseudonymization contract. In ``stable_pseudonymized`` mode the
+    sanitizer preserves the validated upstream participant identities
+    verbatim (no ``other_N`` renumbering), so sender identifiers stay
+    consistent with their references inside message text. The situation
+    description and mapping ride along as review context, never as scored
+    labels.
     """
     from echo_v2.services.guard_parent_feedback_review_payload import (
         sanitize_conversation_snapshot,
@@ -1338,7 +1345,7 @@ def cognitive_situation_snapshot(
         "situation": serialized.get("situation"),
         "mapped_latest_ids": serialized.get("mapped_latest_ids") or [],
     }
-    return sanitize_conversation_snapshot(snapshot)
+    return sanitize_conversation_snapshot(snapshot, identity_mode=identity_mode)
 
 
 def resolve_cognitive_incident_ground_truth(

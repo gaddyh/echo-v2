@@ -82,6 +82,10 @@ from echo_v2.evals.feedback_candidates import (
     resolve_representative_ground_truth,
 )
 from echo_v2.persistence.orm import GuardRegressionCandidateDecisionRow
+from echo_v2.services.guard_conversation import (
+    GUARD_IDENTITY_MODES,
+    IDENTITY_MODE_LEGACY,
+)
 from echo_v2.services.guard_parent_feedback_review_payload import (
     sanitize_conversation_snapshot,
     snapshot_chat_type,
@@ -91,6 +95,32 @@ from echo_v2.services.guard_parent_feedback_review_payload import (
 __all__ = ["GuardRegressionCandidatesService"]
 
 _logger = logging.getLogger("echo_v2.services.guard_regression_candidates")
+
+# The participant-identity mode of the reviewed assessment, read from
+# the assessment table matching the evaluation's guard type (recorded
+# in diagnostics at analysis time; NULL for historical rows = legacy).
+_ASSESSMENT_IDENTITY_MODE_JOIN = """
+LEFT JOIN LATERAL (
+    SELECT s.diagnostics->>'identity_mode' AS identity_mode
+      FROM guard_simple_assessments s
+     WHERE j.guard_type = 'security' AND s.id = j.assessment_id
+    UNION ALL
+    SELECT e.diagnostics->>'identity_mode'
+      FROM guard_exposure_assessments e
+     WHERE j.guard_type = 'exposure' AND e.id = j.assessment_id
+    UNION ALL
+    SELECT n.diagnostics->>'identity_mode'
+      FROM guard_newsletter_assessments n
+     WHERE j.guard_type = 'newsletter' AND n.id = j.assessment_id
+) ident ON TRUE
+"""
+
+
+def _row_identity_mode(row: Any) -> str:
+    """The assessment's recorded identity mode; legacy for historical rows."""
+    mode = str(row.get("identity_mode") or "").strip()
+    return mode if mode in GUARD_IDENTITY_MODES else IDENTITY_MODE_LEGACY
+
 
 _STATUSES = (
     "awaiting_approval",
@@ -547,7 +577,8 @@ class GuardRegressionCandidatesService:
         Pass ``session`` to read through a caller-owned (uncommitted)
         transaction.
         """
-        query = """
+        query = (
+            """
         WITH latest AS (
             SELECT DISTINCT ON (evaluation_id)
                 id AS review_event_id,
@@ -563,11 +594,16 @@ class GuardRegressionCandidatesService:
                l.reviewer_user_id::text AS reviewer_user_id, l.reviewed_at,
                j.guard_type, j.assessment_id::text AS assessment_id,
                j.child_user_id::text AS child_user_id,
-               j.analyzer_output, j.judge_result, j.serialized_input
+               j.analyzer_output, j.judge_result, j.serialized_input,
+               ident.identity_mode
         FROM latest l
         JOIN guard_judge_evaluations j ON j.id = l.evaluation_id
+        """
+            + _ASSESSMENT_IDENTITY_MODE_JOIN
+            + """
         WHERE j.guard_type <> 'cognitive'
         """
+        )
         params: dict[str, Any] = {}
         if evaluation_id is not None:
             query += " AND l.evaluation_id = CAST(:evaluation_id AS uuid)"
@@ -576,7 +612,8 @@ class GuardRegressionCandidatesService:
         async def _run(active: AsyncSession) -> list[_Derived]:
             rows = (await active.execute(text(query), params)).mappings().all()
             collected = [self._derive_one(row) for row in rows]
-            representative_query = """
+            representative_query = (
+                """
             SELECT s.id::text AS sample_id,
                    s.evaluation_id::text AS evaluation_id,
                    s.assessment_id::text AS assessment_id,
@@ -587,9 +624,13 @@ class GuardRegressionCandidatesService:
                    s.reviewed_at,
                    j.child_user_id::text AS child_user_id,
                    j.judge_result, j.serialized_input,
+                   ident.identity_mode,
                    aux.ground_truth AS auxiliary_labels
             FROM guard_review_samples s
             JOIN guard_judge_evaluations j ON j.id = s.evaluation_id
+            """
+                + _ASSESSMENT_IDENTITY_MODE_JOIN
+                + """
             LEFT JOIN LATERAL (
                 SELECT e.ground_truth
                 FROM guard_judge_review_events e
@@ -600,6 +641,7 @@ class GuardRegressionCandidatesService:
             ) aux ON TRUE
             WHERE s.status = 'reviewed' AND s.human_label IS NOT NULL
             """
+            )
             representative_params: dict[str, Any] = {}
             if evaluation_id is not None:
                 representative_query += (
@@ -685,7 +727,8 @@ class GuardRegressionCandidatesService:
                    j.situation_key,
                    j.child_user_id::text AS child_user_id,
                    j.analyzer_output, j.judge_result, j.serialized_input,
-                   (a.chat_id LIKE '%@g.us') AS is_group
+                   (a.chat_id LIKE '%@g.us') AS is_group,
+                   (a.diagnostics->>'identity_mode') AS identity_mode
             FROM latest l
             JOIN guard_judge_evaluations j ON j.id = l.evaluation_id
             LEFT JOIN guard_simple_assessments a ON a.id = j.assessment_id
@@ -784,7 +827,9 @@ class GuardRegressionCandidatesService:
             snapshot = json.loads(str(row["serialized_input"]))
             if not isinstance(snapshot, dict):
                 raise TypeError("serialized input is not an object")
-            sanitized = sanitize_conversation_snapshot(snapshot)
+            sanitized = sanitize_conversation_snapshot(
+                snapshot, identity_mode=_row_identity_mode(row)
+            )
         except (TypeError, ValueError):
             return _Derived(
                 **common,
@@ -986,7 +1031,9 @@ class GuardRegressionCandidatesService:
                 snapshot={},
             )
         chat_type = "group" if row["is_group"] else "private"
-        snapshot = cognitive_situation_snapshot(serialized, chat_type)
+        snapshot = cognitive_situation_snapshot(
+            serialized, chat_type, identity_mode=_row_identity_mode(row)
+        )
         messages = [m for m in (snapshot.get("messages") or []) if isinstance(m, dict)]
         resolved = resolve_cognitive_ground_truth(
             verdict=verdict,
@@ -1039,7 +1086,9 @@ class GuardRegressionCandidatesService:
             snapshot = json.loads(str(row["serialized_input"]))
             if not isinstance(snapshot, dict):
                 raise TypeError("serialized input is not an object")
-            sanitized = sanitize_conversation_snapshot(snapshot)
+            sanitized = sanitize_conversation_snapshot(
+                snapshot, identity_mode=_row_identity_mode(row)
+            )
         except (TypeError, ValueError):
             return _Derived(
                 **common,

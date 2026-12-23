@@ -154,6 +154,82 @@ identifier:
   review-payload reconstruction (`services/guard_conversation.py::
   resolve_sender_labels`) so the two can never drift.
 
+### Participant identity mode (`GUARD_IDENTITY_MODE`, pseudonymization Phase 1)
+
+`GUARD_IDENTITY_MODE` selects the participant-identity contract for every
+analysis arm (legacy Security/Exposure, Newsletter, Universal and
+Cognitive — the mode is plumbed into all conversation builders and the
+Universal payload builder). Invalid values fail startup loudly
+(`_parse_guard_analysis_mode` precedent); the mode is a pure environment
+change with immediate rollback.
+
+- `legacy` (default): every derivation above stays byte-identical —
+  display-name labels, `other`/`other_N` fallback aliases,
+  `unknown_participant_N` markers, `" (2)"` disambiguation suffixes, and
+  the Universal Builder V2's request-local `P1..Pn` renumbering in
+  chronological first-appearance order. Zero behavior change.
+- `stable_pseudonymized` (Phase 1, **not activated in production until
+  Phase 2 — upstream pseudonymization — is complete**; startup logs an
+  operational warning when active): the incoming participant identity is
+  the persisted `sender_name` — the upstream pseudonym — and it is
+  authoritative. No alias generation, no renumbering, no disambiguation
+  suffixes, no fallback to the raw technical `sender_id`, no reassignment
+  by participant order or window composition — an upstream pseudonym
+  (e.g. `P7`) stays `P7` in the Security/Exposure/Newsletter inputs and
+  in the Universal/Cognitive input (where `build_universal_input`
+  serializes the label verbatim instead of assigning `P1..Pn`).
+  **Identity validation** (both at the label resolution and at the
+  Universal payload serialization): every inbound identity must satisfy
+  the P identifier contract `P[1-9][0-9]{0,3}` — the same shape the
+  pinned cognitive runtime enforces. A missing or invalid identity (blank
+  name, raw phone number, JID, LID, plain display name) fails the batch
+  through the existing `GuardProcessingIntegrityError` mechanism BEFORE
+  any analyzer call — nothing persisted, no model invoked, worker backoff
+  — and the error never embeds the raw value, so raw identities cannot
+  leak through logs, exceptions, telemetry or AI tracing. Preserved
+  unchanged in both modes: message text (including identifier-like tokens
+  inside text), the direction-derived `is_monitored_child` flags, the
+  configured child name and the `"{child name} (monitored child)"`
+  Universal marker, the request-local evidence ids `M1..Mn`, the
+  context-window geometry, the identity gate for unattributed inbound in
+  legacy mode (stable mode rejects unattributed inbound as a missing
+  identity instead of nulling), analyzer and incident-matching logic, and
+  every unrelated privacy/security control.
+- **Diagnostics**: every arm records `identity_mode` in the assessment
+  diagnostics (the legacy Security/Newsletter processors, the Universal
+  adapter `_base_diagnostics`, and the processor's operational-null and
+  `requires_review` paths).
+- **Review reconstruction**: the feedback-review resolver reads the
+  recorded mode (legacy for rows without it, unknown values fail safe to
+  legacy) so a stable-mode assessment reconstructs byte-identically and
+  its `input_content_hash` still verifies; the legacy Security/Exposure
+  input hash never included senders, so those reconstructions are
+  hash-mode-insensitive by construction.
+- **Feedback, review and export consistency**: in stable mode the shared
+  sanitizer (`sanitize_conversation_snapshot`) preserves non-child
+  senders verbatim (they are validated upstream pseudonyms) while the
+  monitored-child sender still maps to `child` and the child-name /
+  id-hashing privacy controls are unchanged — so review run payloads
+  (`build_review_run_payload`, via `RecoveredReviewContext.identity_mode`),
+  representative and investigation regression candidates (the derivation
+  queries read the assessment's recorded mode), cognitive situation
+  snapshots (`cognitive_situation_snapshot`), and approved Gold case
+  fragments all carry the SAME stable identities as the analyzer input
+  ("P7: I spoke with P19" never becomes "other_1: I spoke with P19").
+  The canonical Gold message schema accepts free-form senders (only the
+  `child` label is reserved), so stable identifiers are export-compatible.
+  In legacy mode every one of these surfaces keeps the historical
+  `child`/`other_N` renumbering exactly.
+- **Incident review snapshots**: `GuardIncidentReviewService` accepts
+  the mode; in stable mode the snapshot's message sender is the validated
+  P-format `sender_name` (a missing or invalid identity refuses the
+  review — the existing unfaithful-snapshot refusal — with no raw value
+  in the error), so incident-review-derived candidates inherit the same
+  stable identities. The operator-facing `sender_id` field (mirroring the
+  stored messages rows for authorized operator investigation) is
+  unchanged in both modes and never reaches candidate exports (fragments
+  carry only `id`/`sender`/`text`).
+
 ### Atomic batch commit and duplicate prevention
 
 Security assessment, its judge outbox job, the Exposure assessment (and
@@ -333,7 +409,10 @@ Newsletter routing is unchanged in both modes.
   Short ids `M1..Mn` map reversibly to the persistent UUIDs; the
   monitored child is the explicit `"{child name} (monitored child)"`
   sender (direction-derived, never name-inferred); other participants are
-  pseudonymous `P1..Pn`; `is_saved_contact` is explicit `null` (Echo has
+  pseudonymous `P1..Pn` (in `GUARD_IDENTITY_MODE=stable_pseudonymized`
+  the incoming identity passes through verbatim instead — see the
+  participant identity mode section); `is_saved_contact` is explicit
+  `null` (Echo has
   no saved-contact source; no WAHA calls). `local_datetime` is the batch
   boundary's local time. Every pending message is in `latest_messages`
   (`GuardProcessingIntegrityError` otherwise).

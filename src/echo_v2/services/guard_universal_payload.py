@@ -19,7 +19,11 @@ enrichment semantics:
   rendered as ``"{child name} (monitored child)"`` (never inferred from
   names — direction-derived), other participants get stable pseudonymous
   ``P1..Pn`` ids in chronological first-appearance order. The frozen
-  contract does not serialize other participants' display names.
+  contract does not serialize other participants' display names. In
+  ``GUARD_IDENTITY_MODE=stable_pseudonymized`` the request-local P
+  renumbering is disabled — each non-child sender is the conversation
+  label verbatim, so upstream pseudonyms (``P7``-style) keep their
+  identity across windows and batches.
 - ``is_saved_contact`` is serialized as explicit ``null`` for private
   chats: Echo has no saved-contact source and no WAHA call is introduced.
   ``null`` is one of the evaluated context axes (unknown/unavailable).
@@ -40,6 +44,15 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from echo_v2.domain.guard_simple import SimpleConversation
+from echo_v2.persistence.guard_simple_repositories import (
+    GuardProcessingIntegrityError,
+)
+from echo_v2.services.guard_conversation import (
+    IDENTITY_MODE_LEGACY,
+    IDENTITY_MODE_STABLE_PSEUDONYMIZED,
+    PARTICIPANT_ID_PATTERN,
+    validate_identity_mode,
+)
 
 __all__ = [
     "MAX_UNIVERSAL_TEXT_LENGTH",
@@ -96,7 +109,11 @@ def _local_parts(timestamp: datetime | None, zone: ZoneInfo) -> tuple[str, str] 
     return local.strftime("%Y-%m-%d"), local.strftime("%H:%M:%S")
 
 
-def build_universal_input(conversation: SimpleConversation) -> UniversalInput:
+def build_universal_input(
+    conversation: SimpleConversation,
+    *,
+    identity_mode: str = IDENTITY_MODE_LEGACY,
+) -> UniversalInput:
     """Build the frozen Universal Analyzer input from a built conversation.
 
     The conversation must carry a non-empty pending batch (the processor's
@@ -104,10 +121,24 @@ def build_universal_input(conversation: SimpleConversation) -> UniversalInput:
     message before this runs). Raises ``ValueError`` on contract violations
     that indicate a processing-integrity problem — never silently drops a
     selected pending message from the input.
+
+    ``identity_mode='stable_pseudonymized'`` disables the request-local
+    ``P1..Pn`` renumbering: each non-child message's sender is the
+    conversation label verbatim, so an upstream pseudonym (e.g. ``P7``)
+    keeps its identity regardless of which participants appear in the
+    current window. The label must satisfy the P identifier contract —
+    a missing or invalid identity raises
+    ``GuardProcessingIntegrityError`` before any model call (no raw
+    phone numbers, JIDs or LIDs in the payload, and no raw value in
+    the error). The monitored child keeps the explicit
+    ``"{child name} (monitored child)"`` marker, and the short message
+    ids ``M1..Mn`` stay request-local and deterministic in both modes
+    (evidence ids are unchanged).
     """
     child_name = conversation.child_name.strip()
     if not child_name:
         raise ValueError("Universal input requires the monitored child name")
+    validate_identity_mode(identity_mode)
     chat_type = conversation.chat_type
     if chat_type not in UNIVERSAL_CONTEXT_LIMITS:
         raise ValueError(f"Universal input does not support chat type {chat_type!r}")
@@ -139,6 +170,12 @@ def build_universal_input(conversation: SimpleConversation) -> UniversalInput:
 
     # Stable pseudonymous participant ids within this request, in
     # chronological first-appearance order over the serialized sections.
+    # In stable_pseudonymized mode the incoming identity is authoritative:
+    # the conversation label passes through verbatim — no renumbering by
+    # window composition or participant order — and must satisfy the P
+    # identifier contract, so a raw phone number, JID or LID can never
+    # reach the model input (defense in depth behind the validated
+    # conversation builder; the pinned cognitive runtime re-validates).
     participant_index = 0
     participant_ids: dict[str, str] = {}
     rendered_messages = []
@@ -147,6 +184,13 @@ def build_universal_input(conversation: SimpleConversation) -> UniversalInput:
     for message in combined:
         if message.is_monitored_child:
             sender = "monitored_child"
+        elif identity_mode == IDENTITY_MODE_STABLE_PSEUDONYMIZED:
+            sender = message.sender
+            if not PARTICIPANT_ID_PATTERN.fullmatch(sender):
+                raise GuardProcessingIntegrityError(
+                    "stable_pseudonymized identity mode requires a valid "
+                    f"P-format participant identifier on message {message.id}"
+                )
         else:
             if message.sender not in participant_ids:
                 participant_index += 1

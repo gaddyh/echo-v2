@@ -21,7 +21,11 @@ from echo_v2.persistence.guard_simple_repositories import (
     GuardProcessingIntegrityError,
     GuardSimpleAssessmentRepository,
 )
-from echo_v2.services.guard_conversation import SimpleGuardConversationBuilder
+from echo_v2.services.guard_conversation import (
+    IDENTITY_MODE_LEGACY,
+    SimpleGuardConversationBuilder,
+    validate_identity_mode,
+)
 from echo_v2.services.guard_exposure_analyzer import ExposureAnalyzer
 from echo_v2.services.guard_simple_analyzer import SimpleSafetyAnalyzer
 from echo_v2.services.media_enrichment import MediaEnrichmentService
@@ -58,6 +62,7 @@ class GuardSimpleProcessor:
         enrichment_service: MediaEnrichmentService | None = None,
         max_messages: int = DEFAULT_SIMPLE_GUARD_MESSAGE_CAP,
         max_new_messages: int = DEFAULT_SIMPLE_GUARD_MAX_NEW_MESSAGES,
+        identity_mode: str = IDENTITY_MODE_LEGACY,
     ) -> None:
         if max_messages < 1:
             raise ValueError("max_messages must be positive")
@@ -69,11 +74,13 @@ class GuardSimpleProcessor:
         self._exposure_analyzer = exposure_analyzer
         self._assessments = assessment_repo
         self._timezone_resolver = timezone_resolver
+        self._identity_mode = validate_identity_mode(identity_mode)
         self._builder = conversation_builder or SimpleGuardConversationBuilder(
             message_repo,
             max_messages=max_messages,
             max_new_messages=max_new_messages,
             enrichment_service=enrichment_service,
+            identity_mode=self._identity_mode,
         )
 
     async def process(
@@ -302,6 +309,10 @@ class GuardSimpleProcessor:
             created_at=datetime.now(timezone.utc),
             diagnostics={
                 **current.diagnostics,
+                # The participant-identity contract this assessment was
+                # analyzed under — the feedback-review reconstruction and
+                # the candidate sanitization read it to stay consistent.
+                "identity_mode": self._identity_mode,
                 "incomplete_media_evidence": conversation.incomplete_media_evidence,
                 "retryable_media_evidence": any(
                     message.enrichment_status in {"pending", "processing", "failed"}

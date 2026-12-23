@@ -52,9 +52,22 @@ certification of compliance.
 | 360dialog | Parent phone, child name, alert summary text | Parent notifications (WhatsApp Business templates) | ✅ templates; no raw excerpts sent |
 
 **Anonymization actually applied before AI:** participant senders are
-pseudonymized to role labels (`child`, `other_1`, …) in
-`services/guard_conversation.py`; child's name and chat ID are sent; message
-text is sent unredacted. No other redaction exists.
+labeled with their display names in
+`services/guard_conversation.py` (with deterministic pseudonymous fallback
+labels `other_N`/`unknown_participant_N` when a display name is
+unavailable — never a technical identifier or JID); the child's
+configured name and chat type are sent; message text is sent unredacted.
+`GUARD_IDENTITY_MODE=stable_pseudonymized` (Phase 1 of the
+pseudonymization architecture, default `legacy`, not activated in
+production until Phase 2 upstream pseudonymization is complete) instead
+passes the incoming persisted identities through the analysis pipeline
+verbatim — it presumes the upstream pseudonymization layer (Phase 2)
+already replaced display names with stable P-identifier pseudonyms
+before persistence, validates every identity against that contract
+before any AI call (a missing or invalid identity — including raw phone
+numbers, JIDs and LIDs — fails the batch with no raw value in the
+error), and preserves the same stable identities through review
+payloads, candidate exports and Gold cases. No other redaction exists.
 
 **Guard judge evaluation (new, default off):** when enabled, each judge receives
 both the exact current analyzer input and its complete assessment output. The judge
