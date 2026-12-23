@@ -28,15 +28,21 @@ Division of authority:
   P identifiers, the service validates them against the P contract
   and never allocates, renumbers or overrides one. The model may only
   LINK a mention to an existing roster/sender P identifier.
-- External entities (named non-participants) receive durable E labels
-  staged through the external-entity registry state supplied with the
-  request (see ``guard_external_entity_registry.py``): consistent
-  across batches, restarts and days — no rotation.
+- UNIFIED IDENTITY NAMESPACE (Phase 2C revision): every third-party
+  person — active sender or merely mentioned — holds a P identifier
+  from the ONE shared allocation sequence of the persistent
+  participant identity registry. The request carries the scope's
+  unified state (sender and name key mappings); mentioned people whose
+  name keys exist keep their P across batches, restarts and days — no
+  rotation, no second counter. Ambiguity between KNOWN candidates is
+  preserved deterministically as an alternative-identity token
+  (``monitored_child/P3``, ``P1/P3``) — never a new identity for the
+  ambiguity, never a guessed resolution.
 
 HMAC secret authority (single source): the service is constructed
 with the dedicated ``GUARD_IDENTITY_HMAC_SECRET`` and uses it
 EXCLUSIVELY — the request never carries a secret, so the service and
-both registries (participant + external-entity) can never diverge on
+the registry can never diverge on
 key material. A request built against state loaded under a different
 secret refuses loudly (scope-binding failure), never a silently
 forked namespace. The secret appears in no log, error or
@@ -99,10 +105,15 @@ from guardmyteen_ai.identity_pseudonymizer import (
     IdentityPlanError,
     IdentityPseudonymizer,
     IdentityRun,
-    _alias_matches,
+)
+from guardmyteen_ai.identity_pseudonymizer import (
+    _deterministic_alternatives as _runtime_alternative_candidates,
 )
 from guardmyteen_ai.identity_pseudonymizer import (
     _matches_child_variant as _surface_matches_child_variant,
+)
+from guardmyteen_ai.identity_pseudonymizer import (
+    _roster_names as _runtime_roster_names,
 )
 from guardmyteen_ai.identity_pseudonymizer import (
     apply_identity_plan as _apply_identity_plan,
@@ -110,13 +121,10 @@ from guardmyteen_ai.identity_pseudonymizer import (
 from guardmyteen_ai.pseudonymization import _normalized
 
 from echo_v2.services.guard_conversation import PARTICIPANT_ID_PATTERN
-from echo_v2.services.guard_external_entity_registry import (
-    GuardExternalEntityStaging,
-    GuardExternalEntityState,
-    package_external_entity_state,
-    staged_external_entity_state,
+from echo_v2.services.guard_identity_registry import (
+    GuardUnifiedIdentityState,
+    key_verification_fingerprint,
 )
-from echo_v2.services.guard_identity_registry import key_verification_fingerprint
 
 __all__ = [
     "DEFAULT_GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY",
@@ -140,7 +148,7 @@ _logger = logging.getLogger("echo_v2.services.guard_pseudonymization")
 #: Service (adapter) version — bumped when this module's mapping or
 #: contract changes. The detection prompt/plan semantics are the
 #: pinned package's own ``identity-pseudonymization-v3`` version.
-GUARD_PSEUDONYMIZATION_SERVICE_VERSION = "2026-12-23.2"
+GUARD_PSEUDONYMIZATION_SERVICE_VERSION = "2026-12-23.3"
 
 #: The monitored-child sender marker on request messages (mapped to
 #: the envelope form ``"<child name> (monitored child)"`` — the exact
@@ -277,9 +285,12 @@ class GuardPseudonymizationRequest:
     identifiers, the trusted-upstream participant roster (P identifier
     → known display names/aliases), up to 10 previously pseudonymized
     context messages (passed through byte-identically, never
-    re-transformed) and the existing external-entity registry state
-    for the scope. The request never carries an HMAC secret — the
-    service's configured secret is the single key authority.
+    re-transformed) and the UNIFIED identity state of the scope — the
+    persistent registry's sender and name key mappings (one P
+    namespace; a person mentioned in a previous batch keeps their P
+    even when not sending in this one). The request never carries an
+    HMAC secret — the service's configured secret is the single key
+    authority.
     """
 
     monitored_child_name: str
@@ -289,31 +300,40 @@ class GuardPseudonymizationRequest:
     participant_roster: Mapping[str, Sequence[str]] = field(default_factory=dict)
     monitored_child_aliases: tuple[str, ...] = ()
     context_messages: tuple[GuardPseudonymizationMessage, ...] = ()
-    external_entity_state: GuardExternalEntityState | None = None
+    identity_state: GuardUnifiedIdentityState | None = None
+    # Persisted HISTORICAL alias candidates (alias hash → P labels): the
+    # labels of every participant historically associated with a name —
+    # loaded from the unified registry, never a plaintext name. Drives
+    # deterministic alternative-identity resolution for mentions of
+    # inactive participants (and same-name collisions across batches).
+    historical_alias_candidates: Mapping[str, Sequence[str]] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(frozen=True)
 class GuardPseudonymizationResult:
     """The explicit result/failure contract.
 
-    ``status`` is ``ready`` (validated plan applied; staged entity
-    state included — the caller MAY commit it), ``review_required``
-    (validated plan applied, but coverage gaps or unresolved ambiguous
-    mentions need attention; the candidate messages are returned for
-    review only — NEVER committed, no staged entity state) or
-    ``unresolved`` (no candidate: invalid input, invalid/unrepaired
-    plan, provider failure, timeout or a child-alias protection
-    refusal). ``auto_resolved_ambiguous`` counts ambiguous mentions
-    the deterministic resolver settled (child-alias corroboration or
-    same-name participant collisions — never a guessed participant).
-    ``counts`` are the deterministic role counts;
-    ``coverage_candidate_count`` counts boundary-valid occurrences of
-    already-detected/roster names the plan did not classify
-    (candidates, not confirmed misses). Token usage is reported when
-    the provider reports it (``None`` = missing telemetry, never
-    zero). ``failure_code`` is sanitized — never raw content, names or
-    identifiers. Transformed message texts are sensitive:
-    representation-suppressed.
+    ``status`` is ``ready`` (validated plan applied; the staged
+    name-key entities included — the caller MAY commit them through the
+    unified registry), ``review_required`` (validated plan applied,
+    but coverage gaps or unresolved ambiguous mentions need attention;
+    the candidate messages are returned for review only — NEVER
+    committed, no staged entities) or ``unresolved`` (no candidate:
+    invalid input, invalid/unrepaired plan, provider failure, timeout
+    or a child-alias protection refusal). ``auto_resolved_ambiguous``
+    counts ambiguous mentions the deterministic resolver settled into
+    explicit alternative-identity tokens (never a guessed participant,
+    never a new identity for the ambiguity). ``counts`` are the
+    deterministic role counts (``alternatives`` counts
+    alternative-identity tokens); ``coverage_candidate_count`` counts
+    boundary-valid occurrences of already-detected/roster names the
+    plan did not classify (candidates, not confirmed misses). Token
+    usage is reported when the provider reports it (``None`` = missing
+    telemetry, never zero). ``failure_code`` is sanitized — never raw
+    content, names or identifiers. Transformed message texts are
+    sensitive: representation-suppressed.
     """
 
     status: Literal["ready", "review_required", "unresolved"]
@@ -321,7 +341,7 @@ class GuardPseudonymizationResult:
     messages: tuple[GuardPseudonymizationMessage, ...] | None = field(
         default=None, repr=False
     )
-    staged_entity_state: GuardExternalEntityStaging | None = None
+    staged_entities: Mapping[str, str] | None = None
     counts: Mapping[str, int] = field(default_factory=dict)
     coverage_candidate_count: int = 0
     auto_resolved_ambiguous: int = 0
@@ -434,7 +454,7 @@ class GuardPseudonymizationService:
             run: IdentityRun | None = None,
             failure_code: str | None = None,
             messages: tuple[GuardPseudonymizationMessage, ...] | None = None,
-            staged: GuardExternalEntityStaging | None = None,
+            staged: Mapping[str, str] | None = None,
             counts: Mapping[str, int] | None = None,
             coverage: int = 0,
             auto_resolved: int = 0,
@@ -443,7 +463,7 @@ class GuardPseudonymizationService:
                 status=status,
                 service_version=GUARD_PSEUDONYMIZATION_SERVICE_VERSION,
                 messages=messages,
-                staged_entity_state=staged,
+                staged_entities=staged,
                 counts=counts or {},
                 coverage_candidate_count=coverage,
                 auto_resolved_ambiguous=auto_resolved,
@@ -458,8 +478,8 @@ class GuardPseudonymizationService:
         failure = self._validate_request(request)
         if failure is not None:
             return result("unresolved", failure_code=failure)
-        entity_state = request.external_entity_state
-        assert entity_state is not None
+        identity_state = request.identity_state
+        assert identity_state is not None
 
         # -- 2. Build the envelope, roster and package registry ------
         child = request.monitored_child_name
@@ -499,19 +519,27 @@ class GuardPseudonymizationService:
             for participant, aliases in request.participant_roster.items()
         }
         try:
-            package_state = package_external_entity_state(
-                self._hmac_secret.value, entity_state
+            # The unified registry state: the caller's persistent sender
+            # and name key mappings seed the pinned runtime's ONE label
+            # namespace (next_p continues the shared durable sequence).
+            # A state loaded under a DIFFERENT secret fails its scope
+            # binding here — the single-secret authority guarantees the
+            # service and the registry can never diverge.
+            fresh = ChatIdentityRegistry(
+                key=self._hmac_secret.value, scope=identity_state.scope
             )
             registry = ChatIdentityRegistry(
                 key=self._hmac_secret.value,
-                scope=entity_state.scope,
-                state=package_state,
+                scope=identity_state.scope,
+                state={
+                    "version": str(IDENTITY_RUNTIME_VERSION),
+                    "scope_hash": fresh.snapshot()["scope_hash"],
+                    "participants": dict(identity_state.sender_keys),
+                    "entities": dict(identity_state.name_keys),
+                    "next_p": identity_state.next_label,
+                },
             )
         except ValueError:
-            # Sanitized: package errors never embed content. A state
-            # loaded under a DIFFERENT secret fails its scope binding
-            # here — the single-secret authority guarantees the
-            # service and both registries can never diverge.
             return result("unresolved", failure_code="registry_state_invalid")
 
         # -- 3. Run the pinned detector (AI + deterministic plan) -----
@@ -534,52 +562,69 @@ class GuardPseudonymizationService:
         if self._plan_replaces_child_alias(run.plan, request):
             return result("unresolved", run=run, failure_code="child_alias_protection")
 
-        # -- 5. Deterministic ambiguity resolution (no model call) ----
+        # -- 5. Deterministic ambiguity amendment (no model call) ------
+        # Ambiguous mentions (and other_person mentions whose surface
+        # matches SEVERAL roster participants) with a supported
+        # candidate set become explicit alternative-identity tokens
+        # (monitored_child/P3, P1/P3): preserved uncertainty between
+        # KNOWN candidates — never a new identity for the ambiguity,
+        # never a guessed resolution, never an invented candidate.
         plan = run.plan
         auto_resolved = 0
-        if run.status == "review_required" and self._auto_resolve_ambiguities:
-            resolved = self._resolve_ambiguous_mentions(plan, request)
-            if resolved is not None:
+        if self._auto_resolve_ambiguities and plan is not None:
+            amended = self._amend_ambiguous_mentions(plan, request, registry)
+            if amended is not None:
                 try:
                     (
-                        resolved_output,
-                        resolved_counts,
-                        resolved_gaps,
-                        resolved_state,
+                        amended_output,
+                        amended_counts,
+                        amended_gaps,
+                        amended_state,
                     ) = _apply_identity_plan(
-                        conversation, resolved, roster=roster, registry=registry
+                        conversation,
+                        amended,
+                        roster=roster,
+                        registry=registry,
+                        historical_alias_candidates=request.historical_alias_candidates
+                        or None,
                     )
-                    if self._plan_replaces_child_alias(resolved, request):
+                    if self._plan_replaces_child_alias(amended, request):
                         raise IdentityPlanError("child alias protection")
                     auto_resolved = sum(
                         1
-                        for before, after in zip(plan.mentions, resolved.mentions)
-                        if before.role == "ambiguous" and after.role != "ambiguous"
+                        for before, after in zip(plan.mentions, amended.mentions)
+                        if (
+                            after.alternatives is not None
+                            and before.alternatives is None
+                        )
+                        or (before.role == "ambiguous" and after.role != "ambiguous")
                     )
                     run = replace(
                         run,
                         status=(
                             "review_required"
-                            if resolved_gaps or resolved_counts.get("ambiguous")
+                            if amended_gaps or amended_counts.get("ambiguous")
                             else "ready"
                         ),
-                        conversation=resolved_output,
-                        counts=resolved_counts,
-                        coverage_candidates=resolved_gaps,
-                        registry_state=resolved_state,
+                        conversation=amended_output,
+                        counts=amended_counts,
+                        coverage_candidates=amended_gaps,
+                        registry_state=amended_state,
                     )
-                    plan = resolved
+                    plan = amended
                 except (IdentityPlanError, ValueError, TypeError, KeyError):
                     # The amended plan failed the deterministic
-                    # validation: keep the ORIGINAL review-required
-                    # candidate — never a downgraded fallback.
+                    # validation: keep the ORIGINAL candidate — never a
+                    # downgraded fallback.
                     auto_resolved = 0
 
-        # -- 6. Staged entity state ----------------------------------
-        try:
-            staged = staged_external_entity_state(entity_state, run.registry_state)
-        except ValueError:
-            return result("unresolved", run=run, failure_code="registry_state_invalid")
+        # -- 6. Staged identity entities ------------------------------
+        # The runtime's staged entity map (name keys → unified P labels).
+        # The caller diffs it against the loaded state and commits the
+        # new keys through the unified registry (append-only).
+        staged_entities: Mapping[str, str] | None = None
+        if run.registry_state is not None:
+            staged_entities = dict(run.registry_state.get("entities", {}))
 
         # -- 7. Map the transform back onto the caller's messages ----
         output = run.conversation
@@ -625,15 +670,15 @@ class GuardPseudonymizationService:
         status: Literal["ready", "review_required"] = (
             "ready" if run.status == "ready" else "review_required"
         )
-        # The staged entity state is returned ONLY on ready: a
-        # review_required run must never commit entity state (the
-        # batch is re-run after review; re-staging from unchanged
-        # durable state is deterministic).
+        # The staged entities are returned ONLY on ready: a
+        # review_required run must never commit name keys (the batch is
+        # re-run after review; re-staging from unchanged durable state
+        # is deterministic).
         return result(
             status,
             run=run,
             messages=tuple(messages),
-            staged=staged if status == "ready" else None,
+            staged=staged_entities if status == "ready" else None,
             counts=dict(run.counts),
             coverage=len(run.coverage_candidates),
             auto_resolved=auto_resolved,
@@ -710,8 +755,8 @@ class GuardPseudonymizationService:
                     return "invalid_input"
         if len(json.dumps(dict(roster), ensure_ascii=False)) > MAX_ROSTER_BYTES:
             return "invalid_input"
-        state = request.external_entity_state
-        if not isinstance(state, GuardExternalEntityState):
+        state = request.identity_state
+        if not isinstance(state, GuardUnifiedIdentityState):
             return "invalid_input"
         if state.scope != scope:
             return "invalid_input"
@@ -725,6 +770,24 @@ class GuardPseudonymizationService:
             IDENTITY_RUNTIME_VERSION
         ):
             return "registry_runtime_mismatch"
+        for label in (
+            *state.sender_keys.values(),
+            *state.name_keys.values(),
+            *(l for ls in state.collision_keys.values() for l in ls),
+        ):
+            if not PARTICIPANT_ID_PATTERN.fullmatch(label):
+                return "invalid_input"
+        historical = request.historical_alias_candidates
+        if not isinstance(historical, Mapping):
+            return "invalid_input"
+        for labels in historical.values():
+            if not isinstance(labels, Sequence) or isinstance(labels, str):
+                return "invalid_input"
+            for label in labels:
+                if not isinstance(label, str) or not (
+                    PARTICIPANT_ID_PATTERN.fullmatch(label)
+                ):
+                    return "invalid_input"
         return None
 
     def _child_words(self, request: GuardPseudonymizationRequest) -> set[str]:
@@ -763,86 +826,118 @@ class GuardPseudonymizationService:
                 return True
         return False
 
-    def _resolve_ambiguous_mentions(
-        self, plan: IdentityPlan, request: GuardPseudonymizationRequest
+    def _amend_ambiguous_mentions(
+        self,
+        plan: IdentityPlan,
+        request: GuardPseudonymizationRequest,
+        registry: ChatIdentityRegistry | None = None,
     ) -> IdentityPlan | None:
-        """Deterministically settle the two SAFE ambiguity classes.
+        """Deterministically amend ambiguous mentions (no model call).
 
         Class 1 — child-alias corroboration: an ambiguous mention
-        whose surface matches a known child alias (the pinned
-        runtime's matching: exact normalization, expressive
-        elongation, attached Hebrew prefixes) while NO roster
-        participant matches the surface, resolves to
-        ``monitored_child`` (the mention is preserved either way —
-        only the status and counts change; same-name collisions with
-        the roster stay ambiguous).
+        whose surface matches a known child alias (the pinned runtime's
+        matching: exact normalization, expressive elongation, attached
+        Hebrew prefixes) while NO roster participant matches the
+        surface, resolves to ``monitored_child`` (the mention is
+        preserved either way — only the status and counts change;
+        same-name collisions with the roster stay ambiguous).
 
-        Class 2 — same-name participant collision: an ambiguous
-        mention whose surface matches SEVERAL roster participants
-        (never uniquely one) resolves to ``other_person`` with a fresh
-        local entity id — the pinned runtime's own guidance for an
-        unidentifiable participant (never a guessed P identifier).
+        Class 2 — explicit alternative identities: an ambiguous
+        mention, or an ``other_person`` mention whose surface matches
+        SEVERAL roster participants, whose deterministic candidate set
+        (the runtime's own matchers — roster participants plus the
+        monitored child when the surface matches a child name/alias
+        word) holds at least two candidates, is amended with explicit
+        ``alternatives``: the transform replaces the surface with the
+        slash-separated token (``monitored_child/P3``, ``P1/P3``).
+        Preserved uncertainty between KNOWN candidates — never a new
+        identity for the ambiguity, never a guessed resolution, never
+        an invented candidate; a single candidate stays ambiguous
+        (review) because resolving it would be a guess.
 
-        Everything else returns ``None`` (unchanged — still requires
-        review). The amended plan is re-validated by the pinned
-        deterministic transform by the caller; a failed amendment is
-        discarded in favor of the original plan.
+        Everything else is unchanged (``None``). The amended plan is
+        re-validated by the pinned deterministic transform; a failed
+        amendment is discarded in favor of the original plan.
         """
         mentions = list(plan.mentions)
-        if not any(mention.role == "ambiguous" for mention in mentions):
+        convertible = [
+            mention
+            for mention in mentions
+            if mention.role == "ambiguous"
+            or (
+                mention.role == "other_person"
+                and mention.alternatives is None
+                and mention.entity_id is not None
+            )
+        ]
+        if not convertible:
             return None
         child_words = self._child_words(request)
-        by_alias: dict[str, set[str]] = {}
-        for participant, aliases in request.participant_roster.items():
-            for alias in aliases:
-                by_alias.setdefault(_normalized(alias), set()).add(participant)
-
-        def matching_participants(surface: str) -> set[str]:
-            return {
-                participant
-                for alias, participants in by_alias.items()
-                if _alias_matches(surface, alias)
-                for participant in participants
-            }
-
-        next_local_entity = 1 + max(
-            (
-                int(mention.entity_id[1:])
-                for mention in mentions
-                if mention.role == "other_person" and mention.entity_id
-            ),
-            default=0,
-        )
+        by_alias = _runtime_roster_names(request.participant_roster)
+        participants = set(request.participant_roster) | {
+            message.sender
+            for message in (*request.context_messages, *request.new_messages)
+            if isinstance(message.sender, str)
+            and PARTICIPANT_ID_PATTERN.fullmatch(message.sender)
+        }
+        historical = request.historical_alias_candidates or None
         changed = False
         for index, mention in enumerate(mentions):
-            if mention.role != "ambiguous":
-                continue
-            participants = matching_participants(mention.surface)
-            if not participants and _surface_matches_child_variant(
-                mention.surface, child_words
-            ):
-                # Class 1: corroborated child alias, no competing
-                # roster identity — preserve as the monitored child.
-                mentions[index] = mention.model_copy(
-                    update={
-                        "role": "monitored_child",
-                        "entity_id": None,
-                        "evidence_message_id": None,
-                    }
+            if mention.role == "ambiguous":
+                candidates = _runtime_alternative_candidates(
+                    mention.surface,
+                    by_alias,
+                    child_words,
+                    participants,
+                    registry,
+                    historical,
                 )
-                changed = True
-            elif len(participants) > 1:
-                # Class 2: a roster alias several participants share —
-                # an unidentifiable person, never a guessed P link.
-                mentions[index] = mention.model_copy(
-                    update={
-                        "role": "other_person",
-                        "entity_id": f"E{next_local_entity}",
-                        "evidence_message_id": None,
-                    }
+                if candidates == {"monitored_child"}:
+                    # Class 1: corroborated child alias, no competing
+                    # roster identity — preserve as the monitored child.
+                    mentions[index] = mention.model_copy(
+                        update={
+                            "role": "monitored_child",
+                            "entity_id": None,
+                            "evidence_message_id": None,
+                            "alternatives": None,
+                        }
+                    )
+                    changed = True
+                elif len(candidates) >= 2:
+                    # Class 2: known competing identities — explicit
+                    # alternative-identity token.
+                    mentions[index] = mention.model_copy(
+                        update={
+                            "entity_id": None,
+                            "evidence_message_id": None,
+                            "alternatives": sorted(candidates),
+                        }
+                    )
+                    changed = True
+            elif mention.role == "other_person" and mention.alternatives is None:
+                candidates = _runtime_alternative_candidates(
+                    mention.surface,
+                    by_alias,
+                    child_words,
+                    participants,
+                    registry,
+                    historical,
                 )
-                next_local_entity += 1
-                changed = True
+                if len(candidates) >= 2:
+                    # The detector treated a shared roster name as an
+                    # unidentifiable person; the candidates are known —
+                    # represent the ambiguity instead of allocating a
+                    # new identity for it.
+                    mentions[index] = mention.model_copy(
+                        update={
+                            "role": "ambiguous",
+                            "entity_id": None,
+                            "evidence_message_id": None,
+                            "alternatives": sorted(candidates),
+                        }
+                    )
+                    changed = True
         if not changed:
             return None
         return IdentityPlan(mentions=mentions)

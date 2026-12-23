@@ -1027,3 +1027,63 @@ async def test_video_link_previously_link_summary_reanalyzed_under_new_version()
     assert result_new.enrichment.kind is EnrichmentKind.VIDEO_LINK_SUMMARY
     assert result_new.enrichment.enrichment_version == "2026-10-24.video_link.1"
     assert "יוטיוב" in result_new.effective_text
+
+
+# --- derived-text pseudonymization boundary (Phase 2C) -----------------------
+
+
+class PseudonymizingTransform:
+    """A stand-in DerivedTextTransform: appends a marker."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def __call__(self, message: Message, text: str) -> str:
+        self.calls.append(text)
+        return f"[P]{text}"
+
+
+class RefusingTransform:
+    async def __call__(self, message: Message, text: str) -> str:
+        from echo_v2.services.waha_stable_ingestion import (
+            GuardDerivedTextPseudonymizationError,
+        )
+
+        raise GuardDerivedTextPseudonymizationError("review_required")
+
+
+async def test_derived_text_transform_applied_before_persistence() -> None:
+    repo = InMemoryMessageEnrichmentRepository()
+    summarizer = Summarizer()
+    transform = PseudonymizingTransform()
+    result = (
+        await service(
+            repo,
+            summarizer,
+            derived_text_transform=transform,
+        ).enrich([image()])
+    )[0]
+    # The transform saw the raw derived text and the DURABLE enrichment
+    # carries the transformed text only.
+    assert transform.calls == ["a threatening image"]
+    assert result.effective_text == "[P]a threatening image"
+    assert repo.records[("message-1", "2026-10-17.1")].text == "[P]a threatening image"
+
+
+async def test_derived_text_refusal_never_persists_raw_text() -> None:
+    repo = InMemoryMessageEnrichmentRepository()
+    summarizer = Summarizer()
+    result = (
+        await service(
+            repo,
+            summarizer,
+            derived_text_transform=RefusingTransform(),
+        ).enrich([image()])
+    )[0]
+    # The refusal takes the enrichment failure path (retryable, sanitized
+    # error): nothing is persisted — never the raw derived text.
+    record = repo.records[("message-1", "2026-10-17.1")]
+    assert record.text is None
+    assert record.status is EnrichmentStatus.FAILED
+    assert result.effective_text == ""
+    assert "review_required" in (record.error or "")

@@ -323,6 +323,15 @@ def create_app() -> FastAPI:
     from echo_v2.services.waha_chat_metadata_sync import WahaChatMetadataSyncService
     from echo_v2.services.waha_session_service import WahaSessionService
 
+    # The participant identity mode is parsed once, early: the WAHA
+    # chat-metadata display-name sync and the stable ingestion pipeline
+    # below both branch on it (see _parse_guard_identity_mode for the
+    # mode semantics and the stability warning).
+    guard_identity_mode = _parse_guard_identity_mode(
+        os.environ.get("GUARD_IDENTITY_MODE")
+    )
+    stable_identity_mode = guard_identity_mode == "stable_pseudonymized"
+
     waha_settings = load_waha_settings()
     waha_provisioner = WahaProvisioner(
         sessions=repos.waha_sessions,
@@ -353,8 +362,18 @@ def create_app() -> FastAPI:
     # agent fetches the names from its local WAHA and the result is
     # applied by the session service. Flag-gated: default off, zero
     # behavior change when disabled (no commands are ever enqueued).
+    # In stable-pseudonymized mode the sync is deliberately disabled:
+    # its raw chat display names are third-party identifying data, and
+    # its raw chat ids can never match the pseudonymized chat ids the
+    # stable ingestion persists (the names would never apply anyway).
     waha_chat_metadata_sync: WahaChatMetadataSyncService | None = None
-    if waha_settings.chat_metadata_enabled:
+    if stable_identity_mode and waha_settings.chat_metadata_enabled:
+        _logger.warning(
+            "WAHA chat metadata sync is disabled in stable-pseudonymized mode: "
+            "raw chat display names are third-party identifying data and raw "
+            "chat ids never match pseudonymized chat ids"
+        )
+    elif waha_settings.chat_metadata_enabled:
         waha_chat_metadata_sync = WahaChatMetadataSyncService(
             sessions=repos.waha_sessions,
             chat_state_repo=repos.chat_state,
@@ -547,22 +566,124 @@ def create_app() -> FastAPI:
         )
 
     # --- Guard participant identity mode (pseudonymization Phase 1) ----------
-    # See _parse_guard_identity_mode for the mode semantics. The default
-    # ``legacy`` keeps every participant-label derivation byte-identical;
-    # ``stable_pseudonymized`` passes incoming identities through verbatim.
-    # Invalid values fail startup loudly — never a silent default. The
-    # stable mode is NOT activated in production until Phase 2 (upstream
-    # pseudonymization) is complete.
-    guard_identity_mode = _parse_guard_identity_mode(
-        os.environ.get("GUARD_IDENTITY_MODE")
-    )
+    # Parsed once above (the WAHA metadata sync and the stable pipeline
+    # branch on it). The default ``legacy`` keeps every participant-label
+    # derivation byte-identical; ``stable_pseudonymized`` passes incoming
+    # identities through verbatim AND activates the Phase 2C stable WAHA
+    # ingestion pipeline below (pseudonymization before the first durable
+    # write). Invalid values fail startup loudly — never a silent default.
+    # The stable mode is NOT activated in production until the Phase 2D
+    # verification and the Phase 2E cutover approval.
     if guard_identity_mode != "legacy":
         _logger.warning(
             "GUARD_IDENTITY_MODE=%s active: incoming participant identities are "
-            "passed through verbatim (no alias generation, no P-renumbering). "
-            "This mode presumes Phase 2 upstream pseudonymization — do not "
-            "enable it in production before Phase 2 is complete.",
+            "passed through verbatim (no alias generation, no P-renumbering), "
+            "and WAHA ingestion pseudonymizes before the first durable write "
+            "(Phase 2C). Do not enable it in production before the Phase 2D "
+            "verification and the Phase 2E cutover approval.",
             guard_identity_mode,
+        )
+
+    # --- WAHA stable-pseudonymized ingestion (pseudonymization Phase 2C) ----
+    # Fail-closed configuration: the complete stable pipeline (Phase 2A
+    # registry + Phase 2B service + sanitized inbox + failure records)
+    # either constructs or startup refuses — never a silent legacy
+    # fallback for a mode that promised pseudonymization. Legacy mode
+    # constructs nothing: zero AI calls, zero behavior change.
+    stable_waha_ingestion: Any | None = None
+    derived_text_pseudonymizer: Any | None = None
+    pseudonymization_http_client: Any | None = None
+    if stable_identity_mode:
+        from echo_v2.persistence.postgres_guard_identity import (
+            PostgresGuardParticipantIdentityRepository,
+        )
+        from echo_v2.persistence.postgres_waha_ingestion_failures import (
+            PostgresWahaIngestionFailureRepository,
+        )
+        from echo_v2.persistence.user_repository import PostgresUserRepository
+        from echo_v2.services.guard_identity_registry import (
+            GuardParticipantIdentityRegistry,
+            parse_guard_identity_hmac_secret,
+        )
+        from echo_v2.services.guard_pseudonymization import (
+            build_guard_pseudonymization_service,
+            load_guard_pseudonymization_settings,
+        )
+        from echo_v2.services.waha_stable_ingestion import (
+            DerivedTextPseudonymizer,
+            WahaStableIngestionService,
+            load_waha_stable_ingestion_settings,
+        )
+
+        pseudonymization_settings = load_guard_pseudonymization_settings()
+        if pseudonymization_settings is None:
+            raise RuntimeError(
+                "GUARD_IDENTITY_MODE=stable_pseudonymized requires "
+                "GUARD_PSEUDONYMIZATION_MODEL to be configured — refusing to "
+                "start the stable ingestion pipeline without its "
+                "pseudonymization stage (fail closed, never a silent "
+                "legacy fallback)"
+            )
+        if not os.environ.get("OPENAI_API_KEY"):
+            raise RuntimeError(
+                "GUARD_IDENTITY_MODE=stable_pseudonymized requires OPENAI_API_KEY "
+                "for the pseudonymization provider — refusing to start (fail "
+                "closed)"
+            )
+        # Validates (≥32 bytes) and fails closed on a missing/weak secret —
+        # never a silently forked identity namespace.
+        identity_hmac_secret = parse_guard_identity_hmac_secret(
+            os.environ.get("GUARD_IDENTITY_HMAC_SECRET")
+        )
+        stable_ingestion_settings = load_waha_stable_ingestion_settings()
+        # A PLAIN httpx client: the raw-name detection stage is never
+        # wrapped with a tracing client (no LangSmith) and never routed to
+        # an unapproved provider; closed in the lifespan shutdown.
+        import httpx
+
+        pseudonymization_http_client = httpx.AsyncClient(
+            timeout=pseudonymization_settings.timeout_seconds
+        )
+        pseudonymization_service = build_guard_pseudonymization_service(
+            pseudonymization_http_client,
+            pseudonymization_settings,
+            api_key=os.environ.get("OPENAI_API_KEY", ""),
+            hmac_secret=identity_hmac_secret,
+        )
+        participant_identity_registry = GuardParticipantIdentityRegistry(
+            PostgresGuardParticipantIdentityRepository(repos.session_factory),
+            hmac_secret=identity_hmac_secret,
+        )
+        stable_users = PostgresUserRepository(repos.session_factory)
+        stable_waha_ingestion = WahaStableIngestionService(
+            session_factory=repos.session_factory,
+            inbox=repos.waha_event_inbox,
+            failures=PostgresWahaIngestionFailureRepository(repos.session_factory),
+            connections=repos.connections,
+            messages=repos.messages,
+            users=stable_users,
+            identity_registry=participant_identity_registry,
+            pseudonymization=pseudonymization_service,
+            hmac_secret=identity_hmac_secret,
+            excluded_chat_ids=excluded_chat_ids,
+            settings=stable_ingestion_settings,
+            ai_usage=ai_usage_recorder,
+        )
+        derived_text_pseudonymizer = DerivedTextPseudonymizer(
+            identity_registry=participant_identity_registry,
+            messages=repos.messages,
+            users=stable_users,
+            pseudonymization=pseudonymization_service,
+            hmac_secret=identity_hmac_secret,
+            settings=stable_ingestion_settings,
+            ai_usage=ai_usage_recorder,
+        )
+        _logger.warning(
+            "WAHA stable-pseudonymized ingestion (Phase 2C) ACTIVE: raw "
+            "envelopes are never persisted, third-party identities become "
+            "stable P/E labels, and media-derived text passes the "
+            "pseudonymization boundary (model=%s)",
+            pseudonymization_settings.model,
         )
 
     # --- Newsletter Guard (third analyzer, one-way channels) ----------------
@@ -878,6 +999,10 @@ def create_app() -> FastAPI:
             if video_link_enabled
             else None
         ),
+        # Stable-pseudonymized mode only (None in legacy — zero change):
+        # the privacy boundary for media-derived text (transcripts,
+        # summaries) before durable storage.
+        derived_text_transform=derived_text_pseudonymizer,
     )
 
     ingestion_service.set_media_enrichment_service(media_enrichment)
@@ -1213,6 +1338,11 @@ def create_app() -> FastAPI:
                 collect_judge_trace=(
                     cognitive_judge is not None and guard_cognitive_mode
                 ),
+                # Stable-pseudonymized opt-in ONLY: the alternative-identity
+                # prompt explanation is active exclusively under
+                # GUARD_IDENTITY_MODE=stable_pseudonymized; legacy keeps
+                # the exact historical cognitive prompt.
+                alternative_identities=stable_identity_mode,
             )
             if guard_cognitive_mode:
                 universal_analyzer = cognitive_analyzer
@@ -2228,6 +2358,7 @@ def create_app() -> FastAPI:
         ),
         pipeline_events=repos.pipeline_events,
         metrics=ops_metrics_recorder,
+        stable_ingestion=stable_waha_ingestion,
     )
 
     # --- FastAPI app with lifespan (scheduler + worker start/stop with app) --
@@ -2598,6 +2729,14 @@ def create_app() -> FastAPI:
                 await cognitive_http_client.aclose()
             except Exception:
                 _logger.exception("error closing cognitive HTTP client")
+
+        # Close the pseudonymization stage's dedicated PLAIN HTTP client
+        # (stable mode only; never tracing-wrapped).
+        if pseudonymization_http_client is not None:
+            try:
+                await pseudonymization_http_client.aclose()
+            except Exception:
+                _logger.exception("error closing pseudonymization HTTP client")
 
         if google_judge_client is not None:
             try:

@@ -38,6 +38,7 @@ from echo_v2.services.guard_identity_registry import (
     key_verification_fingerprint,
     parse_guard_identity_hmac_secret,
     participant_fingerprint,
+    runtime_alias_hash,
     scope_fingerprint,
 )
 
@@ -611,37 +612,34 @@ async def test_missing_key_record_with_participant_mappings_refuses_allocation(
     assert checks == 0
 
 
-async def test_missing_key_record_with_only_entity_mappings_refuses_allocation(
+async def test_missing_key_record_with_only_name_key_rows_refuses_allocation(
     session_factory, clean_db
 ) -> None:
-    """The same refusal when only EXTERNAL-ENTITY mappings exist (no
-    participant row at all): unverifiable provenance is never
-    silently re-initialized."""
+    """The same refusal when only NAME-key rows exist (no sender key at
+    all): unverifiable provenance is never silently re-initialized."""
     child = await _insert_user(session_factory, "+972500000142")
-    # Create external-entity state WITHOUT any participant allocation
-    # (e.g. a batch where only the monitored child sent messages and
-    # mentioned external people).
-    from guardmyteen_ai.identity_pseudonymizer import ChatIdentityRegistry
-
-    from echo_v2.persistence.postgres_guard_external_entity import (
-        PostgresGuardExternalEntityRepository,
+    # Create unified name-key rows WITHOUT any sender allocation (a
+    # batch where only the monitored child sent messages and mentioned
+    # external people) — then drop the verification record.
+    from echo_v2.persistence.postgres_guard_identity import (
+        PostgresGuardParticipantIdentityRepository,
     )
-    from echo_v2.services.guard_external_entity_registry import (
-        staged_external_entity_state,
+    from echo_v2.services.guard_identity_registry import (
+        GuardParticipantIdentityRegistry,
     )
 
-    scope = "entity-only-scope"
-    repo = PostgresGuardExternalEntityRepository(session_factory, hmac_secret=SECRET)
-    state = await repo.load_state(monitored_child_id=child, scope=scope)
-    snapshot = dict(ChatIdentityRegistry(key=SECRET, scope=scope).snapshot())
-    snapshot["entities"] = {
-        "aa" * 32: "E1",
-    }
-    snapshot["next_e"] = 2
-    await repo.commit_staged(
-        monitored_child_id=child,
-        staging=staged_external_entity_state(state, snapshot),
+    registry = GuardParticipantIdentityRegistry(
+        PostgresGuardParticipantIdentityRepository(session_factory),
+        hmac_secret=SECRET,
     )
+    state = await registry.load_unified_state(child, GROUP_CHAT)
+    staging = registry.staged_identity_state(
+        state,
+        {runtime_alias_hash(SECRET, state.scope, "דני"): "P1"},
+    )
+    # Bump next_label so the staged P1 is a fresh allocation.
+    object.__setattr__(state, "next_label", 1)
+    await registry.commit_staged(child, GROUP_CHAT, staging)
     async with session_factory() as session:
         await session.execute(text("DELETE FROM guard_identity_key_checks"))
         await session.commit()
@@ -1020,8 +1018,10 @@ async def test_registry_rows_cascade_with_monitored_child_deletion(
 async def test_label_contract_is_enforced_for_allocations(
     session_factory, clean_db
 ) -> None:
-    """The database enforces the P identifier contract and the unique
-    scope constraints behind the advisory lock."""
+    """The database enforces the P identifier contract and the key
+    constraints behind the advisory lock; a label may legitimately carry
+    several keys of one person (unified namespace), but the label format
+    and the per-key uniqueness still hold."""
     child = await _insert_user(session_factory, "+972500000123")
     registry = _registry(session_factory)
     await registry.resolve_or_allocate(child, GROUP_CHAT, RAW_JID)
@@ -1032,15 +1032,52 @@ async def test_label_contract_is_enforced_for_allocations(
         SECRET, scope_hash=scope, canonical_participant_id=RAW_LID
     )
     async with session_factory() as session:
-        with pytest.raises(Exception, match="scope_label_key"):
+        # A second key of the same person MAY share the label (unified
+        # namespace: sender + name keys of one P)…
+        await session.execute(
+            text(
+                "INSERT INTO guard_participant_identities "
+                "(monitored_child_id, scope_hash, participant_hash, "
+                "participant_label, key_kind) "
+                "VALUES (CAST(:child AS uuid), :scope, :hash, 'P1', 'name')"
+            ),
+            {"child": child, "scope": scope, "hash": other_hash},
+        )
+        await session.commit()
+        # …a name key may legitimately carry ANOTHER label (a historical
+        # same-name association — migration 0094), but the same
+        # (name, label) pair cannot duplicate…
+        await session.execute(
+            text(
+                "INSERT INTO guard_participant_identities "
+                "(monitored_child_id, scope_hash, participant_hash, "
+                "participant_label, key_kind) "
+                "VALUES (CAST(:child AS uuid), :scope, :hash, 'P2', 'name')"
+            ),
+            {"child": child, "scope": scope, "hash": other_hash},
+        )
+        await session.commit()
+        with pytest.raises(Exception, match="name_key"):
             await session.execute(
                 text(
                     "INSERT INTO guard_participant_identities "
                     "(monitored_child_id, scope_hash, participant_hash, "
-                    "participant_label) "
-                    "VALUES (CAST(:child AS uuid), :scope, :hash, 'P1')"
+                    "participant_label, key_kind) "
+                    "VALUES (CAST(:child AS uuid), :scope, :hash, 'P2', 'name')"
                 ),
                 {"child": child, "scope": scope, "hash": other_hash},
+            )
+        await session.rollback()
+        # …and a malformed label is refused by the check constraint.
+        with pytest.raises(Exception, match="label_check"):
+            await session.execute(
+                text(
+                    "INSERT INTO guard_participant_identities "
+                    "(monitored_child_id, scope_hash, participant_hash, "
+                    "participant_label, key_kind) "
+                    "VALUES (CAST(:child AS uuid), :scope, :h2, 'P10000', 'name')"
+                ),
+                {"child": child, "scope": scope, "h2": "b" * 64},
             )
         await session.rollback()
 
@@ -1151,3 +1188,123 @@ async def test_repository_empty_batch_is_a_no_op(session_factory, clean_db) -> N
             )
         ).scalar_one()
         assert checks == 0
+
+
+async def test_sender_alias_keys_and_multi_label_names(
+    session_factory, clean_db
+) -> None:
+    """Migration 0094: sender keys stay one-per-scope; a name hash may
+    carry SEVERAL labels (never overwritten, never merged); the alias
+    kind persists a sender's push-name HMAC bound to their own P."""
+    child = await _insert_user(session_factory, "+972500000171")
+    registry = _registry(session_factory)
+    await registry.resolve_or_allocate(child, GROUP_CHAT, RAW_JID)
+    scope = scope_fingerprint(
+        SECRET, monitored_child_id=child, canonical_chat_id=GROUP_CHAT
+    )
+    name_hash = runtime_alias_hash(SECRET, scope, "דנה")
+    async with session_factory() as session:
+        # Two DIFFERENT labels for the same name — a historical
+        # same-name ambiguity, both associations preserved.
+        for label in ("P2", "P5"):
+            await session.execute(
+                text(
+                    "INSERT INTO guard_participant_identities"
+                    " (monitored_child_id, scope_hash, participant_hash,"
+                    "  participant_label, key_kind)"
+                    " VALUES (CAST(:child AS uuid), :scope, :hash, :label, 'alias')"
+                ),
+                {"child": child, "scope": scope, "hash": name_hash, "label": label},
+            )
+        await session.commit()
+        # The same (name, label) pair twice is refused by the partial
+        # unique index — never duplicated.
+        with pytest.raises(Exception, match="name_key"):
+            await session.execute(
+                text(
+                    "INSERT INTO guard_participant_identities"
+                    " (monitored_child_id, scope_hash, participant_hash,"
+                    "  participant_label, key_kind)"
+                    " VALUES (CAST(:child AS uuid), :scope, :hash, 'P2', 'alias')"
+                ),
+                {"child": child, "scope": scope, "hash": name_hash},
+            )
+        await session.rollback()
+        # A sender key may not duplicate either.
+        sender_hash = participant_fingerprint(
+            SECRET, scope_hash=scope, canonical_participant_id=RAW_LID
+        )
+        await session.execute(
+            text(
+                "INSERT INTO guard_participant_identities"
+                " (monitored_child_id, scope_hash, participant_hash,"
+                "  participant_label, key_kind)"
+                " VALUES (CAST(:child AS uuid), :scope, :hash, 'P3', 'sender')"
+            ),
+            {"child": child, "scope": scope, "hash": sender_hash},
+        )
+        await session.commit()
+        with pytest.raises(Exception, match="sender_key"):
+            await session.execute(
+                text(
+                    "INSERT INTO guard_participant_identities"
+                    " (monitored_child_id, scope_hash, participant_hash,"
+                    "  participant_label, key_kind)"
+                    " VALUES (CAST(:child AS uuid), :scope, :hash, 'P4', 'sender')"
+                ),
+                {"child": child, "scope": scope, "hash": sender_hash},
+            )
+        await session.rollback()
+    # The unified load surfaces the collision and keeps unique names.
+    state = await registry.load_unified_state(child, GROUP_CHAT)
+    assert state.collision_keys == {name_hash: ["P2", "P5"]}
+    assert state.sender_keys == {
+        participant_fingerprint(
+            SECRET, scope_hash=scope, canonical_participant_id=RAW_JID
+        ): "P1",
+        sender_hash: "P3",
+    }
+    assert state.name_keys == {}
+    assert state.alias_candidates[name_hash] == ["P2", "P5"]
+
+
+async def test_alias_persistence_on_sender_allocation(
+    session_factory, clean_db
+) -> None:
+    """Whenever a sender receives or reuses a P, their push-name HMAC
+    is persisted as an alias of that identifier — idempotently."""
+    child = await _insert_user(session_factory, "+972500000172")
+    registry = _registry(session_factory)
+    resolution = await registry.resolve_or_allocate_senders(
+        child, GROUP_CHAT, [(RAW_JID, "שלומי")]
+    )
+    assert resolution.labels == {"972501234567@s.whatsapp.net": "P1"}
+    scope = scope_fingerprint(
+        SECRET, monitored_child_id=child, canonical_chat_id=GROUP_CHAT
+    )
+    async with session_factory() as session:
+        rows = (
+            await session.execute(
+                text(
+                    "SELECT participant_label, key_kind"
+                    " FROM guard_participant_identities"
+                    " WHERE participant_hash = :hash"
+                ),
+                {"hash": runtime_alias_hash(SECRET, scope, "שלומי")},
+            )
+        ).fetchall()
+    assert rows == [("P1", "alias")]
+    # A second allocation of the SAME sender (idempotent retry) adds
+    # no duplicate alias row.
+    await registry.resolve_or_allocate_senders(child, GROUP_CHAT, [(RAW_JID, "שלומי")])
+    async with session_factory() as session:
+        count = (
+            await session.execute(
+                text(
+                    "SELECT count(*) FROM guard_participant_identities"
+                    " WHERE participant_hash = :hash"
+                ),
+                {"hash": runtime_alias_hash(SECRET, scope, "שלומי")},
+            )
+        ).scalar_one()
+    assert count == 1

@@ -83,6 +83,20 @@ for where these numbers are rendered).
     persisted; failed batches (which the worker's fixed 300 s backoff
     re-attempts) are the retryable signal, and no retry-volume metric or
     health rule fabricates one.
+- Identity pseudonymization (Phase 2C, active only under
+  `GUARD_IDENTITY_MODE=stable_pseudonymized`, default off — zero rows in
+  legacy operation) records one `guard_pseudonymization` ledger row per
+  pseudonymization run of the stable WAHA ingestion path (batch chunks
+  and the media-derived-text boundary): OpenAI provider, the configured
+  `GUARD_PSEUDONYMIZATION_MODEL`, provider-reported input/output tokens,
+  duration, and the run outcome in `usage_details`
+  (`pseudonymization_status` = `ready` / `review_required` /
+  `unresolved`; `derived_text=true` marks the enrichment boundary).
+  A non-ready outcome records as `status='error'` with the sanitized
+  `failure_code` (never raw content, names or identifiers). `logical_ref`
+  is `guard_pseudonymization:<child>:<scope prefix>` where the scope part
+  is an HMAC fingerprint (never a raw chat id). Token counts are NULL
+  when the provider reports none (missing telemetry, never zero).
 - Cognitive taxonomy dimensions are recorded per batch (labels and
   identifiers only — never conversation content, prompts, harm
   descriptions, reasons, evidence ids or generated drafts):

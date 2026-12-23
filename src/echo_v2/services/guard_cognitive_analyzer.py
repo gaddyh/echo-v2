@@ -138,7 +138,7 @@ _logger = logging.getLogger("echo_v2.services.guard_cognitive_analyzer")
 #: identity-pseudonymization pin bumps (4b36e35, ab6586a, b797978)
 #: left the
 #: cognitive modules byte-identical to the original 979a50c pin.
-COGNITIVE_PACKAGE_REVISION = "b797978606c635aba37d89766271992dae2f78c9"
+COGNITIVE_PACKAGE_REVISION = "fbc28a0abd5d2ef9393d4937b3c33dc13ecaa39a"
 
 #: The Echo adapter version — bumped when the adapter mapping changes.
 COGNITIVE_GUARD_ANALYZER_VERSION = "2026-12-21.1"
@@ -916,6 +916,7 @@ class GuardCognitiveAnalyzer:
         recorder: AiUsageRecorder | None = None,
         execution_mode: str = "production",
         collect_judge_trace: bool = False,
+        alternative_identities: bool = False,
     ) -> None:
         if execution_mode not in ("production", "shadow"):
             raise ValueError(f"Invalid cognitive execution mode: {execution_mode!r}")
@@ -934,6 +935,10 @@ class GuardCognitiveAnalyzer:
             timeout_seconds=timeout_seconds,
             max_calls=max_calls,
             max_concurrency=max_concurrency,
+            # Stable-pseudonymized opt-in: explains slash-separated
+            # alternative identity tokens in the identity stage prompt.
+            # Off (legacy default) keeps the exact historical prompt.
+            alternative_identities=alternative_identities,
         )
         self._model = model
         self._recorder = recorder

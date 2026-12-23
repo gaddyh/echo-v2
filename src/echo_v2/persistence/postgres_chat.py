@@ -293,6 +293,48 @@ class PostgresMessageRepository:
             rows = (await session.execute(stmt)).scalars().all()
             return [self._row_to_domain(r) for r in rows]
 
+    async def list_pseudonymized_context(
+        self,
+        *,
+        user_id: str,
+        chat_id: str,
+        before: datetime,
+        limit: int = 10,
+    ) -> list[Message]:
+        """The latest stable-mode (pseudonymized) context messages, chronological.
+
+        Stable-pseudonymized ingestion context: persisted messages of the
+        chat at or before ``before`` whose inbound senders carry the P
+        identifier contract (legacy-era raw display names are never
+        context — they would leak raw names into the model input and can
+        never be re-transformed) and whose text is non-empty. The
+        monitored child's outbound messages are included regardless of
+        the sender label (child attribution is direction-derived).
+        """
+        async with self._session() as session:
+            stmt = (
+                select(MessageRow)
+                .where(
+                    MessageRow.user_id == user_id,
+                    MessageRow.chat_id == chat_id,
+                    MessageRow.timestamp <= before,
+                    MessageRow.text.isnot(None),
+                    MessageRow.text != "",
+                    or_(
+                        MessageRow.direction == MessageDirection.OUTBOUND.value,
+                        MessageRow.sender_name.op("~")("^P[1-9][0-9]{0,3}$"),
+                    ),
+                )
+                .order_by(
+                    desc(MessageRow.timestamp),
+                    desc(MessageRow.created_at),
+                    desc(MessageRow.id),
+                )
+                .limit(max(0, limit))
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            return [self._row_to_domain(row) for row in reversed(rows)]
+
     async def get_latest_inbound(
         self,
         *,

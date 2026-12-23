@@ -42,6 +42,7 @@ __all__ = [
     "WahaFailureCategory",
     "WahaFailureResolution",
     "WahaInboxMessage",
+    "WahaIngestionFailure",
     "WahaLifecycleEffect",
     "WahaMediaPayload",
     "WahaRegistrationResult",
@@ -100,7 +101,12 @@ class WahaInboxMessage:
 
     ``data`` is the complete JSON serialization of the Whatsmeow
     ``events.Message`` — kept as the exact string the agent sent; Echo never
-    re-serializes it. ``from_me`` / ``is_real`` keep the wire's 0/1 integers.
+    re-serializes it (legacy mode). In stable-pseudonymized mode ``data``
+    instead carries Echo's SANITIZED GOWS-shaped payload with
+    ``content_sha256`` as its digest, while ``sha256`` keeps the agent's
+    ORIGINAL transport digest of the raw envelope (ACK verification and
+    revision detection are unchanged). ``from_me`` / ``is_real`` keep the
+    wire's 0/1 integers.
     """
 
     session: str
@@ -114,6 +120,32 @@ class WahaInboxMessage:
     seq: int
     agent_first_seen_at: datetime
     batch_id: str
+    content_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class WahaIngestionFailure:
+    """One durable sanitized record of a stable-mode held message.
+
+    Keyed by the exact transported triple ``(session, message_id,
+    sha256)``: an agent redelivery of the same payload is recognized
+    without any model call. ``attempts`` counts model-stage delivery
+    attempts for the triple; ``terminal`` marks a record whose attempts
+    reached the configured maximum (every later redelivery fast-fails —
+    never an infinite retry loop). ``failure_code`` is sanitized — never
+    raw content, names or identifiers. Recovery is the documented
+    operator procedure: delete the row (or reset ``attempts``) to
+    re-enable delivery attempts.
+    """
+
+    session: str
+    message_id: str
+    sha256: str
+    failure_code: str
+    attempts: int
+    terminal: bool
+    batch_id: str
+    next_retry_at: datetime
 
 
 @dataclass(frozen=True)

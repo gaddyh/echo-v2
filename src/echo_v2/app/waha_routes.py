@@ -6,10 +6,15 @@ Two endpoints, both authenticated with a shared bearer token
 * ``POST /internal/waha/batch`` — durable batch ingestion. The body is
   consumed with a streaming size limit (never buffered whole before the
   limit is checked), every message's SHA-256 is verified against the exact
-  UTF-8 bytes of its ``data`` string, and the whole batch is persisted in a
-  single PostgreSQL transaction. The ACK is returned only after that
-  transaction has committed; a failed transaction rolls back and returns a
-  non-200 response so the agent retries.
+  UTF-8 bytes of its ``data`` string, and the batch is persisted durably
+  before the ACK. In legacy mode the whole batch is one PostgreSQL
+  transaction. In stable-pseudonymized mode
+  (``GUARD_IDENTITY_MODE=stable_pseudonymized``, wired via
+  ``stable_ingestion``) the raw envelope is pseudonymized BEFORE the
+  first durable write, per (child, chat) groups with independent
+  commits; only durably persisted (or duplicate) triples are ACKed and
+  a non-empty batch with nothing committed returns 503 so the agent's
+  bounded redelivery retries it.
 * ``POST /internal/waha/register`` — idempotent worker registration /
   heartbeat. Availability is derived later from Echo-side
   ``last_seen_at`` + reported health, never from the worker's clock.
@@ -18,7 +23,9 @@ ACK semantics (the agent deletes local rows only on an exact
 ``(session, id, sha256)`` triple match): if a batch carries the same
 ``(session, id)`` with different hashes, only the hash that was actually
 persisted (the last occurrence) is acknowledged — discarded revisions are
-never ACKed and never counted as duplicates or updates.
+never ACKed and never counted as duplicates or updates. The stable mode
+preserves this contract exactly: ``sha256`` stays the ORIGINAL transport
+digest even though the stored payload is the sanitized one.
 
 Logging: structured counters only — batch IDs, counts, byte sizes and
 durations. No raw payloads, message bodies, phone numbers/JIDs, media
@@ -317,6 +324,7 @@ def build_waha_router(
     max_body_bytes: int = 8 * 1024 * 1024,
     pipeline_events: PipelineEventRepository | None = None,
     metrics: OpsMetricsRecorder | None = None,
+    stable_ingestion: Any | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -416,6 +424,139 @@ def build_waha_router(
                 discarded_revisions += 1
 
         persistence_started = time.perf_counter()
+        if stable_ingestion is not None:
+            # Stable-pseudonymized mode: pseudonymize ahead of the first
+            # durable write; groups commit independently and only the
+            # durably persisted (or duplicate) triples are ACKed. Held
+            # messages (pseudonymization failures, gates) are NOT
+            # acknowledged — the agent's bounded redelivery re-drives them
+            # through the failure-record backoff contract.
+            try:
+                outcome = await stable_ingestion.ingest_batch(
+                    batch_id, list(persisted.values())
+                )
+            except SQLAlchemyError as exc:
+                _logger.error(
+                    "waha stable batch ingest failed category=db error_type=%s "
+                    "batch_id=%s received=%d",
+                    type(exc).__name__,
+                    batch_id,
+                    len(messages),
+                )
+                await _record_event(
+                    PipelineEvent(
+                        event_name="waha.batch.failed",
+                        pipeline="waha_ingestion",
+                        status="failed",
+                        error_type=type(exc).__name__,
+                        event_id=batch_id,
+                    )
+                )
+                raise HTTPException(
+                    status_code=503, detail="ingestion temporarily unavailable"
+                ) from exc
+            persistence_ms = (time.perf_counter() - persistence_started) * 1000
+            acked = [
+                {"session": m.session, "id": m.message_id, "sha256": m.sha256}
+                for m in (*outcome.persisted, *outcome.duplicates)
+            ]
+            held_codes: dict[str, int] = {}
+            for item in outcome.held:
+                held_codes[item.failure_code] = held_codes.get(item.failure_code, 0) + 1
+            total_ms = (time.perf_counter() - started) * 1000
+            _logger.info(
+                "waha stable batch ingested batch_id=%s received=%d acked=%d "
+                "inserted=%d dup=%d updated=%d in_batch_dup=%d "
+                "discarded_revisions=%d held=%d held_codes=%s "
+                "body_bytes=%d persistence_ms=%.1f total_ms=%.1f",
+                batch_id,
+                len(messages),
+                len(acked),
+                outcome.inserted,
+                len(outcome.duplicates) + in_batch_dup,
+                outcome.updated,
+                in_batch_dup,
+                discarded_revisions,
+                len(outcome.held),
+                ",".join(
+                    f"{code}:{count}" for code, count in sorted(held_codes.items())
+                ),
+                actual_bytes,
+                persistence_ms,
+                total_ms,
+            )
+            if outcome.held:
+                _count("waha.stable.held", provider="waha", count=len(outcome.held))
+                _count(
+                    "waha.stable.review_required",
+                    provider="waha",
+                    count=outcome.review_required,
+                )
+                await _record_event(
+                    PipelineEvent(
+                        event_name="waha.batch.stable.held",
+                        pipeline="waha_ingestion",
+                        status="held",
+                        event_id=batch_id,
+                        duration_ms=total_ms,
+                        metadata={
+                            "held": len(outcome.held),
+                            "held_codes": held_codes,
+                            "model_calls": outcome.model_calls,
+                            "pseudonymize_ms": round(outcome.pseudonymize_ms, 1),
+                            "stale_retries": outcome.stale_retries,
+                            "registry_conflicts": outcome.registry_conflicts,
+                        },
+                    )
+                )
+            if messages:
+                await _record_event(
+                    PipelineEvent(
+                        event_name="waha.batch.ingested",
+                        pipeline="waha_ingestion",
+                        status="success",
+                        event_id=batch_id,
+                        duration_ms=total_ms,
+                        attempt=1,
+                        metadata={
+                            "identity_mode": "stable_pseudonymized",
+                            "received": len(messages),
+                            "acked": len(acked),
+                            "inserted": outcome.inserted,
+                            "duplicated": len(outcome.duplicates) + in_batch_dup,
+                            "updated": outcome.updated,
+                            "in_batch_dup": in_batch_dup,
+                            "discarded_revisions": discarded_revisions,
+                            "held": len(outcome.held),
+                            "held_codes": held_codes,
+                            "model_calls": outcome.model_calls,
+                            "input_tokens": outcome.input_tokens,
+                            "output_tokens": outcome.output_tokens,
+                            "pseudonymize_ms": round(outcome.pseudonymize_ms, 1),
+                            "review_required": outcome.review_required,
+                            "registry_conflicts": outcome.registry_conflicts,
+                            "stale_retries": outcome.stale_retries,
+                            "body_bytes": actual_bytes,
+                            "persistence_ms": round(persistence_ms, 1),
+                        },
+                    )
+                )
+            if not acked and messages:
+                # Nothing was durably committed for a non-empty batch: the
+                # agent's bounded redelivery must retry the whole batch.
+                raise HTTPException(
+                    status_code=503, detail="ingestion temporarily unavailable"
+                )
+            return JSONResponse(
+                content={
+                    "batch_id": batch_id,
+                    "acked": acked,
+                    "dup": len(outcome.duplicates) + in_batch_dup,
+                    "updated": outcome.updated,
+                },
+                headers=_headers(),
+            )
+
         try:
             # Single transaction, commit before returning — the ACK below is
             # only reachable after the commit has durably succeeded.

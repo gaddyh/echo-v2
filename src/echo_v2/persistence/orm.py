@@ -1782,6 +1782,17 @@ class GuardParticipantIdentityRow(Base):
 
     __tablename__ = "guard_participant_identities"
 
+    #: Unified identity keys (Phase 2C revision): a row keys a canonical
+    #: WhatsApp sender identifier (``sender``), a mention-derived
+    #: normalized name (``name``) or a sender's push-name alias
+    #: (``alias``); all kinds share the single P-label sequence and one
+    #: person's label may carry several keys. The SAME name hash may
+    #: map to several labels (``name``/``alias`` rows) — never a merge,
+    #: an explicit alternative-identity ambiguity.
+    key_kind: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'sender'")
+    )
+
     id: Mapped[str] = mapped_column(
         Uuid, primary_key=True, server_default=text("gen_random_uuid()")
     )
@@ -1796,16 +1807,6 @@ class GuardParticipantIdentityRow(Base):
     )
 
     __table_args__ = (
-        UniqueConstraint(
-            "scope_hash",
-            "participant_hash",
-            name="guard_participant_identities_scope_participant_key",
-        ),
-        UniqueConstraint(
-            "scope_hash",
-            "participant_label",
-            name="guard_participant_identities_scope_label_key",
-        ),
         CheckConstraint(
             "participant_label ~ '^P[1-9][0-9]{0,3}$'",
             name="guard_participant_identities_label_check",
@@ -1814,7 +1815,31 @@ class GuardParticipantIdentityRow(Base):
             "scope_hash ~ '^[0-9a-f]{64}$' AND participant_hash ~ '^[0-9a-f]{64}$'",
             name="guard_participant_identities_fingerprint_check",
         ),
+        CheckConstraint(
+            "key_kind IN ('sender', 'name', 'alias')",
+            name="guard_participant_identities_key_kind_check",
+        ),
         Index("ix_guard_participant_identities_child", "monitored_child_id"),
+        Index(
+            "ix_guard_participant_identities_scope_label",
+            "scope_hash",
+            "participant_label",
+        ),
+        Index(
+            "uq_guard_participant_identities_sender_key",
+            "scope_hash",
+            "participant_hash",
+            unique=True,
+            postgresql_where=text("key_kind = 'sender'"),
+        ),
+        Index(
+            "uq_guard_participant_identities_name_key",
+            "scope_hash",
+            "participant_hash",
+            "participant_label",
+            unique=True,
+            postgresql_where=text("key_kind IN ('name', 'alias')"),
+        ),
     )
 
 
@@ -3468,8 +3493,12 @@ class WahaEventInboxRow(Base):
     """One message durably ingested from a WAHA batch agent.
 
     ``data`` stores the exact raw Whatsmeow JSON string the agent sent —
-    never re-serialized. ``sha256`` is the agent-supplied digest of the
-    UTF-8 bytes of ``data``; ``(session, message_id)`` is the dedup key.
+    never re-serialized (legacy mode). In stable-pseudonymized mode
+    ``data`` instead stores Echo's SANITIZED GOWS-shaped payload (the raw
+    envelope never reaches storage) with ``content_sha256`` carrying its
+    digest while ``sha256`` keeps the agent's ORIGINAL transport digest
+    for exact-triple ACK verification and revision detection.
+    ``(session, message_id)`` is the dedup key.
     ``revision`` increments on every payload update and guards processing:
     a processor that handled an older revision can never mark a newer one
     processed. ``from_me`` / ``is_real`` keep the wire's 0/1 integers.
@@ -3490,6 +3519,11 @@ class WahaEventInboxRow(Base):
     is_real: Mapped[int] = mapped_column(Integer, nullable=False)
     data: Mapped[str] = mapped_column(Text, nullable=False)
     sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    # Stable-mode only (NULL on legacy rows): the digest of the SANITIZED
+    # payload string in ``data`` — deliberately distinct from ``sha256``
+    # (the agent's transport digest of the original raw envelope, kept
+    # for exact-triple ACK verification and revision detection).
+    content_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
     seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
     agent_first_seen_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False
@@ -3538,6 +3572,60 @@ class WahaEventInboxRow(Base):
             "ix_waha_event_inbox_leases",
             "lease_expires_at",
             postgresql_where=text("status = 'processing'"),
+        ),
+    )
+
+
+class WahaIngestionFailureRow(Base):
+    """One stable-mode message held by a pseudonymization failure.
+
+    The durable, sanitized record that a transported triple
+    ``(session, message_id, sha256)`` could NOT be pseudonymized
+    (``review_required`` / ``unresolved`` detector outcome or an invalid
+    sender identity): the message is never ACKed, nothing raw is
+    persisted, and the agent's bounded redelivery is recognized without
+    any model call. ``attempts`` bounds total model-stage attempts
+    (terminal rows fast-fail every later redelivery); deleting a row —
+    the documented recovery procedure — re-enables attempts. Columns
+    carry ONLY sanitized failure codes and scheduling: never raw
+    envelopes, text, names, JIDs, LIDs or phone numbers.
+    """
+
+    __tablename__ = "waha_ingestion_failures"
+
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    session: Mapped[str] = mapped_column(Text, nullable=False)
+    message_id: Mapped[str] = mapped_column(Text, nullable=False)
+    sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    failure_code: Mapped[str] = mapped_column(Text, nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
+    terminal: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    batch_id: Mapped[str] = mapped_column(Text, nullable=False)
+    next_retry_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    first_failed_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    last_failed_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "session",
+            "message_id",
+            "sha256",
+            name="uq_waha_ingestion_failures_triple",
+        ),
+        Index(
+            "ix_waha_ingestion_failures_retry",
+            "terminal",
+            "next_retry_at",
         ),
     )
 

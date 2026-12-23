@@ -388,9 +388,7 @@ async def test_group_and_newsletter_senders_are_refused_as_participants() -> Non
     with pytest.raises(GuardIdentityResolutionError):
         await registry.resolve_or_allocate(CHILD, CHAT, "169776148148341@g.us")
     with pytest.raises(GuardIdentityResolutionError):
-        await registry.resolve_or_allocate(
-            CHILD, CHAT, "120363402083931628@newsletter"
-        )
+        await registry.resolve_or_allocate(CHILD, CHAT, "120363402083931628@newsletter")
     with pytest.raises(GuardIdentityResolutionError):
         await registry.resolve_or_allocate_batch(
             CHILD, CHAT, ["972501234567@s.whatsapp.net", "169776148148341@g.us"]

@@ -47,14 +47,8 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
 )
 
-from echo_v2.persistence.postgres_guard_external_entity import (
-    PostgresGuardExternalEntityRepository,
-)
 from echo_v2.persistence.postgres_guard_identity import (
     PostgresGuardParticipantIdentityRepository,
-)
-from echo_v2.services.guard_external_entity_registry import (
-    GuardExternalEntityState,
 )
 from echo_v2.services.guard_identity_registry import (
     GuardParticipantIdentityRegistry,
@@ -443,7 +437,7 @@ def _reference_plans() -> dict[tuple[str, str], list[dict]]:
                 "evidence_message_id": None,
             },
         ],
-        ("P2", "מיקוש, את באה? דני גם מגיע"): [
+        ("P3", "מיקוש, את באה? דני גם מגיע"): [
             {
                 "surface": "מיקוש",
                 "occurrence": 1,
@@ -459,12 +453,12 @@ def _reference_plans() -> dict[tuple[str, str], list[dict]]:
                 "evidence_message_id": None,
             },
         ],
-        ("P3", "אמרתי לדנה שדני לא בא"): [
+        ("P4", "אמרתי לדנה שדני לא בא"): [
             {
                 "surface": "דנה",
                 "occurrence": 1,
                 "role": "participant",
-                "entity_id": "P2",
+                "entity_id": "P3",
                 "evidence_message_id": None,
             },
             {
@@ -496,16 +490,16 @@ def _reference_plans() -> dict[tuple[str, str], list[dict]]:
                 "surface": "דנה",
                 "occurrence": 1,
                 "role": "participant",
-                "entity_id": "P2",
+                "entity_id": "P3",
                 "evidence_message_id": None,
             },
         ],
-        ("P4", "אני חדשה פה, נעים מאוד דנה"): [
+        ("P5", "אני חדשה פה, נעים מאוד דנה"): [
             {
                 "surface": "דנה",
                 "occurrence": 1,
                 "role": "participant",
-                "entity_id": "P2",
+                "entity_id": "P3",
                 "evidence_message_id": None,
             },
         ],
@@ -537,21 +531,24 @@ def _reference_plans() -> dict[tuple[str, str], list[dict]]:
 
 
 def _expected() -> dict[str, dict[str, str]]:
-    """Post-transform expectations per wire message id. P labels are
-    allocation-order stable: chat A gets P1=שלומי's sender, P2=דנה,
-    P3=רוני (device-suffix JID), P4=טל; chat B allocates independently
-    (P1=S1, P2=יוני#1, P3=יוני#2)."""
+    """Post-transform expectations per wire message id — the UNIFIED
+    namespace: every person (sender or mentioned) allocates from the
+    one sequence in first-contact order. Chat A: P1=שלומי (sender),
+    P2=דני (mentioned, name key — kept across batches and days),
+    P3=דנה (sender), P4=רוני (device-suffix JID sender), P5=טל
+    (sender); chat B allocates independently (P1=S1, P2=יוני#1,
+    P3=יוני#2)."""
     return {
         "wA1": {"sender": MONITORED_CHILD_SENDER, "text": "P1 בא מחר?"},
-        "wA2": {"sender": "P1", "text": "כן, אני מגיע עם E1"},
-        "wA3": {"sender": "P2", "text": "מיקוש, את באה? E1 גם מגיע"},
-        "wA4": {"sender": "P3", "text": "אמרתי ל־P2 ש־E1 לא בא"},
+        "wA2": {"sender": "P1", "text": "כן, אני מגיע עם P2"},
+        "wA3": {"sender": "P3", "text": "מיקוש, את באה? P2 גם מגיע"},
+        "wA4": {"sender": "P4", "text": "אמרתי ל־P3 ש־P2 לא בא"},
         "wA5": {
             "sender": MONITORED_CHILD_SENDER,
-            "text": "כן מיקוש יודעת, E1 באמת לא יבוא",
+            "text": "כן מיקוש יודעת, P2 באמת לא יבוא",
         },
-        "wA6": {"sender": "P1", "text": "חזרתי! P2 באה איתי"},
-        "wA7": {"sender": "P4", "text": "אני חדשה פה, נעים מאוד P2"},
+        "wA6": {"sender": "P1", "text": "חזרתי! P3 באה איתי"},
+        "wA7": {"sender": "P5", "text": "אני חדשה פה, נעים מאוד P3"},
         "wB1": {"sender": "P1", "text": "היי, מה קורה פה"},
         "wB2": {"sender": "P2", "text": "P2 בא איתי?"},
         "wB3": {"sender": "P3", "text": "כן אני P3, מי חיפש?"},
@@ -581,22 +578,12 @@ class ReplayStore:
         self.messages: dict[tuple[str, str], tuple[str, str, float, str, str]] = {}
         self.roster_by_scope: dict[str, dict[str, list[str]]] = {}
 
-    def _repos(
-        self,
-    ) -> tuple[
-        GuardParticipantIdentityRegistry,
-        PostgresGuardExternalEntityRepository,
-    ]:
+    def _repos(self) -> GuardParticipantIdentityRegistry:
         # Fresh instances per ingest: restart / worker migration
         # between every batch is exercised by construction.
-        return (
-            GuardParticipantIdentityRegistry(
-                PostgresGuardParticipantIdentityRepository(self._session_factory),
-                hmac_secret=SECRET,
-            ),
-            PostgresGuardExternalEntityRepository(
-                self._session_factory, hmac_secret=SECRET
-            ),
+        return GuardParticipantIdentityRegistry(
+            PostgresGuardParticipantIdentityRepository(self._session_factory),
+            hmac_secret=SECRET,
         )
 
     def _service(self) -> GuardPseudonymizationService:
@@ -636,17 +623,25 @@ class ReplayStore:
             items.sort(key=lambda m: (m.epoch, m.raw["seq"], m.raw["id"]))
             if len(items) > 40:
                 raise HeldBatch("replay supports at most 40 new messages per chat")
-            registry, entities = self._repos()
+            registry = self._repos()
             scope = self._scope(jid)
-            # P allocation (Phase 2A — the sole P authority) happens
+            # Unified sender allocation (the sole P authority) happens
             # before the model call in its own transaction; labels are
             # idempotent, so a later rollback and retry changes
             # nothing (the same identities map to the same labels).
-            sender_labels = await registry.resolve_or_allocate_batch(
+            # Senders carry their push names: a person previously only
+            # MENTIONED (a persisted name key) reuses that P when their
+            # own push name matches — exclusively.
+            sender_resolution = await registry.resolve_or_allocate_senders(
                 self._child_id,
                 jid,
-                [item.sender for item in items if not item.raw["from_me"]],
+                [
+                    (item.sender, item.alias)
+                    for item in items
+                    if not item.raw["from_me"]
+                ],
             )
+            sender_labels = sender_resolution.labels
             roster = self.roster_by_scope.setdefault(scope, {})
             new_messages: list[GuardPseudonymizationMessage] = []
             for item in items:
@@ -690,9 +685,7 @@ class ReplayStore:
                 )
                 for key, row in history
             )
-            state: GuardExternalEntityState = await entities.load_state(
-                monitored_child_id=self._child_id, scope=scope
-            )
+            state = await registry.load_unified_state(self._child_id, jid)
             request = GuardPseudonymizationRequest(
                 monitored_child_name=CHILD_NAME,
                 chat_type="group",
@@ -701,34 +694,29 @@ class ReplayStore:
                 participant_roster=roster,
                 monitored_child_aliases=("מיקוש",),
                 context_messages=context,
-                external_entity_state=state,
+                identity_state=state,
             )
             result = await self._service().pseudonymize(request)
             if result.status != "ready" or result.messages is None:
                 raise HeldBatch(
                     f"detector {result.status} ({result.failure_code}); no commit"
                 )
-            assert result.staged_entity_state is not None
+            assert result.staged_entities is not None
+            staging = registry.staged_identity_state(state, result.staged_entities)
             staged_rows = list(zip(items, result.messages, strict=True))
             if fail_before_commit:
                 # The Phase 2C atomic commit fails inside the
                 # caller-managed transaction: NOTHING persists —
-                # neither entity state nor messages.
+                # neither identity keys nor messages.
                 async with self._session_factory() as session:
-                    await entities.commit_staged(
-                        monitored_child_id=self._child_id,
-                        staging=result.staged_entity_state,
-                        session=session,
+                    await registry.commit_staged(
+                        self._child_id, jid, staging, session=session
                     )
                     await session.rollback()
                 raise HeldBatch("injected transaction failure")
-            new_version = await entities.commit_staged(
-                monitored_child_id=self._child_id,
-                staging=result.staged_entity_state,
-            )
-            # The durable version never regresses (a no-op staging —
-            # nothing new to persist — keeps the current version).
-            assert new_version >= state.version
+            inserted_keys = await registry.commit_staged(self._child_id, jid, staging)
+            # A no-op staging (nothing new to persist) commits nothing.
+            assert inserted_keys >= 0
             for item, row in staged_rows:
                 self.messages[(item.raw["session"], item.raw["id"])] = (
                     row.sender,
@@ -792,10 +780,11 @@ async def test_waha_identity_replay_end_to_end(session_factory, clean_db) -> Non
 
     # The stable identity contracts across the whole replay:
     messages = store.messages
-    # External person דני keeps E1 in chat A across batches and days.
-    assert messages[(SESSION, "wA2")][1].endswith("E1")
-    assert "E1 לא בא" in messages[(SESSION, "wA4")][1]
-    assert "E1 באמת לא יבוא" in messages[(SESSION, "wA5")][1]
+    # The MENTIONED person דני keeps P2 in chat A across batches and
+    # days — the unified namespace (a name key, never a sender).
+    assert messages[(SESSION, "wA2")][1].endswith("P2")
+    assert "P2 לא בא" in messages[(SESSION, "wA4")][1]
+    assert "P2 באמת לא יבוא" in messages[(SESSION, "wA5")][1]
     # The participant שלומי keeps P1 after several days; a returning
     # participant is never renumbered.
     assert messages[(SESSION, "wA6")][0] == "P1"
@@ -828,15 +817,20 @@ async def test_waha_identity_replay_end_to_end(session_factory, clean_db) -> Non
     with pytest.raises(HeldBatch, match="revision conflict"):
         await store.ingest(conflict)
     assert store.messages == before
-    # The durable E registry holds only fingerprints and labels —
-    # every persisted column is a digest or an E label.
+    # The durable unified registry holds only fingerprints, key kinds
+    # and P labels — every persisted column is a digest or a label.
     async with session_factory() as session:
         rows = (
             await session.execute(
-                text("SELECT alias_hash, entity_label FROM guard_external_entities")
+                text(
+                    "SELECT participant_hash, participant_label, key_kind"
+                    " FROM guard_participant_identities"
+                    " WHERE key_kind = 'name'"
+                )
             )
         ).fetchall()
-    assert rows, "expected durable external-entity mappings"
-    for alias_hash, label in rows:
-        assert re.fullmatch(r"[0-9a-f]{64}", alias_hash)
-        assert re.fullmatch(r"E[1-9][0-9]*", label)
+    assert rows, "expected durable name-key mappings"
+    for participant_hash, label, key_kind in rows:
+        assert re.fullmatch(r"[0-9a-f]{64}", participant_hash)
+        assert re.fullmatch(r"P[1-9][0-9]{0,3}", label)
+        assert key_kind == "name"

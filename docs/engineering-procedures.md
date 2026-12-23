@@ -245,29 +245,28 @@ guarantees — record measurements in dated docs (e.g.
 The following are planned changes. Do not document or treat them as
 existing behavior:
 
-- Pseudonymization Phase 2C (ingestion wiring): committing identity
-  registry mappings atomically with message ingestion and feeding the
-  persisted P labels into the stable-mode analysis pipeline. Phase 2A
-  (implemented, standalone, default off — nothing in production reads
-  it) is the persistent participant identity registry:
-  `services/guard_identity_registry.py`,
-  `persistence/postgres_guard_identity.py`, migrations `0089`
-  (registry) and `0090` (HMAC key verification), the
-  `GUARD_IDENTITY_HMAC_SECRET` configuration — see
-  `docs/architecture/guard.md` → "Participant identity registry".
-  Phase 2B (implemented, standalone, default off — nothing in the
-  production pipeline constructs it; the pinned `guardmyteen_ai`
-  runtime's cognitive modules are byte-identical to the previous pin)
-  is the standalone identity-pseudonymization service and the durable
-  external-entity (E) registry: `services/guard_pseudonymization.py`,
+- Pseudonymization Phase 2D (verification): the comprehensive
+  production-shaped replay, fault-injection, concurrency and regression
+  evaluation of the stable-mode ingestion path, required before the
+  Phase 2E production cutover (which itself is not implemented and
+  requires explicit approval). Implemented and default-off building
+  blocks: Phase 1 (`GUARD_IDENTITY_MODE=stable_pseudonymized` pipeline
+  passthrough with P-contract validation), Phase 2A (the persistent
+  participant identity registry — `services/guard_identity_registry.py`,
+  `persistence/postgres_guard_identity.py`, migrations `0089`/`0090`,
+  `GUARD_IDENTITY_HMAC_SECRET`), Phase 2B (the identity-pseudonymization
+  service and the durable external-entity (E) registry —
+  `services/guard_pseudonymization.py`,
   `services/guard_external_entity_registry.py`,
   `persistence/postgres_guard_external_entity.py`, migration `0091`,
-  the `GUARD_PSEUDONYMIZATION_*` configuration — see
-  `docs/architecture/guard.md` → "Identity pseudonymization service".
-  Phase 1 (implemented, default off) is the
-  `GUARD_IDENTITY_MODE=stable_pseudonymized` pipeline passthrough with
-  P-contract validation — see `docs/architecture/guard.md` →
-  "Participant identity mode".
+  `GUARD_PSEUDONYMIZATION_*`), and Phase 2C (the stable-mode WAHA
+  ingestion wiring before the first durable database write:
+  `services/waha_stable_ingestion.py`, the sanitized inbox contract
+  with `content_sha256`, the `waha_ingestion_failures` records with
+  migration `0092`, the media-derived-text pseudonymization boundary
+  and fail-closed startup validation — see
+  `docs/architecture/whatsapp-ingestion.md` → "WAHA
+  stable-pseudonymized ingestion (Phase 2C)").
 - (the PPI estimator and the unified feedback-candidate lifecycle
   are implemented; see `docs/architecture/guard.md` → "Guard production
   quality estimation" and "Guard feedback loops".)

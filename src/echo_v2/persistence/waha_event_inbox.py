@@ -16,7 +16,7 @@ an older revision can never mark a newer one processed.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from echo_v2.domain.waha import (
     ClaimedWahaMessage,
@@ -24,15 +24,39 @@ from echo_v2.domain.waha import (
     WahaInboxMessage,
 )
 
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
 __all__ = ["WahaEventInboxRepository"]
 
 
 @runtime_checkable
 class WahaEventInboxRepository(Protocol):
     async def ingest_batch(
-        self, batch_id: str, messages: Sequence[WahaInboxMessage]
+        self,
+        batch_id: str,
+        messages: Sequence[WahaInboxMessage],
+        *,
+        session: AsyncSession | None = None,
     ) -> WahaBatchIngestResult:
-        """Atomically persist a batch. Must commit before returning."""
+        """Atomically persist a batch. Must commit before returning.
+
+        With a caller-managed ``session`` the writes join the caller's
+        transaction (the Phase 2C atomic-commit contract: sanitized
+        inbox rows commit together with the staged external-entity
+        state, or not at all); the caller then owns the commit.
+        """
+        ...
+
+    async def existing_hashes(
+        self, keys: Sequence[tuple[str, str]]
+    ) -> dict[tuple[str, str], str]:
+        """The stored ``sha256`` per existing ``(session, message_id)``.
+
+        The stable-mode pre-check for duplicate/revision classification
+        BEFORE any pseudonymization work (no model calls for already
+        committed duplicates).
+        """
         ...
 
     async def get(self, session: str, message_id: str) -> WahaInboxMessage | None:

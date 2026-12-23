@@ -93,6 +93,13 @@ class WahaMessageConsumer:
         for item in claimed:
             try:
                 event = parse_envelope(item.message)
+                if event.suppress_reason is not None:
+                    # Stable-mode sanitized payload suppression marker
+                    # (e.g. the Echo bot's own excluded service chat):
+                    # durably received, never routed — same completion
+                    # path as history sync.
+                    suppressed_items.append(item)
+                    continue
                 if event.is_history_sync:
                     # History-sync replays are suppressed before persistence:
                     # no message row, no analysis scheduling, no media

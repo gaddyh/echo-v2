@@ -8,7 +8,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Protocol
 
 from echo_v2.domain.chat import Message
 from echo_v2.domain.media_enrichment import (
@@ -44,6 +44,21 @@ MEDIA_TYPES = frozenset({"image", "video", "document"})
 DEFAULT_ENRICHMENT_VERSION = "2026-10-17.1"
 
 
+class DerivedTextTransform(Protocol):
+    """The stable-mode privacy boundary for media-derived text.
+
+    Pseudonymizes one derived text (transcript/summary) before it is
+    durably persisted; raises with a sanitized failure code on any
+    non-ready outcome — the enrichment pipeline's retry/terminal
+    machinery drives bounded retries (never a raw-text fallback).
+    Implemented by
+    :class:`echo_v2.services.waha_stable_ingestion.DerivedTextPseudonymizer`
+    (structural typing avoids a services→services import cycle).
+    """
+
+    async def __call__(self, message: Message, text: str) -> str: ...
+
+
 @dataclass(frozen=True)
 class EnrichedMessage:
     message: Message
@@ -76,6 +91,7 @@ class MediaEnrichmentService:
         video_enrichment_version: str | None = None,
         video_link_enabled: bool = False,
         video_link_enrichment_version: str | None = None,
+        derived_text_transform: DerivedTextTransform | None = None,
     ) -> None:
         self._messages = message_repo
         self._enrichments = enrichment_repo
@@ -90,6 +106,13 @@ class MediaEnrichmentService:
         self._max_attempts = max_attempts
         self._retry_base = retry_base_seconds
         self._pipeline_events = pipeline_events
+        # Stable-pseudonymized mode only (None in legacy — zero change):
+        # the privacy boundary for media-DERIVED text (transcripts,
+        # image/video/link/document summaries) — applied before the text
+        # is durably persisted, raising on failure so this pipeline's
+        # own retry/backoff machinery drives bounded retries (the raw
+        # derived text is never persisted).
+        self._derived_text_transform = derived_text_transform
 
     async def _record_event(self, event: PipelineEvent) -> None:
         if self._pipeline_events is None:
@@ -293,6 +316,18 @@ class MediaEnrichmentService:
             )
             if not text.strip():
                 raise RuntimeError("enrichment provider returned empty text")
+            if self._derived_text_transform is not None:
+                # Stable-mode privacy boundary: the derived text passes
+                # through the pseudonymization service before it is
+                # durably stored. A refusal raises (sanitized code only)
+                # and takes this pipeline's retry/terminal path — never
+                # a raw-text fallback.
+                text = await self._derived_text_transform(message, text)
+                _logger.info(
+                    "media enrichment derived text pseudonymized message_id=%s kind=%s",
+                    message.id,
+                    kind.value,
+                )
             completed = await self._enrichments.complete(
                 message_id=message.id,
                 enrichment_version=version,
@@ -483,4 +518,9 @@ class MediaEnrichmentService:
         return kind, text, summary.model
 
 
-__all__ = ["DEFAULT_ENRICHMENT_VERSION", "EnrichedMessage", "MediaEnrichmentService"]
+__all__ = [
+    "DEFAULT_ENRICHMENT_VERSION",
+    "DerivedTextTransform",
+    "EnrichedMessage",
+    "MediaEnrichmentService",
+]

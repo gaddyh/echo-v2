@@ -358,3 +358,243 @@ WhatsApp chat ID stays the identity:
   parent was actually told at that time, and the chat id — not the
   mutable display name — is the identity used for deduplication and
   recurrence matching.
+
+## WAHA stable-pseudonymized ingestion (Phase 2C)
+
+Active only when `GUARD_IDENTITY_MODE=stable_pseudonymized` (default
+`legacy` — byte-identical ingestion, zero AI calls; NOT activated in
+production until Phase 2D verification and the Phase 2E cutover
+approval). Wires the Phase 2A participant identity registry and the
+Phase 2B identity-pseudonymization service into
+`POST /internal/waha/batch` BEFORE the first durable database write.
+Components: `services/waha_stable_ingestion.py` (orchestrator +
+`DerivedTextPseudonymizer`), `persistence/waha_ingestion_failures.py` /
+`postgres_waha_ingestion_failures.py` (held-message records),
+migration `0092` (inbox `content_sha256` + `waha_ingestion_failures`),
+and the route's `stable_ingestion` branch.
+
+### Flow and transaction boundaries
+
+```
+WAHA batch → auth + SHA-256 verification (unchanged)
+  → transport deduplication (already-committed duplicates ACK, zero
+    model calls) → failure-record gate (terminal/backed-off payloads
+    fast-fail, zero model calls)
+  → parse the raw GOWS envelopes IN MEMORY (transient; the log-free
+    `parse_envelope_fields` core — raw identifiers never logged)
+  → resolve sessions → monitored children (unknown session = 503 hold,
+    linking recovers it) → split by (child, canonical chat)
+  → TX-A: allocate stable P identifiers (Phase 2A advisory-locked,
+    idempotent — commits BEFORE the model call; a crash afterwards
+    leaves harmless labels that a retry maps identically)
+  → trusted roster from THIS batch's GOWS sender display names
+    (transient; a plaintext name→P mapping is never persisted)
+  → load previously pseudonymized context (≤10, byte-identical,
+    timestamp-bounded, never re-transformed) → load E-registry state
+  → Phase 2B pseudonymization (NO transaction open; ≤40-message chunks;
+    oversized groups partition without losing messages or identity
+    consistency — each chunk's context chains the previous chunk's
+    transformed output)
+  → TX-B per chunk: staged E state + sanitized inbox rows in ONE
+    caller-managed transaction (`synchronous_commit = on`) — either
+    both commit or neither does → ACK
+```
+
+- **ACK contract preserved exactly**: the response shape is unchanged
+  and `sha256` stays the agent's ORIGINAL transport digest of the raw
+  envelope (exact-triple verification and revision detection);
+  `content_sha256` (nullable, migration `0092`) fingerprints the stored
+  SANITIZED payload — the two digests are never conflated. Only
+  durably-persisted (or duplicate) triples are ACKed; a non-empty batch
+  with nothing committed returns 503 so the agent's bounded redelivery
+  retries it. A crash after commit but before ACK is safe: redelivery
+  sees only duplicates (zero model calls). Revisions (same key,
+  different transport digest) re-pseudonymize and overwrite
+  (`revision + 1`, status `pending`) exactly like legacy.
+- **Concurrency**: per-chat work is fenced by the E-registry version
+  compare-and-swap + the registries' DB advisory locks (cross-instance)
+  and an in-process striped per-scope lock; a stale commit reloads and
+  re-runs (bounded, `WAHA_STABLE_PSEUDONYMIZATION_STALE_RETRIES`, the
+  model call repeating is the documented CAS cost). Groups commit
+  independently — one chat's failure never blocks unrelated chats.
+- **Failure records** (`waha_ingestion_failures`): content/model-stage
+  holds (`review_required` / `unresolved` outcomes, invalid sender
+  identities, malformed envelopes, chat identity invalid, registry
+  conflicts, exhaustion) persist a sanitized record per transported
+  triple `(session, message_id, sha256)` — bounded attempts
+  (`WAHA_STABLE_PSEUDONYMIZATION_MAX_ATTEMPTS`, default 5) with
+  exponential backoff (`…BACKOFF_SECONDS`, default 60), terminal
+  fast-fail on every later redelivery (no model call), and recovery =
+  the documented operator procedure of deleting the row (or resetting
+  attempts). Environmental failures (unknown session, missing child
+  name, secret mismatch, DB errors) hold WITHOUT a record — the agent's
+  redelivery re-checks cheaply and fixing the environment recovers
+  immediately.
+- **Observability**: AI usage ledger rows per pseudonymization run
+  (operation `guard_pseudonymization`; tokens, latency, outcome;
+  `None` = missing telemetry, never zero) plus sanitized pipeline
+  telemetry (`waha.batch.ingested` metadata, `waha.batch.stable.held`,
+  ops-metrics counters) — latency, model calls, token usage, retry and
+  stale-retry counts, review-required rate, registry conflicts, held
+  counts. No raw content, names or third-party identifiers anywhere.
+
+### Privacy boundary (what durable storage keeps)
+
+The original WAHA envelope is NEVER persisted. The sanitized
+GOWS-shaped payload (parsed by the unchanged consumer path) carries
+ONLY: the opaque chat id, direction/group flags, P-label senders for
+inbound (the monitored child's own JID/push name on outbound — the
+child's identity is preserved as agreed), pseudonymized text/captions
+and media decryption fields (`URL`, `mediaKey`, `fileSHA256`,
+`fileLength`, `mimetype` — `fileName` and every other envelope field
+are dropped). Identifier-shaped text runs (phone numbers, JIDs, LIDs —
+≥9 digits, JID/LID shapes) become deterministic domain-separated HMAC
+tokens (`#<8hex>`, `guard-text-identifier-v1`) before the model call
+and in the persisted text: the same number always maps to the same
+token with no plaintext mapping stored. Chat display names are not
+persisted in stable mode: the chat-metadata sync is disabled (its raw
+group/channel names are third-party identifying data, and its raw chat
+ids can never match the pseudonymized chat ids), so group/newsletter
+chats display their opaque id and private chats display the P label
+(`chat_name` is display-only and never serialized into analyzer
+prompts). Quoted-message content, contact cards and reaction payloads
+are never persisted (they existed only inside the raw envelope).
+
+The opaque chat id is `<Phase 2A scope fingerprint>@<server>`: the user
+part IS the registry scope (an HMAC of child + canonical chat —
+already the only scope representation the registries persist), so the
+stored id is stable per (child, chat) and structurally re-derivable
+into the registry scope after ingestion (the derived-text boundary
+uses this); the server suffix is preserved verbatim so every
+suffix-based branch (newsletter routing, group detection, display
+precedence) keeps working unchanged.
+
+### Media and non-text messages
+
+Media capabilities are preserved end-to-end: the sanitized payload
+keeps the CDN-direct decryption fields, so the existing
+`WahaMediaUrlResolver` → HKDF/AES decryption → transcription path works
+unchanged. Captions are message text and are pseudonymized at
+ingestion. Derived text produced AFTER ingestion (audio transcripts,
+image/video/link/document summaries) passes the
+`DerivedTextPseudonymizer` boundary inside `MediaEnrichmentService`
+before it is durably stored in `message_enrichments`: the derived text
+is pseudonymized through the same Phase 2B service with the
+persisted-context and E-registry state re-derived from the
+pseudonymized chat id (the roster is empty — no name→P mapping exists
+at enrichment time, so names in derived text resolve to E labels
+consistently through the durable E registry). A refusal raises a
+sanitized error and takes the enrichment pipeline's own retry/backoff
+machinery (terminal after its attempt budget) — the raw derived text is
+never persisted and media is never silently disabled. The E-state
+commit for derived text is not atomic with the enrichment write; the
+transform is idempotent, so a crash between them reproduces identical
+labels on retry. Reactions/stickers: sticker media flows like other
+media; reaction payloads carry no text and their content is not
+persisted (their rows persist as kind `OTHER` with the message id and
+routing intact). History-sync replays persist a truthy `SourceWebMsg`
+marker only (no content, no P allocation, no model call) and the
+consumer suppresses them exactly as in legacy. The Echo bot's own
+excluded service chat carries an explicit `EchoStable.suppress` marker
+(`ProviderMessageEvent.suppress_reason`) — durably received,
+consumer-suppressed before routing, with no third-party fields at all.
+
+### Identity rules (Phase 2A contract, enforced here)
+
+P identifiers are allocated exclusively through the Phase 2A registry
+(before any model call, idempotently); the monitored child is identified
+by direction and never receives a P label; identity is never inferred
+from display names; labels are never renumbered or rotated; scope =
+(monitored child, canonical chat). Private (1:1) chats whose inbound
+envelope lacks `Info.Sender` fall back to the chat JID (the exact
+counterpart equivalence — not a guess); groups/newsletters have no
+fallback (a missing sender holds the message with
+`sender_identity_invalid`). The known LID↔phone namespace split
+remains: no equivalences are invented. Stable-mode analysis (Phase 1)
+consumes the persisted P labels unchanged — the consumer routes
+sanitized rows through the existing `ChatIngestionService` into
+`messages` with `sender_name` = the P label and the pseudonymized
+`chat_id`, and the messages-table dedup
+`(connection_id, provider_message_id)` prevents any second
+transformation downstream.
+
+### Configuration
+
+`GUARD_IDENTITY_MODE=stable_pseudonymized` (fail-closed at startup:
+requires `GUARD_PSEUDONYMIZATION_MODEL`, `GUARD_IDENTITY_HMAC_SECRET`
+(≥32 bytes) and `OPENAI_API_KEY` — startup refuses rather than
+silently falling back to legacy ingestion), plus the Phase 2B
+`GUARD_PSEUDONYMIZATION_*` settings and
+`WAHA_STABLE_PSEUDONYMIZATION_MAX_ATTEMPTS` (5) /
+`…_BACKOFF_SECONDS` (60) / `…_STALE_RETRIES` (3). The pseudonymization
+provider runs on a PLAIN httpx client (never LangSmith-wrapped) through
+the approved OpenAI infrastructure.
+
+### Known limitations (Phase 2D inputs)
+
+- Stable mode is WAHA-only: a child ingested through Baileys would fail
+  the stable-mode analysis identity validation (fail-closed Phase 1
+  behavior) — Baileys-monitored children must not run under the flag.
+- A legacy→stable switch starts NEW chat rows for the same physical
+  chats (the pseudonymized chat id differs from the raw JID);
+  historical messages are never migrated or rewritten, and
+  legacy-era rows are never context (they fail the P contract).
+- The roster is batch-local; participants appearing in different batches
+  carry no display-name evidence across batches (registry labels stay
+  stable — only the model's roster context is batch-scoped). Names in
+  media-derived text become E labels (not P labels).
+- Consumer backlog can make the pseudonymization context slightly
+  stale; identity consistency is registry-backed, not context-backed.
+- Unlinked sessions cannot be stably ingested (503 until linked);
+  linking must precede stable ingestion for a session.
+- The batch endpoint's latency now includes the pseudonymization model
+  call (bounded by the Phase 2B timeout; concurrent across chat groups)
+  — a client disconnect mid-processing is safe (idempotent
+  redelivery).
+- Phase 2D must run the comprehensive production-shaped replay,
+  fault-injection, concurrency and regression evaluation before any
+  production activation (Phase 2E): resend storms, agent timeout
+  interactions, E/P consistency over long windows, derived-text refusal
+  rates, and the metadata-sync-disabled display behavior.
+
+### Phase 2C review fixes (Dec 2026)
+
+Four review findings were closed on this branch, keeping the unified
+P-identity architecture unchanged:
+
+1. **Persisted sender-name mappings** — whenever a sender receives or
+   reuses a P identifier, the HMAC of their normalized push name is
+   persisted as an ``alias``-kind key bound to that identifier
+   (migration ``0094``; never a plaintext name). A name mentioned in a
+   LATER batch — with the original sender absent — resolves to their P
+   through the persisted alias. The same name hash may map to SEVERAL
+   labels (two participants sharing a name never overwrite each
+   other's association); an existing association is never reassigned,
+   and distinct authoritative identities are never merged by name.
+2. **Historical ambiguity resolution** — the deterministic
+   alternative-identity candidate set now includes HISTORICAL name
+   associations (alias hash → labels, loaded from the unified
+   registry; the surface is hashed in memory — no plaintext name is
+   recovered or persisted). A mention of a name carried by two
+   inactive participants becomes ``P1/P3``; with the monitored child
+   also carrying the name, ``monitored_child/P1/P3``. No new P is
+   allocated for an ambiguity between existing candidates; contextual
+   disambiguation (roster links, self-identification) still wins when
+   sufficiently supported. Media-derived text resolves through the
+   same boundary (the derived-text transform passes the complete
+   historical candidate index).
+3. **Complete technical identifier redaction** — JID/LID shapes
+   (digits + optional device suffix + a known server namespace) are
+   ALWAYS redacted regardless of digit count — the server suffix
+   proves the run is an identifier, so short LIDs (``123456@lid``)
+   can never survive — while bare phone-number-shaped runs keep the
+   ≥9-digit threshold (prices, times and short numeric text are
+   preserved).
+4. **Exact legacy cognitive prompt** — the alternative-identity
+   explanation in the Cognitive Analyzer's identity prompt is an
+   EXPLICIT OPT-IN (``alternative_identities``, guardmyteen_ai
+   ``fbc28a0``): ``GUARD_IDENTITY_MODE=legacy`` keeps the historical
+   prompt byte-identically (frozen hash pinned by tests), constructs
+   no pseudonymization service, performs zero identity-registry
+   allocations, and changes no analyzer input construction,
+   notification or analysis behavior.
