@@ -296,6 +296,11 @@ class ProviderMessageEvent:
     # True when the provider delivered this message through a history-sync
     # replay rather than a live push (WAHA: non-empty ``SourceWebMsg``).
     is_history_sync: bool = False
+    # Stable-mode WAHA only: an explicit sanitized-payload suppression
+    # marker (e.g. the Echo bot's own excluded service chat) — durably
+    # received, never routed to analysis or enrichment. Never set by a
+    # legacy envelope.
+    suppress_reason: str | None = None
 
 
 @dataclass(frozen=True)

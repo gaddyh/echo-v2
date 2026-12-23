@@ -20,6 +20,7 @@ The repos are thin persistence layers.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -34,6 +35,11 @@ from echo_v2.domain.waiting_for_me import (
     WaitingForMeResult,
 )
 from echo_v2.ports.whatsapp import MessageDirection
+
+# The stable-mode participant-label contract — mirrors the canonical
+# pattern in services.guard_conversation.PARTICIPANT_ID_PATTERN; kept
+# local to avoid a persistence→services import cycle.
+PARTICIPANT_LABEL_PATTERN = re.compile(r"P[1-9][0-9]{0,3}")
 
 
 class AnalysisTarget(str, Enum):
@@ -123,6 +129,25 @@ class MessageRepository(Protocol):
         chat_id: str,
     ) -> Message | None:
         """Get the latest inbound message for a chat, or ``None``."""
+        ...
+
+    async def list_pseudonymized_context(
+        self,
+        *,
+        user_id: str,
+        chat_id: str,
+        before: datetime,
+        limit: int = 10,
+    ) -> list[Message]:
+        """The latest stable-mode (pseudonymized) context messages, chronological.
+
+        Stable-pseudonymized ingestion context: persisted messages of the
+        chat at or before ``before`` whose inbound senders satisfy the P
+        identifier contract (legacy-era raw display names are excluded —
+        they are never re-transformed) with non-empty text; the monitored
+        child's outbound messages are included (child attribution is
+        direction-derived).
+        """
         ...
 
     async def list_recent_for_chat(
@@ -288,6 +313,32 @@ class InMemoryMessageRepository:
             key=lambda m: (m.timestamp, m.id),
         )
         return chat_msgs[-max(0, limit) :] if limit else []
+
+    async def list_pseudonymized_context(
+        self,
+        *,
+        user_id: str,
+        chat_id: str,
+        before: datetime,
+        limit: int = 10,
+    ) -> list[Message]:
+        context = [
+            m
+            for m in self._messages.values()
+            if m.user_id == user_id
+            and m.chat_id == chat_id
+            and m.timestamp <= before
+            and m.text
+            and (
+                m.direction == MessageDirection.OUTBOUND
+                or (
+                    m.sender_name is not None
+                    and PARTICIPANT_LABEL_PATTERN.fullmatch(m.sender_name)
+                )
+            )
+        ]
+        context.sort(key=lambda m: (m.timestamp, m.id))
+        return context[-max(0, limit) :] if limit else []
 
     async def list_for_chat_window(
         self,

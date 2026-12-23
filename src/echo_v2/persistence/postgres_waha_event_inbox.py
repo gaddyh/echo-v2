@@ -50,6 +50,7 @@ def _to_domain(row: WahaEventInboxRow) -> WahaInboxMessage:
         seq=row.seq,
         agent_first_seen_at=row.agent_first_seen_at,
         batch_id=row.batch_id,
+        content_sha256=row.content_sha256,
     )
 
 
@@ -58,8 +59,21 @@ class PostgresWahaEventInboxRepository:
         self._session_factory = session_factory
 
     async def ingest_batch(
-        self, batch_id: str, messages: Sequence[WahaInboxMessage]
+        self,
+        batch_id: str,
+        messages: Sequence[WahaInboxMessage],
+        *,
+        session: AsyncSession | None = None,
     ) -> WahaBatchIngestResult:
+        """Atomically persist a batch (all-or-nothing) and classify rows.
+
+        Without ``session`` the statement runs in the repository's own
+        transaction, which commits before returning (the legacy batch
+        contract). With a caller-managed ``session`` the inserts join
+        the CALLER's transaction — the Phase 2C atomic-commit contract:
+        the sanitized inbox rows commit together with the staged
+        external-entity state, or not at all.
+        """
         if not messages:
             return WahaBatchIngestResult(inserted=0, updated=0, duplicated=0)
 
@@ -74,7 +88,7 @@ class PostgresWahaEventInboxRepository:
                 f"(:session_{i}, :message_id_{i}, :chat_jid_{i}, "
                 f":whatsapp_timestamp_{i}, :from_me_{i}, :is_real_{i}, "
                 f":data_{i}, :sha256_{i}, :seq_{i}, :agent_first_seen_at_{i}, "
-                f":batch_id, :now, :now, 'pending', 1)"
+                f":batch_id, :now, :now, 'pending', 1, :content_sha256_{i})"
             )
             params.update(
                 {
@@ -88,6 +102,7 @@ class PostgresWahaEventInboxRepository:
                     f"sha256_{i}": m.sha256,
                     f"seq_{i}": m.seq,
                     f"agent_first_seen_at_{i}": m.agent_first_seen_at,
+                    f"content_sha256_{i}": m.content_sha256,
                 }
             )
         params["batch_id"] = batch_id
@@ -96,7 +111,8 @@ class PostgresWahaEventInboxRepository:
             "INSERT INTO waha_event_inbox ("
             " session, message_id, chat_jid, whatsapp_timestamp, from_me, is_real,"
             " data, sha256, seq, agent_first_seen_at, batch_id,"
-            " first_received_at, last_updated_at, status, revision)"
+            " first_received_at, last_updated_at, status, revision,"
+            " content_sha256)"
             f" VALUES {', '.join(values_sql)}"
             " ON CONFLICT (session, message_id) DO UPDATE SET"
             "  chat_jid = EXCLUDED.chat_jid,"
@@ -108,6 +124,7 @@ class PostgresWahaEventInboxRepository:
             "  seq = EXCLUDED.seq,"
             "  agent_first_seen_at = EXCLUDED.agent_first_seen_at,"
             "  batch_id = EXCLUDED.batch_id,"
+            "  content_sha256 = EXCLUDED.content_sha256,"
             "  last_updated_at = :now,"
             "  status = 'pending',"
             "  claimed_at = NULL,"
@@ -119,11 +136,16 @@ class PostgresWahaEventInboxRepository:
 
         # One transaction for the whole batch: `session.begin()` commits on
         # clean exit and rolls back on any error. Nothing is acknowledged
-        # until the commit has returned.
-        async with self._session_factory() as session, session.begin():
-            await session.execute(text("SET LOCAL synchronous_commit = on"))
+        # until the commit has returned. A caller-managed session joins the
+        # caller's transaction instead (the caller owns commit/rollback).
+        if session is not None:
             result = await session.execute(text(sql), params)
             returned = result.mappings().all()
+        else:
+            async with self._session_factory() as own, own.begin():
+                await own.execute(text("SET LOCAL synchronous_commit = on"))
+                result = await own.execute(text(sql), params)
+                returned = result.mappings().all()
 
         inserted = sum(1 for row in returned if row["inserted"])
         updated = len(returned) - inserted
@@ -131,6 +153,39 @@ class PostgresWahaEventInboxRepository:
         return WahaBatchIngestResult(
             inserted=inserted, updated=updated, duplicated=duplicated
         )
+
+    async def existing_hashes(
+        self, keys: Sequence[tuple[str, str]]
+    ) -> dict[tuple[str, str], str]:
+        """The stored ``sha256`` for each existing ``(session, message_id)``.
+
+        The stable-mode pre-check: duplicates (same transport digest) are
+        acknowledged without any model call, while a differing digest
+        marks a new revision to reprocess. One statement over the
+        transport keys — never message content.
+        """
+        if not keys:
+            return {}
+        pairs = list(dict.fromkeys(keys))
+        values_sql = ", ".join(f"(:s_{i}, :m_{i})" for i in range(len(pairs)))
+        params: dict[str, Any] = {}
+        for i, (session_key, message_key) in enumerate(pairs):
+            params[f"s_{i}"] = session_key
+            params[f"m_{i}"] = message_key
+        async with self._session_factory() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT session, message_id, sha256 FROM waha_event_inbox"
+                        f" WHERE (session, message_id) IN (VALUES {values_sql})"
+                    ),
+                    params,
+                )
+            ).mappings()
+            return {
+                (str(row["session"]), str(row["message_id"])): str(row["sha256"])
+                for row in rows
+            }
 
     async def get(self, session: str, message_id: str) -> WahaInboxMessage | None:
         async with self._session_factory() as db_session:
@@ -189,7 +244,8 @@ class PostgresWahaEventInboxRepository:
                         RETURNING session, message_id, chat_jid,
                                   whatsapp_timestamp, from_me, is_real, data,
                                   sha256, seq, agent_first_seen_at, batch_id,
-                                  revision, attempt_count, first_received_at
+                                  revision, attempt_count, first_received_at,
+                                  content_sha256
                         """
                         ),
                         {
@@ -224,6 +280,7 @@ class PostgresWahaEventInboxRepository:
                         seq=row["seq"],
                         agent_first_seen_at=row["agent_first_seen_at"],
                         batch_id=row["batch_id"],
+                        content_sha256=row["content_sha256"],
                     ),
                     revision=int(row["revision"]),
                     worker_id=worker_id,

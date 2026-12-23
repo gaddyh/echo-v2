@@ -1052,3 +1052,194 @@ async def test_telemetry_failure_never_breaks_ingestion_or_ack() -> None:
     assert response.status_code == 200
     acked = response.json()["acked"]
     assert acked[0]["id"] == MESSAGE_ID
+
+
+# --- stable-pseudonymized ingestion branch (Phase 2C) ------------------------
+
+
+def _stable_wire_payload(*, message_id: str) -> dict[str, Any]:
+    """A wire dict matching the typed stable message (same data/digest)."""
+    return _message_payload(
+        message_id=message_id,
+        session=SESSION,
+        data='{"Info": {}}',
+        timestamp="2026-11-26 17:59:01+00:00",
+        seq=7,
+    )
+
+
+def _wire_inbox_message(
+    *, message_id: str, data: str = '{"Info": {}}', session: str = SESSION
+) -> WahaInboxMessage:
+    """A typed wire message with a valid transport digest."""
+    import datetime as dt
+
+    return WahaInboxMessage(
+        session=session,
+        message_id=message_id,
+        chat_jid=GROUP_JID,
+        whatsapp_timestamp=dt.datetime(2026, 11, 26, 17, 59, 1, tzinfo=dt.timezone.utc),
+        from_me=0,
+        is_real=0,
+        data=data,
+        sha256=hashlib.sha256(data.encode("utf-8")).hexdigest(),
+        seq=7,
+        agent_first_seen_at=dt.datetime(
+            2026, 11, 26, 17, 58, 56, tzinfo=dt.timezone.utc
+        ),
+        batch_id="",
+    )
+
+
+def _stable_outcome(
+    *,
+    persisted: list[WahaInboxMessage],
+    duplicates: list[WahaInboxMessage],
+    held: list[tuple[WahaInboxMessage, str, bool]],
+) -> Any:
+    from echo_v2.services.waha_stable_ingestion import (
+        WahaHeldMessage,
+        WahaStableBatchOutcome,
+    )
+
+    return WahaStableBatchOutcome(
+        persisted=tuple(persisted),
+        duplicates=tuple(duplicates),
+        held=tuple(WahaHeldMessage(m, code, terminal) for m, code, terminal in held),
+        inserted=len(persisted),
+        updated=0,
+    )
+
+
+class FakeStableIngestion:
+    """A stand-in orchestrator returning a scripted stable outcome."""
+
+    def __init__(self, outcome: Any = None, raise_exc: Exception | None = None) -> None:
+        self._outcome = outcome
+        self._raise = raise_exc
+        self.batches: list[tuple[str, int]] = []
+
+    async def ingest_batch(
+        self, batch_id: str, messages: list[WahaInboxMessage]
+    ) -> Any:
+
+        self.batches.append((batch_id, len(messages)))
+        if self._raise is not None:
+            raise self._raise
+        if self._outcome is not None:
+            return self._outcome
+        return _stable_outcome(persisted=[], duplicates=list(messages), held=[])
+
+
+def _stable_client(
+    inbox: FakeWahaEventInbox,
+    workers: FakeWahaWorkers,
+    stable: FakeStableIngestion,
+) -> AsyncClient:
+    app = FastAPI()
+    app.include_router(
+        build_waha_router(
+            inbox=inbox,  # type: ignore[arg-type]
+            workers=workers,  # type: ignore[arg-type]
+            token=TOKEN,
+            stable_ingestion=stable,  # type: ignore[arg-type]
+        )
+    )
+    return AsyncClient(transport=ASGITransport(app=app), base_url="https://test")
+
+
+async def test_stable_branch_acks_persisted_and_duplicates() -> None:
+    inbox, workers = FakeWahaEventInbox(), FakeWahaWorkers()
+    persisted = _wire_inbox_message(message_id="SM-1")
+    duplicate = _wire_inbox_message(message_id="SM-2")
+    stable = FakeStableIngestion(
+        _stable_outcome(persisted=[persisted], duplicates=[duplicate], held=[])
+    )
+    async with _stable_client(inbox, workers, stable) as client:
+        response = await client.post(
+            "/internal/waha/batch",
+            json=_batch_payload(
+                [
+                    _stable_wire_payload(message_id="SM-1"),
+                    _stable_wire_payload(message_id="SM-2"),
+                ]
+            ),
+            headers=_auth(),
+        )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["dup"] == 1
+    assert body["updated"] == 0
+    assert body["acked"] == [
+        {"session": SESSION, "id": "SM-1", "sha256": persisted.sha256},
+        {"session": SESSION, "id": "SM-2", "sha256": duplicate.sha256},
+    ]
+    assert stable.batches == [("1795718136-14", 2)]
+
+
+async def test_stable_branch_partial_ack_still_200() -> None:
+    inbox, workers = FakeWahaEventInbox(), FakeWahaWorkers()
+    persisted = _wire_inbox_message(message_id="SM-1")
+    held = _wire_inbox_message(message_id="SM-2")
+    stable = FakeStableIngestion(
+        _stable_outcome(
+            persisted=[persisted], duplicates=[], held=[(held, "review_required", True)]
+        )
+    )
+    async with _stable_client(inbox, workers, stable) as client:
+        response = await client.post(
+            "/internal/waha/batch",
+            json=_batch_payload(
+                [
+                    _stable_wire_payload(message_id="SM-1"),
+                    _stable_wire_payload(message_id="SM-2"),
+                ]
+            ),
+            headers=_auth(),
+        )
+    assert response.status_code == 200
+    body = response.json()
+    assert [a["id"] for a in body["acked"]] == ["SM-1"]
+    assert body["dup"] == 0
+
+
+async def test_stable_branch_nothing_acked_returns_503() -> None:
+    inbox, workers = FakeWahaEventInbox(), FakeWahaWorkers()
+    held = _wire_inbox_message(message_id="SM-1")
+    stable = FakeStableIngestion(
+        _stable_outcome(persisted=[], duplicates=[], held=[(held, "unresolved", True)])
+    )
+    async with _stable_client(inbox, workers, stable) as client:
+        response = await client.post(
+            "/internal/waha/batch",
+            json=_batch_payload([_stable_wire_payload(message_id="SM-1")]),
+            headers=_auth(),
+        )
+    assert response.status_code == 503
+
+
+async def test_stable_branch_db_failure_503_and_no_ack() -> None:
+    from sqlalchemy.exc import OperationalError
+
+    inbox, workers = FakeWahaEventInbox(), FakeWahaWorkers()
+    stable = FakeStableIngestion(raise_exc=OperationalError("stmt", {}, Exception()))
+    async with _stable_client(inbox, workers, stable) as client:
+        response = await client.post(
+            "/internal/waha/batch",
+            json=_batch_payload([_message_payload()]),
+            headers=_auth(),
+        )
+    assert response.status_code == 503
+
+
+async def test_stable_branch_empty_batch_is_200() -> None:
+    inbox, workers = FakeWahaEventInbox(), FakeWahaWorkers()
+    stable = FakeStableIngestion()
+    async with _stable_client(inbox, workers, stable) as client:
+        response = await client.post(
+            "/internal/waha/batch",
+            json=_batch_payload([], batch_id="empty"),
+            headers=_auth(),
+        )
+    assert response.status_code == 200
+    assert response.json()["acked"] == []

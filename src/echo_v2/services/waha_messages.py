@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 from echo_v2.domain.waha import WahaInboxMessage, WahaMediaPayload
@@ -24,7 +25,12 @@ from echo_v2.ports.whatsapp import (
     ProviderMessageEvent,
 )
 
-__all__ = ["extract_media", "parse_envelope"]
+__all__ = [
+    "WahaEnvelopeFields",
+    "extract_media",
+    "parse_envelope",
+    "parse_envelope_fields",
+]
 
 _logger = logging.getLogger("echo_v2.services.waha_messages")
 
@@ -94,15 +100,9 @@ def _bool_field(info: dict[str, Any], field: str) -> bool | None:
     return None
 
 
-def extract_media(message: WahaInboxMessage) -> WahaMediaPayload | None:
-    """Return the media descriptor for a message, if it carries one.
-
-    Only messages with both a CDN ``URL`` and a ``mediaKey`` are considered
-    downloadable — anything else is fundamentally unavailable media (the
-    enrichment layer marks it terminal instead of retrying).
-    """
+def _media_payload_from_data(data: str) -> WahaMediaPayload | None:
     try:
-        envelope = _parse_json(message.data)
+        envelope = _parse_json(data)
     except ValueError:
         return None
     content = _message_content(envelope)
@@ -142,6 +142,16 @@ def extract_media(message: WahaInboxMessage) -> WahaMediaPayload | None:
     return None
 
 
+def extract_media(message: WahaInboxMessage) -> WahaMediaPayload | None:
+    """Return the media descriptor for a message, if it carries one.
+
+    Only messages with both a CDN ``URL`` and a ``mediaKey`` are considered
+    downloadable — anything else is fundamentally unavailable media (the
+    enrichment layer marks it terminal instead of retrying).
+    """
+    return _media_payload_from_data(message.data)
+
+
 def _parse_json(data: str) -> dict[str, Any]:
     try:
         payload = json.loads(data)
@@ -152,9 +162,38 @@ def _parse_json(data: str) -> dict[str, Any]:
     return payload
 
 
-def parse_envelope(message: WahaInboxMessage) -> ProviderMessageEvent:
-    """Normalize one inbox row into the provider-neutral message contract."""
-    envelope = _parse_json(message.data)
+@dataclass(frozen=True)
+class WahaEnvelopeFields:
+    """The raw GOWS identity/content fields one envelope carries.
+
+    Extracted by :func:`parse_envelope_fields` — the log-free parsing core
+    shared by the consumer path (:func:`parse_envelope`, which logs) and
+    the stable-pseudonymized ingestion path (which must never log raw
+    identifiers). The raw values are transient: the stable path
+    pseudonymizes or drops every identifying field before persistence.
+    """
+
+    chat_id: str
+    is_from_me: bool
+    sender_id: str | None
+    push_name: str | None
+    is_group: bool | None
+    text: str | None
+    kind: MessageKind
+    media: WahaMediaPayload | None
+    is_history_sync: bool
+    suppress_reason: str | None = None
+
+
+def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
+    """Extract the identity/content fields from one GOWS envelope.
+
+    Pure and log-free (raw JIDs, push names and text must never be
+    logged on the stable ingestion path). Raises ``ValueError``/
+    ``TypeError`` on malformed envelopes — the same errors
+    :func:`parse_envelope` raises, from the same validation.
+    """
+    envelope = _parse_json(data)
     info = _required_dict(envelope, "Info")
     content = _message_content(envelope)
 
@@ -173,24 +212,56 @@ def parse_envelope(message: WahaInboxMessage) -> ProviderMessageEvent:
     if push_name is not None and not isinstance(push_name, str):
         raise ValueError("GOWS envelope has invalid Info.PushName")
 
-    media = extract_media(message)
-    kind = _kind_of(content)
+    # Stable-mode sanitized payloads carry an explicit suppression
+    # marker (Echo's own artifact — never a GOWS field): durably
+    # received, never routed. A raw envelope never sets it.
+    suppress_reason: str | None = None
+    echo_stable = envelope.get("EchoStable")
+    if isinstance(echo_stable, dict):
+        reason = echo_stable.get("suppress")
+        if isinstance(reason, str) and reason:
+            suppress_reason = reason
+
+    return WahaEnvelopeFields(
+        chat_id=chat_id,
+        is_from_me=is_from_me,
+        sender_id=sender_id,
+        push_name=push_name,
+        is_group=_bool_field(info, "IsGroup"),
+        text=_text_of(content),
+        kind=_kind_of(content),
+        media=_media_payload_from_data(data),
+        # ``SourceWebMsg`` is the WebMessageInfo whatsmeow reconstructs
+        # synced history from; it is null on live deliveries (verified
+        # against the 2026-11-27 pairing flush). Missing or malformed
+        # values default to live — never suppress on ambiguity.
+        is_history_sync=bool(envelope.get("SourceWebMsg")),
+        suppress_reason=suppress_reason,
+    )
+
+
+def parse_envelope(message: WahaInboxMessage) -> ProviderMessageEvent:
+    """Normalize one inbox row into the provider-neutral message contract."""
+    fields = parse_envelope_fields(message.data)
+    media = fields.media
     media_reference = (
         f"{_PROVIDER}:{message.session}:{message.message_id}"
         if media is not None
         else None
     )
 
-    direction = MessageDirection.OUTBOUND if is_from_me else MessageDirection.INBOUND
+    direction = (
+        MessageDirection.OUTBOUND if fields.is_from_me else MessageDirection.INBOUND
+    )
     _logger.info(
         "waha envelope parsed session=%s message_id=%s chat_id=%s kind=%s "
         "direction=%s is_group=%s has_media=%s",
         message.session,
         message.message_id,
-        chat_id,
-        kind.value,
+        fields.chat_id,
+        fields.kind.value,
         direction.value,
-        _bool_field(info, "IsGroup"),
+        fields.is_group,
         media is not None,
     )
     return ProviderMessageEvent(
@@ -198,26 +269,22 @@ def parse_envelope(message: WahaInboxMessage) -> ProviderMessageEvent:
         connection=ConnectionRef(
             provider=_PROVIDER, provider_connection_id=message.session
         ),
-        chat_id=chat_id,
+        chat_id=fields.chat_id,
         provider_message_id=message.message_id,
         direction=direction,
-        source=MessageSource.USER if is_from_me else None,
+        source=MessageSource.USER if fields.is_from_me else None,
         timestamp=message.whatsapp_timestamp,
-        kind=kind,
-        text=_text_of(content),
-        sender_id=sender_id,
-        sender_name=push_name,
+        kind=fields.kind,
+        text=fields.text,
+        sender_id=fields.sender_id,
+        sender_name=fields.push_name,
         chat_name=None,
-        is_group=_bool_field(info, "IsGroup"),
+        is_group=fields.is_group,
         media_reference=media_reference,
         media_download_url=None,
-        # ``SourceWebMsg`` is the WebMessageInfo whatsmeow reconstructs synced
-        # history from; it is null on live/offline-push deliveries (verified
-        # against the 2026-11-27 pairing flush: every synced row carried a
-        # non-empty object, every live row had null/absent). Missing or
-        # malformed values default to live — never suppress on ambiguity.
-        is_history_sync=bool(envelope.get("SourceWebMsg")),
+        is_history_sync=fields.is_history_sync,
         media_mime_type=media.mimetype if media else None,
         media_file_name=media.file_name if media else None,
         media_size=media.file_length if media else None,
+        suppress_reason=fields.suppress_reason,
     )

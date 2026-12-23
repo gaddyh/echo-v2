@@ -3468,8 +3468,12 @@ class WahaEventInboxRow(Base):
     """One message durably ingested from a WAHA batch agent.
 
     ``data`` stores the exact raw Whatsmeow JSON string the agent sent —
-    never re-serialized. ``sha256`` is the agent-supplied digest of the
-    UTF-8 bytes of ``data``; ``(session, message_id)`` is the dedup key.
+    never re-serialized (legacy mode). In stable-pseudonymized mode
+    ``data`` instead stores Echo's SANITIZED GOWS-shaped payload (the raw
+    envelope never reaches storage) with ``content_sha256`` carrying its
+    digest while ``sha256`` keeps the agent's ORIGINAL transport digest
+    for exact-triple ACK verification and revision detection.
+    ``(session, message_id)`` is the dedup key.
     ``revision`` increments on every payload update and guards processing:
     a processor that handled an older revision can never mark a newer one
     processed. ``from_me`` / ``is_real`` keep the wire's 0/1 integers.
@@ -3490,6 +3494,11 @@ class WahaEventInboxRow(Base):
     is_real: Mapped[int] = mapped_column(Integer, nullable=False)
     data: Mapped[str] = mapped_column(Text, nullable=False)
     sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    # Stable-mode only (NULL on legacy rows): the digest of the SANITIZED
+    # payload string in ``data`` — deliberately distinct from ``sha256``
+    # (the agent's transport digest of the original raw envelope, kept
+    # for exact-triple ACK verification and revision detection).
+    content_sha256: Mapped[str | None] = mapped_column(Text, nullable=True)
     seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
     agent_first_seen_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False
@@ -3538,6 +3547,60 @@ class WahaEventInboxRow(Base):
             "ix_waha_event_inbox_leases",
             "lease_expires_at",
             postgresql_where=text("status = 'processing'"),
+        ),
+    )
+
+
+class WahaIngestionFailureRow(Base):
+    """One stable-mode message held by a pseudonymization failure.
+
+    The durable, sanitized record that a transported triple
+    ``(session, message_id, sha256)`` could NOT be pseudonymized
+    (``review_required`` / ``unresolved`` detector outcome or an invalid
+    sender identity): the message is never ACKed, nothing raw is
+    persisted, and the agent's bounded redelivery is recognized without
+    any model call. ``attempts`` bounds total model-stage attempts
+    (terminal rows fast-fail every later redelivery); deleting a row —
+    the documented recovery procedure — re-enables attempts. Columns
+    carry ONLY sanitized failure codes and scheduling: never raw
+    envelopes, text, names, JIDs, LIDs or phone numbers.
+    """
+
+    __tablename__ = "waha_ingestion_failures"
+
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    session: Mapped[str] = mapped_column(Text, nullable=False)
+    message_id: Mapped[str] = mapped_column(Text, nullable=False)
+    sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    failure_code: Mapped[str] = mapped_column(Text, nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
+    terminal: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    batch_id: Mapped[str] = mapped_column(Text, nullable=False)
+    next_retry_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    first_failed_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    last_failed_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "session",
+            "message_id",
+            "sha256",
+            name="uq_waha_ingestion_failures_triple",
+        ),
+        Index(
+            "ix_waha_ingestion_failures_retry",
+            "terminal",
+            "next_retry_at",
         ),
     )
 
