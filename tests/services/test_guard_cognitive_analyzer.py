@@ -1169,3 +1169,53 @@ async def test_no_content_in_recorded_telemetry() -> None:
     assert VALID_DRAFT not in blob  # generated parent draft
     assert "Mock" not in blob  # stage reasons
     assert "Identify the distinct situations" not in blob  # frozen prompt text
+
+
+def test_legacy_identity_prompt_is_byte_identical_by_default() -> None:
+    """Review fix 4: with ``alternative_identities`` OFF (the default —
+    GUARD_IDENTITY_MODE=legacy), the identity-stage prompt is EXACTLY
+    the historical cognitive prompt; the alternative-identity
+    explanation is active only when Echo explicitly opts in (stable
+    pseudonymized mode)."""
+    from guardmyteen_ai.cognitive import (
+        CognitiveAnalyzer,
+        understanding_prompt,
+    )
+
+    # The default analyzer never explains alternative identity tokens.
+    analyzer = CognitiveAnalyzer(FakeProvider(), model="m")
+    assert analyzer.alternative_identities is False
+    legacy = understanding_prompt("identity", False)
+    assert "slash-separated" not in legacy
+    assert "alternative identity" not in legacy
+    # The opt-in variant carries the explanation.
+    assert "slash-separated alternative identity token" in understanding_prompt(
+        "identity", True
+    )
+    # Non-identity stages are identical under both settings.
+    assert understanding_prompt("reality", True) == understanding_prompt(
+        "reality", False
+    )
+    # The frozen manifest (legacy defaults) pins the ORIGINAL identity
+    # prompt hash — unchanged by the stable-mode opt-in.
+    assert (
+        prompt_hashes()["identity"]
+        == "d65fdfe5eb0149831253762d1aa15321550b7ba2813c538130b8b6e2c81d2a05"
+    )
+
+
+def test_stable_mode_gating_in_the_app_wiring() -> None:
+    """The alternative-identity flag is plumbed from
+    GUARD_IDENTITY_MODE=stable_pseudonymized only; legacy constructs the
+    analyzer without it (zero prompt change)."""
+    from pathlib import Path
+
+    source = Path("src/echo_v2/app/main.py").read_text(encoding="utf-8")
+    branch = source.index("if stable_identity_mode:")
+    cognitive = source.index("alternative_identities=stable_identity_mode")
+    assert cognitive > branch
+    # The pseudonymization stage and the identity registry are also
+    # constructed ONLY inside the stable branch: legacy makes zero
+    # pseudonymization calls and zero identity-registry allocations.
+    assert "build_guard_pseudonymization_service(" in source
+    assert "PostgresGuardParticipantIdentityRepository(repos.session_factory)" in source

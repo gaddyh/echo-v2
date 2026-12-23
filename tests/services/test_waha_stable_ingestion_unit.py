@@ -319,3 +319,239 @@ async def test_derived_text_pseudonymizer_rejects_non_stable_sender() -> None:
             _derived_message(sender_name="raw display name", sender_id="raw"),
             "text",
         )
+
+
+# --- review fix 3: complete technical identifier redaction -------------------
+
+
+def test_redact_short_lid_and_group_identifiers_regardless_of_digits() -> None:
+    # Short LIDs survive the old ≥9 phone threshold — the server suffix
+    # proves these are identifiers and they are ALWAYS redacted.
+    for text in ("123456@lid", "12@g.us", "1@newsletter", "7@c.us"):
+        redacted = redact_text_identifiers(f"x {text} y", SECRET)
+        assert text not in redacted, text
+
+
+def test_redact_device_suffix_jids() -> None:
+    redacted = redact_text_identifiers(
+        "call 123:0@lid or 972501234567:70@s.whatsapp.net", SECRET
+    )
+    assert "@lid" not in redacted and "@s.whatsapp.net" not in redacted
+
+
+def test_redact_phone_number_formats() -> None:
+    for text in ("052-123-4567", "972501234567", "+972 50 123 4567", "(050) 1234567"):
+        redacted = redact_text_identifiers(f"call {text} now", SECRET)
+        assert "123" not in redacted.replace("#", ""), text
+
+
+def test_redact_preserves_ordinary_numeric_text() -> None:
+    text = "100 שקלים בשעה 12:30 בתאריך 12.12.2026 חדר 7 קומה 3"
+    assert redact_text_identifiers(text, SECRET) == text
+
+
+def test_redact_mixed_jid_and_ordinary_numbers() -> None:
+    redacted = redact_text_identifiers(
+        "בבניין 12 בשעה 10 נפגשים אבל 12345678@lid לא", SECRET
+    )
+    assert "12" in redacted and "10" in redacted
+    assert "@lid" not in redacted
+
+
+# --- review fix 2: media-derived historical identity resolution --------------
+
+
+async def test_derived_text_resolves_historical_candidates() -> None:
+    """A derived text mentioning a name with a HISTORICAL association
+    resolves through the unified registry: a unique association reuses
+    that P; several associations become the alternative token."""
+    from echo_v2.persistence.chat_repositories import InMemoryMessageRepository
+    from echo_v2.services.guard_pseudonymization import GuardPseudonymizationService
+    from echo_v2.services.waha_stable_ingestion import DerivedTextPseudonymizer
+
+    provider = _PlansProvider(
+        {
+            ("P3", "שלומי כעס"): [
+                {
+                    "surface": "שלומי",
+                    "occurrence": 1,
+                    "role": "other_person",
+                    "entity_id": "E1",
+                    "evidence_message_id": None,
+                }
+            ]
+        }
+    )
+    registry = _FakeIdentityRegistry()
+    transform = DerivedTextPseudonymizer(
+        identity_registry=registry,
+        messages=InMemoryMessageRepository(),
+        users=_FakeUsers(),
+        pseudonymization=GuardPseudonymizationService(
+            provider, model="unit-model", hmac_secret=SECRET
+        ),
+        hmac_secret=SECRET,
+    )
+    # Seed a historical alias association: שלומי → P1 (an inactive
+    # participant) in the scope of the message's chat id.
+    from echo_v2.services.guard_identity_registry import GuardUnifiedIdentityState
+
+    message = _derived_message()
+    scope = message.chat_id.partition("@")[0]
+    from guardmyteen_ai.identity_pseudonymizer import VERSION
+
+    from echo_v2.services.guard_identity_registry import runtime_alias_hash
+
+    state = GuardUnifiedIdentityState(
+        scope=scope,
+        name_keys={runtime_alias_hash(SECRET, scope, "שלומי"): "P1"},
+        next_label=2,
+        runtime_version=str(VERSION),
+    )
+    registry.states[scope] = state
+    result = await transform(message, "שלומי כעס")
+    assert result == "P1 כעס"
+
+
+async def test_derived_text_historical_collision_becomes_alternatives() -> None:
+    from echo_v2.persistence.chat_repositories import InMemoryMessageRepository
+    from echo_v2.services.guard_pseudonymization import GuardPseudonymizationService
+    from echo_v2.services.waha_stable_ingestion import DerivedTextPseudonymizer
+
+    provider = _PlansProvider(
+        {
+            ("P3", "דנה אמרה"): [
+                {
+                    "surface": "דנה",
+                    "occurrence": 1,
+                    "role": "ambiguous",
+                    "entity_id": None,
+                    "evidence_message_id": None,
+                }
+            ]
+        }
+    )
+    registry = _FakeIdentityRegistry()
+    transform = DerivedTextPseudonymizer(
+        identity_registry=registry,
+        messages=InMemoryMessageRepository(),
+        users=_FakeUsers(),
+        pseudonymization=GuardPseudonymizationService(
+            provider, model="unit-model", hmac_secret=SECRET
+        ),
+        hmac_secret=SECRET,
+    )
+    message = _derived_message()
+    scope = message.chat_id.partition("@")[0]
+    from guardmyteen_ai.identity_pseudonymizer import VERSION
+
+    from echo_v2.services.guard_identity_registry import (
+        GuardUnifiedIdentityState,
+        runtime_alias_hash,
+    )
+
+    name_hash = runtime_alias_hash(SECRET, scope, "דנה")
+    registry.states[scope] = GuardUnifiedIdentityState(
+        scope=scope,
+        collision_keys={name_hash: ["P1", "P4"]},
+        next_label=5,
+        runtime_version=str(VERSION),
+    )
+    result = await transform(message, "דנה אמרה")
+    assert result == "P1/P4 אמרה"
+
+
+async def test_derived_text_concurrent_allocation_retries_then_raises() -> None:
+    """The derived-text boundary retries a concurrent-allocation
+    refusal (reloading the state) and exhausts into the sanitized
+    registry_stale_exhausted error."""
+    from echo_v2.persistence.chat_repositories import InMemoryMessageRepository
+    from echo_v2.services.guard_pseudonymization import GuardPseudonymizationService
+    from echo_v2.services.waha_stable_ingestion import DerivedTextPseudonymizer
+
+    provider = _PlansProvider({("P3", "text"): []})
+
+    class _AlwaysRacing:
+        calls = 0
+
+        async def load_unified_state_by_scope(
+            self, monitored_child_id: str, scope_hash: str
+        ) -> Any:
+            from guardmyteen_ai.identity_pseudonymizer import VERSION
+
+            return GuardUnifiedIdentityState(
+                scope=scope_hash, runtime_version=str(VERSION)
+            )
+
+        def staged_identity_state(self, state: Any, entities: Any) -> Any:
+            return state
+
+        async def commit_staged_by_scope(
+            self,
+            monitored_child_id: str,
+            scope_hash: str,
+            staging: Any,
+            *,
+            session: Any = None,
+        ) -> int:
+            from echo_v2.services.guard_identity_registry import (
+                GuardIdentityConcurrentAllocationError,
+            )
+
+            _AlwaysRacing.calls += 1
+            raise GuardIdentityConcurrentAllocationError("race")
+
+    transform = DerivedTextPseudonymizer(
+        identity_registry=_AlwaysRacing(),
+        messages=InMemoryMessageRepository(),
+        users=_FakeUsers(),
+        pseudonymization=GuardPseudonymizationService(
+            provider, model="unit-model", hmac_secret=SECRET
+        ),
+        hmac_secret=SECRET,
+        settings=__import__(
+            "echo_v2.services.waha_stable_ingestion", fromlist=["x"]
+        ).WahaStableIngestionSettings(stale_retries=1),
+    )
+    with pytest.raises(
+        GuardDerivedTextPseudonymizationError, match="registry_stale_exhausted"
+    ):
+        await transform(_derived_message(), "text")
+    assert _AlwaysRacing.calls == 2
+
+
+async def test_derived_text_registry_conflict_raises_sanitized() -> None:
+    from echo_v2.persistence.chat_repositories import InMemoryMessageRepository
+    from echo_v2.services.guard_pseudonymization import GuardPseudonymizationService
+    from echo_v2.services.waha_stable_ingestion import DerivedTextPseudonymizer
+
+    provider = _PlansProvider({("P3", "text"): []})
+
+    class _ConflictRegistry(_FakeIdentityRegistry):
+        async def commit_staged_by_scope(
+            self,
+            monitored_child_id: str,
+            scope_hash: str,
+            staging: Any,
+            *,
+            session: Any = None,
+        ) -> int:
+            from echo_v2.services.guard_identity_registry import (
+                GuardIdentityResolutionError,
+            )
+
+            raise GuardIdentityResolutionError("append-only violation")
+
+    transform = DerivedTextPseudonymizer(
+        identity_registry=_ConflictRegistry(),
+        messages=InMemoryMessageRepository(),
+        users=_FakeUsers(),
+        pseudonymization=GuardPseudonymizationService(
+            provider, model="unit-model", hmac_secret=SECRET
+        ),
+        hmac_secret=SECRET,
+    )
+    with pytest.raises(
+        GuardDerivedTextPseudonymizationError, match="registry_conflict"
+    ):
+        await transform(_derived_message(), "text")

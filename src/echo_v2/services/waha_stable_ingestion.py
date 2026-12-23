@@ -163,20 +163,20 @@ _MEDIA_TYPE_TO_KEY = {
 # maps to the same opaque token forever (context consistency) with no
 # plaintext mapping stored anywhere.
 _TEXT_IDENTIFIER_DOMAIN = "guard-text-identifier-v1"
-#: A WhatsApp JID/LID shape (with one optional device suffix).
+#: A WhatsApp JID/LID shape (with one optional device suffix). No
+#: digit floor: the known server namespace proves the run is an
+#: identifier, so even a short LID (``123456@lid``) or group id is
+#: always redacted.
 _JID_TOKEN = re.compile(
-    r"[0-9]{5,}(?::[0-9]+)?@"
+    r"[0-9]+(?::[0-9]+)?@"
     r"(?:s\.whatsapp\.net|c\.us|lid|g\.us|newsletter)"
 )
 #: A phone-number-shaped run: a leading ``+`` optional, then ≥9 total
 #: digits with separators including parentheses and slashes (a shorter
 #: digit run is a number, a price, a time — preserved).
 _PHONE_TOKEN = re.compile(r"\+?[0-9][0-9\s\-.()/]{6,}[0-9]")
-#: One left-to-right alternation pass — the substitution never
-#: re-scans its own output, so an already-redacted token is never
-#: double-transformed.
-_IDENTIFIERS = re.compile(f"{_JID_TOKEN.pattern}|{_PHONE_TOKEN.pattern}")
-#: Minimum digit count for a redacted run.
+#: Minimum digit count for a redacted PHONE run (JID/LID shapes are
+#: always redacted — the server suffix proves they are identifiers).
 _MIN_REDACT_DIGITS = 9
 
 _SUPPRESS_EXCLUDED_CHAT = "excluded_chat"
@@ -246,15 +246,20 @@ def redact_text_identifiers(text_value: str, secret: bytes) -> str:
     of the digit sequence under the dedicated secret (domain-separated
     from every registry fingerprint), so the same number always maps to
     the same token (context and cross-message consistency) while no
-    plaintext mapping is ever stored. Runs with fewer than 9 digits are
-    preserved (prices, times, short ids). Applied BEFORE the model call
-    and to the persisted text.
+    plaintext mapping is ever stored.
+
+    Technical identifiers and phone numbers are detected SEPARATELY: a
+    WhatsApp JID/LID shape (digits + optional device suffix + a known
+    server namespace) is ALWAYS redacted regardless of its digit count
+    — the server suffix proves it is an identifier, so a short LID
+    like ``123456@lid`` can never survive — while a bare
+    phone-number-shaped run keeps the ≥9-digit threshold (prices,
+    times and short numeric text are preserved). Applied BEFORE the
+    model call and to the persisted text; one left-to-right pass per
+    class so an already-redacted token is never re-transformed.
     """
 
-    def _token(match: re.Match[str]) -> str:
-        digits = re.sub(r"\D", "", match.group(0))
-        if len(digits) < _MIN_REDACT_DIGITS:
-            return match.group(0)
+    def _token(digits: str) -> str:
         digest = hmac.new(
             secret,
             f"{_TEXT_IDENTIFIER_DOMAIN}:{digits}".encode(),
@@ -262,7 +267,19 @@ def redact_text_identifiers(text_value: str, secret: bytes) -> str:
         ).hexdigest()[:8]
         return f"#{digest}"
 
-    return _IDENTIFIERS.sub(_token, text_value)
+    def _jid_token(match: re.Match[str]) -> str:
+        # A JID/LID shape is an identifier by construction — the server
+        # suffix is the proof, so the phone-digit threshold never applies.
+        return _token(re.sub(r"\D", "", match.group(0)))
+
+    def _phone_token(match: re.Match[str]) -> str:
+        digits = re.sub(r"\D", "", match.group(0))
+        if len(digits) < _MIN_REDACT_DIGITS:
+            return match.group(0)
+        return _token(digits)
+
+    redacted = _JID_TOKEN.sub(_jid_token, text_value)
+    return _PHONE_TOKEN.sub(_phone_token, redacted)
 
 
 #: The canonical chat server suffixes (WhatsApp namespaces — see the
@@ -953,6 +970,7 @@ class WahaStableIngestionService:
                 participant_roster=roster,
                 context_messages=context,
                 identity_state=state,
+                historical_alias_candidates=state.alias_candidates,
             )
             result = await self._pseudonymization.pseudonymize(request)
             stats.observe(result)
@@ -1294,6 +1312,7 @@ class DerivedTextPseudonymizer:
                     participant_roster={},
                     context_messages=context,
                     identity_state=state,
+                    historical_alias_candidates=state.alias_candidates,
                 )
             )
             if self._ai_usage is not None and result.calls > 0:

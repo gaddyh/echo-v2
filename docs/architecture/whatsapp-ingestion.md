@@ -556,3 +556,45 @@ the approved OpenAI infrastructure.
   production activation (Phase 2E): resend storms, agent timeout
   interactions, E/P consistency over long windows, derived-text refusal
   rates, and the metadata-sync-disabled display behavior.
+
+### Phase 2C review fixes (Dec 2026)
+
+Four review findings were closed on this branch, keeping the unified
+P-identity architecture unchanged:
+
+1. **Persisted sender-name mappings** — whenever a sender receives or
+   reuses a P identifier, the HMAC of their normalized push name is
+   persisted as an ``alias``-kind key bound to that identifier
+   (migration ``0094``; never a plaintext name). A name mentioned in a
+   LATER batch — with the original sender absent — resolves to their P
+   through the persisted alias. The same name hash may map to SEVERAL
+   labels (two participants sharing a name never overwrite each
+   other's association); an existing association is never reassigned,
+   and distinct authoritative identities are never merged by name.
+2. **Historical ambiguity resolution** — the deterministic
+   alternative-identity candidate set now includes HISTORICAL name
+   associations (alias hash → labels, loaded from the unified
+   registry; the surface is hashed in memory — no plaintext name is
+   recovered or persisted). A mention of a name carried by two
+   inactive participants becomes ``P1/P3``; with the monitored child
+   also carrying the name, ``monitored_child/P1/P3``. No new P is
+   allocated for an ambiguity between existing candidates; contextual
+   disambiguation (roster links, self-identification) still wins when
+   sufficiently supported. Media-derived text resolves through the
+   same boundary (the derived-text transform passes the complete
+   historical candidate index).
+3. **Complete technical identifier redaction** — JID/LID shapes
+   (digits + optional device suffix + a known server namespace) are
+   ALWAYS redacted regardless of digit count — the server suffix
+   proves the run is an identifier, so short LIDs (``123456@lid``)
+   can never survive — while bare phone-number-shaped runs keep the
+   ≥9-digit threshold (prices, times and short numeric text are
+   preserved).
+4. **Exact legacy cognitive prompt** — the alternative-identity
+   explanation in the Cognitive Analyzer's identity prompt is an
+   EXPLICIT OPT-IN (``alternative_identities``, guardmyteen_ai
+   ``fbc28a0``): ``GUARD_IDENTITY_MODE=legacy`` keeps the historical
+   prompt byte-identically (frozen hash pinned by tests), constructs
+   no pseudonymization service, performs zero identity-registry
+   allocations, and changes no analyzer input construction,
+   notification or analysis behavior.

@@ -367,12 +367,17 @@ class PostgresGuardParticipantIdentityRepository:
         monitored_child_id: str,
         scope_hash: str,
         key_fingerprint: str,
-    ) -> tuple[dict[str, str], dict[str, str]]:
-        """``(sender_rows, name_rows)`` as ``{key hash: P label}``.
+    ) -> tuple[dict[str, str], dict[str, str], dict[str, list[str]]]:
+        """``(sender_rows, name_rows, collision_rows)``.
 
-        Read-only: verifies the HMAC key first (establishing a pin
-        belongs to the write paths). This layer sees ONLY fingerprints,
-        labels and key kinds — never names, phone numbers, JIDs or LIDs.
+        ``sender_rows``/``name_rows`` are ``{key hash: P label}``;
+        ``collision_rows`` maps name hashes associated with SEVERAL
+        labels to their sorted label lists (historical same-name
+        participants — resolved as explicit alternative identities,
+        never merged). Read-only: verifies the HMAC key first
+        (establishing a pin belongs to the write paths). This layer
+        sees ONLY fingerprints, labels and key kinds — never names,
+        phone numbers, JIDs or LIDs.
         """
         async with self._session_factory() as session:
             row = (
@@ -413,12 +418,27 @@ class PostgresGuardParticipantIdentityRepository:
                 for r in rows
                 if r["key_kind"] == "sender"
             }
+            # Name AND alias rows form the historical name index. A hash
+            # with exactly one label seeds the runtime registry (the
+            # mention reuses that P); a hash with several labels is a
+            # collision — excluded from seeding and surfaced separately
+            # for deterministic alternative-identity resolution (never
+            # merged, never a guess).
+            grouped: dict[str, set[str]] = {}
+            for r in rows:
+                if r["key_kind"] in ("name", "alias"):
+                    grouped.setdefault(str(r["participant_hash"]), set()).add(
+                        str(r["participant_label"])
+                    )
             names = {
-                str(r["participant_hash"]): str(r["participant_label"])
-                for r in rows
-                if r["key_kind"] == "name"
+                h: next(iter(labels))
+                for h, labels in grouped.items()
+                if len(labels) == 1
             }
-            return senders, names
+            collisions = {
+                h: sorted(labels) for h, labels in grouped.items() if len(labels) > 1
+            }
+            return senders, names, collisions
 
     async def resolve_or_allocate_senders(
         self,
@@ -539,25 +559,25 @@ class PostgresGuardParticipantIdentityRepository:
             )
             bound = {str(label) for label in bound_rows}
             for participant_hash, name_hash in missing_with_name:
-                label = by_name.get(name_hash)
+                linked_label = by_name.get(name_hash)
                 # Exclusive linkage: a label already bound to a sender
                 # key is never re-linked to another sender key.
-                if label is not None and label not in bound:
+                if linked_label is not None and linked_label not in bound:
                     await active.execute(
                         insert(GuardParticipantIdentityRow).values(
                             monitored_child_id=monitored_child_id,
                             scope_hash=scope_hash,
                             participant_hash=participant_hash,
-                            participant_label=label,
+                            participant_label=linked_label,
                             key_kind="sender",
                         )
                     )
-                    labels[participant_hash] = label
-                    bound.add(label)
+                    labels[participant_hash] = linked_label
+                    bound.add(linked_label)
                     linked.add(participant_hash)
                     _logger.info(
                         "participant identity linked by name key label=%s",
-                        label,
+                        linked_label,
                     )
         remaining = [
             participant_hash
@@ -573,6 +593,46 @@ class PostgresGuardParticipantIdentityRepository:
                 key_fingerprint=key_fingerprint,
             )
             labels.update(fresh)
+        # Persist sender-name aliases: whenever a sender receives or
+        # reuses a P identifier, the HMAC of their normalized push name
+        # is stored as an alias OF THAT identifier — a historical name
+        # mapping future mentions resolve through. Append-only: an
+        # existing (name, label) association is never overwritten; a
+        # different label for the same name becomes a SECOND
+        # association (an explicit alternative-identity ambiguity),
+        # never a merge and never a reassignment.
+        for alias_sender_hash, alias_name_hash in participant_hashes:
+            if alias_name_hash is None:
+                continue
+            sender_label = labels[alias_sender_hash]
+            exists = (
+                await active.execute(
+                    text(
+                        "SELECT 1 FROM guard_participant_identities"
+                        " WHERE scope_hash = :scope AND participant_hash = :hash"
+                        " AND participant_label = :label"
+                        " AND key_kind IN ('name', 'alias')"
+                    ),
+                    {
+                        "scope": scope_hash,
+                        "hash": alias_name_hash,
+                        "label": sender_label,
+                    },
+                )
+            ).scalar_one_or_none()
+            if exists is None:
+                await active.execute(
+                    insert(GuardParticipantIdentityRow).values(
+                        monitored_child_id=monitored_child_id,
+                        scope_hash=scope_hash,
+                        participant_hash=alias_name_hash,
+                        participant_label=sender_label,
+                        key_kind="alias",
+                    )
+                )
+                _logger.info(
+                    "participant identity alias registered label=%s", sender_label
+                )
         return {
             participant_hash: (labels[participant_hash], participant_hash in linked)
             for participant_hash in sender_hashes
@@ -636,7 +696,7 @@ class PostgresGuardParticipantIdentityRepository:
                         "SELECT participant_hash, participant_label"
                         " FROM guard_participant_identities"
                         " WHERE scope_hash = :scope AND participant_hash = ANY(:hashes)"
-                        " AND key_kind = 'name'"
+                        " AND key_kind IN ('name', 'alias')"
                     ),
                     {"scope": scope_hash, "hashes": list(name_keys)},
                 )
@@ -644,18 +704,19 @@ class PostgresGuardParticipantIdentityRepository:
             .mappings()
             .all()
         )
-        for row in rows:
-            existing = str(row["participant_label"])
-            staged = name_keys.get(str(row["participant_hash"]))
-            if staged is not None and staged != existing:
-                raise GuardIdentityResolutionError(
-                    "a staged name key would reassign an existing key to a "
-                    "different label — staging is strictly append-only"
-                )
+        existing_pairs = {
+            (str(row["participant_hash"]), str(row["participant_label"]))
+            for row in rows
+        }
+        # Append-only by (name, label) pair: an existing association is a
+        # no-op; a name hash with several labels (a historical same-name
+        # ambiguity) legitimately gains another association — never a
+        # merge, never a reassignment (the service-level staging check
+        # refuses any rotation of the labels it seeded).
         new_keys = {
             participant_hash: label
             for participant_hash, label in name_keys.items()
-            if participant_hash not in {str(row["participant_hash"]) for row in rows}
+            if (participant_hash, label) not in existing_pairs
         }
         if new_keys:
             # Concurrency fence (the optimistic compare-and-swap of the

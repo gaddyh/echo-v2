@@ -301,6 +301,14 @@ class GuardPseudonymizationRequest:
     monitored_child_aliases: tuple[str, ...] = ()
     context_messages: tuple[GuardPseudonymizationMessage, ...] = ()
     identity_state: GuardUnifiedIdentityState | None = None
+    # Persisted HISTORICAL alias candidates (alias hash → P labels): the
+    # labels of every participant historically associated with a name —
+    # loaded from the unified registry, never a plaintext name. Drives
+    # deterministic alternative-identity resolution for mentions of
+    # inactive participants (and same-name collisions across batches).
+    historical_alias_candidates: Mapping[str, Sequence[str]] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(frozen=True)
@@ -564,7 +572,7 @@ class GuardPseudonymizationService:
         plan = run.plan
         auto_resolved = 0
         if self._auto_resolve_ambiguities and plan is not None:
-            amended = self._amend_ambiguous_mentions(plan, request)
+            amended = self._amend_ambiguous_mentions(plan, request, registry)
             if amended is not None:
                 try:
                     (
@@ -573,7 +581,12 @@ class GuardPseudonymizationService:
                         amended_gaps,
                         amended_state,
                     ) = _apply_identity_plan(
-                        conversation, amended, roster=roster, registry=registry
+                        conversation,
+                        amended,
+                        roster=roster,
+                        registry=registry,
+                        historical_alias_candidates=request.historical_alias_candidates
+                        or None,
                     )
                     if self._plan_replaces_child_alias(amended, request):
                         raise IdentityPlanError("child alias protection")
@@ -757,9 +770,24 @@ class GuardPseudonymizationService:
             IDENTITY_RUNTIME_VERSION
         ):
             return "registry_runtime_mismatch"
-        for label in (*state.sender_keys.values(), *state.name_keys.values()):
+        for label in (
+            *state.sender_keys.values(),
+            *state.name_keys.values(),
+            *(l for ls in state.collision_keys.values() for l in ls),
+        ):
             if not PARTICIPANT_ID_PATTERN.fullmatch(label):
                 return "invalid_input"
+        historical = request.historical_alias_candidates
+        if not isinstance(historical, Mapping):
+            return "invalid_input"
+        for labels in historical.values():
+            if not isinstance(labels, Sequence) or isinstance(labels, str):
+                return "invalid_input"
+            for label in labels:
+                if not isinstance(label, str) or not (
+                    PARTICIPANT_ID_PATTERN.fullmatch(label)
+                ):
+                    return "invalid_input"
         return None
 
     def _child_words(self, request: GuardPseudonymizationRequest) -> set[str]:
@@ -799,7 +827,10 @@ class GuardPseudonymizationService:
         return False
 
     def _amend_ambiguous_mentions(
-        self, plan: IdentityPlan, request: GuardPseudonymizationRequest
+        self,
+        plan: IdentityPlan,
+        request: GuardPseudonymizationRequest,
+        registry: ChatIdentityRegistry | None = None,
     ) -> IdentityPlan | None:
         """Deterministically amend ambiguous mentions (no model call).
 
@@ -849,11 +880,17 @@ class GuardPseudonymizationService:
             if isinstance(message.sender, str)
             and PARTICIPANT_ID_PATTERN.fullmatch(message.sender)
         }
+        historical = request.historical_alias_candidates or None
         changed = False
         for index, mention in enumerate(mentions):
             if mention.role == "ambiguous":
                 candidates = _runtime_alternative_candidates(
-                    mention.surface, by_alias, child_words, participants
+                    mention.surface,
+                    by_alias,
+                    child_words,
+                    participants,
+                    registry,
+                    historical,
                 )
                 if candidates == {"monitored_child"}:
                     # Class 1: corroborated child alias, no competing
@@ -880,7 +917,12 @@ class GuardPseudonymizationService:
                     changed = True
             elif mention.role == "other_person" and mention.alternatives is None:
                 candidates = _runtime_alternative_candidates(
-                    mention.surface, by_alias, child_words, participants
+                    mention.surface,
+                    by_alias,
+                    child_words,
+                    participants,
+                    registry,
+                    historical,
                 )
                 if len(candidates) >= 2:
                     # The detector treated a shared roster name as an

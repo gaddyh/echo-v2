@@ -1782,10 +1782,13 @@ class GuardParticipantIdentityRow(Base):
 
     __tablename__ = "guard_participant_identities"
 
-    #: Unified identity keys (Phase 2C revision): a row keys either a
-    #: canonical WhatsApp sender identifier (``sender``) or a normalized
-    #: name (``name``); both kinds share the single P-label sequence and
-    #: one person's label may carry several keys.
+    #: Unified identity keys (Phase 2C revision): a row keys a canonical
+    #: WhatsApp sender identifier (``sender``), a mention-derived
+    #: normalized name (``name``) or a sender's push-name alias
+    #: (``alias``); all kinds share the single P-label sequence and one
+    #: person's label may carry several keys. The SAME name hash may
+    #: map to several labels (``name``/``alias`` rows) — never a merge,
+    #: an explicit alternative-identity ambiguity.
     key_kind: Mapped[str] = mapped_column(
         Text, nullable=False, server_default=text("'sender'")
     )
@@ -1804,11 +1807,6 @@ class GuardParticipantIdentityRow(Base):
     )
 
     __table_args__ = (
-        UniqueConstraint(
-            "scope_hash",
-            "participant_hash",
-            name="guard_participant_identities_scope_participant_key",
-        ),
         CheckConstraint(
             "participant_label ~ '^P[1-9][0-9]{0,3}$'",
             name="guard_participant_identities_label_check",
@@ -1818,7 +1816,7 @@ class GuardParticipantIdentityRow(Base):
             name="guard_participant_identities_fingerprint_check",
         ),
         CheckConstraint(
-            "key_kind IN ('sender', 'name')",
+            "key_kind IN ('sender', 'name', 'alias')",
             name="guard_participant_identities_key_kind_check",
         ),
         Index("ix_guard_participant_identities_child", "monitored_child_id"),
@@ -1826,6 +1824,21 @@ class GuardParticipantIdentityRow(Base):
             "ix_guard_participant_identities_scope_label",
             "scope_hash",
             "participant_label",
+        ),
+        Index(
+            "uq_guard_participant_identities_sender_key",
+            "scope_hash",
+            "participant_hash",
+            unique=True,
+            postgresql_where=text("key_kind = 'sender'"),
+        ),
+        Index(
+            "uq_guard_participant_identities_name_key",
+            "scope_hash",
+            "participant_hash",
+            "participant_label",
+            unique=True,
+            postgresql_where=text("key_kind IN ('name', 'alias')"),
         ),
     )
 

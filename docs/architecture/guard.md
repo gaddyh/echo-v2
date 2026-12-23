@@ -1754,3 +1754,39 @@ existing regression-candidate workflow.
   sampling frame, the PPI estimates or the analyzer–judge agreement
   matrices (test-enforced: the unit derivation never touches
   `guard_review_samples` or `guard_parent_feedback`).
+
+### Pseudonymization Phase 2C review fixes (unified identity namespace)
+
+The P/E distinction is ELIMINATED (Dec 2026 revision of PR #228):
+every third-party person — active sender or merely mentioned — holds a
+P identifier from ONE shared allocation sequence per (monitored child,
+chat) scope. The Phase 2A registry is the single persistent namespace:
+
+- ``key_kind`` distinguishes ``sender`` keys (canonical WhatsApp sender
+  fingerprints — unchanged Phase 2A semantics), ``name`` keys
+  (mention-derived, the pinned runtime's alias hashes) and ``alias``
+  keys (a sender's push-name HMAC, persisted whenever that sender
+  receives or reuses a P — migration ``0094``). All are HMAC
+  fingerprints — never plaintext names, phone numbers, JIDs or LIDs.
+- A name hash may map to SEVERAL labels (a same-name collision across
+  participants): each association is preserved (never overwritten,
+  never merged); the deterministic resolver surfaces the ambiguity as
+  an explicit alternative-identity token (``P1/P3``, and
+  ``monitored_child/P1`` when the child also carries the name) — never
+  a new identity for the ambiguity, never a guessed resolution, never
+  invented candidates. Historical lookups hash the in-memory surface
+  only; no plaintext name is recovered or persisted.
+- An unmapped sender whose name-shaped push name matches a persisted
+  ``name`` key links to that P EXCLUSIVELY (a mentioned person
+  reuses their P when they start sending); a label already bound to a
+  different sender key never re-links — distinct WhatsApp senders are
+  never merged because their names match.
+- The pinned runtime (guardmyteen_ai ``fbc28a0``) allocates P labels
+  for both participant and entity alias keys from one counter, exposes
+  ``alias_hash(name)``, and applies deterministic ``alternatives`` on
+  amended ambiguous mentions; the Cognitive Analyzer's
+  alternative-identity prompt explanation is an explicit opt-in
+  (``alternative_identities``) — OFF in legacy mode, which keeps the
+  historical identity prompt byte-identically (frozen hash pinned).
+- The former Phase 2B external-entity (E) registry is removed from the
+  production path (tables remain for rollback; nothing reads them).

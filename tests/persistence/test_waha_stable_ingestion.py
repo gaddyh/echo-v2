@@ -497,18 +497,24 @@ async def test_stable_end_to_end_sanitized_rows_and_identities(
     roster = payload["participant_roster"]
     assert roster == {"P1": [S1_PUSH]}
 
-    # The registries persist only fingerprints and labels.
+    # The unified registry persists only fingerprints and labels: the
+    # sender P1 (with its persisted push-name alias, also P1) and the
+    # mentioned person P2 (a name key).
     async with session_factory() as session:
         participants = (
-            (
-                await session.execute(
-                    text("SELECT participant_label FROM guard_participant_identities")
+            await session.execute(
+                text(
+                    "SELECT participant_label, key_kind"
+                    " FROM guard_participant_identities"
+                    " ORDER BY participant_label, key_kind"
                 )
             )
-            .scalars()
-            .all()
-        )
-    assert participants == ["P1", "P2"]
+        ).fetchall()
+    assert participants == [
+        ("P1", "alias"),
+        ("P1", "sender"),
+        ("P2", "name"),
+    ]
 
 
 def _batch1_data(message_id: str) -> str:
@@ -625,7 +631,7 @@ async def test_stable_labels_and_context_across_batches(
                 )
             ).all()
         }
-    assert sorted(labels.values()) == ["P1", "P2", "P3"]
+    assert sorted(labels.values()) == ["P1", "P1", "P2", "P3", "P3"]
 
 
 async def _consume(
@@ -1354,7 +1360,7 @@ async def test_stable_atomic_rollback_persists_nothing(
             .scalars()
             .all()
         )
-    assert labels == ["P1"]
+    assert labels == ["P1", "P1"]
 
 
 async def test_stable_concurrent_batches_different_chats(
@@ -1434,7 +1440,7 @@ async def test_stable_concurrent_batches_different_chats(
                 )
             )
         ).all()
-    assert len(rows) == 4
+    assert len(rows) == 6
     assert {row[1] for row in rows} == {"P1", "P2"}
     assert {row[0] for row in rows}.__len__() == 2
 
@@ -2161,3 +2167,370 @@ async def test_stable_one_chat_failure_does_not_block_others(
     # ACKed — a failure in one chat never blocks unrelated chats.
     assert [m.message_id for m in outcome.persisted] == ["wI2"]
     assert [h.message.message_id for h in outcome.held] == ["wI1"]
+
+
+# --- review fixes: sender-name persistence, historical ambiguity, redaction --
+
+
+async def test_sender_name_alias_persists_and_resolves_inactive_mention(
+    session_factory, clean_db
+) -> None:
+    """Review fix 1: a sender's push name is PERSISTED as an alias of
+    their P (never plaintext). Batch 1: Shlomi sends 'Hello' — his name
+    is never mentioned. Batch 2 (a fresh service — restart semantics):
+    Dana sends 'Shlomi was angry' — Shlomi is ABSENT from the batch.
+    Expected: the mention resolves to P1 through the persisted alias."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+
+    provider1 = ReferencePlansProvider({("P1", "שלום"): []})
+    service1 = _build_service(
+        session_factory,
+        provider1,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    outcome = await service1.ingest_batch(
+        "alias1",
+        [
+            _wire(
+                "wT1",
+                _envelope(
+                    jid=CHAT_GROUP, sender=S1_JID, push_name=S1_PUSH, body="שלום"
+                ),
+                timestamp=DAY1,
+                seq=1,
+            )
+        ],
+    )
+    assert not outcome.held
+    # The alias row: the HMAC of Shlomi's push name bound to P1 —
+    # never a plaintext name.
+    async with session_factory() as session:
+        rows = (
+            await session.execute(
+                text(
+                    "SELECT participant_hash, participant_label, key_kind"
+                    " FROM guard_participant_identities"
+                    " WHERE key_kind = 'alias'"
+                )
+            )
+        ).fetchall()
+    assert len(rows) == 1
+    assert rows[0][1] == "P1"
+    assert rows[0][0] != S1_PUSH  # a fingerprint, never the name
+
+    # Batch 2, days later, fresh service instances (restart): Dana
+    # (P2) mentions Shlomi — absent from the batch.
+    provider2 = ReferencePlansProvider(
+        {
+            ("P2", "שלומי היה כועס"): [
+                {
+                    "surface": "שלומי",
+                    "occurrence": 1,
+                    "role": "other_person",
+                    "entity_id": "E1",
+                    "evidence_message_id": None,
+                }
+            ]
+        }
+    )
+    service2 = _build_service(
+        session_factory,
+        provider2,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    outcome = await service2.ingest_batch(
+        "alias2",
+        [
+            _wire(
+                "wT2",
+                _envelope(
+                    jid=CHAT_GROUP,
+                    sender=S2_JID,
+                    push_name=S2_PUSH,
+                    body="שלומי היה כועס",
+                ),
+                timestamp=DAY2,
+                seq=1,
+            )
+        ],
+    )
+    assert not outcome.held
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    # The MENTION resolves to P1 through the persisted alias — Shlomi
+    # keeps his P across batches and restarts while inactive.
+    assert json.loads(rows["wT2"]["data"])["Message"]["conversation"] == "P1 היה כועס"
+
+
+async def test_historical_same_name_participants_become_alternatives(
+    session_factory, clean_db
+) -> None:
+    """Review fix 2: two participants historically sharing a name (a
+    persisted collision) — both inactive — and someone mentions the
+    name: the mention becomes the explicit P1/P3 alternative token
+    (never a new P for the ambiguity, never a merge)."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+
+    # Batch 1: sender A (push דנה) → P1 (alias persisted).
+    provider1 = ReferencePlansProvider({("P1", "אני כאן"): []})
+    service1 = _build_service(
+        session_factory,
+        provider1,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    await service1.ingest_batch(
+        "hist1",
+        [
+            _wire(
+                "wH1",
+                _envelope(
+                    jid=CHAT_GROUP, sender=S1_JID, push_name="דנה", body="אני כאן"
+                ),
+                timestamp=DAY1,
+                seq=1,
+            )
+        ],
+    )
+    # Batch 2: sender B (ALSO push דנה, a DIFFERENT JID) → fresh P2 —
+    # never merged with A (distinct authoritative identities).
+    provider2 = ReferencePlansProvider({("P2", "גם אני"): []})
+    service2 = _build_service(
+        session_factory,
+        provider2,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    await service2.ingest_batch(
+        "hist2",
+        [
+            _wire(
+                "wH2",
+                _envelope(
+                    jid=CHAT_GROUP, sender=S2_JID, push_name="דנה", body="גם אני"
+                ),
+                timestamp=DAY2,
+                seq=1,
+            )
+        ],
+    )
+    async with session_factory() as session:
+        rows = sorted(
+            (
+                await session.execute(
+                    text(
+                        "SELECT participant_label, key_kind FROM"
+                        " guard_participant_identities"
+                        " WHERE key_kind IN ('name', 'alias')"
+                        " ORDER BY participant_label"
+                    )
+                )
+            ).fetchall()
+        )
+    # The name now maps to BOTH participants (two alias rows, distinct
+    # labels) — an ambiguity, never a merge.
+    assert rows == [("P1", "alias"), ("P2", "alias")]
+
+    # Batch 3: BOTH inactive; a third participant mentions the name.
+    provider3 = ReferencePlansProvider(
+        {
+            ("P3", "דנה אמרה משהו"): [
+                {
+                    "surface": "דנה",
+                    "occurrence": 1,
+                    "role": "other_person",
+                    "entity_id": "E1",
+                    "evidence_message_id": None,
+                }
+            ]
+        }
+    )
+    service3 = _build_service(
+        session_factory,
+        provider3,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    outcome = await service3.ingest_batch(
+        "hist3",
+        [
+            _wire(
+                "wH3",
+                _envelope(
+                    jid=CHAT_GROUP,
+                    sender="972509999999@s.whatsapp.net",
+                    push_name="רוני",
+                    body="דנה אמרה משהו",
+                ),
+                timestamp=DAY2 + timedelta(days=1),
+                seq=1,
+            )
+        ],
+    )
+    assert not outcome.held
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    assert (
+        json.loads(rows["wH3"]["data"])["Message"]["conversation"] == "P1/P2 אמרה משהו"
+    )
+    # No new P was allocated for the ambiguity: the registry still
+    # holds exactly the two Danas plus the third sender.
+    async with session_factory() as session:
+        labels = sorted(
+            (
+                await session.execute(
+                    text(
+                        "SELECT DISTINCT participant_label FROM"
+                        " guard_participant_identities"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert labels == ["P1", "P2", "P3"]
+
+
+async def test_historical_collision_involving_monitored_child(
+    session_factory, clean_db
+) -> None:
+    """Review fix 2: a historical name collision where the monitored
+    child ALSO carries the name: all supported alternatives,
+    including monitored_child."""
+    child_id = await _insert_child(session_factory, "דנה")
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    # A participant named דנה (the child's own name) sends → P1.
+    provider1 = ReferencePlansProvider({("P1", "היי"): []})
+    service1 = _build_service(
+        session_factory, provider1, child_id=child_id, users=_Users(child_id, "דנה")
+    )
+    await service1.ingest_batch(
+        "child1",
+        [
+            _wire(
+                "wC1",
+                _envelope(jid=CHAT_GROUP, sender=S1_JID, push_name="דנה", body="היי"),
+                timestamp=DAY1,
+                seq=1,
+            )
+        ],
+    )
+    # A mention of דנה by an inactive third party: the candidates are
+    # the participant P1 AND the monitored child.
+    provider2 = ReferencePlansProvider(
+        {
+            ("P2", "דנה באה?"): [
+                {
+                    "surface": "דנה",
+                    "occurrence": 1,
+                    "role": "ambiguous",
+                    "entity_id": None,
+                    "evidence_message_id": None,
+                }
+            ]
+        }
+    )
+    service2 = _build_service(
+        session_factory, provider2, child_id=child_id, users=_Users(child_id, "דנה")
+    )
+    outcome = await service2.ingest_batch(
+        "child2",
+        [
+            _wire(
+                "wC2",
+                _envelope(
+                    jid=CHAT_GROUP,
+                    sender=S2_JID,
+                    push_name="רוני",
+                    body="דנה באה?",
+                ),
+                timestamp=DAY2,
+                seq=1,
+            )
+        ],
+    )
+    assert not outcome.held
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    assert (
+        json.loads(rows["wC2"]["data"])["Message"]["conversation"]
+        == "monitored_child/P1 באה?"
+    )
+
+
+async def test_concurrent_alias_registration_is_idempotent(
+    session_factory, clean_db
+) -> None:
+    """Review fix 1: concurrent batches registering the same sender
+    alias (same push name, same label) are idempotent — one row, no
+    false merge, no identifier reassignment."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(
+        {
+            ("P1", "הודעה א"): [],
+            ("P1", "הודעה ב"): [],
+        }
+    )
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    other_chat = "972509876543@s.whatsapp.net"
+    outcomes = await asyncio.gather(
+        service.ingest_batch(
+            "cc1",
+            [
+                _wire(
+                    "wCC1",
+                    _envelope(
+                        jid=CHAT_GROUP, sender=S1_JID, push_name=S1_PUSH, body="הודעה א"
+                    ),
+                    timestamp=DAY1,
+                    seq=1,
+                )
+            ],
+        ),
+        service.ingest_batch(
+            "cc2",
+            [
+                _wire(
+                    "wCC2",
+                    _envelope(
+                        jid=other_chat,
+                        sender=S1_JID,
+                        push_name=S1_PUSH,
+                        body="הודעה ב",
+                        is_group=False,
+                    ),
+                    timestamp=DAY1,
+                    seq=1,
+                    jid=other_chat,
+                )
+            ],
+        ),
+    )
+    assert all(not o.held for o in outcomes)
+    # Two scopes → two sender rows; each with its own alias row —
+    # concurrent registration, no duplicates, no reassignment.
+    async with session_factory() as session:
+        rows = sorted(
+            (
+                await session.execute(
+                    text(
+                        "SELECT scope_hash, participant_label, key_kind"
+                        " FROM guard_participant_identities"
+                        " ORDER BY key_kind, scope_hash"
+                    )
+                )
+            ).fetchall()
+        )
+    kinds = [row[2] for row in rows]
+    assert kinds.count("alias") == 2
+    assert kinds.count("sender") == 2
+    # The alias hash is identical across scopes? No — scope-bound.
+    # Each scope's alias maps to that scope's P1.
+    by_scope: dict[str, set[str]] = {}
+    for scope_hash, label, kind in rows:
+        by_scope.setdefault(scope_hash, set()).add(label)
+    assert all(labels == {"P1"} for labels in by_scope.values())

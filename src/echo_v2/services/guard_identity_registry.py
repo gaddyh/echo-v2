@@ -516,13 +516,34 @@ class GuardUnifiedIdentityState:
     scope: str
     sender_keys: Mapping[str, str] = field(default_factory=dict)
     name_keys: Mapping[str, str] = field(default_factory=dict)
+    collision_keys: Mapping[str, Sequence[str]] = field(default_factory=dict)
     next_label: int = 1
     runtime_version: str = ""
     key_fingerprint: str = ""
 
     @property
+    def alias_candidates(self) -> dict[str, list[str]]:
+        """Every persisted name/alias association (hash → labels).
+
+        The full historical candidate index for deterministic
+        alternative-identity resolution: unique-label names as
+        single-label entries plus the collision entries. Seeding the
+        runtime registry uses only ``name_keys`` (a dict cannot carry
+        several labels per hash); the AMENDMENT layer uses this
+        complete view.
+        """
+        candidates = {h: [label] for h, label in self.name_keys.items()}
+        for h, labels in self.collision_keys.items():
+            candidates.setdefault(h, []).extend(labels)
+        return candidates
+
+    @property
     def labels(self) -> set[str]:
-        return set(self.sender_keys.values()) | set(self.name_keys.values())
+        return (
+            set(self.sender_keys.values())
+            | set(self.name_keys.values())
+            | {label for labels in self.collision_keys.values() for label in labels}
+        )
 
 
 @dataclass(frozen=True)
@@ -602,11 +623,14 @@ class GuardParticipantIdentityRepository(Protocol):
         monitored_child_id: str,
         scope_hash: str,
         key_fingerprint: str,
-    ) -> tuple[dict[str, str], dict[str, str]]:
-        """``(sender_rows, name_rows)`` as ``{key hash: P label}``.
+    ) -> tuple[dict[str, str], dict[str, str], dict[str, list[str]]]:
+        """``(sender_rows, name_rows, collision_rows)``.
 
-        Read-only; verifies the HMAC key first (a changed secret refuses
-        loudly — the fingerprints were computed under it).
+        ``sender_rows``/``name_rows`` are ``{key hash: P label}``;
+        ``collision_rows`` maps name hashes associated with SEVERAL
+        labels to their sorted label lists. Read-only; verifies the
+        HMAC key first (a changed secret refuses loudly — the
+        fingerprints were computed under it).
         """
         ...
 
@@ -841,18 +865,24 @@ class GuardParticipantIdentityRegistry:
             VERSION as RUNTIME_VERSION,
         )
 
-        sender_rows, name_rows = await self._repository.load_unified(
+        sender_rows, name_rows, collision_rows = await self._repository.load_unified(
             monitored_child_id=monitored_child_id,
             scope_hash=scope_hash,
             key_fingerprint=self._key_fingerprint,
         )
         labels = [
-            int(label[1:]) for label in (*sender_rows.values(), *name_rows.values())
+            int(label[1:])
+            for label in (
+                *sender_rows.values(),
+                *name_rows.values(),
+                *(l for ls in collision_rows.values() for l in ls),
+            )
         ]
         return GuardUnifiedIdentityState(
             scope=scope_hash,
             sender_keys=sender_rows,
             name_keys=name_rows,
+            collision_keys=collision_rows,
             next_label=(max(labels) + 1) if labels else 1,
             runtime_version=str(RUNTIME_VERSION),
             key_fingerprint=self._key_fingerprint,

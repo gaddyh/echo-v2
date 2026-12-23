@@ -1338,6 +1338,11 @@ def create_app() -> FastAPI:
                 collect_judge_trace=(
                     cognitive_judge is not None and guard_cognitive_mode
                 ),
+                # Stable-pseudonymized opt-in ONLY: the alternative-identity
+                # prompt explanation is active exclusively under
+                # GUARD_IDENTITY_MODE=stable_pseudonymized; legacy keeps
+                # the exact historical cognitive prompt.
+                alternative_identities=stable_identity_mode,
             )
             if guard_cognitive_mode:
                 universal_analyzer = cognitive_analyzer
