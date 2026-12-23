@@ -57,3 +57,29 @@ The recorded baseline for comparison is the guardmyteen experiment's
 own evaluation record (the v3 experiment docs and the production-gold
 reference checks); Echo runs are compared via `--baseline` against a
 previous Echo `--output` file.
+
+## Phase 2D verification (2026-12-23)
+
+`PHASE_2D_REPORT_2026-12-23.md` in this directory is the consolidated
+Phase 2D verification report (identity quality, E2E reliability,
+cognitive regression, load/cost, legacy regression, findings and the
+GO/NO-GO recommendation). Machine-readable results:
+`tests/evaluation/results/phase2d_*.json`.
+
+- `identity_fixtures_v1.json` expected texts are pinned to the
+  unified P identity namespace (`identity-pseudonymization-v4`):
+  external people draw the NEXT P label of the scope's shared
+  sequence; same-name roster collisions become `P1/P2` tokens; the
+  child/roster collision case uses `text_patterns` (both correct
+  representations accepted — never a bare guessed identity).
+- The evaluation harness seeds `next_label` above every
+  roster/sender label (the Phase 2A contract) and records the runtime
+  version in its results.
+- `cognitive_identity_focus_v1.json` — the Phase 2D.3 focused
+  identity-reference cases (P1, P1/P3, P1/P3/P7,
+  `monitored_child/P3` interpretation). Expected decisions are
+  PROPOSED labels pending owner approval (EDD rule: pending cases are
+  not Gold until approved).
+- Live commands: `docs/cli-reference.md` → the Phase 2D sections
+  (identity evaluation, WAHA live replay, cognitive paired
+  evaluation, stable-ingestion load tests).

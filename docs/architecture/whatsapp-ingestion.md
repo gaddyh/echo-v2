@@ -452,12 +452,10 @@ are dropped). Identifier-shaped text runs (phone numbers, JIDs, LIDs —
 tokens (`#<8hex>`, `guard-text-identifier-v1`) before the model call
 and in the persisted text: the same number always maps to the same
 token with no plaintext mapping stored. Chat display names are not
-persisted in stable mode: the chat-metadata sync is disabled (its raw
-group/channel names are third-party identifying data, and its raw chat
-ids can never match the pseudonymized chat ids), so group/newsletter
-chats display their opaque id and private chats display the P label
-(`chat_name` is display-only and never serialized into analyzer
-prompts). Quoted-message content, contact cards and reaction payloads
+persisted for GROUP chats in stable mode: their raw chat ids can never
+match the pseudonymized chat ids, so group chats display their opaque
+id and private chats display the P label (`chat_name` is display-only
+and never serialized into analyzer prompts). Quoted-message content, contact cards and reaction payloads
 are never persisted (they existed only inside the raw envelope).
 
 The opaque chat id is `<Phase 2A scope fingerprint>@<server>`: the user
@@ -507,9 +505,27 @@ by direction and never receives a P label; identity is never inferred
 from display names; labels are never renumbered or rotated; scope =
 (monitored child, canonical chat). Private (1:1) chats whose inbound
 envelope lacks `Info.Sender` fall back to the chat JID (the exact
-counterpart equivalence — not a guess); groups/newsletters have no
-fallback (a missing sender holds the message with
-`sender_identity_invalid`). The known LID↔phone namespace split
+counterpart equivalence — not a guess); groups have no fallback (a
+missing sender holds the message with `sender_identity_invalid`).
+**The newsletter exemption (Phase 2D review)**: `@newsletter` posts
+are published channel content and NEVER enter the pseudonymization
+pipeline — at the batch boundary they split off to the EXISTING
+(legacy) ingestion path with the original channel id, text, dedup
+and revision semantics (zero model calls, zero identity/name-registry
+allocations, no HMAC scope, no participant sender identity required;
+`content_sha256` stays NULL). Newsletter posts are durably written
+BEFORE the private/group work, so a pseudonymization failure in a
+conversation chat never prevents channel ingestion and ACK within the
+same batch (partial ACK). Downstream, newsletter chats are exempt
+from the stable-mode P identifier contract (channel posts keep their
+natural senders — `resolve_sender_labels` uses the legacy derivation
+for `@newsletter` chats, in production and review reconstruction) and
+from the media-derived-text pseudonymization boundary
+(`DerivedTextPseudonymizer` returns newsletter-derived text verbatim);
+the chat-metadata sync keeps running in stable mode (newsletter
+channel names apply exactly like legacy; group names can never match
+the pseudonymized group ids, so no third-party group display name is
+ever stored). The known LID↔phone namespace split
 remains: no equivalences are invented. Stable-mode analysis (Phase 1)
 consumes the persisted P labels unchanged — the consumer routes
 sanitized rows through the existing `ChatIngestionService` into
@@ -598,3 +614,54 @@ P-identity architecture unchanged:
    no pseudonymization service, performs zero identity-registry
    allocations, and changes no analyzer input construction,
    notification or analysis behavior.
+
+## Pseudonymization Phase 2D — verification (Dec 2026, implemented)
+
+The comprehensive verification of the stable-mode pipeline required
+before any Phase 2E production cutover. **Findings, measurements and
+the conditional-GO recommendation live in the dated report
+`tests/evaluation/pseudonymization/PHASE_2D_REPORT_2026-12-23.md`**
+(machine-readable results under the git-ignored
+`tests/evaluation/results/phase2d_*.json`). Components:
+
+- **Identity quality** (2D.1): the identity evaluation datasets
+  (synthetic fixtures, production-derived gold, Hebrew contrast pairs)
+  are pinned to the unified P namespace — external people draw the
+  NEXT P label of a scope's shared sequence; same-name collisions
+  become explicit alternative-identity tokens (`P1/P2`,
+  `monitored_child/P1`); the evaluation harness seeds `next_label`
+  above every roster/sender label (the Phase 2A contract). Live
+  command: `scripts/evaluate_guard_pseudonymization.py` (see
+  `docs/cli-reference.md`).
+- **Live production-shaped replay** (2D.2):
+  `scripts/replay_waha_identity_batches_live.py` — the scrubbed
+  `waha-identity-replay-v1` fixture through the REAL stack (throwaway
+  migrated testcontainer Postgres, real registries/services/orchestrator,
+  real model). The fixture's pre-unification `E1` expectation maps to
+  the unified `P5` label via the script's pinned, documented
+  adaptation table.
+- **Cognitive regression** (2D.3):
+  `scripts/evaluate_cognitive_pseudonymization.py` — paired
+  original-vs-pseudonymized evaluation on the canonical cognitive gold
+  (expansion validated against the recorded gold-run snapshot hashes)
+  plus the focused identity-reference fixture
+  (`cognitive_identity_focus_v1.json`, proposed labels pending owner
+  approval).
+- **Load / failure injection** (2D.4):
+  `scripts/load_test_waha_stable_ingestion.py` — measured pilot runs
+  (`--live`) and calibrated synthetic-provider scenarios (scale,
+  slow-model, rate-limit, outage+recovery, db-slow,
+  same-chat-concurrency) with measured-vs-simulated labeling.
+- **Deterministic integration coverage**: the Phase 2C suite plus the
+  Phase 2D tests (crash-after-commit-before-ACK redelivery,
+  overlapping-batch ACK exactness, out-of-order revisions, multi-child
+  namespace isolation, late messages/multi-week gaps, fresh-engine
+  restart, model timeout, DB commit failure, privacy sentinel sweep
+  across all durable stores).
+- **Pinned runtime**: guardmyteen_ai `a7e7c48` — the Phase 2D blocker
+  fix (the strict structured-output schema emission; every live call
+  failed before it) plus the unified-namespace commits. Never activate
+  Phase 2E without a live end-to-end model call in verification.
+
+Production remains in `legacy` mode; Phase 2E requires the owner's
+explicit approval of the Phase 2D report's findings and configuration.

@@ -245,20 +245,21 @@ guarantees — record measurements in dated docs (e.g.
 The following are planned changes. Do not document or treat them as
 existing behavior:
 
-- Pseudonymization Phase 2D (verification): the comprehensive
-  production-shaped replay, fault-injection, concurrency and regression
-  evaluation of the stable-mode ingestion path, required before the
-  Phase 2E production cutover (which itself is not implemented and
-  requires explicit approval). Implemented and default-off building
+- Pseudonymization Phase 2E (production cutover of the stable-mode
+  ingestion path): NOT implemented and NOT approved — the implemented
+  Phase 2D verification
+  (`tests/evaluation/pseudonymization/PHASE_2D_REPORT_2026-12-23.md`)
+  concluded CONDITIONAL GO pending the owner's explicit sign-off on
+  its findings and recommended configuration (see
+  `docs/architecture/whatsapp-ingestion.md` → "Pseudonymization
+  Phase 2D — verification" for the verification components).
+  Implemented and default-off building
   blocks: Phase 1 (`GUARD_IDENTITY_MODE=stable_pseudonymized` pipeline
   passthrough with P-contract validation), Phase 2A (the persistent
   participant identity registry — `services/guard_identity_registry.py`,
   `persistence/postgres_guard_identity.py`, migrations `0089`/`0090`,
   `GUARD_IDENTITY_HMAC_SECRET`), Phase 2B (the identity-pseudonymization
-  service and the durable external-entity (E) registry —
-  `services/guard_pseudonymization.py`,
-  `services/guard_external_entity_registry.py`,
-  `persistence/postgres_guard_external_entity.py`, migration `0091`,
+  service — `services/guard_pseudonymization.py`, migration `0091`,
   `GUARD_PSEUDONYMIZATION_*`), and Phase 2C (the stable-mode WAHA
   ingestion wiring before the first durable database write:
   `services/waha_stable_ingestion.py`, the sanitized inbox contract

@@ -449,8 +449,19 @@ class SimpleGuardConversationBuilder:
         if window.unknown_sender_count:
             identity_reasons.append("inbound sender attribution is missing")
 
+        # The newsletter exemption: @newsletter chats are published
+        # channel content that never entered the pseudonymization
+        # pipeline (original channel ids and senders), so their labels
+        # always resolve through the LEGACY derivation — the stable-mode
+        # P identifier contract never applies to channel posts.
         sender_labels = resolve_sender_labels(
-            messages, child_name, identity_mode=self._identity_mode
+            messages,
+            child_name,
+            identity_mode=(
+                IDENTITY_MODE_LEGACY
+                if chat_id.endswith("@newsletter")
+                else self._identity_mode
+            ),
         )
         simple_messages: list[SimpleConversationMessage] = []
         for message, (sender, is_monitored_child) in zip(

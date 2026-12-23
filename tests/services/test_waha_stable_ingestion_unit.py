@@ -555,3 +555,47 @@ async def test_derived_text_registry_conflict_raises_sanitized() -> None:
         GuardDerivedTextPseudonymizationError, match="registry_conflict"
     ):
         await transform(_derived_message(), "text")
+
+
+async def test_derived_text_pseudonymizer_newsletter_exempt() -> None:
+    """The newsletter exemption: derived text from @newsletter channel
+    posts (audio transcripts, image/video descriptions, document
+    summaries, link inspections) is published channel content — it
+    NEVER enters the pseudonymization boundary. The text is returned
+    verbatim with zero model calls and zero registry access."""
+    from echo_v2.persistence.chat_repositories import InMemoryMessageRepository
+    from echo_v2.services.guard_pseudonymization import (
+        GuardPseudonymizationService,
+    )
+    from echo_v2.services.waha_stable_ingestion import DerivedTextPseudonymizer
+
+    class _ExplodingProvider(_PlansProvider):
+        def __init__(self) -> None:
+            super().__init__({})
+            self.calls = 0
+
+        async def complete_structured(self, **kwargs: Any) -> Any:
+            self.calls += 1
+            raise AssertionError("the model must never be called for a newsletter")
+
+    provider = _ExplodingProvider()
+    registry = _FakeIdentityRegistry()
+    transform = DerivedTextPseudonymizer(
+        identity_registry=registry,
+        messages=InMemoryMessageRepository(),
+        users=_FakeUsers(),
+        pseudonymization=GuardPseudonymizationService(
+            provider, model="unit-model", hmac_secret=SECRET
+        ),
+        hmac_secret=SECRET,
+    )
+    message = _derived_message(
+        chat_id="123456789@newsletter",
+        sender_id=None,
+        sender_name="ערוץ החדשות",
+    )
+    text = "שלומי ודנה מדווחים על העדכון"
+    result = await transform(message, text)
+    assert result == text
+    assert provider.calls == 0
+    assert registry.commits == []

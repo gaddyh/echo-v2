@@ -48,9 +48,13 @@ prod = [
     # identity-pseudonymization modules (Phase 2B) on top of the frozen
     # cognitive runtime; ab6586a/b797978 add the
     # monitored_child_aliases input contract and its contextual-
-    # corroboration refinement (Phase 2B review). The cognitive
-    # modules are byte-identical to the original 979a50c pin.
-    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@fbc28a0abd5d2ef9393d4937b3c33dc13ecaa39a ; python_version >= '3.12'",
+    # corroboration refinement (Phase 2B review); fbc28a0 adds the
+    # unified P identity namespace (v4). a7e7c48 fixes the strict
+    # structured-output schema emission (a field default made every
+    # live identity call fail with invalid_json_schema — Phase 2D
+    # verification finding). The cognitive modules are byte-identical
+    # to the original 979a50c pin.
+    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@a7e7c487c7613f6c21d58f0fdf7a3999c80b7187 ; python_version >= '3.12'",
 ]
 dev = [
     "pytest>=7.0",
@@ -73,7 +77,7 @@ dev = [
     "langsmith==0.16.7",
     "google-genai>=1.0.0",
     "pyyaml>=6.0",
-    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@fbc28a0abd5d2ef9393d4937b3c33dc13ecaa39a ; python_version >= '3.12'",
+    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@a7e7c487c7613f6c21d58f0fdf7a3999c80b7187 ; python_version >= '3.12'",
 ]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

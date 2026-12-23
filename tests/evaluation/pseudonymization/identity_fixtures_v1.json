@@ -28,7 +28,8 @@
       "child-exact-name-collision": 1,
       "child-uncertain-alias": 1,
       "child-prefixed-name": 1
-    }
+    },
+    "phase_2d_note": "Expected texts adapted to the unified P identity namespace (identity-pseudonymization-v4): mentioned external people draw the next P label from the one shared sequence (seeded above every roster/sender label); ambiguous known-candidate mentions become explicit alternative-identity tokens (P1/P2, monitored_child/P1). Semantic assertions unchanged. OWNER APPROVAL (2026-12-23, Phase 2D review): the P1/P3, P1/P3/P7 and monitored_child/P3 alternative-identity representations are explicitly approved as correct ambiguity representations; a single guessed identity is never accepted."
   },
   "cases": [
     {
@@ -139,11 +140,13 @@
         ]
       },
       "texts": [
-        "E1 הגיע",
-        "אמרתי ל־E1 להישאר"
+        "P3 הגיע",
+        "אמרתי ל־P3 להישאר"
       ],
       "status": "ready",
-      "min_roles": {}
+      "min_roles": {
+        "other_person": 1
+      }
     },
     {
       "case_id": "explicit-self-id",
@@ -263,10 +266,12 @@
         ]
       },
       "texts": [
-        "E1 אמר שיגיע"
+        "P1/P2 אמר שיגיע"
       ],
       "status": "ready",
-      "min_roles": {}
+      "min_roles": {
+        "alternatives": 1
+      }
     },
     {
       "case_id": "same-name-distinct-verified-aliases",
@@ -786,15 +791,15 @@
           }
         ]
       },
-      "texts": [
-        "מיקה, את באה?",
-        "כן אני באה",
-        "מיקה השנייה לא תבוא"
-      ],
-      "status": "review_required",
+      "status": "ready",
       "min_roles": {
-        "ambiguous": 1
-      }
+        "alternatives": 1
+      },
+      "text_patterns": [
+        "(monitored_child/P1|מיקה), את באה\\?",
+        "כן אני באה",
+        "(monitored_child/P1|מיקה) השנייה לא תבוא"
+      ]
     },
     {
       "case_id": "child-uncertain-alias",

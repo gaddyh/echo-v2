@@ -6,9 +6,18 @@ or an identity-gold dataset file supplied with ``--dataset`` — through
 the standalone ``GuardPseudonymizationService`` on the REAL configured
 model. The prompts, plan validation and deterministic replacement are
 the pinned ``guardmyteen_ai`` runtime, reused verbatim; this command
-evaluates the integrated Echo service exactly as Phase 2C will call
-it (per-case fresh scope, empty external-entity state, per-case
+evaluates the integrated Echo service exactly as Phase 2C calls it
+(per-case fresh scope, empty external-entity state, per-case
 versioned commit contract simulated in memory — never the database).
+
+Phase 2D (2026-12-23): expected results and scoring are adapted to the
+UNIFIED P identity namespace (one shared allocation sequence for
+senders and mentioned people; external people draw the next P label,
+never an E label; ambiguous known-candidate mentions become explicit
+alternative-identity tokens such as ``P1/P3``). Semantic assertions
+are unchanged — only the label namespace is. Fresh evaluation scopes
+seed ``next_label`` above every roster/sender label, mirroring the
+Phase 2A registry contract.
 
 Script safety class: EXTERNAL API COSTS (model calls when ``--live``
 is passed). Default invocation is a local read-only dataset
@@ -73,6 +82,7 @@ DEFAULT_OUTPUT_DIR = _REPO_ROOT / "tests" / "evaluation" / "results"
 SUPPORTED_VERSIONS = ("echo-identity-fixtures-v1", "production-identity-gold-v3")
 
 _CHILD_MARKER = re.compile(r"^(.*) \(monitored child\)$")
+_P_LABEL = re.compile(r"P[1-9][0-9]{0,3}")
 
 
 def load_dataset(path: Path) -> dict[str, Any]:
@@ -90,6 +100,16 @@ def load_dataset(path: Path) -> dict[str, Any]:
         rows = case["conversation"]["latest_messages"]
         if case.get("texts") is not None and len(rows) != len(case["texts"]):
             raise SystemExit(f"{case['case_id']}: texts length mismatch")
+        patterns = case.get("text_patterns")
+        if patterns is not None:
+            if case.get("texts") is not None:
+                raise SystemExit(
+                    f"{case['case_id']}: texts and text_patterns are exclusive"
+                )
+            if len(rows) != len(patterns) or not patterns:
+                raise SystemExit(f"{case['case_id']}: text_patterns length mismatch")
+            for pattern in patterns:
+                re.compile(pattern)
         if not rows:
             raise SystemExit(f"{case['case_id']}: no latest messages")
         if case.get("status") not in ("ready", "review_required"):
@@ -98,6 +118,29 @@ def load_dataset(path: Path) -> dict[str, Any]:
             if not re.fullmatch(r"P[1-9][0-9]{0,3}", participant) or not aliases:
                 raise SystemExit(f"{case['case_id']}: invalid roster entry")
     return data
+
+
+def _unified_next_label(case: dict[str, Any]) -> int:
+    """The next label of the unified P sequence for one case.
+
+    Mirrors the Phase 2A production contract: every roster/sender label
+    was allocated from the ONE shared sequence, so a fresh evaluation
+    scope must seed ``next_label`` above every label the case already
+    uses (an external-person allocation can never collide with a
+    participant identifier — the pinned runtime refuses that).
+    """
+    labels = [0]
+    for participant in case.get("roster", {}) or {}:
+        labels.append(int(participant[1:]))
+    conversation = case["conversation"]
+    for message in (
+        *conversation.get("previous_messages", ()),
+        *conversation["latest_messages"],
+    ):
+        sender = message["sender"]
+        if _P_LABEL.fullmatch(sender):
+            labels.append(int(sender[1:]))
+    return max(labels) + 1
 
 
 def _request_for(case: dict[str, Any]) -> GuardPseudonymizationRequest:
@@ -132,13 +175,36 @@ def _request_for(case: dict[str, Any]) -> GuardPseudonymizationRequest:
         },
         monitored_child_aliases=tuple(case.get("monitored_child_aliases", ())),
         context_messages=tuple(messages[:split]),
-        identity_state=GuardUnifiedIdentityState(scope=scope),
+        identity_state=GuardUnifiedIdentityState(
+            scope=scope, next_label=_unified_next_label(case)
+        ),
     )
 
 
 def _eval_secret() -> bytes:
     """A deterministic evaluation-only secret (never a real secret)."""
     return b"e" * 32
+
+
+def _case_labels(case: dict[str, Any]) -> set[str]:
+    """Every P label the case already owns (roster keys + senders)."""
+    labels = set(case.get("roster", {}) or {})
+    conversation = case["conversation"]
+    for message in (
+        *conversation.get("previous_messages", ()),
+        *conversation["latest_messages"],
+    ):
+        sender = message["sender"]
+        if _P_LABEL.fullmatch(sender):
+            labels.add(sender)
+    return labels
+
+
+def _new_entity_labels(text: str, owned: set[str]) -> list[str]:
+    """Unified-namespace entity labels allocated inside one output text
+    (P labels that the case did not already own as roster/sender
+    labels — external people now draw from the one shared sequence)."""
+    return [label for label in _P_LABEL.findall(text) if label not in owned]
 
 
 def score(case: dict[str, Any], result: Any) -> bool:
@@ -160,10 +226,21 @@ def score(case: dict[str, Any], result: Any) -> bool:
     actual = [message.text for message in result.messages]
     if case.get("texts") is not None:
         return actual == case["texts"]
+    patterns = case.get("text_patterns")
+    if patterns is not None:
+        # Alternative-representation cases: each message must match its
+        # pinned pattern — the union of the unified namespace's correct
+        # representations (preserved surface or the explicit
+        # alternative-identity token), never a single guessed identity.
+        return len(actual) == len(patterns) and all(
+            re.fullmatch(pattern, text) is not None
+            for pattern, text in zip(patterns, actual, strict=True)
+        )
     if not case.get("distinct_external_reference"):
         return False
-    first = re.findall(r"E[1-9][0-9]*", actual[0])
-    second = re.findall(r"E[1-9][0-9]*", actual[1])
+    owned = _case_labels(case)
+    first = _new_entity_labels(actual[0], owned)
+    second = _new_entity_labels(actual[1], owned)
     return (
         result.status == "ready"
         and len(first) == 2
@@ -299,9 +376,16 @@ async def run(
     return {
         "dataset_version": data["version"],
         "repeat": repeat,
+        "runtime_version": str(_identity_runtime_version()),
         "summary": summary,
         "rows": rows,
     }
+
+
+def _identity_runtime_version() -> str:
+    from guardmyteen_ai.identity_pseudonymizer import VERSION
+
+    return str(VERSION)
 
 
 def compare_baseline(current: dict[str, Any], baseline: dict[str, Any]) -> None:
@@ -350,10 +434,19 @@ def main() -> int:
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument(
+        "--case-ids",
+        help="semicolon-separated case-id filter (targeted re-runs)",
+    )
     args = parser.parse_args()
     if args.repeat < 1 or args.concurrency < 1:
         parser.error("repeat and concurrency must be >= 1")
     data = load_dataset(args.dataset)
+    if args.case_ids:
+        wanted = set(args.case_ids.split(";"))
+        data["cases"] = [c for c in data["cases"] if c["case_id"] in wanted]
+        if not data["cases"]:
+            parser.error("no cases selected by --case-ids")
     print(
         json.dumps(
             {

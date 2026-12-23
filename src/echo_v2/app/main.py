@@ -362,18 +362,14 @@ def create_app() -> FastAPI:
     # agent fetches the names from its local WAHA and the result is
     # applied by the session service. Flag-gated: default off, zero
     # behavior change when disabled (no commands are ever enqueued).
-    # In stable-pseudonymized mode the sync is deliberately disabled:
-    # its raw chat display names are third-party identifying data, and
-    # its raw chat ids can never match the pseudonymized chat ids the
-    # stable ingestion persists (the names would never apply anyway).
+    # In stable-pseudonymized mode the sync keeps running (the Phase 2D
+    # newsletter exemption): newsletter chats keep their ORIGINAL
+    # channel ids, so their display names sync exactly like legacy —
+    # while group chat names can never apply (the stable ingestion
+    # persists pseudonymized group ids that raw group ids never match),
+    # so no third-party group display name is ever stored.
     waha_chat_metadata_sync: WahaChatMetadataSyncService | None = None
-    if stable_identity_mode and waha_settings.chat_metadata_enabled:
-        _logger.warning(
-            "WAHA chat metadata sync is disabled in stable-pseudonymized mode: "
-            "raw chat display names are third-party identifying data and raw "
-            "chat ids never match pseudonymized chat ids"
-        )
-    elif waha_settings.chat_metadata_enabled:
+    if waha_settings.chat_metadata_enabled:
         waha_chat_metadata_sync = WahaChatMetadataSyncService(
             sessions=repos.waha_sessions,
             chat_state_repo=repos.chat_state,
