@@ -352,6 +352,7 @@ def _client(
     overview: object | None = None,
     candidates: object | None = None,
     estimation: object | None = None,
+    incident_reviews: object | None = None,
 ) -> AsyncClient:
     app = FastAPI()
     app.include_router(
@@ -367,6 +368,7 @@ def _client(
             guard_overview_service=overview,  # type: ignore[arg-type]
             guard_regression_candidates=candidates,  # type: ignore[arg-type]
             guard_quality_estimation=estimation,  # type: ignore[arg-type]
+            incident_review_service=incident_reviews,  # type: ignore[arg-type]
         )
     )
     return AsyncClient(transport=ASGITransport(app=app), base_url="https://test")

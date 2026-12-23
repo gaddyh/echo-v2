@@ -138,6 +138,9 @@ class _Derived:
     snapshot: dict[str, Any]
     source: str = "investigation"
     sample_id: str | None = None
+    # Incident-review source only: the reviewed incident (the review event
+    # is the evaluation identity; the incident re-verifies the approval).
+    incident_id: str | None = None
     # Per-field provenance of the identity-merged auxiliary labels
     # ({"category": "investigation", ...}) — which feedback source
     # contributed each explicitly assigned label.
@@ -291,7 +294,11 @@ class GuardRegressionCandidatesService:
             raise ValueError(f"invalid guard type: {guard_type}")
         if status is not None and status not in _STATUSES:
             raise ValueError(f"invalid candidate status: {status}")
-        if source is not None and source not in ("investigation", "representative"):
+        if source is not None and source not in (
+            "investigation",
+            "representative",
+            "incident_review",
+        ):
             raise ValueError(f"invalid candidate source: {source}")
         if (before_reviewed_at is None) != (before_evaluation_id is None):
             raise ValueError(
@@ -473,11 +480,14 @@ class GuardRegressionCandidatesService:
     ) -> list[_Derived]:
         """Derive the latest-review candidate state per evaluation.
 
-        Two feedback sources share one lifecycle: investigation human
-        validations (``human_review`` events) and representative review
-        labels (``guard_review_samples``). Both are derived per
-        evaluation with the same identity, conflict and approval
-        semantics — the source is attribution, never a separate path.
+        Three feedback sources share one lifecycle: investigation human
+        validations (``human_review`` events), representative review
+        labels (``guard_review_samples``) and operator incident reviews
+        (``guard_incident_reviews`` — targeted investigations carrying
+        their own persisted conversation snapshot, so no judge
+        evaluation is required). All are derived with the same
+        identity, conflict and approval semantics — the source is
+        attribution, never a separate path.
         Pass ``session`` to read through a caller-owned (uncommitted)
         transaction.
         """
@@ -551,6 +561,41 @@ class GuardRegressionCandidatesService:
             collected.extend(
                 self._derive_representative_one(row) for row in representative_rows
             )
+            # Operator incident reviews: the latest event per
+            # (incident, assessment) pair — targeted investigations whose
+            # sanitized conversation snapshot travels with the review, so
+            # no judge evaluation is required.
+            incident_query = """
+            WITH latest AS (
+                SELECT r.*,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY r.incident_id, r.assessment_id
+                           ORDER BY r.created_at DESC
+                       ) AS rn
+                  FROM guard_incident_reviews r
+            )
+            SELECT l.id::text AS review_event_id,
+                   l.incident_id, l.assessment_id::text AS assessment_id,
+                   l.guard_type, l.verdict, l.ground_truth, l.corrections,
+                   l.feedback_text,
+                   l.reviewer_user_id::text AS reviewer_user_id,
+                   l.created_at AS reviewed_at,
+                   l.conversation_snapshot,
+                   i.child_user_id::text AS child_user_id
+              FROM latest l
+              JOIN alerted_incidents i ON i.id = l.incident_id
+             WHERE l.rn = 1
+            """
+            incident_params: dict[str, Any] = {}
+            if evaluation_id is not None:
+                incident_query += " AND l.id = CAST(:evaluation_id AS uuid)"
+                incident_params["evaluation_id"] = evaluation_id
+            incident_rows = (
+                (await active.execute(text(incident_query), incident_params))
+                .mappings()
+                .all()
+            )
+            collected.extend(self._derive_incident_one(row) for row in incident_rows)
             return self._with_effective_labels(collected)
 
         if session is not None:
@@ -672,6 +717,87 @@ class GuardRegressionCandidatesService:
             ground_truth=ground_truth,
             reason=reason,
             snapshot=sanitized,
+        )
+
+    def _derive_incident_one(self, row: Any) -> _Derived:
+        """Derive one candidate from an operator incident review.
+
+        Incident reviews are targeted investigations from the Guard
+        Overview incident drill-down — never representative samples and
+        never judge-dependent: the sanitized conversation snapshot is
+        persisted with the review, and the effective ground truth was
+        resolved at submission (verdict + structured corrections). An
+        incident alert implies a positive analyzer decision for its
+        stream; there is no judge decision. Correct AND incorrect
+        alerts are both eligible candidates.
+        """
+        guard_type = str(row["guard_type"])
+        verdict = str(row["verdict"])
+        ground_truth_payload = dict(row["ground_truth"] or {})
+        common: dict[str, Any] = {
+            "evaluation_id": str(row["review_event_id"]),
+            "assessment_id": str(row["assessment_id"]),
+            "child_user_id": str(row["child_user_id"]),
+            "guard_type": guard_type,
+            "verdict": verdict,
+            "reviewer_user_id": str(row["reviewer_user_id"]),
+            "reviewed_at": row["reviewed_at"],
+            "review_event_id": str(row["review_event_id"]),
+            "analyzer_decision": True,
+            "judge_decision": None,
+            "failure_categories": ["incident_review"],
+            "source": "incident_review",
+            "sample_id": None,
+            "incident_id": str(row["incident_id"]),
+        }
+        snapshot_raw = row["conversation_snapshot"]
+        try:
+            snapshot = (
+                json.loads(str(snapshot_raw))
+                if isinstance(snapshot_raw, str)
+                else dict(snapshot_raw or {})
+            )
+            if not isinstance(snapshot, dict):
+                raise TypeError("conversation snapshot is not an object")
+        except (TypeError, ValueError):
+            return _Derived(
+                **common,
+                fingerprint="",
+                chat_type=None,
+                ground_truth=None,
+                reason="unavailable: review conversation snapshot unparseable",
+                snapshot={},
+            )
+        chat_type = snapshot_chat_type(snapshot)
+        messages = [m for m in (snapshot.get("messages") or []) if isinstance(m, dict)]
+        fingerprint = snapshot_content_fingerprint(snapshot)
+        resolved = ResolvedGroundTruth(
+            decision=bool(ground_truth_payload.get("decision")),
+            category=ground_truth_payload.get("category"),
+            child_role=ground_truth_payload.get("child_role"),
+            source="incident_review",
+        )
+        ground_truth: ResolvedGroundTruth | None = resolved
+        reason: str | None = None
+        if "decision" not in ground_truth_payload:
+            ground_truth = None
+            reason = "review ground truth carries no decision"
+        elif not messages:
+            ground_truth = None
+            reason = "empty conversation snapshot"
+        elif guard_type == "exposure" and chat_type != "group":
+            ground_truth = None
+            reason = f"exposure candidate in non-group chat ({chat_type})"
+        elif guard_type == "newsletter" and chat_type != "channel":
+            ground_truth = None
+            reason = f"newsletter candidate in non-channel chat ({chat_type})"
+        return _Derived(
+            **common,
+            fingerprint=fingerprint,
+            chat_type=chat_type,
+            ground_truth=ground_truth,
+            reason=reason,
+            snapshot=snapshot,
         )
 
     def _derive_one(self, row: Any) -> _Derived:
@@ -1032,7 +1158,7 @@ class GuardRegressionCandidatesService:
     @staticmethod
     def _summary(views: list[dict[str, Any]]) -> dict[str, Any]:
         counts = {status: 0 for status in _STATUSES}
-        by_source = {"investigation": 0, "representative": 0}
+        by_source = {"investigation": 0, "representative": 0, "incident_review": 0}
         for view in views:
             counts[view["status"]] = counts.get(view["status"], 0) + 1
             for source in view["sources"]:
@@ -1084,6 +1210,10 @@ class GuardRegressionCandidatesService:
             case_id = f"representative_{item.fingerprint[:12]}"
             family = "representative_sampling"
             title = "Representative review (production, pseudonymized)"
+        elif item.source == "incident_review":
+            case_id = f"incident_review_{item.fingerprint[:12]}"
+            family = "incident_feedback"
+            title = "Incident review (production, pseudonymized)"
         else:
             case_id = f"investigation_{item.fingerprint[:12]}"
             family = "investigation_feedback"
@@ -1111,6 +1241,8 @@ class GuardRegressionCandidatesService:
                 "ground_truth_source": item.ground_truth.source,
                 "source": item.source,
                 "sample_id": item.sample_id,
+                "incident_id": item.incident_id,
+                "assessment_id": item.assessment_id,
                 "provenance": item.label_provenance,
             },
         }
