@@ -54,8 +54,8 @@ import hmac
 import json
 import logging
 import re
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol
 
 if TYPE_CHECKING:
@@ -70,11 +70,15 @@ __all__ = [
     "GuardIdentitySecretMismatchError",
     "GuardIdentityVerificationMissingError",
     "GuardParticipantIdentityRegistry",
+    "GuardUnifiedIdentityStaging",
+    "GuardUnifiedIdentityState",
+    "GuardUnifiedSenderResolution",
     "canonicalize_chat_identity",
     "canonicalize_participant_identity",
     "key_verification_fingerprint",
     "parse_guard_identity_hmac_secret",
     "participant_fingerprint",
+    "runtime_alias_hash",
     "scope_fingerprint",
 ]
 
@@ -178,6 +182,18 @@ class GuardIdentityExhaustionError(RuntimeError):
     a scope with 9 999 allocated participants can allocate no further
     labels. Allocation fails loudly — labels are never recycled, never
     widened past the contract and never silently reused.
+    """
+
+
+class GuardIdentityConcurrentAllocationError(RuntimeError):
+    """A staged identity commit conflicts with a concurrent allocation.
+
+    Another worker committed new identity keys for the same scope after
+    this run loaded its state, and the staged labels would collide with
+    keys outside the staged map (two different people would share one
+    P). Nothing was written. The caller reloads the unified state and
+    re-runs — the advisory-locked single sequence guarantees the retry
+    allocates fresh, non-colliding labels.
     """
 
 
@@ -430,6 +446,112 @@ def key_verification_fingerprint(secret: bytes) -> str:
     return _hmac_sha256_hex(key, _canonical_json([_DOMAIN_KEY_CHECK]))
 
 
+# ---------------------------------------------------------------------------
+# Unified identity namespace (Phase 2C revision)
+# ---------------------------------------------------------------------------
+
+_UNIFIED_NAME_MAX = 128
+_NAME_KEY_DIGIT_RUN = re.compile(r"[0-9]{4,}")
+
+
+def runtime_alias_hash(secret: bytes, scope: str, name: str) -> str:
+    """The pinned runtime's entity-alias hash of one name (no allocation).
+
+    The durable key of a ``name``-kind row — domain-separated from every
+    sender/scope fingerprint (the runtime's own ``[scope, "entity",
+    normalized-name]`` serialization), so the runtime reuses exactly the
+    labels Echo persisted: a person mentioned in a previous batch keeps
+    their P even when not sending in the current one. Never a plaintext
+    name, never reversible without the secret.
+    """
+    key = _validate_secret(secret)
+    if not isinstance(scope, str) or not scope.strip():
+        raise GuardIdentityResolutionError("a scope is required for a name key")
+    if not isinstance(name, str) or not name.strip():
+        raise GuardIdentityResolutionError("a name is required for a name key")
+    from guardmyteen_ai.identity_pseudonymizer import ChatIdentityRegistry
+
+    digest = ChatIdentityRegistry(key=key, scope=scope).alias_hash(name)
+    return str(digest)
+
+
+def _linkable_push_name(push_name: str | None) -> bool:
+    """A push name usable as identity-LINKAGE evidence.
+
+    Name-shaped only — identifier-shaped values (phone numbers, JID/LID
+    shapes) are never linkage evidence. A matching push name is
+    supporting evidence for reusing a P, never proof that two distinct
+    WhatsApp sender identifiers are the same person (the linkage is
+    exclusive per label).
+    """
+    if not isinstance(push_name, str) or not push_name.strip():
+        return False
+    if len(push_name) > _UNIFIED_NAME_MAX or "@" in push_name:
+        return False
+    return not _NAME_KEY_DIGIT_RUN.search(push_name)
+
+
+def _require_resolved_chat(chat_id: str) -> str:
+    chat = canonicalize_chat_identity(chat_id)
+    if chat.status != "resolved" or chat.value is None:
+        raise GuardIdentityResolutionError(
+            "chat identity is missing, malformed or unsupported — "
+            "no participant label can be allocated"
+        )
+    return chat.value
+
+
+@dataclass(frozen=True)
+class GuardUnifiedIdentityState:
+    """The loaded durable unified state of one (child, chat) scope.
+
+    ``sender_keys`` maps sender-identifier fingerprints to P labels;
+    ``name_keys`` maps the pinned runtime's entity-alias hashes to P
+    labels. ONE allocation sequence produced every label (no separate
+    counters); the same P may appear in both maps when a sender key is
+    linked to a person already known by name. The state never carries a
+    secret, a plaintext name or a raw identifier.
+    """
+
+    scope: str
+    sender_keys: Mapping[str, str] = field(default_factory=dict)
+    name_keys: Mapping[str, str] = field(default_factory=dict)
+    next_label: int = 1
+    runtime_version: str = ""
+    key_fingerprint: str = ""
+
+    @property
+    def labels(self) -> set[str]:
+        return set(self.sender_keys.values()) | set(self.name_keys.values())
+
+
+@dataclass(frozen=True)
+class GuardUnifiedIdentityStaging:
+    """The staged name-key map of one pseudonymization run.
+
+    The FULL staged entity map (existing keys unchanged plus new keys);
+    the repository computes the append-only diff under the scope's
+    advisory lock and refuses a label that would collide with a key
+    committed by a concurrent batch after this run loaded its state
+    (:class:`GuardIdentityConcurrentAllocationError` — nothing written;
+    the caller reloads and re-runs). ``key_fingerprint`` binds the
+    staging to the verified HMAC key the state was loaded under.
+    """
+
+    scope: str
+    name_keys: Mapping[str, str]
+    runtime_version: str
+    key_fingerprint: str = ""
+
+
+@dataclass(frozen=True)
+class GuardUnifiedSenderResolution:
+    """The outcome of resolving a batch's senders (canonical → label)."""
+
+    labels: Mapping[str, str]
+    linked: tuple[str, ...] = ()
+
+
 class GuardParticipantIdentityRepository(Protocol):
     """Persistence contract for the participant identity registry.
 
@@ -471,6 +593,60 @@ class GuardParticipantIdentityRepository(Protocol):
         Idempotent: already-mapped fingerprints return their existing
         labels; unmapped ones receive the next permanent labels in
         input order, allocated atomically for the whole batch.
+        """
+        ...
+
+    async def load_unified(
+        self,
+        *,
+        monitored_child_id: str,
+        scope_hash: str,
+        key_fingerprint: str,
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """``(sender_rows, name_rows)`` as ``{key hash: P label}``.
+
+        Read-only; verifies the HMAC key first (a changed secret refuses
+        loudly — the fingerprints were computed under it).
+        """
+        ...
+
+    async def resolve_or_allocate_senders(
+        self,
+        *,
+        monitored_child_id: str,
+        scope_hash: str,
+        participant_hashes: Sequence[tuple[str, str | None]],
+        key_fingerprint: str,
+        session: AsyncSession | None = None,
+    ) -> dict[str, tuple[str, bool]]:
+        """Resolve sender fingerprints to labels, with exclusive name
+        linkage (Phase 2C revision).
+
+        ``participant_hashes`` carries ``(sender fingerprint, name-key
+        hash or None)`` per distinct sender in input order. A sender
+        without a mapping whose name key exists links to that P —
+        exclusively: a label already bound to a different sender key is
+        never re-linked (distinct WhatsApp senders are never merged
+        because their names match). Returns ``{sender fingerprint:
+        (label, linked)}``.
+        """
+        ...
+
+    async def commit_staged_name_keys(
+        self,
+        *,
+        monitored_child_id: str,
+        scope_hash: str,
+        name_keys: Mapping[str, str],
+        key_fingerprint: str,
+        session: AsyncSession | None = None,
+    ) -> int:
+        """Append new name-key rows; returns the number inserted.
+
+        Append-only and idempotent: an already-present identical key is
+        a no-op; a key mapped to a different label is refused. Labels
+        must satisfy the P contract (the shared sequence never
+        recycles).
         """
         ...
 
@@ -628,3 +804,229 @@ class GuardParticipantIdentityRegistry:
             identity: labels[participant_hash]
             for identity, participant_hash in zip(identities, hashes, strict=True)
         }
+
+    # -- unified namespace (Phase 2C revision) ------------------------------
+
+    async def load_unified_state(
+        self,
+        monitored_child_id: str,
+        chat_id: str,
+    ) -> GuardUnifiedIdentityState:
+        """The durable unified state of one scope (read-only)."""
+        canonical_chat = _require_resolved_chat(chat_id)
+        return await self.load_unified_state_by_scope(
+            monitored_child_id,
+            scope_fingerprint(
+                self._secret,
+                monitored_child_id=monitored_child_id,
+                canonical_chat_id=canonical_chat,
+            ),
+        )
+
+    async def load_unified_state_by_scope(
+        self,
+        monitored_child_id: str,
+        scope_hash: str,
+    ) -> GuardUnifiedIdentityState:
+        """The durable unified state of one scope, by its fingerprint.
+
+        The scope fingerprint is the only representation persisted by
+        the stable pipeline (the pseudonymized chat id carries it), so
+        post-ingestion consumers load state WITHOUT the raw chat
+        identifier.
+        """
+        if not isinstance(scope_hash, str) or not scope_hash.strip():
+            raise GuardIdentityResolutionError("a scope fingerprint is required")
+        from guardmyteen_ai.identity_pseudonymizer import (
+            VERSION as RUNTIME_VERSION,
+        )
+
+        sender_rows, name_rows = await self._repository.load_unified(
+            monitored_child_id=monitored_child_id,
+            scope_hash=scope_hash,
+            key_fingerprint=self._key_fingerprint,
+        )
+        labels = [
+            int(label[1:]) for label in (*sender_rows.values(), *name_rows.values())
+        ]
+        return GuardUnifiedIdentityState(
+            scope=scope_hash,
+            sender_keys=sender_rows,
+            name_keys=name_rows,
+            next_label=(max(labels) + 1) if labels else 1,
+            runtime_version=str(RUNTIME_VERSION),
+            key_fingerprint=self._key_fingerprint,
+        )
+
+    async def resolve_or_allocate_senders(
+        self,
+        monitored_child_id: str,
+        chat_id: str,
+        senders: Iterable[tuple[str | None, str | None]],
+        *,
+        session: AsyncSession | None = None,
+    ) -> GuardUnifiedSenderResolution:
+        """Resolve a batch's inbound senders to P labels, with linkage.
+
+        ``senders`` carries ``(raw sender identifier, push name)`` pairs.
+        A sender identifier is canonicalized strictly (never inferred
+        from a display name); an unmapped sender whose name-shaped push
+        name matches a persisted name key links to that P — exclusively
+        (a label already bound to a different sender key never
+        re-links). Returns canonical identity → label.
+        """
+        resolved: list[tuple[str, str | None]] = []
+        seen: set[str] = set()
+        for raw, push_name in senders:
+            identity = canonicalize_participant_identity(raw)
+            if identity.status != "resolved" or identity.value is None:
+                raise GuardIdentityResolutionError(
+                    "a sender identity is missing, malformed or unsupported — "
+                    "no participant label can be allocated (identifiers are "
+                    "never inferred from display names)"
+                )
+            if identity.value not in seen:
+                seen.add(identity.value)
+                resolved.append((identity.value, push_name))
+        if not resolved:
+            return GuardUnifiedSenderResolution(labels={})
+        canonical_chat = _require_resolved_chat(chat_id)
+        scope_hash = scope_fingerprint(
+            self._secret,
+            monitored_child_id=monitored_child_id,
+            canonical_chat_id=canonical_chat,
+        )
+        fingerprints = {
+            canonical: participant_fingerprint(
+                self._secret,
+                scope_hash=scope_hash,
+                canonical_participant_id=canonical,
+            )
+            for canonical, _ in resolved
+        }
+        name_hashes: dict[str, str | None] = {
+            canonical: (
+                runtime_alias_hash(self._secret, scope_hash, push_name or "")
+                if _linkable_push_name(push_name)
+                else None
+            )
+            for canonical, push_name in resolved
+        }
+        labels = await self._repository.resolve_or_allocate_senders(
+            monitored_child_id=monitored_child_id,
+            scope_hash=scope_hash,
+            participant_hashes=[
+                (fingerprints[canonical], name_hashes[canonical])
+                for canonical, _ in resolved
+            ],
+            key_fingerprint=self._key_fingerprint,
+            session=session,
+        )
+        _logger.info(
+            "unified sender resolution participants=%d linked=%d",
+            len(labels),
+            sum(1 for _, linked in labels.values() if linked),
+        )
+        return GuardUnifiedSenderResolution(
+            labels={
+                canonical: labels[fingerprints[canonical]][0]
+                for canonical, _ in resolved
+            },
+            linked=tuple(
+                canonical
+                for canonical, _ in resolved
+                if labels[fingerprints[canonical]][1]
+            ),
+        )
+
+    def staged_identity_state(
+        self,
+        state: GuardUnifiedIdentityState,
+        staged_entities: Mapping[str, str],
+    ) -> GuardUnifiedIdentityStaging:
+        """The staged name-key map of one pseudonymization run.
+
+        Append-only: every previously persisted name key must survive
+        unchanged; a key may never move to a different label; labels
+        must satisfy the P contract (the shared sequence never
+        recycles). The staging inherits the state's runtime-version and
+        verified-key binding.
+        """
+        if not isinstance(staged_entities, Mapping):
+            raise GuardIdentityResolutionError("invalid staged identity entities")
+        from guardmyteen_ai.identity_pseudonymizer import (
+            VERSION as RUNTIME_VERSION,
+        )
+
+        if state.runtime_version and state.runtime_version != str(RUNTIME_VERSION):
+            raise GuardIdentityResolutionError(
+                "the unified identity state was staged under a different "
+                "identity-pseudonymization runtime version — refusing to "
+                "stage it (a changed hash formula would silently fork the "
+                "identity namespace)"
+            )
+        for key_hash, label in state.name_keys.items():
+            if staged_entities.get(key_hash) != label:
+                raise GuardIdentityResolutionError(
+                    "the staged identity state omits or reassigns an existing "
+                    "name key — staging is strictly append-only and labels "
+                    "are never rotated"
+                )
+        for label in staged_entities.values():
+            if not re.fullmatch(r"P[1-9][0-9]{0,3}", label):
+                raise GuardIdentityResolutionError(
+                    "a staged name label violates the participant identifier "
+                    "contract — labels are never widened or recycled"
+                )
+        return GuardUnifiedIdentityStaging(
+            scope=state.scope,
+            name_keys=dict(staged_entities),
+            runtime_version=str(RUNTIME_VERSION),
+            key_fingerprint=state.key_fingerprint,
+        )
+
+    async def commit_staged(
+        self,
+        monitored_child_id: str,
+        chat_id: str,
+        staging: GuardUnifiedIdentityStaging,
+        *,
+        session: AsyncSession | None = None,
+    ) -> int:
+        """Persist staged name keys (idempotent, append-only)."""
+        canonical_chat = _require_resolved_chat(chat_id)
+        return await self.commit_staged_by_scope(
+            monitored_child_id,
+            scope_fingerprint(
+                self._secret,
+                monitored_child_id=monitored_child_id,
+                canonical_chat_id=canonical_chat,
+            ),
+            staging,
+            session=session,
+        )
+
+    async def commit_staged_by_scope(
+        self,
+        monitored_child_id: str,
+        scope_hash: str,
+        staging: GuardUnifiedIdentityStaging,
+        *,
+        session: AsyncSession | None = None,
+    ) -> int:
+        """Persist staged name keys by scope fingerprint (idempotent)."""
+        if staging.key_fingerprint and staging.key_fingerprint != self._key_fingerprint:
+            raise GuardIdentitySecretMismatchError(
+                "the staged identity state is bound to a different "
+                "GUARD_IDENTITY_HMAC_SECRET than this registry — refusing "
+                "to persist it"
+            )
+        if staging.scope != scope_hash:
+            raise GuardIdentityResolutionError("staged scope mismatch")
+        return await self._repository.commit_staged_name_keys(
+            monitored_child_id=monitored_child_id,
+            scope_hash=scope_hash,
+            name_keys=staging.name_keys,
+            key_fingerprint=self._key_fingerprint,
+            session=session,
+        )

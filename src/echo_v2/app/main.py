@@ -594,9 +594,6 @@ def create_app() -> FastAPI:
     derived_text_pseudonymizer: Any | None = None
     pseudonymization_http_client: Any | None = None
     if stable_identity_mode:
-        from echo_v2.persistence.postgres_guard_external_entity import (
-            PostgresGuardExternalEntityRepository,
-        )
         from echo_v2.persistence.postgres_guard_identity import (
             PostgresGuardParticipantIdentityRepository,
         )
@@ -657,9 +654,6 @@ def create_app() -> FastAPI:
             PostgresGuardParticipantIdentityRepository(repos.session_factory),
             hmac_secret=identity_hmac_secret,
         )
-        external_entity_repository = PostgresGuardExternalEntityRepository(
-            repos.session_factory, hmac_secret=identity_hmac_secret
-        )
         stable_users = PostgresUserRepository(repos.session_factory)
         stable_waha_ingestion = WahaStableIngestionService(
             session_factory=repos.session_factory,
@@ -669,7 +663,6 @@ def create_app() -> FastAPI:
             messages=repos.messages,
             users=stable_users,
             identity_registry=participant_identity_registry,
-            entities=external_entity_repository,
             pseudonymization=pseudonymization_service,
             hmac_secret=identity_hmac_secret,
             excluded_chat_ids=excluded_chat_ids,
@@ -677,7 +670,7 @@ def create_app() -> FastAPI:
             ai_usage=ai_usage_recorder,
         )
         derived_text_pseudonymizer = DerivedTextPseudonymizer(
-            entities=external_entity_repository,
+            identity_registry=participant_identity_registry,
             messages=repos.messages,
             users=stable_users,
             pseudonymization=pseudonymization_service,

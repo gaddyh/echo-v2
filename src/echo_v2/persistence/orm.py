@@ -1782,6 +1782,14 @@ class GuardParticipantIdentityRow(Base):
 
     __tablename__ = "guard_participant_identities"
 
+    #: Unified identity keys (Phase 2C revision): a row keys either a
+    #: canonical WhatsApp sender identifier (``sender``) or a normalized
+    #: name (``name``); both kinds share the single P-label sequence and
+    #: one person's label may carry several keys.
+    key_kind: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'sender'")
+    )
+
     id: Mapped[str] = mapped_column(
         Uuid, primary_key=True, server_default=text("gen_random_uuid()")
     )
@@ -1801,11 +1809,6 @@ class GuardParticipantIdentityRow(Base):
             "participant_hash",
             name="guard_participant_identities_scope_participant_key",
         ),
-        UniqueConstraint(
-            "scope_hash",
-            "participant_label",
-            name="guard_participant_identities_scope_label_key",
-        ),
         CheckConstraint(
             "participant_label ~ '^P[1-9][0-9]{0,3}$'",
             name="guard_participant_identities_label_check",
@@ -1814,7 +1817,16 @@ class GuardParticipantIdentityRow(Base):
             "scope_hash ~ '^[0-9a-f]{64}$' AND participant_hash ~ '^[0-9a-f]{64}$'",
             name="guard_participant_identities_fingerprint_check",
         ),
+        CheckConstraint(
+            "key_kind IN ('sender', 'name')",
+            name="guard_participant_identities_key_kind_check",
+        ),
         Index("ix_guard_participant_identities_child", "monitored_child_id"),
+        Index(
+            "ix_guard_participant_identities_scope_label",
+            "scope_hash",
+            "participant_label",
+        ),
     )
 
 

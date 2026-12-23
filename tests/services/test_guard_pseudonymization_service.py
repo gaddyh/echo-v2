@@ -34,10 +34,7 @@ from guardmyteen_ai.identity_pseudonymizer import (
 )
 from guardmyteen_ai.pseudonymization import _normalized
 
-from echo_v2.services.guard_external_entity_registry import (
-    GuardExternalEntityState,
-    empty_external_entity_state,
-)
+from echo_v2.services.guard_identity_registry import GuardUnifiedIdentityState
 from echo_v2.services.guard_pseudonymization import (
     DEFAULT_GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY,
     DEFAULT_GUARD_PSEUDONYMIZATION_TIMEOUT_SECONDS,
@@ -136,9 +133,9 @@ def _request(
         participant_roster=roster or {},
         monitored_child_aliases=aliases,
         context_messages=context,
-        external_entity_state=state
+        identity_state=state
         if state is not None
-        else empty_external_entity_state(scope, key_fingerprint=_key_fingerprint()),
+        else _unified_state_for_roster(scope, roster or {}, new_messages),
     )
 
 
@@ -189,7 +186,7 @@ async def test_participant_reference_replaced_with_p_identifier() -> None:
     assert result.input_tokens == 100
     assert result.output_tokens == 50
     assert result.latency_ms >= 0.0
-    assert result.staged_entity_state is not None
+    assert result.staged_entities is not None
 
 
 async def test_external_person_and_hebrew_prefix_connector() -> None:
@@ -211,18 +208,20 @@ async def test_external_person_and_hebrew_prefix_connector() -> None:
     )
     result = await service.pseudonymize(request)
     assert result.status == "ready"
-    assert [m.text for m in result.messages or ()] == ["תגיד ל־P7 שיגיע עם E1"]
+    assert [m.text for m in result.messages or ()] == ["תגיד ל־P7 שיגיע עם P8"]
     assert result.counts == {
         "monitored_child": 0,
         "participant": 1,
         "other_person": 1,
         "ambiguous": 0,
+        "alternatives": 0,
         "not_person": 0,
     }
-    staging = result.staged_entity_state
+    staging = result.staged_entities
     assert staging is not None
-    assert staging.next_entity_number == 2
-    assert list(staging.alias_hashes.values()) == ["E1"]
+    # The unified namespace: the mentioned person holds P8 — the next
+    # label after the roster's participants (P3, P7).
+    assert list(staging.values()) == ["P8"]
 
 
 async def test_external_person_keeps_the_same_label_across_batches() -> None:
@@ -235,7 +234,7 @@ async def test_external_person_keeps_the_same_label_across_batches() -> None:
     provider.script(_plan(_mention("M1", "דני", 1, "other_person", "E1")))
     first_result = await service.pseudonymize(first)
     assert first_result.status == "ready"
-    staging = first_result.staged_entity_state
+    staging = first_result.staged_entities
     assert staging is not None
 
     # A later batch in the SAME scope loads the committed state (what
@@ -247,28 +246,71 @@ async def test_external_person_keeps_the_same_label_across_batches() -> None:
     provider.script(_plan(_mention("M1", "דני", 1, "other_person", "E1")))
     second_result = await service.pseudonymize(second)
     assert second_result.status == "ready"
-    assert [m.text for m in second_result.messages or ()] == ["אמרתי ל־E1 לבוא"]
-    assert second_result.staged_entity_state is not None
+    assert [m.text for m in second_result.messages or ()] == ["אמרתי ל־P4 לבוא"]
+    assert second_result.staged_entities is not None
     # Same durable label — no rotation, no renumbering.
-    assert second_result.staged_entity_state.alias_hashes == staging.alias_hashes
-    assert second_result.staged_entity_state.next_entity_number == 2
+    assert second_result.staged_entities == staging
+    assert second_result.staged_entities is not None
 
 
-def _state_after_commit(staging: Any) -> Any:
-    """The durable state the repository loads after committing a
-    staging (version bumped, staged mappings and counter applied —
-    and the same verified key binding)."""
-    from echo_v2.services.guard_external_entity_registry import (
-        GuardExternalEntityState,
+def _unified_state(
+    scope: str,
+    name_keys: dict[str, str] | None = None,
+    sender_keys: dict[str, str] | None = None,
+    next_label: int | None = None,
+) -> GuardUnifiedIdentityState:
+    """A unified identity state (empty by default, verified key)."""
+    from guardmyteen_ai.identity_pseudonymizer import VERSION
+
+    names = name_keys or {}
+    senders = sender_keys or {}
+    labels = [int(label[1:]) for label in (*names.values(), *senders.values())]
+    return GuardUnifiedIdentityState(
+        scope=scope,
+        sender_keys=senders,
+        name_keys=names,
+        next_label=next_label
+        if next_label is not None
+        else (max(labels, default=0) + 1),
+        runtime_version=str(VERSION),
+        key_fingerprint=_key_fingerprint(),
     )
 
-    return GuardExternalEntityState(
-        scope=staging.scope,
-        version=staging.base_version + 1,
-        runtime_version=staging.runtime_version,
-        alias_hashes=dict(staging.alias_hashes),
-        next_entity_number=staging.next_entity_number,
-        key_fingerprint=staging.key_fingerprint,
+
+def _unified_state_for_roster(
+    scope: str,
+    roster: dict[str, list[str]],
+    new_messages: tuple[GuardPseudonymizationMessage, ...] = (),
+) -> GuardUnifiedIdentityState:
+    """The production-faithful seeding: the roster's AND senders' P
+    labels are durable labels of the scope, so the shared allocation
+    sequence continues above them (a new name can never collide with a
+    known participant)."""
+    labels = [
+        participant
+        for participant in (*roster, *(message.sender for message in new_messages))
+        if isinstance(participant, str) and participant.startswith("P")
+    ]
+    top = max((int(label[1:]) for label in labels), default=0)
+    return _unified_state(scope, next_label=top + 1)
+
+
+def _state_after_commit(
+    staged_entities: Any, scope: str = "scope-test"
+) -> GuardUnifiedIdentityState:
+    """The durable state the registry loads after committing a staged
+    entity map (staged mappings applied — same verified key)."""
+    from guardmyteen_ai.identity_pseudonymizer import VERSION
+
+    names = dict(staged_entities)
+    labels = [int(label[1:]) for label in names.values()]
+    return GuardUnifiedIdentityState(
+        scope=scope,
+        sender_keys={},
+        name_keys=names,
+        next_label=(max(labels, default=0) + 1),
+        runtime_version=str(VERSION),
+        key_fingerprint=_key_fingerprint(),
     )
 
 
@@ -315,7 +357,7 @@ async def test_plan_replacing_a_known_child_alias_is_refused() -> None:
     assert result.status == "unresolved"
     assert result.failure_code == "child_alias_protection"
     assert result.messages is None
-    assert result.staged_entity_state is None
+    assert result.staged_entities is None
     assert result.calls == 1
 
 
@@ -355,8 +397,9 @@ async def test_child_name_replacement_is_refused_by_the_runtime() -> None:
 
 
 async def test_same_name_participants_are_not_merged() -> None:
-    """Two roster participants sharing a name: an unresolvable mention
-    becomes an external entity (never a guessed P link)."""
+    """Two roster participants sharing a name: the mention becomes the
+    explicit P1/P2 alternative-identity token (preserved uncertainty —
+    never a guessed P link, never a new identity for the ambiguity)."""
     provider = ScriptedPlansProvider()
     provider.script(_plan(_mention("M1", "שלומי", 1, "other_person", "E1")))
     service = _service(provider)
@@ -366,7 +409,10 @@ async def test_same_name_participants_are_not_merged() -> None:
     )
     result = await service.pseudonymize(request)
     assert result.status == "ready"
-    assert [m.text for m in result.messages or ()] == ["E1 אמר שיגיע"]
+    assert [m.text for m in result.messages or ()] == ["P1/P2 אמר שיגיע"]
+    assert result.auto_resolved_ambiguous == 1
+    assert result.counts.get("alternatives", 0) == 1
+    assert result.counts.get("other_person", 0) == 0
 
 
 async def test_distinct_same_name_entities_in_one_plan_are_refused() -> None:
@@ -492,7 +538,7 @@ async def test_context_transformation_is_refused_as_immutable_violation() -> Non
     assert result.status == "unresolved"
     assert result.failure_code == "immutable_context_violation"
     assert result.messages is None
-    assert result.staged_entity_state is None
+    assert result.staged_entities is None
 
 
 async def test_ambiguous_mentions_require_review() -> None:
@@ -506,7 +552,7 @@ async def test_ambiguous_mentions_require_review() -> None:
     assert [m.text for m in result.messages] == ["מיקי פה?"]
     assert result.counts["ambiguous"] == 1
     # Never staged, never committed.
-    assert result.staged_entity_state is None
+    assert result.staged_entities is None
 
 
 async def test_coverage_gap_requires_review() -> None:
@@ -537,7 +583,7 @@ async def test_invalid_plan_is_repaired_then_refused() -> None:
     result = await service.pseudonymize(request)
     assert result.status == "unresolved"
     assert result.messages is None
-    assert result.staged_entity_state is None
+    assert result.staged_entities is None
     assert result.calls == 3
 
 
@@ -668,7 +714,7 @@ async def test_entity_state_scope_binding_is_enforced() -> None:
     request = _request(
         new_messages=(_message("w1", "P1", "טקסט"),),
         scope="scope-a",
-        state=empty_external_entity_state("scope-b"),
+        state=_unified_state("scope-b"),
     )
     result = await service.pseudonymize(request)
     assert result.status == "unresolved"
@@ -677,18 +723,11 @@ async def test_entity_state_scope_binding_is_enforced() -> None:
 
 
 async def test_runtime_version_mismatch_refuses() -> None:
-    from echo_v2.services.guard_external_entity_registry import (
-        GuardExternalEntityState,
-    )
-
     provider = ScriptedPlansProvider()
     service = _service(provider)
-    stale = GuardExternalEntityState(
+    stale = GuardUnifiedIdentityState(
         scope="scope-test",
-        version=3,
         runtime_version="identity-pseudonymization-v2",
-        alias_hashes={},
-        next_entity_number=1,
     )
     request = _request(new_messages=(_message("w1", "P1", "טקסט"),), state=stale)
     result = await service.pseudonymize(request)
@@ -777,14 +816,24 @@ def test_settings_invalid_values_fail_loudly() -> None:
         )
 
 
-def test_main_pipeline_never_constructs_the_service_in_phase_2b() -> None:
-    """Phase 2B is standalone: the app pipeline must not construct or
-    call the pseudonymization stage (Phase 2C wires it). Legacy
-    operation therefore makes zero AI calls."""
+def test_pseudonymization_stage_is_stable_mode_gated_in_the_app() -> None:
+    """Phase 2C wiring: the app constructs the pseudonymization stage
+    ONLY inside the GUARD_IDENTITY_MODE=stable_pseudonymized branch
+    (fail-closed validation, plain httpx client). Legacy operation —
+    the default — constructs nothing and makes zero AI calls."""
     from pathlib import Path
 
     source = Path("src/echo_v2/app/main.py").read_text(encoding="utf-8")
-    assert "guard_pseudonymization" not in source
+    branch = source.index("if stable_identity_mode:")
+    # Every construction site of the stage sits inside the branch.
+    construction = source.index("build_guard_pseudonymization_service(")
+    assert construction > branch
+    derived_boundary = source.index("DerivedTextPseudonymizer(")
+    assert derived_boundary > branch
+    # The router receives the flag-scoped service (None in legacy).
+    assert "stable_ingestion=stable_waha_ingestion" in source
+    # The stable branch fails closed without the model configured.
+    assert "GUARD_PSEUDONYMIZATION_MODEL to be configured" in source
 
 
 def test_service_requires_the_dedicated_secret() -> None:
@@ -823,7 +872,7 @@ def test_alias_fingerprint_formula_is_pinned() -> None:
         hashlib.sha256,
     ).hexdigest()
     assert list(staged["entities"]) == [expected_alias]
-    assert staged["next_e"] == 2
+    assert staged["next_p"] == 2
 
 
 def test_apply_identity_plan_stages_entities_without_participants() -> None:
@@ -842,7 +891,7 @@ def test_apply_identity_plan_stages_entities_without_participants() -> None:
         registry=registry,
     )
     assert state["participants"] == {}
-    assert output["latest_messages"][0]["text"] == "אמרתי ל־E1 לבוא"
+    assert output["latest_messages"][0]["text"] == "אמרתי ל־P1 לבוא"
     assert counts["other_person"] == 1
     assert gaps == ()
 
@@ -893,12 +942,8 @@ async def test_foreign_secret_state_is_refused_before_the_model() -> None:
     foreign = b"9" * 32
     request = _request(
         new_messages=(_message("w1", "P1", "דני בא"),),
-        state=GuardExternalEntityState(
+        state=GuardUnifiedIdentityState(
             scope="scope-test",
-            version=1,
-            runtime_version="identity-pseudonymization-v3",
-            alias_hashes={},
-            next_entity_number=1,
             key_fingerprint=key_verification_fingerprint(foreign),
         ),
     )
@@ -1046,7 +1091,7 @@ async def test_phone_number_inside_message_text_is_documented_passthrough() -> N
     )
     assert result.status == "ready"
     assert result.messages is not None
-    assert result.messages[0].text == "E1 אמר להתקשר ל972501234567 מחר"
+    assert result.messages[0].text == "P4 אמר להתקשר ל972501234567 מחר"
     assert "972501234567" in provider.calls[0]["data"]
 
 
@@ -1068,7 +1113,7 @@ async def test_same_named_external_people_across_batches_share_one_label() -> No
     provider.script(_plan(_mention("M1", "דני", 1, "other_person", "E1")))
     first_result = await service.pseudonymize(first)
     assert first_result.status == "ready"
-    staging = first_result.staged_entity_state
+    staging = first_result.staged_entities
     assert staging is not None
     # A LATER batch mentions a DIFFERENT person who happens to share
     # the name דני — the durable state cannot distinguish them.
@@ -1079,9 +1124,9 @@ async def test_same_named_external_people_across_batches_share_one_label() -> No
     provider.script(_plan(_mention("M1", "דני", 1, "other_person", "E1")))
     second_result = await service.pseudonymize(second)
     assert second_result.status == "ready"
-    assert second_result.staged_entity_state is not None
-    assert second_result.staged_entity_state.alias_hashes == staging.alias_hashes
-    assert [m.text for m in second_result.messages or ()] == ["E1 אחר לגמרי הגיע"]
+    assert second_result.staged_entities is not None
+    assert second_result.staged_entities == staging
+    assert [m.text for m in second_result.messages or ()] == ["P4 אחר לגמרי הגיע"]
 
 
 # ---------------------------------------------------------------------------
@@ -1108,13 +1153,15 @@ async def test_ambiguous_child_alias_is_resolved_to_preserved() -> None:
     assert result.counts.get("ambiguous", 0) == 0
     assert result.counts.get("monitored_child", 0) == 1
     assert result.calls == 1  # no extra model call
-    assert result.staged_entity_state is not None
+    assert result.staged_entities is not None
 
 
-async def test_ambiguous_same_name_participants_resolve_to_external_entity() -> None:
+async def test_ambiguous_same_name_participants_resolve_to_alternatives() -> None:
     """Class 2: an ambiguous mention matching a roster alias that
-    SEVERAL participants share resolves to other_person (an external
-    entity) — never a guessed P identifier."""
+    SEVERAL participants share becomes the explicit P1/P2
+    alternative-identity token — preserved uncertainty between known
+    candidates, never a guessed P identifier and never a new identity
+    for the ambiguity."""
     provider = ScriptedPlansProvider()
     provider.script(_plan(_mention("M1", "שלומי", 1, "ambiguous")))
     service = _service(provider)
@@ -1124,17 +1171,19 @@ async def test_ambiguous_same_name_participants_resolve_to_external_entity() -> 
     )
     result = await service.pseudonymize(request)
     assert result.status == "ready"
-    assert [m.text for m in result.messages or ()] == ["E1 אמר שיגיע"]
+    assert [m.text for m in result.messages or ()] == ["P1/P2 אמר שיגיע"]
     assert result.auto_resolved_ambiguous == 1
+    assert result.counts.get("alternatives", 0) == 1
     assert result.counts.get("ambiguous", 0) == 0
     assert result.calls == 1
 
 
-async def test_child_name_collision_with_roster_stays_review_required() -> None:
-    """Same-name collision detection is PRESERVED: an ambiguous
-    mention of the child's exact name while a roster participant
-    carries the same name is never auto-resolved (the validated
-    collision fixture expects review)."""
+async def test_child_name_collision_becomes_explicit_alternatives() -> None:
+    """Same-name collision with the monitored child: the ambiguous
+    mention becomes the explicit monitored_child/P1 alternative token
+    (preserved uncertainty — never a guessed resolution, never
+    confirmed child involvement); the unclassified repeats keep the
+    run in review."""
     provider = ScriptedPlansProvider()
     provider.script(_plan(_mention("M1", "מיקה", 3, "ambiguous")))
     service = _service(provider)
@@ -1143,10 +1192,11 @@ async def test_child_name_collision_with_roster_stays_review_required() -> None:
         roster={"P1": ["מיקה"]},
     )
     result = await service.pseudonymize(request)
-    assert result.status == "review_required"
-    assert result.auto_resolved_ambiguous == 0
-    assert result.counts.get("ambiguous", 0) == 1
-    assert result.staged_entity_state is None
+    assert result.status == "review_required"  # coverage gaps on the repeats
+    assert result.auto_resolved_ambiguous == 1
+    assert result.counts.get("alternatives", 0) == 1
+    assert result.counts.get("ambiguous", 0) == 0
+    assert result.staged_entities is None
 
 
 async def test_uncertain_alias_without_corroboration_stays_review_required() -> None:
@@ -1332,17 +1382,14 @@ async def test_malformed_entity_state_fails_at_registry_construction() -> None:
     service = _service(provider)
     request = _request(
         new_messages=(_message("w1", "P1", "טקסט"),),
-        state=GuardExternalEntityState(
+        state=GuardUnifiedIdentityState(
             scope="scope-test",
-            version=1,
-            runtime_version="identity-pseudonymization-v3",
-            alias_hashes={"not-hex": "E1"},
-            next_entity_number=2,
+            name_keys={"a" * 64: "not-a-label"},
         ),
     )
     result = await service.pseudonymize(request)
     assert result.status == "unresolved"
-    assert result.failure_code == "registry_state_invalid"
+    assert result.failure_code == "invalid_input"
     assert provider.calls == []
 
 
@@ -1354,7 +1401,7 @@ async def test_missing_entity_state_is_invalid_input() -> None:
         chat_type="group",
         scope="scope-test",
         new_messages=(_message("w1", "P1", "טקסט"),),
-        external_entity_state=None,
+        identity_state=None,
     )
     result = await service.pseudonymize(request)
     assert result.status == "unresolved"
@@ -1369,7 +1416,7 @@ async def test_non_message_entries_are_invalid_input() -> None:
         chat_type="group",
         scope="scope-test",
         new_messages=(("w1", "P1", "טקסט"),),  # type: ignore[arg-type]
-        external_entity_state=empty_external_entity_state("scope-test"),
+        identity_state=_unified_state("scope-test"),
     )
     result = await service.pseudonymize(request)
     assert result.status == "unresolved"
@@ -1385,7 +1432,7 @@ async def test_non_mapping_roster_and_non_sequence_aliases_are_invalid() -> None
         scope="scope-test",
         new_messages=(_message("w1", "P1", "טקסט"),),
         participant_roster="P1",  # type: ignore[arg-type]
-        external_entity_state=empty_external_entity_state("scope-test"),
+        identity_state=_unified_state("scope-test"),
     )
     assert (await service.pseudonymize(request)).failure_code == "invalid_input"
     request = GuardPseudonymizationRequest(
@@ -1394,7 +1441,7 @@ async def test_non_mapping_roster_and_non_sequence_aliases_are_invalid() -> None
         scope="scope-test",
         new_messages=(_message("w1", "P1", "טקסט"),),
         participant_roster={"P1": "שלומי"},  # type: ignore[dict-item]
-        external_entity_state=empty_external_entity_state("scope-test"),
+        identity_state=_unified_state("scope-test"),
     )
     assert (await service.pseudonymize(request)).failure_code == "invalid_input"
 
@@ -1522,26 +1569,21 @@ async def test_output_contract_violations_refuse_the_run(monkeypatch: Any) -> No
     assert result.failure_code == "immutable_context_violation"
 
 
-async def test_staged_conversion_failure_is_registry_state_invalid(
-    monkeypatch: Any,
-) -> None:
-    """A staged-conversion failure (defensive path) refuses the run
-    with the sanitized registry failure code."""
-    import echo_v2.services.guard_pseudonymization as service_module
-
-    def _boom(state: object, snapshot: object) -> object:
-        raise ValueError("sanitized defensive failure")
-
-    monkeypatch.setattr(service_module, "staged_external_entity_state", _boom)
+async def test_malformed_runtime_registry_state_is_refused_sanitized() -> None:
+    """A runtime registry state the pinned runtime rejects (defensive
+    path) refuses the run with the sanitized registry failure code —
+    never raw content."""
     provider = ScriptedPlansProvider()
     provider.script(_plan(_mention("M1", "שלומי", 1, "participant", "P1")))
     service = _service(provider)
-    result = await service.pseudonymize(
-        _request(
-            new_messages=(_message("w1", "P3", "שלומי בא"),),
-            roster={"P1": ["שלומי"]},
-        )
+    # A next_label BELOW an existing label violates the unified
+    # sequence invariant — the runtime's registry constructor refuses.
+    request = _request(
+        new_messages=(_message("w1", "P3", "שלומי בא"),),
+        roster={"P1": ["שלומי"]},
+        state=_unified_state("scope-test", name_keys={"a" * 64: "P5"}, next_label=3),
     )
+    result = await service.pseudonymize(request)
     assert result.status == "unresolved"
     assert result.failure_code == "registry_state_invalid"
 
@@ -1567,7 +1609,7 @@ async def test_hebrew_prefix_participant_child_name_overlap_is_refused() -> None
     )
     assert result.status == "unresolved"
     assert result.messages is None
-    assert result.staged_entity_state is None
+    assert result.staged_entities is None
     # The child's own prefixed mention is still preserved normally.
     provider2 = ScriptedPlansProvider()
     provider2.script(_plan(_mention("M1", "אור", 1, "monitored_child")))

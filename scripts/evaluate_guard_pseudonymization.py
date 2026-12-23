@@ -51,9 +51,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from echo_v2.services.guard_external_entity_registry import (
-    GuardExternalEntityState,
-)
+from echo_v2.services.guard_identity_registry import GuardUnifiedIdentityState
 from echo_v2.services.guard_pseudonymization import (
     MONITORED_CHILD_SENDER,
     GuardPseudonymizationMessage,
@@ -134,13 +132,7 @@ def _request_for(case: dict[str, Any]) -> GuardPseudonymizationRequest:
         },
         monitored_child_aliases=tuple(case.get("monitored_child_aliases", ())),
         context_messages=tuple(messages[:split]),
-        external_entity_state=GuardExternalEntityState(
-            scope=scope,
-            version=0,
-            runtime_version="",
-            alias_hashes={},
-            next_entity_number=1,
-        ),
+        identity_state=GuardUnifiedIdentityState(scope=scope),
     )
 
 

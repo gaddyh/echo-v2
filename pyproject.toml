@@ -50,7 +50,7 @@ prod = [
     # monitored_child_aliases input contract and its contextual-
     # corroboration refinement (Phase 2B review). The cognitive
     # modules are byte-identical to the original 979a50c pin.
-    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@b797978606c635aba37d89766271992dae2f78c9 ; python_version >= '3.12'",
+    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@83503da63a523d95bd6e2f2897febf871811804b ; python_version >= '3.12'",
 ]
 dev = [
     "pytest>=7.0",
@@ -73,7 +73,7 @@ dev = [
     "langsmith==0.16.7",
     "google-genai>=1.0.0",
     "pyyaml>=6.0",
-    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@b797978606c635aba37d89766271992dae2f78c9 ; python_version >= '3.12'",
+    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@83503da63a523d95bd6e2f2897febf871811804b ; python_version >= '3.12'",
 ]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from echo_v2.ports.whatsapp import MessageDirection
+from echo_v2.services.guard_identity_registry import GuardUnifiedIdentityState
 from echo_v2.services.waha_stable_ingestion import (
     GuardDerivedTextPseudonymizationError,
     WahaStableIngestionSettings,
@@ -114,42 +115,65 @@ def test_derived_text_error_is_sanitized() -> None:
 # --- DerivedTextPseudonymizer (media-derived-text boundary) -------------------
 
 
-class _FakeEntities:
-    """In-memory GuardExternalEntityRepository stand-in."""
+class _FakeIdentityRegistry:
+    """In-memory GuardParticipantIdentityRegistry stand-in (unified)."""
 
     def __init__(self) -> None:
-        self.states: dict[str, Any] = {}
+        self.states: dict[str, GuardUnifiedIdentityState] = {}
         self.commits: list[Any] = []
 
-    async def load_state(self, *, monitored_child_id: str, scope: str) -> Any:
-        from echo_v2.services.guard_external_entity_registry import (
-            empty_external_entity_state,
-        )
-        from echo_v2.services.guard_identity_registry import (
-            key_verification_fingerprint,
+    async def load_unified_state_by_scope(
+        self, monitored_child_id: str, scope_hash: str
+    ) -> GuardUnifiedIdentityState:
+        from guardmyteen_ai.identity_pseudonymizer import VERSION
+
+        return self.states.get(scope_hash) or GuardUnifiedIdentityState(
+            scope=scope_hash,
+            sender_keys={},
+            name_keys={},
+            next_label=1,
+            runtime_version=str(VERSION),
+            key_fingerprint=_key_fingerprint(),
         )
 
-        return self.states.get(scope) or empty_external_entity_state(
-            scope, key_fingerprint=key_verification_fingerprint(SECRET)
-        )
+    def staged_identity_state(self, state: Any, staged_entities: Any) -> Any:
+        from dataclasses import replace as _replace
 
-    async def commit_staged(
-        self, *, monitored_child_id: str, staging: Any, session: Any = None
+        self._last_state = state
+        self._last_entities = dict(staged_entities)
+        return _replace(state, name_keys=dict(staged_entities))
+
+    async def commit_staged_by_scope(
+        self,
+        monitored_child_id: str,
+        scope_hash: str,
+        staging: Any,
+        *,
+        session: Any = None,
     ) -> int:
-        from echo_v2.services.guard_external_entity_registry import (
-            GuardExternalEntityState,
-        )
+        from guardmyteen_ai.identity_pseudonymizer import VERSION
 
         self.commits.append(staging)
-        self.states[staging.scope] = GuardExternalEntityState(
-            scope=staging.scope,
-            version=staging.base_version + 1,
-            runtime_version=staging.runtime_version,
-            alias_hashes=dict(staging.alias_hashes),
-            next_entity_number=staging.next_entity_number,
-            key_fingerprint=staging.key_fingerprint,
+        self.states[scope_hash] = GuardUnifiedIdentityState(
+            scope=scope_hash,
+            sender_keys={},
+            name_keys=dict(staging.name_keys),
+            next_label=max(
+                (int(label[1:]) for label in staging.name_keys.values()), default=0
+            )
+            + 1,
+            runtime_version=str(VERSION),
+            key_fingerprint=_key_fingerprint(),
         )
-        return staging.base_version + 1
+        return len(staging.name_keys)
+
+
+def _key_fingerprint() -> str:
+    from echo_v2.services.guard_identity_registry import (
+        key_verification_fingerprint,
+    )
+
+    return key_verification_fingerprint(SECRET)
 
 
 class _FakeUsers:
@@ -226,9 +250,9 @@ async def test_derived_text_pseudonymizer_happy_path() -> None:
             ]
         }
     )
-    entities = _FakeEntities()
+    registry = _FakeIdentityRegistry()
     transform = DerivedTextPseudonymizer(
-        entities=entities,
+        identity_registry=registry,
         messages=InMemoryMessageRepository(),
         users=_FakeUsers(),
         pseudonymization=GuardPseudonymizationService(
@@ -237,10 +261,10 @@ async def test_derived_text_pseudonymizer_happy_path() -> None:
         hmac_secret=SECRET,
     )
     result = await transform(_derived_message(), "שלומי אמר שהוא בא")
-    assert result == "E1 אמר שהוא בא"
+    assert result == "P1 אמר שהוא בא"
     # The staged E state committed (the enrichment write is separate and
     # idempotent — a retry reproduces the same labels).
-    assert len(entities.commits) == 1
+    assert len(registry.commits) == 1
     # The model input carried the P-label sender, the opaque scope and
     # NO raw identifiers.
     payload = provider.payloads[0]
@@ -262,7 +286,7 @@ async def test_derived_text_pseudonymizer_refusal_raises_sanitized() -> None:
             raise RuntimeError("provider down")
 
     transform = DerivedTextPseudonymizer(
-        entities=_FakeEntities(),
+        identity_registry=_FakeIdentityRegistry(),
         messages=InMemoryMessageRepository(),
         users=_FakeUsers(),
         pseudonymization=GuardPseudonymizationService(
@@ -280,7 +304,7 @@ async def test_derived_text_pseudonymizer_rejects_non_stable_sender() -> None:
     from echo_v2.services.waha_stable_ingestion import DerivedTextPseudonymizer
 
     transform = DerivedTextPseudonymizer(
-        entities=_FakeEntities(),
+        identity_registry=_FakeIdentityRegistry(),
         messages=InMemoryMessageRepository(),
         users=_FakeUsers(),
         pseudonymization=GuardPseudonymizationService(

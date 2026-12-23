@@ -46,7 +46,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from collections.abc import Sequence
+import re
+from collections.abc import Mapping, Sequence
 from typing import cast
 
 from sqlalchemy import insert, text
@@ -55,6 +56,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from echo_v2.persistence.orm import GuardParticipantIdentityRow
 from echo_v2.services.guard_identity_registry import (
     GuardIdentityExhaustionError,
+    GuardIdentityResolutionError,
     GuardIdentitySecretMismatchError,
     GuardIdentityVerificationMissingError,
 )
@@ -356,3 +358,346 @@ class PostgresGuardParticipantIdentityRepository:
             labels[participant_hash] = label
             _logger.info("participant identity allocated label=%s scope=hashed", label)
         return labels
+
+    # -- unified identity namespace (Phase 2C revision) ----------------------
+
+    async def load_unified(
+        self,
+        *,
+        monitored_child_id: str,
+        scope_hash: str,
+        key_fingerprint: str,
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """``(sender_rows, name_rows)`` as ``{key hash: P label}``.
+
+        Read-only: verifies the HMAC key first (establishing a pin
+        belongs to the write paths). This layer sees ONLY fingerprints,
+        labels and key kinds — never names, phone numbers, JIDs or LIDs.
+        """
+        async with self._session_factory() as session:
+            row = (
+                (
+                    await session.execute(
+                        text(
+                            "SELECT key_fingerprint FROM guard_identity_key_checks"
+                            " WHERE id = 1"
+                        )
+                    )
+                )
+                .scalars()
+                .one_or_none()
+            )
+            if row is not None and str(row) != key_fingerprint:
+                raise GuardIdentitySecretMismatchError(
+                    "the participant identity registry was initialized with a "
+                    "different GUARD_IDENTITY_HMAC_SECRET; loading refused — "
+                    "restore the original secret or follow the documented "
+                    "rotation procedure before continuing"
+                )
+            rows = (
+                (
+                    await session.execute(
+                        text(
+                            "SELECT participant_hash, participant_label, key_kind"
+                            " FROM guard_participant_identities"
+                            " WHERE scope_hash = :scope"
+                        ),
+                        {"scope": scope_hash},
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            senders = {
+                str(r["participant_hash"]): str(r["participant_label"])
+                for r in rows
+                if r["key_kind"] == "sender"
+            }
+            names = {
+                str(r["participant_hash"]): str(r["participant_label"])
+                for r in rows
+                if r["key_kind"] == "name"
+            }
+            return senders, names
+
+    async def resolve_or_allocate_senders(
+        self,
+        *,
+        monitored_child_id: str,
+        scope_hash: str,
+        participant_hashes: Sequence[tuple[str, str | None]],
+        key_fingerprint: str,
+        session: AsyncSession | None = None,
+    ) -> dict[str, tuple[str, bool]]:
+        """Resolve sender fingerprints to labels with exclusive name linkage.
+
+        Under the per-scope advisory lock: an unmapped sender whose
+        name-key hash exists links to that P — unless the label is
+        already bound to a different sender key (distinct WhatsApp
+        senders are never merged because their names match). The rest
+        allocate fresh labels from the shared sequence (capacity
+        checked before any insert). Returns ``{hash: (label, linked)}``.
+        """
+        if session is not None:
+            return await self._resolve_senders_locked(
+                session,
+                monitored_child_id=monitored_child_id,
+                scope_hash=scope_hash,
+                participant_hashes=list(participant_hashes),
+                key_fingerprint=key_fingerprint,
+            )
+        async with self._session_factory() as own:
+            result = await self._resolve_senders_locked(
+                own,
+                monitored_child_id=monitored_child_id,
+                scope_hash=scope_hash,
+                participant_hashes=list(participant_hashes),
+                key_fingerprint=key_fingerprint,
+            )
+            await own.commit()
+            return result
+
+    async def _resolve_senders_locked(
+        self,
+        active: AsyncSession,
+        *,
+        monitored_child_id: str,
+        scope_hash: str,
+        participant_hashes: list[tuple[str, str | None]],
+        key_fingerprint: str,
+    ) -> dict[str, tuple[str, bool]]:
+        await active.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": _scope_lock_key(scope_hash)},
+        )
+        await self._verify_or_establish_key(active, key_fingerprint)
+        sender_hashes = [participant_hash for participant_hash, _ in participant_hashes]
+        rows = (
+            (
+                await active.execute(
+                    text(
+                        "SELECT participant_hash, participant_label"
+                        " FROM guard_participant_identities"
+                        " WHERE scope_hash = :scope AND participant_hash = ANY(:hashes)"
+                        " AND key_kind = 'sender'"
+                    ),
+                    {"scope": scope_hash, "hashes": sender_hashes},
+                )
+            )
+            .mappings()
+            .all()
+        )
+        labels: dict[str, str] = {
+            str(row["participant_hash"]): str(row["participant_label"]) for row in rows
+        }
+        linked: set[str] = set()
+        missing_with_name = [
+            (participant_hash, name_hash)
+            for participant_hash, name_hash in participant_hashes
+            if participant_hash not in labels and name_hash is not None
+        ]
+        if missing_with_name:
+            name_rows = (
+                (
+                    await active.execute(
+                        text(
+                            "SELECT participant_hash, participant_label"
+                            " FROM guard_participant_identities"
+                            " WHERE scope_hash = :scope"
+                            " AND participant_hash = ANY(:hashes)"
+                            " AND key_kind = 'name'"
+                        ),
+                        {
+                            "scope": scope_hash,
+                            "hashes": [n for _, n in missing_with_name],
+                        },
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            by_name = {
+                str(row["participant_hash"]): str(row["participant_label"])
+                for row in name_rows
+            }
+            candidate_labels = sorted(set(by_name.values()))
+            bound_rows = (
+                (
+                    await active.execute(
+                        text(
+                            "SELECT participant_label"
+                            " FROM guard_participant_identities"
+                            " WHERE scope_hash = :scope"
+                            " AND participant_label = ANY(:labels)"
+                            " AND key_kind = 'sender'"
+                        ),
+                        {"scope": scope_hash, "labels": candidate_labels},
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            bound = {str(label) for label in bound_rows}
+            for participant_hash, name_hash in missing_with_name:
+                label = by_name.get(name_hash)
+                # Exclusive linkage: a label already bound to a sender
+                # key is never re-linked to another sender key.
+                if label is not None and label not in bound:
+                    await active.execute(
+                        insert(GuardParticipantIdentityRow).values(
+                            monitored_child_id=monitored_child_id,
+                            scope_hash=scope_hash,
+                            participant_hash=participant_hash,
+                            participant_label=label,
+                            key_kind="sender",
+                        )
+                    )
+                    labels[participant_hash] = label
+                    bound.add(label)
+                    linked.add(participant_hash)
+                    _logger.info(
+                        "participant identity linked by name key label=%s",
+                        label,
+                    )
+        remaining = [
+            participant_hash
+            for participant_hash in sender_hashes
+            if participant_hash not in labels
+        ]
+        if remaining:
+            fresh = await self._allocate_locked(
+                active,
+                monitored_child_id=monitored_child_id,
+                scope_hash=scope_hash,
+                participant_hashes=remaining,
+                key_fingerprint=key_fingerprint,
+            )
+            labels.update(fresh)
+        return {
+            participant_hash: (labels[participant_hash], participant_hash in linked)
+            for participant_hash in sender_hashes
+        }
+
+    async def commit_staged_name_keys(
+        self,
+        *,
+        monitored_child_id: str,
+        scope_hash: str,
+        name_keys: Mapping[str, str],
+        key_fingerprint: str,
+        session: AsyncSession | None = None,
+    ) -> int:
+        """Append new name-key rows (idempotent, append-only, capacity-safe)."""
+        if not name_keys:
+            return 0
+        if session is not None:
+            return await self._commit_names_locked(
+                session,
+                monitored_child_id=monitored_child_id,
+                scope_hash=scope_hash,
+                name_keys=dict(name_keys),
+                key_fingerprint=key_fingerprint,
+            )
+        async with self._session_factory() as own:
+            inserted = await self._commit_names_locked(
+                own,
+                monitored_child_id=monitored_child_id,
+                scope_hash=scope_hash,
+                name_keys=dict(name_keys),
+                key_fingerprint=key_fingerprint,
+            )
+            await own.commit()
+            return inserted
+
+    async def _commit_names_locked(
+        self,
+        active: AsyncSession,
+        *,
+        monitored_child_id: str,
+        scope_hash: str,
+        name_keys: dict[str, str],
+        key_fingerprint: str,
+    ) -> int:
+        await active.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": _scope_lock_key(scope_hash)},
+        )
+        await self._verify_or_establish_key(active, key_fingerprint)
+        for label in name_keys.values():
+            if not re.fullmatch(r"P[1-9][0-9]{0,3}", label):
+                raise GuardIdentityResolutionError(
+                    "a staged name label violates the participant identifier "
+                    "contract — labels are never widened or recycled"
+                )
+        rows = (
+            (
+                await active.execute(
+                    text(
+                        "SELECT participant_hash, participant_label"
+                        " FROM guard_participant_identities"
+                        " WHERE scope_hash = :scope AND participant_hash = ANY(:hashes)"
+                        " AND key_kind = 'name'"
+                    ),
+                    {"scope": scope_hash, "hashes": list(name_keys)},
+                )
+            )
+            .mappings()
+            .all()
+        )
+        for row in rows:
+            existing = str(row["participant_label"])
+            staged = name_keys.get(str(row["participant_hash"]))
+            if staged is not None and staged != existing:
+                raise GuardIdentityResolutionError(
+                    "a staged name key would reassign an existing key to a "
+                    "different label — staging is strictly append-only"
+                )
+        new_keys = {
+            participant_hash: label
+            for participant_hash, label in name_keys.items()
+            if participant_hash not in {str(row["participant_hash"]) for row in rows}
+        }
+        if new_keys:
+            # Concurrency fence (the optimistic compare-and-swap of the
+            # unified namespace): a NEW key may adopt a label only when
+            # every row already bound to that label is part of this
+            # staged map. A row outside the map means a concurrent batch
+            # committed after this run loaded its state — two different
+            # people would share one P, so nothing is written and the
+            # caller reloads and re-runs.
+            from echo_v2.services.guard_identity_registry import (
+                GuardIdentityConcurrentAllocationError,
+            )
+
+            for label in sorted(set(new_keys.values())):
+                bound = (
+                    (
+                        await active.execute(
+                            text(
+                                "SELECT participant_hash FROM guard_participant_identities"
+                                " WHERE scope_hash = :scope AND participant_label = :label"
+                            ),
+                            {"scope": scope_hash, "label": label},
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if any(str(h) not in name_keys for h in bound):
+                    raise GuardIdentityConcurrentAllocationError(
+                        "a concurrent identity allocation committed new keys "
+                        "for this scope after the staged state was loaded — "
+                        "nothing was written; reload the state and re-run"
+                    )
+        for participant_hash, label in new_keys.items():
+            await active.execute(
+                insert(GuardParticipantIdentityRow).values(
+                    monitored_child_id=monitored_child_id,
+                    scope_hash=scope_hash,
+                    participant_hash=participant_hash,
+                    participant_label=label,
+                    key_kind="name",
+                )
+            )
+            _logger.info("participant identity name key committed label=%s", label)
+        return len(new_keys)

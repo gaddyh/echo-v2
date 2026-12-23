@@ -85,14 +85,10 @@ from echo_v2.persistence.waha_ingestion_failures import (
     WahaIngestionFailureRepository,
 )
 from echo_v2.ports.whatsapp import MessageDirection
-from echo_v2.services.guard_external_entity_registry import (
-    GuardExternalEntityConflictError,
-    GuardExternalEntityRepository,
-    GuardExternalEntityStaging,
-    GuardExternalEntityStaleStateError,
-)
 from echo_v2.services.guard_identity_registry import (
+    GuardIdentityConcurrentAllocationError,
     GuardIdentityExhaustionError,
+    GuardIdentityResolutionError,
     GuardIdentitySecretMismatchError,
     GuardIdentityVerificationMissingError,
     GuardParticipantIdentityRegistry,
@@ -173,9 +169,9 @@ _JID_TOKEN = re.compile(
     r"(?:s\.whatsapp\.net|c\.us|lid|g\.us|newsletter)"
 )
 #: A phone-number-shaped run: a leading ``+`` optional, then ≥9 total
-#: digits with separators (a shorter digit run is a number, a price, a
-#: time — preserved).
-_PHONE_TOKEN = re.compile(r"\+?[0-9][0-9\s\-.]{6,}[0-9]")
+#: digits with separators including parentheses and slashes (a shorter
+#: digit run is a number, a price, a time — preserved).
+_PHONE_TOKEN = re.compile(r"\+?[0-9][0-9\s\-.()/]{6,}[0-9]")
 #: One left-to-right alternation pass — the substitution never
 #: re-scans its own output, so an already-redacted token is never
 #: double-transformed.
@@ -269,6 +265,12 @@ def redact_text_identifiers(text_value: str, secret: bytes) -> str:
     return _IDENTIFIERS.sub(_token, text_value)
 
 
+#: The canonical chat server suffixes (WhatsApp namespaces — see the
+#: Phase 2A registry's supported server sets). All are valid opaque
+#: chat-id suffixes, including the dotless ``lid`` and ``newsletter``.
+_CHAT_SERVERS = frozenset({"s.whatsapp.net", "c.us", "lid", "g.us", "newsletter"})
+
+
 def pseudonymized_chat_id(scope: str, server: str) -> str:
     """The opaque stable-mode chat identifier: ``<scope hex>@<server>``.
 
@@ -278,13 +280,14 @@ def pseudonymized_chat_id(scope: str, server: str) -> str:
     opaque, stable per (child, chat) and structurally re-derivable into
     the registry scope at any later point (the derived-text boundary
     needs it after ingestion). The server suffix is preserved verbatim
-    (``g.us`` / ``newsletter`` / ``lid`` / ``s.whatsapp.net``) so every
-    downstream suffix-based branch (newsletter routing, group
-    detection, display precedence) keeps working unchanged.
+    (``s.whatsapp.net`` / ``lid`` / ``g.us`` / ``newsletter`` — including
+    the dotless namespaces) so every downstream suffix-based branch
+    (newsletter routing, group detection, display precedence) keeps
+    working unchanged.
     """
     if not scope or "@" in scope:
         raise ValueError("a scope fingerprint is required for the chat id")
-    if not server or "@" in server or "." not in server:
+    if server not in _CHAT_SERVERS:
         raise ValueError("a chat server suffix is required for the chat id")
     return f"{scope}@{server}"
 
@@ -402,7 +405,6 @@ class WahaStableIngestionService:
         messages: MessageRepository,
         users: ChildNameResolver,
         identity_registry: GuardParticipantIdentityRegistry,
-        entities: GuardExternalEntityRepository,
         pseudonymization: GuardPseudonymizationService,
         hmac_secret: bytes,
         excluded_chat_ids: frozenset[str] = frozenset(),
@@ -416,7 +418,6 @@ class WahaStableIngestionService:
         self._messages = messages
         self._users = users
         self._identity_registry = identity_registry
-        self._entities = entities
         self._pseudonymization = pseudonymization
         self._secret = hmac_secret
         # Canonicalize the excluded set once (the ingestion wiring passes
@@ -601,9 +602,11 @@ class WahaStableIngestionService:
         for message in candidates:
             record = records.get((message.session, message.message_id, message.sha256))
             if record is not None and (record.terminal or now < record.next_retry_at):
-                gated_held.append(
-                    WahaHeldMessage(message, record.failure_code, record.terminal)
-                )
+                # A gate outcome is NOT a processing attempt: the retry
+                # counter is never incremented without an actual model
+                # attempt (recorded=False — the record keeps its own
+                # attempt count and backoff schedule).
+                gated_held.append(WahaHeldMessage(message, record.failure_code, False))
             else:
                 work.append(message)
         if gated_held:
@@ -636,10 +639,11 @@ class WahaStableIngestionService:
                     max_attempts=self._settings.max_attempts,
                     backoff_base_seconds=self._settings.backoff_base_seconds,
                 )
-            except Exception:
-                _logger.exception(
-                    "waha stable ingestion failure record failed code=%s",
+            except Exception as exc:  # noqa: BLE001 - best-effort diagnostics
+                _logger.error(
+                    "waha stable ingestion failure record failed code=%s error_type=%s",
                     item.failure_code,
+                    type(exc).__name__,
                 )
 
     # -- group processing ---------------------------------------------------
@@ -716,18 +720,20 @@ class WahaStableIngestionService:
                     for p in items
                 ],
             )
-        except GuardExternalEntityConflictError:
+        except GuardIdentityResolutionError:
             stats.registry_conflicts += 1
             held = [
                 WahaHeldMessage(p.message, "registry_conflict", True) for p in items
             ]
             await self._record_failures(held, batch_id)
             return [], WahaBatchIngestResult(0, 0, 0), held
-        except Exception as exc:
-            # Sanitized: only the exception TYPE (SQLAlchemy and DB errors
-            # can embed statements and bind parameters).
-            _logger.exception(
-                "waha stable ingestion group failed error_type=%s", type(exc).__name__
+        except Exception as exc:  # noqa: BLE001 - one chat must not abort the batch
+            # Sanitized: only the exception TYPE is logged — never the
+            # message or traceback (SQLAlchemy and DB errors can embed
+            # statements and raw bind parameters).
+            _logger.error(
+                "waha stable ingestion group failed error_type=%s",
+                type(exc).__name__,
             )
             return (
                 [],
@@ -751,22 +757,26 @@ class WahaStableIngestionService:
     ) -> tuple[list[WahaInboxMessage], WahaBatchIngestResult, list[WahaHeldMessage]]:
         suppress = _SUPPRESS_EXCLUDED_CHAT if excluded else None
 
-        # -- P allocation (Phase 2A — its own transaction, BEFORE the
-        # model call; idempotent on retry) ------------------------------
-        identities: list[str] = []
+        # -- P allocation with name linkage (its own transaction, BEFORE
+        # the model call; idempotent on retry). An unmapped sender whose
+        # name-shaped push name matches a persisted name key reuses that
+        # P — a person previously only MENTIONED keeps their P when they
+        # start sending — exclusively: distinct WhatsApp senders are
+        # never merged because their names match.
+        senders: list[tuple[str | None, str | None]] = []
         seen: set[str] = set()
         for item in model_items + passthrough:
             identity = item.sender_identity
             if identity is not None and identity not in seen:
                 seen.add(identity)
-                identities.append(identity)
-        if identities and not excluded:
-            labels = await self._identity_registry.resolve_or_allocate_batch(
-                child_id, canonical_chat, identities
+                senders.append((identity, item.fields.push_name))
+        if senders and not excluded:
+            resolution = await self._identity_registry.resolve_or_allocate_senders(
+                child_id, canonical_chat, senders
             )
             for item in model_items + passthrough:
                 if item.sender_identity is not None:
-                    item.label = labels[item.sender_identity]
+                    item.label = resolution.labels[item.sender_identity]
 
         # -- the trusted roster: this batch's own authoritative GOWS
         # sender display names per P label (transient — a plaintext
@@ -834,7 +844,11 @@ class WahaStableIngestionService:
                 self._sanitized_row(p, chat_id, None, suppress) for p in passthrough
             ]
             result = await self._commit_rows(
-                batch_id, sanitized_rows, child_id=child_id, staging=None
+                batch_id,
+                sanitized_rows,
+                child_id=child_id,
+                canonical_chat=canonical_chat,
+                staging=None,
             )
             persisted.extend(sanitized_rows)
             return persisted, result, []
@@ -914,10 +928,11 @@ class WahaStableIngestionService:
     ):
         """Run one chunk through the Phase 2B service and commit atomically.
 
-        Bounded compare-and-swap retry: a stale E-registry commit (a
-        concurrent batch for the same chat landed first) reloads the
-        state and re-runs — the model call repeats, which is the
-        documented cost of the versioned CAS contract.
+        Bounded concurrency retry: when a concurrent batch for the same
+        chat commits new identity keys after this run loaded its state
+        (the unified registry's optimistic fence refuses the commit),
+        the state reloads and the run re-executes — the model call
+        repeats, which is the documented cost of the fence.
         """
         chat_type = (
             "newsletter"
@@ -927,26 +942,29 @@ class WahaStableIngestionService:
             else "private"
         )
         for _ in range(self._settings.stale_retries + 1):
-            state = await self._entities.load_state(
-                monitored_child_id=child_id, scope=scope
+            state = await self._identity_registry.load_unified_state(
+                child_id, canonical_chat
             )
             request = GuardPseudonymizationRequest(
                 monitored_child_name=child_name,
                 chat_type=chat_type,
-                scope=scope,
+                scope=state.scope,
                 new_messages=request_messages,
                 participant_roster=roster,
                 context_messages=context,
-                external_entity_state=state,
+                identity_state=state,
             )
             result = await self._pseudonymization.pseudonymize(request)
             stats.observe(result)
-            await self._record_ai_usage(child_id, scope, result)
+            await self._record_ai_usage(child_id, state.scope, result)
             if result.status != "ready" or result.messages is None:
                 if result.status == "review_required":
                     stats.review_required += 1
                 return _ChunkHeld(result.failure_code or result.status)
-            assert result.staged_entity_state is not None
+            assert result.staged_entities is not None
+            staging = self._identity_registry.staged_identity_state(
+                state, result.staged_entities
+            )
             texts = {message.message_id: message.text for message in result.messages}
             if any(p.message.message_id not in texts for p in chunk):
                 # The service maps results 1:1 onto the request messages;
@@ -961,9 +979,10 @@ class WahaStableIngestionService:
                     batch_id,
                     rows,
                     child_id=child_id,
-                    staging=result.staged_entity_state,
+                    canonical_chat=canonical_chat,
+                    staging=staging,
                 )
-            except GuardExternalEntityStaleStateError:
+            except GuardIdentityConcurrentAllocationError:
                 stats.stale_retries += 1
                 continue
             transformed = list(result.messages)
@@ -976,12 +995,13 @@ class WahaStableIngestionService:
         rows: Sequence[WahaInboxMessage],
         *,
         child_id: str,
-        staging: GuardExternalEntityStaging | None,
+        canonical_chat: str,
+        staging: Any | None,
     ) -> WahaBatchIngestResult:
-        """ONE caller-managed transaction: staged E state + inbox rows.
+        """ONE caller-managed transaction: staged identity keys + inbox rows.
 
-        The E-registry commit and the sanitized inbox inserts join the
-        same transaction — either both commit or neither does (a
+        The staged name-key commit and the sanitized inbox inserts join
+        the same transaction — either both commit or neither does (a
         rollback leaves nothing, and the idempotent P labels map to
         the same values on retry). The legacy path's
         ``synchronous_commit = on`` is preserved explicitly for the
@@ -993,10 +1013,8 @@ class WahaStableIngestionService:
         async with self._session_factory() as session, session.begin():
             await session.execute(text("SET LOCAL synchronous_commit = on"))
             if staging is not None:
-                await self._entities.commit_staged(
-                    monitored_child_id=child_id,
-                    staging=staging,
-                    session=session,
+                await self._identity_registry.commit_staged(
+                    child_id, canonical_chat, staging, session=session
                 )
             result = await self._inbox.ingest_batch(batch_id, rows, session=session)
             return cast(WahaBatchIngestResult, result)
@@ -1158,8 +1176,11 @@ class WahaStableIngestionService:
                     },
                 ),
             )
-        except Exception:
-            _logger.exception("pseudonymization ai usage record failed")
+        except Exception as exc:  # noqa: BLE001 - best-effort ledger
+            _logger.error(
+                "pseudonymization ai usage record failed error_type=%s",
+                type(exc).__name__,
+            )
 
 
 @dataclass
@@ -1191,7 +1212,7 @@ class DerivedTextPseudonymizer:
     def __init__(
         self,
         *,
-        entities: GuardExternalEntityRepository,
+        identity_registry: GuardParticipantIdentityRegistry,
         messages: MessageRepository,
         users: ChildNameResolver,
         pseudonymization: GuardPseudonymizationService,
@@ -1199,7 +1220,7 @@ class DerivedTextPseudonymizer:
         settings: WahaStableIngestionSettings | None = None,
         ai_usage: AiUsageRecorder | None = None,
     ) -> None:
-        self._entities = entities
+        self._registry = identity_registry
         self._messages = messages
         self._users = users
         self._pseudonymization = pseudonymization
@@ -1259,9 +1280,11 @@ class DerivedTextPseudonymizer:
             timestamp=message.timestamp,
         )
         for _ in range(self._settings.stale_retries + 1):
-            state = await self._entities.load_state(
-                monitored_child_id=child_id, scope=scope
-            )
+            # The unified state loads by the scope fingerprint embedded
+            # in the persisted pseudonymized chat id — the RAW chat
+            # identifier is never reconstructed (the registry derives
+            # the same scope from the opaque token).
+            state = await self._registry.load_unified_state_by_scope(child_id, scope)
             result = await self._pseudonymization.pseudonymize(
                 GuardPseudonymizationRequest(
                     monitored_child_name=child_name,
@@ -1270,7 +1293,7 @@ class DerivedTextPseudonymizer:
                     new_messages=(request_message,),
                     participant_roster={},
                     context_messages=context,
-                    external_entity_state=state,
+                    identity_state=state,
                 )
             )
             if self._ai_usage is not None and result.calls > 0:
@@ -1298,25 +1321,29 @@ class DerivedTextPseudonymizer:
                             },
                         ),
                     )
-                except Exception:
-                    _logger.exception("derived-text ai usage record failed")
+                except Exception as exc:  # noqa: BLE001 - best-effort ledger
+                    _logger.error(
+                        "derived-text ai usage record failed error_type=%s",
+                        type(exc).__name__,
+                    )
             if result.status != "ready" or result.messages is None:
                 raise GuardDerivedTextPseudonymizationError(
                     result.failure_code or result.status
                 )
-            assert result.staged_entity_state is not None
+            assert result.staged_entities is not None
             try:
-                # The staged E state commits in its own short transaction
-                # (not atomic with the enrichment write): the transform is
-                # idempotent — a crash between the two is retried and
-                # deterministically reproduces the same labels.
-                await self._entities.commit_staged(
-                    monitored_child_id=child_id,
-                    staging=result.staged_entity_state,
+                # The staged name keys commit in their own short
+                # transaction (not atomic with the enrichment write): the
+                # transform is idempotent — a crash between the two is
+                # retried and deterministically reproduces the same labels.
+                await self._registry.commit_staged_by_scope(
+                    child_id,
+                    scope,
+                    self._registry.staged_identity_state(state, result.staged_entities),
                 )
-            except GuardExternalEntityStaleStateError:
+            except GuardIdentityConcurrentAllocationError:
                 continue
-            except GuardExternalEntityConflictError:
+            except GuardIdentityResolutionError:
                 raise GuardDerivedTextPseudonymizationError(
                     "registry_conflict"
                 ) from None
