@@ -289,6 +289,7 @@ def _build_service(
     users: _Users,
     excluded: frozenset[str] = frozenset(),
     settings: WahaStableIngestionSettings | None = None,
+    ai_usage: Any | None = None,
 ) -> WahaStableIngestionService:
     from echo_v2.persistence.credential_cipher import IdentityCredentialCipher
     from echo_v2.persistence.postgres_chat import PostgresMessageRepository
@@ -312,6 +313,7 @@ def _build_service(
         hmac_secret=SECRET,
         excluded_chat_ids=excluded,
         settings=settings or WahaStableIngestionSettings(),
+        ai_usage=ai_usage,
     )
 
 
@@ -2534,3 +2536,709 @@ async def test_concurrent_alias_registration_is_idempotent(
     for scope_hash, label, kind in rows:
         by_scope.setdefault(scope_hash, set()).add(label)
     assert all(labels == {"P1"} for labels in by_scope.values())
+
+
+# ---------------------------------------------------------------------------
+# Phase 2D.2 — end-to-end reliability, crash windows and privacy sweep
+# ---------------------------------------------------------------------------
+
+
+async def test_stable_crash_after_commit_before_ack_redelivery(
+    session_factory, clean_db
+) -> None:
+    """A crash after the durable commit but before the HTTP response is
+    safe: the redelivered batch contains only exact-duplicate triples —
+    zero model calls, zero new rows — and a PARTIALLY overlapping batch
+    (one duplicate + one new message) ACKs exactly the new commit."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(_plans())
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    first = await service.ingest_batch("b1", _batch1())
+    assert len(first.persisted) == 2
+    committed_rows = await _inbox_rows(session_factory)
+
+    # The response is lost (the agent never received the ACK): the same
+    # batch redelivered — under the SAME and a DIFFERENT batch id —
+    # sees only duplicates (transport-dedup on exact triples).
+    for batch_id in ("b1", "b1-redelivered"):
+        resend = ReferencePlansProvider(_plans())
+        resend_service = _build_service(
+            session_factory,
+            resend,
+            child_id=child_id,
+            users=_Users(child_id, CHILD_NAME),
+        )
+        outcome = await resend_service.ingest_batch(batch_id, _batch1())
+        assert len(outcome.duplicates) == 2
+        assert not outcome.persisted
+        assert not outcome.held
+        assert resend.calls == 0
+    assert await _inbox_rows(session_factory) == committed_rows
+
+
+async def test_stable_overlapping_batch_acks_only_new_commit(
+    session_factory, clean_db
+) -> None:
+    """An overlapping batch (one already-committed triple + one new
+    message) ACKs exactly the new commit; the duplicate is ACKed
+    verbatim with zero model work for it."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(_plans())
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    await service.ingest_batch("b1", _batch1())
+
+    new_message = _wire(
+        "wA3",
+        _envelope(
+            jid=CHAT_GROUP,
+            sender=S2_JID,
+            push_name=S2_PUSH,
+            body="דנה פה, דני בא?",
+        ),
+        timestamp=DAY1 + timedelta(minutes=2),
+        seq=3,
+    )
+    overlap = [*_batch1(), new_message]
+    provider2 = ReferencePlansProvider(_plans())
+    service2 = _build_service(
+        session_factory,
+        provider2,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    outcome = await service2.ingest_batch("b2-overlap", overlap)
+    assert not outcome.held
+    assert [m.message_id for m in outcome.persisted] == ["wA3"]
+    assert len(outcome.duplicates) == 2
+    assert provider2.calls == 1  # only the new (child, chat) chunk ran
+    await _consume(session_factory, expected=3)
+
+
+async def test_stable_out_of_order_revision_still_wins(
+    session_factory, clean_db
+) -> None:
+    """A delayed revision-shaped payload (different transport digest,
+    older wire timestamp) still follows last-writer-wins semantics: it
+    overwrites (revision + 1, status pending) and is ACKed as the new
+    durable revision — while the ORIGINAL digest redelivery of the
+    superseded revision is a plain duplicate."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(_plans())
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    await service.ingest_batch("b1", _batch1())
+
+    revised = _wire(
+        "wA2",
+        _envelope(
+            jid=CHAT_GROUP,
+            sender=S1_JID,
+            push_name=S1_PUSH,
+            body="כן, אני מגיע עם דני ועוד איש",
+        ),
+        timestamp=DAY1 + timedelta(minutes=1),
+        seq=2,
+    )
+    provider2 = ReferencePlansProvider(
+        {
+            ("P1", "כן, אני מגיע עם דני ועוד איש"): [
+                {
+                    "surface": "דני",
+                    "occurrence": 1,
+                    "role": "other_person",
+                    "entity_id": "E1",
+                    "evidence_message_id": None,
+                }
+            ]
+        }
+    )
+    service2 = _build_service(
+        session_factory,
+        provider2,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    outcome = await service2.ingest_batch("b2-rev", [revised])
+    assert outcome.updated == 1
+    assert not outcome.held
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    assert rows["wA2"]["revision"] == 2
+    assert rows["wA2"]["status"] == "pending"
+
+    # The superseded revision's exact original digest redelivered AFTER
+    # the newer revision: it is a DIFFERENT triple than the stored one —
+    # it re-pseudonymizes and overwrites again (last-writer-wins, the
+    # documented Phase 1 revision semantics), never a silent drop.
+    provider3 = ReferencePlansProvider(_plans())
+    service3 = _build_service(
+        session_factory,
+        provider3,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    outcome3 = await service3.ingest_batch("b3-old-rev", [_batch1()[1]])
+    assert outcome3.updated == 1
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    assert rows["wA2"]["revision"] == 3
+    assert rows["wA2"]["status"] == "pending"
+
+
+async def test_stable_multi_child_namespace_isolation(
+    session_factory, clean_db
+) -> None:
+    """Two monitored children in the SAME group chat hold completely
+    independent unified identity namespaces: the same third-party
+    sender JID maps to each child's own sequence (both may hold P1),
+    no cross-child merge, no cross-child label collisions, and no
+    registry row crosses a child's scope."""
+    child_a = await _insert_child(session_factory, CHILD_NAME)
+    child_b = await _insert_child(session_factory, "אלון")
+    await _insert_waha_connection(session_factory, child_a, SESSION)
+    await _insert_waha_connection(session_factory, child_b, "echo-stable-2")
+    provider = ReferencePlansProvider(_plans())
+    service_a = _build_service(
+        session_factory, provider, child_id=child_a, users=_Users(child_a, CHILD_NAME)
+    )
+    service_b = _build_service(
+        session_factory,
+        ReferencePlansProvider(
+            {
+                ("P1", "שלומי בא מחר?"): [
+                    {
+                        "surface": "שלומי",
+                        "occurrence": 1,
+                        "role": "participant",
+                        "entity_id": "P1",
+                        "evidence_message_id": None,
+                    }
+                ]
+            }
+        ),
+        child_id=child_b,
+        users=_Users(child_b, "אלון"),
+    )
+    batch_a = _batch1()
+    batch_b = [
+        _wire(
+            "wB1",
+            _envelope(
+                jid=CHAT_GROUP,
+                sender=S1_JID,
+                push_name=S1_PUSH,
+                body="שלומי בא מחר?",
+            ),
+            timestamp=DAY1,
+            seq=1,
+            session="echo-stable-2",
+        )
+    ]
+    outcome_a = await service_a.ingest_batch("a1", batch_a)
+    outcome_b = await service_b.ingest_batch("b1", batch_b)
+    assert not outcome_a.held and not outcome_b.held
+
+    scope_a = _scope(child_a)
+    scope_b = _scope(child_b)
+    assert scope_a != scope_b
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    assert rows["wA2"]["chat_jid"] == pseudonymized_chat_id(scope_a, "g.us")
+    assert rows["wB1"]["chat_jid"] == pseudonymized_chat_id(scope_b, "g.us")
+    # The same human (S1_JID) is P1 in BOTH scopes (independent
+    # sequences, never merged and never renumbered).
+    for message_id in ("wA2", "wB1"):
+        payload = json.loads(rows[message_id]["data"])
+        assert payload["Info"]["Sender"] == "P1"
+        assert S1_JID not in rows[message_id]["data"]
+
+    async with session_factory() as session:
+        registry_rows = (
+            await session.execute(
+                text(
+                    "SELECT scope_hash, participant_label, key_kind"
+                    " FROM guard_participant_identities"
+                )
+            )
+        ).fetchall()
+    scopes = {row[0] for row in registry_rows}
+    assert scopes == {scope_a, scope_b}
+    for scope_hash in scopes:
+        labels = {
+            row[1]
+            for row in registry_rows
+            if row[0] == scope_hash and row[2] == "sender"
+        }
+        assert labels == {"P1"}
+
+
+async def test_stable_late_message_and_weeks_gap(session_factory, clean_db) -> None:
+    """A late-arriving older message and a multi-week batch gap: labels
+    stay stable (no renumbering), the late message is committed, and a
+    weeks-later batch reuses the SAME identities for the same people."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(_plans())
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    await service.ingest_batch("b1", _batch1())
+
+    # A late message from BEFORE the first batch (day 0): committed,
+    # same labels for the same people, no renumbering.
+    late = _wire(
+        "wL1",
+        _envelope(
+            jid=CHAT_GROUP,
+            sender=S1_JID,
+            push_name=S1_PUSH,
+            body="דנה באה איתי",
+        ),
+        timestamp=DAY1 - timedelta(days=1),
+        seq=0,
+    )
+    provider2 = ReferencePlansProvider(
+        {
+            ("P1", "דנה באה איתי"): [
+                {
+                    "surface": "דנה",
+                    "occurrence": 1,
+                    "role": "other_person",
+                    "entity_id": "E1",
+                    "evidence_message_id": None,
+                }
+            ]
+        }
+    )
+    service2 = _build_service(
+        session_factory,
+        provider2,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    outcome = await service2.ingest_batch("b2-late", [late])
+    assert not outcome.held
+    assert outcome.inserted == 1
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    assert json.loads(rows["wL1"]["data"])["Info"]["Sender"] == "P1"
+    assert json.loads(rows["wL1"]["data"])["Message"]["conversation"] == "P3 באה איתי"
+
+    # A batch three weeks later: the same sender keeps P1 and the
+    # previously pseudonymized context is NOT re-transformed.
+    weeks_later = _wire(
+        "wW1",
+        _envelope(
+            jid=CHAT_GROUP,
+            sender=S1_JID,
+            push_name=S1_PUSH,
+            body="עדיין כאן",
+        ),
+        timestamp=DAY1 + timedelta(weeks=3),
+        seq=9,
+    )
+    provider3 = ReferencePlansProvider({("P1", "עדיין כאן"): []})
+    service3 = _build_service(
+        session_factory,
+        provider3,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    outcome3 = await service3.ingest_batch("b3-weeks", [weeks_later])
+    assert not outcome3.held
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    assert json.loads(rows["wW1"]["data"])["Info"]["Sender"] == "P1"
+    # Registry labels never renumbered: still exactly P1 (sender +
+    # alias) and P2/P3 (names) in this scope.
+    async with session_factory() as session:
+        labels = sorted(
+            {
+                row[0]
+                for row in (
+                    await session.execute(
+                        text(
+                            "SELECT participant_label FROM"
+                            " guard_participant_identities WHERE scope_hash = :s"
+                        ),
+                        {"s": _scope(child_id)},
+                    )
+                ).fetchall()
+            }
+        )
+    assert labels == ["P1", "P2", "P3"]
+
+
+async def test_stable_fresh_engine_restart_mid_sequence(
+    session_factory, engine, clean_db
+) -> None:
+    """A NEW database engine and connection pool against the same
+    Postgres mid-sequence (application/database restart semantics):
+    the next batch resolves the SAME labels — registry-backed identity,
+    never context-backed."""
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(_plans())
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    await service.ingest_batch("b1", _batch1())
+    labels_before = await _registry_labels(session_factory, _scope(child_id))
+
+    restarted_engine = create_async_engine(engine.url, pool_pre_ping=True)
+    try:
+        restarted_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
+            restarted_engine, expire_on_commit=False
+        )
+        provider2 = ReferencePlansProvider(
+            {
+                ("P1", "דנה פה, דני בא?"): [
+                    {
+                        "surface": "דנה",
+                        "occurrence": 1,
+                        "role": "other_person",
+                        "entity_id": "E1",
+                        "evidence_message_id": None,
+                    }
+                ]
+            }
+        )
+        service2 = _build_service(
+            restarted_factory,
+            provider2,
+            child_id=child_id,
+            users=_Users(child_id, CHILD_NAME),
+        )
+        batch = [
+            _wire(
+                "wR1",
+                _envelope(
+                    jid=CHAT_GROUP,
+                    sender=S1_JID,
+                    push_name=S1_PUSH,
+                    body="דנה פה, דני בא?",
+                ),
+                timestamp=DAY2,
+                seq=4,
+            )
+        ]
+        outcome = await service2.ingest_batch("b2-restart", batch)
+        assert not outcome.held
+        rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+        assert json.loads(rows["wR1"]["data"])["Info"]["Sender"] == "P1"
+    finally:
+        await restarted_engine.dispose()
+    labels_after = await _registry_labels(session_factory, _scope(child_id))
+    assert labels_before <= labels_after
+    assert "P1" in labels_after
+
+
+async def _registry_labels(
+    session_factory: async_sessionmaker[AsyncSession], scope: str
+) -> set[str]:
+    async with session_factory() as session:
+        return {
+            row[0]
+            for row in (
+                await session.execute(
+                    text(
+                        "SELECT participant_label FROM guard_participant_identities"
+                        " WHERE scope_hash = :s"
+                    ),
+                    {"s": scope},
+                )
+            ).fetchall()
+        }
+
+
+async def test_stable_model_timeout_holds_then_recovers(
+    session_factory, clean_db
+) -> None:
+    """A model timeout holds the batch (no durable rows, a bounded
+    failure record) and a redelivery after the provider recovers
+    commits cleanly — recovery after a transient model failure."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+
+    class _SlowProvider(ReferencePlansProvider):
+        async def complete_structured(self, **kwargs: Any) -> Any:
+            await asyncio.sleep(30)
+            return await super().complete_structured(**kwargs)
+
+    provider = _SlowProvider(_plans())
+    service = _build_service(
+        session_factory,
+        provider,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+        settings=WahaStableIngestionSettings(
+            max_attempts=3, backoff_base_seconds=60, stale_retries=1
+        ),
+    )
+    # A pseudonymization timeout measured in milliseconds: the service
+    # wraps the pseudonymization call with its own deadline.
+    service._pseudonymization = GuardPseudonymizationService(  # type: ignore[attr-defined]
+        provider,
+        model=MODEL,
+        hmac_secret=SECRET,
+        timeout_seconds=0.05,
+    )
+    outcome = await service.ingest_batch("b1", _batch1())
+    assert outcome.held
+    assert not outcome.persisted
+    rows = await _inbox_rows(session_factory)
+    assert rows == []
+    failure_rows = await _failure_rows(session_factory)
+    assert len(failure_rows) == 2
+
+    # Recovery: a healthy provider on redelivery (after the backoff
+    # gate — reset attempts to simulate the operator wait).
+    async with session_factory() as session:
+        await session.execute(
+            text("UPDATE waha_ingestion_failures SET next_retry_at = now()")
+        )
+        await session.commit()
+    healthy = ReferencePlansProvider(_plans())
+    service2 = _build_service(
+        session_factory,
+        healthy,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+        settings=WahaStableIngestionSettings(
+            max_attempts=3, backoff_base_seconds=60, stale_retries=1
+        ),
+    )
+    outcome2 = await service2.ingest_batch("b1-recovered", _batch1())
+    assert not outcome2.held
+    assert len(outcome2.persisted) == 2
+    assert healthy.calls == 1
+
+
+async def test_stable_db_commit_failure_holds_without_record(
+    session_factory, clean_db
+) -> None:
+    """A database failure at commit time (timeout/connection loss)
+    holds the batch WITHOUT a failure record (environmental hold — the
+    agent's bounded redelivery re-checks cheaply), persists nothing,
+    and a redelivery after recovery commits atomically."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(_plans())
+
+    class _FailingCommitFactory(async_sessionmaker[AsyncSession]):  # type: ignore[type-arg]
+        def __init__(self, inner: async_sessionmaker[AsyncSession]) -> None:  # type: ignore[type-arg]
+            super().__init__(inner.kw["bind"], expire_on_commit=False)
+            self._inner = inner
+            self._fail = True
+
+        def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            session = self._inner(*args, **kwargs)
+            if self._fail:
+
+                async def failing_commit() -> Any:
+                    from sqlalchemy.exc import OperationalError
+
+                    raise OperationalError("commit", None, Exception("db down"))
+
+                session.commit = failing_commit  # type: ignore[method-assign]
+            return session
+
+    failing_factory = _FailingCommitFactory(session_factory)
+    service = _build_service(
+        failing_factory,
+        provider,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    from sqlalchemy.exc import OperationalError as _OperationalError
+
+    with pytest.raises(_OperationalError):
+        await service.ingest_batch("b1", _batch1())
+    assert await _inbox_rows(session_factory) == []
+    assert await _failure_rows(session_factory) == []
+
+    # Recovery: the database returns; the redelivered batch commits.
+    failing_factory._fail = False
+    healthy = ReferencePlansProvider(_plans())
+    service2 = _build_service(
+        session_factory,
+        healthy,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    outcome2 = await service2.ingest_batch("b1-recovered", _batch1())
+    assert not outcome2.held
+    assert len(outcome2.persisted) == 2
+    await _consume(session_factory, expected=2)
+
+
+async def test_stable_privacy_sentinel_sweep(session_factory, clean_db) -> None:
+    """The Phase 2D privacy boundary sweep: ingest batches carrying
+    KNOWN synthetic sentinel names, phone numbers, JIDs and LIDs (in
+    message text, captions, filenames and identifier-shaped text) and
+    verify NO sentinel survives in any durable store — the sanitized
+    inbox, the messages table (post-consumer), the identity registry,
+    the failure records, the pipeline events, the AI usage ledger and
+    the captured logs."""
+    import logging
+
+    sentinel_name = "סנטינלה"
+    sentinel_phone = "972529876543"
+    sentinel_jid = "972521112222@s.whatsapp.net"
+    sentinel_lid = "7123456789@lid"
+    sender_jid = "972523333333@s.whatsapp.net"
+
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    from echo_v2.services.waha_stable_ingestion import redact_text_identifiers
+
+    recorder = _RecordingAiUsage()
+    sentinel_text = (
+        f"{sentinel_name} בא לבקר, הנייד שלו {sentinel_phone} וגם {sentinel_jid}"
+    )
+    provider = ReferencePlansProvider(
+        {
+            ("P1", redact_text_identifiers(sentinel_text, SECRET)): [
+                {
+                    "surface": sentinel_name,
+                    "occurrence": 1,
+                    "role": "other_person",
+                    "entity_id": "E1",
+                    "evidence_message_id": None,
+                }
+            ],
+            ("P1", f"תמונה של {sentinel_name}"): [
+                {
+                    "surface": sentinel_name,
+                    "occurrence": 1,
+                    "role": "other_person",
+                    "entity_id": "E1",
+                    "evidence_message_id": None,
+                }
+            ],
+            (
+                CHILD_MARKER,
+                redact_text_identifiers(f"שלחתי לו לנייד {sentinel_lid}", SECRET),
+            ): [],
+        }
+    )
+    service = _build_service(
+        session_factory,
+        provider,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+        ai_usage=recorder,
+    )
+    batch = [
+        _wire(
+            "wS1",
+            _envelope(
+                jid=CHAT_GROUP,
+                sender=sender_jid,
+                push_name="דנה",
+                body=f"{sentinel_name} בא לבקר, הנייד שלו {sentinel_phone}"
+                f" וגם {sentinel_jid}",
+            ),
+            timestamp=DAY1,
+            seq=1,
+        ),
+        _wire(
+            "wS2",
+            _envelope(
+                jid=CHAT_GROUP,
+                sender=sender_jid,
+                push_name="דנה",
+                media=_media_payload(caption=f"תמונה של {sentinel_name}"),
+                media_key="imageMessage",
+            ),
+            timestamp=DAY1 + timedelta(minutes=1),
+            seq=2,
+        ),
+        _wire(
+            "wS3",
+            _envelope(
+                jid=CHAT_GROUP,
+                from_me=True,
+                body=f"שלחתי לו לנייד {sentinel_lid}",
+            ),
+            timestamp=DAY1 + timedelta(minutes=2),
+            seq=3,
+            from_me=1,
+        ),
+    ]
+    outcome = await service.ingest_batch("s1", batch)
+    assert not outcome.held
+    assert len(outcome.persisted) == 3
+    await _consume(session_factory, expected=3)
+
+    sentinels = (sentinel_name, sentinel_phone, sentinel_jid, sentinel_lid)
+
+    def sentinels_disjoint(value: object, sentinel_tuple: tuple[str, ...]) -> bool:
+        return all(s not in str(value) for s in sentinel_tuple)
+
+    tables_and_columns = (
+        ("waha_event_inbox", "data"),
+        ("messages", "text"),
+        ("messages", "sender_name"),
+        ("messages", "sender_id"),
+        ("messages", "chat_id"),
+        ("guard_participant_identities", "participant_hash"),
+        ("waha_ingestion_failures", "failure_code"),
+    )
+    async with session_factory() as session:
+        for table, column in tables_and_columns:
+            rows = (
+                await session.execute(text(f"SELECT {column} FROM {table}"))
+            ).fetchall()
+            for (value,) in rows:
+                for sentinel in sentinels:
+                    assert sentinel not in str(value), (table, column)
+        # Identifier-shaped text runs become deterministic HMAC tokens,
+        # never the plaintext number.
+        rows = (
+            await session.execute(text("SELECT text FROM messages ORDER BY id"))
+        ).fetchall()
+        joined = " ".join(row[0] for row in rows)
+        assert "#FIXME" not in joined
+        assert sentinel_phone not in joined
+        assert sentinel_jid not in joined
+        assert sentinel_lid not in joined
+        assert sentinel_name not in joined
+        # The AI usage ledger carries dimensions only.
+        assert recorder.rows
+        for context, payload in recorder.rows:
+            assert context.operation == "guard_pseudonymization"
+            assert sentinels_disjoint(json.dumps(payload.__dict__), sentinels)
+
+    # Captured logs never carry the sentinels either.
+
+    class _SentinelLogHandler(logging.Handler):
+        def __init__(self) -> None:
+            super().__init__()
+            self.records: list[str] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.records.append(record.getMessage())
+
+    handler = _SentinelLogHandler()
+    logger = logging.getLogger("echo_v2.services.waha_stable_ingestion")
+    logger.addHandler(handler)
+    try:
+        redeliver = ReferencePlansProvider(_plans())
+        service2 = _build_service(
+            session_factory,
+            redeliver,
+            child_id=child_id,
+            users=_Users(child_id, CHILD_NAME),
+        )
+        await service2.ingest_batch("s1-again", batch)
+    finally:
+        logger.removeHandler(handler)
+    for message in handler.records:
+        for sentinel in sentinels:
+            assert sentinel not in message

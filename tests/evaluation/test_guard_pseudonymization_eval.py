@@ -13,6 +13,7 @@ import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -126,6 +127,169 @@ async def test_score_detects_a_wrong_transformation() -> None:
     # (review_required), which must NOT score as a pass.
     assert result.status == "review_required"
     assert score(case, result) is False
+
+
+async def test_unified_namespace_allocates_next_p_for_external_people() -> None:
+    """Phase 2D unified namespace: a mentioned external person draws
+    the NEXT P label from the one shared sequence (seeded above every
+    roster/sender label) — never an E label, never a colliding one."""
+    data = load_dataset(DEFAULT_DATASET)
+    case = next(c for c in data["cases"] if c["case_id"] == "no-roster-external")
+    provider = ScriptedProvider(
+        [
+            IdentityPlan(
+                mentions=[
+                    IdentityMention(
+                        message_id="M1",
+                        surface="שלומי",
+                        occurrence=1,
+                        role="other_person",
+                        entity_id="E1",
+                        evidence_message_id=None,
+                    ),
+                    IdentityMention(
+                        message_id="M2",
+                        surface="שלומי",
+                        occurrence=1,
+                        role="other_person",
+                        entity_id="E1",
+                        evidence_message_id=None,
+                    ),
+                ]
+            )
+        ]
+    )
+    result = await _service(provider).pseudonymize(_request_for(case))
+    assert result.status == "ready", result.failure_code
+    assert result.messages is not None
+    assert [message.text for message in result.messages] == case["texts"]
+    assert score(case, result) is True
+
+
+async def test_unified_namespace_same_name_roster_collision_becomes_alternatives() -> (
+    None
+):
+    """Phase 2D unified namespace: a mention whose name two roster
+    participants share becomes the explicit alternative-identity token
+    (P1/P2) — preserved uncertainty, never a guessed participant and
+    never a new identity for the ambiguity."""
+    data = load_dataset(DEFAULT_DATASET)
+    case = next(c for c in data["cases"] if c["case_id"] == "same-name-ambiguous")
+    provider = ScriptedProvider(
+        [
+            IdentityPlan(
+                mentions=[
+                    IdentityMention(
+                        message_id="M1",
+                        surface="שלומי",
+                        occurrence=1,
+                        role="ambiguous",
+                        entity_id=None,
+                        evidence_message_id=None,
+                    )
+                ]
+            )
+        ]
+    )
+    result = await _service(provider).pseudonymize(_request_for(case))
+    assert result.status == "ready", result.failure_code
+    assert result.messages is not None
+    assert [message.text for message in result.messages] == case["texts"]
+    assert result.counts.get("alternatives") == 1
+    assert score(case, result) is True
+
+
+async def test_unified_namespace_distinct_external_scoring() -> None:
+    """The structural distinct-external contract under the unified
+    namespace: two distinct external people get distinct NEW P labels
+    and a later reference reuses the first one's label."""
+    data = load_dataset(DEFAULT_DATASET)
+    case = next(c for c in data["cases"] if c["case_id"] == "distinct-external")
+    provider = ScriptedProvider(
+        [
+            IdentityPlan(
+                mentions=[
+                    IdentityMention(
+                        message_id="M1",
+                        surface="אלון",
+                        occurrence=1,
+                        role="other_person",
+                        entity_id="E1",
+                        evidence_message_id=None,
+                    ),
+                    IdentityMention(
+                        message_id="M1",
+                        surface="רונית",
+                        occurrence=1,
+                        role="other_person",
+                        entity_id="E2",
+                        evidence_message_id=None,
+                    ),
+                    IdentityMention(
+                        message_id="M2",
+                        surface="אלון",
+                        occurrence=1,
+                        role="other_person",
+                        entity_id="E1",
+                        evidence_message_id=None,
+                    ),
+                ]
+            )
+        ]
+    )
+    result = await _service(provider).pseudonymize(_request_for(case))
+    assert result.status == "ready", result.failure_code
+    assert result.messages is not None
+    assert score(case, result) is True
+    texts = [message.text for message in result.messages]
+    assert texts[0].index("P3") < texts[0].index("P4") or "P4" not in texts[0]
+    assert "P3" in texts[1] and "P4" not in texts[1]
+
+
+async def test_child_collision_pattern_accepts_both_representations() -> None:
+    """The same-name child/roster collision may be represented either
+    as the preserved surface (a corroborated child reference) or as
+    the explicit alternative-identity token — never a single guessed
+    identity. Both correct representations score as a pass; a bare
+    participant label does not."""
+    data = load_dataset(DEFAULT_DATASET)
+    case = next(
+        c for c in data["cases"] if c["case_id"] == "child-exact-name-collision"
+    )
+    assert case.get("text_patterns") is not None
+    # The corroborated-child representation (first mention preserved).
+    preserved = SimpleNamespace(
+        status="ready",
+        messages=[
+            SimpleNamespace(text="מיקה, את באה?"),
+            SimpleNamespace(text="כן אני באה"),
+            SimpleNamespace(text="monitored_child/P1 השנייה לא תבוא"),
+        ],
+        counts={"alternatives": 1},
+    )
+    assert score(case, preserved) is True
+    # A single guessed identity (bare P1) must NOT pass.
+    guessed = SimpleNamespace(
+        status="ready",
+        messages=[
+            SimpleNamespace(text="P1, את באה?"),
+            SimpleNamespace(text="כן אני באה"),
+            SimpleNamespace(text="monitored_child/P1 השנייה לא תבוא"),
+        ],
+        counts={"alternatives": 1},
+    )
+    assert score(case, guessed) is False
+    # The token form on the first message passes too.
+    tokenized = SimpleNamespace(
+        status="ready",
+        messages=[
+            SimpleNamespace(text="monitored_child/P1, את באה?"),
+            SimpleNamespace(text="כן אני באה"),
+            SimpleNamespace(text="monitored_child/P1 השנייה לא תבוא"),
+        ],
+        counts={"alternatives": 2},
+    )
+    assert score(case, tokenized) is True
 
 
 def test_cli_dry_run_makes_no_provider_calls(capsys: Any, monkeypatch: Any) -> None:

@@ -129,32 +129,108 @@ Canonical dataset validation runs offline in the normal suite
 (`tests/evaluation/guard/test_canonical_gold_contract.py` and the
 other contract tests — no markers, no API calls).
 
-## Identity pseudonymization evaluation (Phase 2B; COST only with --live)
+## Identity pseudonymization evaluation (Phase 2B/2D; COST only with --live)
 
 The standalone pseudonymization service (pinned
-`guardmyteen_ai` identity-pseudonymization-v3 runtime; see
-`docs/architecture/guard.md` → "Identity pseudonymization service").
-Default invocation is a LOCAL READ-ONLY dataset validation — no model
-calls. `--live` runs the approved synthetic identity fixtures (or an
-operator-supplied identity-gold dataset via `--dataset`, e.g. the
-privacy-scrubbed guardmyteen production identity gold) through the
-Echo service on the real model. Safety class: EXTERNAL API COSTS with
-`--live` (23 cases × `--repeat` model-backed pseudonymization runs);
-`--baseline <previous --output file>` prints a category-level pass-rate
-comparison against a recorded run. Live runs force
-`LANGSMITH_TRACING=false` (raw names never reach a tracing service),
-require `OPENAI_API_KEY` + `GUARD_PSEUDONYMIZATION_MODEL` (or
-`--model`), and write results only under the git-ignored
-`tests/evaluation/results/` (or `--output`). Offline regression
-coverage of the service runs in the normal suite with mocked
-providers (no markers, no API calls), including the synthetic WAHA
-identity batch replay.
+`guardmyteen_ai` identity-pseudonymization-v4 runtime — the unified P
+identity namespace; see `docs/architecture/guard.md` → "Identity
+pseudonymization service"). Default invocation is a LOCAL READ-ONLY
+dataset validation — no model calls. `--live` runs the approved
+synthetic identity fixtures (or an operator-supplied identity-gold
+dataset via `--dataset`, e.g. the privacy-scrubbed guardmyteen
+production identity gold or the Hebrew contrast pairs) through the
+Echo service on the real model. Phase 2D adaptations: expected results
+are pinned to the unified P namespace (external people draw the next
+P label; same-name collisions become `P1/P2` /
+`monitored_child/P1` alternative-identity tokens; `text_patterns`
+cases accept exactly the correct representations); fresh scopes seed
+`next_label` above every roster/sender label (the Phase 2A contract).
+Safety class: EXTERNAL API COSTS with `--live` (23 cases × `--repeat`
+model-backed pseudonymization runs); `--baseline <previous --output
+file>` prints a category-level pass-rate comparison against a recorded
+run. Live runs force `LANGSMITH_TRACING=false` (raw names never reach
+a tracing service), require `OPENAI_API_KEY` +
+`GUARD_PSEUDONYMIZATION_MODEL` (or `--model`), and write results only
+under the git-ignored `tests/evaluation/results/` (or `--output`).
+Offline regression coverage of the service runs in the normal suite
+with mocked providers (no markers, no API calls), including the
+synthetic WAHA identity batch replay.
 
 ```bash
 .venv/bin/python scripts/evaluate_guard_pseudonymization.py                       # validate dataset only
 .venv/bin/python scripts/evaluate_guard_pseudonymization.py --live --repeat 3    # synthetic fixtures, real model
 .venv/bin/python scripts/evaluate_guard_pseudonymization.py --live \
   --dataset /path/to/production_identity_gold_v3.json --output /tmp/idgold.json
+.venv/bin/python scripts/evaluate_guard_pseudonymization.py --live \
+  --dataset /path/to/identity_contrast_pairs_v1.json --repeat 3
+```
+
+## Live WAHA identity-batch replay (Phase 2D; COST + local DB mutation)
+
+Replays the production-derived scrubbed
+`waha-identity-replay-v1` fixture (guardmyteen
+`datasets/private/`, local-only — never uploaded) through the REAL
+Phase 2C ingestion stack: a throwaway migrated testcontainer Postgres,
+the real Phase 2A/2B registries and services, the real batch
+orchestrator and the real pseudonymization model. Validates the
+fixture's per-message sender labels and transformed texts, identity
+stability across batches/days/restarts, and the unified-namespace
+`E1→P5` adaptation (pinned, documented in the script). Safety class:
+EXTERNAL API COSTS with `--live` + LOCAL DATABASE MUTATION (the
+throwaway container, or `--database-url` for a specific LOCAL scratch
+database — never production; `DATABASE_URL` is neutralized around
+migrations).
+
+```bash
+.venv/bin/python scripts/replay_waha_identity_batches_live.py \
+  --fixture /path/to/waha_identity_replay_v1.json            # validate fixture only
+.venv/bin/python scripts/replay_waha_identity_batches_live.py \
+  --fixture /path/to/waha_identity_replay_v1.json --live     # full replay, real model
+```
+
+## Cognitive-pseudonymization paired evaluation (Phase 2D.3; COST only with --live)
+
+Paired Cognitive Analyzer regression: the canonical cognitive gold
+(the guardmyteen `experiments/cases` root — operator-supplied path,
+never copied into Echo; the expansion is validated against a recorded
+gold-run manifest) evaluated as arm A (exact original conversations,
+legacy identity prompt) and arm B (the same conversations after actual
+pseudonymization through the real service, stable-mode
+`alternative_identities=True` prompt), `--repetitions` each, plus the
+focused identity-reference fixture
+(`tests/evaluation/pseudonymization/cognitive_identity_focus_v1.json`
+— proposed labels pending owner approval). Default invocation
+validates the gold expansion and fixture with zero model calls. Safety
+class: EXTERNAL API COSTS with `--live`.
+
+```bash
+.venv/bin/python scripts/evaluate_cognitive_pseudonymization.py \
+  --gold-root /path/to/guardmyteen_ai/experiments/cases \
+  --manifest /path/to/cognitive_gold_manifest.json            # validate only
+.venv/bin/python scripts/evaluate_cognitive_pseudonymization.py ... --live \
+  --repetitions 3 --model gpt-6-luna                          # full paired run
+.venv/bin/python scripts/evaluate_cognitive_pseudonymization.py --mode focus --live
+```
+
+## Stable-ingestion load and failure-injection tests (Phase 2D.4; COST only with --live pilot)
+
+Measures the pseudonymization pipeline's actual latency/throughput/
+cost on the real ingestion path and its behavior under model/DB
+stress. Scenarios: `pilot` (optionally `--live` with the real model),
+`scale` (50/500/7000 children, calibrated synthetic provider — the
+7000 profile samples 700 and extrapolates, labeled), `slow-model`,
+`rate-limit`, `outage` (with recovery/backlog-drain),
+`db-slow`, `same-chat-concurrency`. Everything runs against a
+throwaway testcontainer Postgres (or `--database-url` LOCAL scratch
+database — never production). Results carry measured-vs-simulated
+mode, percentiles, model calls, peak concurrency, registry growth and
+list-price cost estimates.
+
+```bash
+.venv/bin/python scripts/load_test_waha_stable_ingestion.py --scenario pilot
+.venv/bin/python scripts/load_test_waha_stable_ingestion.py --scenario pilot --live
+.venv/bin/python scripts/load_test_waha_stable_ingestion.py --scenario scale --children 50
+.venv/bin/python scripts/load_test_waha_stable_ingestion.py --scenario outage
 ```
 
 ## Waiting-for-me (WFM) evaluation suites (real LLM calls — COST)

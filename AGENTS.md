@@ -105,8 +105,15 @@ Migrations: `src/echo_v2/persistence/alembic/versions/` (head
   media-derived-text pseudonymization boundary and fail-closed startup
   validation under `GUARD_IDENTITY_MODE=stable_pseudonymized`; the
   legacy default keeps byte-identical ingestion with zero AI calls) is
-  implemented and default-off, pending the Phase 2D verification and
-  the Phase 2E production cutover approval.
+  implemented and default-off. Phase 2D (the comprehensive
+  verification: identity-quality suites on the unified P namespace,
+  the live production-shaped WAHA replay, the paired Cognitive
+  Analyzer regression, load/failure-injection runs and the
+  consolidated report —
+  `tests/evaluation/pseudonymization/PHASE_2D_REPORT_2026-12-23.md`)
+  is implemented: CONDITIONAL GO, pending the owner's explicit
+  sign-off before the Phase 2E production cutover (not implemented,
+  not approved; nothing activates stable mode automatically).
 - Full procedures: `docs/engineering-procedures.md`
   (investigation, planning, implementation, evaluation, datasets,
   production investigation, database safety, documentation

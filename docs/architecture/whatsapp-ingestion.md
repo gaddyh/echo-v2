@@ -598,3 +598,54 @@ P-identity architecture unchanged:
    no pseudonymization service, performs zero identity-registry
    allocations, and changes no analyzer input construction,
    notification or analysis behavior.
+
+## Pseudonymization Phase 2D — verification (Dec 2026, implemented)
+
+The comprehensive verification of the stable-mode pipeline required
+before any Phase 2E production cutover. **Findings, measurements and
+the conditional-GO recommendation live in the dated report
+`tests/evaluation/pseudonymization/PHASE_2D_REPORT_2026-12-23.md`**
+(machine-readable results under the git-ignored
+`tests/evaluation/results/phase2d_*.json`). Components:
+
+- **Identity quality** (2D.1): the identity evaluation datasets
+  (synthetic fixtures, production-derived gold, Hebrew contrast pairs)
+  are pinned to the unified P namespace — external people draw the
+  NEXT P label of a scope's shared sequence; same-name collisions
+  become explicit alternative-identity tokens (`P1/P2`,
+  `monitored_child/P1`); the evaluation harness seeds `next_label`
+  above every roster/sender label (the Phase 2A contract). Live
+  command: `scripts/evaluate_guard_pseudonymization.py` (see
+  `docs/cli-reference.md`).
+- **Live production-shaped replay** (2D.2):
+  `scripts/replay_waha_identity_batches_live.py` — the scrubbed
+  `waha-identity-replay-v1` fixture through the REAL stack (throwaway
+  migrated testcontainer Postgres, real registries/services/orchestrator,
+  real model). The fixture's pre-unification `E1` expectation maps to
+  the unified `P5` label via the script's pinned, documented
+  adaptation table.
+- **Cognitive regression** (2D.3):
+  `scripts/evaluate_cognitive_pseudonymization.py` — paired
+  original-vs-pseudonymized evaluation on the canonical cognitive gold
+  (expansion validated against the recorded gold-run snapshot hashes)
+  plus the focused identity-reference fixture
+  (`cognitive_identity_focus_v1.json`, proposed labels pending owner
+  approval).
+- **Load / failure injection** (2D.4):
+  `scripts/load_test_waha_stable_ingestion.py` — measured pilot runs
+  (`--live`) and calibrated synthetic-provider scenarios (scale,
+  slow-model, rate-limit, outage+recovery, db-slow,
+  same-chat-concurrency) with measured-vs-simulated labeling.
+- **Deterministic integration coverage**: the Phase 2C suite plus the
+  Phase 2D tests (crash-after-commit-before-ACK redelivery,
+  overlapping-batch ACK exactness, out-of-order revisions, multi-child
+  namespace isolation, late messages/multi-week gaps, fresh-engine
+  restart, model timeout, DB commit failure, privacy sentinel sweep
+  across all durable stores).
+- **Pinned runtime**: guardmyteen_ai `a7e7c48` — the Phase 2D blocker
+  fix (the strict structured-output schema emission; every live call
+  failed before it) plus the unified-namespace commits. Never activate
+  Phase 2E without a live end-to-end model call in verification.
+
+Production remains in `legacy` mode; Phase 2E requires the owner's
+explicit approval of the Phase 2D report's findings and configuration.

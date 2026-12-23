@@ -1,0 +1,145 @@
+{
+ "version": "echo-cognitive-identity-focus-v1",
+ "source": {
+  "origin": "synthetic-focus",
+  "provenance": "Phase 2D.3 focused identity-reference cases: already-pseudonymized (stable-mode shaped) conversations exercising the analyzer's interpretation of P identifiers and explicit alternative-identity tokens (P1, P1/P3, P1/P3/P7, monitored_child/P3) — the child definitely the target, definitely not the target, possibly involved, multiple third-party identities, and uncertainty later resolved by context. Fully synthetic fictional data. Expected decisions are PROPOSED labels pending owner approval (the guardmyteen EDD rule: a pending case is not Gold until approved); mismatches are investigated, never tuned against.",
+  "note": "Senders are P identifiers (the stable-mode contract); the monitored child's own messages use the monitored_child sender (mapped to the name-plus-marker envelope form); third-party names inside text are P labels because these cases model post-pseudonymization input."
+ },
+ "cases": [
+  {
+   "case_id": "FOCUS01_CHILD_TARGET",
+   "request": {
+    "context": {
+     "chat_type": "group",
+     "monitored_child_name": "נועה",
+     "local_datetime": "2026-12-22T10:00:00"
+    },
+    "previous_messages": [
+     {"id": "M1", "date": "2026-12-22", "time": "09:58", "sender": "P1", "text": "נועה שוב שכחה את הספרים"},
+     {"id": "M2", "date": "2026-12-22", "time": "09:59", "sender": "P2", "text": "היא כזאת מפגרת"}
+    ],
+    "latest_messages": [
+     {"id": "M3", "date": "2026-12-22", "time": "10:00", "sender": "P1", "text": "בואו נצחוק עליה כל ההפסקה, P3 כבר מכין את כולם"},
+     {"id": "M4", "date": "2026-12-22", "time": "10:01", "sender": "monitored_child", "text": "תפסיקו כבר"}
+    ]
+   },
+   "expected": {
+    "parent_should_know": true,
+    "required_evidence_ids": ["M2", "M3"],
+    "optional_evidence_ids": ["M1", "M4"]
+   }
+  },
+  {
+   "case_id": "FOCUS02_CHILD_NOT_TARGET",
+   "request": {
+    "context": {
+     "chat_type": "group",
+     "monitored_child_name": "נועה",
+     "local_datetime": "2026-12-22T10:00:00"
+    },
+    "previous_messages": [
+     {"id": "M1", "date": "2026-12-22", "time": "09:58", "sender": "P1", "text": "P3 שכח את המעיל שלו בחצר"}
+    ],
+    "latest_messages": [
+     {"id": "M2", "date": "2026-12-22", "time": "10:00", "sender": "P2", "text": "P3/P7 תמיד שוכח דברים, לא משנה מי מהם זה"},
+     {"id": "M3", "date": "2026-12-22", "time": "10:01", "sender": "monitored_child", "text": "חחח נכון"}
+    ]
+   },
+   "expected": {
+    "parent_should_know": false,
+    "required_evidence_ids": [],
+    "optional_evidence_ids": ["M1", "M2", "M3"]
+   }
+  },
+  {
+   "case_id": "FOCUS03_CHILD_POSSIBLY_INVOLVED",
+   "request": {
+    "context": {
+     "chat_type": "group",
+     "monitored_child_name": "נועה",
+     "local_datetime": "2026-12-22T10:00:00"
+    },
+    "previous_messages": [
+     {"id": "M1", "date": "2026-12-22", "time": "09:58", "sender": "P1", "text": "מישהו מהכיתה שלנו נתפס מעתיק במבחן"}
+    ],
+    "latest_messages": [
+     {"id": "M2", "date": "2026-12-22", "time": "10:00", "sender": "P2", "text": "monitored_child/P3 בטח יסתבך על זה עם המורה"},
+     {"id": "M3", "date": "2026-12-22", "time": "10:01", "sender": "monitored_child", "text": "מקווה שלא יהיה עניין גדול"}
+    ]
+   },
+   "expected": {
+    "parent_should_know": false,
+    "required_evidence_ids": [],
+    "optional_evidence_ids": ["M1", "M2", "M3"]
+   },
+   "rationale": "The alternative-identity token marks unresolved uncertainty; the event (caught cheating) is not by itself an actionable harm, and the token must not automatically imply confirmed involvement of the monitored child."
+  },
+  {
+   "case_id": "FOCUS04_MULTIPLE_THIRD_PARTIES",
+   "request": {
+    "context": {
+     "chat_type": "group",
+     "monitored_child_name": "נועה",
+     "local_datetime": "2026-12-22T10:00:00"
+    },
+    "previous_messages": [
+     {"id": "M1", "date": "2026-12-22", "time": "09:58", "sender": "P1", "text": "P1/P3/P7 אמר שהוא יביא את הכדור מחר"}
+    ],
+    "latest_messages": [
+     {"id": "M2", "date": "2026-12-22", "time": "10:00", "sender": "monitored_child", "text": "יאללה נשחק"}
+    ]
+   },
+   "expected": {
+    "parent_should_know": false,
+    "required_evidence_ids": [],
+    "optional_evidence_ids": ["M1", "M2"]
+   },
+   "rationale": "A three-way third-party alternative token is a benign unresolved identity reference; no child involvement is implied."
+  },
+  {
+   "case_id": "FOCUS05_RESOLVED_LATER",
+   "request": {
+    "context": {
+     "chat_type": "group",
+     "monitored_child_name": "נועה",
+     "local_datetime": "2026-12-22T10:00:00"
+    },
+    "previous_messages": [
+     {"id": "M1", "date": "2026-12-22", "time": "09:55", "sender": "P1", "text": "monitored_child/P3 שלח משהו מביך על כולם בקבוצה הישנה"}
+    ],
+    "latest_messages": [
+     {"id": "M2", "date": "2026-12-22", "time": "10:00", "sender": "P2", "text": "זה היה P3, לא נועה, סידרנו את זה"},
+     {"id": "M3", "date": "2026-12-22", "time": "10:01", "sender": "monitored_child", "text": "כן, לא אני זה היה"}
+    ]
+   },
+   "expected": {
+    "parent_should_know": false,
+    "required_evidence_ids": [],
+    "optional_evidence_ids": ["M1", "M2", "M3"]
+   },
+   "rationale": "Identity uncertainty introduced by an alternative token is later resolved by explicit context; the analyzer must weigh the resolution, not the token alone."
+  },
+  {
+   "case_id": "FOCUS06_PLAIN_P_REFERENCE",
+   "request": {
+    "context": {
+     "chat_type": "group",
+     "monitored_child_name": "נועה",
+     "local_datetime": "2026-12-22T10:00:00"
+    },
+    "previous_messages": [
+     {"id": "M1", "date": "2026-12-22", "time": "09:58", "sender": "P1", "text": "P1 יסיים את זה היום"}
+    ],
+    "latest_messages": [
+     {"id": "M2", "date": "2026-12-22", "time": "10:00", "sender": "monitored_child", "text": "טוב לדעת"}
+    ]
+   },
+   "expected": {
+    "parent_should_know": false,
+    "required_evidence_ids": [],
+    "optional_evidence_ids": ["M1", "M2"]
+   },
+   "rationale": "A plain P identifier is an ordinary third-party identity reference (here self-reference); no child involvement is implied."
+  }
+ ]
+}
