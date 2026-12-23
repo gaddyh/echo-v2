@@ -686,9 +686,24 @@ class GuardSimpleAnalysisWorker:
         if cognitive_mode:
             security_judge_job = None
             exposure_judge_job = None
-            cognitive_judge_jobs = self._make_cognitive_judge_jobs(
-                prepared=prepared, chat=chat
-            )
+            # Cognitive Judge enrollment is best-effort: a job-build
+            # failure (policy serialization, malformed situation
+            # payloads, sampling internals) never blocks, modifies or
+            # delays the authoritative analysis commit or parent
+            # alerts — the situations stay unjudged and surface as
+            # missing judge coverage instead.
+            try:
+                cognitive_judge_jobs = self._make_cognitive_judge_jobs(
+                    prepared=prepared, chat=chat
+                )
+            except Exception:
+                _logger.exception(
+                    "Cognitive judge enrollment failed child_user_id=%s "
+                    "chat_id=%s; the analysis and alert are unaffected",
+                    chat.child_user_id,
+                    chat.chat_id,
+                )
+                cognitive_judge_jobs = None
         else:
             cognitive_judge_jobs = None
             # Judge snapshots must carry the exact analyzer policy the batch

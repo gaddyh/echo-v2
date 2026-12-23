@@ -1343,9 +1343,12 @@ class GuardJudgeEvaluationRow(Base):
     guard_type: Mapped[str] = mapped_column(Text, nullable=False)
     assessment_id: Mapped[str] = mapped_column(Uuid, nullable=False)
     # Situation discriminator for per-situation judge jobs (Cognitive
-    # Judge): NULL for assessment-level jobs (Security/Exposure/
-    # Newsletter) — dedup keys on COALESCE(situation_key, '').
-    situation_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Judge): '' for assessment-level jobs (Security/Exposure/
+    # Newsletter). NOT NULL with '' server default so the 5-column
+    # unique constraint below is a plain constraint (the deployed
+    # worker's ON CONFLICT ON CONSTRAINT arbiter stays valid across a
+    # rolling deploy) and legacy dedup semantics are unchanged.
+    situation_key: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
     serialized_input: Mapped[str] = mapped_column(Text, nullable=False)
     analyzer_output: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     analyzer_model: Mapped[str] = mapped_column(Text, nullable=False)
@@ -1405,17 +1408,18 @@ class GuardJudgeEvaluationRow(Base):
             "status IN ('pending', 'running', 'queue_pending', 'completed', 'failed', 'skipped')",
             name="guard_judge_evaluations_status_check",
         ),
-        # 4-column assessment-level dedup for legacy guards; the
-        # situation-key COALESCE keeps NULL keys equivalent for legacy
-        # rows while discriminating per-situation Cognitive Judge jobs.
-        Index(
-            "guard_judge_evaluations_assessment_key",
+        # 5-column dedup: assessment-level for the legacy guards
+        # (situation_key '' for every legacy row), per-situation for
+        # Cognitive Judge jobs. A same-named plain unique constraint —
+        # not an expression index — so the deployed worker's
+        # ON CONFLICT ON CONSTRAINT arbiter survives a rolling deploy.
+        UniqueConstraint(
             "child_user_id",
             "guard_type",
             "assessment_id",
             "judge_prompt_version",
-            text("COALESCE(situation_key, '')"),
-            unique=True,
+            "situation_key",
+            name="guard_judge_evaluations_assessment_key",
         ),
         Index("ix_guard_judge_evaluations_due", "status", "next_attempt_at"),
         Index("ix_guard_judge_evaluations_created", "status", "created_at"),

@@ -962,6 +962,96 @@ async def test_cognitive_judge_enrollment_is_idempotent_per_situation() -> None:
     assert len(harness.judge_evaluations.jobs) == 2
 
 
+async def test_cognitive_judge_payloads_match_pinned_trace_contract() -> None:
+    # The judge payloads are built from the REAL pinned runtime's opt-in
+    # trace: the situation's isolated staged conversation (byte-exact
+    # input the analyzer stages received) and its complete intermediate
+    # outputs — identities, reality, communication mode, harms with
+    # evidence, per-harm severity/likelihood and the recorded policy
+    # outcome. This test pins the trace contract end-to-end: a package
+    # change that renames stages or reshapes the trace fails here, not
+    # silently in the judge payloads.
+    harness = CognitiveHarness(
+        chat=GROUP,
+        provider=TwoSituationProvider(),
+        cognitive_judge=FakeCognitiveJudge(),
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    await harness.worker.drain_judge_tasks()
+    jobs = {job.situation_key: job for job in harness.judge_evaluations.jobs}
+    assert set(jobs) == {"S1", "S2"}
+    mapped = {"S1": ["M1", "M3"], "S2": ["M2"]}
+    for key, job in jobs.items():
+        payload = json.loads(job.serialized_input)
+        conversation = payload["conversation"]
+        assert payload["situation"]["id"] == key
+        assert payload["situation"]["description"]
+        assert payload["mapped_latest_ids"] == mapped[key]
+        # The isolated conversation: Echo short ids, full message
+        # envelopes (id/date/time/sender/text) and the context block.
+        assert conversation["context"]["chat_type"] == "group"
+        assert conversation["context"]["monitored_child_name"] == "Noa"
+        latest_ids = [message["id"] for message in conversation["latest_messages"]]
+        assert latest_ids == mapped[key]
+        assert all(
+            {"id", "date", "time", "sender", "text"} <= set(message)
+            for message in conversation["latest_messages"]
+        )
+        output = job.analyzer_output
+        assert output["situation_id"] == key
+        assert output["analyzer_situation_decision"] == "alert"
+        assert output["batch_policy_decision"] == "alert"
+        understanding = output["understanding"]
+        identity = understanding["identity"]
+        assert identity["conversation_role"] == ["recipient"]
+        assert identity["event_role"] == ["target"]
+        assert identity["conversation_evidence_message_ids"] == [mapped[key][0]]
+        assert identity["event_evidence_message_ids"] == [mapped[key][0]]
+        assert understanding["reality"]["reality_status"] == ["occurred"]
+        assert understanding["reality"]["evidence_message_ids"] == [mapped[key][0]]
+        assert understanding["mode"]["communication_mode"] == ["literal"]
+        assert understanding["mode"]["evidence_message_ids"] == [mapped[key][0]]
+        harms = output["identified_harms"]
+        assert [harm["harm_id"] for harm in harms] == ["H1"]
+        assert harms[0]["evidence_message_ids"] == [mapped[key][0]]
+        assessment = output["harm_assessments"][0]
+        assert assessment["harm_id"] == "H1"
+        assert assessment["harm_severity"] == "high"
+        assert assessment["harm_likelihood"] == "evident"
+        assert assessment["policy_outcome"] == "alert"
+        assert assessment["severity_evidence_message_ids"] == [mapped[key][0]]
+        assert assessment["likelihood_evidence_message_ids"] == [mapped[key][0]]
+    # The persisted coverage dimension counts every completed
+    # situation of the batch (the denominator for judge coverage).
+    [assessment] = harness.assessments.assessments
+    assert (assessment.diagnostics or {})["cognitive_situation_count"] == 2
+
+
+async def test_cognitive_judge_enrollment_failure_does_not_block_analysis_or_alert(
+    monkeypatch,
+) -> None:
+    # A judge-enrollment failure (policy serialization, malformed
+    # payloads, sampling internals) must never prevent the authoritative
+    # analysis persistence or the parent alert: the situations stay
+    # unjudged and surface as missing judge coverage.
+    harness = CognitiveHarness(
+        chat=GROUP,
+        provider=TwoSituationProvider(),
+        cognitive_judge=FakeCognitiveJudge(),
+    )
+    await harness.seed()
+
+    def failing_jobs(**kwargs: Any) -> list[Any]:
+        raise RuntimeError("judge policy serialization failed")
+
+    monkeypatch.setattr(harness.worker, "_make_cognitive_judge_jobs", failing_jobs)
+    assert await harness.worker.run_once()
+    assert list(harness.judge_evaluations.jobs) == []
+    assert len(harness.assessments.assessments) == 1
+    assert len(harness.notifications()) == 1
+
+
 async def test_cognitive_completion_event_carries_cognitive_metadata() -> None:
     harness = CognitiveHarness(chat=PRIVATE)
     await harness.seed()

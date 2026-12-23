@@ -328,8 +328,23 @@ surfaces. For AI-cost metric semantics, see
   `parent_should_know_semantic_uncertain` null bucket (never as
   negatives), with no notification and no automatic retry of the same
   batch. Cognitive-mode batches are not enrolled for the legacy judges,
-  so they never appear in judge agreement matrices or judge-based PPI
-  estimates — judge agreement is not cognitive accuracy. Known
+  so they never appear in binary judge agreement matrices or judge-based
+  PPI estimates — judge agreement is not cognitive accuracy. The
+  situation-level Cognitive Judge (`GUARD_COGNITIVE_JUDGE_ENABLED`,
+  default off) judges every completed situation asynchronously through
+  the shared judge outbox and is rendered on the Guard Overview in
+  cognitive modes: a 3×3 situation-level agreement matrix
+  (alert/no_alert/review) with clickable cells and per-stage agreement
+  drill-downs (`/cognitive-judge-agreement`,
+  `/judge-evaluations?guard_type=cognitive`), an investigation panel
+  (the situation's conversation, analyzer intermediate decisions,
+  per-stage judge feedback with expected corrections, final decisions
+  and human-feedback controls with `alert/no_alert/review` ground
+  truth), and judge coverage against ALL completed situations (judged
+  / completed, with never-enrolled counts for enrollment failures and
+  sampling). Persisted judgments count in the matrix regardless of
+  their LangSmith delivery state; technical failures and pending jobs
+  are reported separately, never as disagreement. Known
   telemetry limitations: per-call cached tokens are unavailable at the
   provider interface (NULL, rendered N/A — never zero); retries are not
   countable (no stable batch identity is persisted and normal
@@ -423,12 +438,14 @@ surfaces. For AI-cost metric semantics, see
     incomplete harms — missing information, never a fabricated
     pairing. Situation-level charts count label occurrences — a
     situation may carry several labels. Newsletter incident reporting
-    is preserved in a collapsible. The legacy analyzer–judge sections
-    — "Where might we be wrong?" (agreement matrices) and "How accurate
-    are we?" (PPI estimates) — are hidden in cognitive mode (cognitive
-    batches are never enrolled for the legacy judges) and render again
-    in legacy/universal modes. The page stays focused on outcomes,
-    parent feedback, monitoring health and daily/monthly economics.
+    is preserved in a collapsible. In cognitive modes the legacy
+    analyzer–judge sections — "Where might we be wrong?" (binary
+    agreement matrices) and "How accurate are we?" (PPI estimates) —
+    are replaced by the situation-level Cognitive Judge agreement
+    matrix (see the cognitive judge paragraph above; the legacy
+    sections render again in legacy/universal modes). The page stays
+    focused on outcomes, parent feedback, monitoring health and
+    daily/monthly economics.
 - **Guard Overview (cognitive mode)** — additional detail for the discovery
   section above: the exact supported label values derive from the pinned
   runtime schemas (`guard_cognitive_taxonomy.py`, contract-tested —
@@ -443,7 +460,9 @@ surfaces. For AI-cost metric semantics, see
   actual model calls and average cost per batch.
 - Judge operations (same admin auth): `GET
   /api/debug/guard/admin/judges`, `/judge-agreement` (analyzer–judge
-  agreement matrices), `/judge-evaluations`,
+  agreement matrices), `/cognitive-judge-agreement` (situation-level
+  Cognitive Analyzer–Judge agreement matrix with per-stage rates,
+  exclusions and coverage), `/judge-evaluations`,
   `/judge-evaluations/{id}`, `POST /judge-evaluations/{id}/review`,
   `/ai-executions`, `/users/{user_id}`, `/errors`.
 - Representative review sampling (same admin auth): `GET

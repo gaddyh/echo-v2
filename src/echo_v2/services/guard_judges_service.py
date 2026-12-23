@@ -46,7 +46,6 @@ GUARD_COGNITIVE_JUDGE_EXCLUSION_REASONS = (
     "execution_failure",
     "judgment_skipped",
     "judgment_pending",
-    "judgment_not_completed",
     "missing_assessment",
     "judge_incomplete_result",
 )
@@ -93,7 +92,8 @@ _CANDIDATE_FROM = """    FROM guard_judge_evaluations AS j
         ON j.guard_type = 'exposure' AND j.assessment_id = e.id
     LEFT JOIN guard_newsletter_assessments AS n
         ON j.guard_type = 'newsletter' AND j.assessment_id = n.id
-    WHERE j.created_at >= CASE j.guard_type
+    WHERE j.guard_type <> 'cognitive'
+      AND j.created_at >= CASE j.guard_type
         WHEN 'security' THEN :security_since
         WHEN 'newsletter' THEN :newsletter_since
         ELSE :exposure_since END
@@ -239,15 +239,19 @@ def cognitive_evaluations_cte() -> str:
     latest row per situation key wins). The analyzer decision is the
     situation-level policy outcome recorded on the job's analyzer
     output; the judge decision is the persisted final judgment.
-    Exclusions are technical/operational only — pending, failed,
-    skipped, not-completed and missing-assessment situations are
-    reported separately and never enter the semantic agreement counts.
+    Exclusions are technical/operational only. A persisted judge result
+    counts regardless of its LangSmith queue delivery status —
+    ``queue_pending``/terminal queue failures are operational delivery
+    concerns, never semantic disagreements — so the ONLY pending
+    exclusion is a missing judge_result. Never-enrolled situations
+    (no job row at all) are invisible here and reported through the
+    matrix coverage block instead.
     """
     return """
 WITH latest AS (
     SELECT DISTINCT ON (j.assessment_id, j.situation_key)
-        j.id, j.assessment_id, j.situation_key, j.created_at, j.updated_at,
-        j.status, j.analyzer_model, j.analyzer_prompt_version,
+        j.id, j.guard_type, j.assessment_id, j.situation_key, j.created_at,
+        j.updated_at, j.status, j.analyzer_model, j.analyzer_prompt_version,
         j.analyzer_version, j.judge_model, j.judge_prompt_version,
         j.judge_result, j.analyzer_output,
         (a.id IS NOT NULL) AS has_assessment,
@@ -256,9 +260,9 @@ WITH latest AS (
         CASE
             WHEN j.judge_result IS NULL AND j.status = 'failed'
                 THEN 'execution_failure'
-            WHEN j.status = 'skipped' THEN 'judgment_skipped'
+            WHEN j.judge_result IS NULL AND j.status = 'skipped'
+                THEN 'judgment_skipped'
             WHEN j.judge_result IS NULL THEN 'judgment_pending'
-            WHEN j.status <> 'completed' THEN 'judgment_not_completed'
             WHEN NOT (a.id IS NOT NULL) THEN 'missing_assessment'
             WHEN j.judge_result->>'final_judgment' IS NULL
                 THEN 'judge_incomplete_result'
@@ -420,6 +424,7 @@ class GuardJudgesService:
                         analyzer_prompt_version, analyzer_version, judge_result
                     FROM guard_judge_evaluations
                     WHERE updated_at >= :since AND judge_result IS NOT NULL
+                      AND guard_type <> 'cognitive'
                     ORDER BY guard_type, assessment_id, updated_at DESC
                 )
                 SELECT date_trunc('day', updated_at) AS day, guard_type,
@@ -788,6 +793,38 @@ class GuardJudgesService:
                 """,
                 {"cognitive_since": cognitive_since},
             )
+            # Coverage against ALL completed cognitive situations — the
+            # denominator counts every situation the analyzer completed
+            # (the persisted situation-count dimension), so situations
+            # whose judge enrollment failed or never happened are
+            # reported rather than silently shrinking the population.
+            coverage_rows = await self._rows(
+                session,
+                """
+                SELECT COALESCE(
+                           sum((diagnostics->>'cognitive_situation_count')::int),
+                           0
+                       ) AS completed_situations,
+                       count(*) AS completed_batches
+                FROM guard_simple_assessments
+                WHERE created_at >= :cognitive_since
+                  AND diagnostics->>'cognitive_status' IN ('ready', 'requires_review')
+                  AND diagnostics ? 'cognitive_situation_count'
+                """,
+                {"cognitive_since": cognitive_since},
+            )
+            enrolled_rows = await self._rows(
+                session,
+                cognitive_evaluations_cte()
+                + """
+                SELECT count(*) AS enrolled,
+                       count(*) FILTER (
+                           WHERE latest.judge_result->>'final_judgment' IS NOT NULL
+                       ) AS judged
+                FROM latest
+                """,
+                {"cognitive_since": cognitive_since},
+            )
 
         counts: dict[tuple[str | None, str | None], int] = {}
         for row in rows:
@@ -802,6 +839,24 @@ class GuardJudgesService:
             if reason is not None:
                 excluded[reason] = excluded.get(reason, 0) + int(row["count"])
         population = sum(int(row["count"]) for row in rows)
+        completed_situations = int(coverage_rows[0]["completed_situations"] or 0)
+        enrolled_situations = int(enrolled_rows[0]["enrolled"] or 0)
+        judged_situations = int(enrolled_rows[0]["judged"] or 0)
+        coverage = {
+            "completed_situations": completed_situations,
+            "completed_batches": int(coverage_rows[0]["completed_batches"] or 0),
+            "enrolled_situations": enrolled_situations,
+            "judged_situations": judged_situations,
+            # Situations the analyzer completed that never even enrolled a
+            # judge job (enrollment failure or sampling below 100%) —
+            # reported, never silently dropped from the denominator.
+            "never_enrolled_situations": max(
+                0, completed_situations - enrolled_situations
+            ),
+            "judge_coverage_percent": self._percent(
+                judged_situations, completed_situations
+            ),
+        }
         stage_stats: dict[str, dict[str, Any]] = {}
         for row in stage_rows:
             evaluations = int(row["evaluations"] or 0)
@@ -841,6 +896,7 @@ class GuardJudgesService:
                         if reason in excluded
                     ],
                     "stage_agreement": stage_stats,
+                    "coverage": coverage,
                 }
             },
         }
@@ -863,6 +919,10 @@ class GuardJudgesService:
         Filters mirror the matrix axes (three-valued analyzer and judge
         decisions), the per-stage disagreement drill (evaluations where
         the judge disagreed on that stage) and the exclusion buckets.
+        Cell and stage drills count EXACTLY the matrix population: the
+        same latest-per-situation rows, restricted to non-excluded
+        (paired) situations — an exclusion drill browses the excluded
+        rows themselves.
         """
         now = now or datetime.now(timezone.utc)
         since = self._since(period, now)
@@ -891,6 +951,7 @@ class GuardJudgesService:
                        l.judge_decision = :judge_decision)
                   AND (CAST(:exclusion_reason AS text) IS NULL OR
                        l.exclusion_reason = :exclusion_reason)
+                  AND (NOT :require_paired OR l.exclusion_reason IS NULL)
                   AND (
                        CAST(:stage AS text) IS NULL
                        OR EXISTS (
@@ -918,6 +979,18 @@ class GuardJudgesService:
                     "judge_decision": judge_decision,
                     "stage": stage,
                     "exclusion_reason": exclusion_reason,
+                    # Cell and stage drills must reproduce the exact
+                    # matrix population: only situations that land in a
+                    # cell (no exclusion) qualify. Exclusion drills and
+                    # the unfiltered browse keep the full population.
+                    "require_paired": (
+                        exclusion_reason is None
+                        and (
+                            analyzer_decision is not None
+                            or judge_decision is not None
+                            or stage is not None
+                        )
+                    ),
                     "before_created_at": before_created_at,
                     "before_id": before_id,
                     "limit": limit + 1,

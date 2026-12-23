@@ -961,11 +961,14 @@ class GuardCognitiveAnalyzer:
         """
         run, collector = await self._run(universal_input)
         if run.status == "requires_review":
-            raise AnalyzerReviewRequired(
-                self._review_diagnostics(run, collector),
+            judge_situations = (
                 judge_situations_from_trace(run.trace)
                 if self._collect_judge_trace
-                else (),
+                else ()
+            )
+            raise AnalyzerReviewRequired(
+                self._review_diagnostics(run, collector, judge_situations),
+                judge_situations,
             )
         if run.status != "ready" or run.output is None:
             raise CognitiveAnalysisError(
@@ -1107,6 +1110,9 @@ class GuardCognitiveAnalyzer:
             if run.input_tokens is not None and run.output_tokens is not None
             else None
         )
+        judge_situations = (
+            judge_situations_from_trace(run.trace) if self._collect_judge_trace else ()
+        )
         diagnostics: dict[str, Any] = {
             "cognitive_status": run.status,
             "cognitive_policy_decision": run.policy_decision,
@@ -1121,6 +1127,11 @@ class GuardCognitiveAnalyzer:
             "cognitive_latency_ms": run.latency_ms,
             "cognitive_input_tokens": run.input_tokens,
             "cognitive_output_tokens": run.output_tokens,
+            # Situation count (a dimension, never content): the coverage
+            # denominator for the Cognitive Judge — every completed
+            # situation the batch discovered, including situations whose
+            # judge enrollment later fails.
+            "cognitive_situation_count": len(judge_situations),
             **collector.dimensions(),
         }
         _logger.info(
@@ -1147,13 +1158,14 @@ class GuardCognitiveAnalyzer:
             completion_tokens=run.output_tokens,
             total_tokens=tokens,
             batch_diagnostics=diagnostics,
-            judge_situations=judge_situations_from_trace(run.trace)
-            if self._collect_judge_trace
-            else (),
+            judge_situations=judge_situations,
         )
 
     def _review_diagnostics(
-        self, run: Any, collector: _CognitiveTelemetryCollector
+        self,
+        run: Any,
+        collector: _CognitiveTelemetryCollector,
+        judge_situations: tuple[dict[str, Any], ...] = (),
     ) -> dict[str, Any]:
         """Dimension-level observability for a valid unresolved outcome.
 
@@ -1174,6 +1186,9 @@ class GuardCognitiveAnalyzer:
             "cognitive_latency_ms": run.latency_ms,
             "cognitive_input_tokens": run.input_tokens,
             "cognitive_output_tokens": run.output_tokens,
+            # Coverage denominator (same dimension as the ready path):
+            # every completed situation, enrolled or not.
+            "cognitive_situation_count": len(judge_situations),
             "model": run.model or self._model,
             "prompt_version": COGNITIVE_GUARD_PROMPT_VERSION,
             "analyzer_version": COGNITIVE_GUARD_ANALYZER_VERSION,
