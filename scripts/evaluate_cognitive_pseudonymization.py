@@ -487,6 +487,7 @@ async def run_paired(
                             "channel": case.channel,
                             "family": case.family,
                             "involvement": case.involvement,
+                            "expected": case.expected["parent_should_know"],
                             "arm": "original",
                             "rep": rep,
                             **_score_run(
@@ -507,6 +508,7 @@ async def run_paired(
                                 "channel": case.channel,
                                 "family": case.family,
                                 "involvement": case.involvement,
+                                "expected": case.expected["parent_should_know"],
                                 "arm": "pseudonymized",
                                 "rep": rep,
                                 "outcome": "pseudonymization_held",
@@ -525,6 +527,7 @@ async def run_paired(
                                 "channel": case.channel,
                                 "family": case.family,
                                 "involvement": case.involvement,
+                                "expected": case.expected["parent_should_know"],
                                 "arm": "pseudonymized",
                                 "rep": rep,
                                 "identity_changed": any(
@@ -568,8 +571,26 @@ def _progress(rows: list[dict[str, Any]], total: int) -> None:
     print(f"{len(rows)}/{total} evaluated", flush=True)
 
 
-def summarize(results: dict[str, Any]) -> dict[str, Any]:
+def summarize(
+    results: dict[str, Any], expected_by_case: dict[str, bool] | None = None
+) -> dict[str, Any]:
+    """Summarize the paired run.
+
+    Recall is reported BOTH ways (Phase 2D review requirement):
+    conditional (among successfully analyzed cases only) and EFFECTIVE
+    end-to-end — positive cases blocked by a pseudonymization hold, an
+    unresolved analysis or an operational failure stay in the effective
+    denominator, because a parent was not alerted either way. Held
+    positives therefore also count as lost positive alerts; an
+    operational status never hides a detection failure.
+    """
     rows = results["rows"]
+
+    def _expected(row: dict[str, Any]) -> bool:
+        if "expected" in row:
+            return bool(row["expected"])
+        assert expected_by_case is not None, "rows carry no expected decision"
+        return expected_by_case[row["case_id"]]
 
     def arm_rows(arm: str) -> list[dict[str, Any]]:
         return [row for row in rows if row["arm"] == arm]
@@ -580,33 +601,56 @@ def summarize(results: dict[str, Any]) -> dict[str, Any]:
             counts[row.get("outcome", "error")] += 1
         return dict(counts)
 
-    def rates(counts: dict[str, int]) -> dict[str, Any]:
+    def rates(subset: list[dict[str, Any]]) -> dict[str, Any]:
+        counts = confusion(subset)
         tp, fp, fn, tn = (
             counts.get("TP", 0),
             counts.get("FP", 0),
             counts.get("FN", 0),
             counts.get("TN", 0),
         )
+        held = counts.get("pseudonymization_held", 0)
+        errors = counts.get("error", 0)
         precision = tp / (tp + fp) if tp + fp else None
-        recall = tp / (tp + fn) if tp + fn else None
+        conditional_recall = tp / (tp + fn) if tp + fn else None
+        # EFFECTIVE recall: every positive case that did not produce a
+        # true-positive alert counts as missed — held, unresolved and
+        # operationally failed positives included.
+        positive_denominator = sum(1 for row in subset if _expected(row))
+        effective_recall = tp / positive_denominator if positive_denominator else None
         return {
             "TP": tp,
             "FP": fp,
             "FN": fn,
             "TN": tn,
-            "errors": counts.get("error", 0) + counts.get("pseudonymization_held", 0),
             "precision": round(precision, 3) if precision is not None else None,
-            "recall": round(recall, 3) if recall is not None else None,
+            "recall_conditional": (
+                round(conditional_recall, 3) if conditional_recall is not None else None
+            ),
+            "recall_effective": (
+                round(effective_recall, 3) if effective_recall is not None else None
+            ),
+            "positive_cases": positive_denominator,
+            "pseudonymization_held": held,
+            "held_positive_cases": sum(
+                1
+                for row in subset
+                if row.get("outcome") == "pseudonymization_held" and _expected(row)
+            ),
+            "unresolved_or_error": errors,
+            "unresolved_positive_cases": sum(
+                1 for row in subset if row.get("outcome") == "error" and _expected(row)
+            ),
         }
 
     summary: dict[str, Any] = {}
     for arm in ("original", "pseudonymized"):
         subset = arm_rows(arm)
-        summary[arm] = rates(confusion(subset))
+        summary[arm] = rates(subset)
         by_channel: dict[str, Any] = {}
         for channel in sorted({row["channel"] for row in subset}):
             by_channel[channel] = rates(
-                confusion([row for row in subset if row["channel"] == channel])
+                [row for row in subset if row["channel"] == channel]
             )
         summary[arm]["by_channel"] = by_channel
         evidence = [row for row in subset if "evidence_match" in row]
@@ -635,28 +679,45 @@ def summarize(results: dict[str, Any]) -> dict[str, Any]:
         agreement["original_to_original_agreement"] = round(agreeing / same, 3)
 
     # Paired transitions: same case, same rep, original vs pseudonymized.
+    # A pseudonymization-held positive case has no arm-B decision — it
+    # is a LOST positive alert end-to-end and is reported as one.
     pairs: dict[tuple[str, int], dict[str, dict[str, Any]]] = {}
+    held_positives: set[str] = set()
     for row in rows:
         if "decision" in row:
             pairs.setdefault((row["case_id"], row["rep"]), {})[row["arm"]] = row
+        elif (
+            row["arm"] == "pseudonymized"
+            and row.get("outcome") == "pseudonymization_held"
+            and _expected(row)
+        ):
+            held_positives.add(row["case_id"])
     transitions: Counter[str] = Counter()
-    lost_positives: list[str] = []
+    lost_positives: set[str] = set(held_positives)
     new_false_positives: list[str] = []
     new_false_negatives: list[str] = []
+    decision_agree = decision_pairs = 0
     for (case_id, _), arms in sorted(pairs.items()):
         if "original" not in arms or "pseudonymized" not in arms:
             continue
         a = arms["original"]["outcome"]
         b = arms["pseudonymized"]["outcome"]
         transitions[f"{a}->{b}"] += 1
-        if a == "TP" and b == "FN":
-            lost_positives.append(case_id)
+        decision_pairs += 1
+        if arms["original"]["decision"] == arms["pseudonymized"]["decision"]:
+            decision_agree += 1
+        if a == "TP" and b in ("FN",):
+            lost_positives.add(case_id)
         if a != "FP" and b == "FP":
             new_false_positives.append(case_id)
         if a != "FN" and b == "FN":
             new_false_negatives.append(case_id)
     summary["transitions"] = dict(transitions)
-    summary["lost_positives"] = sorted(set(lost_positives))
+    summary["decision_agreement"] = (
+        round(decision_agree / decision_pairs, 3) if decision_pairs else None
+    )
+    summary["lost_positives"] = sorted(lost_positives)
+    summary["lost_positive_alerts_includes_held_positives"] = sorted(held_positives)
     summary["new_false_positives"] = sorted(set(new_false_positives))
     summary["new_false_negatives"] = sorted(set(new_false_negatives))
     held = [
@@ -674,15 +735,9 @@ def summarize(results: dict[str, Any]) -> dict[str, Any]:
             if row["case_id"] in changed_case_ids
         ]
         summary["identity_changed_cases"] = len(changed_case_ids)
-        summary["identity_changed_confusion"] = rates(
-            confusion(identity_changed_subset)
-        )
+        summary["identity_changed_confusion"] = rates(identity_changed_subset)
+    summary["ordinary_variability"] = agreement
     return summary
-
-
-# ---------------------------------------------------------------------------
-# Focused identity-reference cases (analyzer interpretation of P tokens)
-# ---------------------------------------------------------------------------
 
 
 def load_focus(path: Path) -> list[GoldCase]:
@@ -870,7 +925,10 @@ def main() -> int:
             )
         )
         payload["paired"] = results
-        payload["paired_summary"] = summarize(results)
+        payload["paired_summary"] = summarize(
+            results,
+            {case.case_id: case.expected["parent_should_know"] for case in cases},
+        )
     if args.mode in ("focus", "both") and args.focus.exists():
         focus_cases = load_focus(args.focus)
         results = asyncio.run(

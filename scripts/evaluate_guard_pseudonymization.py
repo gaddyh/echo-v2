@@ -434,10 +434,19 @@ def main() -> int:
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument(
+        "--case-ids",
+        help="semicolon-separated case-id filter (targeted re-runs)",
+    )
     args = parser.parse_args()
     if args.repeat < 1 or args.concurrency < 1:
         parser.error("repeat and concurrency must be >= 1")
     data = load_dataset(args.dataset)
+    if args.case_ids:
+        wanted = set(args.case_ids.split(";"))
+        data["cases"] = [c for c in data["cases"] if c["case_id"] in wanted]
+        if not data["cases"]:
+            parser.error("no cases selected by --case-ids")
     print(
         json.dumps(
             {

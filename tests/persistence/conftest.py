@@ -106,9 +106,12 @@ def postgres_url() -> str:
     async_url = sync_url
 
     # Apply migrations once, synchronously, against the sync URL.
-    # Neutralize DATABASE_URL so env.py doesn't override the testcontainer
-    # URL with an external DB from .env (pre-existing env.py bug).
-    # Setting to "" (not popping) prevents load_dotenv() from re-loading it.
+    # Neutralize DATABASE_URL so load_dotenv() cannot leak an external DB
+    # into the test process environment. (The env.py URL-precedence bug
+    # itself is FIXED — run_migrations now passes the URL through
+    # config.attributes, which always wins; see
+    # tests/persistence/test_migration_url_precedence.py. This remains
+    # defense-in-depth so no test ever touches an external DB at all.)
     saved_url = os.environ.get("DATABASE_URL")
     os.environ["DATABASE_URL"] = ""
     try:

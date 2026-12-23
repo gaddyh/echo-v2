@@ -33,12 +33,23 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 # Override the URL from env if present (programmatic / testcontainers use).
-# Normalize: ensure the URL uses +psycopg (psycopg3), not psycopg2.
-_env_url = os.getenv("DATABASE_URL")
-if _env_url:
-    if _env_url.startswith("postgresql://"):
-        _env_url = _env_url.replace("postgresql://", "postgresql+psycopg://", 1)
-    config.set_main_option("sqlalchemy.url", _env_url)
+# Precedence: an EXPLICITLY supplied programmatic URL (``config.attributes
+# ["database_url"]``, set by ``run_migrations``/test runners) always wins —
+# ``DATABASE_URL`` from the environment can never redirect a migration that
+# was pointed at a specific database (the Phase 2D finding: a production
+# DATABASE_URL in the environment silently overrode the testcontainer URL
+# passed to ``run_migrations``). The CLI (``alembic upgrade head``) sets no
+# attribute and keeps the historical env/ini precedence.
+_programmatic_url = getattr(config, "attributes", {}).get("database_url")
+if _programmatic_url:
+    config.set_main_option("sqlalchemy.url", _programmatic_url)
+else:
+    # Normalize: ensure the URL uses +psycopg (psycopg3), not psycopg2.
+    _env_url = os.getenv("DATABASE_URL")
+    if _env_url:
+        if _env_url.startswith("postgresql://"):
+            _env_url = _env_url.replace("postgresql://", "postgresql+psycopg://", 1)
+        config.set_main_option("sqlalchemy.url", _env_url)
 
 # Echo ORM metadata — enables `alembic revision --autogenerate`.
 target_metadata = Base.metadata

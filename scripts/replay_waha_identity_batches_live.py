@@ -62,7 +62,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from echo_v2.persistence.credential_cipher import IdentityCredentialCipher
-from echo_v2.persistence.db import run_migrations
+from echo_v2.persistence.db import assert_local_database, run_migrations
 from echo_v2.persistence.postgres_chat import (
     PostgresMessageRepository,
 )
@@ -191,7 +191,7 @@ async def _prepare_database(
         )
         await session.commit()
     names: dict[str, str | None] = {}
-    for session_name, info in sessions.items():
+    for i, (session_name, info) in enumerate(sessions.items()):
         user_id = uuid.uuid4()
         async with factory() as session:
             await session.execute(
@@ -201,7 +201,7 @@ async def _prepare_database(
                 ),
                 {
                     "id": user_id,
-                    "p": f"+9725{user_id.int % 10_000_000:08d}",
+                    "p": f"+9725{i:09d}",
                     "n": info["child_name"],
                 },
             )
@@ -377,20 +377,10 @@ def _git_sha(path: Path) -> str:
 
 
 def _run(database_url: str, data: dict[str, Any], model: str) -> dict[str, Any]:
-    sync_url = database_url.replace("+psycopg", "")
-    # Neutralize DATABASE_URL while migrating: alembic's env.py reads it
-    # at runtime and would otherwise override the scratch URL with an
-    # external database from the environment (the documented env.py
-    # behavior — the persistence conftest applies the same workaround).
-    saved_url = os.environ.get("DATABASE_URL")
-    os.environ["DATABASE_URL"] = ""
-    try:
-        run_migrations(sync_url)
-    finally:
-        if saved_url is not None:
-            os.environ["DATABASE_URL"] = saved_url
-        else:
-            os.environ.pop("DATABASE_URL", None)
+    # Fail closed on non-local hosts; the explicitly passed URL wins over
+    # any DATABASE_URL in the environment (env.py attributes precedence).
+    assert_local_database(database_url)
+    run_migrations(database_url.replace("+psycopg", ""))
     engine = create_async_engine(database_url, pool_pre_ping=True)
 
     async def live() -> dict[str, Any]:

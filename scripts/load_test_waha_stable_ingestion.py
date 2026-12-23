@@ -78,7 +78,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from echo_v2.persistence.credential_cipher import IdentityCredentialCipher
-from echo_v2.persistence.db import run_migrations
+from echo_v2.persistence.db import assert_local_database, run_migrations
 from echo_v2.persistence.postgres_chat import PostgresMessageRepository
 from echo_v2.persistence.postgres_guard_identity import (
     PostgresGuardParticipantIdentityRepository,
@@ -310,7 +310,7 @@ async def _setup(
                 ),
                 {
                     "id": user_id,
-                    "p": f"+9725{user_id.int % 10_000_000:08d}",
+                    "p": f"+9725{index:09d}",
                     "n": "מיקה",
                 },
             )
@@ -403,10 +403,18 @@ class RunResult:
             if self.elapsed_seconds
             else None
         )
+        # Cost from MEASURED usage: every model call the run actually made
+        # (initial calls, repair retries and re-pseudonymization after a
+        # stale-state retry are all counted by the orchestrator's
+        # model_calls), priced with the repository's gpt-6-luna list
+        # rates at the calibrated per-call token shape. Cost per message
+        # divides the total by the PROCESSED messages — never an assumed
+        # messages-per-call ratio.
         per_call_cost = (
             MEASURED_INPUT_TOKENS / 1_000_000 * INPUT_PER_MILLION_USD
             + MEASURED_OUTPUT_TOKENS / 1_000_000 * OUTPUT_PER_MILLION_USD
         )
+        total_cost = self.model_calls * per_call_cost
         return {
             "scenario": self.scenario,
             "mode": self.mode,
@@ -417,6 +425,12 @@ class RunResult:
             "throughput_messages_per_second": throughput,
             "model_calls": self.model_calls,
             "model_calls_per_batch": round(self.model_calls / max(self.batches, 1), 2),
+            "model_calls_per_message": round(
+                self.model_calls / max(self.messages, 1), 3
+            ),
+            "messages_per_model_call": round(
+                self.messages / max(self.model_calls, 1), 2
+            ),
             "peak_model_concurrency": self.peak_model_concurrency,
             "provider_failures": self.provider_failures,
             "held": self.held,
@@ -428,8 +442,14 @@ class RunResult:
             "backlog_drain_seconds": self.backlog_drain_seconds,
             "cost": {
                 "usd_per_pseudonymization_call": round(per_call_cost, 6),
-                "usd_per_1000_messages": round(per_call_cost * 1000, 4),
-                "basis": "gpt-6-luna illustrative list prices (pricing.yaml)",
+                "total_pseudonymization_cost_usd": round(total_cost, 4),
+                "usd_per_1000_messages": (
+                    round(total_cost / self.messages * 1000, 4)
+                    if self.messages
+                    else None
+                ),
+                "includes_retries_and_repairs": True,
+                "basis": "measured model calls × calibrated per-call tokens × gpt-6-luna illustrative list prices (pricing.yaml)",
             },
             **self.extra,
         }
@@ -811,15 +831,10 @@ def main() -> int:
         container.start()
         database_url = container.get_connection_url()
     try:
-        saved = os.environ.get("DATABASE_URL")
-        os.environ["DATABASE_URL"] = ""
-        try:
-            run_migrations(database_url.replace("+psycopg", ""))
-        finally:
-            if saved is not None:
-                os.environ["DATABASE_URL"] = saved
-            else:
-                os.environ.pop("DATABASE_URL", None)
+        # Fail closed on non-local hosts; the explicitly passed URL wins
+        # over any DATABASE_URL in the environment (env.py precedence fix).
+        assert_local_database(database_url)
+        run_migrations(database_url.replace("+psycopg", ""))
         engine = create_async_engine(database_url, pool_pre_ping=True)
 
         async def run() -> RunResult:
@@ -855,16 +870,25 @@ def main() -> int:
     if args.scenario == "scale" and args.children == 7000:
         # The 7000-children profile samples 700 children and
         # extrapolates — clearly labeled, never presented as measured.
+        # The extrapolation uses THIS run's measured messages-per-model-
+        # call ratio (validated against the live WAHA replay's observed
+        # batch distribution), never an assumed constant.
+        per_call = summary["cost"]["usd_per_pseudonymization_call"]
+        messages_per_call = summary["messages_per_model_call"]
+        daily_messages_per_child = 30
+        daily_calls_per_child = daily_messages_per_child / messages_per_call
         summary["extrapolation"] = {
             "sampled_children": result.children,
-            "estimated_daily_messages_per_child": 30,
+            "assumed_daily_messages_per_child": daily_messages_per_child,
+            "measured_messages_per_model_call": messages_per_call,
             "estimated_daily_cost_per_child_usd": round(
-                30 / 5 * summary["cost"]["usd_per_pseudonymization_call"], 4
+                daily_calls_per_child * per_call, 4
             ),
             "estimated_monthly_cost_per_child_usd": round(
-                30 / 5 * summary["cost"]["usd_per_pseudonymization_call"] * 30, 4
+                daily_calls_per_child * per_call * 30, 4
             ),
-            "note": "extrapolated from the sampled run and the measured per-call cost",
+            "note": "extrapolated from the sampled run, its measured "
+            "messages-per-call ratio and the per-call list-price cost",
         }
     payload = {
         "echo_commit": _git_sha(_REPO_ROOT),

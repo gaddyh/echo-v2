@@ -72,18 +72,50 @@ def _sync_url(async_url: str) -> str:
     return async_url
 
 
+#: Hosts an evaluation/replay/load-test runner may touch without an
+#: explicit override. Everything else (any remote host — production
+#: included) requires the loud ``allow_remote`` opt-in.
+_LOCAL_DATABASE_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def assert_local_database(database_url: str, *, allow_remote: bool = False) -> None:
+    """Fail closed unless the URL points at a local database.
+
+    Phase 2D safeguard: evaluation, replay and load-test runners must
+    never migrate or write a remote (production) database by accident.
+    Testcontainers publish their ports on localhost, so local-only is
+    the default; ``allow_remote=True`` is the explicit operator
+    opt-in for a deliberate remote scratch database.
+    """
+    if allow_remote:
+        return
+    from urllib.parse import urlsplit
+
+    host = (urlsplit(database_url).hostname or "").lower()
+    if host not in _LOCAL_DATABASE_HOSTS:
+        raise ValueError(
+            f"refusing to run against non-local database host {host!r} — "
+            "evaluation/replay/load runners are local-only by default; pass "
+            "allow_remote=True (a deliberate operator decision) to override"
+        )
+
+
 def run_migrations(database_url: str) -> None:
     """Apply Alembic migrations to head, synchronously.
 
     Uses ``create_engine()`` (sync) against the same ``postgresql+psycopg://``
     URL. Intended for tests and programmatic bootstrap; production may prefer
-    the ``alembic`` CLI.
+    the ``alembic`` CLI. The passed URL is handed to env.py through
+    ``config.attributes`` so it ALWAYS wins over a ``DATABASE_URL``
+    environment variable — a migration pointed at a specific (test)
+    database can never be silently redirected elsewhere.
     """
     from alembic import command
     from alembic.config import Config
 
     cfg = Config(str(_ALEMBIC_INI))
     cfg.set_main_option("sqlalchemy.url", _sync_url(database_url))
+    cfg.attributes["database_url"] = _sync_url(database_url)
     # The migrations directory is resolved relative to alembic.ini.
     command.upgrade(cfg, "head")
 
