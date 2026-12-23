@@ -1847,6 +1847,105 @@ class GuardIdentityKeyCheckRow(Base):
     )
 
 
+class GuardExternalEntityStateRow(Base):
+    """The durable external-entity registry state for one scope (Phase 2B).
+
+    One row per (monitored child, chat) scope, keyed ONLY by the
+    domain-separated HMAC scope fingerprint. ``version`` is the
+    monotonic compare-and-swap token for staged commits (a concurrent
+    commit refuses as stale); ``next_entity_number`` is the protected
+    E-label counter; ``runtime_version`` pins the
+    identity-pseudonymization runtime the alias fingerprints were
+    computed under (a changed runtime refuses loudly instead of
+    silently forking the entity namespace). Rows cascade with the
+    monitored child's account deletion; nothing reads or writes the
+    table until Phase 2C wires ingestion.
+    """
+
+    __tablename__ = "guard_external_entity_states"
+
+    scope_hash: Mapped[str] = mapped_column(Text, primary_key=True)
+    monitored_child_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    next_entity_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    runtime_version: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "scope_hash ~ '^[0-9a-f]{64}$'",
+            name="guard_external_entity_states_scope_check",
+        ),
+        CheckConstraint(
+            "version >= 0", name="guard_external_entity_states_version_check"
+        ),
+        CheckConstraint(
+            "next_entity_number >= 1",
+            name="guard_external_entity_states_counter_check",
+        ),
+        Index(
+            "ix_guard_external_entity_states_child",
+            "monitored_child_id",
+        ),
+    )
+
+
+class GuardExternalEntityRow(Base):
+    """One permanent external-entity alias mapping (Phase 2B).
+
+    The alias fingerprint is the pinned identity-pseudonymization
+    runtime's domain-separated HMAC of a normalized name, bound to
+    the scope — the only representation persisted (never the original
+    name or alias, never reversible). One alias fingerprint maps to
+    exactly one label per scope (unique constraint); several aliases
+    of ONE person legitimately share a label, so the label column is
+    not unique — two people never share a label by construction (the
+    counter, the version compare-and-swap and the conflict checks).
+    Labels are never rotated or recycled. Rows cascade with the
+    monitored child's account deletion, matching the messages
+    lifecycle.
+    """
+
+    __tablename__ = "guard_external_entities"
+
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    monitored_child_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    scope_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    alias_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    entity_label: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "scope_hash",
+            "alias_hash",
+            name="guard_external_entities_scope_alias_key",
+        ),
+        CheckConstraint(
+            "entity_label ~ '^E[1-9][0-9]*$'",
+            name="guard_external_entities_label_check",
+        ),
+        CheckConstraint(
+            "scope_hash ~ '^[0-9a-f]{64}$' AND alias_hash ~ '^[0-9a-f]{64}$'",
+            name="guard_external_entities_fingerprint_check",
+        ),
+        Index("ix_guard_external_entities_child", "monitored_child_id"),
+    )
+
+
 class GuardExposureDeliveryRow(Base):
     """Exposure-only delivery state, separate from Security delivery."""
 

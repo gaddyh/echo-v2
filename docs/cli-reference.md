@@ -129,6 +129,34 @@ Canonical dataset validation runs offline in the normal suite
 (`tests/evaluation/guard/test_canonical_gold_contract.py` and the
 other contract tests — no markers, no API calls).
 
+## Identity pseudonymization evaluation (Phase 2B; COST only with --live)
+
+The standalone pseudonymization service (pinned
+`guardmyteen_ai` identity-pseudonymization-v3 runtime; see
+`docs/architecture/guard.md` → "Identity pseudonymization service").
+Default invocation is a LOCAL READ-ONLY dataset validation — no model
+calls. `--live` runs the approved synthetic identity fixtures (or an
+operator-supplied identity-gold dataset via `--dataset`, e.g. the
+privacy-scrubbed guardmyteen production identity gold) through the
+Echo service on the real model. Safety class: EXTERNAL API COSTS with
+`--live` (23 cases × `--repeat` model-backed pseudonymization runs);
+`--baseline <previous --output file>` prints a category-level pass-rate
+comparison against a recorded run. Live runs force
+`LANGSMITH_TRACING=false` (raw names never reach a tracing service),
+require `OPENAI_API_KEY` + `GUARD_PSEUDONYMIZATION_MODEL` (or
+`--model`), and write results only under the git-ignored
+`tests/evaluation/results/` (or `--output`). Offline regression
+coverage of the service runs in the normal suite with mocked
+providers (no markers, no API calls), including the synthetic WAHA
+identity batch replay.
+
+```bash
+.venv/bin/python scripts/evaluate_guard_pseudonymization.py                       # validate dataset only
+.venv/bin/python scripts/evaluate_guard_pseudonymization.py --live --repeat 3    # synthetic fixtures, real model
+.venv/bin/python scripts/evaluate_guard_pseudonymization.py --live \
+  --dataset /path/to/production_identity_gold_v3.json --output /tmp/idgold.json
+```
+
 ## Waiting-for-me (WFM) evaluation suites (real LLM calls — COST)
 
 ```bash

@@ -92,7 +92,14 @@ Migrations: `src/echo_v2/persistence/alembic/versions/` (head
   (`requires_review`) persist as semantic-uncertainty nulls for human
   review (never negatives, no automatic retry), technical cognitive
   failures retry with backoff, and it is not activated in production
-  pending explicit cutover approval.
+  pending explicit cutover approval. Pseudonymization Phase 2A (the
+  persistent participant identity registry, default off, standalone)
+  and Phase 2B (the standalone identity-pseudonymization service and
+  durable external-entity registry on the pinned runtime —
+  `GUARD_PSEUDONYMIZATION_MODEL` unset by default: zero AI calls in
+  legacy operation; nothing in the production pipeline constructs it)
+  are implemented; Phase 2C (ingestion wiring before the first durable
+  database write) is not.
 - Full procedures: `docs/engineering-procedures.md`
   (investigation, planning, implementation, evaluation, datasets,
   production investigation, database safety, documentation

@@ -310,24 +310,29 @@ single-row `guard_identity_key_checks` HMAC-key verification table
   prior mappings become unreachable, which is exactly why the
   mismatch refusal exists).
 - **Canonical sender identity** (`canonicalize_participant_identity`)
-  — STRICT validation of WAHA/GOWS identifiers: only the supported
-  namespaces (`@s.whatsapp.net`, `@c.us`, `@lid`, `@g.us`,
-  `@newsletter`) with ASCII-digit user parts are valid. Authoritative
-  equivalences merge into one canonical identity — case/whitespace
-  folding, ONE valid `:<digits>` per-device suffix stripped
-  (`972…:70@s.whatsapp.net` → `972…@s.whatsapp.net`, `123:0@lid` →
-  `123@lid`), the `@c.us` rendering equals the `@s.whatsapp.net`
-  server form (verified against the WAHA session `me` object, which
-  reports one account as both), and a bare ASCII-digit token (a
-  phone number) equals its phone JID. Anything else resolves to an
-  explicit `invalid` status and allocation is refused — never
-  silently coerced: display-name-shaped values (identifiers are never
-  inferred from names), malformed JIDs (non-digit or `+`-prefixed
-  user parts, empty user parts), invalid device suffixes
-  (`user:abc@…`, `user:0:1@…`, `user:@…`) and unsupported namespaces
-  (`@broadcast`, unknown servers). Blank/absent identities resolve to
-  `missing`. Extending the supported set requires live verification
-  of the real identifier shape first.
+  — STRICT validation of WAHA/GOWS identifiers: only the PERSON
+  namespaces (`@s.whatsapp.net`, `@c.us`, `@lid`) with ASCII-digit
+  user parts are valid for third-party participants.
+  `canonicalize_chat_identity` additionally accepts the CHAT-only
+  namespaces (`@g.us` groups, `@newsletter` channels) — a
+  group/channel identifier is never a person, so participant
+  allocation refuses it (Phase 2A gap closed in Phase 2B).
+  Authoritative equivalences merge into one canonical identity —
+  case/whitespace folding, ONE valid `:<digits>` per-device suffix
+  stripped (`972…:70@s.whatsapp.net` → `972…@s.whatsapp.net`,
+  `123:0@lid` → `123@lid`), the `@c.us` rendering equals the
+  `@s.whatsapp.net` server form (verified against the WAHA session
+  `me` object, which reports one account as both), and a bare
+  ASCII-digit token (a phone number) equals its phone JID. Anything
+  else resolves to an explicit `invalid` status and allocation is
+  refused — never silently coerced: display-name-shaped values
+  (identifiers are never inferred from names), malformed JIDs
+  (non-digit or `+`-prefixed user parts, empty user parts), invalid
+  device suffixes (`user:abc@…`, `user:0:1@…`, `user:@…`),
+  group/newsletter identifiers as participants and unsupported
+  namespaces (`@broadcast`, unknown servers). Blank/absent
+  identities resolve to `missing`. Extending the supported sets
+  requires live verification of the real identifier shape first.
 - **LID-to-phone mapping (investigated, verified facts)**: WhatsApp
   addresses the same person over two namespaces — phone-number JIDs
   and LIDs — and NO authoritative third-party LID↔phone mapping is
@@ -369,6 +374,215 @@ single-row `guard_identity_key_checks` HMAC-key verification table
   FK `ON DELETE CASCADE`). Batch allocation
   (`resolve_or_allocate_batch`) is idempotent, ordered and
   all-or-nothing at the resolution layer.
+- **Phase 2A gaps closed in Phase 2B**: group (`@g.us`) and
+  newsletter (`@newsletter`) identifiers are CHAT namespaces only —
+  `canonicalize_participant_identity` refuses them for third-party
+  participant allocation (a label would stand for the group/channel
+  itself, not a person) while `canonicalize_chat_identity` keeps
+  accepting them for scopes; and first-ever key-verification
+  initialization refuses (`GuardIdentityVerificationMissingError`)
+  when participant OR external-entity mappings already exist without
+  a verification record (unverifiable provenance is never silently
+  re-initialized under a possibly different secret — restore the
+  `guard_identity_key_checks` record or follow the documented
+  rotation procedure).
+
+### Identity pseudonymization service (pseudonymization Phase 2B)
+
+Implemented and standalone — NOT wired into production ingestion
+(Phase 2C connects it ahead of the first durable database write;
+`GUARD_IDENTITY_MODE=legacy` remains the default, nothing in the
+running pipeline constructs the service, and no production model
+calls occur). Components: `services/guard_pseudonymization.py` (the
+service), `services/guard_external_entity_registry.py` (the durable
+external-entity state types and staging contract),
+`persistence/postgres_guard_external_entity.py` (the repository) and
+the `guard_external_entity_states` + `guard_external_entities` tables
+(migration `0091`).
+
+- **Single HMAC-secret authority**: the service is constructed with
+  the dedicated `GUARD_IDENTITY_HMAC_SECRET` and uses it EXCLUSIVELY
+  — the request contract carries no secret, so the service and both
+  registries (participant + external-entity) can never diverge on key
+  material. A state loaded under a different secret diverges
+  detectably (its alias fingerprints no longer match), and the
+  repository's key verification refuses the load/commit outright. The
+  secret is stored representation-suppressed and appears in no log,
+  error or representation.
+- **Reused runtime, not a redesign**: the service wraps the pinned
+  `guardmyteen_ai` identity-pseudonymization runtime
+  (`IdentityPseudonymizer` — the frozen
+  `identity-pseudonymization-v3` detection prompt, plan repair loop
+  and the deterministic `apply_identity_plan` transform) exactly as
+  experimentally validated (reference commits `4b36e35`, `ab6586a` and
+  `b797978` — the latter two add the `monitored_child_aliases` input
+  contract and its contextual-corroboration refinement; the pyproject
+  pin; the cognitive modules are byte-identical to the previous pin).
+  The AI stage identifies person-name references and returns a
+  structured plan; the deterministic implementation validates
+  (exact-occurrence locating, Hebrew boundary/prefix rules,
+  participant-link corroboration, child-name protection, overlap
+  checks) and applies it with `ל־` connectors. Invalid plans are
+  repaired or refused — never silently downgraded, never a raw-data
+  fallback. The model can never create, renumber or override a P
+  identifier; it may only link a mention to an existing
+  roster/sender P identifier with corroboration.
+- **Input contract** (per monitored child + chat batch): the child's
+  configured name and known aliases, an OPAQUE chat scope, new
+  messages with authoritative preallocated P identifiers (validated
+  against `P[1-9][0-9]{0,3}` — raw phone numbers, JIDs and LIDs are
+  refused before any model call and never reach the model), the
+  trusted-upstream participant roster (P identifier → known display
+  names/aliases), up to 10 previously pseudonymized context messages
+  (passed through byte-identically, never re-transformed) and the
+  loaded external-entity registry state. Caller-visible message ids,
+  timestamps, ordering and metadata never reach the model (the model
+  sees request-local `M` identifiers) and are echoed back verbatim.
+- **External-entity (E) registry**: durable `E1, E2, …` labels for
+  named non-participants per (monitored child, chat) scope —
+  consistent across batches, restarts, workers and days, no daily or
+  weekly rotation, never recycled. Persisted rows carry ONLY
+  domain-separated HMAC-SHA256 fingerprints (the pinned runtime's
+  alias fingerprint of a normalized name, bound to the scope; the
+  scope keyed by its own domain-separated fingerprint) and labels —
+  never original names, aliases, phone numbers, JIDs or LIDs.
+  State is versioned: every commit runs under a per-scope advisory
+  lock with a version compare-and-swap — a concurrent batch's commit
+  that lands first refuses the second as stale
+  (`GuardExternalEntityStaleStateError`; nothing written, the caller
+  re-loads and re-runs). Conflicting alias assignments (an alias
+  fingerprint moving to a different label), scope-ownership
+  violations and runtime-version drift are refused loudly. All
+  repository methods accept a caller-managed `session` for the
+  Phase 2C atomic commit. Two people are NEVER assumed identical
+  because they share a name: the deterministic transform refuses
+  plans that would give distinct same-named entities durable
+  identities, and name-based fingerprints never merge distinct
+  labels. Staging is STRICTLY append-only (a snapshot that omits or
+  reassigns an existing mapping is refused), the E counter is
+  monotonically increasing (a lowered counter — identifier
+  recycling — is refused at both the staging conversion and the
+  repository), and `load_state` reads the state row AND its
+  mappings from ONE database snapshot (a single statement), so a
+  concurrent commit can never produce a torn read.
+- **Same-named external people across batches (known limitation)**:
+  two DIFFERENT people who share a name and appear in separate
+  batches receive the SAME durable E label — name-keyed fingerprints
+  cannot distinguish them, and name equality is explicitly NOT
+  authoritative identity resolution (pinned by a regression test).
+  Within one batch, distinct same-named entities are refused
+  outright. Authoritative disambiguation requires roster evidence
+  (Phase 2C); until then the conflation risk is accepted and
+  documented, never silently resolved.
+- **E-to-P promotion limitation (deliberate)**: when a person
+  previously labeled E later joins the roster (the Phase 2A registry
+  allocates a P label), the E mapping does NOT become the P label —
+  historical messages keep their E labels, new messages use the P
+  label, and NO automatic historical relabeling ever happens
+  (persisted messages are never silently rewritten). The same human
+  can hold an E label in one scope and a P label in another; name
+  similarity never establishes the equivalence.
+- **Known child aliases reach the detector**: the request carries
+  the child's known nicknames and the service passes them through
+  the pinned runtime's SUPPORTED structured input contract
+  (`context.monitored_child_aliases` — added in the pinned runtime
+  revisions `ab6586a`/`b797978`; the prompt explains the contract: a mention
+  matching a listed alias is `monitored_child` unless a roster
+  participant carries that same name (the collision rules); a close
+  single-character typo or expressive elongation additionally
+  requires contextual corroboration in the conversation). The
+  Echo-side deterministic protection is preserved unchanged: a plan
+  that would REPLACE a known child alias with a P/E label is
+  refused (exact, elongated and Hebrew-prefixed alias matching via
+  the pinned runtime's own semantics; typo tolerance is
+  model-level only — deterministic matching deliberately excludes
+  fuzzy distance, so an unmatched typo relies on the model's
+  classification and the review contract). Same-name collision
+  detection is unchanged: an alias or name shared with a roster
+  participant stays ambiguous.
+- **Deterministic ambiguity resolution (no model call)**: exactly the
+  two ambiguity classes the validated runtime defines as safe are
+  settled automatically — (1) an ambiguous mention corroborated as a
+  known child alias with NO roster collision resolves to
+  `monitored_child` (the text was preserved either way; only status
+  and counts change), and (2) an ambiguous mention matching a roster
+  alias that SEVERAL participants share resolves to `other_person`
+  (pseudonymized as an external entity — the runtime's own guidance;
+  never a guessed P identifier). Every amended plan is re-validated
+  by the pinned deterministic transform and the child-alias
+  protection; a failed or protection-violating amendment is discarded
+  in favor of the original review-required candidate. Every OTHER
+  ambiguity still requires review — the resolver never guesses a
+  participant, never weakens child protection, and adds no model
+  call. `auto_resolved_ambiguous` on the result reports the count.
+- **Result and failure contract**: explicit statuses — `ready`
+  (validated plan applied; staged entity state included), 
+  `review_required` (candidate messages returned for review only —
+  coverage gaps or ambiguous mentions; NO staged entity state, never
+  committed) and `unresolved` (no candidate: invalid input, invalid
+  or unrepaired plan, provider failure, timeout, or the Echo-side
+  child-alias protection). Results carry role counts, the coverage
+  candidate count, model calls, token usage (provider-reported;
+  `None` = missing telemetry, never zero), latency and a sanitized
+  failure code — never raw content, names or identifiers. Message
+  texts, the request and transformed messages are
+  representation-suppressed (`repr=False`) so they cannot leak
+  through logs, tracebacks or debug dumps; captured-log tests pin
+  this. Roster and child aliases are validated name-shaped —
+  identifier-shaped values (phone numbers, JID/LID shapes) are
+  refused before any model call, so raw identifiers never reach the
+  model through the roster or alias channel. A deterministic
+  Echo-side guard additionally refuses any plan that would REPLACE
+  a known child alias (nickname) with a P/E label, using the pinned
+  runtime's own surface-matching semantics.
+- **Model calls stay outside database transactions** (the Phase 2C
+  commit contract): load state → pseudonymize with no transaction
+  open → when (and only when) `ready`, commit the staged entity
+  state and the transformed messages in ONE caller-managed
+  transaction (repository methods join the caller's session); a
+  stale-version refusal is retried from the load. No partial
+  persistence, no raw-data fallback.
+- **Configuration** (dedicated, default-off): 
+  `GUARD_PSEUDONYMIZATION_MODEL` (unset = the stage is disabled —
+  zero AI calls, zero behavior change in legacy operation),
+  `GUARD_PSEUDONYMIZATION_TIMEOUT_SECONDS` (default 90) and
+  `GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY` (default 4) — the pinned
+  runtime's validated defaults. The provider is the existing
+  approved OpenAI infrastructure (the pinned package's
+  `OpenAIProvider` over a plain `httpx.AsyncClient`, `store: false`)
+  and reuses `GUARD_IDENTITY_HMAC_SECRET` for all fingerprints. The
+  raw-name detection stage is NEVER wrapped with a tracing client
+  and never routed to an unapproved provider; the AI usage ledger
+  wiring lands with Phase 2C (result-level token reporting is
+  implemented).
+- **Redaction requirements deferred to Phase 2C (explicit)**: this
+  stage pseudonymizes PERSON NAMES only. Phone numbers, URLs,
+  addresses and locations INSIDE message text, chat display names
+  and media-derived content are out of scope (the validated
+  runtime's documented boundary) and flow as authorized
+  analyzer-input message content — pinned by a passthrough test.
+  Phase 2C must decide and implement any additional text redaction
+  BEFORE the first durable database write if the privacy policy
+  requires it; the identity channels (senders, roster, aliases,
+  scope) are already identifier-free by validation.
+- **Evaluation**: CI covers the service adapter with mocked
+  providers (participant references, child nicknames/typos,
+  same-name participants, Hebrew homonyms/prefixes/elongations,
+  external entities across batches, immutable context, invalid
+  plans, provider failures, timeouts, ambiguous references,
+  coverage gaps, no raw-identity leakage, zero AI calls in legacy
+  operation) plus a synthetic WAHA identity batch replay
+  (`tests/persistence/test_guard_pseudonymization_waha_replay.py` —
+  the validated `waha-identity-replay-v1` fixture format on fictional
+  data, through the Phase 2A registry, the service and the durable
+  E registry with restart-between-batches, resend idempotency, an
+  injected rollback and revision conflicts). The separate live
+  evaluation command
+  (`scripts/evaluate_guard_pseudonymization.py --live`) runs the
+  approved synthetic identity fixtures (ported into
+  `tests/evaluation/pseudonymization/identity_fixtures_v1.json`) or
+  an operator-supplied identity-gold dataset against the real model,
+  with baseline comparison — see `docs/cli-reference.md`.
 
 ### Atomic batch commit and duplicate prevention
 

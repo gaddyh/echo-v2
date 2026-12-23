@@ -134,8 +134,11 @@ _logger = logging.getLogger("echo_v2.services.guard_cognitive_analyzer")
 
 #: The pinned ``guardmyteen_ai`` dependency revision (the pyproject.toml
 #: direct reference). Asserted against pyproject.toml in tests so the
-#: recorded revision can never drift from the installed pin.
-COGNITIVE_PACKAGE_REVISION = "979a50c764a60157f89c4f4d10863891d5c0f8cf"
+#: recorded revision can never drift from the installed pin. The
+#: identity-pseudonymization pin bumps (4b36e35, ab6586a, b797978)
+#: left the
+#: cognitive modules byte-identical to the original 979a50c pin.
+COGNITIVE_PACKAGE_REVISION = "b797978606c635aba37d89766271992dae2f78c9"
 
 #: The Echo adapter version — bumped when the adapter mapping changes.
 COGNITIVE_GUARD_ANALYZER_VERSION = "2026-12-21.1"
