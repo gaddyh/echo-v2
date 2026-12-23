@@ -39,12 +39,16 @@ prod = [
     "langsmith==0.16.7",
     "google-genai>=1.0.0",
     "pyyaml>=6.0",
-    # Pinned Cognitive Analyzer (guardmyteen_ai). The package requires
-    # Python >= 3.12 while this project deliberately keeps
-    # requires-python >= 3.10 (see AGENTS.md) — the environment marker
-    # installs it only where the runtime supports it (CI and production
-    # are Python 3.13). Never track the branch head; always a commit SHA.
-    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@979a50c764a60157f89c4f4d10863891d5c0f8cf ; python_version >= '3.12'",
+    # Pinned guardmyteen_ai runtime (Cognitive Analyzer + identity
+    # pseudonymization). The package requires Python >= 3.12 while this
+    # project deliberately keeps requires-python >= 3.10 (see AGENTS.md)
+    # — the environment marker installs it only where the runtime
+    # supports it (CI and production are Python 3.13). Never track the
+    # branch head; always a commit SHA. The 4b36e35 pin adds the
+    # identity-pseudonymization modules (Phase 2B) on top of the frozen
+    # cognitive runtime; the cognitive modules are byte-identical to the
+    # previous 979a50c pin.
+    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@4b36e359c075d9b5cb5541adbbbc824ca3596c75 ; python_version >= '3.12'",
 ]
 dev = [
     "pytest>=7.0",
@@ -67,7 +71,7 @@ dev = [
     "langsmith==0.16.7",
     "google-genai>=1.0.0",
     "pyyaml>=6.0",
-    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@979a50c764a60157f89c4f4d10863891d5c0f8cf ; python_version >= '3.12'",
+    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@4b36e359c075d9b5cb5541adbbbc824ca3596c75 ; python_version >= '3.12'",
 ]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -33,6 +33,7 @@ from echo_v2.services.guard_identity_registry import (
     GuardIdentityResolutionError,
     GuardIdentitySecretError,
     GuardIdentitySecretMismatchError,
+    GuardIdentityVerificationMissingError,
     GuardParticipantIdentityRegistry,
     key_verification_fingerprint,
     parse_guard_identity_hmac_secret,
@@ -83,6 +84,26 @@ def _registry(
         PostgresGuardParticipantIdentityRepository(session_factory),
         hmac_secret=secret,
     )
+
+
+async def _seed_key_check(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    secret: bytes = SECRET,
+) -> None:
+    """Pin the key-verification row directly — fixtures that seed
+    mappings via raw SQL bypass the allocation path, so they must
+    establish the pin the way a prior normal allocation would have
+    (otherwise the missing-record guard correctly refuses)."""
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO guard_identity_key_checks (id, key_fingerprint) "
+                "VALUES (1, :fingerprint) ON CONFLICT (id) DO NOTHING"
+            ),
+            {"fingerprint": key_verification_fingerprint(secret)},
+        )
+        await session.commit()
 
 
 # --------------------------------------------------------------------------
@@ -424,6 +445,7 @@ async def test_identifier_exhaustion_is_explicit(session_factory, clean_db) -> N
     labels are never recycled and never widened past the contract."""
     child = await _insert_user(session_factory, "+972500000112")
     registry = _registry(session_factory)
+    await _seed_key_check(session_factory)
     scope = scope_fingerprint(
         SECRET, monitored_child_id=child, canonical_chat_id=GROUP_CHAT
     )
@@ -550,6 +572,112 @@ async def test_secret_change_across_restart_is_refused(
         await _registry(session_factory).resolve_or_allocate(child, GROUP_CHAT, RAW_JID)
         == "P1"
     )
+
+
+async def test_missing_key_record_with_participant_mappings_refuses_allocation(
+    session_factory, clean_db
+) -> None:
+    """Phase 2A gap (closed in Phase 2B): when the verification record
+    is missing but PARTICIPANT mappings already exist, initializing a
+    fresh record under the currently-configured secret is refused —
+    the provenance of every existing fingerprint would be unknown."""
+    child = await _insert_user(session_factory, "+972500000141")
+    await _registry(session_factory).resolve_or_allocate(child, GROUP_CHAT, RAW_JID)
+    # Simulate record loss: the verification row was dropped while
+    # mappings remain.
+    async with session_factory() as session:
+        await session.execute(text("DELETE FROM guard_identity_key_checks"))
+        await session.commit()
+    with pytest.raises(GuardIdentityVerificationMissingError) as excinfo:
+        await _registry(session_factory).resolve_or_allocate(
+            child, GROUP_CHAT, OTHER_PHONE_JID
+        )
+    message = str(excinfo.value)
+    assert "guard_identity_key_checks" in message
+    assert "5f" * 32 not in message
+    # Nothing was allocated or re-initialized by the refused call.
+    async with session_factory() as session:
+        participants = (
+            await session.execute(
+                text("SELECT count(*) FROM guard_participant_identities")
+            )
+        ).scalar_one()
+        checks = (
+            await session.execute(
+                text("SELECT count(*) FROM guard_identity_key_checks")
+            )
+        ).scalar_one()
+    assert participants == 1
+    assert checks == 0
+
+
+async def test_missing_key_record_with_only_entity_mappings_refuses_allocation(
+    session_factory, clean_db
+) -> None:
+    """The same refusal when only EXTERNAL-ENTITY mappings exist (no
+    participant row at all): unverifiable provenance is never
+    silently re-initialized."""
+    child = await _insert_user(session_factory, "+972500000142")
+    # Create external-entity state WITHOUT any participant allocation
+    # (e.g. a batch where only the monitored child sent messages and
+    # mentioned external people).
+    from guardmyteen_ai.identity_pseudonymizer import ChatIdentityRegistry
+
+    from echo_v2.persistence.postgres_guard_external_entity import (
+        PostgresGuardExternalEntityRepository,
+    )
+    from echo_v2.services.guard_external_entity_registry import (
+        staged_external_entity_state,
+    )
+
+    scope = "entity-only-scope"
+    repo = PostgresGuardExternalEntityRepository(session_factory, hmac_secret=SECRET)
+    state = await repo.load_state(monitored_child_id=child, scope=scope)
+    snapshot = dict(ChatIdentityRegistry(key=SECRET, scope=scope).snapshot())
+    snapshot["entities"] = {
+        "aa" * 32: "E1",
+    }
+    snapshot["next_e"] = 2
+    await repo.commit_staged(
+        monitored_child_id=child,
+        staging=staged_external_entity_state(state, snapshot),
+    )
+    async with session_factory() as session:
+        await session.execute(text("DELETE FROM guard_identity_key_checks"))
+        await session.commit()
+    with pytest.raises(GuardIdentityVerificationMissingError):
+        await _registry(session_factory).resolve_or_allocate(child, GROUP_CHAT, RAW_JID)
+
+
+async def test_group_and_newsletter_senders_are_refused_at_allocation(
+    session_factory, clean_db
+) -> None:
+    """Phase 2A gap (closed in Phase 2B): a group or newsletter JID is
+    a CHAT identity, never a third-party person — the allocation
+    refuses before any write (a label would stand for the
+    group/channel itself)."""
+    child = await _insert_user(session_factory, "+972500000143")
+    registry = _registry(session_factory)
+    with pytest.raises(GuardIdentityResolutionError):
+        await registry.resolve_or_allocate(child, GROUP_CHAT, GROUP_CHAT)
+    with pytest.raises(GuardIdentityResolutionError):
+        await registry.resolve_or_allocate(
+            child, GROUP_CHAT, "120363402083931628@newsletter"
+        )
+    with pytest.raises(GuardIdentityResolutionError):
+        await registry.resolve_or_allocate_batch(
+            child, GROUP_CHAT, [RAW_JID, GROUP_CHAT]
+        )
+    # Nothing was allocated by the refused calls; the same chat JID
+    # remains a valid CHAT identity for scope allocation.
+    async with session_factory() as session:
+        participants = (
+            await session.execute(
+                text("SELECT count(*) FROM guard_participant_identities")
+            )
+        ).scalar_one()
+    assert participants == 0
+    assert await registry.resolve_or_allocate(child, GROUP_CHAT, RAW_JID) == "P1"
 
 
 async def test_key_verification_persists_only_a_fingerprint(
@@ -926,6 +1054,7 @@ async def test_capacity_is_checked_before_any_insert_survives_catch_and_commit(
     no partial allocation — no mapping rows were ever written."""
     child = await _insert_user(session_factory, "+972500000160")
     registry = _registry(session_factory)
+    await _seed_key_check(session_factory)
     scope = scope_fingerprint(
         SECRET, monitored_child_id=child, canonical_chat_id=GROUP_CHAT
     )

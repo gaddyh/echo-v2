@@ -28,8 +28,12 @@ identifier shapes (supported namespaces, ASCII-digit user parts, one
 valid ``:<digits>`` device suffix); malformed JIDs, invalid device
 suffixes, unsupported namespaces and display-name-shaped values are
 rejected explicitly — identifiers are never inferred from display
-names. The known LID-vs-phone-namespace limitation (no authoritative
-third-party roster) is documented in the architecture documentation.
+names. Group (``@g.us``) and newsletter (``@newsletter``)
+identifiers are CHAT namespaces only: they are accepted for chat
+scope identities and refused for third-party participant identities
+(a group/channel is never a person). The known LID-vs-phone-namespace
+limitation (no authoritative third-party roster) is documented in the
+architecture documentation.
 
 Monitored-child contract: the registry allocates third-party
 identities ONLY. The monitored child is identified explicitly and
@@ -64,6 +68,7 @@ __all__ = [
     "GuardIdentityResolutionError",
     "GuardIdentitySecretError",
     "GuardIdentitySecretMismatchError",
+    "GuardIdentityVerificationMissingError",
     "GuardParticipantIdentityRegistry",
     "canonicalize_chat_identity",
     "canonicalize_participant_identity",
@@ -91,12 +96,17 @@ _MIN_SECRET_BYTES = 32
 _DIGITS_ONLY = re.compile(r"[0-9]+")
 
 # JID server namespaces with authoritative normalization rules (see
-# canonicalize_participant_identity). WhatsApp addresses people over
-# two namespaces: phone-number JIDs and LIDs. STRICT validation: any
-# other namespace is rejected (allocation refused loudly) — extending
-# the set requires live verification of the real identifier shape.
+# canonicalize_participant_identity). WhatsApp addresses PEOPLE over
+# two namespaces only: phone-number JIDs and LIDs. Group (``@g.us``)
+# and newsletter (``@newsletter``) identifiers are CHAT identities —
+# a value in those namespaces is never a third-party participant, so
+# participant allocation refuses it loudly (never a silent label for
+# the group/channel itself). STRICT validation in both directions:
+# any other namespace is rejected; extending a set requires live
+# verification of the real identifier shape.
 _PHONE_SERVERS = frozenset({"s.whatsapp.net", "c.us"})
-_SUPPORTED_SERVERS = _PHONE_SERVERS | {"lid", "g.us", "newsletter"}
+_PARTICIPANT_SERVERS = _PHONE_SERVERS | {"lid"}
+_CHAT_SERVERS = _PHONE_SERVERS | {"lid", "g.us", "newsletter"}
 
 # Domain-separation tags — the first element of every canonical
 # fingerprint serialization, so a scope fingerprint can never collide
@@ -141,6 +151,23 @@ class GuardIdentitySecretMismatchError(RuntimeError):
     so every label would start over). The message names neither the
     secret nor any fingerprint. A deliberate rotation is a documented
     operator procedure, never automatic.
+    """
+
+
+class GuardIdentityVerificationMissingError(RuntimeError):
+    """The HMAC key-verification record is missing while identity
+    mappings already exist.
+
+    The single-row ``guard_identity_key_checks`` pin is established by
+    the first-ever allocation; a missing record alongside existing
+    participant or external-entity mappings means the provenance of
+    every existing fingerprint is unknown (the record was dropped, or
+    the mappings predate the verification mechanism). Initializing a
+    fresh record under the currently-configured secret could silently
+    fork the identity namespace, so initialization is REFUSED — the
+    operator restores the verification record or follows the
+    documented rotation procedure. The message names neither the
+    secret, any fingerprint nor any mapping value.
     """
 
 
@@ -228,7 +255,7 @@ def _strip_device(user_part: str) -> str | None:
     return user
 
 
-def _canonicalize(raw: str) -> CanonicalParticipantIdentity:
+def _canonicalize(raw: str, servers: frozenset[str]) -> CanonicalParticipantIdentity:
     value = raw.strip().lower()
     if not value:
         return CanonicalParticipantIdentity("missing", None)
@@ -241,9 +268,10 @@ def _canonicalize(raw: str) -> CanonicalParticipantIdentity:
             return CanonicalParticipantIdentity("resolved", f"{value}@s.whatsapp.net")
         return CanonicalParticipantIdentity("invalid", None)
     user_part, _, server = value.rpartition("@")
-    if server not in _SUPPORTED_SERVERS:
-        # Unsupported namespace — never allocated; extending the set
-        # requires live verification of the real identifier shape.
+    if server not in servers:
+        # Unsupported namespace for this identity kind — never
+        # allocated; extending the set requires live verification of
+        # the real identifier shape.
         return CanonicalParticipantIdentity("invalid", None)
     user = _strip_device(user_part)
     if user is None or not _DIGITS_ONLY.fullmatch(user):
@@ -283,7 +311,12 @@ def canonicalize_participant_identity(raw: str | None) -> CanonicalParticipantId
       ``user:0:1@…``), empty user parts;
     - unsupported namespaces (``@broadcast``, unknown servers) —
       extending the supported set requires live verification of the
-      real identifier shape first.
+      real identifier shape first;
+    - group and newsletter identifiers (``…@g.us``, ``…@newsletter``)
+      — those namespaces address CHATS, never third-party people, so
+      a participant identity in either namespace is refused before
+      any allocation (a label would silently stand for the group or
+      channel itself, not a person).
 
     Blank/absent identities resolve to ``missing``.
 
@@ -303,20 +336,26 @@ def canonicalize_participant_identity(raw: str | None) -> CanonicalParticipantId
     """
     if not isinstance(raw, str):
         return CanonicalParticipantIdentity("missing", None)
-    return _canonicalize(raw)
+    return _canonicalize(raw, _PARTICIPANT_SERVERS)
 
 
 def canonicalize_chat_identity(raw: str | None) -> CanonicalParticipantIdentity:
-    """Canonicalize one chat identity with the sender rules.
+    """Canonicalize one chat identity.
 
-    Chat JIDs live in the same namespaces as senders (``@g.us``,
-    ``@newsletter``, ``@lid`` private chats, phone-JID private chats),
-    so the authoritative equivalences of
-    :func:`canonicalize_participant_identity` apply unchanged. The
-    same canonicalization must be used for a chat by every caller, or
-    one physical chat could split into two registry scopes.
+    Chat JIDs live in the same person namespaces as senders
+    (``@lid`` private chats, phone-JID private chats) PLUS the
+    chat-only namespaces ``@g.us`` (groups) and ``@newsletter``
+    (channels), so the authoritative equivalences of
+    :func:`canonicalize_participant_identity` apply unchanged and the
+    two chat-only namespaces are additionally accepted here (they are
+    rejected for participants — a group/channel identifier is never a
+    person). The same canonicalization must be used for a chat by
+    every caller, or one physical chat could split into two registry
+    scopes.
     """
-    return canonicalize_participant_identity(raw)
+    if not isinstance(raw, str):
+        return CanonicalParticipantIdentity("missing", None)
+    return _canonicalize(raw, _CHAT_SERVERS)
 
 
 def _canonical_json(parts: Sequence[str]) -> str:

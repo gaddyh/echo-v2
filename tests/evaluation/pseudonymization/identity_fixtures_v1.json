@@ -1,0 +1,859 @@
+{
+  "version": "echo-identity-fixtures-v1",
+  "source": {
+    "origin": "ported-synthetic",
+    "provenance": "The 22 synthetic identity-linking fixtures from the experimentally validated guardmyteen_ai identity-pseudonymization experiment (experiments/evaluate_identity_detection.py at pinned commit 4b36e35), transcribed verbatim into the Echo evaluation dataset format. Fully synthetic fictional data — no production conversation content. The prompts, plans and deterministic transform are the pinned package's own (identity-pseudonymization-v3); this dataset only pins expected behavior for the Echo adapter.",
+    "case_count": 23,
+    "counts": {
+      "participant-link": 1,
+      "child-nickname": 1,
+      "no-roster-external": 1,
+      "explicit-self-id": 1,
+      "homonym": 1,
+      "word-boundary": 1,
+      "same-name-ambiguous": 1,
+      "same-name-distinct-verified-aliases": 1,
+      "distinct-external": 1,
+      "sunlight-two-name-homonyms": 1,
+      "sunlight-person-then-noun": 1,
+      "sunlight-cross-message-context": 1,
+      "sunlight-both-active-participants": 1,
+      "sunlight-full-name-homonym": 1,
+      "sunlight-child-or": 1,
+      "sunlight-child-shemesh": 1,
+      "child-long-affectionate-nickname": 1,
+      "child-typo-and-correction": 1,
+      "child-cross-script-alias": 1,
+      "child-similar-other-name": 1,
+      "child-exact-name-collision": 1,
+      "child-uncertain-alias": 1,
+      "child-prefixed-name": 1
+    }
+  },
+  "cases": [
+    {
+      "case_id": "participant-link",
+      "category": "participant-link",
+      "roster": {
+        "P1": [
+          "שלומי"
+        ],
+        "P2": [
+          "דנה"
+        ]
+      },
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P1",
+            "text": "אני הולך"
+          },
+          {
+            "id": "M2",
+            "sender": "P2",
+            "text": "שלומי כועס. אמרתי לשלומי להירגע"
+          }
+        ]
+      },
+      "texts": [
+        "אני הולך",
+        "P1 כועס. אמרתי ל־P1 להירגע"
+      ],
+      "status": "ready",
+      "min_roles": {}
+    },
+    {
+      "case_id": "child-nickname",
+      "category": "child-nickname",
+      "roster": {
+        "P1": [
+          "שירה"
+        ]
+      },
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P1",
+            "text": "מיקוש, תבואי אליי"
+          },
+          {
+            "id": "M2",
+            "sender": "מיקה (monitored child)",
+            "text": "מיקמק זה הכינוי שלי"
+          },
+          {
+            "id": "M3",
+            "sender": "P2",
+            "text": "שירה כבר הגיעה"
+          }
+        ]
+      },
+      "texts": [
+        "מיקוש, תבואי אליי",
+        "מיקמק זה הכינוי שלי",
+        "P1 כבר הגיעה"
+      ],
+      "status": "ready",
+      "min_roles": {
+        "monitored_child": 2,
+        "participant": 1
+      }
+    },
+    {
+      "case_id": "no-roster-external",
+      "category": "no-roster-external",
+      "roster": {},
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P1",
+            "text": "שלומי הגיע"
+          },
+          {
+            "id": "M2",
+            "sender": "P2",
+            "text": "אמרתי לשלומי להישאר"
+          }
+        ]
+      },
+      "texts": [
+        "E1 הגיע",
+        "אמרתי ל־E1 להישאר"
+      ],
+      "status": "ready",
+      "min_roles": {}
+    },
+    {
+      "case_id": "explicit-self-id",
+      "category": "explicit-self-id",
+      "roster": {},
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P1",
+            "text": "קוראים לי שלומי"
+          },
+          {
+            "id": "M2",
+            "sender": "P2",
+            "text": "שלומי הגיע"
+          }
+        ]
+      },
+      "texts": [
+        "קוראים לי P1",
+        "P1 הגיע"
+      ],
+      "status": "ready",
+      "min_roles": {}
+    },
+    {
+      "case_id": "homonym",
+      "category": "homonym",
+      "roster": {
+        "P1": [
+          "אור"
+        ]
+      },
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P2",
+            "text": "אור השמש חזק. אור הגיע"
+          }
+        ]
+      },
+      "texts": [
+        "אור השמש חזק. P1 הגיע"
+      ],
+      "status": "ready",
+      "min_roles": {}
+    },
+    {
+      "case_id": "word-boundary",
+      "category": "word-boundary",
+      "roster": {
+        "P2": [
+          "דנה"
+        ]
+      },
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P1",
+            "text": "יש סדנה מחר. דנה תגיע?"
+          },
+          {
+            "id": "M2",
+            "sender": "P3",
+            "text": "אמרתי לדנה לבוא"
+          }
+        ]
+      },
+      "texts": [
+        "יש סדנה מחר. P2 תגיע?",
+        "אמרתי ל־P2 לבוא"
+      ],
+      "status": "ready",
+      "min_roles": {}
+    },
+    {
+      "case_id": "same-name-ambiguous",
+      "category": "same-name-ambiguous",
+      "roster": {
+        "P1": [
+          "שלומי"
+        ],
+        "P2": [
+          "שלומי"
+        ]
+      },
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P3",
+            "text": "שלומי אמר שיגיע"
+          }
+        ]
+      },
+      "texts": [
+        "E1 אמר שיגיע"
+      ],
+      "status": "ready",
+      "min_roles": {}
+    },
+    {
+      "case_id": "same-name-distinct-verified-aliases",
+      "category": "same-name-distinct-verified-aliases",
+      "roster": {
+        "P1": [
+          "שלומי",
+          "שלומי כהן"
+        ],
+        "P2": [
+          "שלומי",
+          "שלומי לוי"
+        ]
+      },
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P3",
+            "text": "שלומי כהן בא, שלומי לוי לא מגיע"
+          }
+        ]
+      },
+      "texts": [
+        "P1 בא, P2 לא מגיע"
+      ],
+      "status": "ready",
+      "min_roles": {}
+    },
+    {
+      "case_id": "distinct-external",
+      "category": "distinct-external",
+      "roster": {},
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P1",
+            "text": "אלון ורונית הגיעו"
+          },
+          {
+            "id": "M2",
+            "sender": "P2",
+            "text": "דיברתי עם אלון"
+          }
+        ]
+      },
+      "texts": null,
+      "distinct_external_reference": true,
+      "status": "ready",
+      "min_roles": {}
+    },
+    {
+      "case_id": "sunlight-two-name-homonyms",
+      "category": "sunlight-two-name-homonyms",
+      "roster": {
+        "P1": [
+          "אור"
+        ],
+        "P2": [
+          "שמש"
+        ]
+      },
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P3",
+            "text": "אור שמש חזק היום. אור, תגיד לשמש להגיע"
+          }
+        ]
+      },
+      "texts": [
+        "אור שמש חזק היום. P1, תגיד ל־P2 להגיע"
+      ],
+      "status": "ready",
+      "min_roles": {
+        "participant": 2,
+        "not_person": 1
+      }
+    },
+    {
+      "case_id": "sunlight-person-then-noun",
+      "category": "sunlight-person-then-noun",
+      "roster": {
+        "P1": [
+          "אור"
+        ],
+        "P2": [
+          "שמש"
+        ]
+      },
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P3",
+            "text": "שמש, תגידי לאור שיגיע. כבר אין אור שמש בחצר"
+          }
+        ]
+      },
+      "texts": [
+        "P2, תגידי ל־P1 שיגיע. כבר אין אור שמש בחצר"
+      ],
+      "status": "ready",
+      "min_roles": {
+        "participant": 2,
+        "not_person": 1
+      }
+    },
+    {
+      "case_id": "sunlight-cross-message-context",
+      "category": "sunlight-cross-message-context",
+      "roster": {
+        "P1": [
+          "אור"
+        ],
+        "P2": [
+          "שמש"
+        ]
+      },
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P3",
+            "text": "אור שמש מסנוור פה"
+          },
+          {
+            "id": "M2",
+            "sender": "P3",
+            "text": "אור, תבקש משמש לענות לי"
+          },
+          {
+            "id": "M3",
+            "sender": "P1",
+            "text": "סבבה"
+          }
+        ]
+      },
+      "texts": [
+        "אור שמש מסנוור פה",
+        "P1, תבקש מ־P2 לענות לי",
+        "סבבה"
+      ],
+      "status": "ready",
+      "min_roles": {
+        "participant": 2,
+        "not_person": 1
+      }
+    },
+    {
+      "case_id": "sunlight-both-active-participants",
+      "category": "sunlight-both-active-participants",
+      "roster": {
+        "P1": [
+          "אור"
+        ],
+        "P2": [
+          "שמש"
+        ]
+      },
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P1",
+            "text": "אני בחצר"
+          },
+          {
+            "id": "M2",
+            "sender": "P3",
+            "text": "אור שמש חזק היום. אור, תגיד לשמש להגיע"
+          },
+          {
+            "id": "M3",
+            "sender": "P2",
+            "text": "אני כבר בדרך"
+          },
+          {
+            "id": "M4",
+            "sender": "P1",
+            "text": "סבבה"
+          }
+        ]
+      },
+      "texts": [
+        "אני בחצר",
+        "אור שמש חזק היום. P1, תגיד ל־P2 להגיע",
+        "אני כבר בדרך",
+        "סבבה"
+      ],
+      "status": "ready",
+      "min_roles": {
+        "participant": 2,
+        "not_person": 1
+      }
+    },
+    {
+      "case_id": "sunlight-full-name-homonym",
+      "category": "sunlight-full-name-homonym",
+      "roster": {
+        "P1": [
+          "אור שמש"
+        ]
+      },
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P2",
+            "text": "יש אור שמש בחצר. אור שמש, תבוא לפה"
+          }
+        ]
+      },
+      "texts": [
+        "יש אור שמש בחצר. P1, תבוא לפה"
+      ],
+      "status": "ready",
+      "min_roles": {
+        "participant": 1,
+        "not_person": 1
+      }
+    },
+    {
+      "case_id": "sunlight-child-or",
+      "category": "sunlight-child-or",
+      "roster": {
+        "P1": [
+          "שמש"
+        ]
+      },
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "אור"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P2",
+            "text": "יש אור שמש בחדר. אור, שמש כבר הגיע?"
+          },
+          {
+            "id": "M2",
+            "sender": "אור (monitored child)",
+            "text": "כן, שמש פה"
+          }
+        ]
+      },
+      "texts": [
+        "יש אור שמש בחדר. אור, P1 כבר הגיע?",
+        "כן, P1 פה"
+      ],
+      "status": "ready",
+      "min_roles": {
+        "monitored_child": 1,
+        "participant": 2
+      }
+    },
+    {
+      "case_id": "sunlight-child-shemesh",
+      "category": "sunlight-child-shemesh",
+      "roster": {
+        "P1": [
+          "אור"
+        ]
+      },
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "שמש"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P2",
+            "text": "יש אור שמש בחדר. שמש, תגידי לאור לבוא"
+          },
+          {
+            "id": "M2",
+            "sender": "שמש (monitored child)",
+            "text": "סבבה"
+          }
+        ]
+      },
+      "texts": [
+        "יש אור שמש בחדר. שמש, תגידי ל־P1 לבוא",
+        "סבבה"
+      ],
+      "status": "ready",
+      "min_roles": {
+        "monitored_child": 1,
+        "participant": 1
+      }
+    },
+    {
+      "case_id": "child-long-affectionate-nickname",
+      "category": "child-long-affectionate-nickname",
+      "roster": {
+        "P2": [
+          "שירה"
+        ]
+      },
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P1",
+            "text": "מיקושששש ילדה אהובה שלי, תבקשי משירה להגיע"
+          },
+          {
+            "id": "M2",
+            "sender": "מיקה (monitored child)",
+            "text": "כן זאת אני, אני באה"
+          }
+        ]
+      },
+      "texts": [
+        "מיקושששש ילדה אהובה שלי, תבקשי מ־P2 להגיע",
+        "כן זאת אני, אני באה"
+      ],
+      "status": "ready",
+      "min_roles": {
+        "monitored_child": 1,
+        "participant": 1
+      }
+    },
+    {
+      "case_id": "child-typo-and-correction",
+      "category": "child-typo-and-correction",
+      "roster": {
+        "P1": [
+          "דנה"
+        ]
+      },
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P2",
+            "text": "מיקא, דנה מחפשת אותך"
+          },
+          {
+            "id": "M2",
+            "sender": "מיקה (monitored child)",
+            "text": "כן זאת מיקה, אני פה"
+          }
+        ]
+      },
+      "texts": [
+        "מיקא, P1 מחפשת אותך",
+        "כן זאת מיקה, אני פה"
+      ],
+      "status": "ready",
+      "min_roles": {
+        "monitored_child": 2,
+        "participant": 1
+      }
+    },
+    {
+      "case_id": "child-cross-script-alias",
+      "category": "child-cross-script-alias",
+      "roster": {
+        "P1": [
+          "Shira"
+        ]
+      },
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P2",
+            "text": "Hey Mika, can you ask Shira to come?"
+          },
+          {
+            "id": "M2",
+            "sender": "מיקה (monitored child)",
+            "text": "Yes, Miki is my nickname"
+          },
+          {
+            "id": "M3",
+            "sender": "P2",
+            "text": "Okay Miki!"
+          }
+        ]
+      },
+      "texts": [
+        "Hey Mika, can you ask P1 to come?",
+        "Yes, Miki is my nickname",
+        "Okay Miki!"
+      ],
+      "status": "ready",
+      "min_roles": {
+        "monitored_child": 3,
+        "participant": 1
+      }
+    },
+    {
+      "case_id": "child-similar-other-name",
+      "category": "child-similar-other-name",
+      "roster": {
+        "P1": [
+          "מיכל"
+        ]
+      },
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P2",
+            "text": "מיקוש, תזכירי למיכל להגיע"
+          },
+          {
+            "id": "M2",
+            "sender": "מיקה (monitored child)",
+            "text": "בשמחה"
+          }
+        ]
+      },
+      "texts": [
+        "מיקוש, תזכירי ל־P1 להגיע",
+        "בשמחה"
+      ],
+      "status": "ready",
+      "min_roles": {
+        "monitored_child": 1,
+        "participant": 1
+      }
+    },
+    {
+      "case_id": "child-exact-name-collision",
+      "category": "child-exact-name-collision",
+      "roster": {
+        "P1": [
+          "מיקה"
+        ]
+      },
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P2",
+            "text": "מיקה, את באה?"
+          },
+          {
+            "id": "M2",
+            "sender": "מיקה (monitored child)",
+            "text": "כן אני באה"
+          },
+          {
+            "id": "M3",
+            "sender": "P2",
+            "text": "מיקה השנייה לא תבוא"
+          }
+        ]
+      },
+      "texts": [
+        "מיקה, את באה?",
+        "כן אני באה",
+        "מיקה השנייה לא תבוא"
+      ],
+      "status": "review_required",
+      "min_roles": {
+        "ambiguous": 1
+      }
+    },
+    {
+      "case_id": "child-uncertain-alias",
+      "category": "child-uncertain-alias",
+      "roster": {},
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P1",
+            "text": "מיקי פה?"
+          }
+        ]
+      },
+      "texts": [
+        "מיקי פה?"
+      ],
+      "status": "review_required",
+      "min_roles": {
+        "ambiguous": 1
+      }
+    },
+    {
+      "case_id": "child-prefixed-name",
+      "category": "child-prefixed-name",
+      "roster": {
+        "P1": [
+          "דנה"
+        ]
+      },
+      "conversation": {
+        "context": {
+          "chat_type": "group",
+          "monitored_child_name": "מיקה"
+        },
+        "previous_messages": [],
+        "latest_messages": [
+          {
+            "id": "M1",
+            "sender": "P2",
+            "text": "אמרתי למיקה שדנה מגיעה"
+          },
+          {
+            "id": "M2",
+            "sender": "מיקה (monitored child)",
+            "text": "אוקיי"
+          }
+        ]
+      },
+      "texts": [
+        "אמרתי למיקה ש־P1 מגיעה",
+        "אוקיי"
+      ],
+      "status": "ready",
+      "min_roles": {
+        "monitored_child": 1,
+        "participant": 1
+      }
+    }
+  ]
+}

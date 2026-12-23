@@ -255,6 +255,15 @@ existing behavior:
   (registry) and `0090` (HMAC key verification), the
   `GUARD_IDENTITY_HMAC_SECRET` configuration — see
   `docs/architecture/guard.md` → "Participant identity registry".
+  Phase 2B (implemented, standalone, default off — nothing in the
+  production pipeline constructs it; the pinned `guardmyteen_ai`
+  runtime's cognitive modules are byte-identical to the previous pin)
+  is the standalone identity-pseudonymization service and the durable
+  external-entity (E) registry: `services/guard_pseudonymization.py`,
+  `services/guard_external_entity_registry.py`,
+  `persistence/postgres_guard_external_entity.py`, migration `0091`,
+  the `GUARD_PSEUDONYMIZATION_*` configuration — see
+  `docs/architecture/guard.md` → "Identity pseudonymization service".
   Phase 1 (implemented, default off) is the
   `GUARD_IDENTITY_MODE=stable_pseudonymized` pipeline passthrough with
   P-contract validation — see `docs/architecture/guard.md` →

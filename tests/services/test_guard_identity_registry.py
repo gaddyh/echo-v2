@@ -278,9 +278,6 @@ def test_fingerprinting_requires_nonempty_components() -> None:
         ("9876543210@lid", "9876543210@lid"),
         ("9876543210:0@lid", "9876543210@lid"),
         ("9876543210@LID", "9876543210@lid"),
-        # Chat namespaces pass through normalized.
-        ("169776148148341@g.us", "169776148148341@g.us"),
-        ("120363402083931628@newsletter", "120363402083931628@newsletter"),
     ],
 )
 def test_canonical_participant_identity_equivalences(raw: str, canonical: str) -> None:
@@ -312,14 +309,23 @@ def test_canonical_participant_identity_missing(raw: Any) -> None:
         "123456789@server.example",  # unknown server
         "123456789@lid.",  # malformed server
         "someone@users.noreply.github.com",
+        # Group and newsletter identifiers address CHATS, never
+        # third-party people — participant allocation refuses them
+        # (Phase 2A gap closed in Phase 2B: a label would otherwise
+        # stand for the group/channel itself, not a person).
+        "169776148148341@g.us",
+        "120363402083931628@newsletter",
+        "169776148148341:0@g.us",
+        "120363402083931628:7@newsletter",
     ],
 )
 def test_canonical_participant_identity_rejects_malformed_and_unsupported(
     raw: str,
 ) -> None:
-    """Strict validation: malformed JIDs, invalid device suffixes and
-    unsupported namespaces are INVALID — never allocated, never
-    silently coerced into a namespace."""
+    """Strict validation: malformed JIDs, invalid device suffixes,
+    unsupported namespaces and group/newsletter chat identifiers are
+    INVALID for participants — never allocated, never silently coerced
+    into a namespace."""
     assert canonicalize_participant_identity(raw) == CanonicalParticipantIdentity(
         "invalid", None
     )
@@ -362,9 +368,43 @@ def test_canonical_chat_identity_shares_the_sender_rules() -> None:
     assert canonicalize_chat_identity("169776148148341@g.us") == (
         CanonicalParticipantIdentity("resolved", "169776148148341@g.us")
     )
+    assert canonicalize_chat_identity("120363402083931628@newsletter") == (
+        CanonicalParticipantIdentity("resolved", "120363402083931628@newsletter")
+    )
+    assert canonicalize_chat_identity("9876543210:0@lid") == (
+        CanonicalParticipantIdentity("resolved", "9876543210@lid")
+    )
     assert canonicalize_chat_identity(None) == CanonicalParticipantIdentity(
         "missing", None
     )
+
+
+async def test_group_and_newsletter_senders_are_refused_as_participants() -> None:
+    """Phase 2A gap (closed in Phase 2B): a group or newsletter JID is
+    a CHAT identity, never a third-party person — allocating a P label
+    for one would make the label stand for the group/channel itself."""
+    repository = FakeRepository()
+    registry = _registry(repository)
+    with pytest.raises(GuardIdentityResolutionError):
+        await registry.resolve_or_allocate(CHILD, CHAT, "169776148148341@g.us")
+    with pytest.raises(GuardIdentityResolutionError):
+        await registry.resolve_or_allocate(
+            CHILD, CHAT, "120363402083931628@newsletter"
+        )
+    with pytest.raises(GuardIdentityResolutionError):
+        await registry.resolve_or_allocate_batch(
+            CHILD, CHAT, ["972501234567@s.whatsapp.net", "169776148148341@g.us"]
+        )
+    # Nothing was allocated before the refusals.
+    assert repository.calls == []
+
+
+async def test_group_sender_never_leaks_in_the_error() -> None:
+    registry = _registry()
+    with pytest.raises(GuardIdentityResolutionError) as excinfo:
+        await registry.resolve_or_allocate(CHILD, CHAT, "169776148148341@g.us")
+    assert "169776148148341" not in str(excinfo.value)
+    assert "@g.us" not in str(excinfo.value)
 
 
 # --------------------------------------------------------------------------

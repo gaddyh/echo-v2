@@ -20,6 +20,11 @@ first-ever allocation) and refuses with
 ``GUARD_IDENTITY_HMAC_SECRET`` change can never silently fork the
 identity namespace. Neither the secret nor fingerprint values are
 persisted outside that HMAC digest, logged, or embedded in errors.
+The shared :func:`verify_or_establish_identity_key` additionally
+refuses first-ever initialization when the verification record is
+missing while participant OR external-entity mappings already exist
+(``GuardIdentityVerificationMissingError`` — unverifiable provenance
+is never silently re-initialized under a possibly different secret).
 
 Batch atomicity: the identifier capacity of the whole batch is
 checked BEFORE any mapping is inserted, so exhaustion can never
@@ -51,11 +56,13 @@ from echo_v2.persistence.orm import GuardParticipantIdentityRow
 from echo_v2.services.guard_identity_registry import (
     GuardIdentityExhaustionError,
     GuardIdentitySecretMismatchError,
+    GuardIdentityVerificationMissingError,
 )
 
 __all__ = [
     "MAX_PARTICIPANT_LABEL",
     "PostgresGuardParticipantIdentityRepository",
+    "verify_or_establish_identity_key",
 ]
 
 _logger = logging.getLogger("echo_v2.persistence.postgres_guard_identity")
@@ -71,6 +78,100 @@ def _scope_lock_key(scope_hash: str) -> int:
     return int(
         hashlib.sha256(f"guard-identity:{scope_hash}".encode()).hexdigest()[:15], 16
     )
+
+
+async def verify_or_establish_identity_key(
+    active: AsyncSession, key_fingerprint: str
+) -> None:
+    """Verify (or first-ever establish) the HMAC key-verification pin.
+
+    Shared by every identity-registry persistence path (participant
+    allocations and external-entity commits). The first-ever write pins
+    the secret's domain-separated verification fingerprint in the
+    single-row ``guard_identity_key_checks`` table; every later call —
+    from any process, worker or restarted instance — verifies against
+    it and refuses with :class:`GuardIdentitySecretMismatchError` on a
+    mismatch. Concurrent first-initializations race safely (insert with
+    ``ON CONFLICT DO NOTHING`` under the caller's scope lock, then
+    re-read and compare). Neither the secret nor any fingerprint value
+    appears in an error.
+
+    Guard against unverifiable provenance (Phase 2A gap, closed in
+    Phase 2B): when the verification record is MISSING but participant
+    or external-entity mappings already exist, initializing a fresh
+    record under the currently-configured secret could silently fork
+    the identity namespace — every existing fingerprint's provenance
+    would be unknown. Initialization is refused with
+    :class:`GuardIdentityVerificationMissingError` instead; the
+    operator restores the record or follows the documented rotation
+    procedure.
+    """
+    row = (
+        (
+            await active.execute(
+                text(
+                    """
+                    SELECT
+                        (SELECT key_fingerprint FROM guard_identity_key_checks
+                         WHERE id = 1) AS key_fingerprint,
+                        EXISTS (
+                            SELECT 1 FROM guard_participant_identities LIMIT 1
+                        ) AS participants,
+                        EXISTS (
+                            SELECT 1 FROM guard_external_entities LIMIT 1
+                        ) AS entities
+                    """
+                )
+            )
+        )
+        .mappings()
+        .first()
+    )
+    assert row is not None
+    if row["key_fingerprint"] is None:
+        # ONE READ COMMITTED snapshot for the verification read and
+        # the mappings existence check: a concurrent first-ever commit
+        # landing between two separate reads can never masquerade as
+        # this condition — a committed mapping without a committed
+        # verification row can only exist through record deletion.
+        if bool(row["participants"]) or bool(row["entities"]):
+            raise GuardIdentityVerificationMissingError(
+                "the identity key-verification record is missing while "
+                "identity mappings already exist — refusing to initialize a "
+                "fresh record (the provenance of every existing fingerprint "
+                "would be unknown); restore the guard_identity_key_checks "
+                "record or follow the documented rotation procedure"
+            )
+        await active.execute(
+            text(
+                """
+                INSERT INTO guard_identity_key_checks (id, key_fingerprint)
+                VALUES (1, :fingerprint)
+                ON CONFLICT (id) DO NOTHING
+                """
+            ),
+            {"fingerprint": key_fingerprint},
+        )
+        row = (
+            (
+                await active.execute(
+                    text(
+                        "SELECT key_fingerprint FROM guard_identity_key_checks "
+                        "WHERE id = 1"
+                    )
+                )
+            )
+            .mappings()
+            .first()
+        )
+        assert row is not None
+    if str(row["key_fingerprint"]) != key_fingerprint:
+        raise GuardIdentitySecretMismatchError(
+            "the participant identity registry was initialized with a "
+            "different GUARD_IDENTITY_HMAC_SECRET; allocation refused — "
+            "restore the original secret or follow the documented "
+            "rotation procedure before allocating"
+        )
 
 
 class PostgresGuardParticipantIdentityRepository:
@@ -154,60 +255,8 @@ class PostgresGuardParticipantIdentityRepository:
     async def _verify_or_establish_key(
         self, active: AsyncSession, key_fingerprint: str
     ) -> None:
-        """Refuse allocation under a changed HMAC secret.
-
-        The registry's first-ever allocation pins the secret's
-        domain-separated verification fingerprint in the single-row
-        ``guard_identity_key_checks`` table; every allocation — from
-        any process, worker or restarted instance — verifies against
-        it. Concurrent first-initializations race safely (insert with
-        ``ON CONFLICT DO NOTHING`` under the scope lock, then re-read
-        and compare). Neither the secret nor any fingerprint value
-        appears in the error.
-        """
-        row = (
-            (
-                await active.execute(
-                    text(
-                        "SELECT key_fingerprint FROM guard_identity_key_checks "
-                        "WHERE id = 1"
-                    )
-                )
-            )
-            .mappings()
-            .first()
-        )
-        if row is None:
-            await active.execute(
-                text(
-                    """
-                    INSERT INTO guard_identity_key_checks (id, key_fingerprint)
-                    VALUES (1, :fingerprint)
-                    ON CONFLICT (id) DO NOTHING
-                    """
-                ),
-                {"fingerprint": key_fingerprint},
-            )
-            row = (
-                (
-                    await active.execute(
-                        text(
-                            "SELECT key_fingerprint FROM guard_identity_key_checks "
-                            "WHERE id = 1"
-                        )
-                    )
-                )
-                .mappings()
-                .first()
-            )
-        assert row is not None
-        if str(row["key_fingerprint"]) != key_fingerprint:
-            raise GuardIdentitySecretMismatchError(
-                "the participant identity registry was initialized with a "
-                "different GUARD_IDENTITY_HMAC_SECRET; allocation refused — "
-                "restore the original secret or follow the documented "
-                "rotation procedure before allocating"
-            )
+        """Refuse allocation under a changed HMAC secret."""
+        await verify_or_establish_identity_key(active, key_fingerprint)
 
     async def _allocate_locked(
         self,
