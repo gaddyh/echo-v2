@@ -15,7 +15,15 @@ category drill-down come from the Guard Overview service; notification,
 cost and health metrics are reused from the Operations Center snapshot API.
 One reporting-period selector (24h / 7d / 30d / all-time, default last 24
 hours) drives every period-dependent metric on the page; current-state
-metrics (connected children, operational health) are labeled separately.
+metrics (connected Guard users, operational health) are labeled separately.
+Connected users counts Guard users only (monitored children with an active
+guardian link — the admin account and Waiting-For-Me-only users are
+excluded from both counts) out of the total, degraded-styled when not all
+are connected. Technical failures count unresolved logical operations
+(child + chat analysis batches), never attempts: failures resolved by a
+later successful batch of the same operation are excluded and pending
+retries are distinguished from terminal failures; per-attempt transient
+history stays in the Operations Center.
 The "How accurate are we?" section is the one exception: its estimates are
 population-bound, not news-bound, so it carries its own estimation-period
 selector (default: since the 50-message bounded-window architecture
@@ -57,6 +65,8 @@ h3{font-size:.86rem;margin:14px 0 6px}
 .band .kpi:first-child{border-left:none;padding-left:0}
 .klabel{font-size:.72rem;color:#6d7b86;text-transform:uppercase;letter-spacing:.06em}
 .kpi strong{display:block;font-size:2rem;font-weight:650;line-height:1.15;margin:4px 0 2px;font-variant-numeric:tabular-nums}
+.kpi strong.warn{color:#b45b00}
+.kpi strong.bad{color:#c23b3b}
 .ksub{display:block;font-size:.74rem;color:#8b98a3}
 .count-link{background:none;border:none;padding:0;font:inherit;font-size:inherit;font-weight:650;color:#2a78d0;text-decoration:underline dotted;cursor:pointer;font-variant-numeric:tabular-nums}
 .count-link:hover{color:#1a5a9e}
@@ -148,6 +158,8 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 </section>
 <section class="panel" id="incident-browser" hidden><div class="section-head"><h3 id="incident-title">Incidents</h3><div style="display:flex;gap:8px"><button type="button" class="btn" id="incident-more" hidden>Load more</button><button type="button" class="btn" id="incident-close">Close</button></div></div><div id="incident-list"></div><p class="tiny" id="incident-meta"></p></section>
 
+<section class="panel" id="technical-failure-browser" hidden><div class="section-head"><h3 id="failure-title">Technical failures</h3><div style="display:flex;gap:8px"><button type="button" class="btn" id="failure-more" hidden>Load more</button><button type="button" class="btn" id="failure-close">Close</button></div></div><div id="failure-list"></div><p class="tiny" id="failure-meta"></p></section>
+
 <section class="panel" id="uncertainty">
 <div class="section-head"><h2>Where might we be wrong?</h2><span class="tiny" id="uncertainty-period"></span></div>
 <p class="caption">Analyzer–judge agreement, not human ground-truth accuracy.</p>
@@ -233,14 +245,30 @@ function countLink(count,{alertType=null,category=null,group=null,window,status=
   const attrs=[alertType&&`data-alert-type="${esc(alertType)}"`,category&&`data-category="${esc(category)}"`,group&&`data-category-group="${esc(group)}"`,status&&`data-status="${esc(status)}"`].filter(Boolean).join(' ');
   return `<button type="button" class="count-link${zero?' zero':''}"${zero?' disabled':''} data-incident-drill data-window="${esc(window)}"${attrs?' '+attrs:''} title="${zero?'No incident records':esc(title||'List these incidents')}">${count.toLocaleString()}</button>`;
 }
+// Unresolved technical failures drill into their own browser (the same
+// in-page pattern as incidents): terminal failures and pending retries
+// are separate populations behind the same classification.
+function failureLink(count,{window,status,title=null}={}){
+  const zero=count===0;
+  return `<button type="button" class="count-link${zero?' zero':''}"${zero?' disabled':''} data-failure-drill data-window="${esc(window)}" data-status="${esc(status)}" title="${zero?(status==='terminal'?'No unresolved terminal technical failures':status==='pending'?'No pending retries':'No unresolved technical failures'):esc(title||'List these failures')}">${count.toLocaleString()}</button>`;
+}
 function renderHero(overview,ops){
-  const incidents=overview.sections?.incidents||{},notif=ops.sections?.notifications||{},ov=ops.sections?.overview||{};
+  const incidents=overview.sections?.incidents||{},notif=ops.sections?.notifications||{},monitoring=overview.sections?.monitoring||{};
+  const window=$('judge-period').value;
+  // Connected users out of total Guard users (monitored children with an
+  // active guardian link — admin and WFM-only users excluded from both
+  // counts). A shortfall is styled warn/bad so it cannot be missed.
+  const mon=monitoring.available!==false&&monitoring.guard_users!=null?monitoring:null;
+  const connValue=mon?`${mon.connected_users}/${mon.guard_users}`:null;
+  const connCls=!mon||mon.connected_users>=mon.guard_users?'':(mon.connected_users>0?'warn':'bad');
+  const connSub=!mon?'Guard-enrolled children · current':mon.connected_users<mon.guard_users?`${mon.guard_users-mon.connected_users} not connected · Guard-enrolled children · current`:'all connected · Guard-enrolled children · current';
+  const incidentValue=incidents.available?incidents.totals?.period:null;
   const kpis=[
-    {label:'Monitored children',value:(ov.available!==false&&ov.monitored_users!=null)?ov.monitored_users:null,sub:'WhatsApp-connected accounts · current'},
-    {label:'Incident records detected',value:incidents.available?incidents.totals?.period:null,sub:periodSub()},
+    {label:'Connected users',value:connValue,cls:connCls,sub:connSub},
+    {label:'Incident records detected',value:incidentValue,link:incidentValue==null?null:{window,title:'List all incident records in this period'},sub:'all analyzers · '+periodSub()},
     {label:'Parent notifications sent',value:notif.summary?notif.summary.sent:null,sub:'provider-accepted · '+periodSub()},
   ];
-  $('hero-kpis').innerHTML=kpis.map(k=>`<div class="kpi"><span class="klabel">${esc(k.label)}</span><strong>${metricValue(k.value)}</strong><span class="ksub">${esc(k.sub)}</span></div>`).join('');
+  $('hero-kpis').innerHTML=kpis.map(k=>`<div class="kpi"><span class="klabel">${esc(k.label)}</span><strong${k.cls?` class="${k.cls}"`:''}>${k.link?countLink(k.value,k.link):metricValue(k.value)}</strong><span class="ksub">${esc(k.sub)}</span></div>`).join('');
 }
 function categorySortValue(row,column){
   if(column==='total')return row.total||0;
@@ -299,6 +327,7 @@ function renderCognitiveTaxonomy(section,cognitiveMode){
   const target=$('category-table');
   if(!cognitiveMode){return}
   if(!section.available){target.innerHTML=`<p class="empty">Cognitive harm taxonomy unavailable (${esc(section.error||'not active')}).</p>`;return}
+  const window=$('judge-period').value;
   const sets=section.label_sets||{};
   const dist=(counts,labels)=>(labels||[]).map(label=>{
     const row=(counts||[]).find(x=>x.label===label||(x.severity===label)||(x.likelihood===label));
@@ -351,15 +380,17 @@ function renderCognitiveTaxonomy(section,cognitiveMode){
   const technical=[['unresolved','Unresolved (technical)'],['partial_alert','Partial alert (technical)'],['invalid_draft','Invalid draft (technical)']].map(([status,label])=>[label,outcomeSum(outcomes.filter(x=>x.status===status))]);
   const policyTotal=alertCount+noAlertCount+reviewCount;
   const width=v=>policyTotal?Math.max(0,v/policyTotal*100):0;
-  const levelChips=(title,unit,chips,note)=>`<div class="cog-level"><h4>${esc(title)} <span class="tiny" style="font-weight:400">· ${esc(unit)}</span></h4><div class="cognitive-outcomes">${chips.map(([label,value,cls])=>`<div class="ochip ${cls||'oc-tech'}"><b>${value==null?'<span class="na">N/A</span>':num(value)}</b><span>${esc(label)}</span></div>`).join('')}</div>${note?`<p class="tiny">${esc(note)}</p>`:''}</div>`;
+  const levelChips=(title,unit,chips,note)=>`<div class="cog-level"><h4>${esc(title)} <span class="tiny" style="font-weight:400">· ${esc(unit)}</span></h4><div class="cognitive-outcomes">${chips.map(([label,value,cls])=>`<div class="ochip ${cls||'oc-tech'}"><b>${value==null?'<span class="na">N/A</span>':(typeof value==='string'&&value.includes('<')?value:num(value))}</b><span>${esc(label)}</span></div>`).join('')}</div>${note?`<p class="tiny">${esc(note)}</p>`:''}</div>`;
+  const sf=section.summary?(section.summary.failures||null):null;
   const summaryBlock=section.summary?`
 <h3 style="margin:14px 0 6px">Cognitive Analysis Summary</h3>
-<p class="tiny">Analysis batches, situations and harms are distinct counting units: each batch analyzes a message window, extracts situations, and assessed harms carry one severity and one likelihood. All metrics share the selected time range.</p>
+<p class="tiny">Analysis batches, situations and harms are distinct counting units: each batch analyzes a message window, extracts situations, and assessed harms carry one severity and one likelihood. All metrics share the selected time range. Technical failures and pending retries count unresolved logical operations (child + chat batches) — never attempts: failures resolved by a later successful retry of the same operation are excluded, and per-attempt transient history stays in the <a href="/debug/guard/admin">Operations Center</a>.</p>
 ${levelChips('Analysis level','one per analyzed window',[
   ['Total analysis batches',sb.total,'oc-tech'],
   ['Successful analyses',sb.successful,'oc-noalert'],
-  ['Technical failures',sb.technical_failures,'oc-alert'],
-],sb.requires_review!=null&&sb.requires_review?`Includes ${num(sb.requires_review)} valid-but-unresolved batch(es) persisted for human review (semantic uncertainty).`:'')}
+  ['Technical failures · unresolved terminal',sf&&sf.terminal!=null?failureLink(sf.terminal,{window,status:'terminal'}):null,'oc-alert'],
+  ['Pending retries · worker backoff',sf&&sf.pending_retry!=null?failureLink(sf.pending_retry,{window,status:'pending'}):null,'oc-review'],
+],sb.requires_review!=null&&sb.requires_review?`Includes ${num(sb.requires_review)} valid-but-unresolved batch(es) persisted for human review (semantic uncertainty).`:''+(sf&&sf.attempts?` ${num(sf.attempts)} failed attempt(s) in window were resolved by later successful batches of the same operation.`:''))}
 ${levelChips('Situation level','one per extracted situation',[
   ['Total extracted situations',ss.total,'oc-tech'],
   ['Situations with harms',ss.with_harms,'oc-alert'],
@@ -383,7 +414,7 @@ ${summaryBlock}
 <div class="osep">│</div>
 ${technical.map(([label,count])=>`<div class="ochip oc-tech"><b>${num(count)}</b><span>${esc(label)}</span></div>`).join('')}
 </div>
-<p class="tiny">Policy outcomes (alert / no alert / requires review) are the frozen deterministic policy's decisions per batch; requires review is semantic uncertainty, never a negative and never a technical failure. Unresolved / partial alert / invalid draft are technical failures. Batches: ${num((cb.batches||{}).batches)} · failed: ${num((cb.batches||{}).failed_batches)} · requires review: ${num((cb.batches||{}).requires_review_batches)}.</p>
+<p class="tiny">Policy outcomes (alert / no alert / requires review) are the frozen deterministic policy's decisions per batch; requires review is semantic uncertainty, never a negative and never a technical failure. Policy outcomes cover the Cognitive Analyzer's private/group conversation batches only — "Incident records detected" above counts every alert stream (security, exposure, newsletter), so the two need not match (newsletter channel incidents, for example, have no cognitive policy batch). The unresolved / partial alert / invalid draft chips are attempt counts (transient history retried by the worker's fixed backoff) — unlike the unresolved-operation Technical failures metric in the summary above. Batches: ${num((cb.batches||{}).batches)} · failed attempts: ${num((cb.batches||{}).failed_batches)} · requires review: ${num((cb.batches||{}).requires_review_batches)}.</p>
 <h3 style="margin:14px 0 6px">Severity × likelihood <span class="muted" style="font-weight:400">· per harm, correlated by harm identifier · ${num(totalHarms)} harms</span></h3>
 <div class="heat"><div class="hl"></div>${likLabels.map(l=>`<div class="hl">${l===null?'unknown':esc(l)}</div>`).join('')}${heatRows}</div>
 <h3 style="margin:14px 0 6px">Situation understanding</h3>
@@ -520,8 +551,8 @@ function renderValue(overview,ops){
   $('value-body').innerHTML=`<div class="metrics">${cards.map(c=>`<div class="metric"><span class="klabel">${esc(c.label)}</span><strong>${metricValue(c.value)}</strong><span class="ksub">${c.sub&&String(c.sub).includes('<')?c.sub:esc(c.sub)}</span></div>`).join('')}</div>
 <p class="tiny">Marked helpful = helpful ÷ submitted ratings (helpful + not-helpful) — the opinion of parents who rated. Response rate = rated ÷ feedback-enabled notifications sent (cohort). Sent = WhatsApp provider acceptance; no device-delivery or read receipts exist. Latency = incident creation → first provider-accepted send.</p>`;
 }
-function renderEconomics(ops){
-  const costs=ops.sections?.ai_costs||{},ov=ops.sections?.overview||{},health=ops.health;
+function renderEconomics(overview,ops){
+  const costs=ops.sections?.ai_costs||{},health=ops.health;
   const period=periodSub();
   const calendar=costs.available?(costs.calendar||{}):{};
   const today=calendar.today||{},mtd=calendar.month_to_date||{};
@@ -534,7 +565,11 @@ function renderEconomics(ops){
     const count=(health.issues||[]).length;
     issues={label:'Operational issues',value:count?String(count):'—',cls:'bad',sub:`${esc(health.status)} — see `+'<a href="/debug/guard/admin">Operations Center</a>'};
   }
-  const monitoring=(ov.available!==false&&ov.monitored_users!=null&&ov.connected_users!=null)?`${ov.connected_users} of ${ov.monitored_users} connected`:(ov.available!==false&&ov.monitored_users!=null?`${ov.monitored_users} accounts` : null);
+  // Guard-scoped connectivity (the same population as the hero's
+  // Connected users: monitored children with an active guardian link —
+  // the admin account and WFM-only users excluded from both counts).
+  const mon=overview.sections?.monitoring||{};
+  const monitoring=mon.available!==false&&mon.guard_users!=null?`${mon.connected_users} of ${mon.guard_users} connected`:null;
   const cards=[
     {label:'Total AI cost — today (UTC)',value:costs.available?usd(today.total_cost_usd):null,sub:'list-price estimate · calendar day'},
     {label:'Total AI cost — month to date',value:costs.available?usd(mtd.total_cost_usd):null,sub:'list-price estimate · UTC month'},
@@ -548,7 +583,7 @@ function renderEconomics(ops){
     {label:'Total AI cost',value:costs.available?usd(costs.overview?.total_cost_usd):null,sub:`list-price estimate · ${esc(period)}`},
     {label:'AI cost per monitored child',value:costs.available?usd(costs.cost_per_monitored_user_usd):null,sub:costs.available?`total ÷ ${num(costs.monitored_users)} connected accounts`:'unavailable'},
     issues,
-    {label:'Current monitoring health',value:monitoring,sub:monitoring!=null?'connected child accounts · current':'monitoring status unavailable'},
+    {label:'Current monitoring health',value:monitoring,sub:monitoring!=null?'connected Guard-enrolled children · current':'monitoring status unavailable'},
   ];
   $('economics-body').innerHTML=`<div class="metrics">${cards.map(c=>`<div class="metric${c.cls?' '+c.cls:''}"><span class="klabel">${esc(c.label)}</span><strong>${metricValue(c.value)}</strong><span class="ksub">${c.sub&&String(c.sub).includes('<')?c.sub:esc(c.sub)}</span></div>`).join('')}</div>
 <p class="tiny">Costs are list-price estimates from the AI usage ledger, not provider invoices or extrapolated run rates. Calendar windows are UTC (today = UTC calendar day; month to date = UTC month start). Guard AI cost covers the Guard pipeline operations (analyzers, cognitive stages, incident matcher, judges, WFM) — media enrichment excluded. Per-active-teen denominator: distinct monitored children with attributed Guard AI usage in the month; per-batch averages divide the Guard pipeline cost by cognitive batch markers. Detailed diagnostics stay in the <a href="/debug/guard/admin">Operations Center</a>.</p>`;
@@ -596,13 +631,13 @@ function renderOverviewDiscovery(d){
 function labelForPeriod(p){return PERIOD_LABELS[p]||p}
 async function loadOpsSnapshot(seq){
   const r=await fetch('/api/debug/guard/admin?period='+$('judge-period').value);
-  if(!r.ok){if(seq!==overviewSeq)return;renderValue(state.overviewSnapshot||{sections:{}},{sections:{}});renderEconomics({sections:{}});renderHero(state.overviewSnapshot||{sections:{}},{sections:{}});return}
+  if(!r.ok){if(seq!==overviewSeq)return;renderValue(state.overviewSnapshot||{sections:{}},{sections:{}});renderEconomics(state.overviewSnapshot||{sections:{}},{sections:{}});renderHero(state.overviewSnapshot||{sections:{}},{sections:{}});return}
   const d=await r.json();
   if(seq!==overviewSeq)return;
   state.opsSnapshot=d;
   if(state.overviewSnapshot)renderOverviewDiscovery(state.overviewSnapshot);
   renderValue(state.overviewSnapshot||{sections:{}},d);
-  renderEconomics(d);
+  renderEconomics(state.overviewSnapshot||{sections:{}},d);
   renderHero(state.overviewSnapshot||{sections:{}},d);
 }
 let candidateFilters=null,candidateCursor=null,candidateItems=[];
@@ -685,6 +720,28 @@ async function loadIncidents(filters,append=false){
   $('incident-meta').textContent=`${d.total_matching} matching incident record(s); showing ${incidentItems.length}. Counts are unique incident records, not assessments.`;
   if(!append)$('incident-browser').scrollIntoView({behavior:'smooth',block:'nearest'});
 }
+let failureFilters=null,failureCursor=null,failureItems=[],failureSeq=0;
+const failureStatusPill={terminal:'<span class="pill failed">terminal</span>',pending:'<span class="pill warning">pending retry</span>'};
+async function loadTechnicalFailures(filters,append=false){
+  if(!append){failureFilters=filters;failureCursor=null;failureItems=[];failureSeq++}
+  const active=failureFilters||{},seq=failureSeq;
+  const q=new URLSearchParams({window:active.window||'all',limit:50});
+  if(active.status)q.set('status',active.status);
+  if(append&&failureCursor){q.set('before_last_failed_at',failureCursor.last_failed_at);q.set('before_ref',failureCursor.logical_ref)}
+  const r=await fetch('/api/debug/guard/admin/overview/technical-failures?'+q);
+  if(!r.ok){if(!append&&seq===failureSeq)$('failure-list').innerHTML=unavailable('technical-failure list');return}
+  const d=await r.json();
+  if(seq!==failureSeq)return;
+  failureItems=append?failureItems.concat(d.items||[]):(d.items||[]);
+  failureCursor=d.next_cursor;
+  $('failure-title').textContent=`Technical failures${d.status?' · '+d.status:''} · ${d.window==='all'?'all retained':d.window}`;
+  $('technical-failure-browser').hidden=false;
+  const rows=failureItems.map(x=>`<tr><td>${fmt(x.last_failed_at)}</td><td>${cell(x.child_name)}</td><td class="mono">${esc(x.chat_id)}</td><td>${failureStatusPill[x.status]||esc(x.status)}</td><td class="num">${num(x.failed_attempts)}</td><td>${cell(x.last_failure_code)}</td><td>${x.retry_scheduled_at?fmt(x.retry_scheduled_at):'—'}</td></tr>`);
+  $('failure-list').innerHTML=rows.length?table(['Last failed','Child','Chat','Status','Failed attempts (window)','Failure code','Retry scheduled'],rows):'<p class="empty">No unresolved technical failures match.</p>';
+  $('failure-more').hidden=!failureCursor;
+  $('failure-meta').textContent=`${d.total_matching} unresolved technical failure(s); showing ${failureItems.length}. One row per logical operation (child + chat analysis batches), never per failed attempt — failures resolved by a later successful batch of the same operation are excluded.`;
+  if(!append)$('technical-failure-browser').scrollIntoView({behavior:'smooth',block:'nearest'});
+}
 async function loadAll(){
   const seq=++overviewSeq,stats=++statsSeq;
   renderPeriodBadges();
@@ -704,10 +761,16 @@ document.addEventListener('click',e=>{
   if(sortHead){setCategorySort(sortHead.dataset.categorySort);return}
   const drill=e.target.closest('[data-incident-drill]');
   if(drill){loadIncidents({alert_type:drill.dataset.alertType||null,category:drill.dataset.category||null,category_group:drill.dataset.categoryGroup||null,window:drill.dataset.window,status:drill.dataset.status||null});return}
+  const failureDrill=e.target.closest('[data-failure-drill]');
+  if(failureDrill){loadTechnicalFailures({window:failureDrill.dataset.window,status:failureDrill.dataset.status||null});return}
   const moreIncidents=e.target.closest('#incident-more');
   if(moreIncidents){loadIncidents(null,true);return}
   const closeIncidents=e.target.closest('#incident-close');
   if(closeIncidents){$('incident-browser').hidden=true;return}
+  const moreFailures=e.target.closest('#failure-more');
+  if(moreFailures){loadTechnicalFailures(null,true);return}
+  const closeFailures=e.target.closest('#failure-close');
+  if(closeFailures){$('technical-failure-browser').hidden=true;return}
   const moreCandidates=e.target.closest('#candidate-more');
   if(moreCandidates){loadRegressionCandidates(true);return}
 });
@@ -715,7 +778,7 @@ $('refresh').onclick=loadAll;
 $('pause').onclick=()=>{state.paused=!state.paused;$('pause').textContent=state.paused?'Resume auto':'Pause auto';$('clock').textContent=state.paused?'auto-refresh paused':''};
 guardReviewBindClose(()=>{$('quality-review-detail').hidden=true});
 bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();loadQualityEstimates(stats)});
-$('judge-period').onchange=()=>{$('incident-browser').hidden=true;loadAll()};
+$('judge-period').onchange=()=>{$('incident-browser').hidden=true;$('technical-failure-browser').hidden=true;loadAll()};
 $('quality-period-select').onchange=()=>{const stats=++statsSeq;renderPeriodBadges();loadQualityEstimates(stats)};
 $('candidate-guard-filter').onchange=()=>loadRegressionCandidates();
 $('candidate-source-filter').onchange=()=>loadRegressionCandidates();

@@ -37,6 +37,17 @@ Semantic boundaries this service deliberately preserves:
   not claimed.
 - Notification "sent" is WhatsApp Business API acceptance (provider message
   id recorded); no device-delivery or read receipts exist anywhere in Echo.
+- Connected users are Guard users only — monitored children with an
+  ACTIVE guardian link — so the system owner/admin account (a guardian)
+  and Waiting-For-Me-only users are excluded from both the numerator
+  and the denominator; connectivity is the persisted WhatsApp session
+  status, current state independent of the reporting period.
+- Technical failures count unresolved LOGICAL OPERATIONS (child + chat
+  analysis batches grouped by their ledger logical_ref), never individual
+  failed attempts: a failure resolved by a later successful batch of the
+  same operation is excluded, pending retries (the worker still
+  schedules the retry) are distinguished from terminal failures, and
+  per-attempt transient history stays in the Operations Center.
 """
 
 from __future__ import annotations
@@ -73,6 +84,7 @@ from echo_v2.services.ops_center_service import (
 __all__ = [
     "GUARD_OVERVIEW_CATEGORY_GROUPS",
     "GUARD_OVERVIEW_CATEGORY_VALUES",
+    "GUARD_OVERVIEW_FAILURE_STATUSES",
     "GUARD_OVERVIEW_PERIODS",
     "GuardOverviewService",
 ]
@@ -212,6 +224,82 @@ _incident_windows_sql = """
 #: The batch-marker stage key counting per-situation identity calls — the
 #: pinned runtime's schema name for the situation count on markers.
 COGNITIVE_SITUATION_STAGE = "dual_identity"
+
+#: Unresolved technical-failure drill-down statuses: a logical operation
+#: whose latest batch attempt failed is either still scheduled for retry
+#: (the worker's failure backoff — the ``analysis_failure_backoff``
+#: scheduling reason — or new-activity scheduling) or terminal (nothing
+#: schedules its reprocessing).
+GUARD_OVERVIEW_FAILURE_STATUSES = ("terminal", "pending")
+
+# One row per failed logical operation (its ``guard_cognitive`` batch
+# markers share the ``guard_cognitive:{child}:{chat}`` logical_ref):
+# failed attempts in the window, the last failed / last successful attempt
+# timestamps, the scheduled retry from the Guard chat state, and the child
+# display name. Resolution is decided from the marker ledger itself — a
+# later successful marker for the same logical_ref is a successful retry
+# or reprocessing of the same operation.
+_UNRESOLVED_FAILURES_SQL = f"""
+    WITH ops AS (
+        SELECT e.logical_ref,
+               count(*) FILTER (WHERE e.status = 'error') AS failed_attempts,
+               max(e.created_at) FILTER (WHERE e.status = 'error')
+                   AS last_failed_at,
+               max(e.created_at) FILTER (WHERE e.status <> 'error')
+                   AS last_success_at
+          FROM ai_usage_events e
+         WHERE e.operation = '{COGNITIVE_BATCH_OPERATION}'
+           AND e.created_at >= :since
+           AND e.logical_ref IS NOT NULL
+         GROUP BY e.logical_ref
+        HAVING count(*) FILTER (WHERE e.status = 'error') > 0
+    )
+    SELECT o.logical_ref,
+           split_part(o.logical_ref, ':', 2) AS child_user_id,
+           split_part(o.logical_ref, ':', 3) AS chat_id,
+           o.failed_attempts, o.last_failed_at, o.last_success_at,
+           (o.last_success_at IS NULL OR o.last_failed_at > o.last_success_at)
+               AS unresolved,
+           g.next_analysis_at AS retry_scheduled_at,
+           g.next_analysis_reason AS retry_reason,
+           u.first_name AS child_name,
+           last_failure.code AS last_failure_code
+      FROM ops o
+      LEFT JOIN guard_chat_state g
+        ON g.child_user_id = split_part(o.logical_ref, ':', 2)::uuid
+       AND g.chat_id = split_part(o.logical_ref, ':', 3)
+      LEFT JOIN users u ON u.id = split_part(o.logical_ref, ':', 2)::uuid
+      LEFT JOIN LATERAL (
+          SELECT e2.usage_details->>'cognitive_failure_code' AS code
+            FROM ai_usage_events e2
+           WHERE e2.operation = '{COGNITIVE_BATCH_OPERATION}'
+             AND e2.logical_ref = o.logical_ref
+             AND e2.status = 'error'
+             AND e2.created_at >= :since
+           ORDER BY e2.created_at DESC
+           LIMIT 1
+      ) last_failure ON TRUE
+     ORDER BY o.last_failed_at DESC, o.logical_ref DESC
+"""
+
+
+def _classify_failure_row(row: dict[str, Any]) -> str:
+    """Classify one failed logical operation.
+
+    ``resolved`` — a later successful batch marker for the same logical
+    operation exists (successful retry or reprocessing of the same
+    operation, so the failure is excluded from the Overview metric).
+    ``pending`` — unresolved, and the Guard chat state still schedules
+    the operation (the worker's failure backoff, or new activity
+    re-establishing the schedule): a retry is pending, never terminal.
+    ``terminal`` — unresolved with nothing scheduled: the operation will
+    not be retried.
+    """
+    if not row["unresolved"]:
+        return "resolved"
+    if row["retry_scheduled_at"] is not None:
+        return "pending"
+    return "terminal"
 
 
 def _correlate_harm_records(
@@ -381,6 +469,7 @@ class GuardOverviewService:
             ("assessments", self._assessments),
             ("feedback", self._feedback),
             ("latency", self._latency),
+            ("monitoring", self._monitoring),
         ]
         if self._analysis_mode in ("cognitive", "cognitive_shadow"):
             builders.append(("cognitive", self._cognitive_taxonomy))
@@ -552,6 +641,96 @@ class GuardOverviewService:
             "since": since,
             "total_matching": int(totals["total_matching"] or 0),
             "items": items,
+            "next_cursor": next_cursor,
+        }
+
+    async def list_technical_failures(
+        self,
+        *,
+        status: str | None = None,
+        window: str = "all",
+        limit: int = 50,
+        before_last_failed_at: datetime | None = None,
+        before_ref: str | None = None,
+    ) -> dict[str, Any]:
+        """Read-only drill-down of unresolved technical failures.
+
+        Lists the failed logical operations (child + chat analysis
+        batches, grouped by their ``guard_cognitive`` ``logical_ref``) —
+        never individual failed attempts — over the selected window,
+        classified with the same rules as the Overview summary section
+        (the same query), so the drill-down always matches the count it
+        was opened from. ``status=terminal`` lists unresolved operations
+        with no scheduled retry; ``status=pending`` lists unresolved
+        operations the worker still has scheduled for retry; without a
+        status both unresolved populations are listed with their status
+        per row. Resolved operations (a later successful batch for the
+        same logical operation exists) are never listed here — their
+        attempt history stays in the Operations Center.
+        """
+        now = self._clock()
+        if window not in ("today", "24h", "7d", "30d", "all"):
+            raise ValueError(f"invalid technical-failure window: {window}")
+        if status is not None and status not in GUARD_OVERVIEW_FAILURE_STATUSES:
+            raise ValueError(f"invalid technical-failure status: {status}")
+        if (before_last_failed_at is None) != (before_ref is None):
+            raise ValueError(
+                "cursor requires both before_last_failed_at and before_ref"
+            )
+        since = period_since(window, now) if window != "all" else None
+        page_limit = min(max(limit, 1), 100)
+        async with self._session_factory() as session:
+            rows = await self._rows(
+                session,
+                _UNRESOLVED_FAILURES_SQL,
+                {"since": period_since(window, now)},
+            )
+        unresolved = [row for row in rows if _classify_failure_row(row) != "resolved"]
+        if status is not None:
+            unresolved = [
+                row for row in unresolved if _classify_failure_row(row) == status
+            ]
+        # total_matching always counts the whole filtered set, never "rows
+        # after the cursor" (the incident drill-down convention).
+        total_matching = len(unresolved)
+        # Newest failure first (the section query's order); the cursor is the
+        # (last_failed_at, logical_ref) keyset of the last returned row.
+        if before_last_failed_at is not None and before_ref is not None:
+            unresolved = [
+                row
+                for row in unresolved
+                if (row["last_failed_at"], row["logical_ref"])
+                < (before_last_failed_at, before_ref)
+            ]
+        page = unresolved[:page_limit]
+        next_cursor = None
+        if len(unresolved) > page_limit and page:
+            last = page[-1]
+            next_cursor = {
+                "last_failed_at": last["last_failed_at"],
+                "logical_ref": last["logical_ref"],
+            }
+        return {
+            "generated_at": now,
+            "status": status,
+            "window": window,
+            "since": since,
+            "total_matching": total_matching,
+            "items": [
+                {
+                    "logical_ref": row["logical_ref"],
+                    "child_user_id": row["child_user_id"],
+                    "chat_id": row["chat_id"],
+                    "child_name": row["child_name"],
+                    "status": _classify_failure_row(row),
+                    "failed_attempts": int(row["failed_attempts"] or 0),
+                    "last_failed_at": row["last_failed_at"],
+                    "retry_scheduled_at": row["retry_scheduled_at"],
+                    "retry_reason": row["retry_reason"],
+                    "last_failure_code": row["last_failure_code"],
+                }
+                for row in page
+            ],
             "next_cursor": next_cursor,
         }
 
@@ -850,6 +1029,53 @@ class GuardOverviewService:
             ),
         }
 
+    async def _monitoring(
+        self, session: AsyncSession, bounds: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Current connected users out of total Guard users.
+
+        Guard users are the monitored children — users with an ACTIVE
+        guardian link (consented Guard enrollment). This deliberately
+        excludes the system owner/admin account (a guardian, never a
+        child) and Waiting-For-Me-only users (connected accounts with no
+        guardian link), from BOTH counts. Connectivity is the persisted
+        WhatsApp session status (``whatsapp_connections.connection_status``,
+        the same source of truth as the Operations Center connection
+        summary): a Guard user counts as connected when any of their
+        connections has status ``connected``. Current state — independent
+        of the selected reporting period.
+        """
+        row = await self._one(
+            session,
+            """
+            SELECT count(DISTINCT l.child_user_id) AS guard_users,
+                   count(DISTINCT l.child_user_id) FILTER (
+                       WHERE c.connection_status = 'connected') AS connected_users
+              FROM guardian_child_links l
+              LEFT JOIN whatsapp_connections c ON c.user_id = l.child_user_id
+             WHERE l.status = 'active'
+            """,
+        )
+        guard_users = int(row["guard_users"] or 0)
+        connected_users = int(row["connected_users"] or 0)
+        if connected_users > guard_users:
+            raise ValueError("connected Guard users exceed total Guard users")
+        return {
+            "available": True,
+            "guard_users": guard_users,
+            "connected_users": connected_users,
+            "disconnected_users": guard_users - connected_users,
+            "notes": (
+                "Guard users = children with an active guardian link "
+                "(consented Guard enrollment) — the system owner/admin "
+                "account (a guardian) and Waiting-For-Me-only users are "
+                "excluded from both counts. Connected = at least one "
+                "WhatsApp connection with persisted session status "
+                "'connected'. Current state, independent of the selected "
+                "reporting period."
+            ),
+        }
+
     async def _cognitive_taxonomy(
         self, session: AsyncSession, bounds: dict[str, Any]
     ) -> dict[str, Any]:
@@ -893,6 +1119,18 @@ class GuardOverviewService:
         - **Situation-level label axes** (identity/reality/
           communication-mode): each label occurrence in a per-situation
           list counts once — occurrences, not unique situations.
+        - **Failure resolution** (``summary.failures``): failed LOGICAL
+          OPERATIONS — child + chat analysis batches grouped by their
+          ledger ``logical_ref`` — never individual failed attempts. A
+          failure is resolved when a later successful batch marker for
+          the same logical operation exists (the worker's fixed-backoff
+          retry or a reprocessing of the same pending messages); an
+          unresolved operation is ``pending`` while the Guard chat state
+          still schedules its analysis and ``terminal`` when nothing
+          schedules its reprocessing. The Overview's primary
+          technical-failures metric counts only unresolved terminal
+          operations; the per-attempt transient history stays in the
+          Operations Center.
         - Policy outcomes come from the Operations Center snapshot
           (``ai_costs.cognitive_breakdown``), not from here; this section
           reconciles its own batch counts against the same marker rows.
@@ -985,6 +1223,10 @@ class GuardOverviewService:
             for record in harms
             if record["harm_id"] == COGNITIVE_SITUATION_FIRST_HARM_ID
         )
+        failure_rows = await self._rows(
+            session, _UNRESOLVED_FAILURES_SQL, {"since": since}
+        )
+        failure_status = Counter(_classify_failure_row(row) for row in failure_rows)
         _validate_harm_labels(harms)
 
         summary = {
@@ -993,6 +1235,19 @@ class GuardOverviewService:
                 "successful": total_batches - technical_failures,
                 "technical_failures": technical_failures,
                 "requires_review": int(batches["requires_review"] or 0),
+            },
+            # Failure resolution counts LOGICAL OPERATIONS (child + chat
+            # analysis batches grouped by their ledger logical_ref), never
+            # individual failed attempts: a failure resolved by a later
+            # successful batch for the same operation is excluded; an
+            # unresolved operation is pending (the worker still schedules
+            # its retry) or terminal (nothing schedules its reprocessing).
+            "failures": {
+                "attempts": technical_failures,
+                "resolved": failure_status["resolved"],
+                "unresolved": failure_status["pending"] + failure_status["terminal"],
+                "pending_retry": failure_status["pending"],
+                "terminal": failure_status["terminal"],
             },
             "situations": {
                 "total": total_situations,
@@ -1012,6 +1267,14 @@ class GuardOverviewService:
         # never silently dropped observations.
         if summary["batches"]["successful"] + technical_failures != total_batches:
             raise ValueError("cognitive batch summary does not reconcile")
+        if sum(row["failed_attempts"] or 0 for row in failure_rows) != (
+            technical_failures
+        ):
+            raise ValueError("cognitive failure resolution does not reconcile")
+        if summary["failures"]["resolved"] + summary["failures"]["unresolved"] != len(
+            failure_rows
+        ):
+            raise ValueError("cognitive failure summary does not reconcile")
         if situations_with_harms > persisted_situations:
             raise ValueError("harm-bearing situations exceed persisted situations")
         if (
@@ -1096,6 +1359,16 @@ class GuardOverviewService:
                 "only). The frozen deterministic policy combines severity "
                 "and likelihood; Echo never recomputes it — policy outcomes "
                 "come from the Operations Center snapshot's cognitive "
-                "breakdown."
+                "breakdown and count the Cognitive Analyzer's private/group "
+                "conversation batches only, while incident records include "
+                "every alert stream (security, exposure, newsletter) — "
+                "the two are different populations and need not match. "
+                "Technical failures count unresolved logical operations "
+                "(child + chat batches), never attempts: failures resolved "
+                "by a later successful batch of the same operation are "
+                "excluded, pending retries (worker backoff still "
+                "scheduled) are distinguished from terminal ones, and the "
+                "per-attempt transient history stays in the Operations "
+                "Center."
             ),
         }

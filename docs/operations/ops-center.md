@@ -57,8 +57,47 @@ surfaces. For AI-cost metric semantics, see
   structured Exposure categories, kept visually separate from incident
   counts), `feedback` (parent helpful/not_helpful ratings, the helpful
   share of submitted ratings, and a cohort response rate over
-  feedback-enabled provider-accepted sends), and `latency`
-  (incident creation → first provider-accepted notification, p50/p95).
+  feedback-enabled provider-accepted sends), `latency`
+  (incident creation → first provider-accepted notification, p50/p95),
+  and `monitoring` (current-state connected users out of total Guard
+  users — see below).
+- **Connected users** (hero KPI + the efficiency section's "Current
+  monitoring health"): Guard users are the monitored children — users
+  with an ACTIVE `guardian_child_links` row — so the system
+  owner/admin account (a guardian, never a child) and
+  Waiting-For-Me-only users (connected accounts with no guardian
+  link) are excluded from BOTH the numerator and the denominator.
+  Connected = at least one `whatsapp_connections` row with persisted
+  session status `connected` (the same source of truth as the
+  Operations Center connection summary). Current state, independent of
+  the selected reporting period; a shortfall renders warn/bad-styled
+  with the not-connected count in the sub-label.
+- **Incident records vs policy outcomes** (cognitive mode — different
+  populations, need not match): the hero's "Incident records detected"
+  counts `alerted_incidents` rows from EVERY alert stream (security,
+  exposure, newsletter), while "Policy outcomes · frozen deterministic
+  policy" counts the Cognitive Analyzer's private/group conversation
+  batch markers only. Newsletter channel incidents (the Newsletter
+  analyzer is a separate decision stream in every mode) have no
+  cognitive policy batch, so e.g. "3 incident records / 1 policy
+  alert" is legitimate. Note also that an incident's `created_at` is
+  its last-evidence message timestamp (not detection wall-clock time),
+  which can predate the analysis that created it.
+- **Technical failures** (Cognitive Analysis Summary): unresolved
+  LOGICAL OPERATIONS — child + chat analysis batches grouped by their
+  ledger `logical_ref` (`guard_cognitive:{child}:{chat}`) — never
+  individual failed attempts. A failure is resolved when a later
+  successful batch marker for the same logical operation exists (the
+  worker's fixed 300 s backoff retry, or reprocessing of the same
+  pending messages) and is then excluded; an unresolved operation is
+  `pending` while `guard_chat_state.next_analysis_at` still schedules
+  its analysis and `terminal` when nothing schedules its reprocessing.
+  The primary metric counts terminal failures; pending retries render
+  as a separate chip; the per-attempt transient history stays in the
+  Operations Center (its attempt-level counts are labeled as such).
+  Reconciliation: failed attempts attributed by the per-operation
+  query must equal the batch-marker failure count, else the section
+  fails loudly.
 - Drill-down: `GET /api/debug/guard/admin/overview/incidents?alert_type=
   &status=open|closed&category=&category_group=&window=today|24h|7d|30d|all&limit=`
   lists incident records (Incident Tracker records — not necessarily
@@ -66,12 +105,25 @@ surfaces. For AI-cost metric semantics, see
   independent), cursor-paginated by the `(created_at, id)` keyset
   (`before_created_at` + `before_id`, both or neither — the
   judge-evaluations convention) so cumulative counts beyond one page
-  stay inspectable. `category` filters by the original analyzer
-  category (`unclassified` = null); `category_group` filters by a
-  presentation row and expands to that row's per-analyzer original
+  stay inspectable. The hero's "Incident records detected" count is
+  itself a drill-down (the selected period, no filters — its
+  `total_matching` equals the hero count by construction). `category`
+  filters by the original analyzer category (`unclassified` = null);
+  `category_group` filters by a presentation row and expands to that
+  row's per-analyzer original
   categories, so drill-downs always preserve the analyzer and original
   category behind a presented count. Stale responses from a superseded
   reporting period are discarded client-side, never mixed.
+- Technical-failure drill-down: `GET /api/debug/guard/admin/overview/
+  technical-failures?status=terminal|pending&window=today|24h|7d|30d|all&limit=`
+  lists the unresolved logical operations behind the Cognitive Analysis
+  Summary's Technical failures / Pending retries chips (one row per
+  child + chat operation with its status, failed attempts in window,
+  last failure code and scheduled retry), cursor-paginated by the
+  `(last_failed_at, logical_ref)` keyset (`before_last_failed_at` +
+  `before_ref`, both or neither). Both chips and the endpoint derive
+  from the same classification query, so the count always equals the
+  records listed after clicking; resolved operations never appear.
 - The page composes existing APIs rather than duplicating them:
   notification delivery, AI costs and health gauges come from the
   Operations Center snapshot API (which additionally accepts the
@@ -270,7 +322,14 @@ surfaces. For AI-cost metric semantics, see
     harms", because their analysis never completed; a later successful
     batch in the same chat may have re-analyzed a failed attempt's
     pending messages) and harm level (total detected harms = complete
-    + incomplete severity/likelihood assessments). Below it: colored
+    + incomplete severity/likelihood assessments). The analysis level's
+    failure chips count unresolved LOGICAL OPERATIONS (child + chat
+    batches), never attempts: Technical failures · unresolved terminal
+    (the primary metric) and Pending retries · worker backoff are
+    separate clickable chips drilling into the technical-failure
+    browser (failures resolved by a later successful batch of the same
+    operation are excluded; per-attempt transient history stays in the
+    Operations Center). Below it: colored
     policy-outcome chips (requires review once, technical failures
     separate, same semantics as the Operations Center panel), the
     severity × likelihood correlation as a heatmap (color intensity

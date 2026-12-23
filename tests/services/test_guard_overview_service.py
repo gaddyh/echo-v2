@@ -105,8 +105,10 @@ _ONE_ROW_DEFAULTS: dict[str, list[dict[str, Any]]] = {
             "situations": 0,
         }
     ],
+    "cognitive_failure_ops": [],
     "cognitive_persisted_situations": [{"situations": 0}],
     "cognitive_harm_records": [],
+    "monitoring_totals": [{"guard_users": 0, "connected_users": 0}],
 }
 
 
@@ -134,6 +136,8 @@ class _Session:
             key = "incidents_totals"
         elif "jsonb_array_elements" in sql:
             key = "cognitive_harm_records"
+        elif "WITH ops AS" in sql:
+            key = "cognitive_failure_ops"
         elif "ai_usage_events" in sql:
             key = "cognitive_batches"
         elif "cognitive_calls_by_stage" in sql:
@@ -155,6 +159,8 @@ class _Session:
             key = "exposure_positives"
         elif "guard_newsletter_assessments" in sql:
             key = "newsletter_positives"
+        elif "guardian_child_links" in sql:
+            key = "monitoring_totals"
         elif "GROUP BY rating" in sql:
             key = "feedback_ratings"
         elif "LEFT JOIN guard_parent_feedback" in sql:
@@ -227,6 +233,25 @@ def _positive_row(**overrides: Any) -> dict[str, Any]:
         "last_7d": 0,
         "last_30d": 0,
         "cumulative_retained": 0,
+    }
+    row.update(overrides)
+    return row
+
+
+def _failure_op(**overrides: Any) -> dict[str, Any]:
+    """One failed logical operation row (the failure-resolution query)."""
+    row: dict[str, Any] = {
+        "logical_ref": "guard_cognitive:child-1:chat-1@c.us",
+        "child_user_id": "child-1",
+        "chat_id": "chat-1@c.us",
+        "failed_attempts": 1,
+        "last_failed_at": _NOW - timedelta(hours=1),
+        "last_success_at": None,
+        "unresolved": True,
+        "retry_scheduled_at": None,
+        "retry_reason": None,
+        "child_name": "Shay",
+        "last_failure_code": "ProviderError",
     }
     row.update(overrides)
     return row
@@ -853,6 +878,17 @@ async def test_overview_cognitive_mode_builds_the_reconciled_taxonomy_section() 
                 "situations": 7,
             }
         ],
+        "cognitive_failure_ops": [
+            # The failed attempt was resolved by a later successful batch
+            # of the same logical operation — excluded from the Overview
+            # failure metric, its situation stays unknown.
+            _failure_op(
+                failed_attempts=1,
+                unresolved=False,
+                last_failed_at=_NOW - timedelta(hours=3),
+                last_success_at=_NOW - timedelta(hours=2),
+            )
+        ],
         "cognitive_persisted_situations": [{"situations": 6}],
         "cognitive_harm_records": [
             _harm("A", "H1", "high", "evident", batch_situations=2),
@@ -878,6 +914,16 @@ async def test_overview_cognitive_mode_builds_the_reconciled_taxonomy_section() 
         "successful": 4,
         "technical_failures": 1,
         "requires_review": 1,
+    }
+    # Failure resolution counts logical operations, never attempts: the
+    # single failed attempt belongs to an operation a later batch of the
+    # same chat resolved, so nothing is unresolved.
+    assert summary["failures"] == {
+        "attempts": 1,
+        "resolved": 1,
+        "unresolved": 0,
+        "pending_retry": 0,
+        "terminal": 0,
     }
     # Situation level: total = with harms + without harms + unknown. The
     # failed attempt's situation is unknown — never "without harms"
@@ -988,6 +1034,11 @@ async def test_overview_cognitive_summary_survives_batches_without_situations() 
         "cognitive_batches": [
             {"total": 3, "technical_failures": 3, "requires_review": 0, "situations": 0}
         ],
+        "cognitive_failure_ops": [
+            # All three failed attempts belong to one stuck logical
+            # operation with no scheduled retry — one terminal failure.
+            _failure_op(failed_attempts=3)
+        ],
         "cognitive_harm_records": [],
     }
     service, _maker = _service(rows, analysis_mode="cognitive")
@@ -999,6 +1050,13 @@ async def test_overview_cognitive_summary_survives_batches_without_situations() 
         "successful": 0,
         "technical_failures": 3,
         "requires_review": 0,
+    }
+    assert section["summary"]["failures"] == {
+        "attempts": 3,
+        "resolved": 0,
+        "unresolved": 1,
+        "pending_retry": 0,
+        "terminal": 1,
     }
     assert section["summary"]["situations"] == {
         "total": 0,
@@ -1025,6 +1083,12 @@ async def test_overview_cognitive_failed_attempt_situations_are_unknown() -> Non
     rows = {
         "cognitive_batches": [
             {"total": 2, "technical_failures": 1, "requires_review": 0, "situations": 3}
+        ],
+        "cognitive_failure_ops": [
+            _failure_op(
+                retry_scheduled_at=_NOW + timedelta(minutes=5),
+                retry_reason="analysis_failure_backoff",
+            )
         ],
         "cognitive_persisted_situations": [{"situations": 2}],
         "cognitive_harm_records": [],
@@ -1167,3 +1231,258 @@ async def test_overview_cognitive_section_isolation() -> None:
     }
     # The other sections still built.
     assert result["sections"]["incidents"]["available"] is True
+
+
+# --- Monitoring (connected Guard users) ---------------------------------------
+
+
+async def test_overview_monitoring_counts_connected_guard_users() -> None:
+    """Connected users out of total Guard users: Guard users are the
+    monitored children (active guardian links) — the admin/owner account
+    (a guardian) and WFM-only users (no guardian link) are excluded from
+    both counts, and connectivity is the persisted session status."""
+    service, maker = _service(
+        {"monitoring_totals": [{"guard_users": 8, "connected_users": 7}]}
+    )
+    result = await service.overview(period="24h")
+    monitoring = result["sections"]["monitoring"]
+    assert monitoring["available"] is True
+    assert monitoring["guard_users"] == 8
+    assert monitoring["connected_users"] == 7
+    assert monitoring["disconnected_users"] == 1
+    sql = next(
+        query
+        for session in maker.sessions
+        for query in session.queries
+        if "guardian_child_links" in query
+    )
+    # Population: ACTIVE guardian links only; connected = persisted
+    # whatsapp session status 'connected'.
+    assert "WHERE l.status = 'active'" in sql
+    assert "c.connection_status = 'connected'" in sql
+    assert "guardian_child_links l" in sql
+    # Current state: the query never binds a reporting window.
+    for session in maker.sessions:
+        for query, params in zip(session.queries, session.params, strict=False):
+            if "guardian_child_links" in query:
+                assert params is None or params == {}
+
+
+async def test_overview_monitoring_fails_loudly_when_connected_exceeds_total() -> None:
+    service, _maker = _service(
+        {"monitoring_totals": [{"guard_users": 2, "connected_users": 3}]}
+    )
+    result = await service.overview(period="24h")
+    assert result["sections"]["monitoring"] == {
+        "available": False,
+        "error": "ValueError",
+    }
+
+
+# --- Technical-failure resolution + drill-down --------------------------------
+
+
+async def test_overview_cognitive_failure_resolution_distinguishes_pending_terminal() -> (
+    None
+):
+    """The failure metric counts unresolved LOGICAL OPERATIONS — a
+    resolved operation (later successful batch of the same operation) is
+    excluded, repeated failed attempts of one operation count once, and
+    unresolved operations split into pending (retry still scheduled)
+    and terminal (nothing schedules the reprocessing)."""
+    rows = {
+        "cognitive_batches": [
+            {"total": 9, "technical_failures": 6, "requires_review": 0, "situations": 0}
+        ],
+        "cognitive_failure_ops": [
+            # Three failed attempts, then a success: resolved, counted
+            # once, never as three failures.
+            _failure_op(
+                logical_ref="guard_cognitive:child-1:chat-1@c.us",
+                failed_attempts=3,
+                unresolved=False,
+                last_failed_at=_NOW - timedelta(hours=3),
+                last_success_at=_NOW - timedelta(hours=2),
+            ),
+            # Unresolved with the worker's failure backoff scheduled.
+            _failure_op(
+                logical_ref="guard_cognitive:child-2:chat-2@g.us",
+                failed_attempts=2,
+                retry_scheduled_at=_NOW + timedelta(minutes=5),
+                retry_reason="analysis_failure_backoff",
+            ),
+            # Unresolved with nothing scheduled — terminal.
+            _failure_op(
+                logical_ref="guard_cognitive:child-3:chat-3@lid",
+                failed_attempts=1,
+            ),
+        ],
+        "cognitive_harm_records": [],
+    }
+    service, _maker = _service(rows, analysis_mode="cognitive")
+    result = await service.overview(period="24h")
+    section = result["sections"]["cognitive"]
+    assert section["available"] is True
+    assert section["summary"]["failures"] == {
+        "attempts": 6,
+        "resolved": 1,
+        "unresolved": 2,
+        "pending_retry": 1,
+        "terminal": 1,
+    }
+
+
+async def test_overview_cognitive_failure_reconciliation_fails_loudly() -> None:
+    """Failed markers that the per-operation query cannot attribute (e.g.
+    a marker without a logical_ref) are drift — the section goes
+    unavailable instead of silently miscounting the failure metric."""
+    rows = {
+        "cognitive_batches": [
+            {"total": 2, "technical_failures": 2, "requires_review": 0, "situations": 0}
+        ],
+        "cognitive_failure_ops": [_failure_op(failed_attempts=1)],
+        "cognitive_harm_records": [],
+    }
+    service, _maker = _service(rows, analysis_mode="cognitive")
+    result = await service.overview(period="24h")
+    assert result["sections"]["cognitive"] == {
+        "available": False,
+        "error": "ValueError",
+    }
+
+
+async def test_list_technical_failures_matches_the_summary_counts() -> None:
+    """Drill-down consistency: the terminal / pending-retry counts on the
+    Overview equal the records listed after clicking them (same
+    classification, same window), and resolved operations never appear."""
+    ops = [
+        _failure_op(
+            logical_ref="guard_cognitive:child-2:chat-2@g.us",
+            failed_attempts=2,
+            retry_scheduled_at=_NOW + timedelta(minutes=5),
+            retry_reason="analysis_failure_backoff",
+        ),
+        _failure_op(
+            logical_ref="guard_cognitive:child-3:chat-3@lid",
+            failed_attempts=1,
+        ),
+        _failure_op(
+            logical_ref="guard_cognitive:child-1:chat-1@c.us",
+            failed_attempts=3,
+            unresolved=False,
+            last_failed_at=_NOW - timedelta(hours=3),
+            last_success_at=_NOW - timedelta(hours=2),
+        ),
+    ]
+    service, _maker = _service({"cognitive_failure_ops": ops})
+    terminal = await service.list_technical_failures(status="terminal", window="24h")
+    assert terminal["total_matching"] == 1
+    assert [item["logical_ref"] for item in terminal["items"]] == [
+        "guard_cognitive:child-3:chat-3@lid"
+    ]
+    assert terminal["items"][0]["status"] == "terminal"
+    assert terminal["items"][0]["failed_attempts"] == 1
+    pending = await service.list_technical_failures(status="pending", window="24h")
+    assert pending["total_matching"] == 1
+    assert pending["items"][0]["status"] == "pending"
+    assert pending["items"][0]["retry_scheduled_at"] == _NOW + timedelta(minutes=5)
+    everything = await service.list_technical_failures(window="24h")
+    assert everything["total_matching"] == 2
+    assert {item["status"] for item in everything["items"]} == {"terminal", "pending"}
+
+
+async def test_list_technical_failures_paginates_with_a_keyset_cursor() -> None:
+    ops = [
+        _failure_op(
+            logical_ref=f"guard_cognitive:child-1:chat-{index}@c.us",
+            last_failed_at=_NOW - timedelta(hours=index + 1),
+        )
+        for index in range(3)
+    ]
+    service, _maker = _service({"cognitive_failure_ops": ops})
+    first = await service.list_technical_failures(window="7d", limit=2)
+    assert first["total_matching"] == 3
+    assert [item["logical_ref"] for item in first["items"]] == [
+        "guard_cognitive:child-1:chat-0@c.us",
+        "guard_cognitive:child-1:chat-1@c.us",
+    ]
+    assert first["next_cursor"] == {
+        "last_failed_at": _NOW - timedelta(hours=2),
+        "logical_ref": "guard_cognitive:child-1:chat-1@c.us",
+    }
+    # total_matching counts the whole filtered set, never rows after the
+    # cursor (the incident drill-down convention).
+    second = await service.list_technical_failures(
+        window="7d",
+        limit=2,
+        before_last_failed_at=first["next_cursor"]["last_failed_at"],
+        before_ref=first["next_cursor"]["logical_ref"],
+    )
+    assert second["total_matching"] == 3
+    assert [item["logical_ref"] for item in second["items"]] == [
+        "guard_cognitive:child-1:chat-2@c.us"
+    ]
+    assert second["next_cursor"] is None
+
+
+async def test_list_technical_failures_validates_filters() -> None:
+    service, _maker = _service({})
+    with pytest.raises(ValueError, match="invalid technical-failure window"):
+        await service.list_technical_failures(window="15m")
+    with pytest.raises(ValueError, match="invalid technical-failure status"):
+        await service.list_technical_failures(status="resolved")
+    with pytest.raises(ValueError, match="cursor requires both"):
+        await service.list_technical_failures(before_ref="guard_cognitive:a:b")
+
+
+async def test_list_technical_failures_uses_the_selected_window() -> None:
+    service, maker = _service({"cognitive_failure_ops": []})
+    await service.list_technical_failures(window="7d")
+    sql = next(
+        query
+        for session in maker.sessions
+        for query in session.queries
+        if "WITH ops AS" in query
+    )
+    assert "ai_usage_events" in sql
+    assert "guard_cognitive" in sql
+    for session in maker.sessions:
+        for query, params in zip(session.queries, session.params, strict=False):
+            if "WITH ops AS" in query:
+                assert params == {"since": _NOW - timedelta(days=7)}
+
+
+async def test_incident_drilldown_count_matches_the_overview_period_count() -> None:
+    """Hero drill-down consistency: the overview's period incident count
+    and the drill-down's total_matching count the same population (rows
+    with created_at >= the same window boundary, no other filters)."""
+    service, maker = _service(
+        {
+            "incidents_totals": [_incident_row(period=4, cumulative_retained=6)],
+            "incident_list": [],
+            "incident_count": [{"total_matching": 4}],
+        }
+    )
+    result = await service.overview(period="24h")
+    hero_count = result["sections"]["incidents"]["totals"]["period"]
+    drilldown = await service.list_incidents(window="24h")
+    assert hero_count == drilldown["total_matching"] == 4
+    totals_sql = next(
+        query
+        for session in maker.sessions
+        for query in session.queries
+        if "FROM alerted_incidents" in query and "GROUP BY" not in query
+    )
+    list_sql = next(
+        query
+        for session in maker.sessions
+        for query in session.queries
+        if "total_matching" in query
+    )
+    assert "created_at >= :period_since" in totals_sql
+    assert "i.created_at >= :since" in list_sql
+    # The hero drill-down carries no extra filters — the same population
+    # the overview count aggregated.
+    assert "i.alert_type = :alert_type" not in list_sql
+    assert "i.closed_at IS NULL" not in list_sql
+    assert "i.category = :category" not in list_sql
