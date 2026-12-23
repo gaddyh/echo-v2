@@ -42,7 +42,9 @@ async def _insert_user(session_factory, phone: str, first_name: str) -> str:
     return str(user_id)
 
 
-async def _insert_connection(session_factory, user_id: str) -> str:
+async def _insert_connection(
+    session_factory, user_id: str, status: str = "connected"
+) -> str:
     conn_id = uuid.uuid4()
     await _exec(
         session_factory,
@@ -50,7 +52,7 @@ async def _insert_connection(session_factory, user_id: str) -> str:
         INSERT INTO whatsapp_connections (
             id, user_id, provider, provider_connection_id, credentials,
             webhook_token_hash, connection_status)
-        VALUES (:id, :user_id, 'waha', :pcid, :cred, :hash, 'connected')
+        VALUES (:id, :user_id, 'waha', :pcid, :cred, :hash, :status)
         """,
         {
             "id": conn_id,
@@ -58,6 +60,7 @@ async def _insert_connection(session_factory, user_id: str) -> str:
             "pcid": f"echo-{uuid.uuid4()}",
             "cred": b"x",
             "hash": b"y",
+            "status": status,
         },
     )
     return str(conn_id)
@@ -707,6 +710,8 @@ async def _insert_cognitive_marker(
     situations: int,
     harms: list[dict],
     created_at: datetime,
+    chat: str = "c@c.us",
+    failure_code: str | None = None,
 ) -> None:
     await _exec(
         session_factory,
@@ -723,12 +728,15 @@ async def _insert_cognitive_marker(
             "status": status,
             "at": created_at,
             "child": child,
-            "lr": f"guard_cognitive:{child}",
+            "lr": f"guard_cognitive:{child}:{chat}",
             "d": json.dumps(
                 {
                     "ledger_role": "batch_marker",
                     "cognitive_status": cognitive_status,
                     "cognitive_policy_decision": policy,
+                    **(
+                        {"cognitive_failure_code": failure_code} if failure_code else {}
+                    ),
                     "cognitive_calls_by_stage": {
                         "situation_discovery": 1,
                         "message_mapping": 1,
@@ -979,6 +987,15 @@ async def test_cognitive_taxonomy_reconciles_batches_situations_and_harms(
         "technical_failures": 1,
         "requires_review": 1,
     }
+    # Failure resolution: the fixture seeds no chat messages, so the
+    # failed attempt's backlog is vacuously covered — nothing unresolved
+    # (resolution is verified against the per-message checkpoint; the
+    # marker-based cases are covered by the dedicated failure tests).
+    assert summary["failures"] == {
+        "unresolved": 0,
+        "pending_retry": 0,
+        "terminal": 0,
+    }
     # Situation level: 1 + 2 + 2 + 1 extracted situations; the four H1
     # records mark four harm-bearing situations; batch 3's second
     # situation has no harms; the failed attempt's situation is unknown.
@@ -1084,3 +1101,492 @@ async def test_cognitive_taxonomy_reconciles_batches_situations_and_harms(
     legacy_result = await legacy.overview(period="30d")
     assert "cognitive" not in legacy_result["sections"]
     assert legacy_result["sections"]["categories"]["available"] is True
+
+
+# --- Connected Guard users (monitoring section) ------------------------------
+
+
+async def _insert_guardian_link(
+    session_factory, guardian: str, child: str, status: str = "active"
+) -> None:
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO guardian_child_links (guardian_user_id, child_user_id, status)
+        VALUES (:guardian, :child, :status)
+        """,
+        {"guardian": guardian, "child": child, "status": status},
+    )
+
+
+async def test_monitoring_counts_connected_guard_users(
+    session_factory, clean_db
+) -> None:
+    """Connected users out of total Guard users: the population is the
+    monitored children with an ACTIVE guardian link — the system
+    owner/admin account (a guardian with its own WhatsApp connection)
+    and Waiting-For-Me-only users (connected accounts with no guardian
+    link) are excluded from BOTH counts, and connectivity is the
+    persisted WhatsApp session status."""
+    # The system owner/admin: a guardian whose own account also has a
+    # connected WhatsApp session — excluded from both counts.
+    admin = await _insert_user(session_factory, "+972500000401", "Owner")
+    await _insert_connection(session_factory, admin)
+    # A Guard child with a connected session.
+    child_a = await _insert_user(session_factory, "+972500000402", "Shay")
+    await _insert_connection(session_factory, child_a)
+    await _insert_guardian_link(session_factory, admin, child_a)
+    # A Guard child whose session is not connected (pairing required).
+    child_b = await _insert_user(session_factory, "+972500000403", "Dana")
+    await _insert_connection(session_factory, child_b, status="pairing_required")
+    await _insert_guardian_link(session_factory, admin, child_b)
+    # A second connected Guard child under another guardian.
+    guardian = await _insert_user(session_factory, "+972500000404", "Parent")
+    child_c = await _insert_user(session_factory, "+972500000405", "Roni")
+    await _insert_connection(session_factory, child_c)
+    await _insert_guardian_link(session_factory, guardian, child_c)
+    # A Waiting-For-Me-only user: connected session, no guardian link.
+    wfm_only = await _insert_user(session_factory, "+972500000406", "Wfm")
+    await _insert_connection(session_factory, wfm_only)
+    # A child whose guardian link is still pending — not yet a Guard user.
+    child_pending = await _insert_user(session_factory, "+972500000407", "Eli")
+    await _insert_connection(session_factory, child_pending)
+    await _insert_guardian_link(session_factory, admin, child_pending, status="pending")
+
+    service = _service(session_factory)
+    for period in ("24h", "all"):
+        result = await service.overview(period=period)
+        monitoring = result["sections"]["monitoring"]
+        assert monitoring["available"] is True
+        assert monitoring["guard_users"] == 3
+        assert monitoring["connected_users"] == 2
+        assert monitoring["disconnected_users"] == 1
+
+    # An empty deployment reports true zeros, never unavailable.
+    empty_service = _service(session_factory)
+    await _exec(
+        session_factory,
+        "DELETE FROM guardian_child_links WHERE child_user_id = ANY(:ids)",
+        {"ids": [child_a, child_b, child_c, child_pending]},
+    )
+    result = await empty_service.overview(period="24h")
+    monitoring = result["sections"]["monitoring"]
+    assert monitoring["available"] is True
+    assert monitoring["guard_users"] == 0
+    assert monitoring["connected_users"] == 0
+    assert monitoring["disconnected_users"] == 0
+
+
+# --- Technical-failure resolution (unresolved logical operations) ------------
+
+
+async def _insert_message(
+    session_factory,
+    *,
+    child: str,
+    conn: str,
+    chat: str,
+    created_at: datetime,
+    processed_at: datetime | None = None,
+    provider_message_id: str | None = None,
+) -> None:
+    """One message row with its Guard processing checkpoint.
+
+    ``processed_at`` mirrors ``messages.guard_processed_at`` — NULL means
+    the message is still pending Guard analysis (only a committed batch
+    marks it, per the never-processed-without-analysis contract)."""
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO messages (id, user_id, connection_id, chat_id,
+            provider_message_id, direction, timestamp, message_type,
+            guard_processed_at, created_at)
+        VALUES (:id, :child, :conn, :chat, :pmid, 'inbound', :at, 'text',
+            :processed, :at)
+        """,
+        {
+            "id": uuid.uuid4(),
+            "child": child,
+            "conn": conn,
+            "chat": chat,
+            "pmid": provider_message_id or f"pm-{uuid.uuid4()}",
+            "at": created_at,
+            "processed": processed_at,
+        },
+    )
+
+
+async def _insert_chat_state(
+    session_factory,
+    *,
+    child: str,
+    chat: str,
+    next_analysis_at: datetime | None = None,
+    next_analysis_reason: str | None = None,
+) -> None:
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO guard_chat_state (child_user_id, chat_id, last_message_at,
+            next_analysis_at, next_analysis_reason)
+        VALUES (:child, :chat, :at, :next_at, :reason)
+        """,
+        {
+            "child": child,
+            "chat": chat,
+            "at": NOW - timedelta(hours=2),
+            "next_at": next_analysis_at,
+            "reason": next_analysis_reason,
+        },
+    )
+
+
+async def test_cognitive_failure_resolution_and_drilldown_match(
+    session_factory, clean_db
+) -> None:
+    """The Overview technical-failures metric counts unresolved LOGICAL
+    OPERATIONS (child + chat batches), never attempts: a failure is
+    resolved only when every message ingested before it was covered by
+    committed analyses (verified against the per-message checkpoint —
+    the successful retry marker below is not what resolves it), and
+    repeated failed attempts count once. Unresolved operations split
+    into pending (the worker still schedules a retry) and terminal
+    (nothing schedules the reprocessing), and the drill-down lists
+    exactly the population behind each count."""
+    resolved_child = await _insert_user(session_factory, "+972500000411", "Noa")
+    pending_child = await _insert_user(session_factory, "+972500000412", "Roni")
+    terminal_child = await _insert_user(session_factory, "+972500000413", "Dana")
+    resolved_conn = await _insert_connection(session_factory, resolved_child)
+    pending_conn = await _insert_connection(session_factory, pending_child)
+    terminal_conn = await _insert_connection(session_factory, terminal_child)
+    # Two failed attempts, then a successful retry of the same operation
+    # whose committed analysis processed the pending messages (marked
+    # after the failure): resolved — one operation, never two failures.
+    await _insert_message(
+        session_factory,
+        child=resolved_child,
+        conn=resolved_conn,
+        chat="resolved@c.us",
+        created_at=NOW - timedelta(hours=4),
+        processed_at=NOW - timedelta(hours=2),
+    )
+    await _insert_message(
+        session_factory,
+        child=resolved_child,
+        conn=resolved_conn,
+        chat="resolved@c.us",
+        created_at=NOW - timedelta(hours=3, minutes=30),
+        processed_at=NOW - timedelta(hours=2),
+    )
+    await _insert_cognitive_marker(
+        session_factory,
+        child=resolved_child,
+        status="error",
+        cognitive_status="unresolved",
+        policy="unresolved",
+        situations=1,
+        harms=[],
+        created_at=NOW - timedelta(hours=3),
+        chat="resolved@c.us",
+        failure_code="ProviderError",
+    )
+    await _insert_cognitive_marker(
+        session_factory,
+        child=resolved_child,
+        status="error",
+        cognitive_status="unresolved",
+        policy="unresolved",
+        situations=1,
+        harms=[],
+        created_at=NOW - timedelta(hours=2, minutes=45),
+        chat="resolved@c.us",
+        failure_code="ProviderError",
+    )
+    await _insert_cognitive_marker(
+        session_factory,
+        child=resolved_child,
+        status="success",
+        cognitive_status="ready",
+        policy="no_alert",
+        situations=1,
+        harms=[],
+        created_at=NOW - timedelta(hours=2),
+        chat="resolved@c.us",
+    )
+    # Unresolved, but the worker's failure backoff still schedules the
+    # retry — pending, never terminal. The failed batch's pending
+    # messages remain unprocessed (guard_processed_at NULL).
+    await _insert_message(
+        session_factory,
+        child=pending_child,
+        conn=pending_conn,
+        chat="pending@g.us",
+        created_at=NOW - timedelta(hours=2),
+        processed_at=None,
+    )
+    await _insert_cognitive_marker(
+        session_factory,
+        child=pending_child,
+        status="error",
+        cognitive_status="unresolved",
+        policy="unresolved",
+        situations=1,
+        harms=[],
+        created_at=NOW - timedelta(hours=1),
+        chat="pending@g.us",
+        failure_code="DeadlineExceeded",
+    )
+    await _insert_chat_state(
+        session_factory,
+        child=pending_child,
+        chat="pending@g.us",
+        next_analysis_at=NOW + timedelta(minutes=5),
+        next_analysis_reason="analysis_failure_backoff",
+    )
+    # Unresolved with nothing scheduling its reprocessing — terminal.
+    await _insert_message(
+        session_factory,
+        child=terminal_child,
+        conn=terminal_conn,
+        chat="terminal@lid",
+        created_at=NOW - timedelta(minutes=45),
+        processed_at=None,
+    )
+    await _insert_cognitive_marker(
+        session_factory,
+        child=terminal_child,
+        status="error",
+        cognitive_status="unresolved",
+        policy="unresolved",
+        situations=1,
+        harms=[],
+        created_at=NOW - timedelta(minutes=30),
+        chat="terminal@lid",
+        failure_code="ProviderError",
+    )
+
+    service = GuardOverviewService(
+        session_factory=session_factory,
+        clock=lambda: NOW,
+        analysis_mode="cognitive",
+    )
+    result = await service.overview(period="24h")
+    section = result["sections"]["cognitive"]
+    assert section["available"] is True
+    assert section["summary"]["failures"] == {
+        "unresolved": 2,
+        "pending_retry": 1,
+        "terminal": 1,
+    }
+
+    # Drill-down: each count opens exactly its own population, with the
+    # operation's identity, attempt count and classification per row.
+    terminal = await service.list_technical_failures(status="terminal", window="24h")
+    assert terminal["total_matching"] == 1
+    assert terminal["items"][0]["child_name"] == "Dana"
+    assert terminal["items"][0]["chat_id"] == "terminal@lid"
+    assert terminal["items"][0]["failed_attempts"] == 1
+    assert terminal["items"][0]["last_failure_code"] == "ProviderError"
+    assert terminal["items"][0]["retry_scheduled_at"] is None
+    pending = await service.list_technical_failures(status="pending", window="24h")
+    assert pending["total_matching"] == 1
+    assert pending["items"][0]["child_name"] == "Roni"
+    assert pending["items"][0]["retry_scheduled_at"] == NOW + timedelta(minutes=5)
+    assert pending["items"][0]["retry_reason"] == "analysis_failure_backoff"
+    everything = await service.list_technical_failures(window="24h")
+    assert everything["total_matching"] == 2
+    assert {item["status"] for item in everything["items"]} == {"terminal", "pending"}
+    # The resolved operation never appears in the unresolved drill-down.
+    assert all(
+        item["child_name"] != "Noa"
+        for item in everything["items"] + terminal["items"] + pending["items"]
+    )
+    # A narrower window excludes the older failures entirely.
+    tight = await service.list_technical_failures(window="30d")
+    assert tight["total_matching"] == 2
+
+
+async def test_failure_resolution_requires_coverage_not_success_markers(
+    session_factory, clean_db
+) -> None:
+    """Regression: a later SUCCESSFUL cognitive batch in the same chat
+    never resolves a failure by itself. The analyzer writes its ledger
+    marker before the worker commits, so a success marker can exist for
+    an invocation whose result was never committed, or for a batch that
+    did not cover the failed attempt's pending messages. Resolution is
+    proven only by the per-message processing checkpoint
+    (``messages.guard_processed_at``)."""
+    uncommitted_child = await _insert_user(session_factory, "+972500000421", "Noa")
+    covered_child = await _insert_user(session_factory, "+972500000422", "Roni")
+    markerless_child = await _insert_user(session_factory, "+972500000423", "Dana")
+    latebacklog_child = await _insert_user(session_factory, "+972500000424", "Eli")
+    uncommitted_conn = await _insert_connection(session_factory, uncommitted_child)
+    covered_conn = await _insert_connection(session_factory, covered_child)
+    markerless_conn = await _insert_connection(session_factory, markerless_child)
+    latebacklog_conn = await _insert_connection(session_factory, latebacklog_child)
+
+    async def _failure(child: str, chat: str, at: datetime) -> None:
+        await _insert_cognitive_marker(
+            session_factory,
+            child=child,
+            status="error",
+            cognitive_status="unresolved",
+            policy="unresolved",
+            situations=1,
+            harms=[],
+            created_at=at,
+            chat=chat,
+            failure_code="ProviderError",
+        )
+
+    # 1) A failed batch, then a SUCCESS MARKER in the same chat whose
+    # invocation was never committed (the pending messages stay
+    # unprocessed) — the failure must stay unresolved even though a
+    # later successful marker exists. The chat is still scheduled, so
+    # it is pending, never resolved.
+    await _insert_message(
+        session_factory,
+        child=uncommitted_child,
+        conn=uncommitted_conn,
+        chat="uncommitted@c.us",
+        created_at=NOW - timedelta(hours=5),
+        processed_at=None,
+    )
+    await _failure(uncommitted_child, "uncommitted@c.us", NOW - timedelta(hours=4))
+    await _insert_cognitive_marker(
+        session_factory,
+        child=uncommitted_child,
+        status="success",
+        cognitive_status="ready",
+        policy="no_alert",
+        situations=1,
+        harms=[],
+        created_at=NOW - timedelta(hours=3, minutes=30),
+        chat="uncommitted@c.us",
+    )
+    await _insert_chat_state(
+        session_factory,
+        child=uncommitted_child,
+        chat="uncommitted@c.us",
+        next_analysis_at=NOW + timedelta(minutes=5),
+        next_analysis_reason="analysis_failure_backoff",
+    )
+
+    # 2) The same shape, but the later successful batch's committed
+    # analysis processed the failed batch's pending messages — resolved.
+    await _insert_message(
+        session_factory,
+        child=covered_child,
+        conn=covered_conn,
+        chat="covered@c.us",
+        created_at=NOW - timedelta(hours=5),
+        processed_at=NOW - timedelta(hours=3),
+    )
+    await _failure(covered_child, "covered@c.us", NOW - timedelta(hours=4))
+    await _insert_cognitive_marker(
+        session_factory,
+        child=covered_child,
+        status="success",
+        cognitive_status="ready",
+        policy="no_alert",
+        situations=1,
+        harms=[],
+        created_at=NOW - timedelta(hours=3),
+        chat="covered@c.us",
+    )
+
+    # 3) Coverage WITHOUT any success marker (marker writes are
+    # best-effort telemetry — the commit is the truth): the committed
+    # retry processed the messages but its marker never persisted.
+    # Resolved by coverage alone.
+    await _insert_message(
+        session_factory,
+        child=markerless_child,
+        conn=markerless_conn,
+        chat="markerless@c.us",
+        created_at=NOW - timedelta(hours=5),
+        processed_at=NOW - timedelta(hours=2),
+    )
+    await _failure(markerless_child, "markerless@c.us", NOW - timedelta(hours=4))
+
+    # 4) The failed batch's messages were covered, but a NEW message
+    # arrived after the failure and is still pending — a different
+    # backlog, never blocking resolution of the failed operation.
+    await _insert_message(
+        session_factory,
+        child=latebacklog_child,
+        conn=latebacklog_conn,
+        chat="latebacklog@c.us",
+        created_at=NOW - timedelta(hours=5),
+        processed_at=NOW - timedelta(hours=3),
+    )
+    await _failure(latebacklog_child, "latebacklog@c.us", NOW - timedelta(hours=4))
+    await _insert_message(
+        session_factory,
+        child=latebacklog_child,
+        conn=latebacklog_conn,
+        chat="latebacklog@c.us",
+        created_at=NOW - timedelta(hours=2),
+        processed_at=None,
+    )
+
+    service = GuardOverviewService(
+        session_factory=session_factory,
+        clock=lambda: NOW,
+        analysis_mode="cognitive",
+    )
+    result = await service.overview(period="24h")
+    section = result["sections"]["cognitive"]
+    assert section["available"] is True
+    assert section["summary"]["failures"] == {
+        "unresolved": 1,
+        "pending_retry": 1,
+        "terminal": 0,
+    }
+
+    # The uncommitted success is the only unresolved operation — the
+    # marker-based heuristic would have wrongly resolved it.
+    pending = await service.list_technical_failures(status="pending", window="24h")
+    assert [item["chat_id"] for item in pending["items"]] == ["uncommitted@c.us"]
+    terminal = await service.list_technical_failures(status="terminal", window="24h")
+    assert terminal["total_matching"] == 0
+    everything = await service.list_technical_failures(window="24h")
+    assert everything["total_matching"] == 1
+    assert everything["items"][0]["child_name"] == "Noa"
+    # All other operations (covered, markerless, late-backlog) are
+    # resolved by verified coverage and never listed.
+    assert {item["chat_id"] for item in everything["items"]} == {"uncommitted@c.us"}
+
+
+async def test_cognitive_unattributable_failed_marker_fails_section_loudly(
+    session_factory, clean_db
+) -> None:
+    """A failed batch marker the per-operation query cannot attribute
+    (here: no logical_ref) is drift — the section goes unavailable instead
+    of silently undercounting the failure metric."""
+    child = await _insert_user(session_factory, "+972500000414", "Shay")
+    await _insert_cognitive_marker(
+        session_factory,
+        child=child,
+        status="error",
+        cognitive_status="unresolved",
+        policy="unresolved",
+        situations=1,
+        harms=[],
+        created_at=NOW - timedelta(hours=1),
+    )
+    await _exec(
+        session_factory,
+        "UPDATE ai_usage_events SET logical_ref = NULL WHERE operation = 'guard_cognitive'",
+        {},
+    )
+    service = GuardOverviewService(
+        session_factory=session_factory,
+        clock=lambda: NOW,
+        analysis_mode="cognitive",
+    )
+    result = await service.overview(period="24h")
+    assert result["sections"]["cognitive"] == {
+        "available": False,
+        "error": "ValueError",
+    }

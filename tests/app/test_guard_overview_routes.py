@@ -34,6 +34,7 @@ class FakeGuardOverviewService:
     def __init__(self) -> None:
         self.overview_calls: list[dict[str, object]] = []
         self.incident_calls: list[dict[str, object]] = []
+        self.failure_calls: list[dict[str, object]] = []
         self.payload = {
             "generated_at": "2026-12-14T12:00:00+00:00",
             "period": "24h",
@@ -188,12 +189,44 @@ class FakeGuardOverviewService:
                     "p95_s": 2400.0,
                     "notified_incidents": 1,
                 },
+                "monitoring": {
+                    "available": True,
+                    "guard_users": 9,
+                    "connected_users": 8,
+                    "disconnected_users": 1,
+                    "notes": "Guard users = children with an active guardian link.",
+                },
             },
         }
 
     async def overview(self, **kwargs):
         self.overview_calls.append(kwargs)
         return {**self.payload, "period": kwargs.get("period", "24h")}
+
+    async def list_technical_failures(self, **kwargs):
+        self.failure_calls.append(kwargs)
+        return {
+            "generated_at": "2026-12-14T12:00:00+00:00",
+            "status": kwargs.get("status"),
+            "window": kwargs.get("window", "all"),
+            "since": None,
+            "total_matching": 1,
+            "next_cursor": None,
+            "items": [
+                {
+                    "logical_ref": "guard_cognitive:child-1:chat-1@c.us",
+                    "child_user_id": "child-1",
+                    "chat_id": "chat-1@c.us",
+                    "child_name": "Shay",
+                    "status": "terminal",
+                    "failed_attempts": 2,
+                    "last_failed_at": "2026-12-14T10:00:00+00:00",
+                    "retry_scheduled_at": None,
+                    "retry_reason": None,
+                    "last_failure_code": "ProviderError",
+                }
+            ],
+        }
 
     async def list_incidents(self, **kwargs):
         self.incident_calls.append(kwargs)
@@ -481,6 +514,65 @@ async def test_guard_overview_incidents_drilldown_validates_and_filters() -> Non
     assert bad_group.status_code == 422
 
 
+async def test_guard_overview_technical_failures_drilldown_validates_and_filters() -> (
+    None
+):
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session = await _admin_session(tokens)
+    service = FakeOperationsService()
+    overview = FakeGuardOverviewService()
+    async with _client(
+        service, tokens, {"admin"}, FakeOpsSnapshot(), overview=overview
+    ) as client:
+        ok = await client.get(
+            "/api/debug/guard/admin/overview/technical-failures",
+            params={"status": "terminal", "window": "7d"},
+            cookies={"wls": admin_session},
+        )
+        unauthorized = await client.get(
+            "/api/debug/guard/admin/overview/technical-failures"
+        )
+        bad_status = await client.get(
+            "/api/debug/guard/admin/overview/technical-failures",
+            params={"status": "resolved"},
+            cookies={"wls": admin_session},
+        )
+        bad_window = await client.get(
+            "/api/debug/guard/admin/overview/technical-failures",
+            params={"window": "15m"},
+            cookies={"wls": admin_session},
+        )
+        bad_cursor = await client.get(
+            "/api/debug/guard/admin/overview/technical-failures",
+            params={"before_ref": "guard_cognitive:a:b"},
+            cookies={"wls": admin_session},
+        )
+    async with _client(service, tokens, {"admin"}, FakeOpsSnapshot()) as client:
+        unwired = await client.get(
+            "/api/debug/guard/admin/overview/technical-failures",
+            cookies={"wls": admin_session},
+        )
+
+    assert ok.status_code == 200
+    assert ok.json()["total_matching"] == 1
+    assert ok.json()["items"][0]["status"] == "terminal"
+    assert overview.failure_calls == [
+        {
+            "status": "terminal",
+            "window": "7d",
+            "limit": 50,
+            "before_last_failed_at": None,
+            "before_ref": None,
+        }
+    ]
+    assert unauthorized.status_code == 401
+    assert bad_status.status_code == 422
+    assert bad_window.status_code == 422
+    assert bad_cursor.status_code == 422
+    assert unwired.status_code == 503
+
+
 def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
     node = shutil.which("node")
     if node is None:
@@ -497,7 +589,8 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
     startup = (
         "bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();"
         "loadQualityEstimates(stats)});\n"
-        "$('judge-period').onchange=()=>{$('incident-browser').hidden=true;loadAll()};\n"
+        "$('judge-period').onchange=()=>{$('incident-browser').hidden=true;"
+        "$('technical-failure-browser').hidden=true;loadAll()};\n"
         "$('quality-period-select').onchange=()=>{const stats=++statsSeq;"
         "renderPeriodBadges();loadQualityEstimates(stats)};\n"
         "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"
@@ -685,14 +778,23 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
     }
     document.getElementById('judge-period').value = 'all';
     renderHero(
-      {sections: {incidents: {available: true, totals: {period: 4}}}},
-      {sections: {notifications: {available: true, summary: {sent: 7}}, overview: {available: true, monitored_users: 9, connected_users: 8}}}
+      {sections: {incidents: {available: true, totals: {period: 4}}, monitoring: {available: true, guard_users: 9, connected_users: 8, disconnected_users: 1}}},
+      {sections: {notifications: {available: true, summary: {sent: 7}}}}
     );
     const hero = elements.get('hero-kpis').innerHTML;
-    if (!hero.includes('Monitored children') || !hero.includes('Incident records detected') || !hero.includes('Parent notifications sent')) {
+    if (!hero.includes('Connected users') || !hero.includes('Incident records detected') || !hero.includes('Parent notifications sent')) {
       throw new Error('hero must show the three product-level metrics');
     }
-    if (!hero.includes('>9<') || !hero.includes('>4<') || !hero.includes('>7<')) {
+    if (!hero.includes('>8/9<')) {
+      throw new Error('connected users must render connected out of total Guard users');
+    }
+    if (!hero.includes('class="warn"') || !hero.includes('1 not connected')) {
+      throw new Error('a connectivity shortfall must be visually noticeable');
+    }
+    if (!hero.includes('data-incident-drill') || !hero.includes('data-window="all"')) {
+      throw new Error('the incident count must drill down for the selected period');
+    }
+    if (!hero.includes('>4<') || !hero.includes('>7<')) {
       throw new Error('hero metrics must render their values');
     }
     if (!hero.includes('current') || !hero.includes('all time')) {
@@ -783,10 +885,13 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
     if (!value2.includes('N/A') || value2.includes('100.0%')) {
       throw new Error('unavailable feedback must render N/A, never a fabricated percentage');
     }
-    renderEconomics({sections: {
-      ai_costs: {available: true, monitored_users: 2, overview: {total_cost_usd: 1.5}, cost_per_monitored_user_usd: 0.004},
-      overview: {available: true, monitored_users: 2, connected_users: 2},
-    }, health: {status: 'healthy', issues: []}});
+    renderEconomics(
+      {sections: {monitoring: {available: true, guard_users: 2, connected_users: 2}}},
+      {sections: {
+        ai_costs: {available: true, monitored_users: 2, overview: {total_cost_usd: 1.5}, cost_per_monitored_user_usd: 0.004},
+        overview: {available: true, monitored_users: 2, connected_users: 2},
+      }, health: {status: 'healthy', issues: []}}
+    );
     const economics = elements.get('economics-body').innerHTML;
     if (!economics.includes('/debug/guard/admin')) {
       throw new Error('efficiency section must link to the Operations Center');
@@ -803,14 +908,20 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
     if (!economics.includes('Current monitoring health') || !economics.includes('2 of 2 connected')) {
       throw new Error('current monitoring health must render');
     }
-    renderEconomics({sections: {
-      ai_costs: {available: false}, overview: {available: false},
-    }});
+    renderEconomics(
+      {sections: {}},
+      {sections: {
+        ai_costs: {available: false}, overview: {available: false},
+      }}
+    );
     const economics2 = elements.get('economics-body').innerHTML;
     if (!economics2.includes('unavailable')) {
       throw new Error('missing health information must not report the system as healthy');
     }
-    renderEconomics({sections: {ai_costs: {available: true, monitored_users: 2, overview: {total_cost_usd: 1.5}, cost_per_monitored_user_usd: 0.75}, overview: {available: true, monitored_users: 2, connected_users: 1}}, health: {status: 'warning', issues: [{severity: 'warning', category: 'inbox_backlog_aging', subsystem: 'ingestion', message: 'WAHA inbox backlog oldest message is 2h old.'}]}});
+    renderEconomics(
+      {sections: {monitoring: {available: true, guard_users: 2, connected_users: 1}}},
+      {sections: {ai_costs: {available: true, monitored_users: 2, overview: {total_cost_usd: 1.5}, cost_per_monitored_user_usd: 0.75}, overview: {available: true, monitored_users: 2, connected_users: 1}}, health: {status: 'warning', issues: [{severity: 'warning', category: 'inbox_backlog_aging', subsystem: 'ingestion', message: 'WAHA inbox backlog oldest message is 2h old.'}]}}
+    );
     const economics3 = elements.get('economics-body').innerHTML;
     if (!economics3.includes('1 issues require attention') && !economics3.includes('1</strong>')) {
       throw new Error('existing issues must render as a concise warning');
@@ -966,6 +1077,78 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
       if (!elements.get('incident-list').innerHTML.includes('fresh-inc')) {
         throw new Error('the newest incident response must win');
       }
+      // Technical-failure drill-down: the terminal / pending chips open the
+      // failure browser, the filter and window ride along, pagination uses
+      // the (last_failed_at, logical_ref) keyset, and the count the chip
+      // showed equals the total_matching the browser reports.
+      const failureRequests = [];
+      let failurePage = 0;
+      globalThis.fetch = async url => {
+        if (!String(url).includes('technical-failures')) {
+          return {ok: true, json: async () => ({})};
+        }
+        failureRequests.push(String(url));
+        failurePage += 1;
+        return {ok: true, json: async () => ({
+          window: '24h', status: 'terminal', total_matching: 2,
+          next_cursor: failurePage === 1 ? {last_failed_at: '2026-12-14T09:00:00Z', logical_ref: 'guard_cognitive:c1:chat-1'} : null,
+          items: [
+            {logical_ref: 'guard_cognitive:c1:chat-' + failurePage, child_user_id: 'c1', chat_id: 'chat-' + failurePage + '@c.us',
+             child_name: 'Shay', status: 'terminal', failed_attempts: 2, last_failed_at: '2026-12-14T10:00:00Z',
+             retry_scheduled_at: null, retry_reason: null, last_failure_code: 'ProviderError'},
+          ],
+        })};
+      };
+      await loadTechnicalFailures({window: '24h', status: 'terminal'});
+      if (!failureRequests[0].includes('status=terminal') || !failureRequests[0].includes('window=24h')) {
+        throw new Error('the failure drill-down must pass its status filter and window to the API');
+      }
+      if (elements.get('technical-failure-browser').hidden) {
+        throw new Error('the failure drill-down must open the failure browser');
+      }
+      const failureList = elements.get('failure-list').innerHTML;
+      if (!failureList.includes('chat-1@c.us') || !failureList.includes('terminal') || !failureList.includes('ProviderError')) {
+        throw new Error('failure rows must render the operation, status and failure code');
+      }
+      if (!elements.get('failure-meta').textContent.includes('2 unresolved technical failure(s)')) {
+        throw new Error('the failure browser must report the matching count behind the chip');
+      }
+      if (elements.get('failure-more').hidden) {
+        throw new Error('failure load-more must be visible when a next page exists');
+      }
+      await loadTechnicalFailures(null, true);
+      if (!failureRequests[1].includes('before_last_failed_at=') || !failureRequests[1].includes('before_ref=guard_cognitive%3Ac1%3Achat-1')) {
+        throw new Error('failure load-more must request the next page by cursor');
+      }
+      // Stale-response guard: a superseded failure drill-down response is
+      // discarded instead of rendering over the newer one.
+      globalThis.fetch = async url => {
+        if (!String(url).includes('technical-failures')) {
+          return {ok: true, json: async () => ({})};
+        }
+        if (String(url).includes('status=pending')) {
+          return {ok: true, json: async () => ({window: '24h', status: 'pending', total_matching: 1, next_cursor: null, items: [
+            {logical_ref: 'guard_cognitive:c2:pending-chat', child_user_id: 'c2', chat_id: 'pending-chat@g.us', child_name: 'Noa',
+             status: 'pending', failed_attempts: 1, last_failed_at: '2026-12-14T08:00:00Z',
+             retry_scheduled_at: '2026-12-14T12:05:00Z', retry_reason: 'analysis_failure_backoff', last_failure_code: 'DeadlineExceeded'}]})};
+        }
+        return {ok: true, json: async () => ({window: '24h', status: 'terminal', total_matching: 99, next_cursor: null, items: [
+          {logical_ref: 'guard_cognitive:c1:stale-chat', child_user_id: 'c1', chat_id: 'stale-chat@c.us', child_name: 'Shay',
+           status: 'terminal', failed_attempts: 5, last_failed_at: '2026-12-14T07:00:00Z',
+           retry_scheduled_at: null, retry_reason: null, last_failure_code: 'StaleError'}]})};
+      };
+      const staleFailures = loadTechnicalFailures({window: '24h', status: 'terminal'});
+      await loadTechnicalFailures({window: '24h', status: 'pending'});
+      await staleFailures;
+      if (elements.get('failure-list').innerHTML.includes('stale-chat')) {
+        throw new Error('stale failure response must be discarded');
+      }
+      if (!elements.get('failure-list').innerHTML.includes('pending-chat')) {
+        throw new Error('the newest failure response must win');
+      }
+      if (!elements.get('failure-list').innerHTML.includes('pending retry')) {
+        throw new Error('pending rows must render their status distinctly from terminal ones');
+      }
       // Stale-response guard: a superseded regression-candidate response
       // (filter change, pagination, decision or auto-refresh) is discarded
       // instead of rendering over the newer one.
@@ -1099,7 +1282,8 @@ def test_guard_overview_cognitive_discovery_renders_taxonomy_visualizations() ->
     startup = (
         "bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();"
         "loadQualityEstimates(stats)});\n"
-        "$('judge-period').onchange=()=>{$('incident-browser').hidden=true;loadAll()};\n"
+        "$('judge-period').onchange=()=>{$('incident-browser').hidden=true;"
+        "$('technical-failure-browser').hidden=true;loadAll()};\n"
         "$('quality-period-select').onchange=()=>{const stats=++statsSeq;"
         "renderPeriodBadges();loadQualityEstimates(stats)};\n"
         "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"
@@ -1147,6 +1331,12 @@ def test_guard_overview_cognitive_discovery_renders_taxonomy_visualizations() ->
     renderOverviewDiscovery({analysis_mode: 'cognitive', sections: {
       cognitive: {
         available: true,
+        summary: {
+          batches: {total: 42, successful: 40, technical_failures: 2, requires_review: 4},
+          failures: {unresolved: 2, pending_retry: 1, terminal: 1},
+          situations: {total: 0, with_harms: 0, without_harms: 0, unknown: 0},
+          harms: {total: 0, complete: 0, incomplete: 0, missing_severity: 0, missing_likelihood: 0},
+        },
         label_sets: {
           severity: ['none', 'low', 'moderate', 'high', 'uncertain'],
           likelihood: ['unlikely', 'possible', 'likely', 'evident', 'uncertain'],
@@ -1184,8 +1374,15 @@ def test_guard_overview_cognitive_discovery_renders_taxonomy_visualizations() ->
       throw new Error('policy outcomes must render with distinct colors');
     }
     if (!discovery.includes('<b>12</b>') || !discovery.includes('<b>24</b>') ||
-        !discovery.includes('<b>4</b>') || !discovery.includes('<b>2</b>')) {
+        !discovery.includes('<b>4</b>')) {
       throw new Error('policy outcome counts did not render');
+    }
+    // Attempt-level failure counts stay in the Operations Center: the
+    // unresolved attempt outcome (count 2) must NOT render as a chip
+    // here, and the footnote must not carry a failed-attempts number.
+    if (discovery.includes('<b>2</b>') || discovery.includes('Unresolved (technical)') ||
+        discovery.includes('failed attempts:')) {
+      throw new Error('attempt-level technical-failure metrics must stay in the Operations Center');
     }
     // Severity × likelihood heatmap with intensity-scaled cells.
     if (!discovery.includes('class="heat"') ||
@@ -1251,7 +1448,8 @@ def test_guard_overview_cognitive_summary_renders_reconciled_levels() -> None:
     startup = (
         "bindAgreementFilters(()=>{const stats=++statsSeq;loadJudgeAgreement();"
         "loadQualityEstimates(stats)});\n"
-        "$('judge-period').onchange=()=>{$('incident-browser').hidden=true;loadAll()};\n"
+        "$('judge-period').onchange=()=>{$('incident-browser').hidden=true;"
+        "$('technical-failure-browser').hidden=true;loadAll()};\n"
         "$('quality-period-select').onchange=()=>{const stats=++statsSeq;"
         "renderPeriodBadges();loadQualityEstimates(stats)};\n"
         "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"
@@ -1299,6 +1497,7 @@ def test_guard_overview_cognitive_summary_renders_reconciled_levels() -> None:
         available: true,
         summary: {
           batches: {total: 5, successful: 4, technical_failures: 1, requires_review: 0},
+          failures: {unresolved: 1, pending_retry: 0, terminal: 1},
           situations: {total: 7, with_harms: 3, without_harms: 3, unknown: 1},
           harms: {total: 4, complete: 2, incomplete: 2, missing_severity: 1, missing_likelihood: 1},
         },
@@ -1329,7 +1528,8 @@ def test_guard_overview_cognitive_summary_renders_reconciled_levels() -> None:
     for (const level of ['Analysis level', 'Situation level', 'Harm level']) {
       if (!discovery.includes(level)) throw new Error('summary level missing: ' + level);
     }
-    for (const chip of ['Total analysis batches', 'Successful analyses', 'Technical failures',
+    for (const chip of ['Total analysis batches', 'Successful analyses', 'Technical failures · unresolved terminal',
+                        'Pending retries · retry scheduled',
                         'Total extracted situations', 'Situations with harms', 'Situations without harms',
                         'Harm status unknown', 'Total detected harms', 'Complete severity + likelihood',
                         'Incomplete assessments']) {
@@ -1337,6 +1537,16 @@ def test_guard_overview_cognitive_summary_renders_reconciled_levels() -> None:
     }
     if (!discovery.includes('Cognitive Analysis Summary')) {
       throw new Error('summary heading missing');
+    }
+    // Technical failures and pending retries are separate populations,
+    // each drilling into its own unresolved-operation browser, and the
+    // counting unit (operations, never attempts) is disclosed.
+    if (!discovery.includes('data-failure-drill') || !discovery.includes('data-status="terminal"')
+        || !discovery.includes('data-status="pending"')) {
+      throw new Error('technical failures and pending retries must drill down separately');
+    }
+    if (!discovery.includes('never attempts')) {
+      throw new Error('the failure counting-unit note is missing');
     }
     // Failed-analysis situations are unknown, never counted as without
     // harms, and the correlation gate is disclosed.

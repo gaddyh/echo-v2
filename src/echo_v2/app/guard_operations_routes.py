@@ -26,6 +26,7 @@ from echo_v2.services.guard_overview_service import (
 from echo_v2.services.guard_overview_service import (
     GUARD_OVERVIEW_CATEGORY_GROUPS,
     GUARD_OVERVIEW_CATEGORY_VALUES,
+    GUARD_OVERVIEW_FAILURE_STATUSES,
     GUARD_OVERVIEW_PERIODS,
     GuardOverviewService,
 )
@@ -219,6 +220,33 @@ def build_guard_operations_router(
             limit=limit,
             before_created_at=before_created_at,
             before_id=before_id,
+        )
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
+
+    @router.get("/api/debug/guard/admin/overview/technical-failures")
+    async def admin_guard_overview_technical_failures(
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+        status: str | None = Query(default=None),
+        window: str = Query(default="all"),
+        limit: int = Query(default=50, ge=1, le=100),
+        before_last_failed_at: datetime | None = None,
+        before_ref: str | None = Query(default=None, max_length=200),
+    ) -> JSONResponse:
+        await _require_admin(wls)
+        if guard_overview_service is None:
+            raise HTTPException(status_code=503, detail="guard overview unavailable")
+        if status is not None and status not in GUARD_OVERVIEW_FAILURE_STATUSES:
+            raise HTTPException(status_code=422, detail="invalid failure status")
+        if window not in ("today", "24h", "7d", "30d", "all"):
+            raise HTTPException(status_code=422, detail="invalid failure window")
+        if (before_last_failed_at is None) != (before_ref is None):
+            raise HTTPException(status_code=422, detail="invalid failure cursor")
+        result = await guard_overview_service.list_technical_failures(
+            status=status,
+            window=window,
+            limit=limit,
+            before_last_failed_at=before_last_failed_at,
+            before_ref=before_ref,
         )
         return JSONResponse(content=jsonable_encoder(result), headers=_headers())
 

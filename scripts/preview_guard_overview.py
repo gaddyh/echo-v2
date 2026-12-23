@@ -83,6 +83,15 @@ async def seed(session_factory) -> None:
             """,
             {"id": cid, "uid": user_id, "pcid": f"echo-{cid[:8]}"},
         )
+    # Active guardian links make both children Guard users (the admin
+    # account and any link-less account stay excluded from the connected
+    # users out of total Guard users metric).
+    for child in (shay, dana):
+        await exec(
+            "INSERT INTO guardian_child_links (guardian_user_id, child_user_id,"
+            " status) VALUES (:g, :c, 'active')",
+            {"g": guardian, "c": child},
+        )
 
     # --- Incidents (unique records, all three analyzers) --------------------
     def incident(
