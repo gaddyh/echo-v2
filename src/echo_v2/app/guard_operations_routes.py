@@ -55,6 +55,30 @@ from echo_v2.services.waiting_list_token_service import WaitingListTokenService
 _SESSION_COOKIE = "wls"
 
 
+class GuardCognitiveStageCorrectionRequest(BaseModel):
+    """One human-confirmed cognitive stage correction on a review event.
+
+    ``stage`` is one of the cognitive feedback stages (identity, reality,
+    mode, harm_identification, severity, likelihood, evidence, final);
+    ``harm_id`` scopes the per-harm stages (severity, likelihood) to
+    their situation-local harm; ``expected`` carries the human-confirmed
+    expectation for that stage.
+    """
+
+    stage: Literal[
+        "identity",
+        "reality",
+        "mode",
+        "harm_identification",
+        "severity",
+        "likelihood",
+        "evidence",
+        "final",
+    ]
+    harm_id: str | None = None
+    expected: dict[str, Any]
+
+
 class GuardGroundTruthRequest(BaseModel):
     """Explicit human ground truth on a review event.
 
@@ -65,12 +89,14 @@ class GuardGroundTruthRequest(BaseModel):
     three guard types, positive decisions only) and the Security-only
     ``child_role``. Cognitive (situation-level) reviews carry the
     three-valued ``alert``/``no_alert``/``review`` situation decision
-    instead of the binary one and no auxiliary labels.
+    instead of the binary one, no auxiliary labels, and OPTIONAL
+    per-stage human-confirmed corrections.
     """
 
     decision: bool | Literal["alert", "no_alert", "review"]
     category: str | None = None
     child_role: str | None = None
+    stage_corrections: list[GuardCognitiveStageCorrectionRequest] | None = None
 
 
 class GuardJudgeHumanReviewRequest(BaseModel):
@@ -102,14 +128,22 @@ class GuardIncidentReviewCorrections(BaseModel):
     Every field is optional and corrected independently — multiple
     corrections within one review are the norm. Category and child role
     ride into the effective candidate ground truth; severity,
-    likelihood, expected policy decision, evidence selection and
-    situation understanding are persisted as review detail.
+    likelihood, reality, communication mode, expected policy decision,
+    evidence selection and situation understanding are persisted as
+    review detail (and, for Cognitive assessments, become the cognitive
+    candidate's stage expectations).
     """
 
     category: str | None = None
     severity: str | None = None
     likelihood: str | None = None
     child_role: str | None = None
+    reality: (
+        Literal["occurred", "ongoing", "planned", "hypothetical", "unclear"] | None
+    ) = None
+    communication_mode: (
+        Literal["literal", "joking", "exaggeration", "sarcasm", "unclear"] | None
+    ) = None
     expected_policy_decision: Literal["alert", "no_alert", "review"] | None = None
     evidence_message_ids: list[str] | None = None
     situation_understanding: str | None = None
@@ -354,6 +388,114 @@ def build_guard_operations_router(
             before_last_failed_at=before_last_failed_at,
             before_ref=before_ref,
         )
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
+
+    @router.get("/api/debug/guard/admin/overview/human-feedback")
+    async def admin_guard_overview_human_feedback(
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+        classification: str | None = Query(default=None),
+        stage: str | None = Query(default=None, max_length=32),
+        source: str | None = Query(default=None),
+        level: str | None = Query(default=None),
+        window: str = Query(default="all"),
+        limit: int = Query(default=50, ge=1, le=100),
+        before_reviewed_at: datetime | None = None,
+        before_unit_id: str | None = Query(default=None, max_length=128),
+    ) -> JSONResponse:
+        """Reviewed human-feedback units (the learning section drill-down).
+
+        The same deduplicated units behind the section's counts: the
+        clicked count always equals the listed total. Human-confirmed
+        analyzer correctness only — never judge opinions, never parent
+        usefulness, never a representative sample. ``level`` separates
+        the situation-level reviews from the batch-level incident
+        reviews (never mixed into one count).
+        """
+        await _require_admin(wls)
+        if guard_overview_service is None:
+            raise HTTPException(status_code=503, detail="guard overview unavailable")
+        if classification not in (
+            None,
+            "confirmed_correct",
+            "confirmed_false_positive",
+            "confirmed_false_negative",
+            "insufficient_information",
+            "incident_alert_confirmed",
+            "incident_false_positive",
+        ):
+            raise HTTPException(status_code=422, detail="invalid classification")
+        if source not in (None, "cognitive_judge", "incident_review"):
+            raise HTTPException(status_code=422, detail="invalid feedback source")
+        if level not in (None, "situation", "incident"):
+            raise HTTPException(status_code=422, detail="invalid feedback level")
+        if stage is not None and stage not in (
+            "identity",
+            "reality",
+            "mode",
+            "harm_identification",
+            "severity",
+            "likelihood",
+            "evidence",
+            "final",
+            "any",
+        ):
+            raise HTTPException(status_code=422, detail="invalid feedback stage")
+        if window not in ("today", "24h", "7d", "30d", "all"):
+            raise HTTPException(status_code=422, detail="invalid feedback window")
+        if (before_reviewed_at is None) != (before_unit_id is None):
+            raise HTTPException(status_code=422, detail="invalid feedback cursor")
+        try:
+            result = await guard_overview_service.list_human_feedback(
+                classification=classification,
+                stage=stage,
+                source=source,
+                level=level,
+                window=window,
+                limit=limit,
+                before_reviewed_at=before_reviewed_at,
+                before_unit_id=before_unit_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
+
+    @router.get("/api/debug/guard/admin/overview/parent-feedback")
+    async def admin_guard_overview_parent_feedback(
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+        rating: str | None = Query(default=None),
+        window: str = Query(default="all"),
+        limit: int = Query(default=50, ge=1, le=100),
+        before_created_at: datetime | None = None,
+        before_key: str | None = Query(default=None, max_length=128),
+    ) -> JSONResponse:
+        """Parent helpful/not-helpful feedback records (drill-down).
+
+        Parent-perceived notification usefulness — never analyzer
+        correctness, never ground truth, never a quality-estimation
+        input. Records with a resolvable incident open the shared
+        incident investigation (conversation, analyzer outputs, the
+        actual notification, the Cognitive Judge evaluation and the
+        operator review form).
+        """
+        await _require_admin(wls)
+        if guard_overview_service is None:
+            raise HTTPException(status_code=503, detail="guard overview unavailable")
+        if rating not in (None, "helpful", "not_helpful"):
+            raise HTTPException(status_code=422, detail="invalid feedback rating")
+        if window not in ("today", "24h", "7d", "30d", "all"):
+            raise HTTPException(status_code=422, detail="invalid feedback window")
+        if (before_created_at is None) != (before_key is None):
+            raise HTTPException(status_code=422, detail="invalid feedback cursor")
+        try:
+            result = await guard_overview_service.list_parent_feedback(
+                rating=rating,
+                window=window,
+                limit=limit,
+                before_created_at=before_created_at,
+                before_key=before_key,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return JSONResponse(content=jsonable_encoder(result), headers=_headers())
 
     async def _require_admin(
@@ -645,6 +787,7 @@ def build_guard_operations_router(
         guard_type: str | None = Query(default=None),
         status: str | None = Query(default=None),
         source: str | None = Query(default=None),
+        population: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=100),
         before_reviewed_at: datetime | None = None,
         before_evaluation_id: UUID | None = None,
@@ -654,7 +797,7 @@ def build_guard_operations_router(
             raise HTTPException(
                 status_code=503, detail="regression candidates unavailable"
             )
-        if guard_type not in (None, "security", "exposure", "newsletter"):
+        if guard_type not in (None, "security", "exposure", "newsletter", "cognitive"):
             raise HTTPException(status_code=422, detail="invalid guard type")
         if status not in (
             None,
@@ -667,8 +810,21 @@ def build_guard_operations_router(
             "unavailable",
         ):
             raise HTTPException(status_code=422, detail="invalid candidate status")
-        if source not in (None, "investigation", "representative"):
+        if source not in (
+            None,
+            "investigation",
+            "representative",
+            "incident_review",
+            "cognitive_judge",
+        ):
             raise HTTPException(status_code=422, detail="invalid candidate source")
+        if population not in (None, "current", "legacy"):
+            raise HTTPException(status_code=422, detail="invalid candidate population")
+        if population is not None and guard_type is not None:
+            raise HTTPException(
+                status_code=422,
+                detail="population and guard_type filters are mutually exclusive",
+            )
         if (before_reviewed_at is None) != (before_evaluation_id is None):
             raise HTTPException(status_code=422, detail="invalid candidate cursor")
         try:
@@ -676,6 +832,7 @@ def build_guard_operations_router(
                 guard_type=guard_type,
                 status=status,
                 source=source,
+                population=population,
                 limit=limit,
                 before_reviewed_at=before_reviewed_at,
                 before_evaluation_id=(

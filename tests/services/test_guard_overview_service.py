@@ -114,6 +114,11 @@ _ONE_ROW_DEFAULTS: dict[str, list[dict[str, Any]]] = {
     "incident_notifications": [],
     "incident_related": [],
     "incident_reviews": [],
+    "cognitive_judgment_rows": [],
+    "learning_situation_units": [],
+    "learning_incident_units": [],
+    "parent_feedback_list": [],
+    "parent_feedback_count": [{"total_matching": 0}],
 }
 
 
@@ -127,7 +132,19 @@ class _Session:
         sql = str(statement)
         self.queries.append(sql)
         self.params.append(params)
-        if "total_matching" in sql:
+        if "FROM guard_parent_feedback f" in sql:
+            key = (
+                "parent_feedback_count"
+                if "total_matching" in sql
+                else "parent_feedback_list"
+            )
+        elif "j.guard_type = 'cognitive'" in sql and "ANY(:ids)" in sql:
+            key = "cognitive_judgment_rows"
+        elif "DISTINCT ON (assessment_id, situation_key)" in sql:
+            key = "learning_situation_units"
+        elif "assessment_cognitive" in sql:
+            key = "learning_incident_units"
+        elif "total_matching" in sql:
             key = "incident_count"
         elif "ORDER BY i.created_at DESC" in sql:
             key = "incident_list"
@@ -1777,3 +1794,510 @@ async def test_incident_detail_window_falls_back_without_assessments() -> None:
 async def test_incident_detail_missing_returns_none() -> None:
     service, _maker = _service({"incident_detail_row": []})
     assert await service.incident_detail(incident_id="nope") is None
+
+
+def _situation_review_row(**overrides: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "evaluation_id": "eval-1",
+        "human_verdict": "both_incorrect",
+        "ground_truth": {"decision": "no_alert"},
+        "reviewer_user_id": "reviewer-1",
+        "reviewed_at": _NOW - timedelta(hours=1),
+        "assessment_id": "assessment-1",
+        "situation_key": "S1",
+        "analyzer_output": {"analyzer_situation_decision": "alert"},
+        "judge_result": {"final_judgment": "no_alert"},
+        "child_user_id": "child-1",
+        "is_group": False,
+        "child_name": "Shay",
+    }
+    row.update(overrides)
+    return row
+
+
+def _incident_review_unit_row(**overrides: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "review_event_id": "review-event-1",
+        "incident_id": "incident-1",
+        "assessment_id": "assessment-9",
+        "guard_type": "security",
+        "verdict": "correct_alert",
+        "ground_truth": {"decision": True},
+        "corrections": {},
+        "reviewer_user_id": "reviewer-1",
+        "reviewed_at": _NOW - timedelta(hours=2),
+        "alert_type": "security",
+        "child_user_id": "child-1",
+        "assessment_cognitive": True,
+        "child_name": "Shay",
+    }
+    row.update(overrides)
+    return row
+
+
+async def test_learning_section_summarizes_and_reconciles() -> None:
+    """The learning section counts deduplicated review units with
+    exact classification reconciliation, and historical
+    Security/Exposure incident reviews stay out of the cognitive-mode
+    population."""
+    rows = {
+        "learning_situation_units": [
+            # Confirmed false positive with two stage corrections
+            # (severity + final) on one situation.
+            _situation_review_row(
+                ground_truth={
+                    "decision": "no_alert",
+                    "stage_corrections": [
+                        {
+                            "stage": "severity",
+                            "harm_id": "H1",
+                            "expected": {"harm_severity": "low"},
+                        },
+                        {"stage": "final", "expected": {"decision": "no_alert"}},
+                    ],
+                }
+            ),
+            # Confirmed false negative: analyzer no_alert, human alert.
+            _situation_review_row(
+                evaluation_id="eval-2",
+                assessment_id="assessment-2",
+                situation_key="S1",
+                human_verdict="both_incorrect",
+                ground_truth={
+                    "decision": "alert",
+                    "stage_corrections": [
+                        {
+                            "stage": "severity",
+                            "harm_id": "H1",
+                            "expected": {"harm_severity": "high"},
+                        }
+                    ],
+                },
+                analyzer_output={"analyzer_situation_decision": "no_alert"},
+                judge_result={"final_judgment": "alert"},
+                reviewed_at=_NOW - timedelta(minutes=30),
+            ),
+            # Confirmed correct: analyzer endorsement.
+            _situation_review_row(
+                evaluation_id="eval-3",
+                assessment_id="assessment-3",
+                situation_key="S2",
+                human_verdict="analyzer_correct",
+                ground_truth=None,
+                analyzer_output={"analyzer_situation_decision": "review"},
+                judge_result={"final_judgment": "review"},
+                reviewed_at=_NOW - timedelta(minutes=10),
+            ),
+        ],
+        "learning_incident_units": [
+            # A cognitive incident review: false positive.
+            _incident_review_unit_row(verdict="false_positive"),
+            # A newsletter incident review: confirmed correct.
+            _incident_review_unit_row(
+                review_event_id="review-event-2",
+                incident_id="incident-2",
+                assessment_id="assessment-10",
+                verdict="correct_alert",
+                alert_type="newsletter",
+                assessment_cognitive=False,
+                corrections={"expected_policy_decision": "alert"},
+            ),
+            # A legacy security incident review: EXCLUDED from the
+            # cognitive-mode learning population (historical isolation).
+            _incident_review_unit_row(
+                review_event_id="review-event-3",
+                incident_id="incident-3",
+                assessment_id="assessment-11",
+                verdict="false_positive",
+                alert_type="security",
+                assessment_cognitive=False,
+            ),
+        ],
+    }
+    service, _maker = _service(rows, analysis_mode="cognitive")
+    result = await service.overview(period="24h")
+    learning = result["sections"]["learning"]
+    assert learning["available"] is True
+    summary = learning["human_summary"]
+    # Situation-level counts cover ONLY the situation units; the
+    # batch-level incident reviews are a separate group.
+    assert summary["reviewed_situations"] == 3
+    assert summary["confirmed_correct"] == 1
+    assert summary["confirmed_false_positives"] == 1
+    assert summary["confirmed_false_negatives"] == 1
+    assert summary["insufficient_information"] == 0
+    assert summary["incident_reviews"] == 2
+    assert summary["incident_alerts_confirmed"] == 1
+    assert summary["incident_false_positives"] == 1
+    assert summary["units_with_stage_corrections"] == 2
+    assert summary["by_source"] == {"cognitive_judge": 3, "incident_review": 2}
+    stages = {row["stage"]: row for row in learning["stage_corrections"]}
+    assert set(stages) == {
+        "identity",
+        "reality",
+        "mode",
+        "harm_identification",
+        "severity",
+        "likelihood",
+        "evidence",
+        "final",
+    }
+    assert stages["severity"]["situations"] == 2
+    assert stages["final"]["situations"] == 1
+    assert stages["identity"]["situations"] == 0
+
+
+async def test_learning_section_deduplicates_repeated_reviews() -> None:
+    """Repeated reviews of the same situation (history edits, re-judged
+    situations) count once — the latest review wins, exactly like the
+    candidate latest-label semantics."""
+    rows = {
+        "learning_situation_units": [
+            # Two rows for the same (assessment, situation): the LATEST
+            # review (false positive) is the current classification.
+            _situation_review_row(
+                human_verdict="analyzer_correct",
+                ground_truth=None,
+                reviewed_at=_NOW - timedelta(hours=3),
+            ),
+            _situation_review_row(reviewed_at=_NOW - timedelta(hours=1)),
+        ]
+    }
+    service, _maker = _service(rows, analysis_mode="cognitive")
+    result = await service.overview(period="24h")
+    summary = result["sections"]["learning"]["human_summary"]
+    assert summary["reviewed_situations"] == 1
+    assert summary["confirmed_false_positives"] == 1
+    assert summary["confirmed_correct"] == 0
+
+
+async def test_learning_section_absent_in_legacy_mode() -> None:
+    service, _maker = _service({}, analysis_mode="legacy")
+    result = await service.overview(period="24h")
+    assert "learning" not in result["sections"]
+
+
+async def test_list_human_feedback_matches_the_summary_counts() -> None:
+    """Every chip count equals its drill-down total by construction —
+    the same unit derivation behind both."""
+    situation_rows = [
+        _situation_review_row(),
+        _situation_review_row(
+            evaluation_id="eval-2",
+            assessment_id="assessment-2",
+            situation_key="S1",
+            human_verdict="analyzer_correct",
+            ground_truth=None,
+            reviewed_at=_NOW - timedelta(minutes=30),
+        ),
+    ]
+    incident_rows = [
+        _incident_review_unit_row(verdict="false_positive"),
+    ]
+    service, _maker = _service(
+        {
+            "learning_situation_units": situation_rows,
+            "learning_incident_units": incident_rows,
+        },
+        analysis_mode="cognitive",
+    )
+    result = await service.overview(period="24h")
+    summary = result["sections"]["learning"]["human_summary"]
+
+    # Situation-level counts drill into the situation-level listing —
+    # batch-level incident reviews never inflate them.
+    situations_only = await service.list_human_feedback(level="situation", window="24h")
+    assert situations_only["total_matching"] == summary["reviewed_situations"]
+    incidents_only = await service.list_human_feedback(level="incident", window="24h")
+    assert incidents_only["total_matching"] == summary["incident_reviews"]
+    fp = await service.list_human_feedback(
+        classification="confirmed_false_positive", window="24h"
+    )
+    assert fp["total_matching"] == summary["confirmed_false_positives"]
+    incident_fp = await service.list_human_feedback(
+        classification="incident_false_positive", window="24h"
+    )
+    assert incident_fp["total_matching"] == summary["incident_false_positives"]
+    correct = await service.list_human_feedback(
+        classification="confirmed_correct", window="24h"
+    )
+    assert correct["total_matching"] == summary["confirmed_correct"]
+    by_source = await service.list_human_feedback(
+        source="incident_review", window="24h"
+    )
+    assert by_source["total_matching"] == summary["by_source"]["incident_review"]
+    # The stage drill-down lists exactly the situations with a stage
+    # correction at that stage.
+    severity = await service.list_human_feedback(stage="severity", window="24h")
+    assert severity["total_matching"] == 0
+    any_stage = await service.list_human_feedback(stage="any", window="24h")
+    assert any_stage["total_matching"] == summary["units_with_stage_corrections"]
+    # Invalid filters are rejected.
+    with pytest.raises(ValueError, match="invalid classification"):
+        await service.list_human_feedback(classification="confirmed_great")
+    with pytest.raises(ValueError, match="invalid feedback stage"):
+        await service.list_human_feedback(stage="discovery")
+    with pytest.raises(ValueError, match="invalid feedback level"):
+        await service.list_human_feedback(level="batch")
+    with pytest.raises(ValueError, match="cursor requires"):
+        await service.list_human_feedback(before_reviewed_at=_NOW, before_unit_id=None)
+
+
+async def test_list_human_feedback_carries_investigation_links() -> None:
+    """Situation units open the Cognitive Judge panel; incident units
+    open the incident panel — the shared investigation surfaces."""
+    service, _maker = _service(
+        {
+            "learning_situation_units": [_situation_review_row()],
+            "learning_incident_units": [_incident_review_unit_row()],
+        },
+        analysis_mode="cognitive",
+    )
+    result = await service.list_human_feedback(window="all")
+    by_unit = {item["unit_id"]: item for item in result["items"]}
+    situation = by_unit["assessment-1:S1"]
+    assert situation["evaluation_id"] == "eval-1"
+    assert situation["incident_id"] is None
+    assert situation["stage_corrections"] is None
+    incident = by_unit["incident-1:assessment-9"]
+    assert incident["incident_id"] == "incident-1"
+    assert incident["evaluation_id"] is None
+    assert incident["analyzer_decision"] == "alert"
+
+
+async def test_list_parent_feedback_resolves_incidents_and_filters() -> None:
+    rows = {
+        "parent_feedback_list": [
+            {
+                "notification_action_id": "action-1",
+                "guardian_user_id": "guardian-1",
+                "child_user_id": "child-1",
+                "guard_type": "security",
+                "assessment_id": "assessment-1",
+                "rating": "not_helpful",
+                "created_at": _NOW - timedelta(hours=1),
+                "guardian_name": "Parent",
+                "child_name": "Shay",
+                "incident_id": "incident-1",
+            },
+            {
+                "notification_action_id": "action-2",
+                "guardian_user_id": "guardian-1",
+                "child_user_id": "child-1",
+                "guard_type": "newsletter",
+                "assessment_id": None,
+                "rating": "helpful",
+                "created_at": _NOW - timedelta(hours=2),
+                "guardian_name": "Parent",
+                "child_name": "Shay",
+                "incident_id": None,
+            },
+        ],
+        "parent_feedback_count": [{"total_matching": 2}],
+    }
+    service, _maker = _service(rows, analysis_mode="cognitive")
+    result = await service.list_parent_feedback(window="24h")
+    assert result["total_matching"] == 2
+    assert [item["rating"] for item in result["items"]] == [
+        "not_helpful",
+        "helpful",
+    ]
+    negative = await service.list_parent_feedback(rating="not_helpful", window="24h")
+    assert negative["total_matching"] == 2  # count comes from the fixture
+    assert [item["rating"] for item in negative["items"]] == ["not_helpful"]
+    # The rating filter is bound to BOTH the page query and the count
+    # query (the fake session records the parameters verbatim).
+    for session in _maker.sessions:
+        for params in session.params:
+            if isinstance(params, dict) and params.get("rating") is not None:
+                assert params["rating"] == "not_helpful"
+    # The incident link rides the notification action's payload — the
+    # parent feedback drill-down reuses the incident investigation.
+    assert result["items"][0]["incident_id"] == "incident-1"
+    with pytest.raises(ValueError, match="invalid parent-feedback rating"):
+        await service.list_parent_feedback(rating="maybe")
+    with pytest.raises(ValueError, match="invalid parent-feedback window"):
+        await service.list_parent_feedback(window="last-year")
+
+
+async def test_learning_multiple_sources_same_assessment_stay_distinct() -> None:
+    """A situation review and an incident review of the SAME assessment
+    are distinct review units (situation granularity vs the incident's
+    batch-level review — incidents persist no situation key), both
+    listed, never merged and never dropped."""
+    rows = {
+        "learning_situation_units": [
+            _situation_review_row(assessment_id="assessment-1")
+        ],
+        "learning_incident_units": [
+            _incident_review_unit_row(
+                assessment_id="assessment-1",
+                verdict="false_positive",
+                corrections={"expected_policy_decision": "no_alert"},
+            )
+        ],
+    }
+    service, maker = _service(rows, analysis_mode="cognitive")
+    result = await service.overview(period="24h")
+    summary = result["sections"]["learning"]["human_summary"]
+    # Two units — one situation, one incident — counted SEPARATELY: no
+    # double-counting, no merging of granularities, and the incident
+    # review never inflates the reviewed-situations count.
+    assert summary["reviewed_situations"] == 1
+    assert summary["incident_reviews"] == 1
+    assert summary["incident_false_positives"] == 1
+    assert summary["by_source"] == {"cognitive_judge": 1, "incident_review": 1}
+    units = await service.list_human_feedback(window="24h")
+    assert sorted(item["unit_id"] for item in units["items"]) == [
+        "assessment-1:S1",
+        "incident-1:assessment-1",
+    ]
+    # The incident-review unit carries the cognitive stage corrections
+    # from its structured review fields.
+    incident_unit = next(item for item in units["items"] if item["kind"] == "incident")
+    assert incident_unit["stage_corrections"] == {
+        "final": [{"expected": {"decision": "no_alert"}}]
+    }
+    # Reporting-period consistency: the window flows to BOTH unit
+    # queries (the drill-down and the summary share the period).
+    for session in maker.sessions:
+        for params in session.params:
+            if isinstance(params, dict) and "since" in params:
+                assert params["since"] == _NOW - timedelta(hours=24)
+    # Quality-metric isolation: the human-feedback unit derivation (the
+    # correctness signals) never touches the representative sampling
+    # frame (PPI stays blind-label-only) and never reads parent
+    # feedback — parent ratings are usefulness, not correctness.
+    for session in maker.sessions:
+        for query in session.queries:
+            if "DISTINCT ON (assessment_id, situation_key)" in query or (
+                "assessment_cognitive" in query
+            ):
+                assert "guard_review_samples" not in query
+                assert "guard_parent_feedback" not in query
+
+
+async def test_list_human_feedback_paginates_by_cursor() -> None:
+    rows = {
+        "learning_situation_units": [
+            _situation_review_row(
+                evaluation_id=f"eval-{index}",
+                situation_key=f"S{index}",
+                reviewed_at=_NOW - timedelta(minutes=index),
+            )
+            for index in range(3)
+        ]
+    }
+    service, _maker = _service(rows, analysis_mode="cognitive")
+    first = await service.list_human_feedback(window="all", limit=2)
+    assert first["total_matching"] == 3
+    assert [item["evaluation_id"] for item in first["items"]] == [
+        "eval-0",
+        "eval-1",
+    ]
+    assert first["next_cursor"] is not None
+    second = await service.list_human_feedback(
+        window="all",
+        limit=2,
+        before_reviewed_at=first["next_cursor"]["reviewed_at"],
+        before_unit_id=first["next_cursor"]["unit_id"],
+    )
+    assert [item["evaluation_id"] for item in second["items"]] == ["eval-2"]
+    assert second["next_cursor"] is None
+    with pytest.raises(ValueError, match="invalid feedback source"):
+        await service.list_human_feedback(source="parent")
+    with pytest.raises(ValueError, match="invalid human-feedback window"):
+        await service.list_human_feedback(window="last-year")
+
+
+async def test_list_parent_feedback_paginates_by_cursor() -> None:
+    def _row(index: int) -> dict[str, Any]:
+        return {
+            "notification_action_id": f"action-{index}",
+            "guardian_user_id": "guardian-1",
+            "child_user_id": "child-1",
+            "guard_type": "security",
+            "assessment_id": None,
+            "rating": "helpful",
+            "created_at": _NOW - timedelta(minutes=index),
+            "guardian_name": "Parent",
+            "child_name": "Shay",
+            "incident_id": None,
+        }
+
+    service, _maker = _service(
+        {"parent_feedback_list": [_row(index) for index in range(3)]},
+        analysis_mode="cognitive",
+    )
+    first = await service.list_parent_feedback(window="all", limit=2)
+    assert [item["notification_action_id"] for item in first["items"]] == [
+        "action-0",
+        "action-1",
+    ]
+    assert first["next_cursor"] is not None
+    second = await service.list_parent_feedback(
+        window="all",
+        limit=2,
+        before_created_at=first["next_cursor"]["created_at"],
+        before_key=first["next_cursor"]["key"],
+    )
+    assert [item["notification_action_id"] for item in second["items"]] == ["action-2"]
+    assert second["next_cursor"] is None
+    with pytest.raises(ValueError, match="cursor requires"):
+        await service.list_parent_feedback(before_created_at=_NOW, before_key=None)
+
+
+async def test_learning_unit_dedup_and_missing_decisions() -> None:
+    """Out-of-order rows resolve to the latest review (the Python dedup
+    keeps the maximum reviewed_at), and a situation whose analyzer
+    output carries no situation decision classifies as insufficient
+    information — never a forced confirmation."""
+    rows = {
+        "learning_situation_units": [
+            # Older review listed first (out of order).
+            _situation_review_row(reviewed_at=_NOW - timedelta(hours=5)),
+            # The newer review wins for the same unit.
+            _situation_review_row(
+                human_verdict="analyzer_correct",
+                ground_truth=None,
+                reviewed_at=_NOW - timedelta(hours=1),
+            ),
+            # An analyzer endorsement without a persisted situation
+            # decision on the analyzer output.
+            _situation_review_row(
+                evaluation_id="eval-x",
+                assessment_id="assessment-x",
+                situation_key="S9",
+                human_verdict="analyzer_correct",
+                ground_truth=None,
+                analyzer_output={},
+                judge_result={},
+            ),
+        ],
+        "learning_incident_units": [
+            # Older incident review listed first (out of order).
+            _incident_review_unit_row(reviewed_at=_NOW - timedelta(hours=4)),
+            _incident_review_unit_row(
+                verdict="false_positive", reviewed_at=_NOW - timedelta(hours=2)
+            ),
+        ],
+    }
+    service, _maker = _service(rows, analysis_mode="cognitive")
+    result = await service.overview(period="24h")
+    summary = result["sections"]["learning"]["human_summary"]
+    # Two situation units (the newest review wins per unit — the two
+    # same-unit rows collapse) plus one batch-level incident review,
+    # counted separately; the missing-decision situation classifies as
+    # insufficient information.
+    assert summary["reviewed_situations"] == 2
+    assert summary["incident_reviews"] == 1
+    # The newest review of the deduplicated unit (analyzer_correct)
+    # wins: one confirmation, no stale false positive.
+    assert summary["confirmed_correct"] == 1
+    assert summary["confirmed_false_positives"] == 0
+    assert summary["insufficient_information"] == 1
+    units = await service.list_human_feedback(window="24h")
+    by_unit = {item["unit_id"]: item for item in units["items"]}
+    assert by_unit["assessment-x:S9"]["classification"] == "insufficient_information"
+    assert by_unit["assessment-x:S9"]["analyzer_decision"] is None
+    assert by_unit["incident-1:assessment-9"]["verdict"] == "false_positive"

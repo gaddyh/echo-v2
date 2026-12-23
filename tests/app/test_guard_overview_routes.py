@@ -24,6 +24,7 @@ from echo_v2.services.waiting_list_token_service import WaitingListTokenService
 from tests.app.test_guard_operations_routes import (
     FakeOperationsService,
     FakeOpsSnapshot,
+    FakeRegressionCandidatesService,
     _client,
 )
 
@@ -107,6 +108,8 @@ class FakeGuardOverviewService:
         self.incident_calls: list[dict[str, object]] = []
         self.failure_calls: list[dict[str, object]] = []
         self.detail_calls: list[dict[str, object]] = []
+        self.human_feedback_calls: list[dict[str, object]] = []
+        self.parent_feedback_calls: list[dict[str, object]] = []
         self.payload = {
             "generated_at": "2026-12-14T12:00:00+00:00",
             "period": "24h",
@@ -431,6 +434,69 @@ class FakeGuardOverviewService:
             ],
         }
 
+    async def list_human_feedback(self, **kwargs):
+        self.human_feedback_calls.append(kwargs)
+        return {
+            "generated_at": "2026-12-14T12:00:00+00:00",
+            "classification": kwargs.get("classification"),
+            "stage": kwargs.get("stage"),
+            "source": kwargs.get("source"),
+            "window": kwargs.get("window", "all"),
+            "since": None,
+            "total_matching": 1,
+            "next_cursor": None,
+            "items": [
+                {
+                    "kind": "situation",
+                    "unit_id": "a1:S1",
+                    "source": "cognitive_judge",
+                    "reviewed_at": "2026-12-14T11:00:00+00:00",
+                    "reviewer_user_id": "admin",
+                    "child_user_id": "child-1",
+                    "child_name": "Shay",
+                    "verdict": "both_incorrect",
+                    "classification": "confirmed_false_positive",
+                    "analyzer_decision": "alert",
+                    "judge_decision": "no_alert",
+                    "human_decision": "no_alert",
+                    "stage_corrections": {
+                        "severity": [
+                            {"harm_id": "H1", "expected": {"harm_severity": "low"}}
+                        ]
+                    },
+                    "evaluation_id": "eval-1",
+                    "incident_id": None,
+                    "assessment_id": "a1",
+                    "situation_key": "S1",
+                }
+            ],
+        }
+
+    async def list_parent_feedback(self, **kwargs):
+        self.parent_feedback_calls.append(kwargs)
+        return {
+            "generated_at": "2026-12-14T12:00:00+00:00",
+            "rating": kwargs.get("rating"),
+            "window": kwargs.get("window", "all"),
+            "since": None,
+            "total_matching": 1,
+            "next_cursor": None,
+            "items": [
+                {
+                    "notification_action_id": "action-1",
+                    "guardian_user_id": "guardian-1",
+                    "child_user_id": "child-1",
+                    "guard_type": "security",
+                    "assessment_id": "a1",
+                    "rating": "not_helpful",
+                    "created_at": "2026-12-14T11:00:00+00:00",
+                    "guardian_name": "Parent",
+                    "child_name": "Shay",
+                    "incident_id": "inc-1",
+                }
+            ],
+        }
+
 
 async def _admin_session(tokens: WaitingListTokenService) -> str:
     session_id, _ = await tokens.issue(user_id="admin")
@@ -743,8 +809,152 @@ async def test_guard_overview_technical_failures_drilldown_validates_and_filters
     assert unwired.status_code == 503
 
 
+async def test_guard_overview_human_feedback_drilldown_requires_admin_and_validates() -> (
+    None,
+):
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session = await _admin_session(tokens)
+    service = FakeOperationsService()
+    overview = FakeGuardOverviewService()
+    async with _client(
+        service, tokens, {"admin"}, FakeOpsSnapshot(), overview=overview
+    ) as client:
+        ok = await client.get(
+            "/api/debug/guard/admin/overview/human-feedback"
+            "?classification=confirmed_false_positive&stage=severity"
+            "&source=cognitive_judge&window=7d",
+            cookies={"wls": admin_session},
+        )
+        unauthorized = await client.get(
+            "/api/debug/guard/admin/overview/human-feedback"
+        )
+        bad_classification = await client.get(
+            "/api/debug/guard/admin/overview/human-feedback",
+            params={"classification": "confirmed_great"},
+            cookies={"wls": admin_session},
+        )
+        bad_stage = await client.get(
+            "/api/debug/guard/admin/overview/human-feedback",
+            params={"stage": "discovery"},
+            cookies={"wls": admin_session},
+        )
+        bad_source = await client.get(
+            "/api/debug/guard/admin/overview/human-feedback",
+            params={"source": "parent"},
+            cookies={"wls": admin_session},
+        )
+        bad_window = await client.get(
+            "/api/debug/guard/admin/overview/human-feedback",
+            params={"window": "last-year"},
+            cookies={"wls": admin_session},
+        )
+        bad_cursor = await client.get(
+            "/api/debug/guard/admin/overview/human-feedback",
+            params={"before_reviewed_at": "2026-12-14T00:00:00+00:00"},
+            cookies={"wls": admin_session},
+        )
+    async with _client(service, tokens, {"admin"}, FakeOpsSnapshot()) as client:
+        unwired = await client.get(
+            "/api/debug/guard/admin/overview/human-feedback",
+            cookies={"wls": admin_session},
+        )
+
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["total_matching"] == 1
+    # The situation unit carries the investigation links (the shared
+    # Cognitive Judge panel) and the human-confirmed stage corrections.
+    assert body["items"][0]["evaluation_id"] == "eval-1"
+    assert body["items"][0]["classification"] == "confirmed_false_positive"
+    assert body["items"][0]["stage_corrections"]["severity"][0]["harm_id"] == "H1"
+    assert overview.human_feedback_calls == [
+        {
+            "classification": "confirmed_false_positive",
+            "stage": "severity",
+            "source": "cognitive_judge",
+            "level": None,
+            "window": "7d",
+            "limit": 50,
+            "before_reviewed_at": None,
+            "before_unit_id": None,
+        }
+    ]
+    assert unauthorized.status_code == 401
+    assert bad_classification.status_code == 422
+    assert bad_stage.status_code == 422
+    assert bad_source.status_code == 422
+    assert bad_window.status_code == 422
+    assert bad_cursor.status_code == 422
+    assert unwired.status_code == 503
+
+
+async def test_guard_overview_parent_feedback_drilldown_requires_admin_and_validates() -> (
+    None,
+):
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session = await _admin_session(tokens)
+    service = FakeOperationsService()
+    overview = FakeGuardOverviewService()
+    async with _client(
+        service, tokens, {"admin"}, FakeOpsSnapshot(), overview=overview
+    ) as client:
+        ok = await client.get(
+            "/api/debug/guard/admin/overview/parent-feedback"
+            "?rating=not_helpful&window=30d",
+            cookies={"wls": admin_session},
+        )
+        unauthorized = await client.get(
+            "/api/debug/guard/admin/overview/parent-feedback"
+        )
+        bad_rating = await client.get(
+            "/api/debug/guard/admin/overview/parent-feedback",
+            params={"rating": "maybe"},
+            cookies={"wls": admin_session},
+        )
+        bad_window = await client.get(
+            "/api/debug/guard/admin/overview/parent-feedback",
+            params={"window": "last-year"},
+            cookies={"wls": admin_session},
+        )
+        bad_cursor = await client.get(
+            "/api/debug/guard/admin/overview/parent-feedback",
+            params={"before_created_at": "2026-12-14T00:00:00+00:00"},
+            cookies={"wls": admin_session},
+        )
+    async with _client(service, tokens, {"admin"}, FakeOpsSnapshot()) as client:
+        unwired = await client.get(
+            "/api/debug/guard/admin/overview/parent-feedback",
+            cookies={"wls": admin_session},
+        )
+
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["total_matching"] == 1
+    # The record resolves the associated incident through the
+    # notification action — the drill-down reuses the incident
+    # investigation, and a rating is never an analyzer-correctness label.
+    assert body["items"][0]["incident_id"] == "inc-1"
+    assert body["items"][0]["rating"] == "not_helpful"
+    assert overview.parent_feedback_calls == [
+        {
+            "rating": "not_helpful",
+            "window": "30d",
+            "limit": 50,
+            "before_created_at": None,
+            "before_key": None,
+        }
+    ]
+    assert unauthorized.status_code == 401
+    assert bad_rating.status_code == 422
+    assert bad_window.status_code == 422
+    assert bad_cursor.status_code == 422
+    assert unwired.status_code == 503
+
+
 async def test_guard_overview_incident_detail_requires_admin_and_serves_stored_rows() -> (
-    None
+    None,
 ):
     sessions = InMemoryWaitingListSessionRepository()
     tokens = WaitingListTokenService(sessions)
@@ -895,6 +1105,7 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
         "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"
         "$('candidate-source-filter').onchange=()=>loadRegressionCandidates();\n"
         "$('candidate-status-filter').onchange=()=>loadRegressionCandidates();\n"
+        "$('candidate-population-filter').onchange=()=>loadRegressionCandidates();\n"
         "loadAll();\n"
         "setInterval(()=>{if(!state.paused)loadAll()},60000);"
     )
@@ -1168,15 +1379,179 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
       {sections: {notifications: {available: true, summary: {sent: 4, scheduled: 1, failed: 0, skipped: 0}}}}
     );
     const value = elements.get('value-body').innerHTML;
-    if (!value.includes('Parent notifications sent') || !value.includes('Helpful feedback') || !value.includes('Not-helpful feedback')) {
+    if (!value.includes('Parent notifications sent')) {
       throw new Error('parent-value metrics must render');
     }
-    if (!value.includes('66.7%') || !value.includes('Marked helpful')) {
+    if (value.includes('Helpful feedback') || value.includes('Marked helpful')) {
+      throw new Error('parent feedback metrics must NOT duplicate in the value section — they live in the learning section');
+    }
+    // The centralized learning section (cognitive modes) carries the
+    // parent feedback metrics with clickable counts; situation-level and
+    // batch-level incident reviews render as SEPARATE groups, and the
+    // Gold-candidate chips are population-scoped and clickable.
+    renderLearning(
+      {sections: {learning: {available: true, human_summary: {reviewed_situations: 3, confirmed_correct: 1, confirmed_false_positives: 1, confirmed_false_negatives: 1, insufficient_information: 0, incident_reviews: 2, incident_alerts_confirmed: 1, incident_false_positives: 1, units_with_stage_corrections: 2, by_source: {cognitive_judge: 2, incident_review: 1}}, stage_corrections: [{stage: 'identity', situations: 1, corrections: 1}, {stage: 'severity', situations: 1, corrections: 2}]}, feedback: {available: true, helpful: 2, not_helpful: 1, helpful_share: 0.6667, feedback_eligible_sent: 0, feedback_rated: 0, response_rate: null}}},
+      {sections: {}}
+    );
+    state.candidateSummary = {by_population: {current: {awaiting_approval: 2, approved: 1}, legacy: {awaiting_approval: 1, approved: 0}}};
+    renderLearning(
+      {sections: {learning: {available: true, human_summary: {reviewed_situations: 3, confirmed_correct: 1, confirmed_false_positives: 1, confirmed_false_negatives: 1, insufficient_information: 0, incident_reviews: 2, incident_alerts_confirmed: 1, incident_false_positives: 1, units_with_stage_corrections: 2, by_source: {cognitive_judge: 2, incident_review: 1}}, stage_corrections: [{stage: 'identity', situations: 1, corrections: 1}, {stage: 'severity', situations: 1, corrections: 2}]}, feedback: {available: true, helpful: 2, not_helpful: 1, helpful_share: 0.6667, feedback_eligible_sent: 0, feedback_rated: 0, response_rate: null}}},
+      {sections: {}}
+    );
+    const learning = elements.get('learning-body').innerHTML;
+    if (!learning.includes('Human Reviews') || !learning.includes('Reviewed situations')) {
+      throw new Error('the human reviews subsection must render');
+    }
+    if (!learning.includes('batch-level') || !learning.includes('Incident reviews (batch)') || !learning.includes('Incident alerts confirmed')) {
+      throw new Error('batch-level incident reviews must render as a separate group');
+    }
+    if (!learning.includes('data-hf-level="situation"') || !learning.includes('data-hf-level="incident"')) {
+      throw new Error('situation-level and batch-level chips must drill down separately');
+    }
+    if (!learning.includes('current analyzers') || !learning.includes('data-gold-candidate-drill')) {
+      throw new Error('the Gold-candidate chips must be population-scoped and clickable');
+    }
+    if (!learning.includes('Learning by cognitive stage') || !learning.includes('Identity') || !learning.includes('Severity')) {
+      throw new Error('the stage subsection must render every stage');
+    }
+    if (!learning.includes('Helpful feedback') || !learning.includes('Not-helpful feedback')) {
+      throw new Error('the parent feedback subsection must render the moved metrics');
+    }
+    if (!learning.includes('66.7%') || !learning.includes('Marked helpful')) {
       throw new Error('helpful share must render as a percentage of submitted ratings');
     }
-    if (!value.includes('Feedback response rate') || !value.includes('N/A')) {
+    if (!learning.includes('response rate') || !learning.includes('N/A')) {
       throw new Error('zero-denominator response rate must be N/A');
     }
+    if (!learning.includes('data-human-feedback-drill') || !learning.includes('data-parent-feedback-drill')) {
+      throw new Error('the learning counts must be clickable drill-downs');
+    }
+    // The learning drill-downs preserve the selected reporting period and
+    // open the shared investigation surfaces.
+    document.getElementById('judge-period').value = '7d';
+    let learningRequest;
+    globalThis.fetch = async url => {
+      learningRequest = new URL(String(url), 'https://example.com');
+      return {ok: true, json: async () => ({
+        total_matching: 1, window: '7d', next_cursor: null,
+        items: [{kind: 'situation', unit_id: 'a1:S1', source: 'cognitive_judge',
+                 reviewed_at: '2026-12-14T11:00:00Z', reviewer_user_id: 'admin',
+                 child_name: 'Shay', verdict: 'both_incorrect',
+                 classification: 'confirmed_false_positive',
+                 analyzer_decision: 'alert', judge_decision: 'no_alert',
+                 human_decision: 'no_alert', stage_corrections: null,
+                 evaluation_id: 'eval-1', incident_id: null,
+                 assessment_id: 'a1', situation_key: 'S1'}],
+      })};
+    };
+    await loadHumanFeedback({classification: 'confirmed_false_positive', window: '7d'});
+    if (!String(learningRequest).includes('/api/debug/guard/admin/overview/human-feedback?')) {
+      throw new Error('the learning chips must drill into the human-feedback listing');
+    }
+    if (learningRequest.searchParams.get('window') !== '7d' ||
+        learningRequest.searchParams.get('classification') !== 'confirmed_false_positive') {
+      throw new Error('the learning drill-down must preserve the reporting period and classification');
+    }
+    const humanList = elements.get('human-feedback-list').innerHTML;
+    if (!humanList.includes('data-judge-evaluation-id="eval-1"')) {
+      throw new Error('situation units must open the shared Cognitive Judge investigation panel');
+    }
+    let parentRequest;
+    globalThis.fetch = async url => {
+      parentRequest = new URL(String(url), 'https://example.com');
+      return {ok: true, json: async () => ({
+        total_matching: 1, window: '7d', next_cursor: null,
+        items: [{notification_action_id: 'action-1', guardian_user_id: 'g1',
+                 child_user_id: 'c1', guard_type: 'security', assessment_id: 'a1',
+                 rating: 'not_helpful', created_at: '2026-12-14T11:00:00Z',
+                 guardian_name: 'Parent', child_name: 'Shay', incident_id: 'inc-1'}],
+      })};
+    };
+    await loadParentFeedback({rating: 'not_helpful', window: '7d'});
+    if (!String(parentRequest).includes('/api/debug/guard/admin/overview/parent-feedback?')) {
+      throw new Error('the parent feedback counts must drill into the parent-feedback listing');
+    }
+    if (parentRequest.searchParams.get('rating') !== 'not_helpful' ||
+        parentRequest.searchParams.get('window') !== '7d') {
+      throw new Error('the parent drill-down must preserve the rating filter and the reporting period');
+    }
+    const parentList = elements.get('parent-feedback-list').innerHTML;
+    if (!parentList.includes('data-incident-id="inc-1"')) {
+      throw new Error('parent feedback records must navigate to the incident investigation');
+    }
+    // Opening an investigation from a parent feedback record (or a
+    // reviewed incident unit) selects the EXACT associated assessment —
+    // never the default first one — in the operator review form.
+    let detailRequest;
+    globalThis.fetch = async url => {
+      detailRequest = new URL(String(url), 'https://example.com');
+      return {ok: true, json: async () => ({
+        incident: {id: 'inc-1', alert_type: 'security', child_name: 'Shay', chat_id: 'c@c.us',
+                   summary: 's', created_at: '2026-12-14T10:00:00Z', last_seen_at: '2026-12-14T10:00:00Z',
+                   closed_at: null, related_incident_id: null, notification_version: 1, open: true,
+                   child_user_id: 'child-1', severity_summary: 's', category: 'bullying'},
+        assessments: [
+          {id: 'a-first', created_at: '2026-12-14T10:00:00Z', summary: 'first', reason: 'r',
+           window_start: '2026-12-14T09:00:00Z', window_end: '2026-12-14T10:00:00Z',
+           model: 'gpt-6-luna', analyzer_version: '2026-12-21.1', prompt_version: 'p',
+           cognitive_status: 'ready', cognitive_policy_decision: 'alert',
+           evidence_count: 1, input_count: 2, input_message_ids: ['m1', 'm2'], evidence_message_ids: ['m2']},
+          {id: 'a-rated', created_at: '2026-12-14T10:30:00Z', summary: 'rated', reason: 'r',
+           window_start: '2026-12-14T09:00:00Z', window_end: '2026-12-14T10:30:00Z',
+           model: 'gpt-6-luna', analyzer_version: '2026-12-21.1', prompt_version: 'p',
+           cognitive_status: 'ready', cognitive_policy_decision: 'alert',
+           evidence_count: 1, input_count: 2, input_message_ids: ['m1', 'm2'], evidence_message_ids: ['m2']},
+        ],
+        messages: [], messages_truncated: false, notifications: [], related_incidents: [],
+        reviews: [], cognitive_judgments: [], notes: '',
+      })};
+    };
+    await loadIncidentDetail('inc-1', 'a-rated');
+    if (!String(detailRequest).includes('/overview/incidents/inc-1')) {
+      throw new Error('the parent feedback drill-down must open the incident detail');
+    }
+    const reviewForm = elements.get('incident-review-form').innerHTML;
+    if (!reviewForm.includes('value="a-rated" selected')) {
+      throw new Error('the investigation from parent feedback must select the EXACT rated assessment in the review form');
+    }
+    if (reviewForm.includes('value="a-first" selected')) {
+      throw new Error('the default first assessment must not be selected when a focus assessment exists');
+    }
+    // Without a focus, the first assessment remains the default.
+    await loadIncidentDetail('inc-1', null);
+    const reviewForm2 = elements.get('incident-review-form').innerHTML;
+    if (!reviewForm2.includes('value="a-first" selected')) {
+      throw new Error('without a focus assessment the default selection applies');
+    }
+    // The Gold-candidate chips scope the candidate table to the
+    // current analyzer population with the chip's status — the same
+    // API filters, so the count matches the table exactly.
+    document.getElementById('candidate-guard-filter').value = '';
+    document.getElementById('candidate-source-filter').value = '';
+    document.getElementById('candidate-status-filter').value = '';
+    document.getElementById('candidate-population-filter').value = '';
+    let candidateRequest;
+    globalThis.fetch = async url => {
+      candidateRequest = new URL(String(url), 'https://example.com');
+      return {ok: true, json: async () => ({
+        summary: {by_population: {current: {awaiting_approval: 2, approved: 1}}},
+        items: [], next_cursor: null, gold_source: {}, total_matching: 2,
+      })};
+    };
+    listeners.click({target: {closest: selector => selector === '[data-gold-candidate-drill]' ? {dataset: {status: 'awaiting_approval', population: 'current'}} : null}});
+    for (let flush = 0; flush < 20; flush++) await Promise.resolve();
+    if (!String(candidateRequest).includes('/api/debug/guard/admin/regression-candidates?')) {
+      throw new Error('the Gold-candidate chips must drill into the candidate table');
+    }
+    if (candidateRequest.searchParams.get('population') !== 'current' ||
+        candidateRequest.searchParams.get('status') !== 'awaiting_approval') {
+      throw new Error('the Gold-candidate chips must apply the current-population and status filters');
+    }
+    if (document.getElementById('candidate-population-filter').value !== 'current' ||
+        document.getElementById('candidate-status-filter').value !== 'awaiting_approval') {
+      throw new Error('the Gold-candidate chips must update the visible candidate filters');
+    }
+    document.getElementById('judge-period').value = 'all';
     renderValue(
       {sections: {feedback: {available: false}, latency: {available: false}}},
       {sections: {}}
@@ -1756,6 +2131,7 @@ def test_guard_overview_cognitive_discovery_renders_taxonomy_visualizations() ->
         "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"
         "$('candidate-source-filter').onchange=()=>loadRegressionCandidates();\n"
         "$('candidate-status-filter').onchange=()=>loadRegressionCandidates();\n"
+        "$('candidate-population-filter').onchange=()=>loadRegressionCandidates();\n"
         "loadAll();\n"
         "setInterval(()=>{if(!state.paused)loadAll()},60000);"
     )
@@ -1933,6 +2309,7 @@ def test_guard_overview_cognitive_summary_renders_reconciled_levels() -> None:
         "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"
         "$('candidate-source-filter').onchange=()=>loadRegressionCandidates();\n"
         "$('candidate-status-filter').onchange=()=>loadRegressionCandidates();\n"
+        "$('candidate-population-filter').onchange=()=>loadRegressionCandidates();\n"
         "loadAll();\n"
         "setInterval(()=>{if(!state.paused)loadAll()},60000);"
     )
@@ -2065,3 +2442,165 @@ def test_guard_overview_cognitive_summary_renders_reconciled_levels() -> None:
         capture_output=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+async def test_guard_overview_feedback_drilldown_service_errors_map_to_422() -> None:
+    """Service-level validation errors (defense in depth under the route
+    validation) surface as 422, never a 500."""
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session = await _admin_session(tokens)
+    service = FakeOperationsService()
+    overview = FakeGuardOverviewService()
+
+    async def reject_human(**kwargs):
+        raise ValueError("invalid classification: confirmed_great")
+
+    async def reject_parent(**kwargs):
+        raise ValueError("invalid parent-feedback rating")
+
+    overview.list_human_feedback = reject_human  # type: ignore[method-assign]
+    overview.list_parent_feedback = reject_parent  # type: ignore[method-assign]
+    async with _client(
+        service, tokens, {"admin"}, FakeOpsSnapshot(), overview=overview
+    ) as client:
+        human = await client.get(
+            "/api/debug/guard/admin/overview/human-feedback",
+            cookies={"wls": admin_session},
+        )
+        parent = await client.get(
+            "/api/debug/guard/admin/overview/parent-feedback",
+            cookies={"wls": admin_session},
+        )
+
+    assert human.status_code == 422
+    assert human.json()["detail"] == "invalid classification: confirmed_great"
+    assert parent.status_code == 422
+    assert parent.json()["detail"] == "invalid parent-feedback rating"
+
+
+async def test_guard_overview_incident_route_guards() -> None:
+    """The remaining incident drill-down route guards: service-level
+    validation errors map to 422, unwired services to 503, and the
+    review-history route validates its required parameter."""
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session = await _admin_session(tokens)
+    service = FakeOperationsService()
+    overview = FakeGuardOverviewService()
+    reviews = FakeIncidentReviewService()
+    async with _client(
+        service,
+        tokens,
+        {"admin"},
+        FakeOpsSnapshot(),
+        overview=overview,
+        incident_reviews=reviews,
+    ) as client:
+        ok = await client.get(
+            "/api/debug/guard/admin/overview/incidents",
+            cookies={"wls": admin_session},
+        )
+        bad_alert_type = await client.get(
+            "/api/debug/guard/admin/overview/incidents",
+            params={"alert_type": "cognitive"},
+            cookies={"wls": admin_session},
+        )
+        bad_cursor = await client.get(
+            "/api/debug/guard/admin/overview/incidents",
+            params={"before_created_at": "2026-12-14T00:00:00+00:00"},
+            cookies={"wls": admin_session},
+        )
+        review_history = await client.get(
+            "/api/debug/guard/admin/overview/incidents/inc-1/review",
+            params={"assessment_id": "a1"},
+            cookies={"wls": admin_session},
+        )
+        review_history_missing_param = await client.get(
+            "/api/debug/guard/admin/overview/incidents/inc-1/review",
+            cookies={"wls": admin_session},
+        )
+        unauthorized = await client.get(
+            "/api/debug/guard/admin/overview/incidents/inc-1/review",
+            params={"assessment_id": "a1"},
+        )
+    async with _client(service, tokens, {"admin"}, FakeOpsSnapshot()) as client:
+        unwired_list = await client.get(
+            "/api/debug/guard/admin/overview/incidents",
+            cookies={"wls": admin_session},
+        )
+        unwired_history = await client.get(
+            "/api/debug/guard/admin/overview/incidents/inc-1/review",
+            params={"assessment_id": "a1"},
+            cookies={"wls": admin_session},
+        )
+
+    assert ok.status_code == 200
+    assert bad_alert_type.status_code == 422
+    assert bad_cursor.status_code == 422
+    assert review_history.status_code == 200
+    assert review_history_missing_param.status_code == 422
+    assert unauthorized.status_code == 401
+    assert unwired_list.status_code == 503
+    assert unwired_history.status_code == 503
+
+
+async def test_regression_candidates_population_scoping() -> None:
+    """The population filter scopes the candidate listing to the current
+    analyzer population (Cognitive + Newsletter) or the legacy binary
+    populations; it is mutually exclusive with guard_type, and the
+    response echoes the scope with the filtered total."""
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session = await _admin_session(tokens)
+    service = FakeOperationsService()
+    candidates = FakeRegressionCandidatesService()
+    async with _client(
+        service,
+        tokens,
+        {"admin"},
+        FakeOpsSnapshot(),
+        candidates=candidates,
+    ) as client:
+        current = await client.get(
+            "/api/debug/guard/admin/regression-candidates",
+            params={"population": "current", "status": "awaiting_approval"},
+            cookies={"wls": admin_session},
+        )
+        legacy = await client.get(
+            "/api/debug/guard/admin/regression-candidates",
+            params={"population": "legacy"},
+            cookies={"wls": admin_session},
+        )
+        invalid = await client.get(
+            "/api/debug/guard/admin/regression-candidates",
+            params={"population": "future"},
+            cookies={"wls": admin_session},
+        )
+        conflicting = await client.get(
+            "/api/debug/guard/admin/regression-candidates",
+            params={"population": "current", "guard_type": "security"},
+            cookies={"wls": admin_session},
+        )
+        unauthorized = await client.get(
+            "/api/debug/guard/admin/regression-candidates",
+            params={"population": "current"},
+        )
+
+    assert current.status_code == 200
+    assert current.json()["population"] == "current"
+    assert candidates.calls[-2] == {
+        "method": "list_candidates",
+        "guard_type": None,
+        "status": "awaiting_approval",
+        "source": None,
+        "population": "current",
+        "limit": 50,
+        "before_reviewed_at": None,
+        "before_evaluation_id": None,
+    }
+    assert legacy.status_code == 200
+    assert legacy.json()["population"] == "legacy"
+    assert invalid.status_code == 422
+    assert conflicting.status_code == 422
+    assert unauthorized.status_code == 401

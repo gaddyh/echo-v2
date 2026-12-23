@@ -72,9 +72,19 @@ _CORRECTION_KEYS = (
     "severity",
     "likelihood",
     "child_role",
+    "reality",
+    "communication_mode",
     "expected_policy_decision",
     "evidence_message_ids",
     "situation_understanding",
+)
+# The Cognitive Analyzer's situation-understanding correction vocabularies
+# (the pinned runtime's label sets — contract-tested in the taxonomy module).
+_REALITY_LABELS = frozenset(
+    {"occurred", "ongoing", "planned", "hypothetical", "unclear"}
+)
+_COMMUNICATION_MODE_LABELS = frozenset(
+    {"literal", "joking", "exaggeration", "sarcasm", "unclear"}
 )
 
 
@@ -164,6 +174,11 @@ class GuardIncidentReviewService:
         # correction and the structured ground truth must agree on the
         # binary decision.
         explicit = dict(ground_truth or {})
+        if explicit.get("stage_corrections") is not None:
+            raise ValueError(
+                "stage corrections apply to cognitive judge reviews only — "
+                "an incident review corrects through its structured fields"
+            )
         if "decision" not in explicit:
             explicit["decision"] = _VERDICT_DECISION[verdict]
         elif bool(explicit["decision"]) != _VERDICT_DECISION[verdict]:
@@ -182,6 +197,20 @@ class GuardIncidentReviewService:
                     "verdict — a false positive expects no alert, a correct "
                     "alert expects an alert"
                 )
+        # Cognitive situation-understanding corrections validate against
+        # the pinned runtime's own label sets (they become the cognitive
+        # candidate's stage expectations at derivation time).
+        if corrections.get("reality") is not None and (
+            corrections["reality"] not in _REALITY_LABELS
+        ):
+            raise ValueError(f"invalid reality correction: {corrections['reality']}")
+        if corrections.get("communication_mode") is not None and (
+            corrections["communication_mode"] not in _COMMUNICATION_MODE_LABELS
+        ):
+            raise ValueError(
+                f"invalid communication_mode correction: "
+                f"{corrections['communication_mode']}"
+            )
         if explicit.get("category") is None and corrections.get("category"):
             explicit["category"] = corrections["category"]
         if explicit.get("child_role") is None and corrections.get("child_role"):

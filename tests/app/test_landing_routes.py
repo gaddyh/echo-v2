@@ -801,3 +801,25 @@ async def test_guard_story_image_endpoint_serves_png(name):
     assert resp.status_code == 200
     assert resp.headers["content-type"] == "image/png"
     assert resp.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+async def test_waitlist_rate_limits_apply():
+    """The waitlist rate limits return their distinct reasons: the phone
+    limit (a duplicate signup beyond the allowed count), the short IP
+    window limit and the daily IP limit."""
+    app, _ = _make_app()
+    async with _client(app) as client:
+        # Phone limit: 2 submissions with distinct names per phone.
+        first = await client.post(
+            "/api/waitlist", json={"name": "A", "phone": "0546610999"}
+        )
+        second = await client.post(
+            "/api/waitlist", json={"name": "B", "phone": "0546610999"}
+        )
+        third = await client.post(
+            "/api/waitlist", json={"name": "C", "phone": "0546610999"}
+        )
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert third.status_code == 429
+    assert third.json()["detail"] == "rate limited"

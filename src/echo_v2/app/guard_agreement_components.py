@@ -167,7 +167,15 @@ function judgeGroundTruthValue(){
   const select=$('judge-gt-decision');
   const decision=select?select.value:'';
   if(decision==='')return null;
-  if(select&&select.dataset.decisionKind==='cognitive')return {decision};
+  if(select&&select.dataset.decisionKind==='cognitive'){
+    const gt={decision};
+    // Human-confirmed stage corrections ride the same review event —
+    // they never appear without a situation decision. The editor ships
+    // with the cognitive agreement components; pages that do not embed
+    // them never carry cognitive decisions.
+    if(typeof cognitiveStageCorrections!=='undefined'&&cognitiveStageCorrections.length)gt.stage_corrections=cognitiveStageCorrections.map(c=>({stage:c.stage,harm_id:c.harm_id||undefined,expected:c.expected}));
+    return gt;
+  }
   const gt={decision:decision==='true'};
   const category=$('judge-gt-category');
   if(category&&category.value)gt.category=category.value;
@@ -372,6 +380,75 @@ GUARD_COGNITIVE_AGREEMENT_JS = """
 // judge's independent final judgment over alert / no_alert / review.
 const COGNITIVE_DECISIONS=['alert','no_alert','review'];
 const COGNITIVE_STAGE_LABELS={identity:'Identity',reality:'Reality',mode:'Communication Mode',harm_identification:'Harm Identification',severity:'Severity',likelihood:'Likelihood'};
+// Human-confirmed stage corrections (the learning loop) — kept strictly
+// separate from the judge's own stage feedback above: a judge
+// suggestion is never a human confirmation. Corrections serialize into
+// the review event's ground truth and become the cognitive
+// regression candidate's stage expectations.
+const COGNITIVE_FEEDBACK_STAGES=['identity','reality','mode','harm_identification','severity','likelihood','evidence','final'];
+const COGNITIVE_FEEDBACK_STAGE_LABELS={identity:'Identity',reality:'Reality',mode:'Communication mode',harm_identification:'Harm identification',severity:'Severity',likelihood:'Likelihood',evidence:'Evidence selection',final:'Final decision'};
+const COGNITIVE_SEVERITY_OPTIONS=['high','moderate','low','uncertain','none'];
+const COGNITIVE_LIKELIHOOD_OPTIONS=['evident','likely','possible','unlikely','uncertain'];
+const COGNITIVE_REALITY_OPTIONS=['occurred','ongoing','planned','hypothetical','unclear'];
+const COGNITIVE_MODE_OPTIONS=['literal','joking','exaggeration','sarcasm','unclear'];
+const COGNITIVE_EVENT_ROLE_OPTIONS=['target','actor','participant','witness','uninvolved','unknown'];
+const COGNITIVE_CONVERSATION_ROLE_OPTIONS=['sender','recipient','group_member','unknown'];
+let cognitiveStageCorrections=[];
+function cognitiveStageCorrectionEditor(){
+  const stageOptions=COGNITIVE_FEEDBACK_STAGES.map(s=>`<option value="${s}">${esc(COGNITIVE_FEEDBACK_STAGE_LABELS[s])}</option>`).join('');
+  return `<details id="cognitive-stage-corrections" class="detail"><summary>Human-confirmed stage corrections (optional) — the learning loop; never the judge's suggestions</summary>
+<div class="judge-actions">
+<label>Stage<select id="csc-stage">${stageOptions}</select></label>
+<label>Harm id (severity/likelihood)<input id="csc-harm-id" style="border:1px solid #cbd5dc;border-radius:8px;padding:6px 8px;font:inherit" placeholder="H1"></label>
+<span id="csc-inputs"></span>
+<button type="button" id="csc-add">Add correction</button>
+</div>
+<div id="csc-list"></div>
+<p class="tiny">Corrections are human-confirmed expectations recorded on the review event: severity/likelihood corrections are per harm (situation-local harm id); the final decision repeats the situation ground truth above when confirmed; identity corrections carry the monitored teen's event/conversation roles; evidence corrections list the situation's message ids. Values outside the analyzer's own contract are rejected.</p></details>`;
+}
+function cognitiveStageCorrectionInputs(){
+  const wrap=$('csc-inputs');if(!wrap)return;
+  const stage=$('csc-stage')?$('csc-stage').value:'';
+  const sel=(id,label,options)=>`<label>${esc(label)}<select id="${id}">${options.map(v=>`<option value="${esc(v)}">${esc(v)}</option>`).join('')}</select></label>`;
+  const show=(html)=>{wrap.innerHTML=html};
+  if(stage==='severity')show(sel('csc-value','Expected severity',COGNITIVE_SEVERITY_OPTIONS));
+  else if(stage==='likelihood')show(sel('csc-value','Expected likelihood',COGNITIVE_LIKELIHOOD_OPTIONS));
+  else if(stage==='final')show(sel('csc-value','Expected decision',COGNITIVE_DECISIONS));
+  else if(stage==='reality')show(sel('csc-value','Expected reality',COGNITIVE_REALITY_OPTIONS));
+  else if(stage==='mode')show(sel('csc-value','Expected mode',COGNITIVE_MODE_OPTIONS));
+  else if(stage==='identity')show(sel('csc-event-role','Event role',COGNITIVE_EVENT_ROLE_OPTIONS)+sel('csc-conversation-role','Conversation role',COGNITIVE_CONVERSATION_ROLE_OPTIONS));
+  else if(stage==='evidence')show(`<label>Evidence message ids (comma separated)<input id="csc-evidence" style="border:1px solid #cbd5dc;border-radius:8px;padding:6px 8px;font:inherit" placeholder="M1, M3"></label>`);
+  else if(stage==='harm_identification')show(`<label>Missing harm description<input id="csc-description" style="border:1px solid #cbd5dc;border-radius:8px;padding:6px 8px;font:inherit" placeholder="describe the harm the analyzer missed"></label><label>Unsupported harm ids (comma separated)<input id="csc-unsupported" style="border:1px solid #cbd5dc;border-radius:8px;padding:6px 8px;font:inherit" placeholder="H2"></label>`);
+  else show('');
+}
+function renderCognitiveStageCorrections(){
+  const list=$('csc-list');if(!list)return;
+  list.innerHTML=cognitiveStageCorrections.map((c,i)=>`<div class="judge-diff"><b>${esc(COGNITIVE_FEEDBACK_STAGE_LABELS[c.stage]||c.stage)}${c.harm_id?' · '+esc(c.harm_id):''}</b><div>${esc(JSON.stringify(c.expected))}</div><button type="button" data-csc-remove="${i}">Remove</button></div>`).join('')||'<p class="tiny">No stage corrections recorded yet.</p>';
+}
+function addCognitiveStageCorrection(){
+  const stage=$('csc-stage')?$('csc-stage').value:null;
+  if(!stage)return;
+  const val=id=>$(id)?$(id).value:'';
+  let expected=null,harmId=null;
+  if(stage==='severity'){harmId=val('csc-harm-id').trim();expected={harm_severity:val('csc-value')}}
+  else if(stage==='likelihood'){harmId=val('csc-harm-id').trim();expected={harm_likelihood:val('csc-value')}}
+  else if(stage==='final')expected={decision:val('csc-value')};
+  else if(stage==='reality')expected={reality_status:[val('csc-value')]};
+  else if(stage==='mode')expected={communication_mode:[val('csc-value')]};
+  else if(stage==='identity')expected={event_role:[val('csc-event-role')],conversation_role:[val('csc-conversation-role')]};
+  else if(stage==='evidence')expected={evidence_message_ids:val('csc-evidence').split(',').map(s=>s.trim()).filter(Boolean)};
+  else if(stage==='harm_identification'){
+    expected={};
+    const description=val('csc-description').trim();
+    const unsupported=val('csc-unsupported').split(',').map(s=>s.trim()).filter(Boolean);
+    if(description)expected.missing_harms=[{description}];
+    if(unsupported)expected.unsupported_harm_ids=unsupported;
+    if(!Object.keys(expected).length)return;
+  }
+  if(!expected||!Object.keys(expected).length)return;
+  cognitiveStageCorrections.push({stage,harm_id:harmId||null,expected});
+  renderCognitiveStageCorrections();
+}
 async function loadCognitiveJudgeAgreement(){
   const container=$('cognitive-judge-agreement');
   if(!container)return;
@@ -472,10 +549,16 @@ function renderCognitiveJudgeInvestigation(d){
   const context=messages.map(m=>{const evidence=kind(m.id),label=evidence==='both'?'Analyzer + judge evidence':evidence==='analyzer-only'?'Analyzer evidence':evidence==='judge-only'?'Judge evidence — missed by analyzer':latestIds.has(m.id)?'Mapped latest message':'Mapped context';return `<div class="judge-message ${evidence}"><b>${esc(label)} · ${esc(m.id||'No message ID')}</b><div>${esc(m.sender||'Unknown sender')}${m.timestamp?` · ${esc(m.timestamp)}`:''}</div><div>${esc(m.text??JSON.stringify(m))}</div></div>`}).join('')||'<p class="empty">No messages in the persisted situation snapshot.</p>';
   const humanReviews=d.human_reviews||[];
   const humanControls=[['analyzer_correct','Analyzer correct'],['judge_correct','Judge correct'],['both_incorrect','Both incorrect'],['insufficient_information','Insufficient information']].map(([value,label])=>`<button type="button" data-human-verdict="${value}" data-evaluation-id="${esc(d.evaluation_id)}">${label}</button>`).join('');
-  const groundTruthEditor=`<details id="judge-ground-truth-editor"><summary>Explicit ground truth — required for “Both incorrect”, optional authoritative correction otherwise</summary><div class="judge-actions"><label>Situation decision<select id="judge-gt-decision" data-decision-kind="cognitive"><option value="">Not supplied</option><option value="alert">alert</option><option value="no_alert">no_alert</option><option value="review">review</option></select></label></div><p class="tiny">The situation-level ground truth (alert / no_alert / review) is recorded on the review event itself. Cognitive reviews stay out of the binary regression-candidate flow.</p></details>`;
+  // A fresh investigation resets the in-progress stage corrections.
+  cognitiveStageCorrections=[];
+  const groundTruthEditor=`<details id="judge-ground-truth-editor"><summary>Explicit ground truth — required for “Both incorrect”, optional authoritative correction otherwise</summary><div class="judge-actions"><label>Situation decision<select id="judge-gt-decision" data-decision-kind="cognitive"><option value="">Not supplied</option><option value="alert">alert</option><option value="no_alert">no_alert</option><option value="review">review</option></select></label></div><p class="tiny">The situation-level ground truth (alert / no_alert / review) is recorded on the review event itself and becomes the cognitive regression candidate's decision — never reduced to a binary label. Stage corrections below preserve the intermediate expectations.</p></details>${cognitiveStageCorrectionEditor()}`;
   const json=v=>JSON.stringify(v,null,2);
   const raw=[['judge-raw-input','Exact situation analyzer input',d.serialized_input],['judge-raw-analyzer-output','Persisted analyzer stage outputs',json(analyzer)],['judge-raw-judge-output','Persisted judge output JSON',json(judge)],['judge-raw-policy','Production cognitive analyzer policy',d.analyzer_policy],['judge-raw-metadata','Model, prompt, context hash and execution metadata',json({analyzer_model:d.analyzer_model,analyzer_prompt_version:d.analyzer_prompt_version,analyzer_version:d.analyzer_version,judge_model:d.judge_model,judge_provider:d.judge_provider,judge_prompt_version:d.judge_prompt_version,configured_judge_model:d.configured_judge_model,configured_judge_provider:d.configured_judge_provider,context_hash:d.context_hash,status:d.status,attempt_count:d.attempt_count,queue_attempt_count:d.queue_attempt_count,created_at:d.created_at,updated_at:d.updated_at,latency_ms:d.latency_ms,prompt_tokens:d.prompt_tokens,completion_tokens:d.completion_tokens,total_tokens:d.total_tokens,estimated_cost_usd:d.estimated_cost_usd,price_version:d.price_version})]];
   $('judge-investigation-body').innerHTML=`<div class="panel-head"><div><h3>Cognitive situation investigation · ${esc(d.situation_key||'?')} <span class="mono">${esc(d.assessment_id)}</span></h3><p class="muted">The judge's stage feedback is a proposal, not confirmed ground truth. The judge never influenced the authoritative analyzer decision.</p></div><button type="button" data-close-judge-investigation>Close</button></div><h4>Situation and final decisions</h4><div class="judge-compare"><div class="judge-diff"><b>Situation</b><div>${esc(input.situation?.description||'Unavailable')}</div></div><div class="judge-diff ${judge.final_judgment!==analyzer.analyzer_situation_decision?'changed':''}"><b>Analyzer situation decision</b><div>${esc(analyzer.analyzer_situation_decision??'N/A')}</div><div class="tiny">Batch policy decision: ${esc(analyzer.batch_policy_decision||'N/A')}</div></div><div class="judge-diff ${judge.final_judgment!==analyzer.analyzer_situation_decision?'changed':''}"><b>Judge final judgment</b><div>${esc(judge.final_judgment||'N/A')}</div><div class="tiny">${judge.final_agreement?'Final decisions agree.':'Final decisions disagree. Responsible stages: '+esc((judge.responsible_stages||[]).join(', ')||'—')}</div></div></div><h4>Analyzer intermediate decisions</h4><div class="judge-compare"><div class="judge-diff"><b>Identity (conversation / event roles)</b><div>${esc(JSON.stringify(identity.conversation_role||[]))} / ${esc(JSON.stringify(identity.event_role||[]))}</div>${identity.conversation_reason?`<div class="tiny">${esc(identity.conversation_reason)}</div>`:''}${identity.event_reason?`<div class="tiny">${esc(identity.event_reason)}</div>`:''}</div><div class="judge-diff"><b>Reality</b><div>${esc(JSON.stringify(reality.reality_status||[]))}</div>${reality.reason?`<div class="tiny">${esc(reality.reason)}</div>`:''}</div><div class="judge-diff"><b>Communication mode</b><div>${esc(JSON.stringify(mode.communication_mode||[]))}</div>${mode.reason?`<div class="tiny">${esc(mode.reason)}</div>`:''}</div></div><h4>Identified harms and per-harm assessments</h4><div class="judge-compare">${harms}</div><h4>Judge feedback per stage</h4><div class="judge-compare">${stageFeedbackHtml}</div><div class="judge-diff"><b>Judge final explanation</b><div>${esc(judge.explanation||'Unavailable')}</div></div><h4>Situation conversation</h4><p class="tiny">Rendered only from the stored serialized situation input — the isolated conversation the analyzer stages received. Evidence markers: blue = analyzer, amber = judge evidence missed by analyzer, purple = both.</p>${context}<h4>Human validation</h4><div class="judge-actions">${humanControls}</div>${groundTruthEditor}<div id="judge-human-review-status"></div>${humanReviews.length?table(['Recorded at','Reviewer ID','Human verdict','Ground truth'],humanReviews.map(r=>`<tr><td>${fmt(r.created_at)}</td><td class="mono">${esc(r.reviewer_user_id)}</td><td>${esc(r.human_verdict)}</td><td>${esc(judgeGroundTruthText(r.ground_truth))}</td></tr>`)):'<p class="tiny">No human validation recorded.</p>'}<h4>Raw inspection</h4>${raw.map(([id,title,content])=>`<details><summary>${esc(title)} <button class="judge-copy" type="button" data-copy-target="${id}">Copy</button></summary><pre class="judge-raw" id="${id}">${esc(content||'Unavailable')}</pre></details>`).join('')}<p>${d.langsmith_url?`<a href="${esc(d.langsmith_url)}" target="_blank" rel="noopener noreferrer">Open LangSmith trace</a>`:'LangSmith trace unavailable; local snapshot is complete.'}</p>`;
+  // Initialize the human stage-correction editor for this investigation.
+  cognitiveStageCorrectionInputs();
+  renderCognitiveStageCorrections();
+
 }
 function handleCognitiveAgreementClick(e){
   const cell=e.target.closest('[data-cognitive-cell]');
@@ -484,6 +567,13 @@ function handleCognitiveAgreementClick(e){
   if(stageDrill){loadCognitiveJudgeEvaluations({stage:stageDrill.dataset.stage});return true}
   const exclusionDrill=e.target.closest('[data-cognitive-exclusion]');
   if(exclusionDrill){loadCognitiveJudgeEvaluations({exclusion_reason:exclusionDrill.dataset.exclusionReason});return true}
+  // Human stage-correction editor interactions.
+  const stageSelect=e.target.closest('#csc-stage');
+  if(stageSelect){cognitiveStageCorrectionInputs();return true}
+  const addCorrection=e.target.closest('#csc-add');
+  if(addCorrection){addCognitiveStageCorrection();return true}
+  const removeCorrection=e.target.closest('[data-csc-remove]');
+  if(removeCorrection){cognitiveStageCorrections.splice(Number(removeCorrection.dataset.cscRemove),1);renderCognitiveStageCorrections();return true}
   return false
 }
 """

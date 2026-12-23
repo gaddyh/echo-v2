@@ -535,3 +535,24 @@ async def test_revision_update_resets_latency_timestamps(
     assert row.status == "pending"
     assert row.claimed_at is None
     assert row.processed_at is None
+
+
+async def test_complete_claimed_many_marks_batch_processed_with_fencing(
+    repo: PostgresWahaEventInboxRepository,
+) -> None:
+    """The batch completion marks every claimed row processed exactly
+    once (per-row fencing on session + message id + revision), returns
+    the processed count, and an empty batch is a no-op."""
+    first = _message()
+    second = _message(message_id="DEADBEEFDEADBEEFDEADBEEFDEADBEEF")
+    await repo.ingest_batch("b-1", [first])
+    await repo.ingest_batch("b-2", [second])
+    claimed = await repo.claim_pending("worker-1", batch_size=2, lease_seconds=60)
+    assert len(claimed) == 2
+
+    assert await repo.complete_claimed_many(claimed) == 2
+    # A second completion of the same batch is a fenced no-op (already
+    # processed — the rows no longer match the processing + lease state).
+    assert await repo.complete_claimed_many(claimed) == 0
+    # An empty batch short-circuits.
+    assert await repo.complete_claimed_many([]) == 0

@@ -2288,3 +2288,58 @@ async def test_monthly_projection_eligible_with_non_billable_markers(
     assert costs["monthly_run_rate_usd"] == round(0.003 / 7 * 30, 6)
     # The calendar model-call counts exclude the markers.
     assert costs["calendar"]["today"]["model_calls"] == 0  # all rows are 3+ days old
+
+
+async def test_error_view_reports_pipeline_event_errors(
+    session_factory, clean_db
+) -> None:
+    """The pipeline-events error source renders failed/terminal pipeline
+    events with their error types and sanitized messages, mapped to the
+    known subsystems (unknown pipelines pass through by name)."""
+    from echo_v2.services.ops_error_view import OpsErrorView, OpsErrorViewSettings
+
+    fresh = datetime.now(timezone.utc)
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO pipeline_events (event_name, pipeline, status, message_id,
+            error_type, error_message, created_at)
+        VALUES
+          ('message.parse', 'waha_ingestion', 'failed', NULL, 'ParseError',
+           :msg, :at1),
+          ('guard.batch', 'guard_analysis', 'terminal', NULL, 'AnalyzerFailure',
+           NULL, :at2),
+          ('custom.step', 'custom_pipeline', 'db', NULL, NULL, NULL, :at3),
+          ('ignored.ok', 'waha_ingestion', 'succeeded', NULL, NULL, NULL, :at4)
+        """,
+        {
+            "msg": "boom with\nnewlines",
+            "at1": fresh - timedelta(minutes=5),
+            "at2": fresh - timedelta(minutes=4),
+            "at3": fresh - timedelta(minutes=3),
+            "at4": fresh - timedelta(minutes=2),
+        },
+    )
+    view = OpsErrorView(
+        session_factory=session_factory,
+        settings=OpsErrorViewSettings(waha_message_max_attempts=3),
+    )
+    result = await view.list_errors()
+    assert result["available"] is True
+    by_subsystem = {}
+    for error in result["errors"]:
+        by_subsystem.setdefault(error["subsystem"], []).append(error)
+    assert {e["category"] for e in by_subsystem["waha_ingestion"]} == {"ParseError"}
+    assert by_subsystem["waha_ingestion"][0]["state"] == "retryable"
+    assert "\n" not in by_subsystem["waha_ingestion"][0]["description"]
+    assert {e["category"] for e in by_subsystem["guard_analysis"]} == {
+        "AnalyzerFailure"
+    }
+    assert by_subsystem["guard_analysis"][0]["state"] == "terminal"
+    # Unknown pipelines render under their own name; succeeded events
+    # never appear.
+    assert "custom_pipeline" in by_subsystem
+    assert all(
+        e["category"] != "ignored.ok" and e["subsystem"] != "ignored"
+        for e in result["errors"]
+    )

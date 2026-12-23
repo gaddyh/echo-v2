@@ -1037,12 +1037,15 @@ candidates → `scripts/sync_guard_datasets.py` (the only sync mechanism).
 
 ## Guard feedback loops (regression candidates)
 
-Closes the feedback quality loops — ONE candidate lifecycle for BOTH
+Closes the feedback quality loops — ONE candidate lifecycle for ALL
 feedback sources: human validation submitted from the shared
 investigation panel (`guard_judge_review_events` rows with
-`event_type='human_review'`) AND valid representative review labels
-(`guard_review_samples`, decision-only binary ground truth) → immediate,
-synchronous, deterministic regression-candidate derivation → approval in
+`event_type='human_review'`), valid representative review labels
+(`guard_review_samples`, decision-only binary ground truth), operator
+incident reviews (`guard_incident_reviews`) AND situation-level
+Cognitive Judge human reviews (`human_review` events on
+`guard_type='cognitive'` evaluations) → immediate, synchronous,
+deterministic regression-candidate derivation → approval in
 the Guard Overview "What did we learn from feedback?" section → canonical
 Gold via the existing export → PR merge → `scripts/sync_guard_datasets.py`
 flow. No worker, queue or cron; PostgreSQL is the source of truth. The
@@ -1069,12 +1072,45 @@ are regression candidates only.
   evaluation snapshots (byte-exact `serialized_input`, sanitized via
   `sanitize_conversation_snapshot`) and the canonical Gold file — nothing
   derivable is persisted. Only approve/reject dispositions are persisted:
-  `guard_regression_candidate_decisions` (migration `0082`), uniquely keyed
-  by (conversation fingerprint, guard type) so Security, Exposure and
-  Newsletter labels for the same conversation never overwrite each other
-  and are never contradictions. Source attribution (`investigation` /
-  `representative`) is derived, never persisted separately: identities
-  supported by both sources collapse to one row listing both sources.
+  `guard_regression_candidate_decisions` (migration `0082`, the
+  `guard_type` CHECK widened to admit `cognitive` by migration `0088`),
+  uniquely keyed by (conversation fingerprint, guard type) so Security,
+  Exposure, Newsletter and Cognitive labels for the same conversation
+  never overwrite each other and are never contradictions. Source
+  attribution (`investigation` / `representative` / `incident_review` /
+  `cognitive_judge`) is derived, never persisted separately: identities
+  supported by multiple sources collapse to one row listing every
+  source.
+- **Cognitive candidates (never a binary reduction)**: situation-level
+  Cognitive Judge human reviews and operator incident reviews of
+  Cognitive assessments derive `guard_type='cognitive'` candidates.
+  The ground truth is the three-valued situation decision
+  (`alert`/`no_alert`/`review` — `resolve_cognitive_ground_truth`
+  mirrors the binary semantics: explicit event ground truth wins,
+  `analyzer_correct` endorses the analyzer's situation decision,
+  `judge_correct` endorses the judge's final judgment) plus OPTIONAL
+  human-confirmed `stage_expectations` (per-stage corrections for
+  identity, reality, mode, harm identification, severity, likelihood,
+  evidence selection and the final decision — the
+  `COGNITIVE_FEEDBACK_STAGES` vocabulary, validated against the pinned
+  runtime label sets). A Cognitive incident review derives its situation
+  decision from the corrected policy expectation
+  (`expected_policy_decision`) or the verdict, its analyzer situation
+  decision is `alert` by construction (an incident exists only for
+  alerts), and its structured corrections map onto the stage
+  expectations verbatim (`incident_review_stage_expectations`) — the
+  legacy harm `category` and free-text situation understanding stay
+  review detail, never stage expectations. The canonical schema carries
+  the additive `CognitiveExpectation` (accepted situation decision +
+  stage expectations, never scored by the binary harness), the candidate
+  fragment family is `cognitive_feedback`, and approval binds to the
+  situation decision AND the canonical-JSON stage expectations (any
+  changed stage correction supersedes the approval). Situation
+  snapshots are normalized from the staged situation input
+  (previous/latest sections, the monitored-child sender marker) through
+  the ONE shared sanitizer — the analyzer situation decision and the
+  judge's final judgment are shown on the candidate row, never
+  conflated with the human ground truth.
 - **Cross-source reconciliation** (`merge_ground_truths`, the one shared
   definition used by listing, approval and export): the ground truths of
   one identity are MERGED — decisions must agree; each auxiliary field
@@ -1083,9 +1119,11 @@ are regression candidates only.
   never a contradiction (representative `true` and investigation
   `true/bullying` merge into one ENRICHED candidate); two different
   explicitly-assigned values (or decisions) are a `conflict` requiring
-  explicit reconciliation — approval fails closed. Enrichment after an
-  approval supersedes it (the approval binds to the effective labeling
-  version) and requires re-approval.
+  explicit reconciliation — approval fails closed. Cognitive identities
+  merge on the situation decision and union per-stage corrections —
+  disagreeing corrections for the same (stage, harm id) are a conflict.
+  Enrichment after an approval supersedes it (the approval binds to the
+  effective labeling version) and requires re-approval.
 - **Ground truth** (`GuardRegressionCandidatesService`): resolved purely
   from the latest review event — explicit event ground truth (required
   for `both_incorrect`, an authoritative correction otherwise) wins;
@@ -1102,7 +1140,9 @@ are regression candidates only.
   labels — a null analyzer decision or deferral-backed null correction
   yields no scored candidate (reason `operational_null`). Review events
   may carry an explicit `ground_truth` JSONB payload (CHECK-constrained
-  to objects with a `decision` key); corrections flow exclusively
+  to objects with a `decision` key; cognitive reviews carry the
+  three-valued `decision` plus OPTIONAL `stage_corrections`, binary
+  guard types reject stage corrections); corrections flow exclusively
   through new review events (a representative label correction on the
   sample) — approvals never carry ground truth.
 - **Candidate statuses** (derived + disposition + Gold): `awaiting_approval`,
@@ -1115,7 +1155,9 @@ are regression candidates only.
   version: a changed ground truth requires re-approval before export;
   Gold is never silently rewritten. Summary counts and the candidate
   table live in the Guard Overview section; rows open the existing
-  shared investigation panel.
+  shared investigation panel (incident-review rows open the incident
+  detail panel — their evaluation identity is the review event, not a
+  judge evaluation).
 - **Gold-membership statuses are indicative**: they read the deployed
   `canonical_v1.json` read-only (`GUARD_CANONICAL_GOLD_PATH` or the
   repo-relative default, content-hash labeled and cached); a missing or
@@ -1156,3 +1198,83 @@ are regression candidates only.
   enforces the separation), and approving or rejecting a regression
   candidate has no effect on the estimator (it never reads the
   decisions table).
+
+## Guard learning and feedback center (Guard Overview, cognitive modes)
+
+The Guard Overview's "What did we learn from feedback?" section is the
+centralized learning and feedback surface while the Cognitive Analyzer is
+the active analyzer. It separates three quality signals that are NEVER
+conflated: **judge opinions** (the Cognitive Judge's stage feedback — a
+model under evaluation, rendered only in the investigation panels and the
+agreement matrix), **human-confirmed analyzer correctness** (this
+section's confirmations) and **parent-perceived notification usefulness**
+(the Parent Feedback subsection — a rating is never an
+analyzer-correctness label, never ground truth and never a
+quality-estimation input; a negative rating does not become a
+false-positive label). Legacy modes keep the original candidate-only
+presentation; in cognitive modes the section carries three subsections
+(Human Reviews / Learning by Cognitive Stage / Parent Feedback) plus the
+existing regression-candidate workflow.
+
+- **Reviewed units (no double counting)**: a unit is one reviewed
+  situation — a situation-level Cognitive Judge human review (identity
+  `(assessment, situation_key)`, the latest review event per evaluation
+  and then the latest review per situation, so repeated reviews, history
+  edits and re-judged situations count once) or an operator incident
+  review (identity `(incident, assessment)` — incidents persist no
+  situation key, so an incident review is its own unit and never merges
+  with a situation review of the same batch; both are listed with their
+  level and source). The unit derivation (`GuardOverviewService`)
+  deduplicates in Python on top of the SQL latest-per-identity selection,
+  and every chip count equals its drill-down total by construction (the
+  same derivation and filters behind both —
+  `GET /api/debug/guard/admin/overview/human-feedback`). In cognitive
+  modes the incident population is the current analyzers only (Cognitive
+  assessments and Newsletter incidents); historical
+  Security/Exposure/Universal reviews stay accessible through the
+  regression-candidates view and never mix into this population.
+- **Confirmations**: confirmed correct / false positive / false
+  negative are resolved exactly like the candidate ground truth
+  (`resolve_cognitive_ground_truth`: explicit ground truth wins,
+  `analyzer_correct` endorses the analyzer, `judge_correct` endorses the
+  judge) and compared against the analyzer's situation decision — the
+  three-valued decision, never a binary reduction. A human `review`
+  ground truth that disagrees with a determinable analyzer outcome counts
+  as insufficient information, never a forced confirmation. Incident
+  reviews can only confirm correct alerts or false positives (they
+  review incidents); false negatives are confirmed through
+  situation-level reviews of no-alert/review situations.
+- **Learning by cognitive stage**: per-stage counts of HUMAN-confirmed
+  corrections only (identity, reality, communication mode, harm
+  identification, severity, likelihood, evidence selection, final
+  decision — `COGNITIVE_FEEDBACK_STAGES`); judge-suggested corrections
+  stay in the investigation panels, clearly separate. Situation-level
+  corrections come from the review events' `stage_corrections`;
+  incident-review corrections map from the structured review fields
+  (`child_role` → identity, `reality` → reality, `communication_mode` →
+  mode, `severity`/`likelihood` → their stages, `evidence_message_ids` →
+  evidence, `expected_policy_decision` → final). Clicking a stage lists
+  the situations (analyzer decision, judge opinion when available,
+  human correction) and opens the existing investigation panels.
+- **Parent feedback**: helpful/not-helpful counts (clickable), the
+  helpful share of submitted ratings and the cohort response rate (moved
+  here from "Are we helping parents?" — no duplicate metrics elsewhere
+  on the page). `GET
+  /api/debug/guard/admin/overview/parent-feedback` lists the records
+  (parent and monitored child, rating, timestamp, guard stream,
+  assessment and the incident resolved through the notification action
+  that carried the feedback buttons — the same payload the incident
+  browser reads); clicking a record opens the incident detail panel: the
+  stored conversation with highlighted evidence, the analyzer reasoning
+  and detected harms, the actual notification with its rendered
+  template copy, the Cognitive Judge evaluation of the incident's
+  situations (judge opinions, clickable into the shared situation
+  investigation panel) and the operator review form — detailed operator
+  feedback can be submitted and edited right there, appending to the
+  preserved review history. Works for Cognitive and Newsletter
+  incidents alike.
+- **Quality-metric isolation**: the section is targeted feedback, not a
+  representative sample. Nothing in it enters the representative
+  sampling frame, the PPI estimates or the analyzer–judge agreement
+  matrices (test-enforced: the unit derivation never touches
+  `guard_review_samples` or `guard_parent_feedback`).

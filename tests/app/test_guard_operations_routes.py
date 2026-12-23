@@ -10,6 +10,7 @@ from httpx import ASGITransport, AsyncClient
 
 from echo_v2.app.guard_admin_dashboard_page import ADMIN_DASHBOARD_PAGE
 from echo_v2.app.guard_operations_routes import build_guard_operations_router
+from echo_v2.evals.feedback_candidates import validate_explicit_ground_truth
 from echo_v2.persistence.waiting_list_tokens import InMemoryWaitingListSessionRepository
 from echo_v2.services.guard_simple_telemetry_service import GuardActivityResponse
 from echo_v2.services.ops_health_rules import OpsHealthRules
@@ -194,6 +195,48 @@ class FakeGuardJudgesService:
             "next_cursor": None,
         }
 
+    async def cognitive_evaluations(self, **kwargs):
+        self.calls.append({"method": "cognitive_evaluations", **kwargs})
+        return {
+            "items": [
+                {
+                    "evaluation_id": "00000000-0000-0000-0000-000000000002",
+                    "assessment_id": "assessment-2",
+                    "situation_key": "S1",
+                    "guard_type": "cognitive",
+                    "analyzer_decision": "alert",
+                    "judge_decision": "no_alert",
+                    "responsible_stages": ["severity"],
+                    "status": "completed",
+                    "created_at": "2026-12-14T10:00:00Z",
+                }
+            ],
+            "next_cursor": None,
+        }
+
+    async def cognitive_agreement_matrix(self, **kwargs):
+        self.calls.append({"method": "cognitive_agreement_matrix", **kwargs})
+        return {
+            "period": kwargs["period"],
+            "matrices": {
+                "cognitive": {
+                    "population": 1,
+                    "total": 1,
+                    "cells": [
+                        {
+                            "analyzer_decision": "alert",
+                            "judge_decision": "no_alert",
+                            "count": 1,
+                            "percent": 100.0,
+                        }
+                    ],
+                    "excluded": [],
+                    "stage_agreement": {},
+                    "coverage": {},
+                }
+            },
+        }
+
     async def evaluation_detail(self, **kwargs):
         self.calls.append({"method": "evaluation_detail", **kwargs})
         if self.payload.get("deleted"):
@@ -209,6 +252,16 @@ class FakeGuardJudgesService:
 
     async def record_human_review(self, **kwargs):
         self.calls.append({"method": "record_human_review", **kwargs})
+        # The real service validates the ground truth against the
+        # evaluation's guard type; the fake mirrors that contract so the
+        # route-level payload shape stays honest (422 on violations).
+        if kwargs.get("ground_truth") is not None:
+            error = validate_explicit_ground_truth(
+                str(self.payload.get("guard_type", "security")),
+                dict(kwargs["ground_truth"]),
+            )
+            if error is not None:
+                raise ValueError(error)
         return not self.payload.get("deleted")
 
 
@@ -263,6 +316,8 @@ class FakeRegressionCandidatesService:
                 "in_gold": 0,
                 "rejected_or_unavailable": 0,
             },
+            "population": kwargs.get("population"),
+            "total_matching": 1,
             "gold_source": {
                 "available": True,
                 "sha256": "deadbeef",
@@ -463,6 +518,8 @@ class FakeReviewSamplingService:
         self.label_calls.append(kwargs)
         if kwargs["label"] not in ("true", "false", "insufficient_information"):
             raise ValueError("invalid human label")
+        if not kwargs["sample_id"].startswith("11111111"):
+            return None
         return self.reveal_payload
 
 
@@ -1396,6 +1453,92 @@ async def test_ai_execution_history_is_admin_only_and_bounded() -> None:
     assert invalid.status_code == 422
 
 
+async def test_cognitive_judge_evaluations_browser_validates_filters() -> None:
+    """The situation-level cognitive evaluations browser: the 3-valued
+    decision filters, the per-stage drill and the cognitive exclusion
+    set — binary-only filters are rejected for the cognitive
+    population."""
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    judges = FakeGuardJudgesService()
+    async with _client(
+        FakeOperationsService(),
+        tokens,
+        {"admin"},
+        FakeOpsSnapshot(),
+        judges=judges,
+    ) as client:
+        ok = await client.get(
+            "/api/debug/guard/admin/judge-evaluations",
+            params={
+                "period": "7d",
+                "guard_type": "cognitive",
+                "analyzer_decision": "alert",
+                "judge_decision": "no_alert",
+                "stage": "severity",
+            },
+            cookies={"wls": admin_session},
+        )
+        bad_binary_filter = await client.get(
+            "/api/debug/guard/admin/judge-evaluations",
+            params={"guard_type": "cognitive", "verdict": "incorrect"},
+            cookies={"wls": admin_session},
+        )
+        bad_analyzer_decision = await client.get(
+            "/api/debug/guard/admin/judge-evaluations",
+            params={"guard_type": "cognitive", "analyzer_decision": "true"},
+            cookies={"wls": admin_session},
+        )
+        bad_judge_decision = await client.get(
+            "/api/debug/guard/admin/judge-evaluations",
+            params={"guard_type": "cognitive", "judge_decision": "true"},
+            cookies={"wls": admin_session},
+        )
+        bad_exclusion = await client.get(
+            "/api/debug/guard/admin/judge-evaluations",
+            params={"guard_type": "cognitive", "exclusion_reason": "judge_null"},
+            cookies={"wls": admin_session},
+        )
+        bad_stage = await client.get(
+            "/api/debug/guard/admin/judge-evaluations",
+            params={"guard_type": "cognitive", "stage": "discovery"},
+            cookies={"wls": admin_session},
+        )
+        stage_without_cognitive = await client.get(
+            "/api/debug/guard/admin/judge-evaluations",
+            params={"stage": "severity"},
+            cookies={"wls": admin_session},
+        )
+        unauthorized = await client.get(
+            "/api/debug/guard/admin/judge-evaluations",
+            params={"guard_type": "cognitive"},
+        )
+
+    assert ok.status_code == 200
+    assert ok.json()["items"][0]["situation_key"] == "S1"
+    assert judges.calls == [
+        {
+            "method": "cognitive_evaluations",
+            "period": "7d",
+            "analyzer_decision": "alert",
+            "judge_decision": "no_alert",
+            "stage": "severity",
+            "exclusion_reason": None,
+            "limit": 50,
+            "before_created_at": None,
+            "before_id": None,
+        }
+    ]
+    assert bad_binary_filter.status_code == 422
+    assert bad_analyzer_decision.status_code == 422
+    assert bad_judge_decision.status_code == 422
+    assert bad_exclusion.status_code == 422
+    assert bad_stage.status_code == 422
+    assert stage_without_cognitive.status_code == 422
+    assert unauthorized.status_code == 401
+
+
 async def test_judge_evaluation_investigation_and_human_review_are_admin_only() -> None:
     sessions = InMemoryWaitingListSessionRepository()
     tokens = WaitingListTokenService(sessions)
@@ -1457,6 +1600,43 @@ async def test_judge_evaluation_investigation_and_human_review_are_admin_only() 
             },
             cookies={"wls": admin_session},
         )
+        # A cognitive review carries the three-valued situation decision
+        # plus the human-confirmed stage corrections — validated against
+        # the pinned runtime contracts (a malformed stage is a 422).
+        judges.payload["guard_type"] = "cognitive"
+        cognitive_review = await client.post(
+            f"/api/debug/guard/admin/judge-evaluations/{evaluation_id}/review",
+            json={
+                "verdict": "both_incorrect",
+                "ground_truth": {
+                    "decision": "no_alert",
+                    "stage_corrections": [
+                        {
+                            "stage": "severity",
+                            "harm_id": "H1",
+                            "expected": {"harm_severity": "low"},
+                        }
+                    ],
+                },
+            },
+            cookies={"wls": admin_session},
+        )
+        invalid_stage_review = await client.post(
+            f"/api/debug/guard/admin/judge-evaluations/{evaluation_id}/review",
+            json={
+                "verdict": "both_incorrect",
+                "ground_truth": {
+                    "decision": "no_alert",
+                    "stage_corrections": [
+                        {
+                            "stage": "severity",
+                            "expected": {"harm_severity": "low"},
+                        }
+                    ],
+                },
+            },
+            cookies={"wls": admin_session},
+        )
         denied_candidates = await client.get(
             "/api/debug/guard/admin/regression-candidates",
             cookies={"wls": guardian_session},
@@ -1490,9 +1670,34 @@ async def test_judge_evaluation_investigation_and_human_review_are_admin_only() 
         ]
         is True
     )
+    # The cognitive submission reaches the review service with the
+    # stage corrections intact (the payload shape the review event and
+    # the candidate derivation read).
+    assert cognitive_review.status_code == 200
+    cognitive_call = next(
+        call
+        for call in judges.calls
+        if call.get("method") == "record_human_review"
+        and call.get("human_verdict") == "both_incorrect"
+        and call.get("ground_truth", {}).get("decision") == "no_alert"
+    )
+    assert cognitive_call["ground_truth"]["stage_corrections"] == [
+        {
+            "stage": "severity",
+            "harm_id": "H1",
+            "expected": {"harm_severity": "low"},
+        }
+    ]
+    # A per-harm stage correction without the harm id is rejected.
+    assert invalid_stage_review.status_code == 422
     assert any(
         call.get("ground_truth")
-        == {"decision": True, "category": None, "child_role": "target"}
+        == {
+            "decision": True,
+            "category": None,
+            "child_role": "target",
+            "stage_corrections": None,
+        }
         for call in judges.calls
         if call.get("method") == "record_human_review"
     )
@@ -2248,3 +2453,173 @@ async def test_review_label_passes_auxiliary_labels() -> None:
     assert response.status_code == 200
     assert sampling.label_calls[-1]["category"] == "bullying"
     assert sampling.label_calls[-1]["child_role"] == "target"
+
+
+async def test_judge_agreement_route_validation_guards() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    judges = FakeGuardJudgesService()
+    async with _client(
+        FakeOperationsService(),
+        tokens,
+        {"admin"},
+        FakeOpsSnapshot(),
+        judges=judges,
+    ) as client:
+        ok = await client.get(
+            "/api/debug/guard/admin/judge-agreement",
+            cookies={"wls": admin_session},
+        )
+        bad_period = await client.get(
+            "/api/debug/guard/admin/judge-agreement",
+            params={"period": "last-year"},
+            cookies={"wls": admin_session},
+        )
+        bad_guard = await client.get(
+            "/api/debug/guard/admin/judge-agreement",
+            params={"guard_type": "cognitive"},
+            cookies={"wls": admin_session},
+        )
+        bad_verdict = await client.get(
+            "/api/debug/guard/admin/judge-agreement",
+            params={"verdict": "proven"},
+            cookies={"wls": admin_session},
+        )
+        bad_mode = await client.get(
+            "/api/debug/guard/admin/judge-agreement",
+            params={"analyzer_mode": "cognitive"},
+            cookies={"wls": admin_session},
+        )
+        cognitive_ok = await client.get(
+            "/api/debug/guard/admin/cognitive-judge-agreement",
+            cookies={"wls": admin_session},
+        )
+        cognitive_bad_period = await client.get(
+            "/api/debug/guard/admin/cognitive-judge-agreement",
+            params={"period": "last-year"},
+            cookies={"wls": admin_session},
+        )
+        unauthorized = await client.get(
+            "/api/debug/guard/admin/cognitive-judge-agreement"
+        )
+    async with _client(
+        FakeOperationsService(), tokens, {"admin"}, FakeOpsSnapshot()
+    ) as client:
+        unwired = await client.get(
+            "/api/debug/guard/admin/judge-agreement",
+            cookies={"wls": admin_session},
+        )
+        cognitive_unwired = await client.get(
+            "/api/debug/guard/admin/cognitive-judge-agreement",
+            cookies={"wls": admin_session},
+        )
+
+    assert ok.status_code == 200
+    assert bad_period.status_code == 422
+    assert bad_guard.status_code == 422
+    assert bad_verdict.status_code == 422
+    assert bad_mode.status_code == 422
+    assert cognitive_ok.status_code == 200
+    assert cognitive_bad_period.status_code == 422
+    assert unauthorized.status_code == 401
+    assert unwired.status_code == 503
+    assert cognitive_unwired.status_code == 503
+
+
+async def test_review_sample_and_judge_route_guards() -> None:
+    """The remaining review-samples and judge route guards: invalid
+    cursors/statuses, unwired services (503), missing samples (404) and
+    binary judge filter validation."""
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin_session, _ = await tokens.issue(user_id="admin")
+    sampling = FakeReviewSamplingService()
+    judges = FakeGuardJudgesService()
+    candidates = FakeRegressionCandidatesService()
+    async with _client(
+        FakeOperationsService(),
+        tokens,
+        {"admin"},
+        FakeOpsSnapshot(),
+        judges=judges,
+        review_sampling=sampling,
+        candidates=candidates,
+    ) as client:
+        bad_status = await client.get(
+            "/api/debug/guard/admin/review-samples",
+            params={"status": "maybe"},
+            cookies={"wls": admin_session},
+        )
+        bad_guard = await client.get(
+            "/api/debug/guard/admin/review-samples",
+            params={"guard_type": "cognitive"},
+            cookies={"wls": admin_session},
+        )
+        bad_cursor = await client.get(
+            "/api/debug/guard/admin/review-samples",
+            params={"before_created_at": "2026-12-14T00:00:00+00:00"},
+            cookies={"wls": admin_session},
+        )
+        missing = await client.get(
+            "/api/debug/guard/admin/review-samples/22222222-2222-2222-2222-222222222222",
+            cookies={"wls": admin_session},
+        )
+        label_missing = await client.post(
+            "/api/debug/guard/admin/review-samples/"
+            "22222222-2222-2222-2222-222222222222/label",
+            json={"label": "true"},
+            cookies={"wls": admin_session},
+        )
+        bad_binary_mode = await client.get(
+            "/api/debug/guard/admin/judge-evaluations",
+            params={"analyzer_mode": "cognitive"},
+            cookies={"wls": admin_session},
+        )
+        bad_binary_decision = await client.get(
+            "/api/debug/guard/admin/judge-evaluations",
+            params={"judge_decision": "maybe"},
+            cookies={"wls": admin_session},
+        )
+        unauthorized = await client.get(
+            "/api/debug/guard/admin/review-samples",
+        )
+    async with _client(
+        FakeOperationsService(), tokens, {"admin"}, FakeOpsSnapshot()
+    ) as client:
+        unwired_queue = await client.get(
+            "/api/debug/guard/admin/review-samples",
+            cookies={"wls": admin_session},
+        )
+        unwired_detail = await client.get(
+            "/api/debug/guard/admin/review-samples/11111111-1111-1111-1111-111111111111",
+            cookies={"wls": admin_session},
+        )
+        unwired_label = await client.post(
+            "/api/debug/guard/admin/review-samples/"
+            "11111111-1111-1111-1111-111111111111/label",
+            json={"label": "true"},
+            cookies={"wls": admin_session},
+        )
+        unwired_quality = await client.get(
+            "/api/debug/guard/admin/quality-estimates",
+            cookies={"wls": admin_session},
+        )
+        unwired_judges_snapshot = await client.get(
+            "/api/debug/guard/admin/judges",
+            cookies={"wls": admin_session},
+        )
+
+    assert bad_status.status_code == 422
+    assert bad_guard.status_code == 422
+    assert bad_cursor.status_code == 422
+    assert missing.status_code == 404
+    assert label_missing.status_code == 404
+    assert bad_binary_mode.status_code == 422
+    assert bad_binary_decision.status_code == 422
+    assert unauthorized.status_code == 401
+    assert unwired_queue.status_code == 503
+    assert unwired_detail.status_code == 503
+    assert unwired_label.status_code == 503
+    assert unwired_quality.status_code == 503
+    assert unwired_judges_snapshot.status_code == 503

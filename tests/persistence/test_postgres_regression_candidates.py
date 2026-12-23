@@ -410,7 +410,16 @@ async def test_correction_latest_verdict_wins_with_full_audit(
         "conflicts": 0,
         "in_gold": 1,
         "rejected_or_unavailable": 0,
-        "by_source": {"investigation": 1, "representative": 0, "incident_review": 0},
+        "by_source": {
+            "investigation": 1,
+            "representative": 0,
+            "incident_review": 0,
+            "cognitive_judge": 0,
+        },
+        "by_population": {
+            "current": {"awaiting_approval": 0, "approved": 0},
+            "legacy": {"awaiting_approval": 0, "approved": 0},
+        },
     }
     assert len(listing["items"]) == 1
     item = listing["items"][0]
@@ -682,7 +691,16 @@ async def test_approved_candidate_survives_evaluation_deletion(
         "conflicts": 0,
         "in_gold": 0,
         "rejected_or_unavailable": 0,
-        "by_source": {"investigation": 0, "representative": 0, "incident_review": 0},
+        "by_source": {
+            "investigation": 0,
+            "representative": 0,
+            "incident_review": 0,
+            "cognitive_judge": 0,
+        },
+        "by_population": {
+            "current": {"awaiting_approval": 0, "approved": 0},
+            "legacy": {"awaiting_approval": 0, "approved": 0},
+        },
     }
     async with session_factory() as session:
         rows = (
@@ -1069,6 +1087,7 @@ async def test_representative_label_becomes_candidate(session_factory, clean_db)
         "investigation": 0,
         "representative": 1,
         "incident_review": 0,
+        "cognitive_judge": 0,
     }
     assert len(listing["items"]) == 1
     item = listing["items"][0]
@@ -1082,6 +1101,8 @@ async def test_representative_label_becomes_candidate(session_factory, clean_db)
         "child_role": None,
         "source": "representative",
         "provenance": {},
+        "situation_decision": None,
+        "stage_expectations": None,
     }
     assert item["verdict"] == "true"
     # Source filter narrows and validates.
@@ -1158,6 +1179,7 @@ async def test_cross_source_same_conversation_one_row_both_sources(
         "investigation": 1,
         "representative": 1,
         "incident_review": 0,
+        "cognitive_judge": 0,
     }
     # Both source filters find the shared row.
     representative = await _service(session_factory).list_candidates(
@@ -2565,4 +2587,33 @@ async def test_label_and_supersession_commit_atomically(session_factory, clean_d
     fresh = await candidates._dispositions()
     assert (
         fresh[(fingerprint, "security")].labeling_version.get("superseded") is not True
+    )
+
+
+async def test_non_object_serialized_input_degrades(session_factory, clean_db):
+    """A serialized input that parses as JSON but is not an object
+    degrades to unavailable — never a fabricated candidate (the
+    TypeError path of the binary investigation derivation)."""
+    child_id = await _insert_user(session_factory, "400")
+    reviewer_id = await _insert_user(session_factory, "401")
+    for payload in ("[1, 2]", '"a string"'):
+        evaluation_id = await _insert_evaluation(
+            session_factory,
+            child_id=child_id,
+            serialized_input=payload,
+            analyzer_output=_SECURITY_EVALUATION["analyzer_output"],
+            judge_result=_SECURITY_EVALUATION["judge_result"],
+        )
+        await _insert_review_event(
+            session_factory,
+            evaluation_id=evaluation_id,
+            reviewer_id=reviewer_id,
+            verdict="analyzer_correct",
+        )
+    listing = await _service(session_factory).list_candidates()
+    assert listing["items"]
+    assert all(
+        item["status_reason"]
+        == "unavailable: evaluation snapshot missing or unparseable"
+        for item in listing["items"]
     )

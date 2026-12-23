@@ -54,14 +54,21 @@ __all__ = [
     "assemble_investigation_fragments",
     "build_export_report",
     "build_investigation_export_report",
+    "cognitive_situation_snapshot",
     "dump_proposal",
     "fetch_completed_annotations",
+    "incident_review_stage_expectations",
     "investigation_expectation",
     "investigation_identity_conflicts",
     "merge_ground_truths",
+    "normalize_cognitive_stage_expectations",
+    "remap_stage_evidence",
+    "resolve_cognitive_ground_truth",
+    "resolve_cognitive_incident_ground_truth",
     "resolve_investigation_ground_truth",
     "resolve_representative_ground_truth",
     "validate_candidates_against_gold",
+    "validate_cognitive_stage_corrections",
     "validate_explicit_ground_truth",
     "validate_representative_auxiliary_labels",
 ]
@@ -590,10 +597,17 @@ class ResolvedGroundTruth:
     ``correct``, so the judge's position is the analyzer decision).
     """
 
-    decision: bool
+    decision: bool | None
     category: str | None = None
     child_role: str | None = None
     source: str = ""
+    # Cognitive (situation-level) ground truth: the three-valued policy
+    # decision plus OPTIONAL per-stage human-confirmed expectations —
+    # never reduced to the binary Security/Exposure labels. Binary and
+    # cognitive items never share a candidate identity (the identity
+    # includes the guard type), so the fields never mix.
+    situation_decision: str | None = None
+    stage_expectations: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -757,6 +771,260 @@ def resolve_investigation_ground_truth(
     return InvestigationRejection("both_incorrect requires explicit human ground truth")
 
 
+def resolve_cognitive_ground_truth(
+    *,
+    verdict: str,
+    ground_truth: dict[str, Any] | None,
+    analyzer_output: dict[str, Any],
+    judge_result: dict[str, Any],
+) -> ResolvedGroundTruth | InvestigationRejection:
+    """Resolve the effective situation-level ground truth of a cognitive
+    (Cognitive Judge panel) human review.
+
+    Mirrors the binary investigation semantics at situation level: an
+    explicit event ground truth is authoritative when present;
+    ``analyzer_correct`` endorses the analyzer's situation decision;
+    ``judge_correct`` endorses the judge's independent final judgment
+    (which is a three-valued position, never a binary correction);
+    ``both_incorrect`` requires the explicit decision; and
+    ``insufficient_information`` is never a Gold expectation. Stage
+    corrections ride the explicit ground truth only — a verdict
+    endorsement never fabricates stage expectations.
+    """
+    if verdict not in INVESTIGATION_VERDICTS:
+        return InvestigationRejection(f"unknown human verdict {verdict!r}")
+    if verdict == "insufficient_information":
+        return InvestigationRejection(
+            "insufficient_information — never a Gold expectation"
+        )
+    stage_expectations = normalize_cognitive_stage_expectations(
+        (ground_truth or {}).get("stage_corrections")
+    )
+    if isinstance(ground_truth, dict) and ground_truth.get("decision") in (
+        "alert",
+        "no_alert",
+        "review",
+    ):
+        return ResolvedGroundTruth(
+            decision=None,
+            source="explicit",
+            situation_decision=str(ground_truth["decision"]),
+            stage_expectations=stage_expectations,
+        )
+    if verdict == "both_incorrect":
+        return InvestigationRejection(
+            "both_incorrect requires explicit human ground truth"
+        )
+    if verdict == "analyzer_correct":
+        decision = analyzer_output.get("analyzer_situation_decision")
+        if decision not in ("alert", "no_alert", "review"):
+            return InvestigationRejection(
+                "analyzer output carries no situation decision"
+            )
+        return ResolvedGroundTruth(
+            decision=None, source="analyzer", situation_decision=str(decision)
+        )
+    if verdict == "judge_correct":
+        decision = judge_result.get("final_judgment")
+        if decision not in ("alert", "no_alert", "review"):
+            return InvestigationRejection("judge result carries no final judgment")
+        return ResolvedGroundTruth(
+            decision=None, source="judge_correction", situation_decision=str(decision)
+        )
+    return InvestigationRejection("both_incorrect requires explicit human ground truth")
+
+
+def validate_cognitive_stage_corrections(
+    stage_corrections: Any,
+) -> str | None:
+    """Validate the human-confirmed stage corrections of a cognitive review.
+
+    Each correction is ``{"stage": ..., "harm_id": ...?, "expected": {...}}``
+    with ``stage`` in :data:`COGNITIVE_FEEDBACK_STAGES`. The fixed
+    vocabularies (severity, likelihood, final decision, reality, mode,
+    identity role lists) are validated against the pinned runtime label
+    sets — a human correction outside the analyzer's own contract is a
+    payload error, never a silently accepted label. ``harm_id`` is
+    required exactly for the per-harm stages (severity, likelihood) and
+    stays situation-local. Returns a human-readable error or ``None``.
+    """
+    from echo_v2.services.guard_cognitive_taxonomy import (
+        COGNITIVE_COMMUNICATION_MODE_LABELS,
+        COGNITIVE_CONVERSATION_ROLE_LABELS,
+        COGNITIVE_EVENT_ROLE_LABELS,
+        COGNITIVE_FEEDBACK_STAGES,
+        COGNITIVE_LIKELIHOOD_LABELS,
+        COGNITIVE_REALITY_LABELS,
+        COGNITIVE_SEVERITY_LABELS,
+    )
+
+    if stage_corrections is None:
+        return None
+    if not isinstance(stage_corrections, list) or not stage_corrections:
+        return "stage_corrections must be a non-empty array when supplied"
+    for item in stage_corrections:
+        if not isinstance(item, dict):
+            return "each stage correction must be an object"
+        stage = item.get("stage")
+        if stage not in COGNITIVE_FEEDBACK_STAGES:
+            return f"unknown cognitive feedback stage: {stage!r}"
+        expected = item.get("expected")
+        if not isinstance(expected, dict) or not expected:
+            return "each stage correction requires a non-empty expected object"
+        harm_id = item.get("harm_id")
+        if stage in ("severity", "likelihood"):
+            if not isinstance(harm_id, str) or not harm_id.strip():
+                return f"{stage} corrections require the situation-local harm_id"
+        elif harm_id is not None:
+            return f"{stage} corrections carry no harm_id"
+        if stage == "severity":
+            if expected.get("harm_severity") not in COGNITIVE_SEVERITY_LABELS:
+                return "severity correction requires a contract harm_severity label"
+            if set(expected) - {"harm_severity"}:
+                return "severity correction carries only harm_severity"
+        elif stage == "likelihood":
+            if expected.get("harm_likelihood") not in COGNITIVE_LIKELIHOOD_LABELS:
+                return "likelihood correction requires a contract harm_likelihood label"
+            if set(expected) - {"harm_likelihood"}:
+                return "likelihood correction carries only harm_likelihood"
+        elif stage == "final":
+            if expected.get("decision") not in ("alert", "no_alert", "review"):
+                return "final correction requires an alert/no_alert/review decision"
+            if set(expected) - {"decision"}:
+                return "final correction carries only the decision"
+        else:
+            error = _validate_stage_label_list(
+                stage,
+                expected,
+                {
+                    "conversation_role": COGNITIVE_CONVERSATION_ROLE_LABELS,
+                    "event_role": COGNITIVE_EVENT_ROLE_LABELS,
+                    "reality_status": COGNITIVE_REALITY_LABELS,
+                    "communication_mode": COGNITIVE_COMMUNICATION_MODE_LABELS,
+                },
+            )
+            if error is not None:
+                return error
+    return None
+
+
+def _validate_stage_label_list(
+    stage: str,
+    expected: dict[str, Any],
+    vocabularies: dict[str, tuple[str, ...]],
+) -> str | None:
+    """Validate the list-valued stage corrections against their contracts."""
+    allowed_keys = set(vocabularies) | {
+        "child_role",
+        "evidence_message_ids",
+        "missing_harms",
+        "unsupported_harm_ids",
+    }
+    unknown = set(expected) - allowed_keys
+    if unknown:
+        return f"{stage} correction carries unknown keys: {sorted(unknown)}"
+    for key, values in vocabularies.items():
+        if key not in expected:
+            continue
+        raw = expected[key]
+        if not isinstance(raw, list) or not raw:
+            return f"{stage} correction {key} must be a non-empty array"
+        if any(str(value) not in values for value in raw):
+            return f"{stage} correction {key} carries a label outside the contract"
+    if "evidence_message_ids" in expected:
+        raw = expected["evidence_message_ids"]
+        if not isinstance(raw, list) or not raw:
+            return "evidence correction requires a non-empty evidence_message_ids array"
+        if any(not isinstance(value, str) for value in raw):
+            return "evidence correction ids must be strings"
+    if "child_role" in expected and not isinstance(expected["child_role"], str):
+        return "identity child_role correction must be a string"
+    if "missing_harms" in expected:
+        raw = expected["missing_harms"]
+        if not isinstance(raw, list) or not raw:
+            return "harm_identification missing_harms must be a non-empty array"
+        if any(
+            not isinstance(harm, dict) or not str(harm.get("description") or "").strip()
+            for harm in raw
+        ):
+            return "each missing harm requires a description"
+    if "unsupported_harm_ids" in expected:
+        raw = expected["unsupported_harm_ids"]
+        if not isinstance(raw, list) or not raw:
+            return "harm_identification unsupported_harm_ids must be a non-empty array"
+        if any(not isinstance(value, str) for value in raw):
+            return "unsupported_harm_ids entries must be strings"
+    return None
+
+
+def normalize_cognitive_stage_expectations(
+    stage_corrections: Any,
+) -> dict[str, Any] | None:
+    """Normalize review-event stage corrections into per-stage expectations.
+
+    ``{"stage": ..., "harm_id": ...?, "expected": {...}}`` items become a
+    ``{stage: [correction, ...]}`` mapping — the shape carried by the
+    derived ground truth, the candidate fragment and the learning
+    section. Unvalidated input is passed through verbatim (the payload
+    was validated at submission); ``None`` stays ``None``.
+    """
+    if not stage_corrections:
+        return None
+    expectations: dict[str, Any] = {}
+    for item in stage_corrections:
+        if not isinstance(item, dict):
+            continue
+        stage = str(item.get("stage"))
+        correction = {"expected": item.get("expected")}
+        if item.get("harm_id") is not None:
+            correction["harm_id"] = item.get("harm_id")
+        expectations.setdefault(stage, []).append(correction)
+    return expectations or None
+
+
+def incident_review_stage_expectations(
+    corrections: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Map operator incident-review corrections onto cognitive stages.
+
+    The incident review's independent structured corrections become the
+    human-confirmed stage expectations of a cognitive candidate:
+    ``child_role`` → identity, ``reality`` → reality,
+    ``communication_mode`` → mode, ``severity`` → severity,
+    ``likelihood`` → likelihood, ``evidence_message_ids`` → evidence and
+    ``expected_policy_decision`` → final. The harm category and the
+    free-text situation-understanding correction stay review detail —
+    they are not stage expectations (a category is a legacy
+    classification, and free text is not an expectation). Values are
+    preserved verbatim — never remapped into another vocabulary.
+    """
+    if not corrections:
+        return None
+    mapping: dict[str, tuple[str, Any]] = {}
+    if corrections.get("child_role") is not None:
+        mapping["identity"] = ("child_role", corrections["child_role"])
+    if corrections.get("reality") is not None:
+        mapping["reality"] = ("reality_status", [corrections["reality"]])
+    if corrections.get("communication_mode") is not None:
+        mapping["mode"] = ("communication_mode", [corrections["communication_mode"]])
+    if corrections.get("severity") is not None:
+        mapping["severity"] = ("harm_severity", corrections["severity"])
+    if corrections.get("likelihood") is not None:
+        mapping["likelihood"] = ("harm_likelihood", corrections["likelihood"])
+    if corrections.get("evidence_message_ids"):
+        mapping["evidence"] = (
+            "evidence_message_ids",
+            list(corrections["evidence_message_ids"]),
+        )
+    if corrections.get("expected_policy_decision") is not None:
+        mapping["final"] = ("decision", corrections["expected_policy_decision"])
+    if not mapping:
+        return None
+    return {
+        stage: [{"expected": {key: value}}] for stage, (key, value) in mapping.items()
+    }
+
+
 def validate_explicit_ground_truth(
     guard_type: str, ground_truth: dict[str, Any]
 ) -> str | None:
@@ -767,9 +1035,10 @@ def validate_explicit_ground_truth(
     """
     if guard_type == "cognitive":
         # Situation-level ground truth: the three-valued Cognitive
-        # Analyzer policy outcome. Cognitive reviews never enter the
-        # binary regression-candidate derivation (isolated population),
-        # so this validates the review-event payload only.
+        # Analyzer policy outcome plus OPTIONAL per-stage human-confirmed
+        # corrections. Cognitive reviews enter the regression-candidate
+        # lifecycle as cognitive candidates (never binary ones) and never
+        # the binary sampling frame / quality estimator.
         decision = ground_truth.get("decision")
         if decision not in ("alert", "no_alert", "review"):
             return (
@@ -781,7 +1050,11 @@ def validate_explicit_ground_truth(
             or ground_truth.get("child_role") is not None
         ):
             return "cognitive ground truth carries no category or child role"
-        return None
+        return validate_cognitive_stage_corrections(
+            ground_truth.get("stage_corrections")
+        )
+    if ground_truth.get("stage_corrections") is not None:
+        return f"{guard_type} ground truth carries no stage corrections"
     resolved = _explicit_ground_truth(guard_type, ground_truth)
     if isinstance(resolved, InvestigationRejection):
         return resolved.reason
@@ -890,13 +1163,28 @@ def merge_ground_truths(
             provenance["category"] = only.source or "unknown"
         if only.child_role is not None:
             provenance["child_role"] = only.source or "unknown"
+        if only.situation_decision is not None:
+            provenance["situation_decision"] = only.source or "unknown"
+        for stage in only.stage_expectations or {}:
+            provenance[f"stage:{stage}"] = only.source or "unknown"
         return only, provenance
-    decisions = {item.decision for item in resolved}
+    # Cognitive items carry the three-valued situation decision; binary
+    # items the boolean decision. One identity is always homogeneous
+    # (the identity includes the guard type), so the primary decision
+    # comparison uses whichever field the population carries.
+    cognitive = any(item.situation_decision is not None for item in resolved)
+    decisions = {
+        item.situation_decision if cognitive else item.decision for item in resolved
+    }
     if len(decisions) > 1:
         return InvestigationRejection(
             "conflicting decisions for one conversation identity — resolve manually"
         ), None
-    merged = ResolvedGroundTruth(decision=resolved[0].decision, source="merged")
+    merged = ResolvedGroundTruth(
+        decision=resolved[0].decision,
+        source="merged",
+        situation_decision=(resolved[0].situation_decision if cognitive else None),
+    )
     for label_field in ("category", "child_role"):
         contributors = {
             (getattr(item, label_field), item.source or "unknown")
@@ -916,7 +1204,64 @@ def merge_ground_truths(
             provenance[label_field] = next(
                 source for item_value, source in contributors if item_value == value
             )
+    if cognitive:
+        stage_error = _merge_stage_expectations(resolved)
+        if isinstance(stage_error, InvestigationRejection):
+            return stage_error, None
+        merged = replace(merged, stage_expectations=stage_error)
+        for stage in stage_error or {}:
+            contributors = {
+                (stage, item.source or "unknown")
+                for item in resolved
+                if stage in (item.stage_expectations or {})
+            }
+            provenance[f"stage:{stage}"] = next(
+                source for _stage, source in contributors
+            )
     return merged, provenance
+
+
+def _merge_stage_expectations(
+    resolved: Sequence[ResolvedGroundTruth],
+) -> dict[str, Any] | None | InvestigationRejection:
+    """Merge cognitive stage expectations across one identity's labels.
+
+    Per-stage reconciliation with the shared missing-never-conflicts
+    semantics: corrections for the same (stage, harm id) must agree
+    (canonical JSON equality — differing explicit values are a
+    conflict); corrections for different harm ids of the same stage
+    union. ``None`` when no source contributed any stage expectation.
+    """
+    merged: dict[str, Any] = {}
+    for item in resolved:
+        for stage, corrections in (item.stage_expectations or {}).items():
+            existing = merged.setdefault(stage, [])
+            for correction in corrections:
+                key = json.dumps(
+                    [correction.get("harm_id"), correction.get("expected")],
+                    sort_keys=True,
+                    ensure_ascii=False,
+                )
+                if any(
+                    key
+                    == json.dumps(
+                        [other.get("harm_id"), other.get("expected")],
+                        sort_keys=True,
+                        ensure_ascii=False,
+                    )
+                    for other in existing
+                ):
+                    continue
+                if any(
+                    correction.get("harm_id") == other.get("harm_id")
+                    for other in existing
+                ):
+                    return InvestigationRejection(
+                        f"conflicting {stage} corrections for one conversation "
+                        "identity — resolve manually"
+                    )
+                existing.append(correction)
+    return merged or None
 
 
 def investigation_identity_conflicts(
@@ -950,9 +1295,182 @@ def investigation_identity_conflicts(
     return conflicts
 
 
+def cognitive_situation_snapshot(
+    serialized: dict[str, Any], chat_type: str
+) -> dict[str, Any]:
+    """Normalize one situation's staged input into the shared candidate
+    snapshot shape.
+
+    The Cognitive Judge's ``serialized_input`` is the situation's
+    isolated conversation (``conversation.previous_messages`` /
+    ``conversation.latest_messages`` — the same staged sections the
+    analyzer received), the situation description and the mapped latest
+    ids. This lifts the two sections into one chronological ``messages``
+    array (the shared fingerprint/fragment shape), marks the monitored
+    child by the deterministic backend-derived sender marker (the
+    ``(monitored child)`` suffix — identity is never inferred from
+    display names), and sanitizes through the ONE shared sanitizer so
+    situation snapshots can never drift from the production
+    pseudonymization contract. The situation description and mapping
+    ride along as review context, never as scored labels.
+    """
+    from echo_v2.services.guard_parent_feedback_review_payload import (
+        sanitize_conversation_snapshot,
+    )
+
+    conversation = serialized.get("conversation")
+    if not isinstance(conversation, dict):
+        raise TypeError("situation input carries no conversation")
+    messages: list[dict[str, Any]] = []
+    for section in ("previous_messages", "latest_messages"):
+        for message in conversation.get(section) or []:
+            if not isinstance(message, dict):
+                continue
+            entry = dict(message)
+            sender = entry.get("sender")
+            if isinstance(sender, str) and sender.endswith("(monitored child)"):
+                entry["sender"] = "child"
+                entry["is_monitored_child"] = True
+            messages.append(entry)
+    snapshot = {
+        "context": {"chat_type": chat_type},
+        "messages": messages,
+        "situation": serialized.get("situation"),
+        "mapped_latest_ids": serialized.get("mapped_latest_ids") or [],
+    }
+    return sanitize_conversation_snapshot(snapshot)
+
+
+def resolve_cognitive_incident_ground_truth(
+    corrections: dict[str, Any] | None,
+) -> ResolvedGroundTruth | InvestigationRejection:
+    """Resolve the situation-level ground truth of an operator incident
+    review of a Cognitive assessment.
+
+    Incident reviews are BATCH-level feedback: the verdict and the
+    binary ground truth confirm the incident's alert decision for the
+    batch, and no situation-level ground truth is invented from them.
+    The ONLY situation-level decision carried into a cognitive candidate
+    is the operator's explicit ``expected_policy_decision`` correction —
+    the human's own stated expectation, recorded verbatim. Stage
+    corrections ride alongside it. Without the explicit correction the
+    review yields no situation-level candidate (the reason states the
+    batch-level nature).
+    """
+    corrections = corrections or {}
+    decision = corrections.get("expected_policy_decision")
+    if decision not in ("alert", "no_alert", "review"):
+        return InvestigationRejection(
+            "batch-level incident feedback — no situation-level ground truth "
+            "without an explicit expected policy decision"
+        )
+    return ResolvedGroundTruth(
+        decision=None,
+        source="incident_review",
+        situation_decision=str(decision),
+        stage_expectations=incident_review_stage_expectations(corrections),
+    )
+
+
+def _remap_stage_evidence(
+    stage_expectations: dict[str, Any] | None,
+    id_map: dict[str, str],
+) -> dict[str, Any] | None:
+    """Remap stage-expectation evidence references to the case's ids.
+
+    The exported canonical case remaps every message id to an opaque
+    per-case id; the human-confirmed stage expectations' evidence
+    references (the situation's short ids, or the incident review's
+    message ids) are translated through the same map so the case stays
+    self-contained. Corrections referencing ids outside the snapshot
+    (evidence a human selected that is not part of the exported
+    conversation) are dropped from the reference list — never silently
+    kept as dangling ids, never fabricated.
+    """
+
+    def _remap(key: str, value: Any) -> Any:
+        # Only evidence-id lists are remapped — label lists (roles,
+        # reality statuses) pass through verbatim.
+        if key == "evidence_message_ids" and isinstance(value, list):
+            return [id_map[str(item)] for item in value if str(item) in id_map]
+        if isinstance(value, dict):
+            return {k: _remap(k, item) for k, item in value.items()}
+        if isinstance(value, list):
+            return [_remap(key, item) for item in value]
+        return value
+
+    if not stage_expectations:
+        return stage_expectations
+    return {
+        stage: [
+            {
+                **correction,
+                "expected": _remap("expected", correction.get("expected")),
+            }
+            for correction in corrections
+        ]
+        for stage, corrections in stage_expectations.items()
+    }
+
+
+def remap_stage_evidence(
+    stage_expectations: dict[str, Any] | None,
+    id_map: dict[str, str],
+) -> dict[str, Any] | None:
+    """Remap stage-expectation evidence references to the case's ids.
+
+    The exported canonical case remaps every message id to an opaque
+    per-case id; the human-confirmed stage expectations' evidence
+    references (the situation's short ids, or the incident review's
+    message ids) are translated through the same map so the case stays
+    self-contained. Corrections referencing ids outside the snapshot
+    (evidence a human selected that is not part of the exported
+    conversation) are dropped from the reference list — never silently
+    kept as dangling ids, never fabricated. Label lists (roles, reality
+    statuses) pass through verbatim — only evidence-id lists remap.
+    """
+
+    def _remap(key: str, value: Any) -> Any:
+        if key == "evidence_message_ids" and isinstance(value, list):
+            return [id_map[str(item)] for item in value if str(item) in id_map]
+        if isinstance(value, dict):
+            return {k: _remap(k, item) for k, item in value.items()}
+        if isinstance(value, list):
+            return [_remap(key, item) for item in value]
+        return value
+
+    if not stage_expectations:
+        return stage_expectations
+    return {
+        stage: [
+            {
+                **correction,
+                "expected": _remap("expected", correction.get("expected")),
+            }
+            for correction in corrections
+        ]
+        for stage, corrections in stage_expectations.items()
+    }
+
+
 def investigation_expectation(
     guard_type: str, resolved: ResolvedGroundTruth
 ) -> dict[str, Any]:
+    if guard_type == "cognitive":
+        # The situation-level expectation: the three-valued accepted
+        # decision plus the OPTIONAL per-stage human-confirmed
+        # expectations (review detail, never scored by the binary
+        # harness). Never reduced to a binary label — a cognitive ground
+        # truth without a situation decision is a derivation bug, never
+        # a silently fabricated "review".
+        if resolved.situation_decision is None:
+            raise ValueError("cognitive ground truth carries no situation decision")
+        return {
+            "accepted_situation_decision": [resolved.situation_decision],
+            "stage_expectations": resolved.stage_expectations,
+            "required_evidence_message_ids": [],
+            "rationale": None,
+        }
     if guard_type == "security":
         return {
             "accepted_parent_should_know": [resolved.decision],
@@ -1217,6 +1735,7 @@ def assemble_investigation_fragments(
                 "security",
                 "exposure",
                 "newsletter",
+                "cognitive",
             ):
                 conflicts.append(
                     (
@@ -1273,12 +1792,14 @@ def assemble_investigation_fragments(
         ]
         # Annotation provenance follows the base fragment's source family:
         # investigation_feedback → investigation_review,
-        # representative_sampling → representative_review.
-        annotation_key = (
-            "representative_review"
-            if base.get("family") == "representative_sampling"
-            else "investigation_review"
-        )
+        # representative_sampling → representative_review,
+        # cognitive_feedback → cognitive_review (situation-level labels).
+        if base.get("family") == "representative_sampling":
+            annotation_key = "representative_review"
+        elif base.get("family") == "cognitive_feedback":
+            annotation_key = "cognitive_review"
+        else:
+            annotation_key = "investigation_review"
         cases.append(
             CandidateCase(
                 case_id=str(base.get("case_id")),

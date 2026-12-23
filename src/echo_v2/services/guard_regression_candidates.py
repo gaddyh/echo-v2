@@ -72,8 +72,12 @@ from echo_v2.evals.feedback_candidates import (
     InvestigationReview,
     ResolvedGroundTruth,
     assemble_investigation_fragments,
+    cognitive_situation_snapshot,
     investigation_expectation,
     merge_ground_truths,
+    remap_stage_evidence,
+    resolve_cognitive_ground_truth,
+    resolve_cognitive_incident_ground_truth,
     resolve_investigation_ground_truth,
     resolve_representative_ground_truth,
 )
@@ -97,7 +101,16 @@ _STATUSES = (
     "no_candidate",
     "unavailable",
 )
-_GUARD_TYPES = ("security", "exposure", "newsletter")
+_GUARD_TYPES = ("security", "exposure", "newsletter", "cognitive")
+# Analyzer populations for the candidate listing: ``current`` covers the
+# analyzers that still run (the Cognitive Analyzer and the Newsletter
+# analyzer — the learning section's scope), ``legacy`` the historical
+# binary Security/Exposure populations. Newsletter spans both eras (it
+# runs in every mode), so its candidates count as current.
+_POPULATIONS: dict[str, tuple[str, ...]] = {
+    "current": ("cognitive", "newsletter"),
+    "legacy": ("security", "exposure"),
+}
 _DEFAULT_GOLD_PATH = (
     Path(__file__).resolve().parents[3]
     / "tests"
@@ -114,10 +127,14 @@ class _Derived:
 
     ``source`` records the feedback surface that produced the label:
     ``investigation`` (a ``human_review`` event from the shared
-    investigation panel) or ``representative`` (a blind label from the
-    stratified representative sample). ``review_event_id`` is the id of
-    the labeling reference — the review event for investigation items,
-    the sample row for representative items (``sample_id``).
+    investigation panel), ``representative`` (a blind label from the
+    stratified representative sample), ``incident_review`` (an operator
+    incident review) or ``cognitive_judge`` (a situation-level human
+    review from the Cognitive Judge investigation panel — a cognitive
+    candidate preserving the three-valued decision and stage
+    expectations, never a binary reduction). ``review_event_id`` is the
+    id of the labeling reference — the review event for investigation
+    items, the sample row for representative items (``sample_id``).
     """
 
     evaluation_id: str
@@ -145,6 +162,12 @@ class _Derived:
     # ({"category": "investigation", ...}) — which feedback source
     # contributed each explicitly assigned label.
     label_provenance: dict[str, str] | None = None
+    # Cognitive situation candidates: the reviewed situation key, the
+    # three-valued analyzer decision and the judge's independent final
+    # judgment (never a binary reduction).
+    situation_key: str | None = None
+    analyzer_situation_decision: str | None = None
+    judge_situation_decision: str | None = None
 
 
 @dataclass(frozen=True)
@@ -285,11 +308,22 @@ class GuardRegressionCandidatesService:
         guard_type: str | None = None,
         status: str | None = None,
         source: str | None = None,
+        population: str | None = None,
         limit: int = 50,
         before_reviewed_at: datetime | None = None,
         before_evaluation_id: str | None = None,
     ) -> dict[str, Any]:
-        """Derived candidates (newest first) with global summary counts."""
+        """Derived candidates (newest first) with global summary counts.
+
+        ``population`` scopes the listing to an analyzer population:
+        ``current`` (the analyzers that still run — Cognitive and
+        Newsletter) or ``legacy`` (the historical binary
+        Security/Exposure populations). Incompatible with
+        ``guard_type``. The summary additionally carries per-population
+        pending/approved counts so the learning chips stay scoped to
+        the current analyzer population while legacy candidates remain
+        separately accessible through the same listing.
+        """
         if guard_type is not None and guard_type not in _GUARD_TYPES:
             raise ValueError(f"invalid guard type: {guard_type}")
         if status is not None and status not in _STATUSES:
@@ -298,8 +332,16 @@ class GuardRegressionCandidatesService:
             "investigation",
             "representative",
             "incident_review",
+            "cognitive_judge",
         ):
             raise ValueError(f"invalid candidate source: {source}")
+        if population is not None:
+            if population not in ("current", "legacy"):
+                raise ValueError(f"invalid candidate population: {population}")
+            if guard_type is not None:
+                raise ValueError(
+                    "population and guard_type filters are mutually exclusive"
+                )
         if (before_reviewed_at is None) != (before_evaluation_id is None):
             raise ValueError(
                 "cursor requires both before_reviewed_at and before_evaluation_id"
@@ -314,12 +356,17 @@ class GuardRegressionCandidatesService:
         ]
         views = self._collapse_by_identity(views)
         summary = self._summary(views)
+        if population is not None:
+            views = [
+                view for view in views if view["guard_type"] in _POPULATIONS[population]
+            ]
         if guard_type is not None:
             views = [view for view in views if view["guard_type"] == guard_type]
         if status is not None:
             views = [view for view in views if view["status"] == status]
         if source is not None:
             views = [view for view in views if source in view["sources"]]
+        total_matching = len(views)
         views.sort(
             key=lambda view: (view["reviewed_at"], view["evaluation_id"]), reverse=True
         )
@@ -344,6 +391,8 @@ class GuardRegressionCandidatesService:
             }
         return {
             "summary": summary,
+            "population": population,
+            "total_matching": total_matching,
             "gold_source": gold_source,
             "items": items,
             "next_cursor": cursor,
@@ -423,10 +472,13 @@ class GuardRegressionCandidatesService:
             "decision": target.ground_truth.decision,
             "category": target.ground_truth.category,
             "child_role": target.ground_truth.child_role,
+            "situation_decision": target.ground_truth.situation_decision,
+            "stage_expectations": target.ground_truth.stage_expectations,
             "review_event_id": target.review_event_id,
             "reviewed_at": target.reviewed_at.isoformat(),
             "source": target.source,
             "sample_id": target.sample_id,
+            "situation_key": target.situation_key,
             "provenance": target.label_provenance,
         }
         # SQLAlchemy's JSONB bind serializes None to JSON null (not SQL
@@ -480,14 +532,18 @@ class GuardRegressionCandidatesService:
     ) -> list[_Derived]:
         """Derive the latest-review candidate state per evaluation.
 
-        Three feedback sources share one lifecycle: investigation human
+        Four feedback sources share one lifecycle: investigation human
         validations (``human_review`` events), representative review
-        labels (``guard_review_samples``) and operator incident reviews
+        labels (``guard_review_samples``), operator incident reviews
         (``guard_incident_reviews`` — targeted investigations carrying
         their own persisted conversation snapshot, so no judge
-        evaluation is required). All are derived with the same
-        identity, conflict and approval semantics — the source is
-        attribution, never a separate path.
+        evaluation is required) and situation-level Cognitive Judge
+        human reviews (``human_review`` events on ``guard_type
+        = 'cognitive'`` evaluations — cognitive candidates preserving
+        the three-valued situation decision and the human-confirmed
+        stage expectations, never reduced to binary labels). All are
+        derived with the same identity, conflict and approval
+        semantics — the source is attribution, never a separate path.
         Pass ``session`` to read through a caller-owned (uncommitted)
         transaction.
         """
@@ -514,7 +570,7 @@ class GuardRegressionCandidatesService:
         """
         params: dict[str, Any] = {}
         if evaluation_id is not None:
-            query += " WHERE l.evaluation_id = CAST(:evaluation_id AS uuid)"
+            query += " AND l.evaluation_id = CAST(:evaluation_id AS uuid)"
             params["evaluation_id"] = evaluation_id
 
         async def _run(active: AsyncSession) -> list[_Derived]:
@@ -565,7 +621,10 @@ class GuardRegressionCandidatesService:
             # Operator incident reviews: the latest event per
             # (incident, assessment) pair — targeted investigations whose
             # sanitized conversation snapshot travels with the review, so
-            # no judge evaluation is required.
+            # no judge evaluation is required. A review of a COGNITIVE
+            # assessment (the incident stream stays 'security', but the
+            # reviewed assessment carries cognitive diagnostics) derives
+            # a cognitive candidate — never a binary security reduction.
             incident_query = """
             WITH latest AS (
                 SELECT r.*,
@@ -582,9 +641,13 @@ class GuardRegressionCandidatesService:
                    l.reviewer_user_id::text AS reviewer_user_id,
                    l.created_at AS reviewed_at,
                    l.conversation_snapshot,
-                   i.child_user_id::text AS child_user_id
+                   i.child_user_id::text AS child_user_id,
+                   (a.diagnostics->>'cognitive_status') IS NOT NULL
+                       AS assessment_cognitive
               FROM latest l
               JOIN alerted_incidents i ON i.id = l.incident_id
+              LEFT JOIN guard_simple_assessments a
+                ON l.guard_type = 'security' AND a.id::text = l.assessment_id
              WHERE l.rn = 1
             """
             incident_params: dict[str, Any] = {}
@@ -597,6 +660,47 @@ class GuardRegressionCandidatesService:
                 .all()
             )
             collected.extend(self._derive_incident_one(row) for row in incident_rows)
+            # Situation-level Cognitive Judge human reviews: the latest
+            # human_review event per cognitive evaluation (the situation
+            # population — latest evaluation per situation — is enforced by
+            # the situation_key scoping below; multiple judge prompt
+            # versions of one situation are separate evaluations and the
+            # latest review event per evaluation wins, the same
+            # latest-label semantics as the binary path).
+            cognitive_query = """
+            WITH latest AS (
+                SELECT DISTINCT ON (evaluation_id)
+                    id AS review_event_id,
+                    evaluation_id, human_verdict, ground_truth,
+                    reviewer_user_id, created_at AS reviewed_at
+                FROM guard_judge_review_events
+                WHERE event_type = 'human_review'
+                ORDER BY evaluation_id, created_at DESC
+            )
+            SELECT l.review_event_id::text AS review_event_id,
+                   l.evaluation_id::text AS evaluation_id,
+                   l.human_verdict, l.ground_truth,
+                   l.reviewer_user_id::text AS reviewer_user_id, l.reviewed_at,
+                   j.assessment_id::text AS assessment_id,
+                   j.situation_key,
+                   j.child_user_id::text AS child_user_id,
+                   j.analyzer_output, j.judge_result, j.serialized_input,
+                   (a.chat_id LIKE '%@g.us') AS is_group
+            FROM latest l
+            JOIN guard_judge_evaluations j ON j.id = l.evaluation_id
+            LEFT JOIN guard_simple_assessments a ON a.id = j.assessment_id
+            WHERE j.guard_type = 'cognitive'
+            """
+            cognitive_params: dict[str, Any] = {}
+            if evaluation_id is not None:
+                cognitive_query += " AND l.evaluation_id = CAST(:evaluation_id AS uuid)"
+                cognitive_params["evaluation_id"] = evaluation_id
+            cognitive_rows = (
+                (await active.execute(text(cognitive_query), cognitive_params))
+                .mappings()
+                .all()
+            )
+            collected.extend(self._derive_cognitive_one(row) for row in cognitive_rows)
             return self._with_effective_labels(collected)
 
         if session is not None:
@@ -724,22 +828,31 @@ class GuardRegressionCandidatesService:
         """Derive one candidate from an operator incident review.
 
         Incident reviews are targeted investigations from the Guard
-        Overview incident drill-down — never representative samples and
+        Overview incident drill-down (including investigations opened
+        through parent feedback) — never representative samples and
         never judge-dependent: the sanitized conversation snapshot is
         persisted with the review, and the effective ground truth was
         resolved at submission (verdict + structured corrections). An
         incident alert implies a positive analyzer decision for its
         stream; there is no judge decision. Correct AND incorrect
         alerts are both eligible candidates.
+
+        A review of a COGNITIVE assessment derives a ``cognitive``
+        candidate — the situation decision is the human-corrected
+        three-valued policy expectation (never reduced to a binary
+        security label) and the structured corrections become the
+        candidate's stage expectations.
         """
         guard_type = str(row["guard_type"])
         verdict = str(row["verdict"])
+        cognitive = bool(row["assessment_cognitive"])
         ground_truth_payload = dict(row["ground_truth"] or {})
+        corrections = dict(row["corrections"] or {})
         common: dict[str, Any] = {
             "evaluation_id": str(row["review_event_id"]),
             "assessment_id": str(row["assessment_id"]),
             "child_user_id": str(row["child_user_id"]),
-            "guard_type": guard_type,
+            "guard_type": "cognitive" if cognitive else guard_type,
             "verdict": verdict,
             "reviewer_user_id": str(row["reviewer_user_id"]),
             "reviewed_at": row["reviewed_at"],
@@ -772,29 +885,126 @@ class GuardRegressionCandidatesService:
         chat_type = snapshot_chat_type(snapshot)
         messages = [m for m in (snapshot.get("messages") or []) if isinstance(m, dict)]
         fingerprint = snapshot_content_fingerprint(snapshot)
-        resolved = ResolvedGroundTruth(
-            decision=bool(ground_truth_payload.get("decision")),
-            category=ground_truth_payload.get("category"),
-            child_role=ground_truth_payload.get("child_role"),
-            source="incident_review",
-        )
-        ground_truth: ResolvedGroundTruth | None = resolved
-        reason: str | None = None
-        if "decision" not in ground_truth_payload:
-            ground_truth = None
-            reason = "review ground truth carries no decision"
-        elif not messages:
-            ground_truth = None
-            reason = "empty conversation snapshot"
-        elif guard_type == "exposure" and chat_type != "group":
-            ground_truth = None
-            reason = f"exposure candidate in non-group chat ({chat_type})"
-        elif guard_type == "newsletter" and chat_type != "channel":
-            ground_truth = None
-            reason = f"newsletter candidate in non-channel chat ({chat_type})"
+        if cognitive:
+            # Incident reviews are BATCH-level feedback: the verdict and
+            # the binary ground truth confirm the incident's alert for
+            # the batch, and NO situation-level ground truth is invented
+            # from them. The only situation-level decision is the
+            # operator's explicit ``expected_policy_decision`` correction
+            # (the human's own stated expectation, recorded verbatim);
+            # without it the review carries no situation-level candidate.
+            resolved = resolve_cognitive_incident_ground_truth(corrections)
+            if isinstance(resolved, InvestigationRejection):
+                ground_truth = None
+                reason = resolved.reason
+            else:
+                ground_truth = resolved
+                reason = None
+            if ground_truth is not None and not messages:
+                ground_truth = None
+                reason = "empty conversation snapshot"
+        else:
+            resolved = ResolvedGroundTruth(
+                decision=bool(ground_truth_payload.get("decision")),
+                category=ground_truth_payload.get("category"),
+                child_role=ground_truth_payload.get("child_role"),
+                source="incident_review",
+            )
+            ground_truth = resolved
+            reason = None
+            if "decision" not in ground_truth_payload:
+                ground_truth = None
+                reason = "review ground truth carries no decision"
+            elif not messages:
+                ground_truth = None
+                reason = "empty conversation snapshot"
+        if ground_truth is not None and reason is None:
+            if guard_type == "exposure" and chat_type != "group":
+                ground_truth = None
+                reason = f"exposure candidate in non-group chat ({chat_type})"
+            elif guard_type == "newsletter" and chat_type != "channel":
+                ground_truth = None
+                reason = f"newsletter candidate in non-channel chat ({chat_type})"
         return _Derived(
             **common,
             fingerprint=fingerprint,
+            chat_type=chat_type,
+            ground_truth=ground_truth,
+            reason=reason,
+            snapshot=snapshot,
+        )
+
+    def _derive_cognitive_one(self, row: Any) -> _Derived:
+        """Derive one candidate from a situation-level Cognitive Judge
+        human review.
+
+        The reviewed unit is one situation (``situation_key`` scoped to
+        its assessment): the ground truth is the three-valued situation
+        decision resolved from the verdict (explicit ground truth,
+        analyzer endorsement or judge endorsement) plus the
+        human-confirmed stage corrections riding the explicit ground
+        truth. The candidate snapshot is the situation's isolated
+        conversation, normalized to the shared ``messages`` shape and
+        sanitized through the one shared sanitizer — never reduced to
+        binary Security/Exposure labels.
+        """
+        verdict = str(row["human_verdict"])
+        analyzer_output = dict(row["analyzer_output"] or {})
+        judge_result = dict(row["judge_result"] or {})
+        ground_truth_payload = dict(row["ground_truth"] or {})
+        common: dict[str, Any] = {
+            "evaluation_id": str(row["evaluation_id"]),
+            "assessment_id": str(row["assessment_id"]),
+            "child_user_id": str(row["child_user_id"]),
+            "guard_type": "cognitive",
+            "verdict": verdict,
+            "reviewer_user_id": str(row["reviewer_user_id"]),
+            "reviewed_at": row["reviewed_at"],
+            "review_event_id": str(row["review_event_id"]),
+            "analyzer_decision": None,
+            "judge_decision": None,
+            "failure_categories": ["cognitive_judge"],
+            "source": "cognitive_judge",
+            "sample_id": None,
+            "situation_key": str(row["situation_key"] or "") or None,
+            "analyzer_situation_decision": analyzer_output.get(
+                "analyzer_situation_decision"
+            ),
+            "judge_situation_decision": judge_result.get("final_judgment"),
+        }
+        try:
+            serialized = json.loads(str(row["serialized_input"]))
+            if not isinstance(serialized, dict):
+                raise TypeError("situation input is not an object")
+        except (TypeError, ValueError):
+            return _Derived(
+                **common,
+                fingerprint="",
+                chat_type=None,
+                ground_truth=None,
+                reason="unavailable: situation snapshot missing or unparseable",
+                snapshot={},
+            )
+        chat_type = "group" if row["is_group"] else "private"
+        snapshot = cognitive_situation_snapshot(serialized, chat_type)
+        messages = [m for m in (snapshot.get("messages") or []) if isinstance(m, dict)]
+        resolved = resolve_cognitive_ground_truth(
+            verdict=verdict,
+            ground_truth=ground_truth_payload or None,
+            analyzer_output=analyzer_output,
+            judge_result=judge_result,
+        )
+        ground_truth: ResolvedGroundTruth | None = None
+        reason: str | None = None
+        if isinstance(resolved, InvestigationRejection):
+            reason = resolved.reason
+        elif not messages:
+            reason = "empty situation conversation snapshot"
+        else:
+            ground_truth = resolved
+        return _Derived(
+            **common,
+            fingerprint=snapshot_content_fingerprint(snapshot),
             chat_type=chat_type,
             ground_truth=ground_truth,
             reason=reason,
@@ -923,6 +1133,8 @@ class GuardRegressionCandidatesService:
             "source": item.source,
             "sources": [item.source],
             "sample_id": item.sample_id,
+            "incident_id": item.incident_id,
+            "situation_key": item.situation_key,
             "analyzer_decision": _decision_text(item.analyzer_decision),
             "judge_decision": _decision_text(item.judge_decision),
             "failure_categories": item.failure_categories,
@@ -932,6 +1144,12 @@ class GuardRegressionCandidatesService:
             "status": "no_candidate",
             "disposition": None,
         }
+        if item.guard_type == "cognitive":
+            # Situation-level decisions — the three-valued analyzer
+            # decision and the judge's final judgment, never the binary
+            # reduction.
+            view["analyzer_decision"] = item.analyzer_situation_decision
+            view["judge_decision"] = item.judge_situation_decision
         if item.ground_truth is not None:
             view["human_ground_truth"] = {
                 "decision": item.ground_truth.decision,
@@ -939,6 +1157,8 @@ class GuardRegressionCandidatesService:
                 "child_role": item.ground_truth.child_role,
                 "source": item.ground_truth.source,
                 "provenance": item.label_provenance or {},
+                "situation_decision": item.ground_truth.situation_decision,
+                "stage_expectations": item.ground_truth.stage_expectations,
             }
         disposition = (
             dispositions.get((item.fingerprint, item.guard_type))
@@ -1010,6 +1230,21 @@ class GuardRegressionCandidatesService:
         disposition: _Disposition, ground_truth: ResolvedGroundTruth
     ) -> bool:
         approved = disposition.labeling_version
+        if ground_truth.situation_decision is not None:
+            # Cognitive: the three-valued situation decision plus the
+            # stage expectations (canonical JSON — any changed stage
+            # correction supersedes the approval).
+            return approved.get(
+                "situation_decision"
+            ) == ground_truth.situation_decision and json.dumps(
+                approved.get("stage_expectations"),
+                sort_keys=True,
+                ensure_ascii=False,
+            ) == json.dumps(
+                ground_truth.stage_expectations,
+                sort_keys=True,
+                ensure_ascii=False,
+            )
         return (
             approved.get("decision") == ground_truth.decision
             and approved.get("category") == ground_truth.category
@@ -1051,6 +1286,14 @@ class GuardRegressionCandidatesService:
                     expectation = guard_expectation
             if expectation is None:
                 return "partial"
+            if item.guard_type == "cognitive":
+                # The three-valued situation decision — never the binary
+                # labels.
+                if item.ground_truth.situation_decision not in (
+                    expectation.accepted_situation_decision
+                ):
+                    return "conflict"
+                return "in_gold"
             accepted = (
                 expectation.accepted_significant_exposure
                 if item.guard_type == "exposure"
@@ -1159,11 +1402,26 @@ class GuardRegressionCandidatesService:
     @staticmethod
     def _summary(views: list[dict[str, Any]]) -> dict[str, Any]:
         counts = {status: 0 for status in _STATUSES}
-        by_source = {"investigation": 0, "representative": 0, "incident_review": 0}
+        by_source = {
+            "investigation": 0,
+            "representative": 0,
+            "incident_review": 0,
+            "cognitive_judge": 0,
+        }
+        by_population = {
+            "current": {"awaiting_approval": 0, "approved": 0},
+            "legacy": {"awaiting_approval": 0, "approved": 0},
+        }
         for view in views:
             counts[view["status"]] = counts.get(view["status"], 0) + 1
             for source in view["sources"]:
                 by_source[source] = by_source.get(source, 0) + 1
+            for population, guard_types in _POPULATIONS.items():
+                if view["guard_type"] in guard_types and view["status"] in (
+                    "awaiting_approval",
+                    "approved",
+                ):
+                    by_population[population][view["status"]] += 1
         return {
             "awaiting_approval": counts["awaiting_approval"],
             "approved": counts["approved"],
@@ -1173,6 +1431,7 @@ class GuardRegressionCandidatesService:
                 counts["rejected"] + counts["no_candidate"] + counts["unavailable"]
             ),
             "by_source": by_source,
+            "by_population": by_population,
         }
 
     # ------------------------------------------------------------------
@@ -1215,10 +1474,25 @@ class GuardRegressionCandidatesService:
             case_id = f"incident_review_{item.fingerprint[:12]}"
             family = "incident_feedback"
             title = "Incident review (production, pseudonymized)"
+        elif item.source == "cognitive_judge":
+            case_id = f"cognitive_judge_{item.fingerprint[:12]}"
+            family = "cognitive_feedback"
+            title = "Cognitive Judge review (production, pseudonymized)"
         else:
             case_id = f"investigation_{item.fingerprint[:12]}"
             family = "investigation_feedback"
             title = "Investigation review (production, pseudonymized)"
+        expectation = investigation_expectation(item.guard_type, item.ground_truth)
+        if item.guard_type == "cognitive":
+            # Remap the stage expectations' evidence references through
+            # the same per-case id map as the messages (situation-local
+            # short ids and review message ids → the opaque case ids), so
+            # the exported case stays self-contained; unknown ids (a
+            # correction referencing a message outside the snapshot) are
+            # dropped rather than fabricating a reference.
+            expectation["stage_expectations"] = remap_stage_evidence(
+                item.ground_truth.stage_expectations, id_map
+            )
         return {
             "fingerprint": item.fingerprint,
             "case_id": case_id,
@@ -1231,9 +1505,11 @@ class GuardRegressionCandidatesService:
             "child_name": "Shay",
             "messages": candidate_messages,
             "guard_type": item.guard_type,
-            "expectation": investigation_expectation(
-                item.guard_type, item.ground_truth
-            ),
+            "expectation": expectation,
+            # The approval-time evidence id map — the export's
+            # re-verification remaps the LIVE stage expectations through
+            # it before comparing (the fragment's ids are the case ids).
+            "evidence_id_map": id_map,
             "review": {
                 "evaluation_id": item.evaluation_id,
                 "verdict": item.verdict,
@@ -1244,6 +1520,7 @@ class GuardRegressionCandidatesService:
                 "sample_id": item.sample_id,
                 "incident_id": item.incident_id,
                 "assessment_id": item.assessment_id,
+                "situation_key": item.situation_key,
                 "provenance": item.label_provenance,
             },
         }
