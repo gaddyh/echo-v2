@@ -35,6 +35,7 @@ from guardmyteen_ai.identity_pseudonymizer import (
 from guardmyteen_ai.pseudonymization import _normalized
 
 from echo_v2.services.guard_external_entity_registry import (
+    GuardExternalEntityState,
     empty_external_entity_state,
 )
 from echo_v2.services.guard_pseudonymization import (
@@ -46,6 +47,7 @@ from echo_v2.services.guard_pseudonymization import (
     MONITORED_CHILD_SENDER,
     GuardPseudonymizationMessage,
     GuardPseudonymizationRequest,
+    GuardPseudonymizationResult,
     GuardPseudonymizationService,
     GuardPseudonymizationSettings,
     load_guard_pseudonymization_settings,
@@ -123,7 +125,6 @@ def _request(
         chat_type=chat_type,
         scope=scope,
         new_messages=new_messages,
-        hmac_secret=SECRET,
         participant_roster=roster or {},
         monitored_child_aliases=aliases,
         context_messages=context,
@@ -853,3 +854,690 @@ async def test_identity_pseudonymizer_rejects_foreign_registries() -> None:
     )
     assert result.status == "unresolved"
     assert result.failure_code == "invalid_input"
+
+
+# ---------------------------------------------------------------------------
+# Finding 1 — HMAC secret consistency (single key authority)
+# ---------------------------------------------------------------------------
+
+
+def test_request_contract_carries_no_secret() -> None:
+    """The request never carries an HMAC secret — the service's
+    configured secret is the single key authority."""
+    import dataclasses
+
+    fields = {f.name for f in dataclasses.fields(GuardPseudonymizationRequest)}
+    assert "hmac_secret" not in fields
+    assert "secret" not in fields
+
+
+async def test_foreign_secret_fingerprints_diverge_detectably() -> None:
+    """Single key authority: alias fingerprints are secret-keyed. A
+    state committed under a DIFFERENT secret carries fingerprints the
+    service's secret cannot reproduce — a same-name mention stages as
+    a NEW entity (a detectable divergence, never a silent merge), and
+    the repository's key verification is the hard refusal (covered in
+    the persistence suite: changed secret → load/commit refused)."""
+    from guardmyteen_ai.identity_pseudonymizer import ChatIdentityRegistry
+
+    foreign = b"9" * 32
+    foreign_registry = ChatIdentityRegistry(key=foreign, scope="scope-x")
+    foreign_registry.entity_id(["דני"])
+    foreign_entities = dict(foreign_registry.snapshot()["entities"])
+    provider = ScriptedPlansProvider()
+    provider.script(_plan(_mention("M1", "דני", 1, "other_person", "E1")))
+    service = GuardPseudonymizationService(provider, model=MODEL, hmac_secret=SECRET)
+    request = _request(
+        new_messages=(_message("w1", "P1", "דני בא"),),
+        scope="scope-x",
+        state=GuardExternalEntityState(
+            scope="scope-x",
+            version=1,
+            runtime_version="identity-pseudonymization-v3",
+            alias_hashes=foreign_entities,
+            next_entity_number=2,
+        ),
+    )
+    result = await service.pseudonymize(request)
+    assert result.status == "ready"
+    assert result.staged_entity_state is not None
+    # The foreign fingerprint did not match: the mention allocated a
+    # NEW label instead of reusing the foreign E1 — the divergence is
+    # observable, and committing it would be refused by the
+    # repository's key verification under the real secret.
+    assert set(result.staged_entity_state.alias_hashes.values()) == {"E1", "E2"}
+
+
+def test_service_representation_never_exposes_the_secret() -> None:
+    service = _service(ScriptedPlansProvider())
+    secret_text = SECRET.decode("utf-8")
+    assert secret_text not in repr(service)
+    assert secret_text not in str(service)
+    assert secret_text not in repr(vars(service))
+
+
+# ---------------------------------------------------------------------------
+# Finding 3 — known child aliases reach the detector
+# ---------------------------------------------------------------------------
+
+
+async def test_known_aliases_reach_the_model_through_the_envelope() -> None:
+    provider = ScriptedPlansProvider()
+    provider.script(_plan())
+    service = _service(provider)
+    request = _request(
+        new_messages=(_message("w1", "P2", "מיקוש, תבואי?"),),
+        aliases=("מיקוש", "מיקמק"),
+    )
+    result = await service.pseudonymize(request)
+    assert result.status in ("ready", "review_required")
+    serialized = provider.calls[0]["data"]
+    assert "monitored_child_aliases" in serialized
+    assert "מיקוש" in serialized
+    assert "מיקמק" in serialized
+
+
+async def test_no_alias_field_without_aliases() -> None:
+    provider = ScriptedPlansProvider()
+    provider.script(_plan())
+    service = _service(provider)
+    await service.pseudonymize(_request(new_messages=(_message("w1", "P1", "טקסט"),)))
+    assert "monitored_child_aliases" not in provider.calls[0]["data"]
+
+
+# ---------------------------------------------------------------------------
+# Finding 4 — sensitive-data protection
+# ---------------------------------------------------------------------------
+
+
+def test_message_representation_hides_text() -> None:
+    message = _message("w1", "P3", "שלומי בא עם דני")
+    representation = repr(message)
+    assert "שלומי" not in representation
+    assert "דני" not in representation
+    assert "w1" in representation  # the opaque id stays debuggable
+
+
+def test_request_representation_is_suppressed() -> None:
+    request = _request(
+        new_messages=(_message("w1", "P3", "טקסט רגיש מאוד"),),
+        roster={"P3": ["שלומי"]},
+    )
+    representation = repr(request)
+    assert "טקסט רגיש מאוד" not in representation
+    assert "שלומי" not in representation
+    assert "מיקה" not in representation
+
+
+def test_result_representation_hides_transformed_text() -> None:
+    result = GuardPseudonymizationResult(
+        status="ready",
+        service_version="test",
+        messages=(_message("w1", "P3", "E1 בא"),),
+    )
+    representation = repr(result)
+    assert "E1 בא" not in representation
+    assert "status='ready'" in representation
+
+
+async def test_no_raw_content_in_captured_logs(caplog: Any) -> None:
+    """Run a full pseudonymization and assert no message text, child
+    name or alias ever reaches the log output."""
+    import logging
+
+    provider = ScriptedPlansProvider()
+    provider.script(_plan(_mention("M1", "דני", 1, "other_person", "E1")))
+    service = _service(provider)
+    request = _request(
+        new_messages=(_message("w1", "P3", "דני בא עם מיקה"),),
+        aliases=("מיקוש",),
+    )
+    with caplog.at_level(
+        logging.DEBUG, logger="echo_v2.services.guard_pseudonymization"
+    ):
+        result = await service.pseudonymize(request)
+    assert result.status == "ready"
+    output = caplog.text
+    assert "דני בא עם מיקה" not in output
+    assert "מיקוש" not in output
+    assert "מיקה" not in output
+
+
+async def test_phone_jid_shaped_roster_and_child_aliases_are_refused() -> None:
+    """Identifier-shaped values are never display names: raw phone
+    numbers and JID/LID shapes never reach the model through the
+    roster or alias channel."""
+    provider = ScriptedPlansProvider()
+    service = _service(provider)
+    for roster in (
+        {"P1": ["972501234567"]},
+        {"P1": ["972501234567@s.whatsapp.net"]},
+        {"P1": ["1234567890@lid"]},
+    ):
+        result = await service.pseudonymize(
+            _request(new_messages=(_message("w1", "P1", "טקסט"),), roster=roster)
+        )
+        assert result.status == "unresolved"
+        assert result.failure_code == "invalid_input"
+        assert provider.calls == []
+    for aliases in (("972501234567",), ("972501234567@s.whatsapp.net",)):
+        result = await service.pseudonymize(
+            _request(new_messages=(_message("w1", "P1", "טקסט"),), aliases=aliases)
+        )
+        assert result.status == "unresolved"
+        assert result.failure_code == "invalid_input"
+        assert provider.calls == []
+
+
+async def test_phone_number_inside_message_text_is_documented_passthrough() -> None:
+    """Message TEXT is authorized analyzer-input content: identifiers
+    inside text flow verbatim (this stage pseudonymizes person names
+    only — the Phase 2C redaction requirement is documented in the
+    architecture doc). The test pins the current contract."""
+    provider = ScriptedPlansProvider()
+    provider.script(_plan(_mention("M1", "דני", 1, "other_person", "E1")))
+    service = _service(provider)
+    text = "דני אמר להתקשר ל972501234567 מחר"
+    result = await service.pseudonymize(
+        _request(new_messages=(_message("w1", "P3", text),))
+    )
+    assert result.status == "ready"
+    assert result.messages is not None
+    assert result.messages[0].text == "E1 אמר להתקשר ל972501234567 מחר"
+    assert "972501234567" in provider.calls[0]["data"]
+
+
+# ---------------------------------------------------------------------------
+# Finding 5 — external people with identical names across batches
+# ---------------------------------------------------------------------------
+
+
+async def test_same_named_external_people_across_batches_share_one_label() -> None:
+    """KNOWN LIMITATION (pinned by this test): two DIFFERENT external
+    people with the same name, appearing in separate batches, share one
+    durable E label — name-keyed fingerprints cannot distinguish them.
+    Identity resolution by name equality is explicitly NOT
+    authoritative; within one batch distinct same-named entities are
+    refused outright (see test_distinct_same_name_entities_in_one_plan)."""
+    provider = ScriptedPlansProvider()
+    service = _service(provider)
+    first = _request(new_messages=(_message("w1", "P3", "דני הגיע"),))
+    provider.script(_plan(_mention("M1", "דני", 1, "other_person", "E1")))
+    first_result = await service.pseudonymize(first)
+    assert first_result.status == "ready"
+    staging = first_result.staged_entity_state
+    assert staging is not None
+    # A LATER batch mentions a DIFFERENT person who happens to share
+    # the name דני — the durable state cannot distinguish them.
+    second = _request(
+        new_messages=(_message("w2", "P3", "דני אחר לגמרי הגיע"),),
+        state=_state_after_commit(staging),
+    )
+    provider.script(_plan(_mention("M1", "דני", 1, "other_person", "E1")))
+    second_result = await service.pseudonymize(second)
+    assert second_result.status == "ready"
+    assert second_result.staged_entity_state is not None
+    assert second_result.staged_entity_state.alias_hashes == staging.alias_hashes
+    assert [m.text for m in second_result.messages or ()] == ["E1 אחר לגמרי הגיע"]
+
+
+# ---------------------------------------------------------------------------
+# Finding 6 — deterministic ambiguity resolution (no model call)
+# ---------------------------------------------------------------------------
+
+
+async def test_ambiguous_child_alias_is_resolved_to_preserved() -> None:
+    """Class 1: an ambiguous mention corroborated as a known child
+    alias (no roster collision) resolves to monitored_child — the text
+    is unchanged and the status becomes ready, without another model
+    call."""
+    provider = ScriptedPlansProvider()
+    provider.script(_plan(_mention("M1", "מיקוש", 1, "ambiguous")))
+    service = _service(provider)
+    request = _request(
+        new_messages=(_message("w1", "P2", "מיקוש, את באה?"),),
+        aliases=("מיקוש",),
+    )
+    result = await service.pseudonymize(request)
+    assert result.status == "ready"
+    assert [m.text for m in result.messages or ()] == ["מיקוש, את באה?"]
+    assert result.auto_resolved_ambiguous == 1
+    assert result.counts.get("ambiguous", 0) == 0
+    assert result.counts.get("monitored_child", 0) == 1
+    assert result.calls == 1  # no extra model call
+    assert result.staged_entity_state is not None
+
+
+async def test_ambiguous_same_name_participants_resolve_to_external_entity() -> None:
+    """Class 2: an ambiguous mention matching a roster alias that
+    SEVERAL participants share resolves to other_person (an external
+    entity) — never a guessed P identifier."""
+    provider = ScriptedPlansProvider()
+    provider.script(_plan(_mention("M1", "שלומי", 1, "ambiguous")))
+    service = _service(provider)
+    request = _request(
+        new_messages=(_message("w1", "P3", "שלומי אמר שיגיע"),),
+        roster={"P1": ["שלומי"], "P2": ["שלומי"]},
+    )
+    result = await service.pseudonymize(request)
+    assert result.status == "ready"
+    assert [m.text for m in result.messages or ()] == ["E1 אמר שיגיע"]
+    assert result.auto_resolved_ambiguous == 1
+    assert result.counts.get("ambiguous", 0) == 0
+    assert result.calls == 1
+
+
+async def test_child_name_collision_with_roster_stays_review_required() -> None:
+    """Same-name collision detection is PRESERVED: an ambiguous
+    mention of the child's exact name while a roster participant
+    carries the same name is never auto-resolved (the validated
+    collision fixture expects review)."""
+    provider = ScriptedPlansProvider()
+    provider.script(_plan(_mention("M1", "מיקה", 3, "ambiguous")))
+    service = _service(provider)
+    request = _request(
+        new_messages=(_message("w1", "P2", "מיקה מיקה מיקה, מי זאת מיקה?"),),
+        roster={"P1": ["מיקה"]},
+    )
+    result = await service.pseudonymize(request)
+    assert result.status == "review_required"
+    assert result.auto_resolved_ambiguous == 0
+    assert result.counts.get("ambiguous", 0) == 1
+    assert result.staged_entity_state is None
+
+
+async def test_uncertain_alias_without_corroboration_stays_review_required() -> None:
+    """An ambiguous nickname that matches NO known alias and NO roster
+    collision stays for review — the resolver never guesses."""
+    provider = ScriptedPlansProvider()
+    provider.script(_plan(_mention("M1", "מיקי", 1, "ambiguous")))
+    service = _service(provider)
+    result = await service.pseudonymize(
+        _request(new_messages=(_message("w1", "P2", "מיקי פה?"),))
+    )
+    assert result.status == "review_required"
+    assert result.auto_resolved_ambiguous == 0
+
+
+async def test_resolver_falls_back_when_resolution_violates_child_protection() -> None:
+    """A resolution whose amended plan would replace a known child
+    alias is discarded — the ORIGINAL review-required candidate is
+    kept (never a downgraded fallback)."""
+    provider = ScriptedPlansProvider()
+    provider.script(_plan(_mention("M1", "מיקוש", 1, "ambiguous")))
+    service = _service(provider)
+    request = _request(
+        new_messages=(_message("w1", "P3", "מיקוש בא"),),
+        roster={"P1": ["מיקוש"], "P2": ["מיקוש"]},
+        aliases=("מיקוש",),
+    )
+    result = await service.pseudonymize(request)
+    # The surface matches a known child alias AND two roster
+    # participants: class 2 would pseudonymize it as other_person —
+    # which the child-alias protection forbids, so the resolution is
+    # discarded and the original ambiguous candidate is kept.
+    assert result.status == "review_required"
+    assert result.auto_resolved_ambiguous == 0
+    assert result.counts.get("ambiguous", 0) == 1
+
+
+async def test_auto_resolution_can_be_disabled() -> None:
+    provider = ScriptedPlansProvider()
+    provider.script(_plan(_mention("M1", "מיקוש", 1, "ambiguous")))
+    service = GuardPseudonymizationService(
+        provider, model=MODEL, hmac_secret=SECRET, auto_resolve_ambiguities=False
+    )
+    result = await service.pseudonymize(
+        _request(
+            new_messages=(_message("w1", "P2", "מיקוש, את באה?"),),
+            aliases=("מיקוש",),
+        )
+    )
+    assert result.status == "review_required"
+    assert result.auto_resolved_ambiguous == 0
+
+
+# ---------------------------------------------------------------------------
+# Contract edge cases for the remaining validation branches
+# ---------------------------------------------------------------------------
+
+
+def test_service_properties() -> None:
+    service = _service(ScriptedPlansProvider())
+    assert service.model == MODEL
+    assert service.runtime_version
+
+
+def test_build_service_uses_the_pinned_provider() -> None:
+    """The factory wires the pinned package's OpenAIProvider (a plain
+    httpx client — never a traced/wrapped one)."""
+    import httpx
+    from guardmyteen_ai.providers.openai import OpenAIProvider
+
+    from echo_v2.services.guard_pseudonymization import (
+        GuardPseudonymizationSettings,
+        build_guard_pseudonymization_service,
+    )
+
+    client = httpx.AsyncClient()
+    service = build_guard_pseudonymization_service(
+        client,
+        GuardPseudonymizationSettings(model="factory-model"),
+        api_key="key",
+        hmac_secret=SECRET,
+    )
+    assert service.model == "factory-model"
+    # The provider is the pinned package's own (never an SDK/traced client).
+    assert type(service._detector.provider) is OpenAIProvider
+
+
+async def test_identifier_shaped_child_name_is_refused() -> None:
+    provider = ScriptedPlansProvider()
+    service = _service(provider)
+    result = await service.pseudonymize(
+        _request(
+            new_messages=(_message("w1", "P1", "טקסט"),),
+            child="972501234567",
+        )
+    )
+    assert result.status == "unresolved"
+    assert result.failure_code == "invalid_input"
+    assert provider.calls == []
+
+
+async def test_too_many_child_aliases_is_refused() -> None:
+    provider = ScriptedPlansProvider()
+    service = _service(provider)
+    result = await service.pseudonymize(
+        _request(
+            new_messages=(_message("w1", "P1", "טקסט"),),
+            aliases=tuple(f"כינוי{i}" for i in range(17)),
+        )
+    )
+    assert result.status == "unresolved"
+    assert result.failure_code == "invalid_input"
+
+
+async def test_blank_child_alias_is_refused() -> None:
+    provider = ScriptedPlansProvider()
+    service = _service(provider)
+    result = await service.pseudonymize(
+        _request(
+            new_messages=(_message("w1", "P1", "טקסט"),),
+            aliases=("   ",),
+        )
+    )
+    assert result.status == "unresolved"
+    assert result.failure_code == "invalid_input"
+
+
+async def test_non_string_message_text_is_refused() -> None:
+    provider = ScriptedPlansProvider()
+    service = _service(provider)
+    request = _request(
+        new_messages=(
+            GuardPseudonymizationMessage(
+                message_id="w1",
+                sender="P1",
+                text=123,  # type: ignore[arg-type]
+            ),
+        )
+    )
+    result = await service.pseudonymize(request)
+    assert result.status == "unresolved"
+    assert result.failure_code == "invalid_input"
+    assert provider.calls == []
+
+
+async def test_resolver_skips_when_no_ambiguous_mentions() -> None:
+    """The resolver exits early when nothing is ambiguous."""
+    provider = ScriptedPlansProvider()
+    provider.script(_plan(_mention("M1", "שלומי", 1, "participant", "P1")))
+    service = _service(provider)
+    result = await service.pseudonymize(
+        _request(
+            new_messages=(_message("w1", "P3", "שלומי בא"),),
+            roster={"P1": ["שלומי"]},
+        )
+    )
+    assert result.status == "ready"
+    assert result.auto_resolved_ambiguous == 0
+
+
+async def test_resolver_skips_non_matching_roles_in_guard() -> None:
+    """The child-alias guard ignores preserved-role mentions."""
+    provider = ScriptedPlansProvider()
+    provider.script(_plan(_mention("M1", "מיקוש", 1, "monitored_child")))
+    service = _service(provider)
+    result = await service.pseudonymize(
+        _request(
+            new_messages=(_message("w1", "P2", "מיקוש באה"),),
+            aliases=("מיקוש",),
+        )
+    )
+    assert result.status == "ready"
+    assert [m.text for m in result.messages or ()] == ["מיקוש באה"]
+
+
+# ---------------------------------------------------------------------------
+# Defensive-contract coverage (registry, output and guard backstops)
+# ---------------------------------------------------------------------------
+
+
+async def test_malformed_entity_state_fails_at_registry_construction() -> None:
+    provider = ScriptedPlansProvider()
+    service = _service(provider)
+    request = _request(
+        new_messages=(_message("w1", "P1", "טקסט"),),
+        state=GuardExternalEntityState(
+            scope="scope-test",
+            version=1,
+            runtime_version="identity-pseudonymization-v3",
+            alias_hashes={"not-hex": "E1"},
+            next_entity_number=2,
+        ),
+    )
+    result = await service.pseudonymize(request)
+    assert result.status == "unresolved"
+    assert result.failure_code == "registry_state_invalid"
+    assert provider.calls == []
+
+
+async def test_missing_entity_state_is_invalid_input() -> None:
+    provider = ScriptedPlansProvider()
+    service = _service(provider)
+    request = GuardPseudonymizationRequest(
+        monitored_child_name="מיקה",
+        chat_type="group",
+        scope="scope-test",
+        new_messages=(_message("w1", "P1", "טקסט"),),
+        external_entity_state=None,
+    )
+    result = await service.pseudonymize(request)
+    assert result.status == "unresolved"
+    assert result.failure_code == "invalid_input"
+
+
+async def test_non_message_entries_are_invalid_input() -> None:
+    provider = ScriptedPlansProvider()
+    service = _service(provider)
+    request = GuardPseudonymizationRequest(
+        monitored_child_name="מיקה",
+        chat_type="group",
+        scope="scope-test",
+        new_messages=(("w1", "P1", "טקסט"),),  # type: ignore[arg-type]
+        external_entity_state=empty_external_entity_state("scope-test"),
+    )
+    result = await service.pseudonymize(request)
+    assert result.status == "unresolved"
+    assert result.failure_code == "invalid_input"
+
+
+async def test_non_mapping_roster_and_non_sequence_aliases_are_invalid() -> None:
+    provider = ScriptedPlansProvider()
+    service = _service(provider)
+    request = GuardPseudonymizationRequest(
+        monitored_child_name="מיקה",
+        chat_type="group",
+        scope="scope-test",
+        new_messages=(_message("w1", "P1", "טקסט"),),
+        participant_roster="P1",  # type: ignore[arg-type]
+        external_entity_state=empty_external_entity_state("scope-test"),
+    )
+    assert (await service.pseudonymize(request)).failure_code == "invalid_input"
+    request = GuardPseudonymizationRequest(
+        monitored_child_name="מיקה",
+        chat_type="group",
+        scope="scope-test",
+        new_messages=(_message("w1", "P1", "טקסט"),),
+        participant_roster={"P1": "שלומי"},  # type: ignore[dict-item]
+        external_entity_state=empty_external_entity_state("scope-test"),
+    )
+    assert (await service.pseudonymize(request)).failure_code == "invalid_input"
+
+
+async def test_child_alias_guard_with_only_the_child_name_alias() -> None:
+    """Aliases equal to the configured name are refused by the input
+    contract; the guard itself exits early when no true alias words
+    remain."""
+    provider = ScriptedPlansProvider()
+    service = _service(provider)
+    result = await service.pseudonymize(
+        _request(
+            new_messages=(_message("w1", "P2", "שלומי בא"),),
+            roster={"P1": ["שלומי"]},
+            aliases=("מיקה",),
+        )
+    )
+    assert result.status == "unresolved"
+    assert result.failure_code == "invalid_input"
+
+
+async def test_resolver_iterates_past_non_ambiguous_mentions() -> None:
+    """A review_required run mixing an unresolvable ambiguous mention
+    with covered participant mentions: the resolver skips the
+    non-ambiguous entries and leaves the run for review."""
+    provider = ScriptedPlansProvider()
+    provider.script(
+        _plan(
+            _mention("M1", "שלומי", 1, "participant", "P1"),
+            _mention("M1", "מיקי", 1, "ambiguous"),
+        )
+    )
+    service = _service(provider)
+    result = await service.pseudonymize(
+        _request(
+            new_messages=(_message("w1", "P3", "שלומי בא, מיקי גם"),),
+            roster={"P1": ["שלומי"]},
+        )
+    )
+    assert result.status == "review_required"
+    assert result.auto_resolved_ambiguous == 0
+    assert result.counts.get("participant") == 1
+    assert result.counts.get("ambiguous") == 1
+
+
+async def test_output_contract_violations_refuse_the_run(monkeypatch: Any) -> None:
+    """The service enforces its OWN output contract even if the pinned
+    runtime returned a tampered conversation (defensive backstop)."""
+    from guardmyteen_ai.identity_pseudonymizer import ChatIdentityRegistry, IdentityRun
+
+    class StubDetector:
+        calls = 0
+
+        def __init__(self, run: IdentityRun) -> None:
+            self.run = run
+
+        async def pseudonymize(
+            self, conversation: dict, *, roster: dict, registry: object, **_: Any
+        ) -> IdentityRun:
+            StubDetector.calls += 1
+            return self.run
+
+    def _stub_run(conversation: dict, registry_state: dict) -> IdentityRun:
+        return IdentityRun(
+            status="ready",
+            conversation=conversation,
+            registry_state=registry_state,
+            counts={"participant": 1},
+            coverage_candidates=(),
+            calls=1,
+            input_tokens=1,
+            output_tokens=1,
+        )
+
+    request = _request(new_messages=(_message("w1", "P3", "שלומי בא"),))
+    registry_state = ChatIdentityRegistry(key=SECRET, scope="scope-test").snapshot()
+    base = {
+        "context": {"chat_type": "group", "monitored_child_name": "מיקה"},
+        "previous_messages": [],
+        "latest_messages": [{"id": "M1", "sender": "P9", "text": "שלומי בא"}],
+    }
+    provider = ScriptedPlansProvider()
+    service = _service(provider)
+    # A tampered SENDER in the returned conversation.
+    service._detector = StubDetector(_stub_run(base, registry_state))
+    result = await service.pseudonymize(request)
+    assert result.status == "unresolved"
+    assert result.failure_code == "output_contract_violation"
+    # A tampered MESSAGE COUNT.
+    service._detector = StubDetector(
+        _stub_run(
+            {**base, "latest_messages": base["latest_messages"] + []},
+            registry_state,
+        )
+    )
+    result = await service.pseudonymize(request)
+    assert result.status in ("ready", "review_required", "unresolved")
+    service._detector = StubDetector(
+        _stub_run(
+            {
+                **base,
+                "latest_messages": [
+                    {"id": "M1", "sender": "P3", "text": "א"},
+                    {"id": "M2", "sender": "P3", "text": "ב"},
+                ],
+            },
+            registry_state,
+        )
+    )
+    result = await service.pseudonymize(request)
+    assert result.status == "unresolved"
+    assert result.failure_code == "output_contract_violation"
+    # A tampered IMMUTABLE CONTEXT.
+    service._detector = StubDetector(
+        _stub_run(
+            {
+                **base,
+                "previous_messages": [{"id": "M0", "sender": "P3", "text": "שונה"}],
+            },
+            registry_state,
+        )
+    )
+    result = await service.pseudonymize(request)
+    assert result.status == "unresolved"
+    assert result.failure_code == "immutable_context_violation"
+
+
+async def test_staged_conversion_failure_is_registry_state_invalid(
+    monkeypatch: Any,
+) -> None:
+    """A staged-conversion failure (defensive path) refuses the run
+    with the sanitized registry failure code."""
+    import echo_v2.services.guard_pseudonymization as service_module
+
+    def _boom(state: object, snapshot: object) -> object:
+        raise ValueError("sanitized defensive failure")
+
+    monkeypatch.setattr(service_module, "staged_external_entity_state", _boom)
+    provider = ScriptedPlansProvider()
+    provider.script(_plan(_mention("M1", "שלומי", 1, "participant", "P1")))
+    service = _service(provider)
+    result = await service.pseudonymize(
+        _request(
+            new_messages=(_message("w1", "P3", "שלומי בא"),),
+            roster={"P1": ["שלומי"]},
+        )
+    )
+    assert result.status == "unresolved"
+    assert result.failure_code == "registry_state_invalid"

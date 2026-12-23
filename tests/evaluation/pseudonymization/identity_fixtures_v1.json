@@ -2,7 +2,7 @@
   "version": "echo-identity-fixtures-v1",
   "source": {
     "origin": "ported-synthetic",
-    "provenance": "The 22 synthetic identity-linking fixtures from the experimentally validated guardmyteen_ai identity-pseudonymization experiment (experiments/evaluate_identity_detection.py at pinned commit 4b36e35), transcribed verbatim into the Echo evaluation dataset format. Fully synthetic fictional data — no production conversation content. The prompts, plans and deterministic transform are the pinned package's own (identity-pseudonymization-v3); this dataset only pins expected behavior for the Echo adapter.",
+    "provenance": "The 22 synthetic identity-linking fixtures from the experimentally validated guardmyteen_ai identity-pseudonymization experiment (experiments/evaluate_identity_detection.py at pinned commit 4b36e35), transcribed verbatim into the Echo evaluation dataset format (one documented addition: the child-nickname case carries monitored_child_aliases the fixture's own content establishes). Fully synthetic fictional data — no production conversation content. The prompts, plans and deterministic transform are the pinned package's own (identity-pseudonymization-v3); this dataset only pins expected behavior for the Echo adapter.",
     "case_count": 23,
     "counts": {
       "participant-link": 1,
@@ -109,7 +109,11 @@
       "min_roles": {
         "monitored_child": 2,
         "participant": 1
-      }
+      },
+      "monitored_child_aliases": [
+        "מיקוש",
+        "מיקמק"
+      ]
     },
     {
       "case_id": "no-roster-external",

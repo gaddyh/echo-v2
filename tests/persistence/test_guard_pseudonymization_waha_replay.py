@@ -698,7 +698,6 @@ class ReplayStore:
                 chat_type="group",
                 scope=scope,
                 new_messages=tuple(new_messages),
-                hmac_secret=SECRET,
                 participant_roster=roster,
                 monitored_child_aliases=("מיקוש",),
                 context_messages=context,

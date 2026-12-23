@@ -294,15 +294,25 @@ def staged_external_entity_state(
     if not isinstance(entities, dict) or type(next_entity_number) is not int:
         raise GuardExternalEntityStateError("invalid staged registry snapshot")
     _validate_labels(entities, next_entity_number)
-    # Every previously durable mapping must survive unchanged in the
-    # staged snapshot (the runtime only adds entities; it never
-    # removes or relabels one).
+    # Strictly append-only staging: EVERY previously durable mapping
+    # must survive unchanged in the staged snapshot — an incomplete
+    # snapshot that omits an existing mapping, or one that reassigns
+    # an alias to a different label, is refused (never a silent
+    # shrink, relabel or drop).
     for alias_hash, label in state.alias_hashes.items():
-        if entities.get(alias_hash, label) != label:
+        if entities.get(alias_hash) != label:
             raise GuardExternalEntityStateError(
-                "the staged registry snapshot would change an existing "
-                "entity mapping — entity labels are never rotated"
+                "the staged registry snapshot omits or reassigns an "
+                "existing entity mapping — staging is strictly "
+                "append-only and entity labels are never rotated"
             )
+    # The counter may never move backwards: a lower counter would
+    # recycle already-allocated E identifiers.
+    if next_entity_number < state.next_entity_number:
+        raise GuardExternalEntityStateError(
+            "the staged registry snapshot lowers the entity counter — "
+            "E identifiers are never recycled"
+        )
     return GuardExternalEntityStaging(
         scope=state.scope,
         base_version=state.version,

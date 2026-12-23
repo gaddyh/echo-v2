@@ -43,7 +43,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from dataclasses import dataclass
+from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -112,19 +112,21 @@ class PostgresGuardExternalEntityRepository:
 
         Read-only: a scope with no state yet returns the empty state
         (version 0, no runtime provenance) without writing anything.
-        Refuses loudly — never a silently rebuilt namespace — when the
-        persisted verification record is missing while mappings exist,
-        the secret changed, the state is inconsistent (mappings without
-        a state row), or the scope is owned by a different monitored
-        child.
+        The state row AND its mappings load from ONE database snapshot
+        (a single statement), so a concurrent commit can never produce
+        a torn read (a version from one snapshot with mappings from
+        another). Refuses loudly — never a silently rebuilt namespace
+        — when the persisted verification record is missing while
+        mappings exist, the secret changed, the state is inconsistent
+        (mappings without a state row), or the scope is owned by a
+        different monitored child.
         """
         scope_hash = self._scope_hash(scope)
         async with self._session_factory() as session:
             await self._verify_key_readonly(session)
-            state = await self._load_state_row(session, scope_hash)
-            mappings = await self._load_mappings(session, scope_hash)
-        if state is None:
-            if mappings:
+            snapshot = await self._load_snapshot(session, scope_hash)
+        if snapshot["version"] is None:
+            if snapshot["aliases"]:
                 raise GuardExternalEntityStateError(
                     "external-entity mappings exist without a state row — "
                     "the durable state is inconsistent; refusing to load it"
@@ -136,13 +138,21 @@ class PostgresGuardExternalEntityRepository:
                 alias_hashes={},
                 next_entity_number=1,
             )
-        _require_owner(state, monitored_child_id)
+        if str(snapshot["monitored_child_id"]) != monitored_child_id:
+            raise GuardExternalEntityConflictError(
+                "the external-entity registry scope is owned by a different "
+                "monitored child — refusing to load or commit across children"
+            )
+        aliases = snapshot["aliases"]
+        assert isinstance(aliases, dict)
         return GuardExternalEntityState(
             scope=scope,
-            version=state.version,
-            runtime_version=state.runtime_version,
-            alias_hashes=mappings,
-            next_entity_number=state.next_entity_number,
+            version=int(snapshot["version"]),
+            runtime_version=str(snapshot["runtime_version"]),
+            alias_hashes={
+                str(alias_hash): str(label) for alias_hash, label in aliases.items()
+            },
+            next_entity_number=int(snapshot["next_entity_number"]),
         )
 
     async def commit_staged(
@@ -236,56 +246,49 @@ class PostgresGuardExternalEntityRepository:
                 "rotation procedure before continuing"
             )
 
-    async def _load_state_row(
+    async def _load_snapshot(
         self, active: AsyncSession, scope_hash: str
-    ) -> _ScopeStateRow | None:
+    ) -> dict[str, Any]:
+        """The state row AND its mappings from ONE statement.
+
+        All five scalar subqueries execute in a single READ COMMITTED
+        snapshot, so the registry version and the mappings can never
+        be torn apart by a concurrent commit. ``version IS NULL``
+        means the scope has no state row yet (the ``aliases`` object
+        then distinguishes an empty scope from corrupted mappings
+        without a state row).
+        """
         row = (
             (
                 await active.execute(
                     text(
                         """
-                        SELECT scope_hash, monitored_child_id, version,
-                               next_entity_number, runtime_version
-                          FROM guard_external_entity_states
-                         WHERE scope_hash = :scope
+                        SELECT
+                            (SELECT version FROM guard_external_entity_states
+                             WHERE scope_hash = :scope) AS version,
+                            (SELECT next_entity_number
+                               FROM guard_external_entity_states
+                             WHERE scope_hash = :scope) AS next_entity_number,
+                            (SELECT runtime_version
+                               FROM guard_external_entity_states
+                             WHERE scope_hash = :scope) AS runtime_version,
+                            (SELECT monitored_child_id
+                               FROM guard_external_entity_states
+                             WHERE scope_hash = :scope) AS monitored_child_id,
+                            (SELECT COALESCE(
+                                jsonb_object_agg(alias_hash, entity_label),
+                                '{}'::jsonb)
+                               FROM guard_external_entities
+                              WHERE scope_hash = :scope) AS aliases
                         """
                     ),
                     {"scope": scope_hash},
                 )
             )
             .mappings()
-            .first()
+            .one()
         )
-        if row is None:
-            return None
-        return _ScopeStateRow(
-            scope_hash=str(row["scope_hash"]),
-            monitored_child_id=str(row["monitored_child_id"]),
-            version=int(row["version"]),
-            next_entity_number=int(row["next_entity_number"]),
-            runtime_version=str(row["runtime_version"]),
-        )
-
-    async def _load_mappings(
-        self, active: AsyncSession, scope_hash: str
-    ) -> dict[str, str]:
-        rows = (
-            (
-                await active.execute(
-                    text(
-                        """
-                        SELECT alias_hash, entity_label
-                          FROM guard_external_entities
-                         WHERE scope_hash = :scope
-                        """
-                    ),
-                    {"scope": scope_hash},
-                )
-            )
-            .mappings()
-            .all()
-        )
-        return {str(row["alias_hash"]): str(row["entity_label"]) for row in rows}
+        return dict(row)
 
     async def _commit_locked(
         self,
@@ -324,23 +327,33 @@ class PostgresGuardExternalEntityRepository:
                 "runtime": staging.runtime_version,
             },
         )
-        state = await self._load_state_row(active, scope_hash)
-        assert state is not None
-        _require_owner(state, monitored_child_id)
-        if state.runtime_version != staging.runtime_version:
+        snapshot = await self._load_snapshot(active, scope_hash)
+        assert snapshot["version"] is not None
+        if str(snapshot["monitored_child_id"]) != monitored_child_id:
+            raise GuardExternalEntityConflictError(
+                "the external-entity registry scope is owned by a different "
+                "monitored child — refusing to load or commit across children"
+            )
+        if str(snapshot["runtime_version"]) != staging.runtime_version:
             raise GuardExternalEntityStateError(
                 "the durable external-entity state was staged under a "
                 "different identity-pseudonymization runtime version — "
                 "refusing to commit (a changed fingerprint formula would "
                 "silently fork the entity namespace)"
             )
-        if state.version != staging.base_version:
+        current_version = int(snapshot["version"])
+        current_next = int(snapshot["next_entity_number"])
+        if current_version != staging.base_version:
             raise GuardExternalEntityStaleStateError(
                 "the external-entity registry version moved past the staged "
                 "state's base version (a concurrent batch committed first); "
                 "nothing was written — re-load the state and re-run"
             )
-        current = await self._load_mappings(active, scope_hash)
+        current_aliases = snapshot["aliases"]
+        assert isinstance(current_aliases, dict)
+        current = {
+            str(alias_hash): str(label) for alias_hash, label in current_aliases.items()
+        }
         # Conflict prevention before any write: an existing alias must
         # keep its label (never overwritten, never silently merged)…
         for alias_hash, label in staging.alias_hashes.items():
@@ -357,13 +370,18 @@ class PostgresGuardExternalEntityRepository:
             for alias_hash, label in staging.alias_hashes.items()
             if alias_hash not in current
         }
-        if not new_mappings and state.next_entity_number == (
-            staging.next_entity_number
-        ):
+        if not new_mappings and current_next == staging.next_entity_number:
             # Idempotent no-op: nothing new, counter unchanged — no
             # version bump (a no-op commit must not invalidate other
             # in-flight stagings).
-            return state.version
+            return current_version
+        # The counter may never move backwards — a lower counter would
+        # recycle already-allocated E identifiers.
+        if staging.next_entity_number < current_next:
+            raise GuardExternalEntityStateError(
+                "the staged external-entity counter would move backwards — "
+                "E identifiers are never recycled"
+            )
         # …and the staged counter must stay consistent with the labels
         # it claims (defensive backstop against a corrupted staging).
         max_label = max(
@@ -374,6 +392,15 @@ class PostgresGuardExternalEntityRepository:
                 "the staged external-entity counter does not exceed its "
                 "labels — refusing to commit an inconsistent state"
             )
+        # Append-only: the staged state must carry EVERY currently
+        # durable mapping (an incomplete staging that dropped one is
+        # refused, never a silent shrink).
+        for alias_hash, label in current.items():
+            if staging.alias_hashes.get(alias_hash) != label:
+                raise GuardExternalEntityStateError(
+                    "the staged external-entity state omits an existing "
+                    "mapping — commits are strictly append-only"
+                )
         if new_mappings:
             await active.execute(
                 text(
@@ -396,7 +423,7 @@ class PostgresGuardExternalEntityRepository:
                 "external-entity mappings committed scope=hashed count=%d",
                 len(new_mappings),
             )
-        new_version = state.version + 1
+        new_version = current_version + 1
         await active.execute(
             text(
                 """
@@ -416,17 +443,6 @@ class PostgresGuardExternalEntityRepository:
         return new_version
 
 
-@dataclass(frozen=True)
-class _ScopeStateRow:
-    """One typed ``guard_external_entity_states`` row (fingers only)."""
-
-    scope_hash: str
-    monitored_child_id: str
-    version: int
-    next_entity_number: int
-    runtime_version: str
-
-
 def _rows_json(new_mappings: dict[str, str]) -> str:
     # Compact JSON for a set-based insert: the mappings carry only
     # fingerprints and labels (no names, no raw identifiers).
@@ -436,11 +452,3 @@ def _rows_json(new_mappings: dict[str, str]) -> str:
             for alias_hash, label in new_mappings.items()
         ]
     )
-
-
-def _require_owner(state: _ScopeStateRow, monitored_child_id: str) -> None:
-    if state.monitored_child_id != monitored_child_id:
-        raise GuardExternalEntityConflictError(
-            "the external-entity registry scope is owned by a different "
-            "monitored child — refusing to load or commit across children"
-        )

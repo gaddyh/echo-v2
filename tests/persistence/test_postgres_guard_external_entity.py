@@ -647,3 +647,151 @@ async def test_rows_cascade_with_monitored_child_deletion(
         ).scalar()
     assert remaining == 0
     assert states == 0
+
+
+# --------------------------------------------------------------------------
+# Finding 2 — append-only / monotone-counter integrity regressions
+# --------------------------------------------------------------------------
+
+
+async def test_staged_snapshot_omitting_an_existing_mapping_is_refused(
+    session_factory, clean_db
+) -> None:
+    """Strictly append-only: a staged snapshot that DROPS a currently
+    durable mapping is refused — never a silent shrink."""
+    child = await _insert_user(session_factory)
+    repo = _repo(session_factory)
+    state = await repo.load_state(monitored_child_id=child, scope=SCOPE)
+    first = _staging(state, _entity_aliases(SCOPE, "דני", "רונית"), 3)
+    await repo.commit_staged(monitored_child_id=child, staging=first)
+    current = await repo.load_state(monitored_child_id=child, scope=SCOPE)
+    assert set(current.alias_hashes.values()) == {"E1", "E2"}
+    # A rogue staging that keeps only one of the two mappings and
+    # LOWERS the counter — refused before any write.
+    surviving = next(iter(_entity_aliases(SCOPE, "דני")))
+    rogue = GuardExternalEntityStaging(
+        scope=SCOPE,
+        base_version=current.version,
+        runtime_version=RUNTIME_VERSION,
+        alias_hashes={surviving: "E1"},
+        next_entity_number=2,
+    )
+    with pytest.raises(GuardExternalEntityStateError):
+        await repo.commit_staged(monitored_child_id=child, staging=rogue)
+    reloaded = await repo.load_state(monitored_child_id=child, scope=SCOPE)
+    assert reloaded == current  # nothing changed
+
+
+async def test_commit_lowering_the_entity_counter_is_refused(
+    session_factory, clean_db
+) -> None:
+    """E identifiers are never recycled: a staging whose counter
+    moves backwards is refused even when its mappings are a superset."""
+    child = await _insert_user(session_factory)
+    repo = _repo(session_factory)
+    state = await repo.load_state(monitored_child_id=child, scope=SCOPE)
+    first = _staging(state, _entity_aliases(SCOPE, "דני", "רונית"), 3)
+    await repo.commit_staged(monitored_child_id=child, staging=first)
+    current = await repo.load_state(monitored_child_id=child, scope=SCOPE)
+    lowered = GuardExternalEntityStaging(
+        scope=SCOPE,
+        base_version=current.version,
+        runtime_version=RUNTIME_VERSION,
+        alias_hashes={
+            **current.alias_hashes,
+            _alias_fingerprint(SCOPE, "טל"): "E3",
+        },
+        next_entity_number=2,  # below the durable counter (3)
+    )
+    with pytest.raises(GuardExternalEntityStateError):
+        await repo.commit_staged(monitored_child_id=child, staging=lowered)
+    reloaded = await repo.load_state(monitored_child_id=child, scope=SCOPE)
+    assert reloaded.next_entity_number == 3
+
+
+async def test_service_level_staging_rejects_incomplete_snapshots() -> None:
+    """The staging conversion itself (what the service produces from
+    the pinned runtime's snapshot) refuses a snapshot that omits an
+    existing mapping or lowers the counter — before any repository
+    call."""
+    state = GuardExternalEntityState(
+        scope=SCOPE,
+        version=2,
+        runtime_version=RUNTIME_VERSION,
+        alias_hashes=_entity_aliases(SCOPE, "דני", "רונית"),
+        next_entity_number=3,
+    )
+    from guardmyteen_ai.identity_pseudonymizer import ChatIdentityRegistry
+
+    base = dict(ChatIdentityRegistry(key=SECRET, scope=SCOPE).snapshot())
+    # Omit one mapping: append-only violation.
+    shrunken = dict(base)
+    shrunken["entities"] = _entity_aliases(SCOPE, "דני")
+    shrunken["next_e"] = 3
+    with pytest.raises(GuardExternalEntityStateError):
+        staged_external_entity_state(state, shrunken)
+    # Lower the counter: identifier recycling.
+    lowered = dict(base)
+    lowered["entities"] = {
+        **_entity_aliases(SCOPE, "דני"),
+        **_entity_aliases(SCOPE, "רונית"),
+    }
+    lowered["next_e"] = 2
+    with pytest.raises(GuardExternalEntityStateError):
+        staged_external_entity_state(state, lowered)
+
+
+async def test_concurrent_commits_never_recycle_identifiers(
+    session_factory, clean_db
+) -> None:
+    """Two concurrent stagings from the same base: the loser is
+    refused as stale, and the durable counter only ever moves forward
+    — the winner's label numbering continues monotonically after the
+    refused attempt."""
+    child = await _insert_user(session_factory)
+    repo = _repo(session_factory)
+    state = await repo.load_state(monitored_child_id=child, scope=SCOPE)
+    first = _staging(state, _entity_aliases(SCOPE, "דני"), 2)
+    second = _staging(state, _entity_aliases(SCOPE, "רונית"), 2)
+    assert await repo.commit_staged(monitored_child_id=child, staging=first) == 1
+    with pytest.raises(GuardExternalEntityStaleStateError):
+        await repo.commit_staged(monitored_child_id=child, staging=second)
+    # The next legitimate batch continues from the durable counter.
+    current = await repo.load_state(monitored_child_id=child, scope=SCOPE)
+    nxt = _staging(
+        current,
+        {**current.alias_hashes, _alias_fingerprint(SCOPE, "רונית"): "E2"},
+        3,
+    )
+    assert await repo.commit_staged(monitored_child_id=child, staging=nxt) == 2
+    final = await repo.load_state(monitored_child_id=child, scope=SCOPE)
+    assert set(final.alias_hashes.values()) == {"E1", "E2"}
+    assert final.next_entity_number == 3
+
+
+async def test_caller_managed_rollback_preserves_append_only_state(
+    session_factory, clean_db
+) -> None:
+    """A caller-managed transaction that rolls back after the insert
+    leaves the durable state untouched — the retry appends (never
+    replaces) the same mappings."""
+    child = await _insert_user(session_factory)
+    repo = _repo(session_factory)
+    state = await repo.load_state(monitored_child_id=child, scope=SCOPE)
+    staging = _staging(state, _entity_aliases(SCOPE, "דני"), 2)
+    async with session_factory() as session:
+        await repo.commit_staged(
+            monitored_child_id=child, staging=staging, session=session
+        )
+        await session.rollback()
+    reloaded = await repo.load_state(monitored_child_id=child, scope=SCOPE)
+    assert reloaded == empty_external_entity_state(SCOPE)
+    retry = _staging(reloaded, _entity_aliases(SCOPE, "דני"), 2)
+    async with session_factory() as session:
+        await repo.commit_staged(
+            monitored_child_id=child, staging=retry, session=session
+        )
+        await session.commit()
+    final = await repo.load_state(monitored_child_id=child, scope=SCOPE)
+    assert set(final.alias_hashes.values()) == {"E1"}
+    assert final.next_entity_number == 2

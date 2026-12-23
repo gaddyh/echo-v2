@@ -400,12 +400,23 @@ external-entity state types and staging contract),
 the `guard_external_entity_states` + `guard_external_entities` tables
 (migration `0091`).
 
+- **Single HMAC-secret authority**: the service is constructed with
+  the dedicated `GUARD_IDENTITY_HMAC_SECRET` and uses it EXCLUSIVELY
+  — the request contract carries no secret, so the service and both
+  registries (participant + external-entity) can never diverge on key
+  material. A state loaded under a different secret diverges
+  detectably (its alias fingerprints no longer match), and the
+  repository's key verification refuses the load/commit outright. The
+  secret is stored representation-suppressed and appears in no log,
+  error or representation.
 - **Reused runtime, not a redesign**: the service wraps the pinned
   `guardmyteen_ai` identity-pseudonymization runtime
   (`IdentityPseudonymizer` — the frozen
   `identity-pseudonymization-v3` detection prompt, plan repair loop
   and the deterministic `apply_identity_plan` transform) exactly as
-  experimentally validated (reference commit `4b36e35`, the pyproject
+  experimentally validated (reference commits `4b36e35`, `ab6586a` and
+  `b797978` — the latter two add the `monitored_child_aliases` input
+  contract and its contextual-corroboration refinement; the pyproject
   pin; the cognitive modules are byte-identical to the previous pin).
   The AI stage identifies person-name references and returns a
   structured plan; the deterministic implementation validates
@@ -447,7 +458,22 @@ the `guard_external_entity_states` + `guard_external_entities` tables
   because they share a name: the deterministic transform refuses
   plans that would give distinct same-named entities durable
   identities, and name-based fingerprints never merge distinct
-  labels.
+  labels. Staging is STRICTLY append-only (a snapshot that omits or
+  reassigns an existing mapping is refused), the E counter is
+  monotonically increasing (a lowered counter — identifier
+  recycling — is refused at both the staging conversion and the
+  repository), and `load_state` reads the state row AND its
+  mappings from ONE database snapshot (a single statement), so a
+  concurrent commit can never produce a torn read.
+- **Same-named external people across batches (known limitation)**:
+  two DIFFERENT people who share a name and appear in separate
+  batches receive the SAME durable E label — name-keyed fingerprints
+  cannot distinguish them, and name equality is explicitly NOT
+  authoritative identity resolution (pinned by a regression test).
+  Within one batch, distinct same-named entities are refused
+  outright. Authoritative disambiguation requires roster evidence
+  (Phase 2C); until then the conflation risk is accepted and
+  documented, never silently resolved.
 - **E-to-P promotion limitation (deliberate)**: when a person
   previously labeled E later joins the roster (the Phase 2A registry
   allocates a P label), the E mapping does NOT become the P label —
@@ -456,6 +482,39 @@ the `guard_external_entity_states` + `guard_external_entities` tables
   (persisted messages are never silently rewritten). The same human
   can hold an E label in one scope and a P label in another; name
   similarity never establishes the equivalence.
+- **Known child aliases reach the detector**: the request carries
+  the child's known nicknames and the service passes them through
+  the pinned runtime's SUPPORTED structured input contract
+  (`context.monitored_child_aliases` — added in the pinned runtime
+  revisions `ab6586a`/`b797978`; the prompt explains the contract: a mention
+  matching a listed alias is `monitored_child` unless a roster
+  participant carries that same name (the collision rules); a close
+  single-character typo or expressive elongation additionally
+  requires contextual corroboration in the conversation). The
+  Echo-side deterministic protection is preserved unchanged: a plan
+  that would REPLACE a known child alias with a P/E label is
+  refused (exact, elongated and Hebrew-prefixed alias matching via
+  the pinned runtime's own semantics; typo tolerance is
+  model-level only — deterministic matching deliberately excludes
+  fuzzy distance, so an unmatched typo relies on the model's
+  classification and the review contract). Same-name collision
+  detection is unchanged: an alias or name shared with a roster
+  participant stays ambiguous.
+- **Deterministic ambiguity resolution (no model call)**: exactly the
+  two ambiguity classes the validated runtime defines as safe are
+  settled automatically — (1) an ambiguous mention corroborated as a
+  known child alias with NO roster collision resolves to
+  `monitored_child` (the text was preserved either way; only status
+  and counts change), and (2) an ambiguous mention matching a roster
+  alias that SEVERAL participants share resolves to `other_person`
+  (pseudonymized as an external entity — the runtime's own guidance;
+  never a guessed P identifier). Every amended plan is re-validated
+  by the pinned deterministic transform and the child-alias
+  protection; a failed or protection-violating amendment is discarded
+  in favor of the original review-required candidate. Every OTHER
+  ambiguity still requires review — the resolver never guesses a
+  participant, never weakens child protection, and adds no model
+  call. `auto_resolved_ambiguous` on the result reports the count.
 - **Result and failure contract**: explicit statuses — `ready`
   (validated plan applied; staged entity state included), 
   `review_required` (candidate messages returned for review only —
@@ -465,10 +524,17 @@ the `guard_external_entity_states` + `guard_external_entities` tables
   child-alias protection). Results carry role counts, the coverage
   candidate count, model calls, token usage (provider-reported;
   `None` = missing telemetry, never zero), latency and a sanitized
-  failure code — never raw content, names or identifiers. A
-  deterministic Echo-side guard additionally refuses any plan that
-  would REPLACE a known child alias (nickname) with a P/E label,
-  using the pinned runtime's own surface-matching semantics.
+  failure code — never raw content, names or identifiers. Message
+  texts, the request and transformed messages are
+  representation-suppressed (`repr=False`) so they cannot leak
+  through logs, tracebacks or debug dumps; captured-log tests pin
+  this. Roster and child aliases are validated name-shaped —
+  identifier-shaped values (phone numbers, JID/LID shapes) are
+  refused before any model call, so raw identifiers never reach the
+  model through the roster or alias channel. A deterministic
+  Echo-side guard additionally refuses any plan that would REPLACE
+  a known child alias (nickname) with a P/E label, using the pinned
+  runtime's own surface-matching semantics.
 - **Model calls stay outside database transactions** (the Phase 2C
   commit contract): load state → pseudonymize with no transaction
   open → when (and only when) `ready`, commit the staged entity
@@ -489,6 +555,16 @@ the `guard_external_entity_states` + `guard_external_entities` tables
   and never routed to an unapproved provider; the AI usage ledger
   wiring lands with Phase 2C (result-level token reporting is
   implemented).
+- **Redaction requirements deferred to Phase 2C (explicit)**: this
+  stage pseudonymizes PERSON NAMES only. Phone numbers, URLs,
+  addresses and locations INSIDE message text, chat display names
+  and media-derived content are out of scope (the validated
+  runtime's documented boundary) and flow as authorized
+  analyzer-input message content — pinned by a passthrough test.
+  Phase 2C must decide and implement any additional text redaction
+  BEFORE the first durable database write if the privacy policy
+  requires it; the identity channels (senders, roster, aliases,
+  scope) are already identifier-free by validation.
 - **Evaluation**: CI covers the service adapter with mocked
   providers (participant references, child nicknames/typos,
   same-name participants, Hebrew homonyms/prefixes/elongations,

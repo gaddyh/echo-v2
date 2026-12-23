@@ -33,23 +33,41 @@ Division of authority:
   request (see ``guard_external_entity_registry.py``): consistent
   across batches, restarts and days — no rotation.
 
+HMAC secret authority (single source): the service is constructed
+with the dedicated ``GUARD_IDENTITY_HMAC_SECRET`` and uses it
+EXCLUSIVELY — the request never carries a secret, so the service and
+both registries (participant + external-entity) can never diverge on
+key material. A request built against state loaded under a different
+secret refuses loudly (scope-binding failure), never a silently
+forked namespace. The secret appears in no log, error or
+representation.
+
 Input privacy boundary: never send raw phone numbers, JIDs or LIDs to
 the model. Senders are validated P identifiers (or the monitored-child
-marker), the chat scope is an opaque token, the roster carries only
-display names/aliases from a trusted upstream source, and previously
-pseudonymized context messages are passed through byte-identically.
+marker), roster/child aliases are validated name-shaped values
+(identifier-shaped aliases are refused), the chat scope is an opaque
+token, and previously pseudonymized context messages are passed
+through byte-identically. Known child aliases reach the detector
+through the pinned runtime's supported
+``context.monitored_child_aliases`` input contract.
 
 Result contract: explicit statuses ``ready`` / ``review_required`` /
 ``unresolved``; transformed messages and staged entity state are
 returned ONLY when the deterministic transform fully succeeded, and
 the staged entity state only on ``ready`` — a ``review_required`` or
 ``unresolved`` run never commits candidate transformations or entity
-state (no raw-data fallback, no partial persistence). Model calls run
-OUTSIDE any database transaction: the caller loads registry state
-first, calls this service with no transaction open, and commits the
-staged state + transformed messages in ONE caller-managed transaction
-afterwards (the Phase 2C commit contract). No raw message content,
-names or identifiers ever appear in logs, errors or failure codes.
+state (no raw-data fallback, no partial persistence). Deterministic
+ambiguity resolution (child-alias corroboration and same-name
+participant collisions — the two classes the validated runtime itself
+defines as safe) converts review runs to ready WITHOUT another model
+call and without guessing a specific participant; every other
+ambiguity still requires review. Model calls run OUTSIDE any database
+transaction: the caller loads registry state first, calls this
+service with no transaction open, and commits the staged state +
+transformed messages in ONE caller-managed transaction afterwards
+(the Phase 2C commit contract). No raw message content, names or
+identifiers ever appear in logs, errors, failure codes or object
+representations.
 
 Legacy operation: nothing constructs this service unless
 ``GUARD_PSEUDONYMIZATION_MODEL`` is explicitly configured — zero AI
@@ -65,9 +83,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Literal, Protocol
 
@@ -76,11 +95,17 @@ from guardmyteen_ai.identity_pseudonymizer import (
 )
 from guardmyteen_ai.identity_pseudonymizer import (
     ChatIdentityRegistry,
+    IdentityPlan,
+    IdentityPlanError,
     IdentityPseudonymizer,
     IdentityRun,
+    _alias_matches,
 )
 from guardmyteen_ai.identity_pseudonymizer import (
     _matches_child_variant as _surface_matches_child_variant,
+)
+from guardmyteen_ai.identity_pseudonymizer import (
+    apply_identity_plan as _apply_identity_plan,
 )
 from guardmyteen_ai.pseudonymization import _normalized
 
@@ -114,7 +139,7 @@ _logger = logging.getLogger("echo_v2.services.guard_pseudonymization")
 #: Service (adapter) version — bumped when this module's mapping or
 #: contract changes. The detection prompt/plan semantics are the
 #: pinned package's own ``identity-pseudonymization-v3`` version.
-GUARD_PSEUDONYMIZATION_SERVICE_VERSION = "2026-12-23.1"
+GUARD_PSEUDONYMIZATION_SERVICE_VERSION = "2026-12-23.2"
 
 #: The monitored-child sender marker on request messages (mapped to
 #: the envelope form ``"<child name> (monitored child)"`` — the exact
@@ -126,15 +151,24 @@ CHAT_TYPES = ("private", "group", "newsletter")
 
 # Resource bounds — the input contract. The context cap is the Phase 2B
 # requirement (up to 10 previously pseudonymized context messages);
-# the new-message and total caps mirror the validated WAHA replay
-# harness (40 new per chat) and the pinned runtime's envelope bound
-# (70 total messages).
+# the new-message cap mirrors the validated WAHA replay harness (40
+# new per chat). Together they stay under the pinned runtime's own
+# 70-message envelope bound.
 MAX_CONTEXT_MESSAGES = 10
 MAX_NEW_MESSAGES = 40
-MAX_TOTAL_MESSAGES = 70
 
 #: The roster bound the pinned runtime enforces (serialized bytes).
 MAX_ROSTER_BYTES = 100_000
+
+#: Known child aliases are bounded like the runtime's envelope
+#: contract (name-shaped values, never the configured name itself).
+MAX_CHILD_ALIASES = 16
+
+#: Identifier-shaped values are never display names: an ASCII-digit
+#: token (a phone number) or anything containing ``@`` (a JID/LID
+#: shape) is refused as a roster or child alias — raw identifiers
+#: never reach the model through the roster or alias channel.
+_IDENTIFIER_SHAPED = re.compile(r"[0-9]{4,}|.*@.*")
 
 #: Configuration (requirement: dedicated pseudonymization settings).
 GUARD_PSEUDONYMIZATION_MODEL_ENV = "GUARD_PSEUDONYMIZATION_MODEL"
@@ -217,34 +251,40 @@ class GuardPseudonymizationMessage:
     identifier (``P[1-9][0-9]{0,3}``) or the monitored-child marker —
     never a raw JID, phone number or LID (validated before any model
     call). ``timestamp`` is optional caller metadata echoed back
-    verbatim — never sent to the model.
+    verbatim — never sent to the model. The message TEXT is sensitive
+    content: excluded from representations (``repr=False``) so it can
+    never leak through logs, tracebacks or debug dumps.
     """
 
     message_id: str
     sender: str
-    text: str
+    text: str = field(repr=False)
     timestamp: datetime | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class GuardPseudonymizationRequest:
-    """The standalone pseudonymization input contract.
+    """The standalone pseudonymization input contract (sensitive:
+    repr-suppressed — carries the child's name, roster display names
+    and raw message text).
 
     Received per (monitored child, chat) batch: the monitored child's
     identity (configured name and known aliases — preserved verbatim,
-    never replaced), the opaque chat scope, new messages with
-    authoritative preallocated P identifiers, the trusted-upstream
-    participant roster (P identifier → known display names/aliases),
-    up to 10 previously pseudonymized context messages (passed
-    through byte-identically, never re-transformed) and the existing
-    external-entity registry state for the scope.
+    never replaced, and supplied to the detector through the pinned
+    runtime's ``monitored_child_aliases`` input contract), the opaque
+    chat scope, new messages with authoritative preallocated P
+    identifiers, the trusted-upstream participant roster (P identifier
+    → known display names/aliases), up to 10 previously pseudonymized
+    context messages (passed through byte-identically, never
+    re-transformed) and the existing external-entity registry state
+    for the scope. The request never carries an HMAC secret — the
+    service's configured secret is the single key authority.
     """
 
     monitored_child_name: str
     chat_type: str
     scope: str
     new_messages: tuple[GuardPseudonymizationMessage, ...]
-    hmac_secret: bytes
     participant_roster: Mapping[str, Sequence[str]] = field(default_factory=dict)
     monitored_child_aliases: tuple[str, ...] = ()
     context_messages: tuple[GuardPseudonymizationMessage, ...] = ()
@@ -257,26 +297,33 @@ class GuardPseudonymizationResult:
 
     ``status`` is ``ready`` (validated plan applied; staged entity
     state included — the caller MAY commit it), ``review_required``
-    (validated plan applied, but coverage gaps or ambiguous mentions
-    need human attention; the candidate messages are returned for
+    (validated plan applied, but coverage gaps or unresolved ambiguous
+    mentions need attention; the candidate messages are returned for
     review only — NEVER committed, no staged entity state) or
     ``unresolved`` (no candidate: invalid input, invalid/unrepaired
     plan, provider failure, timeout or a child-alias protection
-    refusal). ``counts`` are the deterministic role counts;
+    refusal). ``auto_resolved_ambiguous`` counts ambiguous mentions
+    the deterministic resolver settled (child-alias corroboration or
+    same-name participant collisions — never a guessed participant).
+    ``counts`` are the deterministic role counts;
     ``coverage_candidate_count`` counts boundary-valid occurrences of
     already-detected/roster names the plan did not classify
     (candidates, not confirmed misses). Token usage is reported when
     the provider reports it (``None`` = missing telemetry, never
     zero). ``failure_code`` is sanitized — never raw content, names or
-    identifiers.
+    identifiers. Transformed message texts are sensitive:
+    representation-suppressed.
     """
 
     status: Literal["ready", "review_required", "unresolved"]
     service_version: str
-    messages: tuple[GuardPseudonymizationMessage, ...] | None = None
+    messages: tuple[GuardPseudonymizationMessage, ...] | None = field(
+        default=None, repr=False
+    )
     staged_entity_state: GuardExternalEntityStaging | None = None
     counts: Mapping[str, int] = field(default_factory=dict)
     coverage_candidate_count: int = 0
+    auto_resolved_ambiguous: int = 0
     calls: int = 0
     input_tokens: int | None = None
     output_tokens: int | None = None
@@ -290,6 +337,19 @@ class PseudonymizationProvider(Protocol):
     async def complete_structured(self, **kwargs: Any) -> Any: ...
 
 
+@dataclass(frozen=True, repr=False)
+class _HmacSecretKey:
+    """The dedicated HMAC secret, representation-suppressed.
+
+    The raw key bytes reach the pinned runtime's registry APIs and
+    nothing else — never a log line, an error, a trace or an object
+    representation (``repr=False`` keeps ``repr(service)``,
+    ``repr(vars(service))`` and accidental debug dumps clean).
+    """
+
+    value: bytes
+
+
 class GuardPseudonymizationService:
     """The standalone pseudonymization service.
 
@@ -299,8 +359,21 @@ class GuardPseudonymizationService:
     pseudonymization is explicitly enabled
     (``GUARD_PSEUDONYMIZATION_MODEL``). ``hmac_secret`` is the SAME
     dedicated ``GUARD_IDENTITY_HMAC_SECRET`` the participant and
-    external-entity registries use (the entity state and its scope
-    fingerprint are keyed by it).
+    external-entity registries use — the single key authority for
+    every fingerprint this service computes or verifies (requests
+    never carry secrets).
+
+    ``auto_resolve_ambiguities`` (default on) deterministically
+    settles exactly the two ambiguity classes the validated runtime
+    defines as safe — an ambiguous mention corroborated as a known
+    child alias (preserved verbatim; no text change, and never when a
+    roster participant shares the name) and an ambiguous mention
+    matching a roster alias that SEVERAL participants share (pseudonymized
+    as an external entity, matching the runtime's own guidance; never
+    a guessed P identifier). Both resolutions are re-validated by the
+    pinned deterministic transform before acceptance; any other
+    ambiguity still requires review. No extra model call, no
+    raw-data fallback.
     """
 
     def __init__(
@@ -311,6 +384,7 @@ class GuardPseudonymizationService:
         hmac_secret: bytes,
         timeout_seconds: float = DEFAULT_GUARD_PSEUDONYMIZATION_TIMEOUT_SECONDS,
         max_concurrency: int = DEFAULT_GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY,
+        auto_resolve_ambiguities: bool = True,
     ) -> None:
         if not isinstance(hmac_secret, bytes) or len(hmac_secret) < 32:
             raise ValueError(
@@ -324,9 +398,10 @@ class GuardPseudonymizationService:
             max_concurrency=max_concurrency,
         )
         self._model = model
-        self._hmac_secret = hmac_secret
+        self._hmac_secret = _HmacSecretKey(hmac_secret)
         self._timeout_seconds = timeout_seconds
         self._max_concurrency = max_concurrency
+        self._auto_resolve_ambiguities = auto_resolve_ambiguities
 
     @property
     def model(self) -> str:
@@ -356,6 +431,7 @@ class GuardPseudonymizationService:
             staged: GuardExternalEntityStaging | None = None,
             counts: Mapping[str, int] | None = None,
             coverage: int = 0,
+            auto_resolved: int = 0,
         ) -> GuardPseudonymizationResult:
             return GuardPseudonymizationResult(
                 status=status,
@@ -364,6 +440,7 @@ class GuardPseudonymizationService:
                 staged_entity_state=staged,
                 counts=counts or {},
                 coverage_candidate_count=coverage,
+                auto_resolved_ambiguous=auto_resolved,
                 calls=(run.calls if run is not None else 0),
                 input_tokens=(run.input_tokens if run is not None else None),
                 output_tokens=(run.output_tokens if run is not None else None),
@@ -396,8 +473,18 @@ class GuardPseudonymizationService:
                 (*request.context_messages, *request.new_messages), start=1
             )
         ]
+        envelope_context: dict[str, Any] = {
+            "chat_type": request.chat_type,
+            "monitored_child_name": child,
+        }
+        if request.monitored_child_aliases:
+            # The pinned runtime's supported structured input contract
+            # for known child nicknames — trusted corroborating data.
+            envelope_context["monitored_child_aliases"] = list(
+                request.monitored_child_aliases
+            )
         conversation = {
-            "context": {"chat_type": request.chat_type, "monitored_child_name": child},
+            "context": envelope_context,
             "previous_messages": envelope_messages[:context_count],
             "latest_messages": envelope_messages[context_count:],
         }
@@ -407,15 +494,18 @@ class GuardPseudonymizationService:
         }
         try:
             package_state = package_external_entity_state(
-                request.hmac_secret, entity_state
+                self._hmac_secret.value, entity_state
             )
             registry = ChatIdentityRegistry(
-                key=request.hmac_secret,
+                key=self._hmac_secret.value,
                 scope=entity_state.scope,
                 state=package_state,
             )
         except ValueError:
-            # Sanitized: package errors never embed content.
+            # Sanitized: package errors never embed content. A state
+            # loaded under a DIFFERENT secret fails its scope binding
+            # here — the single-secret authority guarantees the
+            # service and both registries can never diverge.
             return result("unresolved", failure_code="registry_state_invalid")
 
         # -- 3. Run the pinned detector (AI + deterministic plan) -----
@@ -433,18 +523,59 @@ class GuardPseudonymizationService:
         # -- 4. Deterministic child-alias protection (Echo-side) -----
         # The pinned runtime deterministically protects the configured
         # child NAME; known aliases are protected here: a plan that
-        # would REPLACE a known child alias (nickname) with a P/E
-        # label is refused — no candidate, conservative, sanitized.
+        # would REPLACE a known child alias (nickname) with a P/E label
+        # is refused — no candidate, conservative, sanitized.
         if self._plan_replaces_child_alias(run.plan, request):
             return result("unresolved", run=run, failure_code="child_alias_protection")
 
-        # -- 5. Staged entity state ----------------------------------
+        # -- 5. Deterministic ambiguity resolution (no model call) ----
+        plan = run.plan
+        auto_resolved = 0
+        if run.status == "review_required" and self._auto_resolve_ambiguities:
+            resolved = self._resolve_ambiguous_mentions(plan, request)
+            if resolved is not None:
+                try:
+                    (
+                        resolved_output,
+                        resolved_counts,
+                        resolved_gaps,
+                        resolved_state,
+                    ) = _apply_identity_plan(
+                        conversation, resolved, roster=roster, registry=registry
+                    )
+                    if self._plan_replaces_child_alias(resolved, request):
+                        raise IdentityPlanError("child alias protection")
+                    auto_resolved = sum(
+                        1
+                        for before, after in zip(plan.mentions, resolved.mentions)
+                        if before.role == "ambiguous" and after.role != "ambiguous"
+                    )
+                    run = replace(
+                        run,
+                        status=(
+                            "review_required"
+                            if resolved_gaps or resolved_counts.get("ambiguous")
+                            else "ready"
+                        ),
+                        conversation=resolved_output,
+                        counts=resolved_counts,
+                        coverage_candidates=resolved_gaps,
+                        registry_state=resolved_state,
+                    )
+                    plan = resolved
+                except (IdentityPlanError, ValueError, TypeError, KeyError):
+                    # The amended plan failed the deterministic
+                    # validation: keep the ORIGINAL review-required
+                    # candidate — never a downgraded fallback.
+                    auto_resolved = 0
+
+        # -- 6. Staged entity state ----------------------------------
         try:
             staged = staged_external_entity_state(entity_state, run.registry_state)
         except ValueError:
             return result("unresolved", run=run, failure_code="registry_state_invalid")
 
-        # -- 6. Map the transform back onto the caller's messages ----
+        # -- 7. Map the transform back onto the caller's messages ----
         output = run.conversation
         if (
             output["previous_messages"] != conversation["previous_messages"]
@@ -499,6 +630,7 @@ class GuardPseudonymizationService:
             staged=staged if status == "ready" else None,
             counts=dict(run.counts),
             coverage=len(run.coverage_candidates),
+            auto_resolved=auto_resolved,
         )
 
     # -- internal helpers ------------------------------------------------
@@ -507,6 +639,8 @@ class GuardPseudonymizationService:
         """Validate the input contract; a sanitized failure code or None."""
         child = request.monitored_child_name
         if not isinstance(child, str) or not child.strip() or len(child) > 128:
+            return "invalid_input"
+        if _IDENTIFIER_SHAPED.fullmatch(child):
             return "invalid_input"
         if request.chat_type not in CHAT_TYPES:
             return "invalid_input"
@@ -518,10 +652,14 @@ class GuardPseudonymizationService:
         context = request.context_messages
         if len(context) > MAX_CONTEXT_MESSAGES:
             return "invalid_input"
-        if len(context) + len(request.new_messages) > MAX_TOTAL_MESSAGES:
+        if len(request.monitored_child_aliases) > MAX_CHILD_ALIASES:
             return "invalid_input"
-        if not isinstance(request.hmac_secret, bytes) or len(request.hmac_secret) < 32:
-            return "invalid_input"
+        for alias in request.monitored_child_aliases:
+            # Known child aliases follow the pinned runtime's envelope
+            # contract: name-shaped, and never the configured name
+            # itself (it is already authoritative).
+            if not _is_name_shaped(alias, child) or alias == child:
+                return "invalid_input"
         seen_ids: set[str] = set()
         for message in (*context, *request.new_messages):
             if not isinstance(message, GuardPseudonymizationMessage):
@@ -556,13 +694,16 @@ class GuardPseudonymizationService:
             if not aliases:
                 return "invalid_input"
             for alias in aliases:
-                if not isinstance(alias, str) or not alias.strip() or len(alias) > 128:
+                if not _is_name_shaped(alias, None):
+                    # Identifier-shaped values (phone numbers, JID/LID
+                    # shapes) are never display names — refused before
+                    # any model call. A roster alias MAY equal the
+                    # configured child name (the validated same-name
+                    # collision case — the deterministic layer keeps it
+                    # ambiguous).
                     return "invalid_input"
         if len(json.dumps(dict(roster), ensure_ascii=False)) > MAX_ROSTER_BYTES:
             return "invalid_input"
-        for alias in request.monitored_child_aliases:
-            if not isinstance(alias, str) or not alias.strip() or len(alias) > 128:
-                return "invalid_input"
         state = request.external_entity_state
         if not isinstance(state, GuardExternalEntityState):
             return "invalid_input"
@@ -573,6 +714,15 @@ class GuardPseudonymizationService:
         ):
             return "registry_runtime_mismatch"
         return None
+
+    def _child_words(self, request: GuardPseudonymizationRequest) -> set[str]:
+        """The normalized child name and known-alias surface words."""
+        words = set()
+        for alias in (request.monitored_child_name, *request.monitored_child_aliases):
+            normalized = _normalized(alias)
+            words.add(normalized)
+            words.update(normalized.split())
+        return words
 
     def _plan_replaces_child_alias(
         self, plan: Any, request: GuardPseudonymizationRequest
@@ -587,11 +737,10 @@ class GuardPseudonymizationService:
         """
         if not request.monitored_child_aliases:
             return False
-        alias_words: set[str] = set()
-        for alias in request.monitored_child_aliases:
-            normalized = _normalized(alias)
-            alias_words.add(normalized)
-            alias_words.update(normalized.split())
+        alias_words = self._child_words(request)
+        alias_words.discard(_normalized(request.monitored_child_name))
+        if not alias_words:
+            return False
         mentions = getattr(plan, "mentions", None) or []
         for mention in mentions:
             role = getattr(mention, "role", None)
@@ -601,6 +750,104 @@ class GuardPseudonymizationService:
             if _surface_matches_child_variant(surface, alias_words):
                 return True
         return False
+
+    def _resolve_ambiguous_mentions(
+        self, plan: IdentityPlan, request: GuardPseudonymizationRequest
+    ) -> IdentityPlan | None:
+        """Deterministically settle the two SAFE ambiguity classes.
+
+        Class 1 — child-alias corroboration: an ambiguous mention
+        whose surface matches a known child alias (the pinned
+        runtime's matching: exact normalization, expressive
+        elongation, attached Hebrew prefixes) while NO roster
+        participant matches the surface, resolves to
+        ``monitored_child`` (the mention is preserved either way —
+        only the status and counts change; same-name collisions with
+        the roster stay ambiguous).
+
+        Class 2 — same-name participant collision: an ambiguous
+        mention whose surface matches SEVERAL roster participants
+        (never uniquely one) resolves to ``other_person`` with a fresh
+        local entity id — the pinned runtime's own guidance for an
+        unidentifiable participant (never a guessed P identifier).
+
+        Everything else returns ``None`` (unchanged — still requires
+        review). The amended plan is re-validated by the pinned
+        deterministic transform by the caller; a failed amendment is
+        discarded in favor of the original plan.
+        """
+        mentions = list(plan.mentions)
+        if not any(mention.role == "ambiguous" for mention in mentions):
+            return None
+        child_words = self._child_words(request)
+        by_alias: dict[str, set[str]] = {}
+        for participant, aliases in request.participant_roster.items():
+            for alias in aliases:
+                by_alias.setdefault(_normalized(alias), set()).add(participant)
+
+        def matching_participants(surface: str) -> set[str]:
+            return {
+                participant
+                for alias, participants in by_alias.items()
+                if _alias_matches(surface, alias)
+                for participant in participants
+            }
+
+        next_local_entity = 1 + max(
+            (
+                int(mention.entity_id[1:])
+                for mention in mentions
+                if mention.role == "other_person" and mention.entity_id
+            ),
+            default=0,
+        )
+        changed = False
+        for index, mention in enumerate(mentions):
+            if mention.role != "ambiguous":
+                continue
+            participants = matching_participants(mention.surface)
+            if not participants and _surface_matches_child_variant(
+                mention.surface, child_words
+            ):
+                # Class 1: corroborated child alias, no competing
+                # roster identity — preserve as the monitored child.
+                mentions[index] = mention.model_copy(
+                    update={
+                        "role": "monitored_child",
+                        "entity_id": None,
+                        "evidence_message_id": None,
+                    }
+                )
+                changed = True
+            elif len(participants) > 1:
+                # Class 2: a roster alias several participants share —
+                # an unidentifiable person, never a guessed P link.
+                mentions[index] = mention.model_copy(
+                    update={
+                        "role": "other_person",
+                        "entity_id": f"E{next_local_entity}",
+                        "evidence_message_id": None,
+                    }
+                )
+                next_local_entity += 1
+                changed = True
+        if not changed:
+            return None
+        return IdentityPlan(mentions=mentions)
+
+
+def _is_name_shaped(alias: object, child: str | None) -> bool:
+    """A display-name-shaped value: non-blank, bounded and never
+    identifier-shaped (phone numbers and JID/LID shapes are refused
+    — raw identifiers never reach the model through the roster or
+    alias channel). ``child`` is only checked for the child-alias
+    channel (roster aliases may legitimately collide with the child
+    name — the validated same-name collision case)."""
+    if not isinstance(alias, str) or not alias.strip() or len(alias) > 128:
+        return False
+    if child is not None and alias == child:
+        return False
+    return not _IDENTIFIER_SHAPED.fullmatch(alias)
 
 
 def build_guard_pseudonymization_service(

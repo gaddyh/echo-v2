@@ -44,11 +44,13 @@ prod = [
     # project deliberately keeps requires-python >= 3.10 (see AGENTS.md)
     # — the environment marker installs it only where the runtime
     # supports it (CI and production are Python 3.13). Never track the
-    # branch head; always a commit SHA. The 4b36e35 pin adds the
+    # branch head; always a commit SHA. The 4b36e35 pin added the
     # identity-pseudonymization modules (Phase 2B) on top of the frozen
-    # cognitive runtime; the cognitive modules are byte-identical to the
-    # previous 979a50c pin.
-    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@4b36e359c075d9b5cb5541adbbbc824ca3596c75 ; python_version >= '3.12'",
+    # cognitive runtime; ab6586a/b797978 add the
+    # monitored_child_aliases input contract and its contextual-
+    # corroboration refinement (Phase 2B review). The cognitive
+    # modules are byte-identical to the original 979a50c pin.
+    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@b797978606c635aba37d89766271992dae2f78c9 ; python_version >= '3.12'",
 ]
 dev = [
     "pytest>=7.0",
@@ -71,7 +73,7 @@ dev = [
     "langsmith==0.16.7",
     "google-genai>=1.0.0",
     "pyyaml>=6.0",
-    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@4b36e359c075d9b5cb5541adbbbc824ca3596c75 ; python_version >= '3.12'",
+    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@b797978606c635aba37d89766271992dae2f78c9 ; python_version >= '3.12'",
 ]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

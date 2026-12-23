@@ -128,11 +128,11 @@ def _request_for(case: dict[str, Any]) -> GuardPseudonymizationRequest:
         chat_type=conversation["context"].get("chat_type", "group"),
         scope=scope,
         new_messages=tuple(messages[split:]),
-        hmac_secret=_eval_secret(),
         participant_roster={
             participant: list(aliases)
             for participant, aliases in case.get("roster", {}).items()
         },
+        monitored_child_aliases=tuple(case.get("monitored_child_aliases", ())),
         context_messages=tuple(messages[:split]),
         external_entity_state=GuardExternalEntityState(
             scope=scope,
@@ -197,8 +197,12 @@ async def run(
             record: dict[str, Any] = {
                 "case_id": case["case_id"],
                 "category": case.get("category", "uncategorized"),
+                "source_cluster": case.get("source_cluster"),
                 "rep": repetition,
             }
+            if "pair_id" in case:
+                record["pair_id"] = case["pair_id"]
+                record["contrast_side"] = case.get("contrast_side")
             try:
                 result = await service.pseudonymize(_request_for(case))
                 record.update(
@@ -208,7 +212,9 @@ async def run(
                         "failure_code": result.failure_code,
                         "counts": dict(result.counts),
                         "calls": result.calls,
+                        "retries": max(0, result.calls - 1),
                         "coverage_candidates": result.coverage_candidate_count,
+                        "auto_resolved_ambiguous": result.auto_resolved_ambiguous,
                         "input_tokens": result.input_tokens,
                         "output_tokens": result.output_tokens,
                         "latency_ms": round(result.latency_ms, 1),
@@ -225,7 +231,18 @@ async def run(
             outcome = "passed" if record["passed"] else "failed"
             totals["all"][outcome] += 1
             totals[record["category"]][outcome] += 1
-            totals["all"]["calls"] += record.get("calls", 0)
+            for metric in (
+                "calls",
+                "retries",
+                "coverage_candidates",
+                "auto_resolved_ambiguous",
+                "latency_ms",
+            ):
+                totals["all"][metric] += record.get(metric, 0) or 0
+            if record.get("status") == "review_required":
+                totals["all"]["review_required"] += 1
+            if record.get("failure_code") == "child_alias_protection":
+                totals["all"]["child_alias_protection"] += 1
             rows.append(record)
             print(
                 f"{len(rows)}/{len(data['cases']) * repeat} "
@@ -241,10 +258,56 @@ async def run(
             for case in data["cases"]
         )
     )
+    summary: dict[str, Any] = {key: dict(value) for key, value in totals.items()}
+    # Contrast-pair discipline (both sides of a minimal pair must
+    # pass — correlated cases never count as independent evidence).
+    pairs: dict[tuple[Any, Any], list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        if row.get("pair_id"):
+            pairs[(row["rep"], row["pair_id"])].append(row)
+    if pairs:
+        summary["contrast_pairs"] = {
+            "pairs": len(pairs),
+            "both_passed": sum(
+                len(pair) == 2 and all(item["passed"] for item in pair)
+                for pair in pairs.values()
+            ),
+        }
+    # Operation metrics: mean latency, token totals, retry rate and
+    # the review burden (dimensions only, never content).
+    latencies = [row["latency_ms"] for row in rows if "latency_ms" in row]
+    input_tokens = [
+        row["input_tokens"] for row in rows if row.get("input_tokens") is not None
+    ]
+    output_tokens = [
+        row["output_tokens"] for row in rows if row.get("output_tokens") is not None
+    ]
+    summary["operations"] = {
+        "mean_latency_ms": (
+            round(sum(latencies) / len(latencies), 1) if latencies else None
+        ),
+        "total_input_tokens": sum(input_tokens) if input_tokens else None,
+        "total_output_tokens": sum(output_tokens) if output_tokens else None,
+        "token_telemetry_missing_rows": sum(
+            1 for row in rows if row.get("input_tokens") is None
+        ),
+        "retry_rate": (
+            round(totals["all"]["retries"] / max(totals["all"]["calls"], 1), 3)
+        ),
+        "review_required": totals["all"]["review_required"],
+        "review_rate": round(
+            totals["all"]["review_required"]
+            / max(totals["all"]["passed"] + totals["all"]["failed"], 1),
+            3,
+        ),
+        "missed_name_candidates": totals["all"]["coverage_candidates"],
+        "auto_resolved_ambiguous": totals["all"]["auto_resolved_ambiguous"],
+        "child_alias_protection_refusals": totals["all"]["child_alias_protection"],
+    }
     return {
         "dataset_version": data["version"],
         "repeat": repeat,
-        "summary": {key: dict(value) for key, value in totals.items()},
+        "summary": summary,
         "rows": rows,
     }
 
@@ -370,7 +433,7 @@ def main() -> int:
     print(f"results written to {output}")
     if args.baseline:
         compare_baseline(results, load_dataset_results(args.baseline))
-    return 1 if results["summary"]["all"]["failed"] else 0
+    return 1 if results["summary"]["all"].get("failed") else 0
 
 
 def load_dataset_results(path: Path) -> dict[str, Any]:
