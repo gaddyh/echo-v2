@@ -78,16 +78,28 @@ class _Completion:
     output_tokens: int
 
 
+FAIL_MARKER = "צאטכושל"
+
+
 class InjectedProvider:
     """A latency/failure-injecting stand-in for the pseudonymization
     model (empty plans — deterministic passthrough texts; the
-    orchestrator, registries and HTTP path are fully real)."""
+    orchestrator, registries and HTTP path are fully real). The
+    optional marker fails exactly the chunk whose conversation text
+    contains it — per-(child, chat) failure injection."""
 
     def __init__(
-        self, *, latency_seconds: float = 0.05, fail_all: bool = False
+        self,
+        *,
+        latency_seconds: float = 0.05,
+        fail_all: bool = False,
+        marker_failures: int = 1,
     ) -> None:
         self.latency_seconds = latency_seconds
         self.fail_all = fail_all
+        # The marker fails only its first N calls (a transient per-chat
+        # outage); later redeliveries of the same chunk succeed.
+        self.marker_failures = marker_failures
         self.calls = 0
 
     async def complete_structured(self, **kwargs: Any) -> _Completion:
@@ -96,8 +108,11 @@ class InjectedProvider:
 
         self.calls += 1
         await asyncio.sleep(self.latency_seconds)
-        if self.fail_all:
-            raise ProviderError("synthetic outage")
+        if self.fail_all or (
+            FAIL_MARKER in kwargs["data"] and self.marker_failures > 0
+        ):
+            self.marker_failures -= 1
+            raise ProviderError("synthetic per-chat outage")
         return _Completion(
             decision=IdentityPlan(mentions=[]),
             model="synthetic-http-model",
@@ -106,8 +121,10 @@ class InjectedProvider:
         )
 
 
-def _envelope(body: str, *, sender: str | None = "972501234567@lid") -> str:
-    info: dict[str, Any] = {"Chat": CHAT, "IsFromMe": False, "IsGroup": True}
+def _envelope(
+    body: str, *, sender: str | None = "972501234567@lid", chat: str = CHAT
+) -> str:
+    info: dict[str, Any] = {"Chat": chat, "IsFromMe": False, "IsGroup": True}
     if sender is not None:
         info["Sender"] = sender
         info["PushName"] = "דנה"
@@ -116,12 +133,18 @@ def _envelope(body: str, *, sender: str | None = "972501234567@lid") -> str:
     )
 
 
-def _http_message(message_id: str, body: str, *, seq: int = 1) -> dict[str, Any]:
-    data = _envelope(body)
+def _http_message(
+    message_id: str,
+    body: str,
+    *,
+    seq: int = 1,
+    chat: str = CHAT,
+) -> dict[str, Any]:
+    data = _envelope(body, chat=chat)
     return {
         "session": SESSION,
         "id": message_id,
-        "jid": CHAT,
+        "jid": chat,
         "timestamp": (NOW + timedelta(minutes=seq)).isoformat(),
         "from_me": 0,
         "is_real": 0,
@@ -357,7 +380,65 @@ async def test_http_stable_concurrent_overlapping_batches(
         assert count == 1 or (label == "P1" and count == 2), rows
 
 
-def test_http_stable_timeout_ladder_is_compatible() -> None:
+async def test_http_stable_partial_ack_one_chat_fails(
+    session_factory, clean_db
+) -> None:
+    """TRUE partial ACK over real HTTP: a mixed-chat batch where one
+    chat's pseudonymization chunk FAILS and another chat's succeeds.
+    The response is 200 (something durable was committed) whose ACK
+    list carries EXACTLY the healthy chat's message; the failed
+    chat's message is never ACKed, stays absent from the inbox and
+    holds behind a bounded failure record for redelivery."""
+    _child_id, users = await _seed_child(session_factory)
+    provider = InjectedProvider()
+    app = _http_app(session_factory, users, provider)
+    other_chat = "120363012345678902@g.us"
+    healthy = _http_message("OK-1", "הודעה תקינה", seq=1)
+    failing = _http_message("BAD-1", f"הודעה {FAIL_MARKER}", seq=2, chat=other_chat)
+    async with _client(app) as client:
+        response = await _post_batch(client, "b-partial", [healthy, failing])
+    assert response.status_code == 200
+    body = response.json()
+    assert [a["id"] for a in body["acked"]] == ["OK-1"]
+    assert body["dup"] == 0
+    async with session_factory() as session:
+        rows = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT message_id, chat_jid FROM waha_event_inbox"
+                        " ORDER BY message_id"
+                    )
+                )
+            )
+            .mappings()
+            .all()
+        )
+        failures = (
+            await session.execute(
+                text("SELECT message_id FROM waha_ingestion_failures")
+            )
+        ).fetchall()
+    assert [row["message_id"] for row in rows] == ["OK-1"]
+    assert rows[0]["chat_jid"] != other_chat
+    assert [row[0] for row in failures] == ["BAD-1"]
+
+    # Redelivery of ONLY the failed chat (the agent's bounded retry of
+    # the unacked triple) — after the provider heals and the backoff
+    # gate elapses, it commits and is ACKed.
+    async with session_factory() as session:
+        await session.execute(
+            text("UPDATE waha_ingestion_failures SET next_retry_at = now()")
+        )
+        await session.commit()
+    async with _client(app) as client:
+        response = await _post_batch(client, "b-partial-retry", [failing])
+    assert response.status_code == 200
+    assert [a["id"] for a in response.json()["acked"]] == ["BAD-1"]
+    assert await _inbox_count(session_factory) == 2
+
+
+async def test_http_stable_timeout_ladder_is_compatible() -> None:
     """The timeout ladder the agent contract depends on: the model
     call timeout (default 90 s) is the batch-latency bound; the slow
     model (30 s measured in the load suite) fits strictly inside it,
@@ -379,3 +460,66 @@ def test_http_stable_timeout_ladder_is_compatible() -> None:
     # Bounded redelivery: attempts × backoff base is finite and small.
     assert 1 <= DEFAULT_WAHA_STABLE_MAX_ATTEMPTS <= 10
     assert DEFAULT_WAHA_STABLE_BACKOFF_SECONDS >= 1
+
+
+async def test_http_stable_newsletter_ingests_while_private_fails(
+    session_factory, clean_db
+) -> None:
+    """The Phase 2D newsletter exemption over real HTTP: a mixed
+    private + newsletter batch where the private chat's model call
+    fails — the newsletter post (published channel content) still
+    ingests through the legacy path with its ORIGINAL channel id and
+    text, zero model calls, and is ACKed (partial ACK) while the
+    private message is held for redelivery."""
+    _child_id, users = await _seed_child(session_factory)
+    provider = InjectedProvider(fail_all=True)
+    app = _http_app(session_factory, users, provider)
+    channel = "123456789@newsletter"
+    private = _http_message("PRIV-1", "הודעה פרטית", seq=1)
+    post = _http_message("NEWS-1", "פוסט של הערוץ", seq=2, chat=channel)
+    async with _client(app) as client:
+        response = await _post_batch(client, "b-mixed-news", [private, post])
+    assert response.status_code == 200
+    body = response.json()
+    assert [a["id"] for a in body["acked"]] == ["NEWS-1"]
+    async with session_factory() as session:
+        rows = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT message_id, chat_jid, content_sha256 FROM"
+                        " waha_event_inbox ORDER BY message_id"
+                    )
+                )
+            )
+            .mappings()
+            .all()
+        )
+        failures = (
+            await session.execute(
+                text("SELECT message_id FROM waha_ingestion_failures")
+            )
+        ).fetchall()
+    assert [row["message_id"] for row in rows] == ["NEWS-1"]
+    assert rows[0]["chat_jid"] == channel
+    assert rows[0]["content_sha256"] is None
+    assert [row[0] for row in failures] == ["PRIV-1"]
+    # The channel post is raw (legacy path) and cost no model call:
+    # only the private chunk ran (and failed) — calls counted on the
+    # provider include the private attempt only.
+    assert provider.calls >= 1
+
+    # The failed private message redelivers after recovery (backoff
+    # elapse) and is ACKed alongside a duplicate newsletter post.
+    async with session_factory() as session:
+        await session.execute(
+            text("UPDATE waha_ingestion_failures SET next_retry_at = now()")
+        )
+        await session.commit()
+    provider.fail_all = False  # the outage ends
+    async with _client(app) as client:
+        response = await _post_batch(client, "b-mixed-retry", [private, post])
+    assert response.status_code == 200
+    acked = {a["id"] for a in response.json()["acked"]}
+    assert acked == {"PRIV-1", "NEWS-1"}
+    assert await _inbox_count(session_factory) == 2

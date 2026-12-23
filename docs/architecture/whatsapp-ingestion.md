@@ -452,12 +452,10 @@ are dropped). Identifier-shaped text runs (phone numbers, JIDs, LIDs —
 tokens (`#<8hex>`, `guard-text-identifier-v1`) before the model call
 and in the persisted text: the same number always maps to the same
 token with no plaintext mapping stored. Chat display names are not
-persisted in stable mode: the chat-metadata sync is disabled (its raw
-group/channel names are third-party identifying data, and its raw chat
-ids can never match the pseudonymized chat ids), so group/newsletter
-chats display their opaque id and private chats display the P label
-(`chat_name` is display-only and never serialized into analyzer
-prompts). Quoted-message content, contact cards and reaction payloads
+persisted for GROUP chats in stable mode: their raw chat ids can never
+match the pseudonymized chat ids, so group chats display their opaque
+id and private chats display the P label (`chat_name` is display-only
+and never serialized into analyzer prompts). Quoted-message content, contact cards and reaction payloads
 are never persisted (they existed only inside the raw envelope).
 
 The opaque chat id is `<Phase 2A scope fingerprint>@<server>`: the user
@@ -507,9 +505,27 @@ by direction and never receives a P label; identity is never inferred
 from display names; labels are never renumbered or rotated; scope =
 (monitored child, canonical chat). Private (1:1) chats whose inbound
 envelope lacks `Info.Sender` fall back to the chat JID (the exact
-counterpart equivalence — not a guess); groups/newsletters have no
-fallback (a missing sender holds the message with
-`sender_identity_invalid`). The known LID↔phone namespace split
+counterpart equivalence — not a guess); groups have no fallback (a
+missing sender holds the message with `sender_identity_invalid`).
+**The newsletter exemption (Phase 2D review)**: `@newsletter` posts
+are published channel content and NEVER enter the pseudonymization
+pipeline — at the batch boundary they split off to the EXISTING
+(legacy) ingestion path with the original channel id, text, dedup
+and revision semantics (zero model calls, zero identity/name-registry
+allocations, no HMAC scope, no participant sender identity required;
+`content_sha256` stays NULL). Newsletter posts are durably written
+BEFORE the private/group work, so a pseudonymization failure in a
+conversation chat never prevents channel ingestion and ACK within the
+same batch (partial ACK). Downstream, newsletter chats are exempt
+from the stable-mode P identifier contract (channel posts keep their
+natural senders — `resolve_sender_labels` uses the legacy derivation
+for `@newsletter` chats, in production and review reconstruction) and
+from the media-derived-text pseudonymization boundary
+(`DerivedTextPseudonymizer` returns newsletter-derived text verbatim);
+the chat-metadata sync keeps running in stable mode (newsletter
+channel names apply exactly like legacy; group names can never match
+the pseudonymized group ids, so no third-party group display name is
+ever stored). The known LID↔phone namespace split
 remains: no equivalences are invented. Stable-mode analysis (Phase 1)
 consumes the persisted P labels unchanged — the consumer routes
 sanitized rows through the existing `ChatIngestionService` into

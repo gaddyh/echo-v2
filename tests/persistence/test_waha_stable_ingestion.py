@@ -2066,6 +2066,29 @@ async def test_stable_lid_and_newsletter_chat_identifiers(
     # The payload chat ids carry the preserved suffixes.
     assert json.loads(rows["wN1"]["data"])["Info"]["Chat"].endswith("@lid")
     assert json.loads(rows["wN2"]["data"])["Info"]["Chat"].endswith("@newsletter")
+    # The newsletter exemption: the channel post is RAW (original text
+    # and channel id — no pseudonymization, no HMAC scope) and costs
+    # zero model calls; only the private LID chat ran the model.
+    assert json.loads(rows["wN2"]["data"])["Message"]["conversation"] == "עדכון הערוץ"
+    assert rows["wN2"]["content_sha256"] is None
+    assert outcome.model_calls == 1
+    async with session_factory() as session:
+        newsletter_scope_rows = (
+            await session.execute(
+                text(
+                    "SELECT count(*) FROM guard_participant_identities"
+                    " WHERE scope_hash = :s"
+                ),
+                {
+                    "s": scope_fingerprint(
+                        SECRET,
+                        monitored_child_id=child_id,
+                        canonical_chat_id=newsletter_chat,
+                    )
+                },
+            )
+        ).scalar_one()
+    assert newsletter_scope_rows == 0
 
 
 async def test_stable_gate_does_not_increment_attempt_counters(
@@ -3242,3 +3265,155 @@ async def test_stable_privacy_sentinel_sweep(session_factory, clean_db) -> None:
     for message in handler.records:
         for sentinel in sentinels:
             assert sentinel not in message
+
+
+# ---------------------------------------------------------------------------
+# Phase 2D newsletter exemption — published channel content never enters
+# the pseudonymization pipeline (legacy ingestion path, original identity)
+# ---------------------------------------------------------------------------
+
+
+async def test_stable_newsletter_only_batch_legacy_path(
+    session_factory, clean_db
+) -> None:
+    """A newsletter-only batch: original channel ids and texts, the
+    shared dedup/revision semantics, ZERO model calls and ZERO
+    identity-registry allocations — and no participant sender identity
+    is required (channel posts carry none)."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    channel = "123456789@newsletter"
+    provider = ReferencePlansProvider({})
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    posts = [
+        _wire(
+            f"wC{i}",
+            _envelope(
+                jid=channel,
+                # No Sender at all — a channel post requires none.
+                body=f"פוסט {i} של הערוץ",
+                is_group=False,
+            ),
+            timestamp=DAY1 + timedelta(minutes=i),
+            seq=i + 1,
+            jid=channel,
+        )
+        for i in range(1, 4)
+    ]
+    outcome = await service.ingest_batch("ch-only", posts)
+    assert not outcome.held
+    assert len(outcome.persisted) == 3
+    assert outcome.model_calls == 0
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    for index in (1, 2, 3):
+        row = rows[f"wC{index}"]
+        assert row["chat_jid"] == channel
+        assert row["content_sha256"] is None
+        payload = json.loads(row["data"])
+        assert payload["Info"]["Chat"] == channel
+        assert payload["Message"]["conversation"] == f"פוסט {index} של הערוץ"
+    async with session_factory() as session:
+        registry_total = (
+            await session.execute(
+                text("SELECT count(*) FROM guard_participant_identities")
+            )
+        ).scalar_one()
+    assert registry_total == 0
+
+    # Duplicate delivery: the exact triples ACK as duplicates with
+    # zero writes and zero model calls (the shared transport dedup).
+    resend = ReferencePlansProvider({})
+    service2 = _build_service(
+        session_factory, resend, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    outcome2 = await service2.ingest_batch("ch-only-redelivery", posts)
+    assert len(outcome2.duplicates) == 3
+    assert not outcome2.persisted
+    assert not outcome2.held
+    assert resend.calls == 0
+
+    # A revision (same key, different digest): last-writer-wins — the
+    # row is overwritten (revision + 1, status reset), exactly like the
+    # legacy path.
+    revised = _wire(
+        "wC2",
+        _envelope(
+            jid=channel,
+            body="פוסט 2 של הערוץ — גרסה חדשה",
+            is_group=False,
+        ),
+        timestamp=DAY1 + timedelta(minutes=2),
+        seq=2,
+        jid=channel,
+    )
+    outcome3 = await service.ingest_batch("ch-rev", [revised])
+    assert outcome3.updated == 1
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    assert rows["wC2"]["revision"] == 2
+    assert rows["wC2"]["status"] == "pending"
+    assert (
+        json.loads(rows["wC2"]["data"])["Message"]["conversation"]
+        == "פוסט 2 של הערוץ — גרסה חדשה"
+    )
+
+
+async def test_stable_newsletter_survives_private_chat_model_failure(
+    session_factory, clean_db
+) -> None:
+    """A mixed private/group/newsletter batch where the private chat's
+    pseudonymization FAILS: the newsletter posts still ingest and ACK
+    (partial ACK) — a pseudonymization failure never prevents channel
+    ingestion within the same batch."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    channel = "987654321@newsletter"
+
+    class _FailingPrivate(ReferencePlansProvider):
+        async def complete_structured(self, **kwargs: Any) -> Any:
+            from guardmyteen_ai.providers.openai import ProviderError
+
+            raise ProviderError("outage")
+
+    provider = _FailingPrivate({})
+    service = _build_service(
+        session_factory,
+        provider,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+        settings=WahaStableIngestionSettings(
+            max_attempts=2, backoff_base_seconds=60, stale_retries=1
+        ),
+    )
+    batch = [
+        _wire(
+            "wM-priv",
+            _envelope(
+                jid=CHAT_GROUP,
+                sender=S1_JID,
+                push_name=S1_PUSH,
+                body="שלומי בא מחר?",
+            ),
+            timestamp=DAY1,
+            seq=1,
+        ),
+        _wire(
+            "wM-ch",
+            _envelope(jid=channel, body="עדכון הערוץ", is_group=False),
+            timestamp=DAY1 + timedelta(minutes=1),
+            seq=2,
+            jid=channel,
+        ),
+    ]
+    outcome = await service.ingest_batch("mixed-outage", batch)
+    # The private chat held (provider failure, bounded records); the
+    # newsletter post committed and is ACKed — exactly the partial-ACK
+    # contract.
+    assert [m.message_id for m in outcome.persisted] == ["wM-ch"]
+    assert {h.message.message_id for h in outcome.held} == {"wM-priv"}
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    assert rows["wM-ch"]["chat_jid"] == channel
+    assert json.loads(rows["wM-ch"]["data"])["Message"]["conversation"] == "עדכון הערוץ"
+    failure_rows = await _failure_rows(session_factory)
+    assert [row["message_id"] for row in failure_rows] == ["wM-priv"]

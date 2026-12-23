@@ -425,10 +425,17 @@ class GuardFeedbackReviewContextResolver:
         # (SimpleGuardConversationBuilder) — shared implementation, under
         # the same participant-identity mode the assessment was analyzed
         # with (recorded in diagnostics; legacy for historical rows).
+        # The newsletter exemption: @newsletter chats are published
+        # channel content that never entered the pseudonymization
+        # pipeline — their labels always use the LEGACY derivation.
         sender_labels = resolve_sender_labels(
             messages,
             assessment.child_name,
-            identity_mode=_assessment_identity_mode(assessment),
+            identity_mode=(
+                IDENTITY_MODE_LEGACY
+                if assessment.chat_id.endswith("@newsletter")
+                else _assessment_identity_mode(assessment)
+            ),
         )
         simple_messages: list[SimpleConversationMessage] = []
         for message, (sender, is_monitored_child) in zip(

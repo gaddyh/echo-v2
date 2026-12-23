@@ -499,6 +499,18 @@ class WahaStableIngestionService:
             for session in sessions
         }
 
+        # -- the newsletter exemption -----------------------------------
+        # Newsletter (@newsletter) posts are published channel content:
+        # they NEVER enter the pseudonymization pipeline. They keep the
+        # original channel id, text, dedup and revision semantics and
+        # are durably written through the EXISTING (legacy) inbox path
+        # — zero model calls, zero identity/name-registry allocations,
+        # no HMAC scope, and no participant sender identity required.
+        # A single batch may mix private, group and newsletter chats;
+        # they are handled independently (a pseudonymization failure in
+        # a private/group chat never prevents the newsletter write).
+        newsletter: list[WahaInboxMessage] = []
+
         # -- per-message identity resolution (transient) -----------------
         prepared: list[_Prepared] = []
         for message, fields in parsed:
@@ -511,6 +523,9 @@ class WahaStableIngestionService:
             chat = canonicalize_chat_identity(fields.chat_id)
             if chat.status != "resolved" or chat.value is None:
                 held.append(WahaHeldMessage(message, "chat_identity_invalid", True))
+                continue
+            if chat.value.endswith("@newsletter"):
+                newsletter.append(message)
                 continue
             child_id = str(connection.user_id)
             scope = scope_fingerprint(
@@ -542,6 +557,18 @@ class WahaStableIngestionService:
             )
         # Durably record the content-stage holds parsed so far.
         await self._record_failures(held, batch_id)
+
+        # -- newsletter posts: the existing ingestion path ----------------
+        # Written FIRST (durably, before any model call): a later
+        # pseudonymization failure in a private/group chat of the same
+        # batch can never prevent the newsletter ingestion and ACK.
+        # Legacy semantics exactly — original payloads, the shared
+        # (session, message_id) dedup, last-writer-wins revisions.
+        if newsletter:
+            newsletter_result = await self._inbox.ingest_batch(batch_id, newsletter)
+            inserted += newsletter_result.inserted
+            updated += newsletter_result.updated
+            persisted.extend(newsletter)
 
         # -- split by (monitored child, canonical chat) ------------------
         groups: dict[tuple[str, str], list[_Prepared]] = {}
@@ -586,9 +613,11 @@ class WahaStableIngestionService:
         Authoritative GOWS ``Info.Sender`` only — never inferred from
         display names. A private (1:1) chat's remote party IS the chat
         identity, so a missing sender falls back to the chat JID (an
-        exact counterpart equivalence, not a guess); groups and
-        newsletters have no fallback (a missing sender cannot be
-        attributed). Malformed or unsupported values hold the message.
+        exact counterpart equivalence, not a guess); groups have no
+        fallback (a missing sender cannot be attributed). Newsletter
+        chats never reach this method (the newsletter exemption —
+        published channel content requires no participant identity).
+        Malformed or unsupported values hold the message.
         """
         raw = fields.sender_id
         if raw is None and not canonical_chat.endswith(("@g.us", "@newsletter")):
@@ -1247,8 +1276,16 @@ class DerivedTextPseudonymizer:
         self._ai_usage = ai_usage
 
     async def __call__(self, message: Message, text: str) -> str:
-        """Pseudonymize one derived text; raises on any non-ready outcome."""
+        """Pseudonymize one derived text; raises on any non-ready outcome.
+
+        The newsletter exemption: derived text from ``@newsletter``
+        channel posts is published channel content — it NEVER enters
+        the pseudonymization boundary (zero model calls, no registry
+        access) and is stored verbatim, exactly like legacy mode.
+        """
         if not (text or "").strip():
+            return text
+        if message.chat_id.endswith("@newsletter"):
             return text
         scope, _, server = message.chat_id.partition("@")
         if not scope or not server:
