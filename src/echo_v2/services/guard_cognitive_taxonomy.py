@@ -27,6 +27,7 @@ __all__ = [
     "COGNITIVE_COMMUNICATION_MODE_LABELS",
     "COGNITIVE_CONVERSATION_ROLE_LABELS",
     "COGNITIVE_EVENT_ROLE_LABELS",
+    "COGNITIVE_FEEDBACK_STAGES",
     "COGNITIVE_JUDGE_FINAL_JUDGMENTS",
     "COGNITIVE_JUDGE_OPERATION",
     "COGNITIVE_JUDGE_STAGE_KEYS",
@@ -193,6 +194,26 @@ COGNITIVE_JUDGE_FINAL_JUDGMENTS: tuple[str, ...] = (
     "alert",
     "no_alert",
     "review",
+)
+
+#: The human-confirmed correction stages of the Cognitive Analyzer
+#: feedback loop (the "What did we learn from feedback?" learning
+#: section). The six judge-reviewed intermediate stages plus two
+#: correction surfaces the judge does not review: ``evidence`` (the
+#: human-corrected evidence selection) and ``final`` (the
+#: human-corrected situation decision). Stage-discovery and mapping
+#: stages are never reviewable (they are inputs, not decisions — the
+#: judge contract), and the parent-message draft is deliberately not a
+#: learning stage (it renders from the decision, it is not one).
+COGNITIVE_FEEDBACK_STAGES: tuple[str, ...] = (
+    "identity",
+    "reality",
+    "mode",
+    "harm_identification",
+    "severity",
+    "likelihood",
+    "evidence",
+    "final",
 )
 
 #: Runtime statuses. ``requires_review`` is a COMPLETED analysis with a

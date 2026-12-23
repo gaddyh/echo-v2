@@ -70,11 +70,18 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from echo_v2.domain.guard_exposure import ExposureCategory
 from echo_v2.domain.guard_newsletter import NewsletterCategory
 from echo_v2.domain.guard_simple import SecurityCategory
+from echo_v2.evals.feedback_candidates import (
+    InvestigationRejection,
+    incident_review_stage_expectations,
+    normalize_cognitive_stage_expectations,
+    resolve_cognitive_ground_truth,
+)
 from echo_v2.services.guard_cognitive_taxonomy import (
     COGNITIVE_BATCH_OPERATION,
     COGNITIVE_COMMUNICATION_MODE_LABELS,
     COGNITIVE_CONVERSATION_ROLE_LABELS,
     COGNITIVE_EVENT_ROLE_LABELS,
+    COGNITIVE_FEEDBACK_STAGES,
     COGNITIVE_LIKELIHOOD_LABELS,
     COGNITIVE_REALITY_LABELS,
     COGNITIVE_SEVERITY_LABELS,
@@ -87,6 +94,8 @@ from echo_v2.services.ops_center_service import (
 )
 
 __all__ = [
+    "GUARD_HUMAN_FEEDBACK_CLASSIFICATIONS",
+    "GUARD_HUMAN_FEEDBACK_SOURCES",
     "GUARD_OVERVIEW_CATEGORY_GROUPS",
     "GUARD_OVERVIEW_CATEGORY_VALUES",
     "GUARD_OVERVIEW_FAILURE_STATUSES",
@@ -237,6 +246,25 @@ COGNITIVE_SITUATION_STAGE = "dual_identity"
 #: schedules its reprocessing).
 GUARD_OVERVIEW_FAILURE_STATUSES = ("terminal", "pending")
 
+#: The human-confirmation classifications of the learning section. The
+#: three confirmations are mutually exclusive per reviewed unit and are
+#: always HUMAN-confirmed analyzer correctness — never judge opinions and
+#: never parent-perceived usefulness (a negative parent rating is not a
+#: false-positive label).
+GUARD_HUMAN_FEEDBACK_CLASSIFICATIONS = (
+    "confirmed_correct",
+    "confirmed_false_positive",
+    "confirmed_false_negative",
+    "insufficient_information",
+)
+
+#: The feedback sources of the learning section's reviewed units.
+GUARD_HUMAN_FEEDBACK_SOURCES = ("cognitive_judge", "incident_review")
+
+#: The situation decision vocabulary of the cognitive analyzer (the
+#: pinned runtime's policy outcomes minus the technical-failure one).
+_SITUATION_DECISIONS = ("alert", "no_alert", "review")
+
 # One row per failed logical operation (its ``guard_cognitive`` batch
 # markers share the ``guard_cognitive:{child}:{chat}`` logical_ref):
 # failed attempts in the window, the last failed attempt timestamp, the
@@ -295,6 +323,26 @@ _UNRESOLVED_FAILURES_SQL = f"""
       ) last_failure ON TRUE
      ORDER BY o.last_failed_at DESC, o.logical_ref DESC
 """
+
+
+def _classify_confirmation(analyzer_decision: str, human_decision: str) -> str:
+    """Classify one human-confirmed situation outcome.
+
+    The comparison is the three-valued situation decision (never a
+    binary reduction): agreement confirms the analyzer; an alert the
+    human rejects is a confirmed false positive; a no-alert/review the
+    human resolves to alert is a confirmed false negative. A human
+    ``review`` (semantic uncertainty) that disagrees with a
+    determinable analyzer outcome is insufficient information — never a
+    forced confirmation.
+    """
+    if human_decision == analyzer_decision:
+        return "confirmed_correct"
+    if analyzer_decision == "alert" and human_decision == "no_alert":
+        return "confirmed_false_positive"
+    if analyzer_decision in ("no_alert", "review") and human_decision == "alert":
+        return "confirmed_false_negative"
+    return "insufficient_information"
 
 
 def _classify_failure_row(row: dict[str, Any]) -> str:
@@ -489,6 +537,7 @@ class GuardOverviewService:
         ]
         if self._analysis_mode in ("cognitive", "cognitive_shadow"):
             builders.append(("cognitive", self._cognitive_taxonomy))
+            builders.append(("learning", self._learning))
         async with self._session_factory() as session:
             for name, builder in builders:
                 try:
@@ -755,6 +804,502 @@ class GuardOverviewService:
             "next_cursor": next_cursor,
         }
 
+    # -- human feedback learning (cognitive modes) ---------------------------
+
+    async def _human_feedback_units(
+        self, session: AsyncSession, since: datetime | None
+    ) -> list[dict[str, Any]]:
+        """Derive the reviewed human-feedback units, deduplicated.
+
+        A unit is one reviewed situation: situation-level Cognitive
+        Judge human reviews (identity ``(assessment, situation_key)`` —
+        the latest review event per evaluation, then the latest review
+        per situation, so repeated reviews, history edits and re-judged
+        situations never double-count) and operator incident reviews
+        (identity ``(incident, assessment)`` — the latest event per
+        pair). An incident review carries no persisted situation key
+        (incidents are batch-level), so it is its own unit — the
+        drill-down shows each unit's level and source, and the count
+        always equals the drill-down exactly. In cognitive modes the
+        incident population is the current analyzers only (Cognitive
+        assessments and Newsletter incidents); historical
+        Security/Exposure/Universal reviews stay accessible through the
+        regression-candidates view, never mixed into this population.
+        """
+        situation_rows = await self._rows(
+            session,
+            """
+            WITH latest_events AS (
+                SELECT DISTINCT ON (e.evaluation_id)
+                    e.evaluation_id, e.human_verdict, e.ground_truth,
+                    e.reviewer_user_id, e.created_at AS reviewed_at
+                FROM guard_judge_review_events e
+                WHERE e.event_type = 'human_review'
+                ORDER BY e.evaluation_id, e.created_at DESC
+            ), reviewed AS (
+                SELECT le.evaluation_id, le.human_verdict, le.ground_truth,
+                       le.reviewer_user_id, le.reviewed_at,
+                       j.assessment_id, j.situation_key, j.analyzer_output,
+                       j.judge_result, j.child_user_id,
+                       (a.chat_id LIKE '%@g.us') AS is_group
+                FROM latest_events le
+                JOIN guard_judge_evaluations j ON j.id = le.evaluation_id
+                LEFT JOIN guard_simple_assessments a ON a.id = j.assessment_id
+                WHERE j.guard_type = 'cognitive'
+            )
+            SELECT DISTINCT ON (assessment_id, situation_key)
+                   evaluation_id, human_verdict, ground_truth, reviewer_user_id,
+                   reviewed_at, assessment_id, situation_key, analyzer_output,
+                   judge_result, child_user_id, is_group,
+                   u.first_name AS child_name
+            FROM reviewed r
+            LEFT JOIN users u ON u.id = r.child_user_id::uuid
+            WHERE (:since IS NULL OR reviewed_at >= :since)
+            ORDER BY assessment_id, situation_key, reviewed_at DESC
+            """,
+            {"since": since},
+        )
+        incident_rows = await self._rows(
+            session,
+            """
+            WITH latest AS (
+                SELECT r.*,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY r.incident_id, r.assessment_id
+                           ORDER BY r.created_at DESC
+                       ) AS rn
+                  FROM guard_incident_reviews r
+            )
+            SELECT l.id::text AS review_event_id, l.incident_id,
+                   l.assessment_id::text AS assessment_id, l.guard_type,
+                   l.verdict, l.ground_truth, l.corrections,
+                   l.reviewer_user_id, l.created_at AS reviewed_at,
+                   i.alert_type, i.child_user_id,
+                   (a.diagnostics->>'cognitive_status') IS NOT NULL
+                       AS assessment_cognitive,
+                   u.first_name AS child_name
+              FROM latest l
+              JOIN alerted_incidents i ON i.id = l.incident_id
+              LEFT JOIN guard_simple_assessments a
+                ON l.guard_type = 'security' AND a.id::text = l.assessment_id
+              LEFT JOIN users u ON u.id = i.child_user_id::uuid
+             WHERE l.rn = 1
+               AND (:since IS NULL OR l.created_at >= :since)
+            """,
+            {"since": since},
+        )
+        # The SQL above already selects the latest review per unit
+        # (DISTINCT ON / ROW_NUMBER); this Python-side pass makes the
+        # dedup semantics explicit and independent of the query engine —
+        # the latest review per unit identity always wins.
+        latest: dict[str, dict[str, Any]] = {}
+        for row in situation_rows:
+            key = f"situation:{row['assessment_id']}:{row['situation_key']}"
+            prior = latest.get(key)
+            if prior is None or (row["reviewed_at"], str(row["evaluation_id"])) > (
+                prior["reviewed_at"],
+                str(prior["evaluation_id"]),
+            ):
+                latest[key] = row
+        incident_latest: dict[str, dict[str, Any]] = {}
+        for row in incident_rows:
+            if not (row["assessment_cognitive"] or row["alert_type"] == "newsletter"):
+                continue
+            key = f"incident:{row['incident_id']}:{row['assessment_id']}"
+            prior = incident_latest.get(key)
+            if prior is None or (row["reviewed_at"], str(row["review_event_id"])) > (
+                prior["reviewed_at"],
+                str(prior["review_event_id"]),
+            ):
+                incident_latest[key] = row
+        units: list[dict[str, Any]] = []
+        for row in latest.values():
+            units.append(self._situation_unit(row))
+        for row in incident_latest.values():
+            units.append(self._incident_unit(row))
+        units.sort(key=lambda unit: (unit["reviewed_at"], unit["unit_id"]))
+        return units
+
+    def _situation_unit(self, row: dict[str, Any]) -> dict[str, Any]:
+        """One reviewed situation unit from a Cognitive Judge review."""
+        verdict = str(row["human_verdict"])
+        ground_truth = (
+            row["ground_truth"] if isinstance(row["ground_truth"], dict) else {}
+        )
+        analyzer_output = row["analyzer_output"] or {}
+        judge_result = row["judge_result"] or {}
+        analyzer_decision = analyzer_output.get("analyzer_situation_decision")
+        resolved = resolve_cognitive_ground_truth(
+            verdict=verdict,
+            ground_truth=ground_truth or None,
+            analyzer_output=analyzer_output,
+            judge_result=judge_result,
+        )
+        classification = "insufficient_information"
+        human_decision = None
+        if not isinstance(resolved, InvestigationRejection):
+            human_decision = resolved.situation_decision
+            if analyzer_decision in _SITUATION_DECISIONS and human_decision is not None:
+                classification = _classify_confirmation(
+                    analyzer_decision, human_decision
+                )
+        return {
+            "kind": "situation",
+            "unit_id": f"{row['assessment_id']}:{row['situation_key']}",
+            "source": "cognitive_judge",
+            "reviewed_at": row["reviewed_at"],
+            "reviewer_user_id": str(row["reviewer_user_id"]),
+            "child_user_id": str(row["child_user_id"]),
+            "child_name": row["child_name"],
+            "verdict": verdict,
+            "classification": classification,
+            "analyzer_decision": analyzer_decision,
+            "judge_decision": judge_result.get("final_judgment"),
+            "human_decision": human_decision,
+            "stage_corrections": normalize_cognitive_stage_expectations(
+                ground_truth.get("stage_corrections")
+            ),
+            "evaluation_id": str(row["evaluation_id"]),
+            "incident_id": None,
+            "assessment_id": str(row["assessment_id"]),
+            "situation_key": row["situation_key"],
+        }
+
+    def _incident_unit(self, row: dict[str, Any]) -> dict[str, Any]:
+        """One reviewed incident unit from an operator incident review."""
+        verdict = str(row["verdict"])
+        corrections = row["corrections"] if isinstance(row["corrections"], dict) else {}
+        classification = (
+            "confirmed_false_positive"
+            if verdict == "false_positive"
+            else "confirmed_correct"
+        )
+        cognitive = bool(row["assessment_cognitive"])
+        return {
+            "kind": "incident",
+            "unit_id": f"{row['incident_id']}:{row['assessment_id']}",
+            "source": "incident_review",
+            "reviewed_at": row["reviewed_at"],
+            "reviewer_user_id": str(row["reviewer_user_id"]),
+            "child_user_id": str(row["child_user_id"]),
+            "child_name": row["child_name"],
+            "verdict": verdict,
+            "classification": classification,
+            "analyzer_decision": "alert",
+            "judge_decision": None,
+            "human_decision": (
+                corrections.get("expected_policy_decision") if cognitive else None
+            ),
+            "stage_corrections": (
+                incident_review_stage_expectations(corrections) if cognitive else None
+            ),
+            "evaluation_id": None,
+            "incident_id": str(row["incident_id"]),
+            "assessment_id": str(row["assessment_id"]),
+            "situation_key": None,
+        }
+
+    async def _learning(
+        self, session: AsyncSession, bounds: dict[str, Any]
+    ) -> dict[str, Any]:
+        """The centralized learning and feedback summary (cognitive modes).
+
+        Three clearly-separated quality signals, never conflated: judge
+        opinions (the Cognitive Judge's stage feedback — a model under
+        evaluation, rendered in the investigation panels and the
+        agreement matrix, never here), human-confirmed analyzer
+        correctness (this section's confirmations, from incident reviews
+        and Cognitive Judge panel reviews) and parent-perceived
+        notification usefulness (the parent feedback subsection — a
+        rating is never an analyzer-correctness label). Targeted
+        reviews are NOT representative samples: nothing here enters the
+        representative sampling frame, the PPI estimates or the
+        agreement matrices.
+        """
+        units = await self._human_feedback_units(session, bounds["since"])
+        by_classification = Counter(unit["classification"] for unit in units)
+        by_source = Counter(unit["source"] for unit in units)
+        stage_situations: Counter[str] = Counter()
+        stage_corrections: Counter[str] = Counter()
+        for unit in units:
+            stages = {
+                stage
+                for stage in (unit["stage_corrections"] or {})
+                if (unit["stage_corrections"] or {})[stage]
+            }
+            for stage in stages:
+                stage_situations[stage] += 1
+                stage_corrections[stage] += len(unit["stage_corrections"][stage])
+        return {
+            "available": True,
+            "human_summary": {
+                "reviewed_situations": len(units),
+                "confirmed_correct": by_classification["confirmed_correct"],
+                "confirmed_false_positives": by_classification[
+                    "confirmed_false_positive"
+                ],
+                "confirmed_false_negatives": by_classification[
+                    "confirmed_false_negative"
+                ],
+                "insufficient_information": by_classification[
+                    "insufficient_information"
+                ],
+                "situations_with_stage_corrections": len(
+                    {unit["unit_id"] for unit in units if unit["stage_corrections"]}
+                ),
+                "by_source": {
+                    source: by_source.get(source, 0)
+                    for source in GUARD_HUMAN_FEEDBACK_SOURCES
+                },
+            },
+            "stage_corrections": [
+                {
+                    "stage": stage,
+                    "situations": stage_situations.get(stage, 0),
+                    "corrections": stage_corrections.get(stage, 0),
+                }
+                for stage in COGNITIVE_FEEDBACK_STAGES
+            ],
+            "notes": (
+                "Reviewed situations are deduplicated review units: "
+                "situation-level Cognitive Judge panel reviews (one per "
+                "assessment + situation — repeated reviews and re-judged "
+                "situations count once) and operator incident reviews "
+                "(one per incident + assessment — incidents persist no "
+                "situation key, so an incident review is its own unit and "
+                "never merges with a situation review of the same batch). "
+                "Confirmed correct / false positive / false negative are "
+                "HUMAN-confirmed analyzer correctness, resolved exactly "
+                "like the regression-candidate ground truth (explicit "
+                "ground truth wins; analyzer_correct endorses the "
+                "analyzer; judge_correct endorses the judge's final "
+                "judgment) — never judge opinions and never parent "
+                "usefulness. A human 'review' ground truth that disagrees "
+                "with a determinable analyzer outcome counts as "
+                "insufficient information, never a forced confirmation. "
+                "Stage counts are human-confirmed corrections only — "
+                "judge-suggested corrections stay in the investigation "
+                "panels, clearly separate. Incident reviews can only "
+                "confirm correct alerts or false positives (they review "
+                "incidents); false negatives are confirmed through "
+                "situation-level reviews of no-alert/review situations. "
+                "Historical Security/Exposure/Universal reviews are "
+                "excluded from this population (accessible via the "
+                "regression-candidates view). Targeted reviews are not "
+                "representative samples: nothing here enters the "
+                "representative sampling frame, the PPI estimates or the "
+                "analyzer-judge agreement matrices."
+            ),
+        }
+
+    async def list_human_feedback(
+        self,
+        *,
+        classification: str | None = None,
+        stage: str | None = None,
+        source: str | None = None,
+        window: str = "all",
+        limit: int = 50,
+        before_reviewed_at: datetime | None = None,
+        before_unit_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Read-only drill-down of the reviewed human-feedback units.
+
+        The exact population behind the learning section's counts (the
+        same unit derivation and the same filters), so every chip count
+        equals its drill-down total by construction.
+        """
+        if window not in ("today", "24h", "7d", "30d", "all"):
+            raise ValueError(f"invalid human-feedback window: {window}")
+        if classification is not None and classification not in (
+            GUARD_HUMAN_FEEDBACK_CLASSIFICATIONS
+        ):
+            raise ValueError(f"invalid classification: {classification}")
+        if (
+            stage is not None
+            and stage != "any"
+            and stage not in COGNITIVE_FEEDBACK_STAGES
+        ):
+            raise ValueError(f"invalid feedback stage: {stage}")
+        if source is not None and source not in GUARD_HUMAN_FEEDBACK_SOURCES:
+            raise ValueError(f"invalid feedback source: {source}")
+        if (before_reviewed_at is None) != (before_unit_id is None):
+            raise ValueError(
+                "cursor requires both before_reviewed_at and before_unit_id"
+            )
+        now = self._clock()
+        since = period_since(window, now) if window != "all" else None
+        async with self._session_factory() as session:
+            units = await self._human_feedback_units(session, since)
+        if classification is not None:
+            units = [u for u in units if u["classification"] == classification]
+        if stage == "any":
+            # The "situations with stage corrections" chip: every unit
+            # carrying at least one human-confirmed stage correction.
+            units = [u for u in units if u["stage_corrections"]]
+        elif stage is not None:
+            units = [u for u in units if (u["stage_corrections"] or {}).get(stage)]
+        if source is not None:
+            units = [u for u in units if u["source"] == source]
+        total_matching = len(units)
+        # Newest review first; the cursor is the (reviewed_at, unit_id)
+        # keyset of the last returned row (the incident drill-down
+        # convention).
+        ordered = sorted(
+            units, key=lambda u: (u["reviewed_at"], u["unit_id"]), reverse=True
+        )
+        if before_reviewed_at is not None and before_unit_id is not None:
+            cursor_key = (before_reviewed_at, before_unit_id)
+            ordered = [
+                u for u in ordered if (u["reviewed_at"], u["unit_id"]) < cursor_key
+            ]
+        page_limit = min(max(limit, 1), 100)
+        page = ordered[:page_limit]
+        next_cursor = None
+        if len(ordered) > page_limit and page:
+            last = page[-1]
+            next_cursor = {
+                "reviewed_at": last["reviewed_at"],
+                "unit_id": last["unit_id"],
+            }
+        return {
+            "generated_at": now,
+            "classification": classification,
+            "stage": stage,
+            "source": source,
+            "window": window,
+            "since": since,
+            "total_matching": total_matching,
+            "items": [
+                {
+                    **unit,
+                    "reviewed_at": unit["reviewed_at"].isoformat(),
+                }
+                for unit in page
+            ],
+            "next_cursor": next_cursor,
+        }
+
+    async def list_parent_feedback(
+        self,
+        *,
+        rating: str | None = None,
+        window: str = "all",
+        limit: int = 50,
+        before_created_at: datetime | None = None,
+        before_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Read-only drill-down of parent helpful/not-helpful feedback.
+
+        Parent feedback records with the rating, the parent and the
+        monitored child, the associated incident (resolved through the
+        notification action that carried the feedback buttons — the
+        same payload the incident browser reads) and the correlated
+        assessment. Parent feedback is PERCEIVED USEFULNESS: a rating is
+        never an analyzer-correctness label, never ground truth and
+        never a quality-estimation input. Clicking a record's incident
+        opens the incident investigation (conversation, analyzer
+        outputs, the actual notification, the Cognitive Judge
+        evaluation and the operator review form).
+        """
+        if window not in ("today", "24h", "7d", "30d", "all"):
+            raise ValueError(f"invalid parent-feedback window: {window}")
+        if rating is not None and rating not in ("helpful", "not_helpful"):
+            raise ValueError(f"invalid parent-feedback rating: {rating}")
+        if (before_created_at is None) != (before_key is None):
+            raise ValueError("cursor requires both before_created_at and before_key")
+        now = self._clock()
+        since = period_since(window, now) if window != "all" else None
+        clauses = ["f.created_at >= :since"] if since else []
+        params: dict[str, Any] = {"since": since, "limit": min(max(limit, 1), 100) + 1}
+        if rating is not None:
+            clauses.append("f.rating = :rating")
+            params["rating"] = rating
+        if before_created_at is not None and before_key is not None:
+            clauses.append(
+                "(f.created_at, f.guardian_user_id, f.notification_action_id) "
+                "< (:before_created_at, :before_guardian, :before_action)"
+            )
+            guardian, action = before_key.split(":", 1)
+            params["before_created_at"] = before_created_at
+            params["before_guardian"] = guardian
+            params["before_action"] = action
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        async with self._session_factory() as session:
+            rows = await self._rows(
+                session,
+                f"""
+                SELECT f.notification_action_id::text AS notification_action_id,
+                       f.guardian_user_id::text AS guardian_user_id,
+                       f.child_user_id::text AS child_user_id,
+                       f.guard_type, f.assessment_id::text AS assessment_id,
+                       f.rating, f.created_at,
+                       g.first_name AS guardian_name,
+                       c.first_name AS child_name,
+                       a.payload->>'incident_id' AS incident_id
+                  FROM guard_parent_feedback f
+                  LEFT JOIN users g ON g.id = f.guardian_user_id::uuid
+                  LEFT JOIN users c ON c.id = f.child_user_id::uuid
+                  LEFT JOIN scheduled_actions a
+                    ON a.id = f.notification_action_id::uuid
+                 {where}
+                 ORDER BY f.created_at DESC, f.guardian_user_id DESC,
+                          f.notification_action_id DESC
+                 LIMIT :limit
+                """,
+                params,
+            )
+            count_where = (
+                "WHERE f.created_at >= :since"
+                + (" AND f.rating = :rating" if rating is not None else "")
+                if since
+                else ("WHERE f.rating = :rating" if rating is not None else "")
+            )
+            totals = await self._one(
+                session,
+                f"""
+                SELECT count(*) AS total_matching
+                  FROM guard_parent_feedback f
+                 {count_where}
+                """,
+                {"since": since, "rating": rating},
+            )
+        page_limit = min(max(limit, 1), 100)
+        if before_created_at is not None and before_key is not None:
+            # Idempotent with the SQL cursor clause — explicit semantics.
+            guardian, action = before_key.split(":", 1)
+            rows = [
+                row
+                for row in rows
+                if (
+                    row["created_at"],
+                    row["guardian_user_id"],
+                    row["notification_action_id"],
+                )
+                < (before_created_at, guardian, action)
+            ]
+        has_more = len(rows) > page_limit
+        rows = rows[:page_limit]
+        if rating is not None:
+            # Idempotent with the SQL filter — explicit semantics.
+            rows = [row for row in rows if row["rating"] == rating]
+        next_cursor = None
+        if has_more and rows:
+            last = rows[-1]
+            next_cursor = {
+                "created_at": last["created_at"],
+                "key": f"{last['guardian_user_id']}:{last['notification_action_id']}",
+            }
+        return {
+            "generated_at": now,
+            "rating": rating,
+            "window": window,
+            "since": since,
+            "total_matching": int(totals["total_matching"] or 0),
+            "items": rows,
+            "next_cursor": next_cursor,
+        }
+
     async def incident_detail(self, *, incident_id: str) -> dict[str, Any] | None:
         """Read-only single-incident drill-down for the Overview browser.
 
@@ -928,6 +1473,34 @@ class GuardOverviewService:
             messages_truncated = len(messages) > 300
             messages = messages[:300]
 
+            # Cognitive Judge evaluations of the incident's situations
+            # (when the judge is enabled and covered the assessment):
+            # the situation-level judgments with their final decisions —
+            # clickable into the shared investigation panel. Judge
+            # opinions, never human-confirmed correctness.
+            cognitive_judgments: list[dict[str, Any]] = []
+            if assessment_ids and incident["alert_type"] == "security":
+                cognitive_judgments = await self._rows(
+                    session,
+                    """
+                    SELECT j.id::text AS evaluation_id,
+                           j.assessment_id::text AS assessment_id,
+                           j.situation_key, j.created_at, j.status,
+                           j.judge_result->>'final_judgment' AS final_judgment,
+                           j.analyzer_output->>'analyzer_situation_decision'
+                               AS analyzer_decision,
+                           (j.judge_result->>'final_agreement')::boolean
+                               AS final_agreement,
+                           j.judge_result->'responsible_stages'
+                               AS responsible_stages
+                      FROM guard_judge_evaluations j
+                     WHERE j.guard_type = 'cognitive'
+                       AND j.assessment_id::text = ANY(:ids)
+                     ORDER BY j.created_at
+                    """,
+                    {"ids": assessment_ids},
+                )
+
             notifications = await self._rows(
                 session,
                 f"""
@@ -1012,6 +1585,7 @@ class GuardOverviewService:
             "notifications": notifications,
             "related_incidents": related_incidents,
             "reviews": review_rows,
+            "cognitive_judgments": cognitive_judgments,
             "notes": (
                 "Messages are the stored conversation rows in the analysis "
                 "window of the incident's assessments (chronological; "

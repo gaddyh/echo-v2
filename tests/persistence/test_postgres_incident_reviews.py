@@ -462,9 +462,19 @@ async def test_incident_review_lifecycle_from_messages_to_candidate(
     listing = await candidates.list_candidates(source="incident_review")
     assert listing["summary"]["by_source"]["incident_review"] == 1
     item = listing["items"][0]
-    assert item["analyzer_decision"] == "true"
+    # A Cognitive incident review derives a COGNITIVE candidate — the
+    # three-valued situation decision, never a binary security label.
+    assert item["guard_type"] == "cognitive"
+    assert item["analyzer_decision"] == "alert"
     assert item["judge_decision"] is None
-    assert item["human_ground_truth"]["decision"] is True
+    assert item["human_ground_truth"]["situation_decision"] == "alert"
+    assert item["human_ground_truth"]["decision"] is None
+    # The structured corrections become the stage expectations.
+    assert item["human_ground_truth"]["stage_expectations"] == {
+        "severity": [{"expected": {"harm_severity": "moderate"}}],
+        "evidence": [{"expected": {"evidence_message_ids": [seeded["evidence"]]}}],
+        "final": [{"expected": {"decision": "alert"}}],
+    }
 
     # The detail now shows the review with its preserved history count.
     detail = await overview.incident_detail(incident_id=seeded["incident"])
@@ -734,6 +744,43 @@ async def test_incident_review_missing_incident_and_validation(
             verdict="correct_alert",
             corrections={"evidence_message_ids": ["not-a-message"]},
         )
+    # Cognitive situation-understanding corrections validate against the
+    # pinned runtime's label sets.
+    with pytest.raises(ValueError, match="invalid reality correction"):
+        await reviews.record_review(
+            incident_id=seeded["incident"],
+            assessment_id=seeded["assessment"],
+            reviewer_user_id=reviewer,
+            verdict="correct_alert",
+            corrections={"reality": "imagined"},
+        )
+    with pytest.raises(ValueError, match="invalid communication_mode correction"):
+        await reviews.record_review(
+            incident_id=seeded["incident"],
+            assessment_id=seeded["assessment"],
+            reviewer_user_id=reviewer,
+            verdict="correct_alert",
+            corrections={"communication_mode": "ironic"},
+        )
+    # Stage corrections apply to cognitive judge reviews only.
+    with pytest.raises(ValueError, match="stage corrections apply"):
+        await reviews.record_review(
+            incident_id=seeded["incident"],
+            assessment_id=seeded["assessment"],
+            reviewer_user_id=reviewer,
+            verdict="correct_alert",
+            ground_truth={"decision": True, "stage_corrections": []},
+        )
+    # Valid reality/mode corrections are accepted and ride the review.
+    submitted = await reviews.record_review(
+        incident_id=seeded["incident"],
+        assessment_id=seeded["assessment"],
+        reviewer_user_id=reviewer,
+        verdict="correct_alert",
+        corrections={"reality": "ongoing", "communication_mode": "sarcasm"},
+    )
+    assert submitted["review"]["corrections"]["reality"] == "ongoing"
+    assert submitted["review"]["corrections"]["communication_mode"] == "sarcasm"
 
 
 async def test_review_snapshot_is_assessment_specific_input(
@@ -1245,7 +1292,7 @@ async def test_approved_gold_candidate_reproduces_the_reviewed_input(
                     text(
                         "SELECT candidate_case FROM "
                         "guard_regression_candidate_decisions "
-                        "WHERE fingerprint = :f AND guard_type = 'security'"
+                        "WHERE fingerprint = :f AND guard_type = 'cognitive'"
                     ),
                     {"f": fragment["fingerprint"]},
                 )

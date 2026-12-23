@@ -27,9 +27,10 @@ surfaces. For AI-cost metric semantics, see
   the representative review queue's population; 24h / 7d / 30d narrow
   it, always respecting that cutover) and ignores the dashboard
   selector. It answers five product questions — what Guard discovered,
-  where its decisions may be wrong, how accurate it is, value to
-  parents, efficiency — while
-  infrastructure diagnostics stay in the Operations Center.
+  where its decisions may be wrong, how accurate it is, what it
+  learned from feedback (the centralized learning and feedback center,
+  including parent-perceived usefulness), how efficiently it operates —
+  while infrastructure diagnostics stay in the Operations Center.
 - The consolidated category table is sorted client-side on the page:
   default Security count descending (tie-breakers Exposure count,
   Newsletter count, then alphabetical category name); clicking the
@@ -190,10 +191,48 @@ surfaces. For AI-cost metric semantics, see
   decision) — the same approval, rejection, deduplication,
   identity-conflict semantics and manual Gold export workflow as the
   investigation and representative sources, gated by
-  `GUARD_REGRESSION_CANDIDATES_ENABLED`. Approval re-verification in
-  the export reads the latest incident review for the fragment's
-  (incident, assessment). The canonical Gold dataset is never modified
-  automatically.
+  `GUARD_REGRESSION_CANDIDATES_ENABLED`. A review of a COGNITIVE
+  assessment derives a `cognitive` candidate instead (the three-valued
+  situation decision plus the review's structured corrections as stage
+  expectations — never reduced to a binary Security label; migration
+  `0088` widened the decisions-table guard-type CHECK). Approval
+  re-verification in the export reads the latest incident review for
+  the fragment's (incident, assessment). The canonical Gold dataset is
+  never modified automatically.
+- **"What did we learn from feedback?" (cognitive modes — the
+  centralized learning and feedback center)**: three subsections plus
+  the existing regression-candidate workflow. *Human Reviews* counts
+  deduplicated review units (situation-level Cognitive Judge human
+  reviews and operator incident reviews — the latest review per unit;
+  an incident review is its own unit because incidents persist no
+  situation key) with HUMAN-confirmed classifications (correct / false
+  positive / false negative / insufficient information — resolved like
+  the candidate ground truth, never judge opinions, never parent
+  usefulness), Pending/Approved Gold-candidate counts (the candidates
+  API summary — one source), and situations with intermediate-stage
+  corrections. *Learning by cognitive stage* counts human-confirmed
+  corrections per stage (identity, reality, communication mode, harm
+  identification, severity, likelihood, evidence selection, final
+  decision) — judge-suggested corrections stay in the investigation
+  panels. *Parent Feedback* carries the parent feedback metrics moved
+  out of "Are we helping parents?" (helpful and not-helpful counts —
+  clickable, the helpful share of submitted ratings, the cohort
+  response rate). Every count is clickable and the drill-down matches
+  it exactly: `GET /api/debug/guard/admin/overview/human-feedback`
+  (classification / stage / source / window filters, cursor-paginated)
+  and `GET /api/debug/guard/admin/overview/parent-feedback` (rating
+  filter). The human-feedback rows open the existing investigation
+  panels (situation rows → the shared Cognitive Judge panel; incident
+  rows → the incident detail panel). Parent feedback records open the
+  incident detail panel — the conversation with highlighted evidence,
+  the analyzer reasoning, the actual notification, the Cognitive Judge
+  evaluation of the incident's situations and the operator review form
+  (submitting and editing detailed operator feedback from there
+  appends to the preserved review history). Historical
+  Security/Exposure/Universal feedback stays accessible through the
+  regression-candidates filters, never mixed into the learning
+  population; nothing in the section enters the representative
+  sampling frame or the PPI estimates.
 - The page composes existing APIs rather than duplicating them:
   notification delivery, AI costs and health gauges come from the
   Operations Center snapshot API (which additionally accepts the

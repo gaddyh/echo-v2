@@ -44,6 +44,7 @@ __all__ = [
     "CanonicalCase",
     "CanonicalCheckpoint",
     "CanonicalGoldDataset",
+    "CognitiveExpectation",
     "ExposureExpectation",
     "NewsletterExpectation",
     "SecurityExpectation",
@@ -130,11 +131,31 @@ class NewsletterExpectation:
 
 
 @dataclass(frozen=True)
+class CognitiveExpectation:
+    """Cognitive Analyzer Gold expectation for one situation checkpoint.
+
+    Situation-level contract: the accepted three-valued policy decision
+    (``alert`` / ``no_alert`` / ``review`` — never reduced to the binary
+    Security/Exposure labels) plus OPTIONAL per-stage human-validated
+    expectations (the intermediate-stage corrections of the feedback
+    loop). Stage expectations are review detail: they are never scored
+    by the binary harness and never fabricate a stage label the human
+    did not explicitly confirm.
+    """
+
+    accepted_situation_decision: tuple[str, ...]
+    stage_expectations: dict[str, Any] | None = None
+    required_evidence_message_ids: tuple[str, ...] = ()
+    rationale: str | None = None
+
+
+@dataclass(frozen=True)
 class CanonicalCheckpoint:
     after_message_id: str
     security: SecurityExpectation | None = None
     exposure: ExposureExpectation | None = None
     newsletter: NewsletterExpectation | None = None
+    cognitive: CognitiveExpectation | None = None
     # Free-form annotation metadata. Never scored, never sent as an
     # analyzer expectation — carried for human reviewers only.
     annotations: dict[str, Any] = field(default_factory=dict)
@@ -297,6 +318,16 @@ def _checkpoint_payload(checkpoint: CanonicalCheckpoint) -> dict[str, Any]:
             ),
             **({"rationale": newsletter.rationale} if newsletter.rationale else {}),
         }
+    if checkpoint.cognitive is not None:
+        cognitive = checkpoint.cognitive
+        payload["cognitive"] = {
+            "accepted_situation_decision": list(cognitive.accepted_situation_decision),
+            "stage_expectations": cognitive.stage_expectations,
+            "required_evidence_message_ids": list(
+                cognitive.required_evidence_message_ids
+            ),
+            **({"rationale": cognitive.rationale} if cognitive.rationale else {}),
+        }
     if checkpoint.annotations:
         payload["annotations"] = checkpoint.annotations
     return payload
@@ -432,6 +463,23 @@ def _validate_checkpoint(
         ):
             raise ValueError(f"{where}: expected_category must be non-empty")
         _validate_evidence(where, exposure.required_evidence_message_ids, prefix)
+    if checkpoint.cognitive is not None:
+        if case.chat_type == "channel":
+            raise ValueError(f"{where}: cognitive labels never apply to channel chats")
+        cognitive = checkpoint.cognitive
+        if not cognitive.accepted_situation_decision:
+            raise ValueError(f"{where}: cognitive label must not be empty")
+        if any(
+            value not in ("alert", "no_alert", "review")
+            for value in cognitive.accepted_situation_decision
+        ):
+            raise ValueError(f"{where}: invalid cognitive situation decision label")
+        if cognitive.stage_expectations is not None and (
+            not isinstance(cognitive.stage_expectations, dict)
+            or not cognitive.stage_expectations
+        ):
+            raise ValueError(f"{where}: stage_expectations must be a non-empty object")
+        _validate_evidence(where, cognitive.required_evidence_message_ids, prefix)
 
 
 def _validate_evidence(
@@ -504,6 +552,7 @@ _CHECKPOINT_KEYS = {
     "security",
     "exposure",
     "newsletter",
+    "cognitive",
     "annotations",
 }
 
@@ -594,11 +643,15 @@ def _parse_checkpoint(raw: Any, case_id: str) -> CanonicalCheckpoint:
     newsletter = None
     if raw.get("newsletter") is not None:
         newsletter = _parse_newsletter(raw["newsletter"], case_id)
+    cognitive = None
+    if raw.get("cognitive") is not None:
+        cognitive = _parse_cognitive(raw["cognitive"], case_id)
     return CanonicalCheckpoint(
         after_message_id=str(raw["after_message_id"]),
         security=security,
         exposure=exposure,
         newsletter=newsletter,
+        cognitive=cognitive,
         annotations=dict(raw.get("annotations") or {}),
     )
 
@@ -652,6 +705,33 @@ def _parse_newsletter(raw: Any, case_id: str) -> NewsletterExpectation:
         ),
         accepted_categories=_categories_tuple(
             raw.get("accepted_categories"), case_id, "newsletter"
+        ),
+        required_evidence_message_ids=_evidence_tuple(
+            raw.get("required_evidence_message_ids"), case_id
+        ),
+        rationale=(None if raw.get("rationale") is None else str(raw["rationale"])),
+    )
+
+
+def _parse_cognitive(raw: Any, case_id: str) -> CognitiveExpectation:
+    if not isinstance(raw, dict):
+        raise TypeError(f"{case_id}: cognitive expectation must be an object")
+    decisions_raw = raw.get("accepted_situation_decision")
+    if not isinstance(decisions_raw, list) or not decisions_raw:
+        raise ValueError(
+            f"{case_id}: cognitive accepted_situation_decision must be a "
+            "non-empty array"
+        )
+    decisions = tuple(str(value) for value in decisions_raw)
+    if any(value not in ("alert", "no_alert", "review") for value in decisions):
+        raise ValueError(f"{case_id}: invalid cognitive situation decision label")
+    stage_expectations = raw.get("stage_expectations")
+    if stage_expectations is not None and not isinstance(stage_expectations, dict):
+        raise TypeError(f"{case_id}: cognitive stage_expectations must be an object")
+    return CognitiveExpectation(
+        accepted_situation_decision=decisions,
+        stage_expectations=(
+            None if stage_expectations is None else dict(stage_expectations)
         ),
         required_evidence_message_ids=_evidence_tuple(
             raw.get("required_evidence_message_ids"), case_id

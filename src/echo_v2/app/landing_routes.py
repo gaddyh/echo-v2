@@ -288,7 +288,8 @@ def build_landing_router(
         if not path.is_file():
             raise HTTPException(status_code=404, detail="not found")
         return FileResponse(
-            path, media_type="image/png",
+            path,
+            media_type="image/png",
             headers={"Cache-Control": "public, max-age=86400"},
         )
 
@@ -298,7 +299,8 @@ def build_landing_router(
         if not path.is_file():
             raise HTTPException(status_code=404, detail="not found")
         return FileResponse(
-            path, media_type="image/png",
+            path,
+            media_type="image/png",
             headers={"Cache-Control": "public, max-age=86400"},
         )
 
