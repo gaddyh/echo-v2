@@ -25,9 +25,11 @@ from echo_v2.services.guard_identity_registry import (
     GuardIdentityExhaustionError,
     GuardIdentityResolutionError,
     GuardIdentitySecretError,
+    GuardIdentitySecretMismatchError,
     GuardParticipantIdentityRegistry,
     canonicalize_chat_identity,
     canonicalize_participant_identity,
+    key_verification_fingerprint,
     parse_guard_identity_hmac_secret,
     participant_fingerprint,
     scope_fingerprint,
@@ -42,12 +44,18 @@ OTHER_CHAT = "972508765432@c.us"
 
 
 class FakeRepository:
-    """In-memory stand-in: records allocations, never touches Postgres."""
+    """In-memory stand-in: records allocations, never touches Postgres.
+
+    Optionally enforces a single pinned ``mismatch_fingerprint`` (the
+    Postgres layer enforces the real persisted verification).
+    """
 
     def __init__(self) -> None:
         self.by_participant: dict[tuple[str, str], str] = {}
         self.by_label: dict[tuple[str, str], str] = {}
         self.calls: list[dict[str, Any]] = []
+        self.key_fingerprints: list[str] = []
+        self.mismatch_fingerprint: str | None = None
 
     async def resolve_or_allocate(
         self,
@@ -55,12 +63,14 @@ class FakeRepository:
         monitored_child_id: str,
         scope_hash: str,
         participant_hash: str,
+        key_fingerprint: str,
         session: Any | None = None,
     ) -> str:
         labels = await self.resolve_or_allocate_batch(
             monitored_child_id=monitored_child_id,
             scope_hash=scope_hash,
             participant_hashes=[participant_hash],
+            key_fingerprint=key_fingerprint,
             session=session,
         )
         return labels[participant_hash]
@@ -71,6 +81,7 @@ class FakeRepository:
         monitored_child_id: str,
         scope_hash: str,
         participant_hashes: list[str],
+        key_fingerprint: str,
         session: Any | None = None,
     ) -> dict[str, str]:
         self.calls.append(
@@ -81,6 +92,15 @@ class FakeRepository:
                 "session": session,
             }
         )
+        self.key_fingerprints.append(key_fingerprint)
+        if (
+            self.mismatch_fingerprint is not None
+            and key_fingerprint != self.mismatch_fingerprint
+        ):
+            raise GuardIdentitySecretMismatchError(
+                "the participant identity registry was initialized with a "
+                "different GUARD_IDENTITY_HMAC_SECRET; allocation refused"
+            )
         result: dict[str, str] = {}
         next_index = 1 + max(
             (int(label[1:]) for scope, label in self.by_label if scope == scope_hash),
@@ -268,13 +288,49 @@ def test_canonical_participant_identity_equivalences(raw: str, canonical: str) -
     assert resolved == CanonicalParticipantIdentity("resolved", canonical)
 
 
-@pytest.mark.parametrize(
-    "raw",
-    [None, "", "   ", "   @lid", "@s.whatsapp.net", 12345],  # type: ignore[list-item]
-)
+@pytest.mark.parametrize("raw", [None, "", "   ", 12345])  # type: ignore[list-item]
 def test_canonical_participant_identity_missing(raw: Any) -> None:
     assert canonicalize_participant_identity(raw) == CanonicalParticipantIdentity(
         "missing", None
+    )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Dana",  # display name — never an identity
+        "dana",
+        "   @lid",  # empty user part
+        "@s.whatsapp.net",
+        "user@lid",  # non-digit user part
+        "+972501234567@s.whatsapp.net",  # '+' is not a JID user shape
+        "972501234567:abc@s.whatsapp.net",  # invalid device suffix
+        "972501234567:0:1@s.whatsapp.net",  # two device suffixes
+        "972501234567:@s.whatsapp.net",  # empty device suffix
+        "123456789:xx@lid",
+        "status@broadcast",  # unsupported namespace
+        "123456789@server.example",  # unknown server
+        "123456789@lid.",  # malformed server
+        "someone@users.noreply.github.com",
+    ],
+)
+def test_canonical_participant_identity_rejects_malformed_and_unsupported(
+    raw: str,
+) -> None:
+    """Strict validation: malformed JIDs, invalid device suffixes and
+    unsupported namespaces are INVALID — never allocated, never
+    silently coerced into a namespace."""
+    assert canonicalize_participant_identity(raw) == CanonicalParticipantIdentity(
+        "invalid", None
+    )
+
+
+def test_canonical_chat_identity_rejects_unsupported_namespaces() -> None:
+    assert canonicalize_chat_identity("status@broadcast") == (
+        CanonicalParticipantIdentity("invalid", None)
+    )
+    assert canonicalize_chat_identity("chat@unknown.server") == (
+        CanonicalParticipantIdentity("invalid", None)
     )
 
 
@@ -292,10 +348,10 @@ def test_display_names_are_never_identities() -> None:
     # the registry can resolve — identity is never inferred from
     # names, and no label namespace is fabricated for them.
     assert canonicalize_participant_identity("Dana") == CanonicalParticipantIdentity(
-        "missing", None
+        "invalid", None
     )
     assert canonicalize_participant_identity("dana") == CanonicalParticipantIdentity(
-        "missing", None
+        "invalid", None
     )
 
 
@@ -367,7 +423,7 @@ async def test_different_chats_allocate_independent_scopes() -> None:
     registry = _registry()
     sender = "972501234567@s.whatsapp.net"
     first_chat = await registry.resolve_or_allocate(CHILD, CHAT, sender)
-    second_chat = await registry.resolve_or_allocate(CHILD, "other-chat@g.us", sender)
+    second_chat = await registry.resolve_or_allocate(CHILD, "987654321098@g.us", sender)
     assert first_chat == second_chat == "P1"
     # Equivalent chat renderings resolve into the SAME scope.
     assert await registry.resolve_or_allocate(CHILD, "972508765432@c.us", sender) == (
@@ -408,12 +464,12 @@ async def test_batch_allocation_is_ordered_and_idempotent() -> None:
     labels = await registry.resolve_or_allocate_batch(
         CHILD,
         CHAT,
-        ["a@lid", "b@lid", "a@lid", "c@lid"],
+        ["111@lid", "222@lid", "111@lid", "333@lid"],
     )
-    assert labels == {"a@lid": "P1", "b@lid": "P2", "c@lid": "P3"}
+    assert labels == {"111@lid": "P1", "222@lid": "P2", "333@lid": "P3"}
     # A repeated batch returns the identical mapping (idempotent).
     repeat = await registry.resolve_or_allocate_batch(
-        CHILD, CHAT, ["c@lid", "b@lid", "a@lid"]
+        CHILD, CHAT, ["333@lid", "222@lid", "111@lid"]
     )
     assert repeat == labels
     assert len(repository.calls) == 2
@@ -427,7 +483,7 @@ async def test_batch_refuses_missing_identities_before_any_allocation() -> None:
     repository = FakeRepository()
     registry = _registry(repository)
     with pytest.raises(GuardIdentityResolutionError):
-        await registry.resolve_or_allocate_batch(CHILD, CHAT, ["a@lid", None])
+        await registry.resolve_or_allocate_batch(CHILD, CHAT, ["111@lid", None])
     assert repository.calls == []
 
 
@@ -445,7 +501,7 @@ async def test_session_is_passed_through_for_caller_transactions() -> None:
     await registry.resolve_or_allocate(
         CHILD,
         CHAT,
-        "a@lid",
+        "111@lid",
         session=sentinel,  # type: ignore[arg-type]
     )
     assert repository.calls[0]["session"] is sentinel
@@ -458,7 +514,7 @@ async def test_identifier_exhaustion_is_explicit() -> None:
     # usable at exhaustion.
     scope = scope_fingerprint(SECRET, monitored_child_id=CHILD, canonical_chat_id=CHAT)
     known_hash = participant_fingerprint(
-        SECRET, scope_hash=scope, canonical_participant_id="a@lid"
+        SECRET, scope_hash=scope, canonical_participant_id="111@lid"
     )
     repository.by_participant[(scope, known_hash)] = "P1"
     repository.by_label[(scope, "P1")] = known_hash
@@ -468,9 +524,9 @@ async def test_identifier_exhaustion_is_explicit() -> None:
         repository.by_label[(scope, f"P{index}")] = digest
     registry = GuardParticipantIdentityRegistry(repository, hmac_secret=SECRET)
     with pytest.raises(GuardIdentityExhaustionError):
-        await registry.resolve_or_allocate(CHILD, CHAT, "new-participant@lid")
+        await registry.resolve_or_allocate(CHILD, CHAT, "555000111222@lid")
     # Existing participants keep their labels even at exhaustion.
-    assert await registry.resolve_or_allocate(CHILD, CHAT, "a@lid") == "P1"
+    assert await registry.resolve_or_allocate(CHILD, CHAT, "111@lid") == "P1"
 
 
 def test_service_module_never_logs_or_exposes_raw_identities() -> None:
@@ -479,3 +535,65 @@ def test_service_module_never_logs_or_exposes_raw_identities() -> None:
     # Postgres integration tests at the persistence boundary.
     registry = _registry()
     assert isinstance(registry.hmac_secret, bytes)
+
+
+# --------------------------------------------------------------------------
+# Key verification fingerprint (secret consistency)
+# --------------------------------------------------------------------------
+
+
+def test_key_verification_fingerprint_is_deterministic_and_secret_bound() -> None:
+    first = key_verification_fingerprint(SECRET)
+    assert first == key_verification_fingerprint(SECRET)
+    assert first != key_verification_fingerprint(OTHER_SECRET)
+    assert len(first) == 64
+
+
+def test_key_verification_fingerprint_is_domain_separated() -> None:
+    # The verification fingerprint is over a FIXED message — it can
+    # never collide with a scope or participant fingerprint (which
+    # fingerprint variable-length identity data under their own
+    # domain tags), and it is not the secret.
+    key_check = key_verification_fingerprint(SECRET)
+    scope = scope_fingerprint(SECRET, monitored_child_id=CHILD, canonical_chat_id=CHAT)
+    participant = participant_fingerprint(
+        SECRET, scope_hash=scope, canonical_participant_id="123456789@lid"
+    )
+    assert key_check != scope
+    assert key_check != participant
+    assert SECRET not in key_check.encode()
+
+
+async def test_registry_passes_key_fingerprint_to_repository() -> None:
+    repository = FakeRepository()
+    registry = _registry(repository)
+    assert registry.key_fingerprint == key_verification_fingerprint(SECRET)
+    await registry.resolve_or_allocate(CHILD, CHAT, "111@lid")
+    await registry.resolve_or_allocate_batch(CHILD, CHAT, ["222@lid"])
+    assert repository.key_fingerprints == [
+        key_verification_fingerprint(SECRET),
+        key_verification_fingerprint(SECRET),
+    ]
+
+
+async def test_registry_surfaces_secret_mismatch_from_repository() -> None:
+    repository = FakeRepository()
+    repository.mismatch_fingerprint = key_verification_fingerprint(SECRET)
+    # A registry built with a DIFFERENT secret is refused by the
+    # pinned verification before any allocation happens.
+    rotated = GuardParticipantIdentityRegistry(repository, hmac_secret=OTHER_SECRET)
+    with pytest.raises(
+        GuardIdentitySecretMismatchError, match="GUARD_IDENTITY_HMAC_SECRET"
+    ):
+        await rotated.resolve_or_allocate(CHILD, CHAT, "111@lid")
+    assert repository.by_participant == {}
+
+
+async def test_batch_refuses_unresolvable_chat_before_any_allocation() -> None:
+    repository = FakeRepository()
+    registry = _registry(repository)
+    with pytest.raises(GuardIdentityResolutionError, match="chat identity"):
+        await registry.resolve_or_allocate_batch(CHILD, "   ", ["111@lid"])
+    with pytest.raises(GuardIdentityResolutionError, match="chat identity"):
+        await registry.resolve_or_allocate_batch(CHILD, "status@broadcast", ["111@lid"])
+    assert repository.calls == []

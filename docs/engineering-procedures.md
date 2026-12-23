@@ -251,7 +251,8 @@ existing behavior:
   (implemented, standalone, default off — nothing in production reads
   it) is the persistent participant identity registry:
   `services/guard_identity_registry.py`,
-  `persistence/postgres_guard_identity.py`, migration `0089`, the
+  `persistence/postgres_guard_identity.py`, migrations `0089`
+  (registry) and `0090` (HMAC key verification), the
   `GUARD_IDENTITY_HMAC_SECRET` configuration — see
   `docs/architecture/guard.md` → "Participant identity registry".
   Phase 1 (implemented, default off) is the

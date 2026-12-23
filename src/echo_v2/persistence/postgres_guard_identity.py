@@ -12,6 +12,20 @@ allocate duplicate labels. The database-level unique constraints
 (``scope_hash + participant_hash`` and ``scope_hash +
 participant_label``) remain the backstop behind the lock.
 
+HMAC secret consistency: every allocation verifies the secret's
+domain-separated key fingerprint against the single-row
+``guard_identity_key_checks`` pin (established by the registry's
+first-ever allocation) and refuses with
+``GuardIdentitySecretMismatchError`` on a mismatch — an accidental
+``GUARD_IDENTITY_HMAC_SECRET`` change can never silently fork the
+identity namespace. Neither the secret nor fingerprint values are
+persisted outside that HMAC digest, logged, or embedded in errors.
+
+Batch atomicity: the identifier capacity of the whole batch is
+checked BEFORE any mapping is inserted, so exhaustion can never
+leave a partial allocation behind — even when a caller catches the
+exception and commits the transaction.
+
 Caller-managed transactions: every allocation method accepts an
 optional ``session`` — when supplied, the inserts (and the advisory
 lock, which is transaction-scoped and therefore released at the
@@ -34,7 +48,10 @@ from sqlalchemy import insert, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from echo_v2.persistence.orm import GuardParticipantIdentityRow
-from echo_v2.services.guard_identity_registry import GuardIdentityExhaustionError
+from echo_v2.services.guard_identity_registry import (
+    GuardIdentityExhaustionError,
+    GuardIdentitySecretMismatchError,
+)
 
 __all__ = [
     "MAX_PARTICIPANT_LABEL",
@@ -68,18 +85,23 @@ class PostgresGuardParticipantIdentityRepository:
         monitored_child_id: str,
         scope_hash: str,
         participant_hash: str,
+        key_fingerprint: str,
         session: AsyncSession | None = None,
     ) -> str:
         """The stable label for one participant fingerprint.
 
         Idempotent: an already-mapped fingerprint returns its existing
         label; a new fingerprint receives the next permanent label
-        under the scope's allocation lock.
+        under the scope's allocation lock. Refuses with
+        :class:`GuardIdentitySecretMismatchError` when
+        ``key_fingerprint`` does not match the persisted key
+        verification.
         """
         labels = await self.resolve_or_allocate_batch(
             monitored_child_id=monitored_child_id,
             scope_hash=scope_hash,
             participant_hashes=[participant_hash],
+            key_fingerprint=key_fingerprint,
             session=session,
         )
         return labels[participant_hash]
@@ -90,6 +112,7 @@ class PostgresGuardParticipantIdentityRepository:
         monitored_child_id: str,
         scope_hash: str,
         participant_hashes: Sequence[str],
+        key_fingerprint: str,
         session: AsyncSession | None = None,
     ) -> dict[str, str]:
         """Participant fingerprint → label for a batch, in input order.
@@ -98,7 +121,13 @@ class PostgresGuardParticipantIdentityRepository:
         unmapped ones receive consecutive next labels (deterministic
         input order) inside ONE allocation — either every mapping in
         the batch commits together with the caller's transaction, or
-        none of them does.
+        none of them does. The batch's identifier capacity is checked
+        BEFORE any mapping is inserted, so exhaustion can never leave
+        a partial allocation behind (even when a caller catches the
+        exception and commits the transaction). Refuses with
+        :class:`GuardIdentitySecretMismatchError` when
+        ``key_fingerprint`` does not match the persisted verification
+        fingerprint of the HMAC secret.
         """
         unique: list[str] = list(dict.fromkeys(participant_hashes))
         if not unique:
@@ -109,6 +138,7 @@ class PostgresGuardParticipantIdentityRepository:
                 monitored_child_id=monitored_child_id,
                 scope_hash=scope_hash,
                 participant_hashes=unique,
+                key_fingerprint=key_fingerprint,
             )
         async with self._session_factory() as own:
             labels = await self._allocate_locked(
@@ -116,9 +146,68 @@ class PostgresGuardParticipantIdentityRepository:
                 monitored_child_id=monitored_child_id,
                 scope_hash=scope_hash,
                 participant_hashes=unique,
+                key_fingerprint=key_fingerprint,
             )
             await own.commit()
             return labels
+
+    async def _verify_or_establish_key(
+        self, active: AsyncSession, key_fingerprint: str
+    ) -> None:
+        """Refuse allocation under a changed HMAC secret.
+
+        The registry's first-ever allocation pins the secret's
+        domain-separated verification fingerprint in the single-row
+        ``guard_identity_key_checks`` table; every allocation — from
+        any process, worker or restarted instance — verifies against
+        it. Concurrent first-initializations race safely (insert with
+        ``ON CONFLICT DO NOTHING`` under the scope lock, then re-read
+        and compare). Neither the secret nor any fingerprint value
+        appears in the error.
+        """
+        row = (
+            (
+                await active.execute(
+                    text(
+                        "SELECT key_fingerprint FROM guard_identity_key_checks "
+                        "WHERE id = 1"
+                    )
+                )
+            )
+            .mappings()
+            .first()
+        )
+        if row is None:
+            await active.execute(
+                text(
+                    """
+                    INSERT INTO guard_identity_key_checks (id, key_fingerprint)
+                    VALUES (1, :fingerprint)
+                    ON CONFLICT (id) DO NOTHING
+                    """
+                ),
+                {"fingerprint": key_fingerprint},
+            )
+            row = (
+                (
+                    await active.execute(
+                        text(
+                            "SELECT key_fingerprint FROM guard_identity_key_checks "
+                            "WHERE id = 1"
+                        )
+                    )
+                )
+                .mappings()
+                .first()
+            )
+        assert row is not None
+        if str(row["key_fingerprint"]) != key_fingerprint:
+            raise GuardIdentitySecretMismatchError(
+                "the participant identity registry was initialized with a "
+                "different GUARD_IDENTITY_HMAC_SECRET; allocation refused — "
+                "restore the original secret or follow the documented "
+                "rotation procedure before allocating"
+            )
 
     async def _allocate_locked(
         self,
@@ -127,6 +216,7 @@ class PostgresGuardParticipantIdentityRepository:
         monitored_child_id: str,
         scope_hash: str,
         participant_hashes: list[str],
+        key_fingerprint: str,
     ) -> dict[str, str]:
         # Transaction-scoped advisory lock: released automatically at
         # the owning transaction's commit/rollback — including the
@@ -136,6 +226,11 @@ class PostgresGuardParticipantIdentityRepository:
             text("SELECT pg_advisory_xact_lock(:key)"),
             {"key": _scope_lock_key(scope_hash)},
         )
+        # Secret consistency FIRST: a changed secret must refuse before
+        # anything is read or written, from any process or restarted
+        # instance (concurrent first-initializations race safely inside
+        # _verify_or_establish_key).
+        await self._verify_or_establish_key(active, key_fingerprint)
         rows = (
             (
                 await active.execute(
@@ -183,14 +278,22 @@ class PostgresGuardParticipantIdentityRepository:
                 )
             ).scalar_one_or_none(),
         )
+        # Capacity BEFORE any insert: the whole batch must fit in the
+        # remaining label space, so exhaustion can never leave a
+        # partial allocation behind — even when a caller catches the
+        # exception and commits the transaction (no mapping rows were
+        # written; only the idempotent key-verification row may exist).
+        remaining = MAX_PARTICIPANT_LABEL - (max_label or 0)
+        if len(missing) > remaining:
+            raise GuardIdentityExhaustionError(
+                "the participant identity registry scope cannot allocate "
+                f"{len(missing)} participant labels (remaining capacity "
+                f"{remaining}, max P{MAX_PARTICIPANT_LABEL}); labels are "
+                "never recycled — allocation refused before any mapping "
+                "was written"
+            )
         next_index = (max_label or 0) + 1
         for participant_hash in missing:
-            if next_index > MAX_PARTICIPANT_LABEL:
-                raise GuardIdentityExhaustionError(
-                    "the participant identity registry scope has "
-                    f"exhausted its label space (max P{MAX_PARTICIPANT_LABEL}); "
-                    "labels are never recycled — allocation refused"
-                )
             label = f"P{next_index}"
             next_index += 1
             await active.execute(

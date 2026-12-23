@@ -250,7 +250,9 @@ ingestion yet (Phase 2C wires it; `GUARD_IDENTITY_MODE=legacy` remains
 the default and no production behavior changes). Components:
 `services/guard_identity_registry.py` (the service),
 `persistence/postgres_guard_identity.py` (the repository) and the
-`guard_participant_identities` table (migration `0089`).
+`guard_participant_identities` table (migration `0089`) plus the
+single-row `guard_identity_key_checks` HMAC-key verification table
+(migration `0090`).
 
 - **Scope and labels**: each participant identity is scoped to
   (monitored child, canonical chat). Within a scope, every
@@ -284,31 +286,66 @@ the default and no production behavior changes). Components:
   any reversible identity mapping — its columns carry only the HMAC
   fingerprints, the label, the monitored-child UUID (for the deletion
   cascade) and `created_at`; errors never embed raw values.
+- **Secret consistency (key verification)**: the registry's
+  first-ever allocation pins the secret's domain-separated
+  verification fingerprint (`guard-participant-key-check-v1` — an
+  HMAC over a FIXED message, never the secret, never reversible to
+  it) in the single-row `guard_identity_key_checks` table (migration
+  `0090`). Every allocation — from any process, worker or restarted
+  instance — verifies against it and refuses with
+  `GuardIdentitySecretMismatchError` before any read or write, so an
+  accidental `GUARD_IDENTITY_HMAC_SECRET` change (a different secret
+  computes different scope fingerprints, silently forking every
+  label) can never allocate. Concurrent first-initializations race
+  safely (`ON CONFLICT DO NOTHING` under the scope lock, then
+  compare). A deliberate rotation is an operator procedure that
+  includes updating the verification row — never automatic.
 - **Secret handling**: `parse_guard_identity_hmac_secret` rejects
   missing, blank and under-32-byte secrets — the registry refuses to
   construct rather than silently creating a new identity namespace.
   Legacy deployments run without the secret (nothing constructs the
   registry until Phase 2C). Rotation is NOT implemented and NOT
-  automatic: a different secret starts a new identity namespace
-  (every participant receives fresh labels; prior mappings become
-  unreachable), so rotation is a deliberate, planned procedure.
-- **Canonical sender identity** (`canonicalize_participant_identity`):
-  authoritative equivalences merge into one canonical identity —
-  case/whitespace folding, per-device suffix stripping
-  (`972…:70@s.whatsapp.net` → `972…@s.whatsapp.net`,
-  `123:0@lid` → `123@lid`), the `@c.us` rendering equals the
-  `@s.whatsapp.net` server form (verified against the WAHA session
-  `me` object, which reports one account as both), and a bare
-  ASCII-digit token (a phone number) equals its phone JID.
-  **Documented limitation**: WhatsApp addresses the same person over
-  two namespaces — phone-number JIDs and LIDs — and Echo holds no
-  authoritative LID↔phone roster for third-party participants, so the
-  same human observed once per namespace receives two distinct labels
-  (never silently merged; merging would require identity-equivalence
-  evidence Echo does not have). Display names are never identities
-  (identity is never inferred from names); a blank/unresolvable
-  sender resolves to an explicit `missing` status and allocation is
-  refused (`GuardIdentityResolutionError`).
+  automatic: rotation requires the documented deliberate procedure
+  (update the verification row and accept a new identity namespace —
+  prior mappings become unreachable, which is exactly why the
+  mismatch refusal exists).
+- **Canonical sender identity** (`canonicalize_participant_identity`)
+  — STRICT validation of WAHA/GOWS identifiers: only the supported
+  namespaces (`@s.whatsapp.net`, `@c.us`, `@lid`, `@g.us`,
+  `@newsletter`) with ASCII-digit user parts are valid. Authoritative
+  equivalences merge into one canonical identity — case/whitespace
+  folding, ONE valid `:<digits>` per-device suffix stripped
+  (`972…:70@s.whatsapp.net` → `972…@s.whatsapp.net`, `123:0@lid` →
+  `123@lid`), the `@c.us` rendering equals the `@s.whatsapp.net`
+  server form (verified against the WAHA session `me` object, which
+  reports one account as both), and a bare ASCII-digit token (a
+  phone number) equals its phone JID. Anything else resolves to an
+  explicit `invalid` status and allocation is refused — never
+  silently coerced: display-name-shaped values (identifiers are never
+  inferred from names), malformed JIDs (non-digit or `+`-prefixed
+  user parts, empty user parts), invalid device suffixes
+  (`user:abc@…`, `user:0:1@…`, `user:@…`) and unsupported namespaces
+  (`@broadcast`, unknown servers). Blank/absent identities resolve to
+  `missing`. Extending the supported set requires live verification
+  of the real identifier shape first.
+- **LID-to-phone mapping (investigated, verified facts)**: WhatsApp
+  addresses the same person over two namespaces — phone-number JIDs
+  and LIDs — and NO authoritative third-party LID↔phone mapping is
+  available through the current integration: the GOWS envelope
+  carries a single `Info.Sender` JID with no companion identity field
+  (verified against real production batch captures — third-party
+  group senders arrive LID-only); the session `me` object reports
+  both namespaces only for the MONITORED account; the chat-metadata
+  sync explicitly excludes participants
+  (`groups?exclude=participants`); and Echo never calls WAHA
+  directly. The same human observed once per namespace therefore
+  receives two distinct labels per scope — never silently merged,
+  never inferred from display names or matching digits. **Phase 2C
+  requirement**: merging requires a verified roster source (e.g. a
+  WAHA/GOWS group-participants endpoint proven — live-verified — to
+  return both namespaces per participant, delivered through the
+  existing agent command queue); until then the namespaces stay
+  distinct.
 - **Concurrency-safe allocation**: the repository allocates inside a
   per-scope transaction-scoped advisory lock
   (`pg_advisory_xact_lock`, keyed from the scope fingerprint — the
@@ -324,6 +361,9 @@ the default and no production behavior changes). Components:
   the caller's commit/rollback), so Phase 2C can commit identity
   mappings and messages atomically. A rolled-back allocation never
   happened: nothing persists, and the retry allocates the same label.
+  Batch capacity is checked BEFORE any mapping is inserted, so
+  exhaustion can never leave a partial allocation — even when a
+  caller catches the exception and commits the transaction anyway.
 - **Lifecycle**: registry rows cascade with the monitored child's
   account deletion (the messages lifecycle — `monitored_child_id`
   FK `ON DELETE CASCADE`). Batch allocation

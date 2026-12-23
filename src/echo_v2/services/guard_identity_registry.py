@@ -18,7 +18,18 @@ HMAC-SHA256 fingerprints computed with a dedicated secret
 (``GUARD_IDENTITY_HMAC_SECRET``). Unkeyed hashes are never used — a
 bare digest of a phone-number JID space would be trivially
 recoverable. The fingerprints are the only identity-bearing columns the
-persistence layer ever sees.
+persistence layer ever sees, alongside a domain-separated key
+verification fingerprint that detects accidental secret changes
+across restarts and workers (allocations under a changed secret are
+refused — never a silently forked namespace).
+
+Identity inputs are STRICTLY validated against the WAHA/GOWS
+identifier shapes (supported namespaces, ASCII-digit user parts, one
+valid ``:<digits>`` device suffix); malformed JIDs, invalid device
+suffixes, unsupported namespaces and display-name-shaped values are
+rejected explicitly — identifiers are never inferred from display
+names. The known LID-vs-phone-namespace limitation (no authoritative
+third-party roster) is documented in the architecture documentation.
 
 Monitored-child contract: the registry allocates third-party
 identities ONLY. The monitored child is identified explicitly and
@@ -52,9 +63,11 @@ __all__ = [
     "GuardIdentityExhaustionError",
     "GuardIdentityResolutionError",
     "GuardIdentitySecretError",
+    "GuardIdentitySecretMismatchError",
     "GuardParticipantIdentityRegistry",
     "canonicalize_chat_identity",
     "canonicalize_participant_identity",
+    "key_verification_fingerprint",
     "parse_guard_identity_hmac_secret",
     "participant_fingerprint",
     "scope_fingerprint",
@@ -77,18 +90,25 @@ _MIN_SECRET_BYTES = 32
 #: part is not an identity we can canonically resolve.
 _DIGITS_ONLY = re.compile(r"[0-9]+")
 
+# JID server namespaces with authoritative normalization rules (see
+# canonicalize_participant_identity). WhatsApp addresses people over
+# two namespaces: phone-number JIDs and LIDs. STRICT validation: any
+# other namespace is rejected (allocation refused loudly) — extending
+# the set requires live verification of the real identifier shape.
+_PHONE_SERVERS = frozenset({"s.whatsapp.net", "c.us"})
+_SUPPORTED_SERVERS = _PHONE_SERVERS | {"lid", "g.us", "newsletter"}
+
 # Domain-separation tags — the first element of every canonical
 # fingerprint serialization, so a scope fingerprint can never collide
 # with a participant fingerprint (or with any other HMAC use of the
 # same secret) regardless of component values.
 _DOMAIN_SCOPE = "guard-participant-scope-v1"
 _DOMAIN_PARTICIPANT = "guard-participant-v1"
-
-# JID server namespaces with authoritative normalization rules (see
-# canonicalize_participant_identity). WhatsApp addresses people over
-# two namespaces: phone-number JIDs and LIDs.
-_PHONE_SERVERS = frozenset({"s.whatsapp.net", "c.us"})
-_KNOWN_SERVERS = _PHONE_SERVERS | {"lid", "g.us", "newsletter", "broadcast"}
+# The key-verification tag: fingerprints a FIXED message, so the digest
+# identifies the secret itself (used to detect accidental secret
+# changes across restarts and workers — never the secret, and never
+# reversible to it).
+_DOMAIN_KEY_CHECK = "guard-participant-key-check-v1"
 
 
 class GuardIdentitySecretError(ValueError):
@@ -103,8 +123,24 @@ class GuardIdentitySecretError(ValueError):
 class GuardIdentityResolutionError(ValueError):
     """A sender identity could not be resolved to a canonical form.
 
-    The message never embeds the raw value (no leakage through logs,
-    exceptions or telemetry).
+    Raised for missing, malformed or unsupported identities — never for
+    a display name treated as an identity. The message never embeds the
+    raw value (no leakage through logs, exceptions or telemetry).
+    """
+
+
+class GuardIdentitySecretMismatchError(RuntimeError):
+    """The persisted key-verification fingerprint does not match the
+    currently-configured HMAC secret.
+
+    The registry pins its first-ever allocation with a
+    domain-separated verification fingerprint of the secret; a later
+    allocation under a different secret — across restarts or workers —
+    refuses rather than silently forking the identity namespace (a
+    changed secret computes different scope/participant fingerprints,
+    so every label would start over). The message names neither the
+    secret nor any fingerprint. A deliberate rotation is a documented
+    operator procedure, never automatic.
     """
 
 
@@ -162,20 +198,34 @@ class CanonicalParticipantIdentity:
     """The canonical form of one participant (or chat) identity.
 
     ``status='resolved'`` carries a canonical, stable, authoritative
-    identity string; ``status='missing'`` means no authoritative
-    identity was available (blank or absent) — the caller must treat
-    that explicitly (never fall back to display names, never guess).
+    identity string; ``status='missing'`` means no identity was
+    available at all (blank or absent); ``status='invalid'`` means a
+    value was present but is not a supported WAHA/GOWS identifier
+    (malformed JID, invalid device suffix, unsupported namespace, or
+    a display name). Both non-resolved statuses refuse allocation —
+    the caller must treat them explicitly (never fall back to display
+    names, never guess).
     """
 
-    status: Literal["resolved", "missing"]
+    status: Literal["resolved", "missing", "invalid"]
     value: str | None
 
 
-def _strip_device(user_part: str) -> str:
-    # whatsmeow JIDs may carry a per-device suffix ("user:0@lid",
-    # "972...:70@s.whatsapp.net"); the device is not part of the
-    # account identity.
-    return user_part.split(":", 1)[0] or user_part
+def _strip_device(user_part: str) -> str | None:
+    """Strip one valid per-device suffix; ``None`` when malformed.
+
+    whatsmeow JIDs may carry a single ``:<digits>`` device suffix
+    (``user:0@lid``, ``972...:70@s.whatsapp.net``). The device is not
+    part of the account identity, but a non-numeric device segment, an
+    empty one, or a second colon is not a JID shape WhatsApp emits —
+    strict validation rejects it instead of silently truncating.
+    """
+    if ":" not in user_part:
+        return user_part
+    user, _, device = user_part.partition(":")
+    if not _DIGITS_ONLY.fullmatch(device):
+        return None
+    return user
 
 
 def _canonicalize(raw: str) -> CanonicalParticipantIdentity:
@@ -185,29 +235,28 @@ def _canonicalize(raw: str) -> CanonicalParticipantIdentity:
     if "@" not in value:
         # A bare ASCII-digit token is a phone number (some providers
         # emit senders without a server part) and maps to the phone
-        # JID namespace; any other bare token is not an identity we
-        # can canonically resolve (display names are never identities).
+        # JID namespace; any other bare token (a display name shape)
+        # is not an identity — display names are never identities.
         if _DIGITS_ONLY.fullmatch(value):
-            return CanonicalParticipantIdentity(
-                "resolved", f"{_strip_device(value)}@s.whatsapp.net"
-            )
-        return CanonicalParticipantIdentity("missing", None)
+            return CanonicalParticipantIdentity("resolved", f"{value}@s.whatsapp.net")
+        return CanonicalParticipantIdentity("invalid", None)
     user_part, _, server = value.rpartition("@")
-    user_part = _strip_device(user_part)
-    if not user_part:
-        return CanonicalParticipantIdentity("missing", None)
+    if server not in _SUPPORTED_SERVERS:
+        # Unsupported namespace — never allocated; extending the set
+        # requires live verification of the real identifier shape.
+        return CanonicalParticipantIdentity("invalid", None)
+    user = _strip_device(user_part)
+    if user is None or not _DIGITS_ONLY.fullmatch(user):
+        # Malformed user part or an invalid device suffix.
+        return CanonicalParticipantIdentity("invalid", None)
     if server in _PHONE_SERVERS:
         # Authoritative equivalence: the @c.us rendering and the
         # @s.whatsapp.net server form denote the SAME phone-number
         # account (verified against the WAHA session "me" object,
         # which reports one account as both) — canonicalize both to
         # the server form.
-        return CanonicalParticipantIdentity("resolved", f"{user_part}@s.whatsapp.net")
-    if server in _KNOWN_SERVERS:
-        return CanonicalParticipantIdentity("resolved", f"{user_part}@{server}")
-    # Unknown namespace: a stable passthrough is the honest choice —
-    # distinct namespaces stay distinct, nothing is silently merged.
-    return CanonicalParticipantIdentity("resolved", f"{user_part}@{server}")
+        return CanonicalParticipantIdentity("resolved", f"{user}@s.whatsapp.net")
+    return CanonicalParticipantIdentity("resolved", f"{user}@{server}")
 
 
 def canonicalize_participant_identity(raw: str | None) -> CanonicalParticipantIdentity:
@@ -217,23 +266,40 @@ def canonicalize_participant_identity(raw: str | None) -> CanonicalParticipantId
     canonical identity → same label):
 
     - whitespace and case folding;
-    - per-device suffixes stripped (``972...:70@s.whatsapp.net`` →
-      ``972...@s.whatsapp.net``; ``123:0@lid`` → ``123@lid``);
+    - one valid per-device suffix stripped (``972...:70@s.whatsapp.net``
+      → ``972...@s.whatsapp.net``; ``123:0@lid`` → ``123@lid``);
     - the ``@c.us`` phone rendering equals the ``@s.whatsapp.net``
       server form (one account, two renderings);
     - a bare ASCII-digit token (providers that emit senders without
-      a server part) equals its ``@s.whatsapp.net`` phone JID; any
-      other bare token is NOT an identity (display names are never
-      identities) and resolves to ``missing``.
+      a server part) equals its ``@s.whatsapp.net`` phone JID.
+
+    STRICT validation — anything else resolves to ``invalid`` and
+    allocation is refused (never allocated, never silently coerced):
+
+    - display-name-shaped values (identifiers are never inferred
+      from names);
+    - malformed JIDs: non-digit user parts (``+``-prefixed numbers,
+      letters), invalid device suffixes (``user:abc@…``,
+      ``user:0:1@…``), empty user parts;
+    - unsupported namespaces (``@broadcast``, unknown servers) —
+      extending the supported set requires live verification of the
+      real identifier shape first.
+
+    Blank/absent identities resolve to ``missing``.
 
     Known limitation (explicit, never silently merged): WhatsApp
     addresses the same person over TWO namespaces — phone-number JIDs
     and LIDs (``...@lid``). Echo holds no authoritative roster mapping
-    LIDs to phone JIDs for third-party participants, so the same human
-    observed once per namespace receives two distinct canonical
-    identities (and two labels). Merging them would require identity
-    equivalence evidence Echo does not have; display names are never
-    used to infer it. Blank/absent identities resolve to ``missing``.
+    LIDs to phone JIDs for third-party participants (verified: the
+    GOWS envelope carries a single ``Sender`` JID with no companion
+    identity field; the session ``me`` object reports both namespaces
+    only for the MONITORED account; the chat-metadata sync excludes
+    participants), so the same human observed once per namespace
+    receives two distinct canonical identities (and two labels).
+    Merging them would require identity-equivalence evidence Echo
+    does not have; display names and matching digits are never used
+    to infer it. See the architecture documentation for the Phase 2C
+    requirements.
     """
     if not isinstance(raw, str):
         return CanonicalParticipantIdentity("missing", None)
@@ -309,6 +375,22 @@ def participant_fingerprint(
     )
 
 
+def key_verification_fingerprint(secret: bytes) -> str:
+    """The domain-separated key-verification fingerprint of the secret.
+
+    An HMAC over a FIXED message (``guard-participant-key-check-v1``),
+    so the digest deterministically identifies the secret without
+    being reversible to it and without depending on any child, chat or
+    participant value. The registry persists this fingerprint once
+    (its first-ever allocation) and refuses later allocations under a
+    different secret — detecting accidental ``GUARD_IDENTITY_HMAC_SECRET``
+    changes across restarts and workers before they can silently fork
+    the identity namespace. Never the secret itself, never logged.
+    """
+    key = _validate_secret(secret)
+    return _hmac_sha256_hex(key, _canonical_json([_DOMAIN_KEY_CHECK]))
+
+
 class GuardParticipantIdentityRepository(Protocol):
     """Persistence contract for the participant identity registry.
 
@@ -324,9 +406,16 @@ class GuardParticipantIdentityRepository(Protocol):
         monitored_child_id: str,
         scope_hash: str,
         participant_hash: str,
+        key_fingerprint: str,
         session: AsyncSession | None = None,
     ) -> str:
-        """Return the stable label for one participant fingerprint."""
+        """Return the stable label for one participant fingerprint.
+
+        ``key_fingerprint`` is the domain-separated verification
+        fingerprint of the HMAC secret (see
+        :func:`key_verification_fingerprint`); implementations refuse
+        allocation when it does not match the persisted one.
+        """
         ...
 
     async def resolve_or_allocate_batch(
@@ -335,6 +424,7 @@ class GuardParticipantIdentityRepository(Protocol):
         monitored_child_id: str,
         scope_hash: str,
         participant_hashes: Sequence[str],
+        key_fingerprint: str,
         session: AsyncSession | None = None,
     ) -> dict[str, str]:
         """Return participant fingerprint → label for a batch.
@@ -370,11 +460,20 @@ class GuardParticipantIdentityRegistry:
     ) -> None:
         self._secret = _validate_secret(hmac_secret)
         self._repository = repository
+        # The verification fingerprint of the secret — passed to every
+        # allocation so the persistence layer can refuse a changed
+        # secret before it silently forks the identity namespace.
+        self._key_fingerprint = key_verification_fingerprint(self._secret)
 
     @property
     def hmac_secret(self) -> bytes:
         """The dedicated HMAC key (never logged, never persisted)."""
         return self._secret
+
+    @property
+    def key_fingerprint(self) -> str:
+        """The secret's verification fingerprint (an HMAC, never the secret)."""
+        return self._key_fingerprint
 
     async def resolve_or_allocate(
         self,
@@ -395,15 +494,15 @@ class GuardParticipantIdentityRegistry:
         identity = canonicalize_participant_identity(sender_id)
         if identity.status != "resolved" or identity.value is None:
             raise GuardIdentityResolutionError(
-                "sender identity is missing or cannot be canonically "
-                "resolved — no participant label can be allocated "
-                "(never inferred from display names)"
+                "sender identity is missing, malformed or unsupported — "
+                "no participant label can be allocated (identifiers are "
+                "never inferred from display names)"
             )
         chat = canonicalize_chat_identity(chat_id)
         if chat.status != "resolved" or chat.value is None:
             raise GuardIdentityResolutionError(
-                "chat identity is missing or cannot be canonically "
-                "resolved — no participant label can be allocated"
+                "chat identity is missing, malformed or unsupported — "
+                "no participant label can be allocated"
             )
         scope_hash = scope_fingerprint(
             self._secret,
@@ -419,6 +518,7 @@ class GuardParticipantIdentityRegistry:
             monitored_child_id=monitored_child_id,
             scope_hash=scope_hash,
             participant_hash=participant_hash,
+            key_fingerprint=self._key_fingerprint,
             session=session,
         )
         _logger.info("participant identity resolved label=%s", label)
@@ -448,9 +548,10 @@ class GuardParticipantIdentityRegistry:
             identity = canonicalize_participant_identity(raw)
             if identity.status != "resolved" or identity.value is None:
                 raise GuardIdentityResolutionError(
-                    "a sender identity in the batch is missing or cannot "
-                    "be canonically resolved — no participant label can "
-                    "be allocated (never inferred from display names)"
+                    "a sender identity in the batch is missing, malformed "
+                    "or unsupported — no participant label can be "
+                    "allocated (identifiers are never inferred from "
+                    "display names)"
                 )
             if identity.value not in seen:
                 seen.add(identity.value)
@@ -458,8 +559,8 @@ class GuardParticipantIdentityRegistry:
         chat = canonicalize_chat_identity(chat_id)
         if chat.status != "resolved" or chat.value is None:
             raise GuardIdentityResolutionError(
-                "chat identity is missing or cannot be canonically "
-                "resolved — no participant label can be allocated"
+                "chat identity is missing, malformed or unsupported — "
+                "no participant label can be allocated"
             )
         if not identities:
             return {}
@@ -480,6 +581,7 @@ class GuardParticipantIdentityRegistry:
             monitored_child_id=monitored_child_id,
             scope_hash=scope_hash,
             participant_hashes=hashes,
+            key_fingerprint=self._key_fingerprint,
             session=session,
         )
         _logger.info("participant identity batch resolved participants=%d", len(labels))

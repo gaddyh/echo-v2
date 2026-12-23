@@ -1818,6 +1818,35 @@ class GuardParticipantIdentityRow(Base):
     )
 
 
+class GuardIdentityKeyCheckRow(Base):
+    """The single-row HMAC key verification for the identity registry.
+
+    Pins the domain-separated verification fingerprint of
+    ``GUARD_IDENTITY_HMAC_SECRET`` (never the secret, never reversible
+    to it) so accidental secret changes across restarts and workers
+    are detected and allocations are refused instead of silently
+    forking the identity namespace. Row ``id`` is always 1 (CHECK
+    enforced). A deliberate rotation is an operator procedure that
+    includes updating this row — never automatic.
+    """
+
+    __tablename__ = "guard_identity_key_checks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    key_fingerprint: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("id = 1", name="guard_identity_key_checks_singleton_check"),
+        CheckConstraint(
+            "key_fingerprint ~ '^[0-9a-f]{64}$'",
+            name="guard_identity_key_checks_fingerprint_check",
+        ),
+    )
+
+
 class GuardExposureDeliveryRow(Base):
     """Exposure-only delivery state, separate from Security delivery."""
 

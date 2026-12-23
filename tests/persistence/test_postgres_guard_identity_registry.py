@@ -32,7 +32,9 @@ from echo_v2.services.guard_identity_registry import (
     GuardIdentityExhaustionError,
     GuardIdentityResolutionError,
     GuardIdentitySecretError,
+    GuardIdentitySecretMismatchError,
     GuardParticipantIdentityRegistry,
+    key_verification_fingerprint,
     parse_guard_identity_hmac_secret,
     participant_fingerprint,
     scope_fingerprint,
@@ -45,6 +47,7 @@ ROTATED_SECRET = parse_guard_identity_hmac_secret("6e" * 32)
 
 _REV_0088 = "0088_cognitive_candidates"
 _REV_0089 = "0089_guard_identity_registry"
+_REV_0090 = "0090_guard_identity_key_checks"
 
 GROUP_CHAT = "169776148148341@g.us"
 OTHER_GROUP_CHAT = "987654321098@g.us"
@@ -188,6 +191,38 @@ async def test_migration_0089_up_and_down(postgres_url) -> None:
                 "(monitored_child_id, scope_hash, participant_hash, "
                 "participant_label) VALUES ("
                 f"'{user_id}', 'not-hex', repeat('b', 64), 'P1')"
+            )
+        _run(command.upgrade, _REV_0090)
+        with engine.begin() as conn:
+            assert (
+                conn.exec_driver_sql(
+                    "SELECT to_regclass('guard_identity_key_checks')"
+                ).scalar()
+                is not None
+            )
+        # The singleton CHECK enforces exactly one verification row
+        # (its own transaction — a failed CHECK aborts it).
+        with (
+            pytest.raises(Exception, match="singleton_check"),
+            engine.begin() as conn,
+        ):
+            conn.exec_driver_sql(
+                "INSERT INTO guard_identity_key_checks (id, key_fingerprint) "
+                "VALUES (2, repeat('a', 64))"
+            )
+        _run(command.downgrade, _REV_0089)
+        with engine.begin() as conn:
+            assert (
+                conn.exec_driver_sql(
+                    "SELECT to_regclass('guard_identity_key_checks')"
+                ).scalar()
+                is None
+            )
+            assert (
+                conn.exec_driver_sql(
+                    "SELECT to_regclass('guard_participant_identities')"
+                ).scalar()
+                is not None
             )
         _run(command.downgrade, _REV_0088)
         with engine.begin() as conn:
@@ -457,18 +492,180 @@ async def test_invalid_secret_never_creates_an_identity_namespace(
         _registry(session_factory, secret=b"too-short")
     with pytest.raises(GuardIdentitySecretError):
         _registry(session_factory, secret=b"")
-    # A DIFFERENT valid secret starts a different namespace (new P1)
-    # — this is the rotation hazard documented in the architecture.
+    # A DIFFERENT valid secret is refused by the persisted key
+    # verification once the registry has allocated at all — rotation
+    # is a deliberate operator procedure, never a silent new
+    # namespace (see the mismatch tests below).
     assert (
         await _registry(session_factory).resolve_or_allocate(child, GROUP_CHAT, RAW_JID)
         == "P1"
     )
-    assert (
+    with pytest.raises(GuardIdentitySecretMismatchError):
         await _registry(session_factory, secret=ROTATED_SECRET).resolve_or_allocate(
             child, GROUP_CHAT, RAW_JID
         )
+    # The refusal left no partial state: the original secret still
+    # works and the label is unchanged.
+    assert (
+        await _registry(session_factory).resolve_or_allocate(child, GROUP_CHAT, RAW_JID)
         == "P1"
     )
+
+
+# --------------------------------------------------------------------------
+# HMAC secret consistency (key verification)
+# --------------------------------------------------------------------------
+
+
+async def test_secret_change_across_restart_is_refused(
+    session_factory, clean_db
+) -> None:
+    """The persisted key-verification fingerprint detects an
+    accidental GUARD_IDENTITY_HMAC_SECRET change across restarts and
+    workers: allocations under the new secret are refused BEFORE any
+    read or write, with no secret or fingerprint in the error."""
+    child = await _insert_user(session_factory, "+972500000130")
+    await _registry(session_factory).resolve_or_allocate(child, GROUP_CHAT, RAW_JID)
+    # A "restarted" registry (new instance) with a different secret is
+    # refused — even for a brand-new scope whose scope hash would
+    # differ under the new secret.
+    with pytest.raises(GuardIdentitySecretMismatchError) as excinfo:
+        await _registry(session_factory, secret=ROTATED_SECRET).resolve_or_allocate(
+            child, OTHER_GROUP_CHAT, RAW_LID
+        )
+    message = str(excinfo.value)
+    assert "GUARD_IDENTITY_HMAC_SECRET" in message
+    assert "5f" * 32 not in message  # never the secret
+    assert "6e" * 32 not in message
+    # Nothing was allocated by the refused call.
+    async with session_factory() as session:
+        rows = (
+            await session.execute(
+                text("SELECT count(*) FROM guard_participant_identities")
+            )
+        ).scalar_one()
+        assert rows == 1  # only the original allocation
+    # The same secret keeps working after the restart.
+    assert (
+        await _registry(session_factory).resolve_or_allocate(child, GROUP_CHAT, RAW_JID)
+        == "P1"
+    )
+
+
+async def test_key_verification_persists_only_a_fingerprint(
+    session_factory, clean_db
+) -> None:
+    """The key-verification row stores a 64-hex HMAC digest of a FIXED
+    domain tag — never the secret, never a child/chat/participant
+    value, and no identity data."""
+    child = await _insert_user(session_factory, "+972500000131")
+    await _registry(session_factory).resolve_or_allocate(child, GROUP_CHAT, RAW_JID)
+    expected = key_verification_fingerprint(SECRET)
+    async with session_factory() as session:
+        rows = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT id, key_fingerprint, created_at::text "
+                        "FROM guard_identity_key_checks"
+                    )
+                )
+            )
+            .mappings()
+            .all()
+        )
+    assert len(rows) == 1
+    row = dict(rows[0])
+    assert row["id"] == 1
+    assert row["key_fingerprint"] == expected
+    assert len(row["key_fingerprint"]) == 64
+    blob = repr(row)
+    assert "5f" * 32 not in blob
+    for raw in (RAW_PHONE, "@s.whatsapp.net", "@lid", "@g.us"):
+        assert raw not in blob
+
+
+async def test_concurrent_initialization_with_the_same_secret(
+    session_factory, clean_db
+) -> None:
+    """Concurrent first-ever allocations (separate scopes, separate
+    sessions, nothing initialized yet) race on the singleton
+    verification row and all succeed under one fingerprint."""
+    children = [
+        await _insert_user(session_factory, f"+972500000{140 + index}")
+        for index in range(6)
+    ]
+    labels = await asyncio.gather(
+        *(
+            _registry(session_factory).resolve_or_allocate(child, GROUP_CHAT, RAW_JID)
+            for child in children
+        )
+    )
+    assert labels == ["P1"] * len(children)
+    async with session_factory() as session:
+        checks = (
+            await session.execute(
+                text(
+                    "SELECT count(*), count(DISTINCT key_fingerprint) "
+                    "FROM guard_identity_key_checks"
+                )
+            )
+        ).one()
+        assert checks == (1, 1)
+
+
+async def test_concurrent_initialization_with_different_secrets(
+    session_factory, clean_db
+) -> None:
+    """Two workers configured with DIFFERENT secrets racing the first
+    initialization: exactly one secret wins the singleton row; every
+    allocation under a different secret is refused with a mismatch
+    and allocates nothing (no partial state, no forked namespace)."""
+    child = await _insert_user(session_factory, "+972500000150")
+    third_secret = parse_guard_identity_hmac_secret("7a" * 32)
+
+    async def allocate(secret: bytes) -> str:
+        return await _registry(session_factory, secret=secret).resolve_or_allocate(
+            child, GROUP_CHAT, RAW_JID
+        )
+
+    results = await asyncio.gather(
+        allocate(SECRET),
+        allocate(ROTATED_SECRET),
+        allocate(third_secret),
+        allocate(SECRET),
+        return_exceptions=True,
+    )
+    winners = [result for result in results if isinstance(result, str)]
+    refused = [
+        result
+        for result in results
+        if isinstance(result, GuardIdentitySecretMismatchError)
+    ]
+    assert len(winners) + len(refused) == len(results)
+    # Every winner allocated the SAME participant under the SAME
+    # winning secret; every allocation under a different secret was
+    # refused.
+    assert winners and all(label == "P1" for label in winners)
+    assert len(refused) >= 2
+    async with session_factory() as session:
+        checks = (
+            await session.execute(
+                text(
+                    "SELECT count(*), count(DISTINCT key_fingerprint) "
+                    "FROM guard_identity_key_checks"
+                )
+            )
+        ).one()
+        assert checks == (1, 1)
+        mappings = (
+            await session.execute(
+                text("SELECT count(*) FROM guard_participant_identities")
+            )
+        ).scalar_one()
+        # Every winner allocated the SAME participant under the winning
+        # secret — exactly one mapping row exists.
+        assert mappings == 1
 
 
 # --------------------------------------------------------------------------
@@ -718,3 +915,110 @@ async def test_label_contract_is_enforced_for_allocations(
                 {"child": child, "scope": scope, "hash": other_hash},
             )
         await session.rollback()
+
+
+async def test_capacity_is_checked_before_any_insert_survives_catch_and_commit(
+    session_factory, clean_db
+) -> None:
+    """Batch atomicity under exhaustion: the whole batch's capacity is
+    checked BEFORE any mapping is inserted, so a caller that CATCHES
+    the exhaustion error and COMMITS the transaction anyway persists
+    no partial allocation — no mapping rows were ever written."""
+    child = await _insert_user(session_factory, "+972500000160")
+    registry = _registry(session_factory)
+    scope = scope_fingerprint(
+        SECRET, monitored_child_id=child, canonical_chat_id=GROUP_CHAT
+    )
+    async with session_factory() as session:
+        # Seed P1..P9998 — exactly one label slot remains.
+        await session.execute(
+            text(
+                """
+                INSERT INTO guard_participant_identities (
+                    monitored_child_id, scope_hash, participant_hash,
+                    participant_label)
+                SELECT CAST(:child AS uuid), :scope,
+                       md5(g::text) || md5(('x' || g)::text), 'P' || g
+                  FROM generate_series(1, :max_minus_one) AS g
+                """
+            ),
+            {
+                "child": child,
+                "scope": scope,
+                "max_minus_one": MAX_PARTICIPANT_LABEL - 1,
+            },
+        )
+        await session.commit()
+
+    async def _mapping_count() -> int:
+        async with session_factory() as session:
+            return int(
+                (
+                    await session.execute(
+                        text("SELECT count(*) FROM guard_participant_identities")
+                    )
+                ).scalar_one()
+            )
+
+    seeded_count = await _mapping_count()
+    assert seeded_count == MAX_PARTICIPANT_LABEL - 1
+
+    # A batch needing TWO labels against ONE remaining slot is refused
+    # before any insert; the caller catches the error and commits the
+    # transaction anyway — no partial allocation may survive.
+    async with session_factory() as session:
+        with pytest.raises(GuardIdentityExhaustionError) as excinfo:
+            await registry.resolve_or_allocate_batch(
+                child,
+                GROUP_CHAT,
+                ["555000111222@lid", "555000111333@lid"],
+                session=session,
+            )
+        assert "never recycled" in str(excinfo.value)
+        await session.commit()
+    assert await _mapping_count() == seeded_count
+
+    # A batch that fits the remaining capacity exactly still succeeds
+    # and is durable.
+    assert (
+        await registry.resolve_or_allocate(child, GROUP_CHAT, "555000111222@lid")
+        == f"P{MAX_PARTICIPANT_LABEL}"
+    )
+    assert await _mapping_count() == seeded_count + 1
+
+    # The very next allocation is refused (capacity now zero) — and
+    # even a caught-and-committed single allocation persists nothing.
+    async with session_factory() as session:
+        with pytest.raises(GuardIdentityExhaustionError):
+            await registry.resolve_or_allocate(
+                child, GROUP_CHAT, "555000111333@lid", session=session
+            )
+        await session.commit()
+    assert await _mapping_count() == seeded_count + 1
+    # Existing participants keep their labels at exhaustion.
+    assert (
+        await registry.resolve_or_allocate(child, GROUP_CHAT, "555000111222@lid")
+        == f"P{MAX_PARTICIPANT_LABEL}"
+    )
+
+
+async def test_repository_empty_batch_is_a_no_op(session_factory, clean_db) -> None:
+    """The repository contract handles an empty fingerprint list
+    without touching the lock, the key check or any allocation."""
+    repository = PostgresGuardParticipantIdentityRepository(session_factory)
+    assert (
+        await repository.resolve_or_allocate_batch(
+            monitored_child_id=str(uuid.uuid4()),
+            scope_hash="a" * 64,
+            participant_hashes=[],
+            key_fingerprint=key_verification_fingerprint(SECRET),
+        )
+        == {}
+    )
+    async with session_factory() as session:
+        checks = (
+            await session.execute(
+                text("SELECT count(*) FROM guard_identity_key_checks")
+            )
+        ).scalar_one()
+        assert checks == 0
