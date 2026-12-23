@@ -9,7 +9,11 @@ from echo_v2.domain.guard import GuardAnalysisRecord
 from echo_v2.persistence.chat_repositories import MessageRepository
 from echo_v2.persistence.guard_repositories import GuardAnalysisRepository
 from echo_v2.services.guard_analyzer import GuardAnalysis, GuardAnalyzer
-from echo_v2.services.guard_conversation import GuardConversationBuilder
+from echo_v2.services.guard_conversation import (
+    IDENTITY_MODE_LEGACY,
+    GuardConversationBuilder,
+    validate_identity_mode,
+)
 from echo_v2.services.guard_decision_policy import DefaultDecisionPolicy
 from echo_v2.services.guard_signal_ledger import GuardSignalLedger
 from echo_v2.services.guard_taxonomy import GUARD_TAXONOMY_VERSION
@@ -32,8 +36,11 @@ class GuardAnalysisProcessor:
         analysis_repo: GuardAnalysisRepository,
         conversation_builder: GuardConversationBuilder | None = None,
         signal_window_hours: float = GUARD_SIGNAL_WINDOW_HOURS,
+        identity_mode: str = IDENTITY_MODE_LEGACY,
     ) -> None:
-        self._builder = conversation_builder or GuardConversationBuilder(message_repo)
+        self._builder = conversation_builder or GuardConversationBuilder(
+            message_repo, identity_mode=validate_identity_mode(identity_mode)
+        )
         self._analyzer = analyzer
         self._analyses = analysis_repo
         self._window = timedelta(hours=signal_window_hours)

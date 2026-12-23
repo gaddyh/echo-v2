@@ -173,6 +173,30 @@ def _parse_guard_analysis_mode(
     )
 
 
+def _parse_guard_identity_mode(value: str | None) -> str:
+    """Validate ``GUARD_IDENTITY_MODE`` — never a silent default.
+
+    Returns the mode string. ``legacy`` (the default) preserves the
+    existing participant-label derivations byte-identically;
+    ``stable_pseudonymized`` treats the incoming persisted identities as
+    authoritative and passes them through the pipeline verbatim (no
+    alias generation, no P-renumbering, no disambiguation suffixes) —
+    Phase 1 of the pseudonymization architecture, preparing for the
+    upstream pseudonymization that lands in Phase 2. Not activated in
+    production until Phase 2 is complete; switching back is an
+    environment change only.
+    """
+    from echo_v2.services.guard_conversation import GUARD_IDENTITY_MODES
+
+    mode = (value or "legacy").strip().lower()
+    if mode not in GUARD_IDENTITY_MODES:
+        raise RuntimeError(
+            f"Invalid GUARD_IDENTITY_MODE={mode!r}: expected "
+            + " or ".join(repr(m) for m in GUARD_IDENTITY_MODES)
+        )
+    return mode
+
+
 def _build_openai_client() -> tuple[Any, AsyncOpenAI]:
     """Build a single shared OpenAI client, optionally LangSmith-wrapped.
 
@@ -520,6 +544,25 @@ def create_app() -> FastAPI:
         raise RuntimeError(
             f"GUARD_ANALYSIS_MODE={guard_analysis_mode} requires "
             "GUARD_SIMPLE_ENABLED=true"
+        )
+
+    # --- Guard participant identity mode (pseudonymization Phase 1) ----------
+    # See _parse_guard_identity_mode for the mode semantics. The default
+    # ``legacy`` keeps every participant-label derivation byte-identical;
+    # ``stable_pseudonymized`` passes incoming identities through verbatim.
+    # Invalid values fail startup loudly — never a silent default. The
+    # stable mode is NOT activated in production until Phase 2 (upstream
+    # pseudonymization) is complete.
+    guard_identity_mode = _parse_guard_identity_mode(
+        os.environ.get("GUARD_IDENTITY_MODE")
+    )
+    if guard_identity_mode != "legacy":
+        _logger.warning(
+            "GUARD_IDENTITY_MODE=%s active: incoming participant identities are "
+            "passed through verbatim (no alias generation, no P-renumbering). "
+            "This mode presumes Phase 2 upstream pseudonymization — do not "
+            "enable it in production before Phase 2 is complete.",
+            guard_identity_mode,
         )
 
     # --- Newsletter Guard (third analyzer, one-way channels) ----------------
@@ -905,6 +948,7 @@ def create_app() -> FastAPI:
         analyzer=guard_analyzer,
         analysis_repo=repos.guard_analysis_results,
         signal_window_hours=float(os.environ.get("GUARD_SIGNAL_WINDOW_HOURS", "24")),
+        identity_mode=guard_identity_mode,
     )
     guard_worker = GuardAnalysisWorker(
         state_repo=repos.guard_chat_state,
@@ -1190,6 +1234,7 @@ def create_app() -> FastAPI:
             max_messages=int(os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "50")),
             max_new_messages=int(os.environ.get("GUARD_MAX_NEW_MESSAGES", "40")),
             analysis_mode=analysis_mode,
+            identity_mode=guard_identity_mode,
         )
     else:
         simple_processor = GuardSimpleProcessor(
@@ -1211,6 +1256,7 @@ def create_app() -> FastAPI:
             enrichment_service=media_enrichment,
             max_messages=int(os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "50")),
             max_new_messages=int(os.environ.get("GUARD_MAX_NEW_MESSAGES", "40")),
+            identity_mode=guard_identity_mode,
         )
     # Newsletter routing: constructed ONLY when the feature flag is on —
     # None keeps the worker byte-identical to the pre-newsletter behavior.
@@ -1235,6 +1281,7 @@ def create_app() -> FastAPI:
             enrichment_service=media_enrichment,
             max_messages=int(os.environ.get("GUARD_SIMPLE_MESSAGE_CAP", "50")),
             max_new_messages=int(os.environ.get("GUARD_MAX_NEW_MESSAGES", "40")),
+            identity_mode=guard_identity_mode,
         )
     simple_worker = GuardSimpleAnalysisWorker(
         state_repo=repos.guard_chat_state,

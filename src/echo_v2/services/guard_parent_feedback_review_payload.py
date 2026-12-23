@@ -59,7 +59,11 @@ from echo_v2.persistence.guard_simple_repositories import (
     GuardSimpleAssessmentRepository,
 )
 from echo_v2.persistence.orm import MessageEnrichmentRow
-from echo_v2.services.guard_conversation import resolve_sender_labels
+from echo_v2.services.guard_conversation import (
+    GUARD_IDENTITY_MODES,
+    IDENTITY_MODE_LEGACY,
+    resolve_sender_labels,
+)
 from echo_v2.services.guard_conversation_payload import serialize_production_input
 
 GuardType = Literal["security", "exposure", "newsletter"]
@@ -407,8 +411,14 @@ class GuardFeedbackReviewContextResolver:
         if not messages:
             return None
         # Sender labels resolve exactly like the production builder
-        # (SimpleGuardConversationBuilder) — shared implementation.
-        sender_labels = resolve_sender_labels(messages, assessment.child_name)
+        # (SimpleGuardConversationBuilder) — shared implementation, under
+        # the same participant-identity mode the assessment was analyzed
+        # with (recorded in diagnostics; legacy for historical rows).
+        sender_labels = resolve_sender_labels(
+            messages,
+            assessment.child_name,
+            identity_mode=_assessment_identity_mode(assessment),
+        )
         simple_messages: list[SimpleConversationMessage] = []
         for message, (sender, is_monitored_child) in zip(
             messages, sender_labels, strict=True
@@ -455,6 +465,21 @@ class GuardFeedbackReviewContextResolver:
         )
 
 
+def _assessment_identity_mode(
+    assessment: SafetyAssessment | ExposureAssessment | NewsletterAssessment,
+) -> str:
+    """The participant-identity mode the assessment was analyzed under.
+
+    Recorded in diagnostics at analysis time (``identity_mode``); rows
+    without it — every legacy-mode assessment and historical rows —
+    reconstruct under ``legacy``. The reconstruction must use the
+    analysis-time mode to reproduce the exact serialized bytes: the
+    label derivations differ between modes.
+    """
+    mode = str((assessment.diagnostics or {}).get("identity_mode") or "").strip()
+    return mode if mode in GUARD_IDENTITY_MODES else IDENTITY_MODE_LEGACY
+
+
 def _reconstruct_universal_input(
     conversation: SimpleConversation,
     assessment: SafetyAssessment | ExposureAssessment,
@@ -464,9 +489,12 @@ def _reconstruct_universal_input(
     The section split comes from the diagnostics persisted at analysis
     time (``previous_message_ids`` / ``latest_message_ids``); the message
     content, senders and enrichment state come from the reconstructed
-    conversation restricted to the assessment's input ids. Returns ``None``
-    when the diagnostics split is missing — the reconstruction then stays
-    ``incomplete`` (never fabricated).
+    conversation restricted to the assessment's input ids. The
+    participant-identity mode is likewise taken from the diagnostics so
+    the rebuilt payload reproduces the analysis-time sender identities
+    (stable-mode inputs pass upstream pseudonyms through verbatim).
+    Returns ``None`` when the diagnostics split is missing — the
+    reconstruction then stays ``incomplete`` (never fabricated).
     """
     from echo_v2.services.guard_universal_payload import build_universal_input
 
@@ -486,7 +514,8 @@ def _reconstruct_universal_input(
             conversation,
             messages=tuple(messages),
             pending_message_ids=latest_ids,
-        )
+        ),
+        identity_mode=_assessment_identity_mode(assessment),
     )
 
 

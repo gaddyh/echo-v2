@@ -29,7 +29,11 @@ from echo_v2.persistence.chat_repositories import MessageRepository
 from echo_v2.persistence.guard_simple_repositories import (
     GuardProcessingIntegrityError,
 )
-from echo_v2.services.guard_conversation import SimpleGuardConversationBuilder
+from echo_v2.services.guard_conversation import (
+    IDENTITY_MODE_LEGACY,
+    SimpleGuardConversationBuilder,
+    validate_identity_mode,
+)
 from echo_v2.services.guard_newsletter_analyzer import NewsletterAnalyzer
 from echo_v2.services.media_enrichment import MediaEnrichmentService
 
@@ -61,6 +65,7 @@ class GuardNewsletterProcessor:
         enrichment_service: MediaEnrichmentService | None = None,
         max_messages: int = DEFAULT_NEWSLETTER_GUARD_MESSAGE_CAP,
         max_new_messages: int = DEFAULT_NEWSLETTER_GUARD_MAX_NEW_MESSAGES,
+        identity_mode: str = IDENTITY_MODE_LEGACY,
     ) -> None:
         if max_messages < 1:
             raise ValueError("max_messages must be positive")
@@ -70,12 +75,14 @@ class GuardNewsletterProcessor:
             raise ValueError("max_new_messages must not exceed max_messages")
         self._analyzer = analyzer
         self._timezone_resolver = timezone_resolver
+        self._identity_mode = validate_identity_mode(identity_mode)
         self._builder = conversation_builder or SimpleGuardConversationBuilder(
             message_repo,
             max_messages=max_messages,
             max_new_messages=max_new_messages,
             enrichment_service=enrichment_service,
             newsletter_channel_chat_type=True,
+            identity_mode=self._identity_mode,
         )
 
     async def process_with_context(

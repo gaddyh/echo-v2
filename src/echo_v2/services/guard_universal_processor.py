@@ -49,7 +49,11 @@ from echo_v2.persistence.chat_repositories import MessageRepository
 from echo_v2.persistence.guard_simple_repositories import (
     GuardProcessingIntegrityError,
 )
-from echo_v2.services.guard_conversation import SimpleGuardConversationBuilder
+from echo_v2.services.guard_conversation import (
+    IDENTITY_MODE_LEGACY,
+    SimpleGuardConversationBuilder,
+    validate_identity_mode,
+)
 from echo_v2.services.guard_universal_adapter import (
     adapt_universal_decision,
     universal_input_hash,
@@ -130,6 +134,7 @@ class GuardUniversalProcessor:
         max_messages: int = DEFAULT_UNIVERSAL_GUARD_MESSAGE_CAP,
         max_new_messages: int = DEFAULT_UNIVERSAL_GUARD_MAX_NEW_MESSAGES,
         analysis_mode: str = "universal",
+        identity_mode: str = IDENTITY_MODE_LEGACY,
     ) -> None:
         if max_messages < 1:
             raise ValueError("max_messages must be positive")
@@ -143,12 +148,14 @@ class GuardUniversalProcessor:
             )
         self._analyzer = analyzer
         self._analysis_mode = analysis_mode
+        self._identity_mode = validate_identity_mode(identity_mode)
         self._timezone_resolver = timezone_resolver
         self._builder = conversation_builder or SimpleGuardConversationBuilder(
             message_repo,
             max_messages=max_messages,
             max_new_messages=max_new_messages,
             enrichment_service=enrichment_service,
+            identity_mode=self._identity_mode,
         )
 
     async def process_with_context(
@@ -217,7 +224,9 @@ class GuardUniversalProcessor:
                 reason="incomplete_media_evidence",
                 summary="Media evidence is not available yet.",
             )
-        universal_input = build_universal_input(conversation)
+        universal_input = build_universal_input(
+            conversation, identity_mode=self._identity_mode
+        )
         try:
             run = await self._analyzer.analyze_with_raw(universal_input)
         except AnalyzerReviewRequired as review:
@@ -277,6 +286,7 @@ class GuardUniversalProcessor:
             prompt_sha256=hashlib.sha256(run.prompt.encode()).hexdigest(),
             target_version=target_version,
             analysis_mode=self._analysis_mode,
+            identity_mode=self._identity_mode,
         )
         media = _media_diagnostics(conversation)
         # Analyzer-provided per-batch observability (the cognitive adapter
@@ -321,6 +331,7 @@ class GuardUniversalProcessor:
         media = _media_diagnostics(conversation)
         diagnostics = {
             "analysis_mode": self._analysis_mode,
+            "identity_mode": self._identity_mode,
             "llm_skipped": True,
             **media,
         }
@@ -435,6 +446,7 @@ class GuardUniversalProcessor:
         reason = "requires_review"
         review_diagnostics: dict[str, Any] = {
             "analysis_mode": self._analysis_mode,
+            "identity_mode": self._identity_mode,
             "semantic_uncertainty": True,
             "cognitive_requires_review": True,
             "llm_skipped": False,

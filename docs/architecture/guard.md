@@ -154,6 +154,61 @@ identifier:
   review-payload reconstruction (`services/guard_conversation.py::
   resolve_sender_labels`) so the two can never drift.
 
+### Participant identity mode (`GUARD_IDENTITY_MODE`, pseudonymization Phase 1)
+
+`GUARD_IDENTITY_MODE` selects the participant-identity contract for every
+analysis arm (legacy Security/Exposure, Newsletter, Universal and
+Cognitive — the mode is plumbed into all conversation builders and the
+Universal payload builder). Invalid values fail startup loudly
+(`_parse_guard_analysis_mode` precedent); the mode is a pure environment
+change with immediate rollback.
+
+- `legacy` (default): every derivation above stays byte-identical —
+  display-name labels, `other`/`other_N` fallback aliases,
+  `unknown_participant_N` markers, `" (2)"` disambiguation suffixes, and
+  the Universal Builder V2's request-local `P1..Pn` renumbering in
+  chronological first-appearance order. Zero behavior change.
+- `stable_pseudonymized` (Phase 1, **not activated in production until
+  Phase 2 — upstream pseudonymization — is complete**; startup logs an
+  operational warning when active): incoming participant identities are
+  authoritative and pass through the pipeline verbatim. Per message: the
+  `sender_name` when present, else the raw `sender_id`; unattributed
+  inbound messages share the fixed `unknown_participant` marker (never a
+  per-window number). No alias generation, no renumbering, no
+  disambiguation suffixes, no reassignment by participant order or window
+  composition — an upstream pseudonym (e.g. `P7`) stays `P7` in the
+  Security/Exposure/Newsletter inputs and in the Universal/Cognitive
+  input (where `build_universal_input` serializes the label verbatim
+  instead of assigning `P1..Pn`). Preserved unchanged in both modes:
+  message text (including identifier-like tokens inside text), the
+  direction-derived `is_monitored_child` flags, the configured child name
+  and the `"{child name} (monitored child)"` Universal marker, the
+  request-local evidence ids `M1..Mn`, the context-window geometry, the
+  identity gate (unattributed inbound still fails it), analyzer and
+  incident-matching logic, and every unrelated privacy/security control.
+  Constraints: the pinned cognitive runtime validates senders against
+  `P[1-9][0-9]{0,3}` / the monitored-child marker, so stable-mode inputs
+  must carry P-style upstream pseudonyms (Phase 2's contract), and a
+  missing `sender_name` falls back to the raw technical `sender_id` —
+  another reason the mode presumes Phase 2 upstream pseudonymization and
+  must not be enabled in production before it lands.
+- **Review reconstruction**: the Universal arm records `identity_mode` in
+  the assessment diagnostics (adapter `_base_diagnostics`, the
+  processor's operational-null and `requires_review` paths); the
+  feedback-review resolver reads it (legacy for rows without it, unknown
+  values fail safe to legacy) so a stable-mode assessment reconstructs
+  byte-identically and its `input_content_hash` still verifies. The
+  legacy Security/Exposure input hash never included senders, so those
+  reconstructions are mode-insensitive by construction.
+- **Not changed in Phase 1** (deliberate remaining transformations, all
+  at the export/review boundary, not the analysis pipeline):
+  `sanitize_conversation_snapshot`'s natural-names sender pseudonymization
+  to the `child`/`other_N` Gold vocabulary, the legacy-path
+  `_pseudonymize_senders` renumbering in regression/feedback candidate
+  exports, and the ingestion layer (which already persists
+  `sender_id`/`sender_name` unchanged). Phase 2 owns the unification of
+  these export surfaces with the upstream pseudonymization model.
+
 ### Atomic batch commit and duplicate prevention
 
 Security assessment, its judge outbox job, the Exposure assessment (and
@@ -333,7 +388,10 @@ Newsletter routing is unchanged in both modes.
   Short ids `M1..Mn` map reversibly to the persistent UUIDs; the
   monitored child is the explicit `"{child name} (monitored child)"`
   sender (direction-derived, never name-inferred); other participants are
-  pseudonymous `P1..Pn`; `is_saved_contact` is explicit `null` (Echo has
+  pseudonymous `P1..Pn` (in `GUARD_IDENTITY_MODE=stable_pseudonymized`
+  the incoming identity passes through verbatim instead — see the
+  participant identity mode section); `is_saved_contact` is explicit
+  `null` (Echo has
   no saved-contact source; no WAHA calls). `local_datetime` is the batch
   boundary's local time. Every pending message is in `latest_messages`
   (`GuardProcessingIntegrityError` otherwise).

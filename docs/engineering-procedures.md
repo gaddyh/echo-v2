@@ -245,7 +245,13 @@ guarantees — record measurements in dated docs (e.g.
 The following are planned changes. Do not document or treat them as
 existing behavior:
 
-- (none — the PPI estimator and the unified feedback-candidate lifecycle
+- Pseudonymization Phase 2 (upstream pseudonymization): the persistent
+  identity mapping, ingestion-side pseudonym assignment, and the
+  unification of the export/review-boundary sanitization vocabulary with
+  the stable-identity contract. Phase 1 (implemented, default off) is the
+  `GUARD_IDENTITY_MODE=stable_pseudonymized` pipeline passthrough — see
+  `docs/architecture/guard.md` → "Participant identity mode".
+- (the PPI estimator and the unified feedback-candidate lifecycle
   are implemented; see `docs/architecture/guard.md` → "Guard production
   quality estimation" and "Guard feedback loops".)
 

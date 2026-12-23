@@ -20,12 +20,44 @@ from echo_v2.services.media_enrichment import MediaEnrichmentService
 _logger = logging.getLogger("echo_v2.services.guard_conversation")
 
 __all__ = [
+    "GUARD_IDENTITY_MODES",
+    "IDENTITY_MODE_LEGACY",
+    "IDENTITY_MODE_STABLE_PSEUDONYMIZED",
     "GuardConversation",
     "GuardConversationBuilder",
     "ParticipantDiagnostic",
     "SimpleGuardConversationBuilder",
     "resolve_sender_labels",
+    "validate_identity_mode",
 ]
+
+#: Participant-identity handling modes (``GUARD_IDENTITY_MODE``).
+#: ``legacy`` (the default) keeps the existing label derivation exactly;
+#: ``stable_pseudonymized`` treats the incoming persisted identities as
+#: authoritative and passes them through verbatim — no alias generation,
+#: no renumbering, no disambiguation suffixes (Phase 1 of the
+#: pseudonymization architecture: the pipeline is prepared for upstream
+#: pseudonymization, which lands in Phase 2).
+IDENTITY_MODE_LEGACY = "legacy"
+IDENTITY_MODE_STABLE_PSEUDONYMIZED = "stable_pseudonymized"
+GUARD_IDENTITY_MODES = (IDENTITY_MODE_LEGACY, IDENTITY_MODE_STABLE_PSEUDONYMIZED)
+
+#: Fixed marker for inbound messages with no attribution at all — a
+#: constant, never a per-window numbered identifier (numbering would
+#: reassign identity by window composition). The identity gate nulls
+#: unattributed batches before any LLM call, so this never reaches a
+#: model input in production.
+UNKNOWN_PARTICIPANT_LABEL = "unknown_participant"
+
+
+def validate_identity_mode(identity_mode: str) -> str:
+    """Validate a participant-identity mode; raise ``ValueError`` otherwise."""
+    if identity_mode not in GUARD_IDENTITY_MODES:
+        raise ValueError(
+            f"Unsupported guard identity mode: {identity_mode!r} "
+            f"(expected one of {', '.join(GUARD_IDENTITY_MODES)})"
+        )
+    return identity_mode
 
 
 @dataclass(frozen=True)
@@ -44,7 +76,10 @@ class GuardConversation:
 
 
 def resolve_sender_labels(
-    messages: Sequence[Message], child_name: str
+    messages: Sequence[Message],
+    child_name: str,
+    *,
+    identity_mode: str = IDENTITY_MODE_LEGACY,
 ) -> list[tuple[str, bool]]:
     """Resolve the LLM-facing sender label and monitored-child flag per message.
 
@@ -64,8 +99,30 @@ def resolve_sender_labels(
     because child attribution is the ``is_monitored_child`` flag — derived
     from message direction (outbound on the monitored connection), never
     from name comparison.
+
+    ``identity_mode='stable_pseudonymized'`` disables every derivation
+    above: each message's incoming identity passes through verbatim —
+    ``sender_name`` when present, else the raw ``sender_id`` — with no
+    alias generation, no renumbering and no disambiguation suffixes, so an
+    upstream pseudonym (e.g. ``P7``) stays ``P7`` regardless of window
+    composition or participant order. The monitored-child label and the
+    direction-derived flag are unchanged (monitored-child identification
+    is preserved in both modes).
     """
     child_label = child_name.strip() or "child"
+    validate_identity_mode(identity_mode)
+    if identity_mode == IDENTITY_MODE_STABLE_PSEUDONYMIZED:
+        return [
+            (child_label, True)
+            if message.direction.value == "outbound"
+            else (
+                (message.sender_name or "").strip()
+                or (message.sender_id or "")
+                or UNKNOWN_PARTICIPANT_LABEL,
+                False,
+            )
+            for message in messages
+        ]
     participant_ids = sorted(
         {
             message.sender_id
@@ -126,10 +183,15 @@ def resolve_sender_labels(
 
 class GuardConversationBuilder:
     def __init__(
-        self, message_repo: MessageRepository, *, max_messages: int = 100
+        self,
+        message_repo: MessageRepository,
+        *,
+        max_messages: int = 100,
+        identity_mode: str = IDENTITY_MODE_LEGACY,
     ) -> None:
         self._messages = message_repo
         self._max_messages = max_messages
+        self._identity_mode = validate_identity_mode(identity_mode)
 
     async def build(
         self,
@@ -170,6 +232,14 @@ class GuardConversationBuilder:
         for message in messages:
             if message.direction.value == "outbound":
                 role = "child"
+            elif self._identity_mode == IDENTITY_MODE_STABLE_PSEUDONYMIZED:
+                # Incoming identities are authoritative: no alias
+                # generation, no order-based renumbering.
+                role = (
+                    (message.sender_name or "").strip()
+                    or message.sender_id
+                    or UNKNOWN_PARTICIPANT_LABEL
+                )
             elif message.sender_id:
                 role = role_by_sender[message.sender_id]
             else:
@@ -209,7 +279,9 @@ class SimpleGuardConversationBuilder:
     day per analysis — no cross-day context mixing), and loads up to
     ``max_messages`` chronological messages of that day ending at the last
     selected message (the boundary), including previously processed
-    messages of the same day.
+    messages of the same day. ``identity_mode`` selects the sender-label
+    contract (see :func:`resolve_sender_labels`); the default ``legacy``
+    keeps the historical labels byte-identically.
     """
 
     def __init__(
@@ -220,6 +292,7 @@ class SimpleGuardConversationBuilder:
         max_new_messages: int = 40,
         enrichment_service: MediaEnrichmentService | None = None,
         newsletter_channel_chat_type: bool = False,
+        identity_mode: str = IDENTITY_MODE_LEGACY,
     ) -> None:
         if max_messages < 1:
             raise ValueError("max_messages must be positive")
@@ -231,6 +304,7 @@ class SimpleGuardConversationBuilder:
         self._max_messages = max_messages
         self._max_new_messages = max_new_messages
         self._enrichment = enrichment_service
+        self._identity_mode = validate_identity_mode(identity_mode)
         # Newsletter routing: the newsletter processor's builder labels
         # ``@newsletter`` chats ``"channel"``; every other builder (Security
         # and every default construction) keeps the historical
@@ -350,7 +424,9 @@ class SimpleGuardConversationBuilder:
         if window.unknown_sender_count:
             identity_reasons.append("inbound sender attribution is missing")
 
-        sender_labels = resolve_sender_labels(messages, child_name)
+        sender_labels = resolve_sender_labels(
+            messages, child_name, identity_mode=self._identity_mode
+        )
         simple_messages: list[SimpleConversationMessage] = []
         for message, (sender, is_monitored_child) in zip(
             messages, sender_labels, strict=True
