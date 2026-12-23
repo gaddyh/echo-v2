@@ -1052,6 +1052,110 @@ async def test_cognitive_judge_enrollment_failure_does_not_block_analysis_or_ale
     assert len(harness.notifications()) == 1
 
 
+async def test_cognitive_trace_extraction_failure_does_not_block_analysis_or_alert(
+    monkeypatch,
+) -> None:
+    # The judge payload extraction itself failing must never affect the
+    # production path: the analysis commits, the alert delivers, no
+    # judge jobs are created — and the situation count still comes from
+    # the independent trace counter, so coverage reports the situations
+    # as never enrolled instead of the batch failing.
+    import echo_v2.services.guard_cognitive_analyzer as analyzer_module
+
+    def failing_extraction(trace: Any) -> tuple[Any, ...]:
+        raise RuntimeError("trace payload extraction failed")
+
+    monkeypatch.setattr(
+        analyzer_module, "judge_situations_from_trace", failing_extraction
+    )
+    harness = CognitiveHarness(
+        chat=GROUP,
+        provider=TwoSituationProvider(),
+        cognitive_judge=FakeCognitiveJudge(),
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    await harness.worker.drain_judge_tasks()
+    assert list(harness.judge_evaluations.jobs) == []
+    assert len(harness.assessments.assessments) == 1
+    assert len(harness.notifications()) == 1
+    [assessment] = harness.assessments.assessments
+    # The count is computed independently of the payload extraction.
+    assert (assessment.diagnostics or {})["cognitive_situation_count"] == 2
+
+
+async def test_cognitive_trace_extraction_failure_does_not_block_review_outcome(
+    monkeypatch,
+) -> None:
+    # Same isolation on the requires_review path: the semantic-null
+    # outcome persists for human review (no alert), with the situation
+    # count intact and no judge jobs.
+    import echo_v2.services.guard_cognitive_analyzer as analyzer_module
+
+    def failing_extraction(trace: Any) -> tuple[Any, ...]:
+        raise RuntimeError("trace payload extraction failed")
+
+    monkeypatch.setattr(
+        analyzer_module, "judge_situations_from_trace", failing_extraction
+    )
+    harness = CognitiveHarness(
+        chat=GROUP,
+        provider=FakeProvider(severity="uncertain"),
+        cognitive_judge=FakeCognitiveJudge(),
+    )
+    await harness.seed()
+    assert await harness.worker.run_once()
+    await harness.worker.drain_judge_tasks()
+    assert list(harness.judge_evaluations.jobs) == []
+    assert harness.notifications() == []
+    [assessment] = harness.assessments.assessments
+    diagnostics = assessment.diagnostics or {}
+    assert diagnostics["cognitive_status"] == "requires_review"
+    assert diagnostics["cognitive_situation_count"] == 1
+
+
+def test_situation_count_is_independent_of_judge_payload_extraction() -> None:
+    # The coverage denominator counts every completed situation from
+    # the trace's own units; the judge payload builder additionally
+    # requires the isolated staged conversation — a unit it skips still
+    # counts, so the situation surfaces as never enrolled rather than
+    # vanishing from the population.
+    from echo_v2.services.guard_cognitive_analyzer import (
+        judge_situations_from_trace,
+        situation_count_from_trace,
+    )
+
+    trace = {
+        "cognitive": {
+            "units": [
+                # Fully stageable situation.
+                {
+                    "unit": {
+                        "situation": {"id": "S1", "description": "d"},
+                        "conversation": {"latest_messages": []},
+                    }
+                },
+                # Completed situation WITHOUT a staged conversation: no
+                # judge payload, but still a completed situation.
+                {"unit": {"situation": {"id": "S2", "description": "d"}}},
+                # Malformed units: never counted.
+                {"unit": {}},
+                {"unit": {"situation": {}}},
+                {"unit": {"situation": {"id": "  "}}},
+                "garbage",
+            ]
+        }
+    }
+    payloads = judge_situations_from_trace(trace)
+    assert [payload["situation_key"] for payload in payloads] == ["S1"]
+    assert situation_count_from_trace(trace) == 2
+    # Fully defensive: malformed traces count zero, never raise.
+    assert situation_count_from_trace(None) == 0
+    assert situation_count_from_trace("garbage") == 0
+    assert situation_count_from_trace({"cognitive": None}) == 0
+    assert situation_count_from_trace({"cognitive": {"units": None}}) == 0
+
+
 async def test_cognitive_completion_event_carries_cognitive_metadata() -> None:
     harness = CognitiveHarness(chat=PRIVATE)
     await harness.seed()

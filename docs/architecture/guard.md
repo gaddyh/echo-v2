@@ -603,15 +603,21 @@ situation-local harm ids).
   and fully isolated — job-build failures (policy serialization,
   malformed payloads) and enqueue failures (savepoint-contained in
   `commit_batch_outcome`) never prevent the authoritative analysis
-  persistence or parent alerts; unenrolled situations surface as
-  missing judge coverage instead.
+  persistence or parent alerts; trace payload extraction is equally
+  best-effort (exception-guarded in the adapter — a failed extraction
+  yields no judge payloads and the analysis is unaffected); unenrolled
+  situations surface as missing judge coverage instead.
 - **Coverage accounting**: each cognitive batch persists a
-  `cognitive_situation_count` dimension (a count, never content); the
-  matrix reports judge coverage against ALL completed situations —
-  judged / completed, with enrolled and never-enrolled counts — so
-  enrollment failures or sampling below 100%
-  (`GUARD_COGNITIVE_JUDGE_SAMPLE_RATE`, default 1.0) shrink the
-  coverage number instead of silently shrinking the population.
+  `cognitive_situation_count` dimension (a count, never content),
+  computed from the run trace's own completed units — independently of
+  judge payload extraction, which additionally requires each unit's
+  isolated staged conversation — so a unit the payload builder skips
+  (or an extraction failure) still counts. The matrix reports judge
+  coverage against ALL completed situations — judged / completed, with
+  enrolled and never-enrolled counts — so enrollment failures or
+  sampling below 100% (`GUARD_COGNITIVE_JUDGE_SAMPLE_RATE`, default
+  1.0) shrink the coverage number instead of silently shrinking the
+  population.
 - **Agreement semantics**: a persisted, valid final judgment counts
   regardless of its LangSmith queue delivery state (`queue_pending`
   and even terminal queue-stage failures keep the judgment in the
