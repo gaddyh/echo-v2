@@ -430,6 +430,12 @@ async def test_full_guard_lifespan_wires_stable_ingestion_and_newsletter_v2(
         "GUARD_NEWSLETTER_ANALYZER_V2_ENABLED": "true",
         "GUARD_INCIDENT_TRACKER_ENABLED": "true",
         "GUARD_REVIEW_SAMPLING_ENABLED": "true",
+        "GUARD_JUDGE_PROVIDER": "openai",
+        "GUARD_COGNITIVE_JUDGE_ENABLED": "true",
+        "GUARD_NEWSLETTER_JUDGE_ENABLED": "true",
+        "GUARD_SECURITY_JUDGE_ENABLED": "true",
+        "GUARD_EXPOSURE_JUDGE_ENABLED": "true",
+        "GUARD_JUDGE_JOB_LEASE_SECONDS": "30",
         "GUARD_PARENT_FEEDBACK_ENABLED": "true",
         "GUARD_FEEDBACK_TEMPLATE_ENABLED": "true",
         "GUARD_PARENT_FEEDBACK_RETENTION_DAYS": "30",
@@ -541,6 +547,10 @@ async def test_full_guard_lifespan_wires_stable_ingestion_and_newsletter_v2(
         assert isinstance(worker._universal_processor._analyzer, GuardCognitiveAnalyzer)
         assert worker._universal_processor._identity_mode == "stable_pseudonymized"
         assert worker._incident_evaluator is not None
+        assert worker._cognitive_judge is not None
+        assert worker._newsletter_judge is not None
+        assert worker._security_judge is not None
+        assert worker._exposure_judge is not None
         assert ("waha.inbox.pending", 2, {"provider": "waha"}) in gauge_samples
         assert ("waha.inbox.oldest_age_seconds", 15.0, {"provider": "waha"}) in gauge_samples
         assert (
@@ -564,6 +574,7 @@ async def test_newsletter_lifespan_legacy_and_master_flag(
     import asyncio
 
     from echo_v2.app.main import create_app
+    from echo_v2.services.guard_cognitive_analyzer import ShadowCognitiveAnalyzer
     from echo_v2.services.guard_newsletter_processor import GuardNewsletterProcessor
     from echo_v2.services.guard_simple_worker import GuardSimpleAnalysisWorker
 
@@ -583,7 +594,11 @@ async def test_newsletter_lifespan_legacy_and_master_flag(
 
     monkeypatch.setattr(GuardSimpleAnalysisWorker, "run_loop", run)
 
-    for master, v2 in (("true", "false"), ("false", "true")):
+    for master, v2, mode in (
+        ("true", "false", "legacy"),
+        ("false", "true", "cognitive_shadow"),
+    ):
+        monkeypatch.setenv("GUARD_ANALYSIS_MODE", mode)
         monkeypatch.setenv("GUARD_NEWSLETTER_ANALYZER_ENABLED", master)
         monkeypatch.setenv("GUARD_NEWSLETTER_ANALYZER_V2_ENABLED", v2)
         app = create_app()
@@ -591,8 +606,14 @@ async def test_newsletter_lifespan_legacy_and_master_flag(
             await asyncio.sleep(0)
             worker = workers[-1]
             assert worker._newsletter_v2_processor is None
-            assert worker._processor is not None
-            assert worker._universal_processor is None
+            if mode == "legacy":
+                assert worker._processor is not None
+                assert worker._universal_processor is None
+            else:
+                assert worker._processor is None
+                assert isinstance(
+                    worker._universal_processor._analyzer, ShadowCognitiveAnalyzer
+                )
             if master == "true":
                 assert isinstance(worker._newsletter_processor, GuardNewsletterProcessor)
             else:
