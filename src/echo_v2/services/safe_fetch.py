@@ -111,6 +111,10 @@ class SafeFetchResponse:
     content: bytes
     final_url: str
     redirect_count: int
+    #: Every intermediate destination URL the request passed through
+    #: (excluding the original URL and the final destination) — screened
+    #: for cross-child cache eligibility by the consumer.
+    redirect_destinations: tuple[str, ...] = ()
 
     @property
     def content_type(self) -> str:
@@ -280,6 +284,7 @@ class SafeFetcher:
         try:
             current_url = url
             redirects = 0
+            redirect_chain: list[str] = []
             for _hop in range(self._max_redirects + 1):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -299,14 +304,19 @@ class SafeFetcher:
                         f"fetch deadline exceeded ({self._total_deadline}s)"
                     ) from None
                 if redirect_url is not None:
+                    redirect_chain.append(redirect_url)
                     current_url = redirect_url
                     redirects += 1
                     continue
                 assert response is not None
-                if response.redirect_count != redirects:
-                    from dataclasses import replace as _replace
+                from dataclasses import replace as _replace
 
+                if response.redirect_count != redirects:
                     response = _replace(response, redirect_count=redirects)
+                if response.redirect_destinations != tuple(redirect_chain):
+                    response = _replace(
+                        response, redirect_destinations=tuple(redirect_chain)
+                    )
                 return response
             raise TooManyRedirectsError(f"too many redirects (>{self._max_redirects})")
         except httpx.HTTPStatusError as exc:
@@ -372,4 +382,5 @@ class SafeFetcher:
                 content=bytes(buf),
                 final_url=url,
                 redirect_count=0,
+                redirect_destinations=(),
             )

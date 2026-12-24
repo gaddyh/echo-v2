@@ -188,6 +188,7 @@ class NewsletterSharedLinkRecord:
     extracted: Any = field(default_factory=NewsletterExtractedContent)
     media_evidence: Any = ()
     planned_images: tuple[str, ...] = ()
+    redirect_destinations: tuple[str, ...] = ()
     complete: bool = True
     error_code: str | None = None
     fetched_at: datetime | None = None

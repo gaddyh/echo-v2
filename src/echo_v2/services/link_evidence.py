@@ -764,6 +764,13 @@ class LinkEvidenceProducer:
         # 4. The link's resolved destination must pass.
         if not self._cache_eligible(record.resolved_url):
             return
+        # 5. EVERY intermediate redirect destination must pass: if the
+        #    content was redirected through any destination that is
+        #    ineligible or uncertain, the entire record stays
+        #    child-scoped (conservative).
+        for redirect_destination in record.redirect_destinations:
+            if not self._cache_eligible(redirect_destination):
+                return
         # 5. Every image's resolved destination must pass: an image
         #    screened as ineligible (resolved_url=None in its
         #    media_evidence entry) blocks the entire record.
@@ -891,6 +898,7 @@ class LinkEvidenceProducer:
                 for i in record.get("images", [])
             ],
             planned_images=tuple(record.get("planned_images", ())),
+            redirect_destinations=tuple(record.get("redirect_destinations", ())),
             complete=complete,
             fetched_at=now,
         )
@@ -943,7 +951,16 @@ class LinkEvidenceProducer:
         if content_type.startswith("video/"):
             return await self._inspect_video_link(url, domain)
         if content_type.startswith("audio/"):
-            return self._outcome("audio", domain, response.final_url, "", "", "", ())
+            return self._outcome(
+                "audio",
+                domain,
+                response.final_url,
+                "",
+                "",
+                "",
+                (),
+                redirect_destinations=list(response.redirect_destinations),
+            )
         if "html" in content_type:
             body = response.content.decode("utf-8", errors="replace")
             title, description, text, image_urls = extract_html_evidence(body)
@@ -997,6 +1014,7 @@ class LinkEvidenceProducer:
                 text,
                 tuple(images),
                 planned_images=planned,
+                redirect_destinations=list(response.redirect_destinations),
             )
         body = response.content.decode("utf-8", errors="replace")
         kind = (
@@ -1170,6 +1188,7 @@ class LinkEvidenceProducer:
         planned_images: list[str] | None = None,
         deferred: bool = False,
         retryable: bool = False,
+        redirect_destinations: list[str] | None = None,
     ) -> dict[str, Any]:
         return {
             "content_kind": content_kind,
@@ -1180,6 +1199,7 @@ class LinkEvidenceProducer:
             "text": text,
             "images": list(images),
             "planned_images": planned_images or [],
+            "redirect_destinations": redirect_destinations or [],
             "deferred": deferred,
             "retryable": retryable,
         }
