@@ -82,6 +82,12 @@ class FakeOpsSnapshot:
                     "worker_summary": {},
                     "workers": [],
                 },
+                "waha_delivery": {
+                    "available": True,
+                    "fleet": [],
+                    "sessions": [],
+                    "summary": {},
+                },
                 "users": {"available": True, "users": []},
                 "ingestion": {"available": True, "waha_inbox": {"current": {}}},
                 "media": {"available": True},
@@ -1032,6 +1038,14 @@ def test_admin_page_desktop_refactor_structure() -> None:
         "ingestion_backlog",
     ):
         assert classification in lowered
+    # Delivery health is presented independently of worker and connection
+    # health, with its own distinct classifications (terminal parked /
+    # retrying / recovered history / unknown telemetry).
+    for classification in ("terminal", "retrying", "recovered", "delivery_state"):
+        assert classification in lowered
+    assert "agent_delivery_parked" in lowered
+    assert "agent_delivery_retrying" in lowered
+    assert "agent_delivery_scan_error" in lowered
 
 
 def test_admin_page_four_section_structure() -> None:
@@ -1072,6 +1086,7 @@ def test_admin_page_four_section_structure() -> None:
 
     for needle in (
         "WAHA infrastructure",
+        "WAHA delivery health",
         "Per-user monitoring health",
         "Message ingestion and processing",
         "Provider health",
@@ -1079,6 +1094,8 @@ def test_admin_page_four_section_structure() -> None:
         "Parent notification delivery",
         "WAHA session management and onboarding",
         'id="workers"',
+        'id="waha-delivery-summary"',
+        'id="waha-delivery-sessions"',
         'id="users"',
         'id="providers"',
         'id="media"',

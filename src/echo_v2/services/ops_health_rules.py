@@ -83,6 +83,7 @@ class OpsHealthRules:
         self._infrastructure(sections, issues)
         self._verification(sections, issues)
         self._message_delivery(sections, issues)
+        self._agent_delivery(sections, issues)
         self._analysis(sections, issues)
         self._notifications(sections, issues)
         unavailable = sorted(
@@ -105,10 +106,10 @@ class OpsHealthRules:
             return
         for worker in waha.get("workers", []):
             wid = worker["worker_id"]
-            if worker["derived_availability"] == "stale":
+            if worker["derived_availability"] == "offline":
                 issues.add(
                     _CRITICAL,
-                    "worker_stale",
+                    "worker_offline",
                     "waha_infrastructure",
                     f"Worker {wid} heartbeat is stale (no registration for "
                     f"{_fmt(worker['heartbeat_age_seconds'])}); sessions "
@@ -283,6 +284,62 @@ class OpsHealthRules:
                         "old — WhatsApp media download URLs may have "
                         "expired, making retrieval impossible.",
                     )
+
+    def _agent_delivery(self, sections: dict[str, Any], issues: _Issues) -> None:
+        """Agent-reported delivery health (worker → Echo, agent 1.1).
+
+        Independent from Echo-side inbox processing (``_message_delivery``)
+        and from worker availability. Only ACTIVE problems raise issues:
+        parked messages are terminal (the agent will not retry them —
+        operator intervention), retries in progress and session scan
+        errors are warnings. Recovered historical retries are never
+        issues, missing telemetry (pre-1.1 agents) is unknown — never
+        an issue, never healthy. Message inactivity is not a delivery
+        failure: idle sessions (no attempts, nothing pending) raise
+        nothing.
+        """
+        delivery = sections.get("waha_delivery") or {}
+        if not delivery.get("available"):
+            return
+        for item in delivery.get("sessions", []):
+            state = item.get("state")
+            scope = {
+                "user_id": item.get("user_id"),
+                "worker_id": item.get("worker_id"),
+            }
+            label = item.get("display_name") or item.get("session") or "session"
+            if state == "terminal":
+                issues.add(
+                    _CRITICAL,
+                    "agent_delivery_parked",
+                    "waha_delivery",
+                    f"{label}: {item.get('parked')} message(s) parked on worker "
+                    f"{item.get('worker_id')} — terminal delivery failure "
+                    "(validation-rejected or oversized; the agent will not "
+                    "retry them). Requires intervention on the worker.",
+                    **scope,
+                )
+            elif state == "retrying":
+                issues.add(
+                    _WARNING,
+                    "agent_delivery_retrying",
+                    "waha_delivery",
+                    f"{label}: delivery retries in progress on worker "
+                    f"{item.get('worker_id')} "
+                    f"({item.get('consecutive_failed_cycles')} consecutive "
+                    "failed cycle(s)) — temporary; watch for recovery.",
+                    **scope,
+                )
+            elif state == "degraded":
+                issues.add(
+                    _WARNING,
+                    "agent_delivery_scan_error",
+                    "waha_delivery",
+                    f"{label}: the worker cannot read this session's local "
+                    f"storage ({item.get('scan_error')}) — delivery "
+                    "telemetry and backlog for the session are affected.",
+                    **scope,
+                )
 
     # -- analysis ---------------------------------------------------------------------
 

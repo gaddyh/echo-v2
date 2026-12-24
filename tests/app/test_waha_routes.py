@@ -974,6 +974,114 @@ async def test_registration_rejects_malformed_resources() -> None:
         assert response.json()["detail"] == "invalid resources"
 
 
+# --- Operations Center: agent 1.1 delivery contract -----------------------------
+
+
+def _delivery_payload(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "state": "ok",
+        "pending": 0,
+        "parked": 0,
+        "oldest_pending_age_s": None,
+        "last_delivered_at": 1795718136.4,
+        "consecutive_failed_cycles": 0,
+        "attempted": 100,
+        "acked": 99,
+        "failures": {
+            "transient": 1,
+            "auth": 0,
+            "validation": 0,
+            "oversized": 0,
+            "unacked_200": 0,
+        },
+        "sessions": {
+            "echo-4f9b0a3e": {
+                "state": "ok",
+                "pending": 0,
+                "parked": 0,
+                "oldest_pending_age_s": None,
+                "last_delivered_at": 1795718136.4,
+                "consecutive_failed_cycles": 0,
+                "attempted": 100,
+                "acked": 99,
+                "scan_error": None,
+            }
+        },
+    }
+    payload.update(overrides)
+    return payload
+
+
+async def test_registration_with_delivery_persisted_backward_compatible() -> None:
+    inbox, workers = FakeWahaEventInbox(), FakeWahaWorkers()
+    payload = _registration_payload()
+    payload["delivery"] = _delivery_payload()
+    async with _ops_client(inbox, workers) as client:
+        response = await client.post(
+            "/internal/waha/register", json=payload, headers=_auth()
+        )
+    assert response.status_code == 200
+    registration = workers.registered[payload["worker_id"]]
+    assert registration.delivery is not None
+    assert registration.delivery["state"] == "ok"
+    assert registration.delivery["failures"]["transient"] == 1
+    session = registration.delivery["sessions"]["echo-4f9b0a3e"]
+    assert session["acked"] == 99
+    assert session["scan_error"] is None
+    assert registration.delivery_observed_at is not None
+    # Old agents (pre-1.1) never send the object: unknown, never zero.
+    legacy = _registration_payload(worker_id="waha-legacy")
+    async with _ops_client(inbox, workers) as client:
+        response = await client.post(
+            "/internal/waha/register", json=legacy, headers=_auth()
+        )
+    assert response.status_code == 200
+    assert workers.registered["waha-legacy"].delivery is None
+    assert workers.registered["waha-legacy"].delivery_observed_at is None
+
+
+async def test_registration_rejects_malformed_delivery() -> None:
+    inbox, workers = FakeWahaEventInbox(), FakeWahaWorkers()
+    payload = _registration_payload()
+    payload["delivery"] = "not-an-object"
+    async with _ops_client(inbox, workers) as client:
+        response = await client.post(
+            "/internal/waha/register", json=payload, headers=_auth()
+        )
+        assert response.status_code == 400
+        assert response.json()["detail"] == "invalid delivery"
+        payload["delivery"] = _delivery_payload(state="not-a-state")
+        response = await client.post(
+            "/internal/waha/register", json=payload, headers=_auth()
+        )
+        assert response.status_code == 400
+        assert response.json()["detail"] == "invalid delivery.state"
+        payload["delivery"] = _delivery_payload(parked=-1)
+        response = await client.post(
+            "/internal/waha/register", json=payload, headers=_auth()
+        )
+        assert response.status_code == 400
+        assert response.json()["detail"] == "invalid delivery.parked"
+        payload["delivery"] = _delivery_payload(
+            sessions={"s": {"state": "ok", "pending": "many"}}
+        )
+        response = await client.post(
+            "/internal/waha/register", json=payload, headers=_auth()
+        )
+        assert response.status_code == 400
+        assert response.json()["detail"] == "invalid delivery.sessions.s.pending"
+        payload["delivery"] = _delivery_payload(
+            sessions={
+                "s": {"state": "ok", "scan_error": "x" * 201},
+            }
+        )
+        response = await client.post(
+            "/internal/waha/register", json=payload, headers=_auth()
+        )
+        assert response.status_code == 400
+        assert response.json()["detail"] == "invalid delivery.sessions.scan_error"
+
+
 async def test_successful_batch_records_telemetry_event() -> None:
     inbox, workers = FakeWahaEventInbox(), FakeWahaWorkers()
     events = FakePipelineEvents()

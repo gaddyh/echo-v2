@@ -33,7 +33,7 @@ def test_empty_snapshot_is_healthy() -> None:
     assert result["unavailable_sections"] == []
 
 
-def test_stale_worker_is_critical_and_names_worker() -> None:
+def test_offline_worker_is_critical_and_names_worker() -> None:
     rules = OpsHealthRules(_settings())
     snapshot = _snapshot(
         {
@@ -43,7 +43,7 @@ def test_stale_worker_is_critical_and_names_worker() -> None:
                 "workers": [
                     {
                         "worker_id": "w-1",
-                        "derived_availability": "stale",
+                        "derived_availability": "offline",
                         "heartbeat_age_seconds": 3600.0,
                         "session_count_mismatch": None,
                         "resources": None,
@@ -55,7 +55,7 @@ def test_stale_worker_is_critical_and_names_worker() -> None:
     result = rules.evaluate(snapshot)
     assert result["status"] == "critical"
     issue = result["issues"][0]
-    assert issue["category"] == "worker_stale"
+    assert issue["category"] == "worker_offline"
     assert issue["worker_id"] == "w-1"
     assert "w-1" in issue["message"]
 
@@ -216,6 +216,122 @@ def test_agent_reported_backlog_is_warning() -> None:
     )
     result = rules.evaluate(snapshot)
     assert any(i["category"] == "agent_backlog" for i in result["issues"])
+
+
+# --- agent 1.1 delivery rules -------------------------------------------------------
+
+
+def _delivery_section(sessions: list) -> dict:
+    return {"available": True, "sessions": sessions}
+
+
+def test_parked_messages_are_critical_and_scoped_to_user() -> None:
+    rules = OpsHealthRules(_settings())
+    snapshot = _snapshot(
+        {
+            "waha_delivery": _delivery_section(
+                [
+                    {
+                        "session": "echo-a",
+                        "worker_id": "w-1",
+                        "user_id": "user-1",
+                        "display_name": "Shay",
+                        "state": "terminal",
+                        "parked": 2,
+                    }
+                ]
+            )
+        }
+    )
+    result = rules.evaluate(snapshot)
+    assert result["status"] == "critical"
+    issue = result["issues"][0]
+    assert issue["category"] == "agent_delivery_parked"
+    assert issue["user_id"] == "user-1"
+    assert issue["worker_id"] == "w-1"
+    assert "2 message(s) parked" in issue["message"]
+
+
+def test_delivery_retrying_is_warning_and_scan_error_distinct() -> None:
+    rules = OpsHealthRules(_settings())
+    snapshot = _snapshot(
+        {
+            "waha_delivery": _delivery_section(
+                [
+                    {
+                        "session": "echo-a",
+                        "worker_id": "w-1",
+                        "user_id": "user-1",
+                        "display_name": "Shay",
+                        "state": "retrying",
+                        "consecutive_failed_cycles": 2,
+                    },
+                    {
+                        "session": "echo-b",
+                        "worker_id": "w-1",
+                        "user_id": None,
+                        "state": "degraded",
+                        "scan_error": "disk I/O error",
+                    },
+                ]
+            )
+        }
+    )
+    result = rules.evaluate(snapshot)
+    assert result["status"] == "warning"
+    categories = {i["category"] for i in result["issues"]}
+    assert categories == {"agent_delivery_retrying", "agent_delivery_scan_error"}
+    # The unassigned session's issue is worker-scoped, not user-scoped.
+    scan = next(
+        i for i in result["issues"] if i["category"] == "agent_delivery_scan_error"
+    )
+    assert scan["user_id"] is None
+    assert scan["worker_id"] == "w-1"
+
+
+def test_recovered_idle_and_unknown_delivery_never_raise_issues() -> None:
+    """Recovered historical retries, idle sessions and missing telemetry
+    (pre-1.1 agents) are never active problems; inactivity is not a
+    delivery failure."""
+    rules = OpsHealthRules(_settings())
+    snapshot = _snapshot(
+        {
+            "waha_delivery": _delivery_section(
+                [
+                    {
+                        "session": "echo-a",
+                        "worker_id": "w-1",
+                        "user_id": "user-1",
+                        "state": "recovered",
+                        "reason": "3 delivery retry/retries recovered",
+                    },
+                    {
+                        "session": "echo-b",
+                        "worker_id": "w-1",
+                        "user_id": "user-2",
+                        "state": "healthy",
+                    },
+                    {
+                        "session": "echo-c",
+                        "worker_id": "w-2",
+                        "user_id": "user-3",
+                        "state": "unknown",
+                    },
+                ]
+            )
+        }
+    )
+    result = rules.evaluate(snapshot)
+    assert result["status"] == "healthy"
+    assert result["issues"] == []
+
+
+def test_unavailable_delivery_section_raises_nothing() -> None:
+    rules = OpsHealthRules(_settings())
+    snapshot = _snapshot({"waha_delivery": {"available": False, "error": "X"}})
+    result = rules.evaluate(snapshot)
+    assert result["unavailable_sections"] == ["waha_delivery"]
+    assert result["issues"] == []
 
 
 def test_analysis_overdue_and_persistent_failures() -> None:

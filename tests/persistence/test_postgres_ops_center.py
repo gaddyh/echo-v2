@@ -126,6 +126,7 @@ async def insert_worker(
     pending: int = 0,
     management_protocol: int = 1,
     resources: dict | None = None,
+    delivery: dict | None = None,
 ) -> None:
     # ``last_seen_at=None`` (default) stamps DB now() so the worker's
     # heartbeat is fresh; the service derives age from the DB clock.
@@ -136,10 +137,11 @@ async def insert_worker(
         INSERT INTO waha_workers (worker_id, region, endpoint, max_sessions,
             active_sessions, agent_version, health, reported_heartbeat,
             last_seen_at, first_registered_at, pending, management_protocol,
-            resources, resources_observed_at)
+            resources, resources_observed_at, delivery, delivery_observed_at)
         VALUES (:wid, 'il-1', 'https://w', :max, :active, '1.0.0', :health,
                 {seen_sql}, {seen_sql}, {seen_sql}, :pending, :proto,
-                CAST(:resources AS jsonb), :observed)
+                CAST(:resources AS jsonb), :observed,
+                CAST(:delivery AS jsonb), :delivery_observed)
         """,
         {
             "wid": worker_id,
@@ -151,6 +153,8 @@ async def insert_worker(
             "proto": management_protocol,
             "resources": (__import__("json").dumps(resources) if resources else None),
             "observed": NOW if resources else None,
+            "delivery": (__import__("json").dumps(delivery) if delivery else None),
+            "delivery_observed": NOW if delivery else None,
         },
     )
 
@@ -368,6 +372,238 @@ async def test_snapshot_waha_session_failures_and_connecting(
     assert entry["connecting_seconds"] > 600
     assert entry["stale"] is True
     assert connecting["stale_count"] == 1
+
+
+async def test_snapshot_waha_delivery_health_dimensions(
+    session_factory, clean_db
+) -> None:
+    """Worker, connection and delivery health are INDEPENDENT dimensions.
+
+    Mixed agent fleet: worker-1 runs agent 1.1 (delivery telemetry),
+    worker-2 an old agent (no delivery — unknown, never healthy, never
+    zero). One session of worker-1 is terminally parked, one retries,
+    one recovered (history, never an active problem), one is idle
+    (inactivity is not a failure), and gaddy-test is an unassigned
+    session living on the worker (the manually-linked-session case).
+    An assigned session whose worker reports no delivery is explicitly
+    unknown. A worker whose batches Echo rejects (old agent semantics:
+    health=degraded with a FRESH heartbeat) is never offline."""
+    terminal_child = await insert_user(session_factory, "+972500000021")
+    retrying_child = await insert_user(session_factory, "+972500000022")
+    recovered_child = await insert_user(session_factory, "+972500000023")
+    unknown_child = await insert_user(session_factory, "+972500000024")
+    manual_child = await insert_user(session_factory, "+972500000025")
+    sessions = {
+        "echo-terminal": terminal_child,
+        "echo-retrying": retrying_child,
+        "echo-recovered": recovered_child,
+        "echo-idle": None,  # unassigned on the worker, no user
+        "gaddy-test": None,  # manually linked below (no assignment row)
+    }
+    delivery = {
+        "state": "degraded",
+        "pending": 4,
+        "parked": 2,
+        "oldest_pending_age_s": 412.5,
+        "last_delivered_at": 1795718136.4,
+        "consecutive_failed_cycles": 1,
+        "attempted": 200,
+        "acked": 194,
+        "failures": {
+            "transient": 3,
+            "auth": 0,
+            "validation": 2,
+            "oversized": 0,
+            "unacked_200": 1,
+        },
+        "sessions": {
+            "echo-terminal": {
+                "state": "degraded",
+                "pending": 0,
+                "parked": 2,
+                "oldest_pending_age_s": None,
+                "last_delivered_at": 1795718136.4,
+                "consecutive_failed_cycles": 0,
+                "attempted": 10,
+                "acked": 8,
+                "scan_error": None,
+            },
+            "echo-retrying": {
+                "state": "degraded",
+                "pending": 4,
+                "parked": 0,
+                "oldest_pending_age_s": 412.5,
+                "last_delivered_at": 1795718136.4,
+                "consecutive_failed_cycles": 1,
+                "attempted": 50,
+                "acked": 46,
+                "scan_error": None,
+            },
+            "echo-recovered": {
+                "state": "ok",
+                "pending": 0,
+                "parked": 0,
+                "oldest_pending_age_s": None,
+                "last_delivered_at": 1795718136.4,
+                "consecutive_failed_cycles": 0,
+                "attempted": 140,
+                "acked": 136,
+                "scan_error": None,
+            },
+            "echo-idle": {
+                "state": "ok",
+                "pending": 0,
+                "parked": 0,
+                "oldest_pending_age_s": None,
+                "last_delivered_at": None,
+                "consecutive_failed_cycles": 0,
+                "attempted": 0,
+                "acked": 0,
+                "scan_error": None,
+            },
+            "gaddy-test": {
+                "state": "ok",
+                "pending": 0,
+                "parked": 0,
+                "oldest_pending_age_s": None,
+                "last_delivered_at": 1795718136.4,
+                "consecutive_failed_cycles": 0,
+                "attempted": 30,
+                "acked": 30,
+                "scan_error": None,
+            },
+        },
+    }
+    # worker-1: fresh heartbeat, health ok, full delivery telemetry.
+    await insert_worker(
+        session_factory, "worker-1", active_sessions=5, delivery=delivery
+    )
+    # worker-2: old agent (1.0) whose batch POSTs Echo rejects — the old
+    # semantics flip health to degraded; the heartbeat stays fresh so the
+    # worker is NEVER offline.
+    await insert_worker(
+        session_factory, "worker-2", health="degraded", active_sessions=1
+    )
+    for name, user in sessions.items():
+        if user is None:
+            continue
+        await _exec(
+            session_factory,
+            """
+            INSERT INTO waha_sessions (session_name, user_id, worker_id,
+                status, raw_status, last_status_at, event_seq, created_at)
+            VALUES (:name, :user, 'worker-1', 'connected', 'WORKING',
+                    :now - interval '10 minutes', 1,
+                    :now - interval '2 hours')
+            """,
+            {"name": name, "user": user, "now": NOW},
+        )
+    # unknown_child is assigned to worker-2 (old agent): no delivery
+    # record — explicitly unknown.
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO waha_sessions (session_name, user_id, worker_id, status,
+            raw_status, last_status_at, event_seq, created_at)
+        VALUES ('echo-legacy-agent', :user, 'worker-2', 'connected',
+                'WORKING', :now - interval '10 minutes', 1,
+                :now - interval '2 hours')
+        """,
+        {"user": unknown_child, "now": NOW},
+    )
+    # The manually linked session: a whatsapp_connections row without a
+    # waha_sessions assignment (the gaddy-test shape).
+    await insert_connection(
+        session_factory, manual_child, "waha", "connected", "gaddy-test"
+    )
+    for user, name in (
+        (terminal_child, "echo-terminal"),
+        (retrying_child, "echo-retrying"),
+        (recovered_child, "echo-recovered"),
+        (unknown_child, "echo-legacy-agent"),
+    ):
+        await insert_connection(session_factory, user, "waha", "connected", name)
+
+    snapshot = await _service(session_factory).snapshot(period="24h")
+    sections = snapshot["sections"]
+
+    # --- worker health: batch ingestion rejection never makes a worker
+    # offline — worker-2 has a fresh heartbeat and is degraded, not
+    # offline; worker-1 is healthy.
+    waha = sections["waha_infrastructure"]
+    by_worker = {w["worker_id"]: w for w in waha["workers"]}
+    assert by_worker["worker-1"]["derived_availability"] == "healthy"
+    assert by_worker["worker-2"]["derived_availability"] == "degraded"
+    assert by_worker["worker-1"]["delivery_available"] is True
+    assert by_worker["worker-2"]["delivery_available"] is False
+    assert by_worker["worker-2"]["delivery_state"] == "unknown"
+    assert waha["worker_summary"]["offline"] == 0
+    assert waha["worker_summary"]["degraded"] == 1
+
+    # --- delivery section: per-session classification.
+    delivery_section = sections["waha_delivery"]
+    assert delivery_section["available"] is True
+    summary = delivery_section["summary"]
+    assert summary["workers_reporting_delivery"] == 1
+    assert summary["workers_registered"] == 2
+    rows = {item["session"]: item for item in delivery_section["sessions"]}
+    assert rows["echo-terminal"]["state"] == "terminal"
+    assert rows["echo-terminal"]["parked"] == 2
+    assert rows["echo-terminal"]["user_id"] == terminal_child
+    assert rows["echo-retrying"]["state"] == "retrying"
+    assert rows["echo-retrying"]["consecutive_failed_cycles"] == 1
+    assert rows["echo-recovered"]["state"] == "recovered"
+    assert rows["echo-idle"]["state"] == "healthy"
+    assert rows["echo-idle"]["assigned"] is False  # on the worker, unassigned
+    assert rows["gaddy-test"]["assigned"] is False
+    assert rows["echo-legacy-agent"]["state"] == "unknown"
+    assert rows["echo-legacy-agent"]["pending"] is None  # unknown, not zero
+    assert summary["sessions_by_state"] == {
+        "terminal": 1,
+        "retrying": 1,
+        "recovered": 1,
+        "healthy": 2,
+        "unknown": 1,
+    }
+    assert summary["unassigned_sessions"] == 2
+    fleet = {item["worker_id"]: item for item in delivery_section["fleet"]}
+    assert fleet["worker-1"]["state"] == "terminal"  # fleet parked > 0
+    assert fleet["worker-1"]["failures"]["transient"] == 3
+
+    # --- per-user delivery fields: assigned sessions read their
+    # assigned worker; the manually linked session is located across
+    # workers by session name (no assignment row).
+    users = {u["user_id"]: u for u in sections["users"]["users"]}
+    assert users[terminal_child]["delivery_state"] == "terminal"
+    assert users[terminal_child]["delivery_parked"] == 2
+    assert users[retrying_child]["delivery_state"] == "retrying"
+    assert users[recovered_child]["delivery_state"] == "recovered"
+    assert users[recovered_child]["delivery_recovered_retries"] == 4
+    assert users[unknown_child]["delivery_state"] == "unknown"
+    assert users[unknown_child]["delivery_available"] is False
+    manual = users[manual_child]
+    assert manual["worker_state"] == "unassigned"  # assignment gap is distinct
+    assert manual["delivery_state"] == "healthy"  # delivery still known
+    assert manual["delivery_worker_id"] == "worker-1"
+    assert manual["delivery_last_delivered_at"] == 1795718136.4
+
+    # --- health rules: only active problems raise issues; recovered,
+    # idle, unknown and the unassigned-assignment gap raise nothing.
+    from echo_v2.services.ops_health_rules import OpsHealthRules
+
+    health = OpsHealthRules(OpsCenterSettings()).evaluate(snapshot)
+    categories = {
+        (i["category"], i.get("user_id") or i.get("worker_id"))
+        for i in health["issues"]
+    }
+    assert ("agent_delivery_parked", terminal_child) in categories
+    assert ("agent_delivery_retrying", retrying_child) in categories
+    # No delivery issue is raised for recovered / idle / unknown /
+    # unassigned sessions — exactly two delivery issues total.
+    delivery_issues = [
+        i for i in health["issues"] if i["category"].startswith("agent_delivery")
+    ]
+    assert len(delivery_issues) == 2
 
 
 async def test_snapshot_inbox_semantics_and_latency(session_factory, clean_db) -> None:
@@ -956,10 +1192,10 @@ async def test_health_rules_flag_exhausted_retries_and_stale_workers(
 
     assert health["status"] == "critical"
     categories = {issue["category"] for issue in health["issues"]}
-    assert "worker_stale" in categories
+    assert "worker_offline" in categories
     assert "inbox_retries_exhausted" in categories
     assert "media_backlog_url_expiry" in categories
-    stale = next(i for i in health["issues"] if i["category"] == "worker_stale")
+    stale = next(i for i in health["issues"] if i["category"] == "worker_offline")
     assert stale["worker_id"] == "worker-stale"
     assert "worker-stale" in stale["message"]
 

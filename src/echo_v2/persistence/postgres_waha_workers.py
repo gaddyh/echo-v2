@@ -44,11 +44,12 @@ _REGISTER_SQL = """
         worker_id, region, endpoint, max_sessions, active_sessions,
         agent_version, health, reported_heartbeat, last_seen_at,
         first_registered_at, pending, management_protocol,
-        resources, resources_observed_at
+        resources, resources_observed_at, delivery, delivery_observed_at
     ) VALUES (
         :worker_id, :region, :endpoint, :max_sessions, :active_sessions,
         :agent_version, :health, :reported_heartbeat, now(), now(), :pending,
-        :management_protocol, CAST(:resources AS jsonb), :resources_observed_at
+        :management_protocol, CAST(:resources AS jsonb), :resources_observed_at,
+        CAST(:delivery AS jsonb), :delivery_observed_at
     )
     ON CONFLICT (worker_id) DO UPDATE SET
         region = EXCLUDED.region,
@@ -62,7 +63,9 @@ _REGISTER_SQL = """
         pending = EXCLUDED.pending,
         management_protocol = EXCLUDED.management_protocol,
         resources = EXCLUDED.resources,
-        resources_observed_at = EXCLUDED.resources_observed_at
+        resources_observed_at = EXCLUDED.resources_observed_at,
+        delivery = EXCLUDED.delivery,
+        delivery_observed_at = EXCLUDED.delivery_observed_at
     RETURNING (xmax = 0) AS first_registration, management_token_hash
 """
 
@@ -96,6 +99,12 @@ class PostgresWahaWorkerRegistry:
                                 else None
                             ),
                             "resources_observed_at": registration.resources_observed_at,
+                            "delivery": (
+                                json.dumps(registration.delivery)
+                                if registration.delivery is not None
+                                else None
+                            ),
+                            "delivery_observed_at": registration.delivery_observed_at,
                         },
                     )
                 )
@@ -174,7 +183,8 @@ class PostgresWahaWorkerRegistry:
                             " active_sessions, agent_version, health,"
                             " reported_heartbeat, last_seen_at,"
                             " first_registered_at, pending, management_protocol,"
-                            " resources, resources_observed_at"
+                            " resources, resources_observed_at, delivery,"
+                            " delivery_observed_at"
                             " FROM waha_workers ORDER BY worker_id"
                         )
                     )
@@ -204,6 +214,8 @@ class PostgresWahaWorkerRegistry:
                     management_protocol=row["management_protocol"],
                     resources=row["resources"],
                     resources_observed_at=row["resources_observed_at"],
+                    delivery=row["delivery"],
+                    delivery_observed_at=row["delivery_observed_at"],
                 )
                 for row in rows
             ]

@@ -34,6 +34,8 @@ def _registration(
     version: str = "0.2",
     reported_heartbeat: datetime | None = None,
     management_protocol: int = 0,
+    delivery: dict | None = None,
+    delivery_observed_at: datetime | None = None,
 ) -> WahaWorkerRegistration:
     return WahaWorkerRegistration(
         worker_id=worker_id,
@@ -46,6 +48,8 @@ def _registration(
         reported_heartbeat=reported_heartbeat or NOW,
         pending=pending,
         management_protocol=management_protocol,
+        delivery=delivery,
+        delivery_observed_at=delivery_observed_at,
     )
 
 
@@ -284,3 +288,89 @@ async def test_batch_only_worker_has_no_management_token(
 
     token = generate_worker_token("waha-01-8e3dfc4bab32")
     assert await registry.verify_worker_token(f"Bearer {token}") is None
+
+
+# --- agent 1.1 delivery telemetry (migration 0097) --------------------------------
+
+
+def _delivery() -> dict:
+    return {
+        "state": "degraded",
+        "pending": 3,
+        "parked": 1,
+        "oldest_pending_age_s": 412.5,
+        "last_delivered_at": 1795718136.4,
+        "consecutive_failed_cycles": 2,
+        "attempted": 100,
+        "acked": 96,
+        "failures": {
+            "transient": 4,
+            "auth": 0,
+            "validation": 1,
+            "oversized": 0,
+            "unacked_200": 0,
+        },
+        "sessions": {
+            "echo-4f9b0a3e": {
+                "state": "degraded",
+                "pending": 3,
+                "parked": 1,
+                "oldest_pending_age_s": 412.5,
+                "last_delivered_at": 1795718136.4,
+                "consecutive_failed_cycles": 2,
+                "attempted": 100,
+                "acked": 96,
+                "scan_error": None,
+            }
+        },
+    }
+
+
+async def test_delivery_roundtrip_and_backward_compat(
+    registry: PostgresWahaWorkerRegistry,
+) -> None:
+    delivery = _delivery()
+    observed = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+    await registry.register(
+        _registration(
+            version="1.1",
+            delivery=delivery,
+            delivery_observed_at=observed,
+        )
+    )
+    # An old agent (pre-1.1) never sends the object: NULL — unknown, not zero.
+    await registry.register(_registration(worker_id="waha-legacy", version="1.0"))
+
+    workers = {w.worker_id: w for w in await registry.list_workers()}
+    modern = workers["waha-01-8e3dfc4bab32"]
+    assert modern.delivery is not None
+    assert modern.delivery["state"] == "degraded"
+    assert modern.delivery["parked"] == 1
+    assert modern.delivery["failures"]["transient"] == 4
+    assert modern.delivery["sessions"]["echo-4f9b0a3e"]["pending"] == 3
+    assert modern.delivery_observed_at == observed
+    legacy = workers["waha-legacy"]
+    assert legacy.delivery is None
+    assert legacy.delivery_observed_at is None
+
+
+async def test_delivery_cleared_when_heartbeat_stops_carrying_it(
+    registry: PostgresWahaWorkerRegistry,
+) -> None:
+    """A downgraded agent must never leave stale delivery data behind."""
+    await registry.register(
+        _registration(version="1.1", delivery=_delivery(), delivery_observed_at=NOW)
+    )
+    assert (await registry.list_workers())[0].delivery is not None
+
+    # Heartbeat from the same worker without the object (agent downgrade
+    # or restart into an older version): the columns are cleared.
+    await registry.register(_registration(version="1.0"))
+    worker = (await registry.list_workers())[0]
+    assert worker.delivery is None
+    assert worker.delivery_observed_at is None
+    # ...and a later 1.1 heartbeat restores it.
+    await registry.register(
+        _registration(version="1.1", delivery=_delivery(), delivery_observed_at=NOW)
+    )
+    assert (await registry.list_workers())[0].delivery is not None
