@@ -1182,6 +1182,49 @@ async def test_redirected_content_excluded_from_shared_cache() -> None:
     assert cached is None  # redirected → never shared
 
 
+@pytest.mark.parametrize(
+    "content_type",
+    ["image/png", "text/plain", "application/octet-stream"],
+)
+async def test_redirected_content_type_detected_link_not_shared(
+    content_type: str,
+) -> None:
+    """An extensionless URL must retain redirects through MIME dispatch."""
+    url = "https://example.com/resource"
+    fetcher = _FakeFetcher(
+        {
+            url: SafeFetchResponse(
+                status_code=200,
+                headers={"content-type": content_type},
+                content=b"content",
+                final_url="https://example.com/final",
+                redirect_count=2,
+                redirect_destinations=(
+                    "https://example.com/intermediate?token=private",
+                    "https://example.com/final",
+                ),
+            )
+        }
+    )
+    cache = InMemoryNewsletterSharedLinkCache()
+    producer, _ = _producer(fetcher, cache=cache)
+    payload = json.loads(
+        await producer.produce(
+            _message(f"see {url}"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["status"] == "fetched"
+    cached = await cache.get(
+        url_fingerprint=url_fingerprint(url),
+        inspection_version="2026-12-24.link-evidence.1",
+        now=NOW,
+    )
+    assert cached is None
+
+
 async def test_non_redirected_content_is_shared() -> None:
     """Non-redirected content (no redirect_destinations) IS shared
     cross-child when all destinations pass the screen."""
