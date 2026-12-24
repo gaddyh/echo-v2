@@ -822,10 +822,11 @@
       "texts": [
         "מיקי פה?"
       ],
-      "status": "review_required",
+      "status": "ready",
       "min_roles": {
         "ambiguous": 1
-      }
+      },
+      "note": "Phase 2E partial-pseudonymization re-pin (2026-12-24, owner-approved policy): an uncertain nickname with no corroborating alias is an unresolved-name position — the message COMMITS partially with the name verbatim (never a review hold). The expected text is unchanged."
     },
     {
       "case_id": "child-prefixed-name",

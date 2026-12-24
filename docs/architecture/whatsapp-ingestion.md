@@ -945,3 +945,46 @@ the staffed review-required procedure, and — newly applicable — the
 Baileys consumer's `BAILEYS_MESSAGE_CONSUMER_ENABLED` must be on for
 the child fleet being cut over, with the same fail-closed startup
 validation covering the shared pipeline configuration).
+
+## Partial-pseudonymization policy (Dec 2026, owner-directed)
+
+The revised identity-pseudonymization failure policy (the Phase 2E
+preconditions report's Section 5): **uncertainty about personal names
+must not block child safety monitoring** — partial pseudonymization is
+preferred over withholding an entire message or conversation from
+analysis. GuardMyTeen runtime `f81f94b` (the merged integration pin:
+the partial-policy line `a36d577` + the deadline-semantics fix
+`89e8a67` + the owner's Newsletter V2 integration line).
+
+- **Personal names are best-effort**: per-mention name-class
+  validation failures (child-name/alias protection, participant-link
+  roster match, explicit self-identification, unknown P participant,
+  E-entity contracts, alternative-identity support, same-name entity
+  collisions, conflicting previous entity aliases, registry-ID
+  collapse) are LOCAL refusals — the mention is dropped, its name
+  stays verbatim, every validated replacement applies independently.
+  Distinct authoritative identities are never merged by name.
+  Unresolved name positions (coverage gaps, refused mentions,
+  preserved ambiguity without a deterministic alternative token) are
+  reported as aggregate counts — never a review block, never a raw
+  name in telemetry. The runtime's repair loop still retries name
+  refusals (improving name-replacement recall) and accepts the BEST
+  application.
+- **Technical identifiers remain mandatory and fail-closed**: phone
+  numbers, JIDs, LIDs and chat identifiers always undergo
+  deterministic pseudonymization; technical privacy failures, registry
+  integrity failures and invalid envelopes hold. A TERMINAL
+  model-unusable failure record (provider error, deadline, model
+  mismatch, invalid plan, structural plan failures) routes to the
+  deterministic-identifier-only FALLBACK: bounded model retries
+  exhausted, ingestion proceeds with unresolved personal names
+  verbatim and no model output persisted — monitoring continuity over
+  name privacy for the model-unavailable window.
+- **Telemetry** (aggregate only): fully-pseudonymized /
+  partially-pseudonymized message counts, unresolved-name-mention
+  counts, ambiguous-alternative counts, model-unavailable fallback
+  counts and genuinely-blocking technical holds — on the batch
+  outcome and the AI usage ledger; name-replacement recall is measured
+  by the evaluation suites separately from ingestion success.
+- **Echo-side child-alias protection** strips alias-replacing mentions
+  and re-applies the plan (a local refusal), never a hold.

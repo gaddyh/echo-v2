@@ -556,3 +556,23 @@ on-demand path (which delivers synchronously to the requester).
 - Rolling deployment order: application first (new code parses both old and
   new button formats), then migrations. Old-format clicks fail closed with a
   fresh consent request (tested end-to-end).
+
+## Pseudonymization policy revision (Dec 2026, owner-directed)
+
+Stable-pseudonymized ingestion follows the revised Phase 2E policy:
+**personal-name pseudonymization is best-effort; technical-identifier
+pseudonymization is mandatory.** Uncertainty about personal names never
+blocks monitoring: a message whose name replacement is ambiguous,
+refused or unresolvable still ingests with the unresolved personal name
+verbatim (partial pseudonymization), while phone numbers, JIDs, LIDs
+and chat identifiers always undergo deterministic HMAC redaction.
+Technical privacy failures, registry integrity failures and invalid
+envelopes remain fail-closed. After bounded model retries, a
+model-unavailable message ingests through the deterministic-identifier-
+only fallback (names verbatim, no model output persisted) — monitoring
+continuity for child safety takes precedence over name privacy in the
+model-unavailable window. Aggregate telemetry distinguishes fully from
+partially pseudonymized messages and unresolved-name counts; residual
+personal names in partially-pseudonymized content are a documented,
+measured privacy trade-off approved by the owner (see
+`tests/evaluation/pseudonymization/PHASE_2E_PRECONDITIONS_REPORT_2026-12-24.md`).

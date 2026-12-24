@@ -35,18 +35,28 @@ are replaced with deterministic domain-separated HMAC tokens BEFORE the
 model call and in the persisted text. Raw values never reach logs,
 exception messages, telemetry or debug dumps.
 
-Failure contract: a chat group that cannot be pseudonymized
-(``review_required`` / ``unresolved`` detector outcomes, invalid sender
-identities, malformed envelopes) holds its messages — nothing raw is
-persisted, nothing is ACKed as persisted — and records a durable,
-sanitized failure row per transported triple
-(``waha_ingestion_failures``): redeliveries of the same payload are
-recognized without any model call, attempts are bounded with exponential
-backoff, and terminal records fast-fail until an operator clears them
-(the documented recovery procedure). Environmental failures (unknown
-session, missing child name, secret mismatch, database errors) hold
-WITHOUT a record — the agent's redelivery re-checks them cheaply, and
-fixing the environment recovers the messages immediately.
+Failure contract (Phase 2E PARTIAL-PSEUDONYMIZATION policy —
+uncertainty about personal names never blocks child safety monitoring):
+personal-name uncertainty (ambiguous mentions, coverage gaps, refused
+name links, same-name ambiguity) is a PARTIAL outcome — the validated
+replacements apply independently, unresolved names stay verbatim, the
+messages commit and ACK, and the batch outcome carries aggregate
+fully/partially-pseudonymized and unresolved-name-mention counts
+(never a raw name). Technical privacy failures, registry integrity
+failures, invalid sender identities and malformed envelopes remain
+FAIL-CLOSED holds with durable, sanitized failure rows per transported
+triple (``waha_ingestion_failures``): redeliveries of the same payload
+are recognized without any model call, attempts are bounded with
+exponential backoff, and a TERMINAL record whose code is model-unusable
+(provider/deadline/mismatch/invalid-plan/structural) routes to the
+deterministic-identifier-only FALLBACK — technical identifiers stay
+mandatorily redacted, unresolved personal names stay verbatim, no model
+output is persisted — while every other terminal code fast-fails until
+an operator clears it (the documented recovery procedure).
+Environmental failures (unknown session, missing child name, secret
+mismatch, database errors) hold WITHOUT a record — the agent's
+redelivery re-checks them cheaply, and fixing the environment recovers
+the messages immediately.
 
 Model calls never run inside a database transaction. Concurrent work
 per chat is fenced by the E-registry version compare-and-swap (a stale
