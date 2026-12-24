@@ -34,6 +34,7 @@ Security invariants (preserve in any change — see
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
 import socket
@@ -269,52 +270,33 @@ class SafeFetcher:
             current_url = url
             redirects = 0
             for _hop in range(self._max_redirects + 1):
-                if time.monotonic() > deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise SafeFetchError(
                         f"fetch deadline exceeded ({self._total_deadline}s)"
                     )
-                destination = validate_public_https_url(current_url)
-                _logger.debug(
-                    "safe fetch host=%s port=%d redirects=%d",
-                    destination.hostname,
-                    destination.port,
-                    redirects,
-                )
-                async with client.stream(
-                    "GET",
-                    destination.pinned_url,
-                    headers={"Host": destination.netloc},
-                    extensions={"sni_hostname": destination.hostname},
-                    follow_redirects=False,
-                ) as response:
-                    if response.status_code in _REDIRECT_STATUSES:
-                        location = response.headers.get("location")
-                        if not location:
-                            raise SafeFetchError("redirect with no Location header")
-                        # The stream context closes the (untrusted,
-                        # potentially unbounded) redirect body without
-                        # reading or buffering it.
-                        current_url = urljoin(current_url, location)
-                        redirects += 1
-                        continue
-                    response.raise_for_status()
-                    buf = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        buf.extend(chunk)
-                        if len(buf) > max_bytes:
-                            raise FetchTooLargeError(
-                                f"download exceeded size cap {max_bytes} bytes "
-                                f"(at least {len(buf)} bytes)",
-                                max_bytes=max_bytes,
-                                at_least=len(buf),
-                            )
-                    return SafeFetchResponse(
-                        status_code=response.status_code,
-                        headers=response.headers,
-                        content=bytes(buf),
-                        final_url=current_url,
-                        redirect_count=redirects,
-                    )
+                # The remaining deadline covers EVERYTHING in this hop —
+                # DNS resolution (validation), connection establishment
+                # and streaming — a slow-drip body cannot outlive it.
+                try:
+                    async with asyncio.timeout(remaining):
+                        redirect_url, response = await self._fetch_hop(
+                            client, current_url, max_bytes
+                        )
+                except TimeoutError:
+                    raise SafeFetchError(
+                        f"fetch deadline exceeded ({self._total_deadline}s)"
+                    ) from None
+                if redirect_url is not None:
+                    current_url = redirect_url
+                    redirects += 1
+                    continue
+                assert response is not None
+                if response.redirect_count != redirects:
+                    from dataclasses import replace as _replace
+
+                    response = _replace(response, redirect_count=redirects)
+                return response
             raise TooManyRedirectsError(f"too many redirects (>{self._max_redirects})")
         except httpx.HTTPStatusError as exc:
             raise SafeFetchError(
@@ -327,3 +309,52 @@ class SafeFetcher:
         finally:
             if owns_client:
                 await client.aclose()
+
+    async def _fetch_hop(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        max_bytes: int,
+    ) -> tuple[str | None, SafeFetchResponse | None]:
+        """One validated, IP-pinned hop.
+
+        Returns ``(redirect_url, None)`` for a redirect hop (the body is
+        closed without reading or buffering it) or ``(None, response)``
+        for the final bounded streaming download.
+        """
+        destination = validate_public_https_url(url)
+        _logger.debug(
+            "safe fetch host=%s port=%d",
+            destination.hostname,
+            destination.port,
+        )
+        async with client.stream(
+            "GET",
+            destination.pinned_url,
+            headers={"Host": destination.netloc},
+            extensions={"sni_hostname": destination.hostname},
+            follow_redirects=False,
+        ) as response:
+            if response.status_code in _REDIRECT_STATUSES:
+                location = response.headers.get("location")
+                if not location:
+                    raise SafeFetchError("redirect with no Location header")
+                return urljoin(url, location), None
+            response.raise_for_status()
+            buf = bytearray()
+            async for chunk in response.aiter_bytes():
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    raise FetchTooLargeError(
+                        f"download exceeded size cap {max_bytes} bytes "
+                        f"(at least {len(buf)} bytes)",
+                        max_bytes=max_bytes,
+                        at_least=len(buf),
+                    )
+            return None, SafeFetchResponse(
+                status_code=response.status_code,
+                headers=response.headers,
+                content=bytes(buf),
+                final_url=url,
+                redirect_count=0,
+            )
