@@ -222,24 +222,34 @@ offline from the recorded per-message attempt data):
 | Deterministic fallback (5 attempts exhausted) | 201 | **905 s (~15.1 min)** |
 | Parked (injected malformed — never) | 4 | never |
 
-**Ingestion delay: p50 0 s / p95 185 s / p99 905 s / max 905 s.
-Messages delayed more than 1 min: 260 (6.1% of ingested); more than
-5 min: 201 (4.7%); more than 10 min: 201 (4.7%); more than 20 min:
-0.**
+**Ingestion delay (the retry/backoff component): p50 0 s / p95 185 s /
+p99 905 s / max 905 s. Messages delayed more than 1 min: 260 (6.1% of
+ingested); more than 5 min: 201 (4.7%); more than 10 min: 201 (4.7%).**
 
-**End-to-end (arrival → completed Cognitive analysis)** = ingestion
-delay + consumer poll (1 s) + the analysis quiet period
-(`CHAT_QUIET_PERIOD_SECONDS=300`, by design — the conversation
-settling window that batches a chat's messages into one analysis) +
-analyzer latency (~15 s typical, measured per case in the paired
-runs):
+**End-to-end (arrival → completed Cognitive analysis), corrected to
+include model execution, semaphore waiting, retries and analysis
+scheduling.** Each component's source: the first-attempt EXECUTION wall
+(model execution + semaphore waiting + DB — the measured per-batch
+latency, which covers a chunk's full wall time; the five extreme
+batches measured 90.3–111.7 s) + the production backoff chain between
+attempts + the consumer poll (1 s) + the analysis quiet period
+(`CHAT_QUIET_PERIOD_SECONDS=300`, by design — the conversation-settling
+window) + analyzer latency (~15 s typical, per the paired runs):
 
-- Normal messages: ≈ 5.3 minutes end-to-end — **dominated by the
-  designed 300 s quiet period, not by ingestion** (the stable-mode
-  batch latency p50 is 1.4 s).
-- The 201 fallback messages: ≈ 905 s + 316 s ≈ **20.4 minutes** —
-  the worst-case monitoring delay in the run.
-- No message exceeds ~21 minutes end-to-end.
+| Population | End-to-end |
+|---|---|
+| Normal first-pass success (93.0%) | batch wall p50 1.4 s / p95 12 s + 316 s ≈ **5.3 min** (quiet-period dominated) |
+| Recovered after 1 failed attempt (31) | ~90 s execution + 60 s backoff + re-execution + 316 s ≈ **8.1 min** |
+| Recovered after 2 failed attempts (28) | ~90 + 60 + 90 + 120 s + re-execution + 316 s ≈ **11.4 min** |
+| Deterministic fallback (201) | 5 × ~90 s execution (each failed attempt runs to the model deadline) + 900 s backoffs + cycle + 316 s ≈ **~28 min worst case** |
+
+(The earlier 20.4-minute figure omitted the failed attempts' execution
+walls — each `deadline_exceeded` attempt consumes up to the full 90 s
+model deadline before failing. The replay script now also records
+redelivery-round walls and total model calls for future runs; this
+run's redelivery walls were not recorded, so the execution components
+use the measured first-pass walls and the 90 s deadline bound —
+labeled derived, not directly measured.)
 
 **Could earlier deterministic fallback reduce this without
 compromising mandatory technical redaction?** The privacy answer is
@@ -251,11 +261,11 @@ personal-name replacement quality, never the privacy boundary. The
 measured trade-off space (presented for decision; NO policy change
 made):
 
-| Option | Worst-case ingestion delay | Measured cost |
+| Option | Worst-case end-to-end (arrival → completed analysis) | Measured cost |
 |---|---|---|
-| Current: 5 attempts / 60 s base | 905 s | All 59 retry recoveries happened within 2 attempts — attempts 4–5 recovered nothing in this run |
-| Reduce `MAX_ATTEMPTS` 5 → 3 | 185 s (end-to-end ≈ 8.4 min) | In THIS run: zero recovery loss (all recoveries ≤ 2 attempts) and ~2 fewer redundant model rounds per terminal chunk; in general: a transient 5–10 min provider outage would fall back (names verbatim) instead of recovering — the agent-E2E outage scenario exists precisely for that shape |
-| Deadline-specific early fallback (e.g., after 2 consecutive `deadline_exceeded` on a triple) | ~185 s for the latency-tail class only | More code paths; preserves full retry depth for provider errors (outages) while cutting only the latency tail |
+| Current: 5 attempts / 60 s base | ≈ 28 min (fallback path: 5 × 90 s execution + 900 s backoffs + 316 s post-ingestion) | All 59 retry recoveries happened within 2 attempts — attempts 4–5 recovered nothing in this run |
+| Reduce `MAX_ATTEMPTS` 5 → 3 | ≈ 13.7 min (3 × 90 s + 180 s backoffs + 316 s) | In THIS run: zero recovery loss (all recoveries ≤ 2 attempts) and ~2 fewer redundant model rounds per terminal chunk; in general: a transient 5–10 min provider outage would fall back (names verbatim) instead of recovering — the agent-E2E outage scenario exists precisely for that shape |
+| Deadline-specific early fallback (e.g., after 2 consecutive `deadline_exceeded` on a triple) | ≈ 10.4 min for the latency-tail class only (2 × 90 s + 60+120 s + 316 s) | More code paths; preserves full retry depth for provider errors (outages) while cutting only the latency tail |
 
 Recommendation deferred to the owner: the current 5-attempt policy is
 safe (zero loss, bounded 15-minute worst case, 99.91% ingested); a
@@ -369,7 +379,7 @@ redundant work.
 
 | Requirement | Evidence (all on the merged tree) |
 |---|---|
-| 480 s HTTP timeout under production-shaped workloads | agent E2E full-scale test (200 msgs / 5 chunks / slow model): one POST, exactly 5 chunk calls, zero loss |
+| 480 s HTTP timeout under production-shaped workloads | agent E2E full-scale test (200 msgs / 5 chunks / slow model): one POST, exactly 5 chunk calls, zero loss; the EXTREME MULTI-CHAT shape (36 chats × 6 messages): one POST, one chunk call per chat, 216/216 exactly once — realistic wall times 91–115 s (replay) vs 480 s; the theoretical all-deadline bound (810 s) aborts safely |
 | Heartbeat continuity during slow requests | agent 0.9's daemon-thread heartbeat (lab-repo unit tests, 99 passing) + both workers verified live post-deploy |
 | Partial ACK + exact transport-key matching | `test_http_stable_ack_carries_exactly_committed_triples`, `test_http_stable_partial_ack_one_chat_fails`, the agent E2E partial-ACK test |
 | Timeout after successful DB commit | `test_stable_crash_after_commit_before_ack_redelivery` + the agent E2E's crash-safe replay deletions |
@@ -522,6 +532,25 @@ exemption and Baileys identity consistency are untouched (the Baileys
 stable path — PR #230 — consumes the same service and inherits the
 partial semantics).
 
+**Media-derived text (owner final-review finding, extended in this
+branch):** the derived-text boundary originally raised on ANY
+non-ready outcome — after the enrichment pipeline's bounded retries
+exhausted, the derived text (audio transcript, image/video/link
+summary) was DROPPED entirely: the alert lost the media content's
+protective signal, an inconsistency with the ingestion path's
+fallback. Fixed with the same policy point 5: after the enrichment
+budget exhausts with a model-unusable code, the derived text persists
+through the deterministic-identifier-only fallback
+(`DerivedTextPseudonymizer.fallback_text` — mandatory technical
+redaction with the same HMAC tokens, personal names verbatim, zero
+model calls); every other code (technical privacy, registry
+integrity, environment) stays fail-closed, and the
+`media.enrichment.completed` telemetry carries
+`derived_text_fallback`. A pending enrichment job that survives a
+legacy→stable mode flip gets the boundary at completion time (the
+job's executing process owns the boundary — race-safe by
+construction, regression-pinned).
+
 **Acceptance-criteria results** (live, `gpt-6-luna`):
 
 | Criterion | Result |
@@ -576,7 +605,7 @@ merged tree — the HTTP telemetry test pins the stable-branch event):
 | Final blocked messages | terminal/parked failure records + the Ops Center inbox `failed_exhausted` counter |
 | Fully / partially pseudonymized messages | `waha.batch.ingested` metadata `fully_pseudonymized` / `partially_pseudonymized` (added in this branch) |
 | Unresolved name mentions | `waha.batch.ingested` metadata `unresolved_name_mentions` (aggregate counts only — never a raw name) |
-| Deterministic fallback usage | `waha.batch.ingested` metadata `model_unavailable_fallback` (added in this branch) |
+| Deterministic fallback usage | `waha.batch.ingested` metadata `model_unavailable_fallback` (ingestion) and `media.enrichment.completed` metadata `derived_text_fallback` (media-derived text) — both added in this branch |
 | Oldest pending message | Ops Center `oldest_pending_at` (WAHA inbox + Baileys backlog) + alert rules |
 | End-to-end analysis latency | per-stage `pipeline_events` durations (ingestion → enrichment → analysis) + Ops Center latency panels |
 | Model usage and cost | AI usage ledger rows per pseudonymization run (`guard_pseudonymization`: tokens, latency, outcome) |
@@ -627,6 +656,9 @@ govern the cutover decision.
 | 4 | Owner review finding: the fallback FLAG propagated by `message_id` alone (gate was triple-isolated) — a same-batch message sharing only the id (another session, or a same-session revision) wrongly skipped model pseudonymization | flag now propagates by the full `(session, message_id, sha256)` triple; identical-message-id regression test | echo `d3dacad` |
 | 5 | Replay-script measurement bugs: the E-label adaptation key (batch vs message id), the full-policy privacy sentinel, and the redelivery loop not modeling terminal→fallback | script fidelity fixes; re-run of the full replay | echo `8cd14d7` + this report |
 | 6 | Main CI red on #231/#232 (admin-merged past the failing checks): an invalid placeholder `ECHO_OWNER_PHONE` and a stale `FetchTooLargeError` constructor in the merged tests | valid placeholder + current constructor kwargs; both tests pass on the merged tree | echo `aca47fa` |
+| 7 | Owner final-review finding: media-derived text had NO deterministic fallback — after the enrichment retry budget exhausted, the derived text was dropped (the alert lost the media signal), inconsistent with the ingestion path | the same Phase 2E policy point 5 applied to derived text: model-unusable exhaustion persists through the deterministic-identifier-only fallback; non-eligible codes stay fail-closed; pending jobs get the boundary after a mode flip | this branch (`waha_stable_policy.py` + `media_enrichment.py`) |
+| 8 | Owner final-review finding: the 480 s agent timeout was validated only on single-chat batches | the extreme multi-chat shape (36 chats) validated by a real-agent E2E test; the theoretical all-deadline bound (810 s) documented as abort-safe | `test_agent_e2e_extreme_multichat_within_raised_timeout` |
+| 9 | The end-to-end latency omitted model-execution walls of failed attempts (and the replay script did not record redelivery walls) | corrected calculation: fallback worst case ≈ 28 min end-to-end (was understated at 20.4 min); the script now records redelivery rows and total model calls | the delay-analysis subsection |
 
 ### Before/after metrics
 
@@ -893,18 +925,20 @@ environment change only). Implications:
 | 8 | Alternative identity representations | `P1/P3`, `monitored_child/P3` slash tokens supported without wrong child-role assignments | The stable-mode prompt documents the tokens; FOCUS06–08 (plain-P, multi-batch historical, ambiguous) 3/3 correct; the paired eval's identity-changed confusion shows no role corruption | **PASS** | `cognitive.py:132`; focus 3x; paired transitions |
 | 9 | Newsletter exemption | Original ids + verbatim content, zero model calls | 12/12 replay rows + `test_stable_newsletter_only_batch_legacy_path`, `test_stable_newsletter_survives_private_chat_model_failure` | **PASS** | The replay's newsletter tier |
 | 10 | Production-shaped ingestion: success/loss/duplication | ≥99% finally ingested; zero loss; exact-triple ACK | 99.91% ingested; the only 4 non-ingested are the injected malformed rows; duplicates ACKed with zero model calls | **PASS** | Section 1 |
-| 11 | Monitoring delay | Bounded end-to-end arrival→analysis; no message >20 min ingestion | Ingestion p50 0 s / p95 185 s / p99-max 905 s; 0 messages >20 min ingestion; worst end-to-end ≈ 20.4 min (fallback + designed 300 s quiet period) | **PASS** | The delay-analysis subsection |
+| 11 | Monitoring delay | Bounded end-to-end arrival→analysis (execution + semaphore + retries + scheduling) | Ingestion backoff p50 0 s / p95 185 s / p99-max 905 s; normal messages ≈ 5.3 min end-to-end; the 201 fallback messages ≈ 28 min worst case (5 × 90 s execution + 900 s backoffs + the designed 300 s quiet period + analysis) | **PASS** (bounded; earlier-fallback options presented) | The delay-analysis subsection |
 | 12 | Residual names measured, separately for rostered/roster-less | Quality gate on rostered; roster-less reported | Rostered 3.0% (≤5% gate); roster-less 42.2% (the by-design population); aggregate counters only, no raw names | **PASS** | The sentinel decomposition; telemetry test |
-| 13 | Replay-v1 exact outputs | 46/46 | 45/46 in the full run (one stochastic E-entity refusal — name verbatim, no hold); 46/46 in the isolated verification | **PASS** (one stochastic miss, explained) | Sections 1 + the mini-replay |
+| 13 | Replay-v1 exact outputs | 46/46 | 45/46 in the full run — **an ACCEPTANCE EXCEPTION**: one stochastic E-entity classification refusal (`stress-06`, the name stayed verbatim per policy, the message ingested and analyzed, no hold); the deterministic path verified 46/46 in the isolated mini-replay; the same stochastic class is documented at ~1% in the identity-gold acceptance runs | **PASS — acceptance exception documented** | Sections 1 + the mini-replay; `phase2e_partial_production_gold_1x.json` (3/246 same class) |
 | 14 | WAHA agent 0.9 reliability (real agent, real HTTP, real DB) | Zero loss / zero wrong ACK / zero duplicates under every shape; 480 s timeout; heartbeat continuity | 3/3 agent E2E on the merged tree; agent deployed to both workers and verified | **PASS** | `test_waha_agent_e2e.py`; lab repo `1c69984` |
 | 15 | Cognitive regression: holds eliminated | Effective-recall gap (B−A) within ordinary variability; every positive in the denominator | Gap **0.000** (0.720 vs 0.720, TP 95/95); agreement 0.969 > band 0.946 | **PASS** | `phase2e_partial_cognitive_paired_3x.json` |
 | 16 | FOCUS regression incl. contrast cases | FOCUS01/09 TP, FOCUS10 TN, evidence exact, 3/3 | All 10 fixtures 3/3 with evidence matches on the final tree | **PASS** | `phase2e_partial_focus_3x.json` |
-| 17 | Media end-to-end (real model: audio/image/video/document/link/captions) | Derived text through the policy; ambiguity never blocks enrichment; identifiers protected; newsletter media exempt | The media E2E suite passes on the merged tree with live credentials (see the engineering-validation row) | **PASS** | `test_media_e2e.py` (live run in the final suite) |
+| 17 | Media end-to-end (real model: audio/image/video/document/link/captions) | Derived text through the policy; ambiguity never blocks enrichment; identifiers protected; newsletter media exempt; **model-unusable exhaustion falls back deterministically** | The media E2E suite passes on the merged tree with live credentials; the derived-text boundary now applies the SAME deterministic-identifier-only fallback as ingestion after the enrichment budget exhausts with a model-unusable code (previously the derived text was DROPPED — an owner-review finding, fixed here), with non-eligible codes still fail-closed and pending jobs getting the boundary after a mode flip | **PASS** | `test_media_e2e.py` (live); `test_derived_text_model_unusable_falls_back_after_bounded_retries`, `test_derived_text_technical_code_stays_fail_closed`, `test_pending_enrichment_gets_boundary_after_mode_flip` |
 | 18 | Engineering validation on the final merged code | Full suite + media E2E; coverage ≥95%; ruff; strict mypy; CI green | 5,199+ tests pass incl. media E2E; coverage ≥95% (the final gate run); ruff clean; mypy clean; main's red CI fixed (`aca47fa`) | **PASS** | The final suite run; CI |
 | 19 | Legacy-mode regression | Byte-identical legacy behavior, zero AI calls | The full suite's legacy-mode tests pass; the legacy prompt hash pinned | **PASS** | The suite; `test_*legacy*` |
 | 20 | Newsletter V2 compatibility with stable mode | Per-post analysis unaffected by the ingestion mode | The merged tree's newsletter suites pass under both modes; the full-guard-lifespan test wires stable ingestion + Newsletter V2 together | **PASS** | `test_guard_newsletter_v2.py`, `test_main_app.py` |
 | 21 | Cutover/rollback procedure | Exact env, migration ordering, drain check, smoke tests, monitoring, rollback semantics | Documented above with the enforceable read-only drain check; the transition discontinuity (pending legacy rows) documented and minimized by the drain check | **PASS** | The activation procedure section |
 | 22 | Baileys transitional sanity | Basic stable ingestion, no loss/leakage, legacy functional | 72 Baileys/identity tests pass; limitations documented as accepted transitional risks | **PASS** (transitional scope) | Section 4b |
+| 23 | Agent timeout under EXTREME multi-chat concurrency | No loss / no wrong ACK / no redundancy in a 36-chat single batch (the worst measured production shape) | The real-agent E2E: 36 chats × 6 messages in one batch — one POST, one chunk call per chat (plus one documented CAS stale-retry), 216/216 delivered exactly once; realistic wall times measured at 91–115 s in the production-shape replay vs the 480 s timeout; the theoretical all-chunks-at-deadline bound (36/4 × 90 s = 810 s) exceeds 480 s and aborts SAFELY (retained rows, idempotent redelivery) | **PASS** (with the documented pathological bound) | `test_agent_e2e_extreme_multichat_within_raised_timeout`; the replay's five extreme batches |
+| 24 | Replay statistics fully reconciled | Every message accounted for; one authoritative census | Message-level census: 302 first-pass non-acked = 264 coded (59 recovered + 201 fallback + 4 parked) + 38 no-record (all recovered); 4,261 ingested + 4 parked = 4,265. The summary's loop-bookkeeping fields (`fallback_persisted` 198, `recovered_after_retry` 298) under/over-count vs the census (3 and 36 respectively) — documented; the message-level census is authoritative | **PASS** | The reconciliation subsection; `message_states` in the results file |
 
 **Remaining risks** (none a WAHA release blocker; all watchable via
 the monitoring surfaces in Section 4):

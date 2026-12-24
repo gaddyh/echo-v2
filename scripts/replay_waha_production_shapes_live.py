@@ -456,7 +456,7 @@ async def run_replay(
                 "batch_id": f"redelivery-r{round_index}-b{index}",
                 "messages": actionable[index],
             }
-            await ingest(index, batch, redelivery=True)
+            batch_rows.append(await ingest(index, batch, redelivery=True))
         for mid in fallback_ids:
             state = states.get(mid)
             if state is not None and state.status == "persisted":
@@ -825,7 +825,7 @@ def _summarize(
             "latency_ms_p50": round(pct(latencies, 0.50), 1),
             "latency_ms_p95": round(pct(latencies, 0.95), 1),
             "latency_ms_p99": round(pct(latencies, 0.99), 1),
-            "model_calls": sum(r["model_calls"] for r in batch_rows),
+            "model_calls": sum(r["model_calls"] for r in first_pass_rows),
         },
         "after_redelivery": {
             "persisted": persisted,
@@ -842,6 +842,7 @@ def _summarize(
             "terminal_held": len(terminal),
             "terminal_rate": round(len(terminal) / max(1, total), 4),
             "redelivery_rounds": len(redelivery_log),
+            "model_calls_total": sum(r["model_calls"] for r in batch_rows),
         },
         "failure_reasons": dict(failure_reasons.most_common()),
         "time_to_ingestion_production_seconds": {

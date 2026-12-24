@@ -529,6 +529,67 @@ async def test_agent_e2e_raised_timeout_single_post_zero_redundancy(
 
 
 @requires_agent
+async def test_agent_e2e_extreme_multichat_within_raised_timeout(
+    seeded, tmp_path
+) -> None:
+    """The EXTREME MULTI-CHAT shape (the production reconnect-backfill:
+    36 chats in one batch, the worst measured production shape) under
+    the raised timeout. The chats' chunk chains fan out concurrently,
+    bounded by the pseudonymization semaphore (4): one POST, one chunk
+    call per chat, zero redundancy, zero loss. Scaled latency (0.3 s
+    per chunk): the real-model wall times for this shape were measured
+    at 91–115 s in the production-shape replay (91.4–114.7 s for
+    22–36-chat batches) — well inside the deployed 480 s timeout. The
+    theoretical all-chunks-at-deadline bound (36 calls / 4 concurrent ×
+    90 s = 810 s) EXCEEDS the 480 s default: that pathological batch
+    aborts client-side, which is SAFE (retained rows, idempotent
+    redelivery) at the documented cost of redundant model work — see
+    the Phase 2E report's timeout-bound analysis."""
+    session_factory, users = seeded
+    provider = InjectedProvider(latency_seconds=0.3)
+    app = _build_app(session_factory, users, provider)
+    messages: list[tuple[str, str]] = []
+    for chat_index in range(1, 37):
+        chat = f"12036300000000{chat_index:03d}@g.us"
+        for i in range(1, 7):
+            messages.append(
+                (f"E2E-M-{chat_index:02d}-{i:02d}", _envelope(f"הודעה {i}", chat=chat))
+            )
+    harness = _AgentHarness(
+        app=app, workdir=tmp_path, messages=messages, http_timeout=30.0
+    )
+    harness.start()
+    try:
+
+        async def delivered() -> bool:
+            total, distinct = await _inbox_totals(session_factory)
+            return total == 216 and distinct == total
+
+        await harness.wait_until(
+            delivered,
+            timeout=120,
+            description="all 216 multi-chat messages ingested once",
+        )
+        total, distinct = await _inbox_totals(session_factory)
+        assert (total, distinct) == (216, 216)
+        # One chunk call per chat, with the documented bounded CAS
+        # stale-retry cost (a concurrent same-chat commit reloads state
+        # and re-runs the model call) — but NO abort-driven re-runs:
+        # the batch completed well inside the raised timeout.
+        assert 36 <= provider.calls <= 40, provider.calls
+
+        async def gows_empty() -> bool:
+            return await harness.gows_rows() == 0
+
+        await harness.wait_until(
+            gows_empty, timeout=30, description="agent deleted the acked gows rows"
+        )
+    finally:
+        await harness.stop()
+    assert len(harness.state_acked()) == 216
+
+
+@requires_agent
 async def test_agent_e2e_outage_then_recovery_no_loss(seeded, tmp_path) -> None:
     """A per-chat provider outage inside a mixed-chat batch: the
     healthy chat commits (partial ACK — the agent deletes exactly its

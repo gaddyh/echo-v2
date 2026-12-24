@@ -37,6 +37,10 @@ from echo_v2.services.waha_media import (
     WahaMediaDecryptError,
     WahaMediaUnavailableError,
 )
+from echo_v2.services.waha_stable_policy import (
+    WAHA_STABLE_FALLBACK_ELIGIBLE_CODES,
+    GuardDerivedTextPseudonymizationError,
+)
 
 _logger = logging.getLogger("echo_v2.services.media_enrichment")
 
@@ -50,13 +54,18 @@ class DerivedTextTransform(Protocol):
     Pseudonymizes one derived text (transcript/summary) before it is
     durably persisted; raises with a sanitized failure code on any
     non-ready outcome — the enrichment pipeline's retry/terminal
-    machinery drives bounded retries (never a raw-text fallback).
-    Implemented by
+    machinery drives bounded retries. After those retries exhaust with
+    a model-unusable code, the pipeline persists the derived text
+    through ``fallback_text`` (the deterministic-identifier-only value
+    — Phase 2E policy point 5; never a raw-text fallback for any other
+    failure class). Implemented by
     :class:`echo_v2.services.waha_stable_ingestion.DerivedTextPseudonymizer`
     (structural typing avoids a services→services import cycle).
     """
 
     async def __call__(self, message: Message, text: str) -> str: ...
+
+    def fallback_text(self, text: str) -> str: ...
 
 
 @dataclass(frozen=True)
@@ -409,6 +418,7 @@ class MediaEnrichmentService:
                 target.value,
             )
             kind, text, model = await self._produce(working, target)
+            derived_text_fallback = False
             _logger.info(
                 "media enrichment provider complete message_id=%s kind=%s model=%s output_chars=%d",
                 message.id,
@@ -422,14 +432,38 @@ class MediaEnrichmentService:
                 # Stable-mode privacy boundary: the derived text passes
                 # through the pseudonymization service before it is
                 # durably stored. A refusal raises (sanitized code only)
-                # and takes this pipeline's retry/terminal path — never
-                # a raw-text fallback.
-                text = await self._derived_text_transform(message, text)
-                _logger.info(
-                    "media enrichment derived text pseudonymized message_id=%s kind=%s",
-                    message.id,
-                    kind.value,
-                )
+                # and takes this pipeline's retry path. Phase 2E partial
+                # policy point 5: when the bounded attempts exhaust with
+                # a MODEL-UNUSABLE code, the derived text persists
+                # through the deterministic-identifier-only fallback
+                # (the same contract as ingestion — mandatory technical
+                # redaction, names verbatim) instead of being dropped;
+                # every other code (technical privacy, registry
+                # integrity, environment) stays fail-closed.
+                try:
+                    text = await self._derived_text_transform(message, text)
+                except GuardDerivedTextPseudonymizationError as exc:
+                    if (
+                        claimed.attempts < self._max_attempts
+                        or str(exc) not in WAHA_STABLE_FALLBACK_ELIGIBLE_CODES
+                    ):
+                        raise
+                    text = self._derived_text_transform.fallback_text(text)
+                    derived_text_fallback = True
+                    _logger.warning(
+                        "media enrichment derived-text fallback"
+                        " message_id=%s kind=%s code=%s",
+                        message.id,
+                        kind.value,
+                        str(exc),
+                    )
+                else:
+                    _logger.info(
+                        "media enrichment derived text pseudonymized"
+                        " message_id=%s kind=%s",
+                        message.id,
+                        kind.value,
+                    )
             completed = await self._enrichments.complete(
                 message_id=message.id,
                 enrichment_version=version,
@@ -470,7 +504,12 @@ class MediaEnrichmentService:
                     message_id=message.id,
                     attempt=claimed.attempts,
                     duration_ms=duration_ms,
-                    metadata={"kind": kind.value, "model": model, **link_meta},
+                    metadata={
+                        "kind": kind.value,
+                        "model": model,
+                        "derived_text_fallback": derived_text_fallback,
+                        **link_meta,
+                    },
                 )
             )
             return EnrichedMessage(message, result, text)

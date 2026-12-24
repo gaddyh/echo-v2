@@ -124,6 +124,10 @@ from echo_v2.services.waha_messages import (
     WahaEnvelopeFields,
     parse_envelope_fields,
 )
+from echo_v2.services.waha_stable_policy import (
+    WAHA_STABLE_FALLBACK_ELIGIBLE_CODES,
+    GuardDerivedTextPseudonymizationError,
+)
 
 __all__ = [
     "DEFAULT_WAHA_STABLE_BACKOFF_SECONDS",
@@ -157,24 +161,16 @@ DEFAULT_WAHA_STABLE_BACKOFF_SECONDS = 60
 DEFAULT_WAHA_STABLE_STALE_RETRIES = 3
 
 #: Model-unusable failure codes (Phase 2E partial-pseudonymization
-#: policy, point 5): after the bounded redelivery attempts exhaust, a
-#: message whose pseudonymization failed for one of these codes ingests
-#: through the deterministic-identifier-only FALLBACK — the technical
-#: identifiers stay mandatorily redacted, unresolved personal names
-#: stay verbatim, and no model output is persisted. Every other code
-#: (technical privacy, registry integrity, invalid envelopes) remains
-#: fail-closed.
-WAHA_STABLE_FALLBACK_ELIGIBLE_CODES = frozenset(
-    {
-        "provider_error",
-        "deadline_exceeded",
-        "model_mismatch",
-        "invalid_plan",
-        "Unknown mention message",
-        "Exact mention occurrence not found",
-        "Overlapping or duplicate mentions",
-    }
-)
+#: policy, point 5) — defined in the leaf module
+#: :mod:`echo_v2.services.waha_stable_policy` (shared with the
+#: media-enrichment pipeline) and re-exported here for API
+#: compatibility: after the bounded redelivery attempts exhaust, a
+#: message whose pseudonymization failed for one of these codes
+#: ingests through the deterministic-identifier-only FALLBACK — the
+#: technical identifiers stay mandatorily redacted, unresolved
+#: personal names stay verbatim, and no model output is persisted.
+#: Every other code (technical privacy, registry integrity, invalid
+#: envelopes) remains fail-closed.
 
 #: The sanitized-payload media type → GOWS message key (the parser's
 #: ``_MEDIA_KEYS`` inverse). Only these media fields survive into the
@@ -210,17 +206,6 @@ _PHONE_TOKEN = re.compile(r"\+?[0-9][0-9\s\-.()/]{6,}[0-9]")
 _MIN_REDACT_DIGITS = 9
 
 _SUPPRESS_EXCLUDED_CHAT = "excluded_chat"
-
-
-class GuardDerivedTextPseudonymizationError(RuntimeError):
-    """Media-derived text could not be pseudonymized.
-
-    Raised by :class:`DerivedTextPseudonymizer` so the enrichment
-    pipeline's existing retry/backoff machinery drives bounded retries;
-    after its attempt budget the enrichment turns terminal (the
-    derived text is never persisted raw). The message carries ONLY the
-    sanitized failure code — never derived-text content or names.
-    """
 
 
 @dataclass(frozen=True)
@@ -1539,3 +1524,14 @@ class DerivedTextPseudonymizer:
                 ) from None
             return result.messages[0].text
         raise GuardDerivedTextPseudonymizationError("registry_stale_exhausted")
+
+    def fallback_text(self, text: str) -> str:
+        """The deterministic-identifier-only fallback value (Phase 2E
+        partial-pseudonymization policy point 5, mirroring the
+        ingestion path): applied by the enrichment pipeline AFTER its
+        bounded retries exhaust with a model-unusable code. Mandatory
+        technical redaction (phone/JID/LID — the same transform the
+        model request already received), personal names verbatim, no
+        model call, no name keys staged.
+        """
+        return redact_text_identifiers(text or "", self._secret)
