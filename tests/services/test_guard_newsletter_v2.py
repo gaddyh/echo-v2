@@ -1275,9 +1275,7 @@ async def test_unavailable_url_only_post_is_not_a_negative_decision() -> None:
     )
     engine = FakeEngine(
         responses=[
-            _response(
-                [_result("M1", evidence_status="unavailable", missing=["M1:L1"])]
-            )
+            _response([_result("M1", evidence_status="unavailable", missing=["M1:L1"])])
         ]
     )
     prepared = await processor(
@@ -1350,8 +1348,10 @@ async def test_two_positive_posts_share_one_window_alert() -> None:
             _response(
                 [
                     _result(
-                        ref, parent_should_know=True,
-                        harm_categories=["scam"], severity="moderate",
+                        ref,
+                        parent_should_know=True,
+                        harm_categories=["scam"],
+                        severity="moderate",
                     )
                     for ref in ("M1", "M2")
                 ]

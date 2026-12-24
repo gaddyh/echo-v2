@@ -447,7 +447,7 @@ async def test_full_guard_lifespan_wires_stable_ingestion_and_newsletter_v2(
         "CHAT_ANALYSIS_ENABLED": "true",
         "DIGEST_ENABLED": "true",
         "GUARD_REPORTING_ENABLED": "true",
-        "ECHO_OWNER_PHONE": "972540000000",
+        "ECHO_OWNER_PHONE": "972549876543",
         "OPS_METRICS_ENABLED": "true",
     }.items():
         monkeypatch.setenv(key, value)
@@ -552,9 +552,14 @@ async def test_full_guard_lifespan_wires_stable_ingestion_and_newsletter_v2(
         assert worker._security_judge is not None
         assert worker._exposure_judge is not None
         assert ("waha.inbox.pending", 2, {"provider": "waha"}) in gauge_samples
-        assert ("waha.inbox.oldest_age_seconds", 15.0, {"provider": "waha"}) in gauge_samples
         assert (
-            "waha.worker.active_sessions", 1,
+            "waha.inbox.oldest_age_seconds",
+            15.0,
+            {"provider": "waha"},
+        ) in gauge_samples
+        assert (
+            "waha.worker.active_sessions",
+            1,
             {"provider": "waha", "worker_id": "fixture"},
         ) in gauge_samples
     assert stopped == expected
@@ -615,7 +620,9 @@ async def test_newsletter_lifespan_legacy_and_master_flag(
                     worker._universal_processor._analyzer, ShadowCognitiveAnalyzer
                 )
             if master == "true":
-                assert isinstance(worker._newsletter_processor, GuardNewsletterProcessor)
+                assert isinstance(
+                    worker._newsletter_processor, GuardNewsletterProcessor
+                )
             else:
                 assert worker._newsletter_processor is None
     assert len(workers) == 2
