@@ -1156,7 +1156,7 @@ async def test_processor_media_only_post_with_caption() -> None:
     )
     engine = FakeEngine(responses=[_response([_result("M1")])])
     proc = processor(messages, engine, enrichment=enrichment)
-    prepared = await proc.process_with_context(
+    await proc.process_with_context(
         child_user_id="child",
         connection_id="connection",
         chat_id=CHANNEL,
@@ -1188,7 +1188,7 @@ async def test_processor_audio_post_transcription() -> None:
     )
     engine = FakeEngine(responses=[_response([_result("M1")])])
     proc = processor(messages, engine, enrichment=enrichment)
-    prepared = await proc.process_with_context(
+    await proc.process_with_context(
         child_user_id="child",
         connection_id="connection",
         chat_id=CHANNEL,
@@ -1221,7 +1221,7 @@ async def test_processor_terminal_media_enrichment() -> None:
     )
     engine = FakeEngine(responses=[_response([_result("M1")])])
     proc = processor(messages, engine, enrichment=enrichment)
-    prepared = await proc.process_with_context(
+    await proc.process_with_context(
         child_user_id="child",
         connection_id="connection",
         chat_id=CHANNEL,
