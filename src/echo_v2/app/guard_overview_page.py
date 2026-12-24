@@ -109,6 +109,11 @@ tr.clickable:hover td{background:#f3f8ff}
 .metric.good strong{color:#176b43}.metric.warn strong{color:#b45b00}.metric.bad strong{color:#c23b3b}
 .detail{margin-top:12px;border-top:1px solid #eef1f4;padding-top:8px}
 .detail summary{cursor:pointer;font-size:.8rem;color:#5d6b76;list-style:revert}
+.metric-note{margin:5px 0 9px}
+.metric-note>summary{cursor:pointer;font-size:.74rem;color:#6d7b86;width:fit-content;list-style:revert}
+.metric-note>summary:focus-visible{outline:2px solid #2a78d0;outline-offset:3px;border-radius:2px}
+.metric-note[open]>summary{margin-bottom:5px}
+.metric-note>p+p{margin-top:5px}
 .toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
 .toolbar select{border:1px solid #cbd5dc;border-radius:8px;background:#fff;padding:6px 10px;font:inherit;font-size:.8rem}
 .toolbar label{font-size:.74rem;color:#8b98a3}
@@ -163,7 +168,7 @@ tr.clickable:hover td{background:#f3f8ff}
 <section class="panel" id="discovery">
 <div class="section-head"><h2>What have we discovered?</h2><span class="tiny" id="discovery-period"></span></div>
 <div id="category-table"></div>
-<p class="tiny">Unique incident records grouped by analyzer and the harm category recorded when each incident was created. Related categories share a presentation row; drill-downs preserve the original analyzer category. — marks categories an analyzer's contract does not define. Analyzer-detected records, not human-confirmed events.</p>
+<details class="metric-note"><summary>About incident counts</summary><p class="tiny">Unique incident records grouped by analyzer and the harm category recorded when each incident was created. Related categories share a presentation row; drill-downs preserve the original analyzer category. — marks categories an analyzer's contract does not define. Analyzer-detected records, not human-confirmed events.</p></details>
 <details class="detail" id="discovery-detail"><summary>Incident lifecycle detail</summary><div id="discovery-context"></div></details>
 </section>
 <section class="panel" id="incident-browser" hidden><div class="section-head"><h3 id="incident-title">Incidents</h3><div style="display:flex;gap:8px"><button type="button" class="btn" id="incident-more" hidden>Load more</button><button type="button" class="btn" id="incident-close">Close</button></div></div><div id="incident-list"></div><p class="tiny" id="incident-meta"></p></section>
@@ -174,7 +179,7 @@ tr.clickable:hover td{background:#f3f8ff}
 
 <section class="panel" id="uncertainty">
 <div class="section-head"><h2>Where might we be wrong?</h2><span class="tiny" id="uncertainty-period"></span></div>
-<p class="caption">Analyzer–judge agreement, not human ground-truth accuracy.</p>
+<details class="metric-note"><summary>About agreement</summary><p class="caption">Analyzer–judge agreement, not human ground-truth accuracy.</p></details>
 <div class="toolbar" id="judge-binary-toolbar"><label for="judge-guard-filter">Guard</label><select id="judge-guard-filter"><option value="">All guards</option><option value="security">Security</option><option value="exposure">Exposure</option><option value="newsletter">Newsletter</option></select>
 <label for="judge-verdict-filter">Verdict</label><select id="judge-verdict-filter"><option value="">Incorrect and uncertain</option><option value="incorrect">Incorrect</option><option value="uncertain">Uncertain</option></select>
 <label for="judge-category-filter">Failure category</label><select id="judge-category-filter"><option value="">All categories</option></select></div>
@@ -187,7 +192,7 @@ tr.clickable:hover td{background:#f3f8ff}
 <section class="panel" id="candidates">
 <div class="section-head"><h2>What did we learn from feedback?</h2><span class="tiny" id="candidates-meta"></span></div>
 <div id="learning-body"></div>
-<p class="caption" id="candidates-caption">Human validations from BOTH feedback sources — investigation panels and blind representative reviews — become canonical-Gold regression candidates immediately and synchronously. Approval records the decision only — Gold incorporation stays the manual export → PR merge → <code>sync_guard_datasets.py</code> workflow. Approving or rejecting a candidate never affects the quality estimates above the estimator.</p>
+<details class="metric-note" id="candidates-caption"><summary>About Gold candidates</summary><p class="caption">Human validations from BOTH feedback sources — investigation panels and blind representative reviews — become canonical-Gold regression candidates immediately and synchronously. Approval records the decision only — Gold incorporation stays the manual export → PR merge → <code>sync_guard_datasets.py</code> workflow. Approving or rejecting a candidate never affects the quality estimates above the estimator.</p></details>
 <div id="candidate-summary"></div>
 <div class="toolbar"><label for="candidate-guard-filter">Guard</label><select id="candidate-guard-filter"><option value="">All guards</option><option value="cognitive">Cognitive</option><option value="security">Security</option><option value="exposure">Exposure</option><option value="newsletter">Newsletter</option></select>
 <label for="candidate-population-filter">Population</label><select id="candidate-population-filter"><option value="">All populations</option><option value="current">Current analyzers (Cognitive + Newsletter)</option><option value="legacy">Legacy (Security / Exposure)</option></select>
@@ -204,7 +209,7 @@ tr.clickable:hover td{background:#f3f8ff}
 
 <section class="panel" id="quality">
 <div class="section-head"><h2>How accurate are we?</h2><span class="tiny" id="quality-period"></span></div>
-<p class="caption">Statistically corrected quality against human ground truth, estimated from the stratified representative review sample (blind labels only). Analyzer–judge agreement in “Where might we be wrong?” is never reported as accuracy.</p>
+<details class="metric-note"><summary>About accuracy estimates</summary><p class="caption">Statistically corrected quality against human ground truth, estimated from the stratified representative review sample (blind labels only). Analyzer–judge agreement in “Where might we be wrong?” is never reported as accuracy.</p></details>
 <div class="toolbar">
 <label for="quality-period-select" title="Independent of the dashboard period — the estimation population always starts at the 50-message architecture cutover">Estimation period</label>
 <select id="quality-period-select" title="Reporting period for these estimates only — the estimation population always starts at the 50-message bounded-window architecture cutover (2026-12-12)"><option value="all" selected>Since 50-message architecture cutover</option><option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option></select>
@@ -225,7 +230,7 @@ tr.clickable:hover td{background:#f3f8ff}
 <div id="economics-body"></div>
 </section>
 
-<p class="tiny">UTC internally; times shown in your local timezone. All-time counts cover retained data only. Costs are list-price estimates from the AI usage ledger, not provider invoices.</p>
+<details class="metric-note"><summary>About reporting periods</summary><p class="tiny">UTC internally; times shown in your local timezone. All-time counts cover retained data only. Costs are list-price estimates from the AI usage ledger, not provider invoices.</p></details>
 </main><script>
 """
     + GUARD_AGREEMENT_JS
@@ -247,6 +252,15 @@ function table(headers,rows,opts){const th=opts?.headerHtml||(h=>`<th scope="col
 function unavailable(name){return `<p class="empty">${esc(name)} is currently unavailable.</p>`}
 const $=id=>document.getElementById(id);
 let state={paused:false,overviewSnapshot:null,opsSnapshot:null};
+// Preserve expanded explanations when the dashboard refreshes its data.
+const openMetricNotes=new Set();
+const metricNoteOpen=key=>openMetricNotes.has(key)?' open':'';
+document.addEventListener('toggle',e=>{
+  const note=e.target;
+  if(!note.matches?.('details.metric-note[data-note-key]'))return;
+  if(note.open)openMetricNotes.add(note.dataset.noteKey);
+  else openMetricNotes.delete(note.dataset.noteKey);
+},true);
 const ANALYZERS=[['security','Security'],['exposure','Exposure'],['newsletter','Newsletter']];
 const CATEGORY_SORT_ORDER=['security','exposure','newsletter','total'];
 const CATEGORY_SORTABLE={Security:'security',Exposure:'exposure',Newsletter:'newsletter',Total:'total'};
@@ -399,11 +413,11 @@ function renderCognitiveTaxonomy(section,cognitiveMode){
   const reviewCount=outcomeSum(outcomes.filter(x=>readyLike(x)&&(x.policy_decision==='review'||x.status==='requires_review')));
   const policyTotal=alertCount+noAlertCount+reviewCount;
   const width=v=>policyTotal?Math.max(0,v/policyTotal*100):0;
-  const levelChips=(title,unit,chips,note)=>`<div class="cog-level"><h4>${esc(title)} <span class="tiny" style="font-weight:400">· ${esc(unit)}</span></h4><div class="cognitive-outcomes">${chips.map(([label,value,cls])=>`<div class="ochip ${cls||'oc-tech'}"><b>${value==null?'<span class="na">N/A</span>':(typeof value==='string'&&value.includes('<')?value:num(value))}</b><span>${esc(label)}</span></div>`).join('')}</div>${note?`<p class="tiny">${esc(note)}</p>`:''}</div>`;
+  const levelChips=(title,unit,chips,note)=>`<div class="cog-level"><h4>${esc(title)} <span class="tiny" style="font-weight:400">· ${esc(unit)}</span></h4><div class="cognitive-outcomes">${chips.map(([label,value,cls])=>`<div class="ochip ${cls||'oc-tech'}"><b>${value==null?'<span class="na">N/A</span>':(typeof value==='string'&&value.includes('<')?value:num(value))}</b><span>${esc(label)}</span></div>`).join('')}</div>${note?`<details class="metric-note" data-note-key="level-${esc(title)}"${metricNoteOpen(`level-${title}`)}><summary>About ${esc(title.toLowerCase())}</summary><p class="tiny">${esc(note)}</p></details>`:''}</div>`;
   const sf=section.summary?(section.summary.failures||null):null;
   const summaryBlock=section.summary?`
 <h3 style="margin:14px 0 6px">Cognitive Analysis Summary</h3>
-<p class="tiny">Analysis batches, situations and harms are distinct counting units: each batch analyzes a message window, extracts situations, and assessed harms carry one severity and one likelihood. All metrics share the selected time range. Technical failures and pending retries count unresolved logical operations (child + chat batches) — never attempts: a failure is resolved only when every message ingested before it was covered by committed analyses (a later successful run alone proves nothing — its result must have committed), and attempt-level history stays in the <a href="/debug/guard/admin">Operations Center</a>.</p>
+<details class="metric-note" data-note-key="analysis-summary"${metricNoteOpen('analysis-summary')}><summary>About analysis counts</summary><p class="tiny">Analysis batches, situations and harms are distinct counting units: each batch analyzes a message window, extracts situations, and assessed harms carry one severity and one likelihood. All metrics share the selected time range. Technical failures and pending retries count unresolved logical operations (child + chat batches) — never attempts: a failure is resolved only when every message ingested before it was covered by committed analyses (a later successful run alone proves nothing — its result must have committed), and attempt-level history stays in the <a href="/debug/guard/admin">Operations Center</a>.</p></details>
 ${levelChips('Analysis level','one per analyzed window',[
   ['Total analysis batches',sb.total,'oc-tech'],
   ['Successful analyses',sb.successful,'oc-noalert'],
@@ -422,7 +436,7 @@ ${levelChips('Harm level','one per assessed harm',[
   ['Incomplete assessments',sh.incomplete,'oc-review'],
 ],sh.incomplete!=null&&sh.incomplete?`${num(sh.missing_severity)} missing severity · ${num(sh.missing_likelihood)} missing likelihood — a side never observed is missing data (unknown), distinct from the analyzer's explicit 'uncertain' label. A split severity-only/likelihood-only pair is correlated into one harm only when its batch analyzed a single situation; otherwise one-sided records stay separate incomplete harms.`:'')}`:'';
   target.innerHTML=`<h3 style="margin:0 0 6px">Cognitive Analyzer harm taxonomy</h3>
-<p class="tiny">The active analyzer's actual category breakdown — per-harm severity and likelihood (correlated by harm identifier within each batch), per-situation identity, reality and communication-mode labels. Counts are deduplicated across the two mapped assessment rows per batch. The frozen deterministic policy combines severity and likelihood into the policy outcomes below; technical failures are reported separately from policy outcomes. ${esc(section.notes||'')}</p>
+<details class="metric-note" data-note-key="harm-taxonomy"${metricNoteOpen('harm-taxonomy')}><summary>About the harm taxonomy</summary><p class="tiny">The active analyzer's actual category breakdown — per-harm severity and likelihood (correlated by harm identifier within each batch), per-situation identity, reality and communication-mode labels. Counts are deduplicated across the two mapped assessment rows per batch. The frozen deterministic policy combines severity and likelihood into the policy outcomes below; technical failures are reported separately from policy outcomes. ${esc(section.notes||'')}</p></details>
 ${summaryBlock}
 <h3 style="margin:14px 0 6px">Policy outcomes <span class="muted" style="font-weight:400">· frozen deterministic policy</span></h3>
 <div class="stackbar">${policyTotal?`<span style="width:${width(alertCount)}%;background:#c23b3b" title="Alert ${num(alertCount)}"></span><span style="width:${width(noAlertCount)}%;background:#3aa56d" title="No alert ${num(noAlertCount)}"></span><span style="width:${width(reviewCount)}%;background:#e0a13c" title="Requires review ${num(reviewCount)}"></span>`:''}</div>
@@ -431,12 +445,35 @@ ${summaryBlock}
 <div class="ochip oc-noalert"><b>${num(noAlertCount)}</b><span>No alert</span></div>
 <div class="ochip oc-review"><b>${num(reviewCount)}</b><span>Requires review · semantic uncertainty</span></div>
 </div>
-<p class="tiny">Policy outcomes (alert / no alert / requires review) are the frozen deterministic policy's decisions per batch; requires review is semantic uncertainty, never a negative and never a technical failure. Policy outcomes cover the Cognitive Analyzer's private/group conversation batches only — "Incident records detected" above counts every alert stream (security, exposure, newsletter), so the two need not match (newsletter channel incidents, for example, have no cognitive policy batch). Technical failures (unresolved operations) and their attempt-level history are reported separately — attempts stay in the <a href="/debug/guard/admin">Operations Center</a>. Batches: ${num((cb.batches||{}).batches)} · requires review: ${num((cb.batches||{}).requires_review_batches)}.</p>
+<details class="metric-note" data-note-key="policy-outcomes"${metricNoteOpen('policy-outcomes')}><summary>About policy outcomes</summary><p class="tiny">Policy outcomes (alert / no alert / requires review) are the frozen deterministic policy's decisions per batch; requires review is semantic uncertainty, never a negative and never a technical failure. Policy outcomes cover the Cognitive Analyzer's private/group conversation batches only — "Incident records detected" above counts every alert stream (security, exposure, newsletter), so the two need not match (newsletter channel incidents, for example, have no cognitive policy batch). Technical failures (unresolved operations) and their attempt-level history are reported separately — attempts stay in the <a href="/debug/guard/admin">Operations Center</a>. Batches: ${num((cb.batches||{}).batches)} · requires review: ${num((cb.batches||{}).requires_review_batches)}.</p></details>
 <h3 style="margin:14px 0 6px">Severity × likelihood <span class="muted" style="font-weight:400">· per harm, correlated by harm identifier · ${num(totalHarms)} harms</span></h3>
 <div class="heat"><div class="hl"></div>${likLabels.map(l=>`<div class="hl">${l===null?'unknown':esc(l)}</div>`).join('')}${heatRows}</div>
 <h3 style="margin:14px 0 6px">Situation understanding</h3>
 <div class="dists">${distChart('Harm severity',severity,'per harm',harmUnknown('severity'))}${distChart('Harm likelihood',likelihood,'per harm',harmUnknown('likelihood'))}${distChart('Identity — event role',eventRole,'per situation')}${distChart('Identity — conversation role',conversationRole,'per situation')}${distChart('Reality',reality,'per situation')}${distChart('Communication mode',mode,'per situation')}</div>
-<p class="tiny" style="margin-top:8px">Harm-level charts count one bar per assessed harm; 'unknown' is a missing assessment side, never the analyzer's 'uncertain' label, and a split severity/likelihood pair is correlated into one harm only when its batch analyzed a single situation. Situation-level charts count label occurrences — a situation may carry several labels on one axis.</p>`;
+<details class="metric-note" data-note-key="harm-charts"${metricNoteOpen('harm-charts')}><summary>About these charts</summary><p class="tiny" style="margin-top:8px">Harm-level charts count one bar per assessed harm; 'unknown' is a missing assessment side, never the analyzer's 'uncertain' label, and a split severity/likelihood pair is correlated into one harm only when its batch analyzed a single situation. Situation-level charts count label occurrences — a situation may carry several labels on one axis.</p></details>`;
+}
+// Newsletter V2 assesses individual posts, not cognitive situations or harms.
+// Its current post states are all-time; window events follow the selected
+// Ops Center period. Never infer a negative decision from a missing state.
+function renderNewsletterSummary(section,matchingPeriod){
+  const target=$('category-table');
+  const title='<h3 style="margin:18px 0 6px">Newsletter Analysis Summary</h3>';
+  if(!section?.available||!matchingPeriod){
+    target.innerHTML+=title+unavailable('Newsletter V2 summary');
+    return;
+  }
+  const states=Array.isArray(section.post_states)?section.post_states:null;
+  const events=Array.isArray(section.window_stats)?section.window_stats:null;
+  const chips=(items)=>`<div class="cognitive-outcomes">${items.map(([label,value,cls])=>`<div class="ochip ${cls}"><b>${num(value)}</b><span>${esc(label)}</span></div>`).join('')}</div>`;
+  const sum=(rows,field)=>rows===null||rows.some(r=>typeof r[field]!=='number')?null:rows.reduce((n,r)=>n+r[field],0);
+  const countState=key=>sum(states===null?null:states.filter(r=>r.post_state===key),'count');
+  const committed=events===null?null:events.filter(r=>r.status==='committed');
+  target.innerHTML+=`${title}
+<details class="metric-note" data-note-key="newsletter-summary"${metricNoteOpen('newsletter-summary')}><summary>About newsletter metrics</summary><p class="tiny">Newsletter V2 analyzes individual posts. Post states below are current persisted states across all retained posts, not the selected period. Window events use the selected period and count committed analysis windows, not unique posts or incidents. A positive window is an analyzer decision, not a new incident. Missing evidence and semantic uncertainty are never negative decisions. ${esc(section.notes||'')}</p></details>
+<div class="cog-level"><h4>Post states <span class="tiny" style="font-weight:400">· all retained posts</span></h4>
+${chips([['Total tracked posts',sum(states,'count'),'oc-tech'],['Fully assessed',countState('fully_assessed'),'oc-noalert'],['Partially assessed',countState('partially_assessed'),'oc-review'],['Awaiting evidence',countState('awaiting_evidence'),'oc-review'],['Semantically unresolved',countState('semantically_unresolved'),'oc-review'],['Terminally unavailable',countState('terminally_unavailable'),'oc-alert']])}</div>
+<div class="cog-level"><h4>Analysis windows <span class="tiny" style="font-weight:400">· ${esc(periodLabel())}</span></h4>
+${chips([['Committed windows',sum(committed,'count'),'oc-tech'],['Positive windows',sum(committed,'positive_windows'),'oc-alert']])}</div>`;
 }
 function renderDetail(overview){
   const incidents=overview.sections?.incidents||{},assessments=overview.sections?.assessments||{};
@@ -511,9 +548,9 @@ function renderQuality(data){
     <div class="chip">Post-reveal corrections (estimator keeps the blind label)<b>${num(cov.corrected_labels)}</b></div>
     <div class="chip">Excluded for prior exposure (non-response)<b>${num(cov.prior_exposure_excluded)}</b></div>
     </div>
-    <p class="tiny">Population: eligible binary analyzer–judge pairs (latest judgment per assessment) created since ${esc(new Date(data?.population_since||data?.since).toLocaleString())} — the bounded conversation-window architecture era (≤50-message day-scoped windows, deployed 2026-12-12). The review queue, coverage and estimator share this population. Pre-cutover selections stay in the frame for audit; superseded evaluations never enter the queue. Operational exclusions (never counted as errors): ${exclusions}.</p>
+    <details class="metric-note" data-note-key="quality-${esc(g.guard_type)}"${metricNoteOpen(`quality-${g.guard_type}`)}><summary>About the sampling population</summary><p class="tiny">Population: eligible binary analyzer–judge pairs (latest judgment per assessment) created since ${esc(new Date(data?.population_since||data?.since).toLocaleString())} — the bounded conversation-window architecture era (≤50-message day-scoped windows, deployed 2026-12-12). The review queue, coverage and estimator share this population. Pre-cutover selections stay in the frame for audit; superseded evaluations never enter the queue. Operational exclusions (never counted as errors): ${exclusions}.</p>
     <p class="tiny">Strata (analyzer/judge, census — reviewed): ${strata}. Version mix: ${versions}. Sampling policies: ${(cov.sampling_policy_versions||[]).map(esc).join(', ')||'—'}.</p>
-    ${est.assumption?`<p class="caption">${esc(est.assumption)}</p>`:''}
+    ${est.assumption?`<p class="caption">${esc(est.assumption)}</p>`:''}</details>
     ${componentBlock('Analyzer',est.analyzer||{})}
     ${componentBlock('Judge',est.judge||{})}
     </div>`
@@ -562,7 +599,7 @@ function renderValue(overview,ops){
     {label:'Median incident → first notification',value:latency.available?dur(latency.p50_s):null,sub:latency.available?`${num(latency.notified_incidents)} notified incidents`:'unavailable'},
   ];
   $('value-body').innerHTML=`<div class="metrics">${cards.map(c=>`<div class="metric"><span class="klabel">${esc(c.label)}</span><strong>${metricValue(c.value)}</strong><span class="ksub">${c.sub&&String(c.sub).includes('<')?c.sub:esc(c.sub)}</span></div>`).join('')}</div>
-<p class="tiny">Parent helpfulness feedback moved to “What did we learn from feedback?” (the centralized learning and feedback section). Sent = WhatsApp provider acceptance; no device-delivery or read receipts exist. Latency = incident creation → first provider-accepted send.</p>`;
+<details class="metric-note" data-note-key="parent-value"${metricNoteOpen('parent-value')}><summary>About parent notification metrics</summary><p class="tiny">Parent helpfulness feedback moved to “What did we learn from feedback?” (the centralized learning and feedback section). Sent = WhatsApp provider acceptance; no device-delivery or read receipts exist. Latency = incident creation → first provider-accepted send.</p></details>`;
 }
 // The centralized learning and feedback section (cognitive modes): three
 // clearly-separated quality signals — human-confirmed analyzer
@@ -598,7 +635,7 @@ function renderLearning(overview,ops){
   const goldChip=(count,status)=>count===null||count===undefined?'<b>—</b>':`<b><button type="button" class="count-link" data-gold-candidate-drill data-status="${esc(status)}" data-population="current" title="Open these candidates in the regression-candidate table (current analyzer population)">${count.toLocaleString()}</button></b>`;
   body.innerHTML=`
 <h3>Human Reviews</h3>
-<p class="tiny">Human-confirmed analyzer correctness — never judge opinions, never parent usefulness, never a representative sample (nothing here enters the accuracy estimates). Situation-level reviews (Cognitive Judge panels) and batch-level incident reviews are counted and presented SEPARATELY: an incident review confirms the incident's alert for the batch and never invents situation-level ground truth.</p>
+<details class="metric-note" data-note-key="human-reviews"${metricNoteOpen('human-reviews')}><summary>About human reviews</summary><p class="tiny">Human-confirmed analyzer correctness — never judge opinions, never parent usefulness, never a representative sample (nothing here enters the accuracy estimates). Situation-level reviews (Cognitive Judge panels) and batch-level incident reviews are counted and presented SEPARATELY: an incident review confirms the incident's alert for the batch and never invents situation-level ground truth.</p></details>
 <div class="counters">
 <div class="chip">Reviewed situations<b>${learningLink(s.reviewed_situations,{level:'situation'})}</b></div>
 <div class="chip">Confirmed correct decisions<b>${learningLink(s.confirmed_correct,{classification:'confirmed_correct'})}</b></div>
@@ -616,10 +653,10 @@ function renderLearning(overview,ops){
 <div class="chip">Incident false positives<b>${learningLink(s.incident_false_positives,{classification:'incident_false_positive'})}</b></div>
 </div>
 <h3>Learning by cognitive stage</h3>
-<p class="tiny">Human-confirmed corrections per stage — judge-suggested corrections are shown separately inside each investigation panel and never counted here. Click a stage to open the situations with the original analyzer decision, the judge opinion when available, and the human-approved correction.</p>
+<details class="metric-note" data-note-key="stage-learning"${metricNoteOpen('stage-learning')}><summary>About stage corrections</summary><p class="tiny">Human-confirmed corrections per stage — judge-suggested corrections are shown separately inside each investigation panel and never counted here. Click a stage to open the situations with the original analyzer decision, the judge opinion when available, and the human-approved correction.</p></details>
 <div class="counters">${stageHtml||'<p class="empty">No stage corrections recorded in this period.</p>'}</div>
 <h3>Parent Feedback</h3>
-<p class="tiny">Parent-perceived notification usefulness — never an analyzer-correctness label and never ground truth; a negative rating does not become a false positive. Click a count to investigate the underlying incidents (conversation, analyzer outputs, the actual notification, the Cognitive Judge evaluation and the operator review form).</p>
+<details class="metric-note" data-note-key="parent-feedback"${metricNoteOpen('parent-feedback')}><summary>About parent feedback</summary><p class="tiny">Parent-perceived notification usefulness — never an analyzer-correctness label and never ground truth; a negative rating does not become a false positive. Click a count to investigate the underlying incidents (conversation, analyzer outputs, the actual notification, the Cognitive Judge evaluation and the operator review form).</p></details>
 <div class="counters">
 <div class="chip">Helpful feedback${parentFeedbackChip(helpful,'helpful')}</div>
 <div class="chip">Not-helpful feedback${parentFeedbackChip(notHelpful,'not_helpful')}</div>
@@ -716,7 +753,7 @@ function renderEconomics(overview,ops){
     {label:'Current monitoring health',value:monitoring,sub:monitoring!=null?'connected Guard-enrolled children · current':'monitoring status unavailable'},
   ];
   $('economics-body').innerHTML=`<div class="metrics">${cards.map(c=>`<div class="metric${c.cls?' '+c.cls:''}"><span class="klabel">${esc(c.label)}</span><strong>${metricValue(c.value)}</strong><span class="ksub">${c.sub&&String(c.sub).includes('<')?c.sub:esc(c.sub)}</span></div>`).join('')}</div>
-<p class="tiny">Costs are list-price estimates from the AI usage ledger, not provider invoices or extrapolated run rates. Calendar windows are UTC (today = UTC calendar day; month to date = UTC month start). Guard AI cost covers the Guard pipeline operations (analyzers, cognitive stages, incident matcher, judges, WFM) — media enrichment excluded. Per-active-teen denominator: distinct monitored children with attributed Guard AI usage in the month; per-batch averages divide the Guard pipeline cost by cognitive batch markers. Detailed diagnostics stay in the <a href="/debug/guard/admin">Operations Center</a>.</p>`;
+<details class="metric-note" data-note-key="economics"${metricNoteOpen('economics')}><summary>About these costs</summary><p class="tiny">Costs are list-price estimates from the AI usage ledger, not provider invoices or extrapolated run rates. Calendar windows are UTC (today = UTC calendar day; month to date = UTC month start). Guard AI cost covers the Guard pipeline operations (analyzers, cognitive stages, incident matcher, judges, WFM) — media enrichment excluded. Per-active-teen denominator: distinct monitored children with attributed Guard AI usage in the month; per-batch averages divide the Guard pipeline cost by cognitive batch markers. Detailed diagnostics stay in the <a href="/debug/guard/admin">Operations Center</a>.</p></details>`;
 }
 // Stale-response guards: every loader captures the sequence of the load that
 // started it and discards its render when a newer period/filter/drill-down
@@ -782,12 +819,16 @@ function renderOverviewDiscovery(d){
   $('learning-body').hidden=!cognitiveMode;
   $('candidates-caption').hidden=cognitiveMode;
   renderCognitiveTaxonomy(cognitiveMode?(d.sections?.cognitive||{available:false}):{available:false},cognitiveMode);
+  if(cognitiveMode){
+    const ops=state.opsSnapshot;
+    renderNewsletterSummary(ops?.sections?.newsletter_v2,ops?.period===$('judge-period').value);
+  }
   renderCategories(d.sections?.categories||{available:false},cognitiveMode);
 }
 function labelForPeriod(p){return PERIOD_LABELS[p]||p}
 async function loadOpsSnapshot(seq){
   const r=await fetch('/api/debug/guard/admin?period='+$('judge-period').value);
-  if(!r.ok){if(seq!==overviewSeq)return;renderValue(state.overviewSnapshot||{sections:{}},{sections:{}});renderEconomics(state.overviewSnapshot||{sections:{}},{sections:{}});renderHero(state.overviewSnapshot||{sections:{}},{sections:{}});return}
+  if(!r.ok){if(seq!==overviewSeq)return;state.opsSnapshot=null;if(state.overviewSnapshot)renderOverviewDiscovery(state.overviewSnapshot);renderValue(state.overviewSnapshot||{sections:{}},{sections:{}});renderEconomics(state.overviewSnapshot||{sections:{}},{sections:{}});renderHero(state.overviewSnapshot||{sections:{}},{sections:{}});return}
   const d=await r.json();
   if(seq!==overviewSeq)return;
   state.opsSnapshot=d;
