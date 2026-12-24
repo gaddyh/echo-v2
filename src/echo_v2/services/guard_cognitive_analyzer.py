@@ -152,8 +152,20 @@ _logger = logging.getLogger("echo_v2.services.guard_cognitive_analyzer")
 #: (89e8a67) with the owner's Newsletter V2 integration line
 #: (integration/echo-newsletter-v2-partial-pin): one runtime pin for
 #: both workstreams. Prompts are unchanged; the legacy identity prompt
-#: stays byte-identical.
-COGNITIVE_PACKAGE_REVISION = "f81f94bc5f076b9cff771b4a4c8608851f9cbdf3"
+#: stays byte-identical. d386fa7 merges 0d345fa (immutable-context
+#: anchors: previous messages are read-only for plan mentions — a
+#: mention anchored to an immutable context message is refused locally
+#: under the partial policy instead of holding the whole batch).
+#: Prompts are unchanged; the legacy identity prompt stays
+#: byte-identical. Cost note: the live production-shape WAHA replay
+#: rose from 38 to 51 model calls (the fix repairs context-anchored
+#: mentions with up to 2 bounded calls per affected conversation where
+#: the pinned runtime held batches entirely) — the ~2000-call live
+#: paired-cognitive comparison was not re-run (validated
+#: deterministically; inputs frozen, v2 stage and cognitive policy
+#: untouched), so production cost/quality impact is confirmed by
+#: post-deploy monitoring, not by declaration.
+COGNITIVE_PACKAGE_REVISION = "d386fa74585064b5a1b565c3a14166c27e5954e8"
 
 #: The Echo adapter version — bumped when the adapter mapping changes.
 COGNITIVE_GUARD_ANALYZER_VERSION = "2026-12-21.1"

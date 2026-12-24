@@ -101,10 +101,14 @@ _logger = logging.getLogger("echo_v2.services.guard_newsletter_v2")
 #: The pinned ``guardmyteen_ai`` dependency revision (pyproject.toml
 #: direct reference) that carries the finalized Newsletter V2 v0.3.1
 #: runtime merged with the identity-pseudonymization line and the
-#: partial-pseudonymization policy. Asserted against pyproject.toml in
-#: tests so the recorded revision can never drift from the installed
-#: pin.
-NEWSLETTER_V2_PACKAGE_REVISION = "f81f94bc5f076b9cff771b4a4c8608851f9cbdf3"
+#: partial-pseudonymization policy. d386fa7 merges the
+#: immutable-context-anchor fix (0d345fa — previous messages are
+#: read-only for plan mentions; identity-plan mentions anchored to
+#: immutable context messages are refused locally instead of holding
+#: the batch; Newsletter V2 modules unchanged). Asserted against
+#: pyproject.toml in tests so the recorded revision can never drift
+#: from the installed pin.
+NEWSLETTER_V2_PACKAGE_REVISION = "d386fa74585064b5a1b565c3a14166c27e5954e8"
 
 #: The Echo adapter version — bumped when the adapter mapping changes.
 NEWSLETTER_V2_ANALYZER_VERSION = "2026-12-24.1"

@@ -996,9 +996,12 @@ The revised identity-pseudonymization failure policy (the Phase 2E
 preconditions report's Section 5): **uncertainty about personal names
 must not block child safety monitoring** — partial pseudonymization is
 preferred over withholding an entire message or conversation from
-analysis. GuardMyTeen runtime `f81f94b` (the merged integration pin:
+analysis. GuardMyTeen runtime `d386fa7` (the merged integration pin:
 the partial-policy line `a36d577` + the deadline-semantics fix
-`89e8a67` + the owner's Newsletter V2 integration line).
+`89e8a67` + the owner's Newsletter V2 integration line + the
+immutable-context-anchor fix `0d345fa` — previous messages are
+read-only for plan mentions; a plan mention anchored to an immutable
+context message is refused locally, never held and never relocated).
 
 - **Personal names are best-effort**: per-mention name-class
   validation failures (child-name/alias protection, participant-link
