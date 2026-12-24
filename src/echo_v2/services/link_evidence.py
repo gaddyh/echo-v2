@@ -666,16 +666,16 @@ class LinkEvidenceProducer:
                 code = _error_code(exc)
                 if code in _TERMINAL_ERROR_CODES:
                     record.update({"status": "inaccessible", "error_code": code})
-                    if eligible:
-                        await self._cache.put(
-                            NewsletterSharedLinkRecord(
-                                url_fingerprint=fingerprint,
-                                inspection_version=self._version,
-                                success=False,
-                                error_code=code,
-                                fetched_at=now,
-                            )
-                        )
+                    await self._safe_cache_put(
+                        original_url=url,
+                        record=NewsletterSharedLinkRecord(
+                            url_fingerprint=fingerprint,
+                            inspection_version=self._version,
+                            success=False,
+                            error_code=code,
+                            fetched_at=now,
+                        ),
+                    )
                     _logger.warning(
                         "link evidence terminal host=%s code=%s",
                         urlparse(url).hostname,
@@ -708,34 +708,60 @@ class LinkEvidenceProducer:
             # record — never a completed inspection — and surface the
             # gap (budget deferral or retryable failure) so only the
             # missing work is retried later.
-            if eligible and self._cache_eligible(outcome["resolved_url"]):
-                await self._cache.put(
-                    self._shared_record(fingerprint, record, complete=False, now=now)
-                )
+            await self._safe_cache_put(
+                original_url=url,
+                record=self._shared_record(
+                    fingerprint, record, complete=False, now=now
+                ),
+            )
             if outcome.get("deferred"):
                 record.update({"status": "deferred_budget", "deferred": True})
             else:
                 record.update({"status": "awaiting_retry", "retryable": True})
             await self._record_event(message, record, started)
             return record
-        # Comprehensive privacy screen before ANY cross-child sharing:
-        # the link's resolved URL AND every image's resolved URL must
-        # all pass. If ANY destination is ineligible or unknown, the
-        # entire inspection stays child-scoped (conservative).
-        all_shareable = outcome["resolved_url"] is not None
-        for image in outcome.get("images", []):
-            if image.get("resolved_url") is None:
-                # An image that was screened as ineligible (redirected
-                # to a personal deep link, token URL, etc.) blocks the
-                # ENTIRE link from cross-child sharing.
-                all_shareable = False
-                break
-        if eligible and all_shareable and self._cache_eligible(outcome["resolved_url"]):
-            await self._cache.put(
-                self._shared_record(fingerprint, record, complete=True, now=now)
-            )
+        # ONE common eligibility check before every shared-cache write
+        # (see _safe_cache_put): if ANY destination is ineligible or
+        # uncertain, the result stays child-scoped.
+        await self._safe_cache_put(
+            original_url=url,
+            record=self._shared_record(fingerprint, record, complete=True, now=now),
+        )
         await self._record_event(message, record, started)
         return record
+
+    async def _safe_cache_put(
+        self,
+        *,
+        original_url: str,
+        record: NewsletterSharedLinkRecord,
+    ) -> None:
+        """ONE common eligibility check before EVERY shared-cache write.
+
+        If eligibility is uncertain for ANY destination — the original
+        URL, the link's resolved destination, or any image's resolved
+        destination — the result stays child-scoped (never written to
+        the shared cache). Terminal failure records (success=False)
+        carry no content and only need the original URL check.
+        """
+        # 1. The original URL must pass the screen.
+        if not self._cache_eligible(original_url):
+            return
+        # 2. Terminal failure records carry no content destinations.
+        if not record.success:
+            await self._cache.put(record)
+            return
+        # 3. The link's resolved destination must pass.
+        if not self._cache_eligible(record.resolved_url):
+            return
+        # 4. Every image's resolved destination must pass: an image
+        #    screened as ineligible (resolved_url=None in its
+        #    media_evidence entry) blocks the entire record.
+        for media in record.media_evidence:
+            if isinstance(media, dict) and media.get("resolved_url") is None:
+                return
+        # All destinations verified: write to the shared cache.
+        await self._cache.put(record)
 
     def _cache_eligible(self, url: str | None) -> bool:
         """Privacy screen: BOTH the original URL and (later) the
@@ -778,6 +804,7 @@ class LinkEvidenceProducer:
                 "kind": str(item.get("kind") or "image_description"),
                 "status": str(item.get("status") or "unavailable"),
                 "text": str(item.get("text") or ""),
+                "resolved_url": item.get("resolved_url"),
             }
             for item in (
                 cached.media_evidence if isinstance(cached.media_evidence, list) else []
@@ -807,7 +834,10 @@ class LinkEvidenceProducer:
         missing = planned[len(collected) :]
         if not missing:
             # Nothing planned or already complete: finalize.
-            await self._cache.put(self._shared_record_for_cache(cached, complete=True))
+            await self._safe_cache_put(
+                original_url=record["url"],
+                record=self._shared_record_for_cache(cached, complete=True),
+            )
             return record
         if len(missing) > image_budget.remaining:
             return None  # deferral: only the missing work is retried later
@@ -818,10 +848,11 @@ class LinkEvidenceProducer:
             )
             images.extend(image["images"])
         record["images"] = collected + images
-        await self._cache.put(
-            self._shared_record_for_cache(cached, complete=True)
+        await self._safe_cache_put(
+            original_url=record["url"],
+            record=self._shared_record_for_cache(cached, complete=True)
             if not record["images"]
-            else self._merged_shared_record(cached, record, now)
+            else self._merged_shared_record(cached, record, now),
         )
         return record
 
@@ -841,7 +872,12 @@ class LinkEvidenceProducer:
                 "text": record.get("text") or "",
             },
             media_evidence=[
-                {"kind": i["kind"], "status": i["status"], "text": i["text"]}
+                {
+                    "kind": i["kind"],
+                    "status": i["status"],
+                    "text": i["text"],
+                    "resolved_url": i.get("resolved_url"),
+                }
                 for i in record.get("images", [])
             ],
             planned_images=tuple(record.get("planned_images", ())),
