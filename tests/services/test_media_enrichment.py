@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
@@ -1087,3 +1088,650 @@ async def test_derived_text_refusal_never_persists_raw_text() -> None:
     assert record.status is EnrichmentStatus.FAILED
     assert result.effective_text == ""
     assert "review_required" in (record.error or "")
+
+
+# --- LINK_EVIDENCE target (multi-link, budget deferral) ----------------------
+
+
+class _StubProducer:
+    def __init__(self, *, fail: Exception | None = None) -> None:
+        self.calls: list = []
+        self.fail = fail
+
+    async def produce(
+        self,
+        message,
+        *,
+        image_budget=None,
+        document_text=None,
+        previous_evidence=None,
+        now=None,
+    ):
+
+        self.calls.append(message.id)
+        if self.fail is not None:
+            raise self.fail
+        return '{"version": "v", "links": []}'
+
+
+def _msg(message_id: str, *, text: str | None = None) -> Message:
+    return Message(
+        id=message_id,
+        user_id="user",
+        connection_id="connection",
+        chat_id="chat@c.us",
+        provider_message_id=message_id,
+        direction=MessageDirection.INBOUND,
+        sender_id="sender",
+        timestamp=datetime.now(timezone.utc),
+        message_type="text",
+        text=text if text is not None else message_id,
+    )
+
+
+def _link_service(producer, **kwargs):
+    return MediaEnrichmentService(
+        message_repo=None,  # type: ignore[arg-type]
+        enrichment_repo=InMemoryMessageEnrichmentRepository(),
+        link_evidence_producer=producer,
+        link_evidence_version="link-v1",
+        **kwargs,
+    )
+
+
+async def test_link_evidence_row_completes_and_is_cached():
+    producer = _StubProducer()
+    service = _link_service(producer)
+    message = _msg("m1", text="see https://example.com/a")
+    [result] = await service.enrich([message])
+    assert result.link_evidence is not None
+    assert result.link_evidence.status is EnrichmentStatus.COMPLETED
+    assert result.link_evidence.kind is EnrichmentKind.LINK_EVIDENCE
+    assert json.loads(result.link_evidence.text) == {"version": "v", "links": []}
+    # Second enrichment: cache hit, no new producer call.
+    [again] = await service.enrich([message])
+    assert again.link_evidence.status is EnrichmentStatus.COMPLETED
+    assert producer.calls == ["m1"]
+
+
+async def test_budget_deferral_consumes_no_failed_attempt():
+    from echo_v2.services.link_evidence import LinkBudgetDeferred
+
+    producer = _StubProducer(fail=LinkBudgetDeferred("budget"))
+    service = _link_service(producer, retry_base_seconds=600)
+    message = _msg("m1", text="see https://example.com/a")
+    [result] = await service.enrich([message])
+    assert result.link_evidence is not None
+    assert result.link_evidence.status is EnrichmentStatus.PENDING
+    assert result.link_evidence.error == "budget_deferred"
+    # No attempt consumed: repeated deferrals never exhaust the ladder.
+    for _ in range(5):
+        [result] = await service.enrich([message])
+        assert result.link_evidence.attempts == 0
+
+
+async def test_link_budget_gate_skips_before_claiming():
+    producer = _StubProducer()
+    service = _link_service(producer, link_budget_per_batch=1)
+    first = _msg("m1", text="see https://example.com/a")
+    second = _msg("m2", text="see https://example.com/b")
+    results = await service.enrich([first, second])
+    # Only the first message's link work ran; the second stayed
+    # untouched (no row, no attempt — eligible again next batch).
+    assert producer.calls == ["m1"]
+    assert results[0].link_evidence is not None
+    assert results[1].link_evidence is None
+
+
+async def test_retryable_link_failure_uses_the_failure_ladder():
+    from echo_v2.services.media_summarizer import MediaSummaryError
+
+    producer = _StubProducer(fail=MediaSummaryError("link fetch failed"))
+    service = _link_service(producer, max_attempts=2, retry_base_seconds=60)
+    message = _msg("m1", text="see https://example.com/a")
+    [result] = await service.enrich([message])
+    assert result.link_evidence.status is EnrichmentStatus.FAILED
+    assert result.link_evidence.attempts == 1
+    assert result.link_evidence.next_retry_at is not None
+    # Before the backoff elapses the row defers (no new attempt).
+    [result] = await service.enrich([message])
+    assert result.link_evidence.status is EnrichmentStatus.FAILED
+    assert result.link_evidence.attempts == 1
+    assert producer.calls == ["m1"]  # not re-submitted before due
+
+
+async def test_no_urls_no_link_row_and_link_summary_skipped():
+    producer = _StubProducer()
+    service = _link_service(producer)
+    plain = _msg("m1", text="no links here")
+    linky = _msg("m2", text="check https://example.com/x")
+    results = await service.enrich([plain, linky])
+    assert results[0].link_evidence is None  # no URLs -> no link target
+    assert results[1].link_evidence is not None
+    # With the producer configured, text-with-URL messages never target
+    # the first-URL LINK_SUMMARY (the structured row replaces it).
+    assert results[1].enrichment is None
+
+
+async def test_partial_link_evidence_is_persisted_per_message():
+    """One failed link must not make successfully inspected links
+    unavailable: the partial payload (successful inspections, including
+    URLs ineligible for cross-child sharing) persists on the message's
+    own row while the retryable gap keeps the failure ladder running."""
+    from echo_v2.services.link_evidence import LinkEvidenceIncomplete
+
+    class _PartialProducer:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def produce(
+            self,
+            message,
+            *,
+            image_budget=None,
+            document_text=None,
+            previous_evidence=None,
+            now=None,
+        ):
+            self.calls += 1
+            raise LinkEvidenceIncomplete(
+                "link evidence incomplete: 1 of 2 links awaiting retry",
+                payload=json.dumps(
+                    {
+                        "version": "v",
+                        "links": [
+                            {
+                                "index": 1,
+                                "url": "https://example.com/ok",
+                                "status": "fetched",
+                                "content_kind": "webpage",
+                                "text": "successful inspection",
+                            },
+                            {
+                                "index": 2,
+                                "url": "https://chat.whatsapp.com/Invite",
+                                "status": "awaiting_retry",
+                                "error_code": "fetch_failed",
+                            },
+                        ],
+                    }
+                ),
+            )
+
+    producer = _PartialProducer()
+    service = _link_service(producer, retry_base_seconds=600)
+    message = _msg(
+        "m1", text="a https://example.com/ok b https://chat.whatsapp.com/Invite"
+    )
+    [result] = await service.enrich([message])
+    assert result.link_evidence is not None
+    assert result.link_evidence.status is EnrichmentStatus.FAILED
+    # The partial payload survives on the row (source of truth).
+    payload = json.loads(result.link_evidence.text or "{}")
+    assert payload["links"][0]["status"] == "fetched"
+    assert payload["links"][1]["status"] == "awaiting_retry"
+
+    # The processor derives per-link state from the preserved payload:
+    from echo_v2.services.guard_newsletter_v2 import link_records_from_enrichment
+
+    records = link_records_from_enrichment(message, result.link_evidence)
+    assert [r.status.value for r in records] == ["fetched", "awaiting_retry"]
+    assert records[0].extracted.text == "successful inspection"
+    # The retry ladder still runs (bounded), with the payload preserved.
+    [again] = await service.enrich([message])
+    assert again.link_evidence is not None
+    assert again.link_evidence.text is not None
+    assert producer.calls == 1  # backoff not due yet
+
+
+async def test_exhausted_retries_preserve_successful_inspections():
+    """When retry attempts are exhausted (TERMINAL), the successful
+    inspections from the partial payload are never discarded — the
+    analyzer still sees them; only the failed links are terminally
+    inaccessible."""
+    from echo_v2.services.link_evidence import LinkEvidenceIncomplete
+
+    class _AlwaysIncompleteProducer:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def produce(
+            self,
+            message,
+            *,
+            image_budget=None,
+            document_text=None,
+            previous_evidence=None,
+            now=None,
+        ):
+            self.calls += 1
+            raise LinkEvidenceIncomplete(
+                "link evidence incomplete: 1 of 2 links awaiting retry",
+                payload=json.dumps(
+                    {
+                        "version": "v",
+                        "links": [
+                            {
+                                "index": 1,
+                                "url": "https://example.com/success",
+                                "status": "fetched",
+                                "content_kind": "webpage",
+                                "text": "successful content preserved",
+                            },
+                            {
+                                "index": 2,
+                                "url": "https://example.com/fail",
+                                "status": "awaiting_retry",
+                                "error_code": "fetch_failed",
+                            },
+                        ],
+                    }
+                ),
+            )
+
+    producer = _AlwaysIncompleteProducer()
+    service = _link_service(producer, max_attempts=1, retry_base_seconds=60)
+    message = _msg(
+        "m1", text="a https://example.com/success b https://example.com/fail"
+    )
+    [result] = await service.enrich([message])
+    assert result.link_evidence is not None
+    assert result.link_evidence.status is EnrichmentStatus.TERMINAL  # exhausted
+    # The partial payload is STILL there (never discarded).
+    assert result.link_evidence.text is not None
+    payload = json.loads(result.link_evidence.text)
+    assert payload["links"][0]["status"] == "fetched"  # success preserved
+    assert payload["links"][1]["status"] == "awaiting_retry"  # gap recorded
+
+    # The processor reads the preserved partial evidence:
+    from echo_v2.services.guard_newsletter_v2 import link_records_from_enrichment
+
+    records = link_records_from_enrichment(message, result.link_evidence)
+    # The exhausted gap is terminally inaccessible (correct — never a
+    # negative), while the successful inspection is preserved.
+    assert [r.status.value for r in records] == ["fetched", "inaccessible"]
+    assert records[0].extracted.text == "successful content preserved"
+
+
+async def test_document_content_urls_are_inspected():
+    """URLs inside document content are also inspected: the document
+    summary text is passed to the link producer for URL extraction."""
+
+    class _DocAwareProducer:
+        def __init__(self) -> None:
+            self.document_texts: list[str | None] = []
+
+        async def produce(
+            self,
+            message,
+            *,
+            image_budget=None,
+            document_text=None,
+            previous_evidence=None,
+            now=None,
+        ):
+            self.document_texts.append(document_text)
+            return json.dumps({"version": "v", "links": []})
+
+    from echo_v2.domain.media_enrichment import EnrichmentStatus
+
+    producer = _DocAwareProducer()
+    service = MediaEnrichmentService(
+        message_repo=None,  # type: ignore[arg-type]
+        enrichment_repo=InMemoryMessageEnrichmentRepository(),
+        enrichment_version="doc-v1",
+        link_evidence_producer=producer,
+        link_evidence_version="link-v1",
+    )
+    # A document message (no caption — the document content carries
+    # the URL).
+    message = Message(
+        id="m1",
+        user_id="user",
+        connection_id="connection",
+        chat_id="chat@c.us",
+        provider_message_id="m1",
+        direction=MessageDirection.INBOUND,
+        sender_id="sender",
+        timestamp=datetime.now(timezone.utc),
+        message_type="document",
+        text=None,
+        media_reference=None,
+        media_download_url=None,
+        media_mime_type="application/pdf",
+        media_file_name="doc.pdf",
+    )
+    # The document's completed enrichment text (the primary target
+    # result) — passed to the link target for URL extraction.
+    document_text = "doc content with https://example.com/from-doc"
+    from echo_v2.services.media_enrichment import _LinkBudget, _OptionalImageBudget
+
+    link_row = await service._enrich_link_evidence(
+        message,
+        _LinkBudget(None),
+        _OptionalImageBudget(None),
+        document_text=document_text,
+    )
+    assert link_row is not None
+    assert link_row.status is EnrichmentStatus.COMPLETED
+    # The producer received the document text for URL extraction.
+    assert producer.document_texts == [document_text], f"got {producer.document_texts}"
+
+
+async def test_document_url_integration_full_path():
+    """End-to-end: the Media Enricher passes the document's completed
+    enrichment text to the link producer, and the Newsletter V2
+    processor derives link records from both the caption AND the
+    document content URLs (stable indices, consistent extraction)."""
+    import json as _json
+
+    from echo_v2.domain.media_enrichment import (
+        EnrichmentKind,
+        EnrichmentStatus,
+        MessageEnrichment,
+    )
+    from echo_v2.services.guard_newsletter_v2 import link_records_from_enrichment
+
+    captured_document_texts: list[str | None] = []
+
+    class _IntegrationProducer:
+        async def produce(
+            self,
+            message,
+            *,
+            image_budget=None,
+            document_text=None,
+            previous_evidence=None,
+            now=None,
+        ):
+            captured_document_texts.append(document_text)
+            return _json.dumps(
+                {
+                    "version": "v",
+                    "links": [
+                        {
+                            "index": 1,
+                            "url": "https://example.com/from-caption",
+                            "status": "fetched",
+                            "text": "caption link content",
+                        },
+                        {
+                            "index": 2,
+                            "url": "https://example.com/from-doc",
+                            "status": "fetched",
+                            "text": "doc link content",
+                        },
+                    ],
+                }
+            )
+
+    # A document message with a caption URL + a URL in the document text.
+    message = Message(
+        id="m1",
+        user_id="user",
+        connection_id="connection",
+        chat_id="chat@c.us",
+        provider_message_id="m1",
+        direction=MessageDirection.INBOUND,
+        sender_id="sender",
+        timestamp=datetime.now(timezone.utc),
+        message_type="document",
+        text="see https://example.com/from-caption",
+        media_reference=None,
+        media_download_url=None,
+        media_mime_type="application/pdf",
+        media_file_name="doc.pdf",
+    )
+    # The document's completed enrichment (primary target result).
+    doc_enrichment = MessageEnrichment(
+        message_id="m1",
+        enrichment_version="doc-v1",
+        status=EnrichmentStatus.COMPLETED,
+        kind=EnrichmentKind.MEDIA_SUMMARY,
+        text="the full document content includes https://example.com/from-doc",
+    )
+    # The link evidence row (LINK_EVIDENCE target result).
+    link_row = MessageEnrichment(
+        message_id="m1",
+        enrichment_version="link-v1",
+        status=EnrichmentStatus.COMPLETED,
+        kind=EnrichmentKind.LINK_EVIDENCE,
+        text=_json.dumps(
+            {
+                "version": "v",
+                "links": [
+                    {
+                        "index": 1,
+                        "url": "https://example.com/from-caption",
+                        "status": "fetched",
+                        "text": "caption link content",
+                    },
+                    {
+                        "index": 2,
+                        "url": "https://example.com/from-doc",
+                        "status": "fetched",
+                        "text": "doc link content",
+                    },
+                ],
+            }
+        ),
+    )
+    # The processor derives link records from BOTH sources.
+    records = link_records_from_enrichment(
+        message, link_row, document_text=doc_enrichment.text
+    )
+    assert len(records) == 2
+    assert records[0].url == "https://example.com/from-caption"
+    assert records[1].url == "https://example.com/from-doc"
+    assert all(r.status.value == "fetched" for r in records)
+
+    # Document-only URLs (no caption) also work:
+    doc_only_message = Message(
+        id="m2",
+        user_id="user",
+        connection_id="connection",
+        chat_id="chat@c.us",
+        provider_message_id="m2",
+        direction=MessageDirection.INBOUND,
+        sender_id="sender",
+        timestamp=datetime.now(timezone.utc),
+        message_type="document",
+        text=None,  # no caption
+        media_reference=None,
+        media_download_url=None,
+        media_mime_type="application/pdf",
+        media_file_name="doc.pdf",
+    )
+    doc_only_link_row = MessageEnrichment(
+        message_id="m2",
+        enrichment_version="link-v1",
+        status=EnrichmentStatus.COMPLETED,
+        kind=EnrichmentKind.LINK_EVIDENCE,
+        text=_json.dumps(
+            {
+                "version": "v",
+                "links": [
+                    {
+                        "index": 1,
+                        "url": "https://example.com/from-doc",
+                        "status": "fetched",
+                        "text": "doc link content",
+                    },
+                ],
+            }
+        ),
+    )
+    doc_only_records = link_records_from_enrichment(
+        doc_only_message, doc_only_link_row, document_text=doc_enrichment.text
+    )
+    # The doc URL is still extracted even without a caption.
+    assert len(doc_only_records) == 1
+    assert doc_only_records[0].url == "https://example.com/from-doc"
+    assert doc_only_records[0].status.value == "fetched"
+
+
+async def test_partial_evidence_reused_on_retry():
+    """The producer consumes the previously persisted per-message
+    evidence: successful inspections (including non-cacheable links)
+    are reused — only missing or failed evidence is retried."""
+    from echo_v2.services.link_evidence import LinkEvidenceIncomplete
+
+    call_count = 0
+
+    class _RetryProducer:
+        async def produce(
+            self,
+            message,
+            *,
+            image_budget=None,
+            document_text=None,
+            previous_evidence=None,
+            now=None,
+        ):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                # First attempt: one success, one failure.
+                raise LinkEvidenceIncomplete(
+                    "1 of 2 links awaiting retry",
+                    payload=json.dumps(
+                        {
+                            "version": "v",
+                            "links": [
+                                {
+                                    "index": 1,
+                                    "url": "https://example.com/success",
+                                    "status": "fetched",
+                                    "text": "first success",
+                                },
+                                {
+                                    "index": 2,
+                                    "url": "https://example.com/fail",
+                                    "status": "awaiting_retry",
+                                },
+                            ],
+                        }
+                    ),
+                )
+            # Retry: verify the previous evidence was passed.
+            assert previous_evidence is not None
+            prior = json.loads(previous_evidence)
+            assert prior["links"][0]["status"] == "fetched"
+            # The retry only processes the missing link.
+            return json.dumps(
+                {
+                    "version": "v",
+                    "links": [
+                        prior["links"][0],  # reused from previous
+                        {
+                            "index": 2,
+                            "url": "https://example.com/fail",
+                            "status": "fetched",
+                            "text": "retry success",
+                        },
+                    ],
+                }
+            )
+
+    producer = _RetryProducer()
+    service = _link_service(producer, retry_base_seconds=0)  # no backoff
+    message = _msg(
+        "m1", text="a https://example.com/success b https://example.com/fail"
+    )
+    [first] = await service.enrich([message])
+    assert first.link_evidence is not None
+    assert first.link_evidence.status is EnrichmentStatus.FAILED  # partial
+
+    # Second call (backoff=0, immediately eligible): the producer
+    # receives the previous evidence and reuses the successful link.
+    [second] = await service.enrich([message])
+    assert second.link_evidence is not None
+    assert second.link_evidence.status is EnrichmentStatus.COMPLETED
+    payload = json.loads(second.link_evidence.text)
+    assert payload["links"][0]["text"] == "first success"  # reused
+    assert payload["links"][1]["text"] == "retry success"  # retried
+    assert call_count == 2
+
+
+async def test_budget_deferral_preserves_partial_evidence():
+    """Budget deferral NEVER discards partial evidence: the partial
+    payload (successful inspections collected before the budget ran
+    out) is preserved on the message's own row via defer(text=payload)."""
+    from echo_v2.services.link_evidence import LinkBudgetDeferred
+
+    class _DeferredProducer:
+        async def produce(
+            self,
+            message,
+            *,
+            image_budget=None,
+            document_text=None,
+            previous_evidence=None,
+            now=None,
+        ):
+            raise LinkBudgetDeferred(
+                "link evidence deferred by budget: 1 of 2 links",
+                payload=json.dumps(
+                    {
+                        "version": "v",
+                        "links": [
+                            {
+                                "index": 1,
+                                "url": "https://example.com/success",
+                                "status": "fetched",
+                                "text": "partial evidence preserved",
+                            },
+                            {
+                                "index": 2,
+                                "url": "https://example.com/deferred",
+                                "status": "deferred_budget",
+                            },
+                        ],
+                    }
+                ),
+            )
+
+    producer = _DeferredProducer()
+    service = _link_service(producer, retry_base_seconds=600)
+    message = _msg(
+        "m1", text="a https://example.com/success b https://example.com/deferred"
+    )
+    [result] = await service.enrich([message])
+    assert result.link_evidence is not None
+    assert result.link_evidence.status is EnrichmentStatus.PENDING
+    # The partial payload is PRESERVED (not discarded).
+    assert result.link_evidence.text is not None
+    payload = json.loads(result.link_evidence.text)
+    assert payload["links"][0]["status"] == "fetched"
+    assert payload["links"][0]["text"] == "partial evidence preserved"
+    assert payload["links"][1]["status"] == "deferred_budget"
+    # No attempt consumed (deferral ≠ failure).
+    assert result.link_evidence.attempts == 0
+
+
+async def test_completed_rows_do_not_consume_budget():
+    """Completed enrichment records do not consume the window link
+    budget: they are cached and returned without processing, so
+    pending records are never starved."""
+    producer = _StubProducer()
+    service = _link_service(producer, link_budget_per_batch=1)
+
+    # Both messages in ONE batch (the budget is per-enrich-call):
+    # m1 takes the single budget slot; m2 is deferred (no row).
+    first = _msg("m1", text="see https://example.com/a")
+    second = _msg("m2", text="see https://example.com/b")
+    [result1, result2] = await service.enrich([first, second])
+    assert result1.link_evidence is not None
+    assert result1.link_evidence.status is EnrichmentStatus.COMPLETED
+    assert result2.link_evidence is None  # budget exhausted for m2
+    assert producer.calls == ["m1"]  # m2 not processed
+
+    # Next batch: the COMPLETED first message does NOT consume budget
+    # (cached row returned before the budget gate) — m2 can now process.
+    [result1_again, result2_again] = await service.enrich([first, second])
+    assert result1_again.link_evidence is not None
+    assert result1_again.link_evidence.status is EnrichmentStatus.COMPLETED
+    # m1 was NOT re-processed (cached, no budget consumed).
+    assert producer.calls == ["m1", "m2"]  # m2 processed this time
+    assert result2_again.link_evidence is not None
+    assert result2_again.link_evidence.status is EnrichmentStatus.COMPLETED

@@ -40,9 +40,9 @@ prod = [
     "google-genai>=1.0.0",
     "pyyaml>=6.0",
     # Pinned guardmyteen_ai runtime (Cognitive Analyzer + identity
-    # pseudonymization). The package requires Python >= 3.12 while this
-    # project deliberately keeps requires-python >= 3.10 (see AGENTS.md)
-    # — the environment marker installs it only where the runtime
+    # pseudonymization + Newsletter V2). The package requires Python >= 3.12
+    # while this project deliberately keeps requires-python >= 3.10 (see
+    # AGENTS.md) — the environment marker installs it only where the runtime
     # supports it (CI and production are Python 3.13). Never track the
     # branch head; always a commit SHA. The 4b36e35 pin added the
     # identity-pseudonymization modules (Phase 2B) on top of the frozen
@@ -60,7 +60,14 @@ prod = [
     # starved the queue tail with spurious deadline_exceeded holds —
     # the Phase 2E production-shape replay finding). Prompts are
     # unchanged; the legacy identity prompt stays byte-identical.
-    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@89e8a6730ff3163a2913a7a3b15acb405820e69a ; python_version >= '3.12'",
+    # 3cf382e merges that identity-pseudonymization line with the
+    # finalized Newsletter V2 v0.3.1 runtime (architecture B, single
+    # model, prompt newsletter-v2-single-v0.3.1, owner-approved batch
+    # size 10) from the repo's main: the two lines touch disjoint
+    # files, the merge keeps newsletter_v2 byte-identical to 99aad97
+    # and the cognitive/identity modules byte-identical to 89e8a67,
+    # and the package's offline suite (240 tests) passes on the merge.
+    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@f81f94bc5f076b9cff771b4a4c8608851f9cbdf3 ; python_version >= '3.12'",
 ]
 dev = [
     "pytest>=7.0",
@@ -83,7 +90,7 @@ dev = [
     "langsmith==0.16.7",
     "google-genai>=1.0.0",
     "pyyaml>=6.0",
-    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@89e8a6730ff3163a2913a7a3b15acb405820e69a ; python_version >= '3.12'",
+    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@f81f94bc5f076b9cff771b4a4c8608851f9cbdf3 ; python_version >= '3.12'",
 ]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

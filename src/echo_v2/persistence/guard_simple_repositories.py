@@ -11,6 +11,7 @@ from echo_v2.domain.guard_exposure import ExposureAssessment
 from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload
 from echo_v2.domain.guard_newsletter import NewsletterAssessment
 from echo_v2.domain.guard_simple import SafetyAssessment
+from echo_v2.domain.newsletter_v2 import NewsletterPostAssessment
 from echo_v2.persistence.chat_repositories import InMemoryMessageRepository
 from echo_v2.persistence.guard_repositories import GuardChatStateRepository
 from echo_v2.persistence.parent_attention_delivery import (
@@ -44,6 +45,22 @@ class BatchCommitOutcome:
 @dataclass(frozen=True)
 class NewsletterCommitOutcome:
     """The result of atomically persisting one newsletter batch outcome."""
+
+    status: str
+    newsletter_assessment_id: str | None
+    checkpoint_status: str
+    remaining_pending: int
+
+
+@dataclass(frozen=True)
+class NewsletterV2CommitOutcome:
+    """The result of atomically persisting one Newsletter V2 window.
+
+    Per-post results, the aggregated window assessment (when the run
+    completed posts), its judge outbox job, the processing checkpoint
+    (completed posts only) and the awaiting-evidence reschedule all
+    persist in ONE transaction.
+    """
 
     status: str
     newsletter_assessment_id: str | None
@@ -99,6 +116,31 @@ class GuardSimpleAssessmentCommitRepository(Protocol):
         the assessment, its judge outbox job and the processing checkpoint
         persist in one transaction; retryable (media-deferral) batches are
         idempotent on unchanged window ids and content hash.
+        """
+        ...
+
+    async def commit_newsletter_v2_outcome(
+        self,
+        *,
+        child_user_id: str,
+        chat_id: str,
+        assessment: NewsletterAssessment | None,
+        post_assessments: list[NewsletterPostAssessment],
+        processed_message_ids: list[str],
+        awaiting_retry_at: datetime | None,
+        analyzed_at: datetime,
+        judge_job: GuardJudgeJobPayload | None = None,
+        parent_should_know: bool | None = None,
+    ) -> NewsletterV2CommitOutcome:
+        """Atomically persist one Newsletter V2 window outcome.
+
+        Per-post results, the aggregated window assessment (when the run
+        has one), its judge job and the processing checkpoint persist in a
+        single transaction. Only completed posts are marked Guard-
+        processed; awaiting-evidence posts stay pending and reschedule
+        the chat to ``awaiting_retry_at`` (bounded evidence retry). A
+        failure anywhere rolls back everything, so a retry starts clean
+        and can neither duplicate assessments nor lose retry states.
         """
         ...
 
@@ -348,6 +390,7 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
         self._messages = messages
         self._exposure_assessments = exposure_assessments
         self.newsletter_assessments: list[NewsletterAssessment] = []
+        self.newsletter_v2_posts: list[NewsletterPostAssessment] = []
 
     async def commit_batch_outcome(
         self,
@@ -557,6 +600,84 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
             None,
         )
 
+    async def commit_newsletter_v2_outcome(
+        self,
+        *,
+        child_user_id: str,
+        chat_id: str,
+        assessment: NewsletterAssessment | None,
+        post_assessments: list[NewsletterPostAssessment],
+        processed_message_ids: list[str],
+        awaiting_retry_at: datetime | None,
+        analyzed_at: datetime,
+        judge_job: GuardJudgeJobPayload | None = None,
+        parent_should_know: bool | None = None,
+    ) -> NewsletterV2CommitOutcome:
+        state: GuardChatState | None = await self._state.get(child_user_id, chat_id)
+        if state is None:
+            return NewsletterV2CommitOutcome("missing", None, "missing", 0)
+        posts_before = list(self.newsletter_v2_posts)
+        assessments_before = list(self.newsletter_assessments)
+        try:
+            new_keys = {
+                (post.child_user_id, post.chat_id, post.message_id)
+                for post in post_assessments
+            }
+            kept = [
+                post
+                for post in self.newsletter_v2_posts
+                if (post.child_user_id, post.chat_id, post.message_id) not in new_keys
+            ]
+            self.newsletter_v2_posts = kept + list(post_assessments)
+            newsletter_id: str | None = None
+            if assessment is not None:
+                newsletter_id = await self._save_newsletter(assessment)
+                if judge_job is not None and self._judge_evaluations is not None:
+                    await self._judge_evaluations.enqueue(
+                        child_user_id=child_user_id,
+                        assessment_id=newsletter_id,
+                        payload=judge_job,
+                    )
+            if processed_message_ids:
+                (
+                    checkpoint_status,
+                    remaining,
+                ) = await self.advance_processing_checkpoint(
+                    child_user_id=child_user_id,
+                    chat_id=chat_id,
+                    processed_message_ids=processed_message_ids,
+                    analyzed_at=analyzed_at,
+                    parent_should_know=parent_should_know,
+                )
+            else:
+                checkpoint_status = "skipped"
+                remaining = sum(
+                    1
+                    for post in post_assessments
+                    if post.post_state.value == "awaiting_evidence"
+                )
+            if awaiting_retry_at is not None:
+                deferred = await self._state.defer_analysis(
+                    child_user_id,
+                    chat_id,
+                    state.activity_version,
+                    retry_at=awaiting_retry_at,
+                    reason="awaiting_evidence_retry",
+                    analyzed_at=analyzed_at,
+                )
+                if not deferred:
+                    return NewsletterV2CommitOutcome(
+                        "stale", newsletter_id, checkpoint_status, remaining
+                    )
+        except Exception:
+            self.newsletter_assessments[:] = assessments_before
+            self.newsletter_v2_posts = posts_before
+            raise
+        status = "committed" if processed_message_ids or assessment else "deferred"
+        return NewsletterV2CommitOutcome(
+            status, newsletter_id, checkpoint_status, remaining
+        )
+
     def _existing_newsletter(
         self, child_user_id: str, chat_id: str, assessment: NewsletterAssessment
     ) -> str | None:
@@ -698,4 +819,5 @@ __all__ = [
     "InMemoryGuardSimpleAssessmentCommitRepository",
     "InMemoryGuardSimpleAssessmentRepository",
     "NewsletterCommitOutcome",
+    "NewsletterV2CommitOutcome",
 ]

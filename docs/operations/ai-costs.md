@@ -83,6 +83,21 @@ for where these numbers are rendered).
     persisted; failed batches (which the worker's fixed 300 s backoff
     re-attempts) are the retryable signal, and no retry-volume metric or
     health rule fabricates one.
+- Newsletter Guard V2 (active only under
+  `GUARD_NEWSLETTER_ANALYZER_V2_ENABLED`, default off — zero rows in
+  flag-off operation) records one billable `guard_newsletter_v2` ledger
+  row per actual model call the pinned GuardMyTeen runtime makes
+  (batched calls of the owner-approved 10 posts per call): OpenAI
+  provider, the configured `GUARD_NEWSLETTER_V2_LLM_MODEL`,
+  provider-reported input/output tokens, duration and outcome via a
+  passive provider wrapper (calls made before a failed batch stay in
+  the ledger). Link image inspections record `media_image` rows (the
+  existing vision operation) with `child_user_id` attribution. The
+  shared cross-child link cache suppresses repeat fetches of
+  eligibility-screened public links (success TTL 7 days, failure 24
+  hours) — cache hits make no model or fetch calls. Newsletter content
+  is exempt from pseudonymization (no `guard_pseudonymization` rows for
+  `@newsletter` chats).
 - Identity pseudonymization (Phase 2C, active only under
   `GUARD_IDENTITY_MODE=stable_pseudonymized`, default off — zero rows in
   legacy operation) records one `guard_pseudonymization` ledger row per

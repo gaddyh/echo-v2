@@ -48,6 +48,20 @@ certification of compliance.
   transport digest for ACK verification (migration `0092`).
 - Guard assessments/incidents/alerts — AI summaries, reasons, evidence
   message IDs, chat names. Migrations `0040`, `0050`, `0057`, `0038`.
+- Newsletter V2 per-post state (default off,
+  `GUARD_NEWSLETTER_ANALYZER_V2_ENABLED`) — `newsletter_post_links`
+  (original post URLs per child, inspection state),
+  `newsletter_post_assessments` (per-post decisions/reasons), and the
+  cross-child `newsletter_shared_link_cache` (eligibility-screened
+  PUBLIC link-inspection results only — no child, chat or message
+  identifiers; the screen excludes credential-bearing, personalized,
+  high-entropy and invite-token URLs). Migrations `0095`/`0096`;
+  newsletter content is exempt from pseudonymization (original text,
+  captions and enrichment flow to the pinned runtime as-is; the
+  stable-mode boundary is never applied to `@newsletter` chats). All
+  external fetching goes through the shared SSRF-safe fetcher (public
+  HTTPS only, per-hop redirect re-validation, DNS-rebinding IP
+  pinning, no auth/cookies, sanitized errors).
 
 ### 1.3 External processors
 
@@ -556,3 +570,23 @@ on-demand path (which delivers synchronously to the requester).
 - Rolling deployment order: application first (new code parses both old and
   new button formats), then migrations. Old-format clicks fail closed with a
   fresh consent request (tested end-to-end).
+
+## Pseudonymization policy revision (Dec 2026, owner-directed)
+
+Stable-pseudonymized ingestion follows the revised Phase 2E policy:
+**personal-name pseudonymization is best-effort; technical-identifier
+pseudonymization is mandatory.** Uncertainty about personal names never
+blocks monitoring: a message whose name replacement is ambiguous,
+refused or unresolvable still ingests with the unresolved personal name
+verbatim (partial pseudonymization), while phone numbers, JIDs, LIDs
+and chat identifiers always undergo deterministic HMAC redaction.
+Technical privacy failures, registry integrity failures and invalid
+envelopes remain fail-closed. After bounded model retries, a
+model-unavailable message ingests through the deterministic-identifier-
+only fallback (names verbatim, no model output persisted) — monitoring
+continuity for child safety takes precedence over name privacy in the
+model-unavailable window. Aggregate telemetry distinguishes fully from
+partially pseudonymized messages and unresolved-name counts; residual
+personal names in partially-pseudonymized content are a documented,
+measured privacy trade-off approved by the owner (see
+`tests/evaluation/pseudonymization/PHASE_2E_PRECONDITIONS_REPORT_2026-12-24.md`).

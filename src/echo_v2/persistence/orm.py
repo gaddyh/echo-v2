@@ -3816,3 +3816,151 @@ class OpsMetricRow(Base):
     )
 
     __table_args__ = (Index("ix_ops_metrics_metric_bucket", "metric", "bucket_start"),)
+
+
+class NewsletterSharedLinkCacheRow(Base):
+    """Cross-child shared link-inspection record (eligibility-screened).
+
+    Carries NO child-specific information: keyed by the URL fingerprint
+    and the inspection version, success records expire after 7 days and
+    failure records after 24 hours; reads treat an expired record as a
+    miss. Only public link-inspection results ever land here.
+    """
+
+    __tablename__ = "newsletter_shared_link_cache"
+
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    url_fingerprint: Mapped[str] = mapped_column(Text, nullable=False)
+    inspection_version: Mapped[str] = mapped_column(Text, nullable=False)
+    success: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    content_kind: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="unknown"
+    )
+    destination_domain: Mapped[str | None] = mapped_column(Text, nullable=True)
+    resolved_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    extracted: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    media_evidence: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    error_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    complete: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+    planned_images: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    fetched_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "url_fingerprint",
+            "inspection_version",
+            name="uq_newsletter_link_cache_fingerprint_version",
+        ),
+        Index("ix_newsletter_link_cache_expires_at", "expires_at"),
+    )
+
+
+class NewsletterPostAssessmentRow(Base):
+    """Per-post Newsletter V2 decision and operational state.
+
+    One row per (child, chat, post message): the current notification
+    decision (when the post has one), the derived evidence availability
+    and the operational state. ``awaiting_evidence`` posts are NOT
+    Guard-processed — they stay eligible for reevaluation when missing
+    evidence arrives; completed states are never re-analyzed.
+    """
+
+    __tablename__ = "newsletter_post_assessments"
+
+    id: Mapped[str] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    child_user_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    chat_id: Mapped[str] = mapped_column(Text, nullable=False)
+    connection_id: Mapped[str] = mapped_column(
+        Uuid, ForeignKey("whatsapp_connections.id", ondelete="CASCADE"), nullable=False
+    )
+    message_id: Mapped[str] = mapped_column(Text, nullable=False)
+    post_state: Mapped[str] = mapped_column(Text, nullable=False)
+    parent_should_know: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    harm_categories: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    severity: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reasoning: Mapped[str | None] = mapped_column(Text, nullable=True)
+    evidence_refs: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    evidence_message_ids: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    evidence_status: Mapped[str | None] = mapped_column(Text, nullable=True)
+    missing_evidence_refs: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    retry_recommended: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    next_retry_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    input_content_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
+    analyzer_version: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=""
+    )
+    prompt_version: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
+    model: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
+    published_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    error_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    diagnostics: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "child_user_id",
+            "chat_id",
+            "message_id",
+            name="uq_newsletter_posts_child_chat_message",
+        ),
+        Index(
+            "ix_newsletter_posts_awaiting",
+            "child_user_id",
+            "chat_id",
+            postgresql_where=text("post_state = 'awaiting_evidence'"),
+        ),
+        Index(
+            "ix_newsletter_posts_next_retry",
+            "child_user_id",
+            "chat_id",
+            "next_retry_at",
+        ),
+    )

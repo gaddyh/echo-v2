@@ -67,7 +67,7 @@ async def test_happy_path_returns_summary() -> None:
             "stream",
             return_value=_FakeStreamContext(_make_stream_response(video_bytes)),
         ),
-        patch.object(GeminiVideoSummarizer, "_assert_safe_url"),
+        patch("echo_v2.services.safe_fetch.validate_public_https_url"),
         patch("google.genai.Client") as mock_client_cls,
     ):
         mock_client = MagicMock()
@@ -99,7 +99,7 @@ async def test_empty_response_raises() -> None:
             "stream",
             return_value=_FakeStreamContext(_make_stream_response(video_bytes)),
         ),
-        patch.object(GeminiVideoSummarizer, "_assert_safe_url"),
+        patch("echo_v2.services.safe_fetch.validate_public_https_url"),
         patch("google.genai.Client") as mock_client_cls,
     ):
         mock_client = MagicMock()
@@ -127,7 +127,7 @@ async def test_none_response_raises() -> None:
             "stream",
             return_value=_FakeStreamContext(_make_stream_response(video_bytes)),
         ),
-        patch.object(GeminiVideoSummarizer, "_assert_safe_url"),
+        patch("echo_v2.services.safe_fetch.validate_public_https_url"),
         patch("google.genai.Client") as mock_client_cls,
     ):
         mock_client = MagicMock()
@@ -158,7 +158,7 @@ async def test_oversized_video_raises_too_large() -> None:
                 _make_stream_response(oversized, chunk_size=100)
             ),
         ),
-        patch.object(GeminiVideoSummarizer, "_assert_safe_url"),
+        patch("echo_v2.services.safe_fetch.validate_public_https_url"),
         pytest.raises(VideoTooLargeError, match="exceeded size cap"),
     ):
         await summarizer.summarize_media(
@@ -195,7 +195,7 @@ async def test_oversized_video_does_not_buffer_whole_file() -> None:
             "stream",
             return_value=_FakeStreamContext(_CountingStreamResponse()),
         ),
-        patch.object(GeminiVideoSummarizer, "_assert_safe_url"),
+        patch("echo_v2.services.safe_fetch.validate_public_https_url"),
         pytest.raises(VideoTooLargeError),
     ):
         await summarizer.summarize_media(
@@ -239,7 +239,7 @@ async def test_caption_passed_as_context() -> None:
             "stream",
             return_value=_FakeStreamContext(_make_stream_response(video_bytes)),
         ),
-        patch.object(GeminiVideoSummarizer, "_assert_safe_url"),
+        patch("echo_v2.services.safe_fetch.validate_public_https_url"),
         patch("google.genai.Client") as mock_client_cls,
     ):
         mock_client = MagicMock()
@@ -293,7 +293,7 @@ async def test_custom_model_used() -> None:
             "stream",
             return_value=_FakeStreamContext(_make_stream_response(video_bytes)),
         ),
-        patch.object(GeminiVideoSummarizer, "_assert_safe_url"),
+        patch("echo_v2.services.safe_fetch.validate_public_https_url"),
         patch("google.genai.Client") as mock_client_cls,
     ):
         mock_client = MagicMock()
@@ -741,14 +741,16 @@ async def test_file_url_missing_file_raises(
 
 async def test_file_url_does_not_skip_ssrf_for_remote_urls(tmp_path: Any) -> None:
     """The file:// branch never weakens the remote path: https URLs still go
-    through _assert_safe_url before any request."""
+    through the shared safe-fetch validator before any request."""
+    from echo_v2.services.safe_fetch import UnsafeDestinationError
+
     summarizer = GeminiVideoSummarizer(api_key="test-key")
 
     with (
-        patch.object(GeminiVideoSummarizer, "_assert_safe_url") as guard,
+        patch("echo_v2.services.safe_fetch.validate_public_https_url") as guard,
         pytest.raises(MediaSummaryError, match="blocked"),
     ):
-        guard.side_effect = MediaSummaryError("blocked")
+        guard.side_effect = UnsafeDestinationError("blocked")
         await summarizer.summarize_media(
             download_url="https://media.test/v.mp4",
             mime_type="video/mp4",

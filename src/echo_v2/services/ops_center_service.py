@@ -421,6 +421,7 @@ class OpsCenterService:
                 ("ingestion", self._ingestion, {}),
                 ("media", self._media, {}),
                 ("guard_analysis", self._guard_analysis, {}),
+                ("newsletter_v2", self._newsletter_v2, {}),
                 ("notifications", self._notifications, {}),
                 ("management", self._management, {}),
                 ("ai_costs", self._ai_costs, {}),
@@ -1940,6 +1941,140 @@ class OpsCenterService:
                 "decryption; older events only show WahaMediaError. HTTP "
                 "status codes, cache-hit counters, explicit media expiry, and "
                 "retrieval-vs-AI substage latency are not persisted."
+            ),
+        }
+
+    # -- newsletter v2 ---------------------------------------------------------------------------
+
+    async def _newsletter_v2(
+        self, session: AsyncSession, since: datetime, now: datetime
+    ) -> dict[str, Any]:
+        """Newsletter V2 (per-post analyzer) operational dimensions.
+
+        Link-inspection success/failure and cache-hit rates come from
+        the ``newsletter.link.inspection`` pipeline events; post states
+        from ``newsletter_post_assessments``; analyzer tokens, calls and
+        costs from the AI usage ledger (operation ``guard_newsletter_v2``
+        plus link image inspections). No message content is ever read.
+        """
+        link_outcomes = await self._rows(
+            session,
+            """
+            SELECT status, count(*) AS count,
+                   avg(CASE WHEN metadata->>'cache_hit' = 'true'
+                       THEN 1.0 ELSE 0.0 END) AS cache_hit_rate,
+                   avg(CASE WHEN metadata->>'attempt' ~ '^[0-9]+$'
+                       THEN (metadata->>'attempt')::numeric END) AS avg_attempts
+              FROM pipeline_events
+             WHERE event_name = 'newsletter.link.inspection'
+               AND created_at >= :since
+             GROUP BY status
+            """,
+            {"since": since},
+        )
+        link_latency = await self._one(
+            session,
+            """
+            SELECT count(*) AS samples,
+                   percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms)
+                       AS p50,
+                   percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)
+                       AS p95
+              FROM pipeline_events
+             WHERE event_name = 'newsletter.link.inspection'
+               AND created_at >= :since
+            """,
+            {"since": since},
+        )
+        link_errors = await self._rows(
+            session,
+            """
+            SELECT metadata->>'error_code' AS error_code, count(*) AS count
+              FROM pipeline_events
+             WHERE event_name = 'newsletter.link.inspection'
+               AND status = 'terminal'
+               AND created_at >= :since
+             GROUP BY metadata->>'error_code'
+             ORDER BY count DESC
+            """,
+            {"since": since},
+        )
+        post_states = await self._rows(
+            session,
+            """
+            SELECT post_state, count(*) AS count,
+                   count(*) FILTER (WHERE next_retry_at IS NOT NULL
+                       AND next_retry_at <= now()) AS retry_due
+              FROM newsletter_post_assessments
+             GROUP BY post_state
+            """,
+        )
+        recovery = await self._one(
+            session,
+            """
+            SELECT count(*) FILTER (WHERE post_state IN
+                       ('fully_assessed', 'partially_assessed')
+                     AND attempts > 1) AS recovered_after_retry,
+                   count(*) FILTER (WHERE post_state
+                       = 'semantically_unresolved') AS unresolved,
+                   count(*) FILTER (WHERE post_state
+                       = 'terminally_unavailable') AS terminal
+              FROM newsletter_post_assessments
+            """,
+        )
+        window_stats = await self._rows(
+            session,
+            """
+            SELECT metadata->>'analyzer' AS analyzer, status,
+                   count(*) AS count,
+                   count(*) FILTER (WHERE metadata->>'parent_should_know'
+                       = 'true') AS positive_windows,
+                   percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms)
+                       AS latency_p50_ms,
+                   percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)
+                       AS latency_p95_ms
+              FROM pipeline_events
+             WHERE pipeline = 'guard_analysis'
+               AND metadata->>'analyzer' = 'newsletter_v2'
+               AND created_at >= :since
+             GROUP BY metadata->>'analyzer', status
+            """,
+            {"since": since},
+        )
+        analyzer_usage = await self._rows(
+            session,
+            """
+            SELECT operation, model, count(*) AS calls,
+                   sum(prompt_tokens) AS prompt_tokens,
+                   sum(completion_tokens) AS completion_tokens,
+                   sum(estimated_cost_usd) AS estimated_cost_usd
+              FROM ai_usage_events
+             WHERE operation IN ('guard_newsletter_v2', 'media_image')
+               AND created_at >= :since
+             GROUP BY operation, model
+             ORDER BY calls DESC
+            """,
+            {"since": since},
+        )
+        return {
+            "available": True,
+            "link_outcomes": link_outcomes,
+            "link_latency_p50_ms": link_latency["p50"],
+            "link_latency_p95_ms": link_latency["p95"],
+            "link_latency_samples": link_latency["samples"],
+            "link_terminal_error_codes": link_errors,
+            "post_states": post_states,
+            "recovery": recovery,
+            "window_stats": window_stats,
+            "analyzer_usage": analyzer_usage,
+            "notes": (
+                "Post states are cumulative (all time); link outcomes, "
+                "latency and usage are period-scoped. Shared-cache hit "
+                "rate counts eligibility-screened public links only. "
+                "recovered_after_retry counts posts completed on a later "
+                "attempt (attempts > 1). Analyzer tokens and costs come "
+                "from the AI usage ledger (guard_newsletter_v2 rows; "
+                "media_image rows are link image inspections)."
             ),
         }
 

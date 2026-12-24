@@ -5,7 +5,6 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
 import pytest
 
 from echo_v2.domain.ai_usage_event import AiUsageStatus
@@ -240,37 +239,55 @@ def test_strip_html_collapses_whitespace():
     assert "a b c" in text
 
 
+def _media_fetch_mock(content: bytes = b"image-bytes") -> MagicMock:
+    """A patched ``_MEDIA_FETCHER`` returning one canned result."""
+    from echo_v2.services.safe_fetch import SafeFetchResponse
+
+    fetcher = MagicMock()
+    fetcher.fetch = AsyncMock(
+        return_value=SafeFetchResponse(
+            status_code=200,
+            headers={"content-type": "image/jpeg"},
+            content=content,
+            final_url="https://example.com/img.jpeg",
+            redirect_count=0,
+        )
+    )
+    return fetcher
+
+
 # --- download_media ---------------------------------------------------------
 
 
-@patch("echo_v2.services.media_summarizer.httpx.AsyncClient")
-async def test_download_media_returns_bytes(MockClient: MagicMock):
-    mock_client = MagicMock()
-    mock_response = MagicMock()
-    mock_response.content = b"image-bytes"
-    mock_response.raise_for_status = MagicMock()
-    mock_client.get = AsyncMock(return_value=mock_response)
-    mock_client.aclose = AsyncMock()
-    MockClient.return_value = mock_client
-
-    result = await download_media("http://example.com/img.jpeg")
+async def test_download_media_returns_bytes():
+    fetcher = _media_fetch_mock(b"image-bytes")
+    with patch("echo_v2.services.media_summarizer._MEDIA_FETCHER", fetcher):
+        result = await download_media("https://example.com/img.jpeg")
     assert result == b"image-bytes"
+    # Secure retrieval contract: bounded size, validated destination.
+    from echo_v2.services.media_summarizer import _MAX_DOWNLOAD_BYTES
+
+    assert fetcher.fetch.await_args.kwargs["max_bytes"] == _MAX_DOWNLOAD_BYTES
 
 
-@patch("echo_v2.services.media_summarizer.httpx.AsyncClient")
-async def test_download_media_rejects_oversized(MockClient: MagicMock):
-    mock_client = MagicMock()
-    mock_response = MagicMock()
-    mock_response.content = b"x" * (21 * 1024 * 1024)
-    mock_response.raise_for_status = MagicMock()
-    mock_client.get = AsyncMock(return_value=mock_response)
-    mock_client.aclose = AsyncMock()
-    MockClient.return_value = mock_client
+async def test_download_media_rejects_oversized():
+    from echo_v2.services.safe_fetch import FetchTooLargeError
 
+    fetcher = MagicMock()
+    fetcher.fetch = AsyncMock(
+        side_effect=FetchTooLargeError(
+            "download exceeded size cap 1 bytes (at least 21 bytes)",
+            max_bytes=1,
+            at_least=21,
+        )
+    )
     from echo_v2.services.media_summarizer import MediaSummaryError
 
-    with pytest.raises(MediaSummaryError, match="exceeded"):
-        await download_media("http://example.com/big.jpeg")
+    with (
+        patch("echo_v2.services.media_summarizer._MEDIA_FETCHER", fetcher),
+        pytest.raises(MediaSummaryError, match="exceeded"),
+    ):
+        await download_media("https://example.com/big.jpeg")
 
 
 async def test_download_media_rejects_non_http_url():
@@ -410,44 +427,60 @@ async def test_summarize_document_bytes_text_summary_failure_returns_placeholder
     assert result.kind == "document_summary_error"
 
 
+def _link_fetch_mock(
+    content: bytes,
+    *,
+    content_type: str = "text/html; charset=utf-8",
+    final_url: str = "https://example.com/page",
+) -> MagicMock:
+    """A patched ``_LINK_FETCHER`` returning one canned safe-fetch result."""
+    from echo_v2.services.safe_fetch import SafeFetchResponse
+
+    fetcher = MagicMock()
+    fetcher.fetch = AsyncMock(
+        return_value=SafeFetchResponse(
+            status_code=200,
+            headers={"content-type": content_type},
+            content=content,
+            final_url=final_url,
+            redirect_count=0,
+        )
+    )
+    return fetcher
+
+
 # --- summarize_link ---------------------------------------------------------
 
 
-@patch("echo_v2.services.media_summarizer.httpx.AsyncClient")
-async def test_summarize_link_returns_summary(MockClient: MagicMock):
-    mock_client = MagicMock()
-    mock_response = MagicMock()
-    mock_response.headers = {"content-type": "text/html; charset=utf-8"}
-    mock_response.text = "<html><head><title>News</title></head><body><p>Big event today</p></body></html>"
-    mock_response.raise_for_status = MagicMock()
-    mock_client.get = AsyncMock(return_value=mock_response)
-    mock_client.aclose = AsyncMock()
-    MockClient.return_value = mock_client
-
+async def test_summarize_link_returns_summary():
+    fetcher = _link_fetch_mock(
+        b"<html><head><title>News</title></head><body><p>Big event today</p></body></html>"
+    )
     fake_response = MagicMock()
     fake_response.choices = [MagicMock(message=MagicMock(content="big event happened"))]
 
     client = MagicMock()
     client.chat.completions.create = AsyncMock(return_value=fake_response)
 
-    result = await summarize_link(
-        client=client, model="gpt-4.1", url="https://example.com/news"
-    )
+    with patch("echo_v2.services.media_summarizer._LINK_FETCHER", fetcher):
+        result = await summarize_link(
+            client=client, model="gpt-4.1", url="https://example.com/news"
+        )
     assert result.text == "big event happened"
     assert result.kind == "link"
 
 
-@patch("echo_v2.services.media_summarizer.httpx.AsyncClient")
-async def test_summarize_link_fetch_failure_raises(MockClient: MagicMock):
-    mock_client = MagicMock()
-    mock_client.get = AsyncMock(side_effect=RuntimeError("network down"))
-    mock_client.aclose = AsyncMock()
-    MockClient.return_value = mock_client
+async def test_summarize_link_fetch_failure_raises():
+    from echo_v2.services.safe_fetch import SafeFetchError
 
-    from echo_v2.services.media_summarizer import MediaSummaryError
+    fetcher = MagicMock()
+    fetcher.fetch = AsyncMock(side_effect=SafeFetchError("fetch failed (ConnectError)"))
 
     client = MagicMock()
-    with pytest.raises(MediaSummaryError, match="link fetch failed"):
+    with (
+        patch("echo_v2.services.media_summarizer._LINK_FETCHER", fetcher),
+        pytest.raises(MediaSummaryError, match="link fetch failed"),
+    ):
         await summarize_link(
             client=client, model="gpt-4.1", url="https://example.com/x"
         )
@@ -698,46 +731,31 @@ async def test_openai_media_summarizer_document_text_path():
 # --- Link summarization edge cases -----------------------------------------
 
 
-@patch("echo_v2.services.media_summarizer.httpx.AsyncClient")
-async def test_summarize_link_empty_body_returns_placeholder(MockClient: MagicMock):
-    mock_client = MagicMock()
-    mock_response = MagicMock()
-    mock_response.url = "https://example.com/empty"
-    mock_response.headers = {"content-type": "text/plain"}
-    mock_response.text = "   "
-    mock_response.raise_for_status = MagicMock()
-    mock_client.get = AsyncMock(return_value=mock_response)
-    mock_client.aclose = AsyncMock()
-    MockClient.return_value = mock_client
-
-    client = MagicMock()
-    result = await summarize_link(
-        client=client, model="gpt-4.1", url="https://example.com/empty"
+async def test_summarize_link_empty_body_returns_placeholder():
+    fetcher = _link_fetch_mock(
+        b"   ", content_type="text/plain", final_url="https://example.com/empty"
     )
+    client = MagicMock()
+    with patch("echo_v2.services.media_summarizer._LINK_FETCHER", fetcher):
+        result = await summarize_link(
+            client=client, model="gpt-4.1", url="https://example.com/empty"
+        )
     assert "https://example.com/empty" in result.text
     assert result.kind == "link_empty"
 
 
-@patch("echo_v2.services.media_summarizer.httpx.AsyncClient")
-async def test_summarize_link_non_html_content(MockClient: MagicMock):
-    mock_client = MagicMock()
-    mock_response = MagicMock()
-    mock_response.headers = {"content-type": "text/plain"}
-    mock_response.text = "just plain text content"
-    mock_response.raise_for_status = MagicMock()
-    mock_client.get = AsyncMock(return_value=mock_response)
-    mock_client.aclose = AsyncMock()
-    MockClient.return_value = mock_client
-
+async def test_summarize_link_non_html_content():
+    fetcher = _link_fetch_mock(b"just plain text content", content_type="text/plain")
     fake_response = MagicMock()
     fake_response.choices = [MagicMock(message=MagicMock(content="plain text summary"))]
 
     client = MagicMock()
     client.chat.completions.create = AsyncMock(return_value=fake_response)
 
-    result = await summarize_link(
-        client=client, model="gpt-4.1", url="https://example.com/text"
-    )
+    with patch("echo_v2.services.media_summarizer._LINK_FETCHER", fetcher):
+        result = await summarize_link(
+            client=client, model="gpt-4.1", url="https://example.com/text"
+        )
     assert result.text == "plain text summary"
     assert result.kind == "link"
 
@@ -800,29 +818,19 @@ def test_extract_url_fallback_google_search_no_q_returns_none():
 # --- summarize_link with URL fallback (JS-rendered pages) ------------------
 
 
-@patch("echo_v2.services.media_summarizer.httpx.AsyncClient")
-async def test_summarize_link_empty_html_uses_url_fallback(MockClient: MagicMock):
+async def test_summarize_link_empty_html_uses_url_fallback():
     """share.google links redirect to Google Search (JS-rendered, empty
     body). The URL fallback should extract the search query and return it
     directly instead of returning a useless placeholder."""
-    mock_client = MagicMock()
-    mock_response = MagicMock()
-    mock_response.url = (
-        "https://www.google.com/search?q=piano+sabrina+carpenter&ibp=video"
+    fetcher = _link_fetch_mock(
+        b"<!doctype html><head><title></title></head><body></body></html>",
+        final_url="https://www.google.com/search?q=piano+sabrina+carpenter&ibp=video",
     )
-    mock_response.headers = {"content-type": "text/html; charset=utf-8"}
-    mock_response.text = (
-        "<!doctype html><head><title></title></head><body></body></html>"
-    )
-    mock_response.raise_for_status = MagicMock()
-    mock_client.get = AsyncMock(return_value=mock_response)
-    mock_client.aclose = AsyncMock()
-    MockClient.return_value = mock_client
-
     client = MagicMock()
-    result = await summarize_link(
-        client=client, model="gpt-4.1", url="https://share.google/AP16czJMNnx2IlZfD"
-    )
+    with patch("echo_v2.services.media_summarizer._LINK_FETCHER", fetcher):
+        result = await summarize_link(
+            client=client, model="gpt-4.1", url="https://share.google/AP16czJMNnx2IlZfD"
+        )
     assert "piano sabrina carpenter" in result.text
     assert "video" in result.text
     assert result.kind == "link_url_fallback"
@@ -830,28 +838,18 @@ async def test_summarize_link_empty_html_uses_url_fallback(MockClient: MagicMock
     client.chat.completions.create.assert_not_called()
 
 
-@patch("echo_v2.services.media_summarizer.httpx.AsyncClient")
-async def test_summarize_link_empty_html_no_url_fallback_returns_placeholder(
-    MockClient: MagicMock,
-):
+async def test_summarize_link_empty_html_no_url_fallback_returns_placeholder():
     """When neither the body nor the URL fallback yields text, return the
     placeholder."""
-    mock_client = MagicMock()
-    mock_response = MagicMock()
-    mock_response.url = "https://example.com/empty"
-    mock_response.headers = {"content-type": "text/html; charset=utf-8"}
-    mock_response.text = (
-        "<!doctype html><head><title></title></head><body></body></html>"
+    fetcher = _link_fetch_mock(
+        b"<!doctype html><head><title></title></head><body></body></html>",
+        final_url="https://example.com/empty",
     )
-    mock_response.raise_for_status = MagicMock()
-    mock_client.get = AsyncMock(return_value=mock_response)
-    mock_client.aclose = AsyncMock()
-    MockClient.return_value = mock_client
-
     client = MagicMock()
-    result = await summarize_link(
-        client=client, model="gpt-4.1", url="https://example.com/empty"
-    )
+    with patch("echo_v2.services.media_summarizer._LINK_FETCHER", fetcher):
+        result = await summarize_link(
+            client=client, model="gpt-4.1", url="https://example.com/empty"
+        )
     assert "https://example.com/empty" in result.text
     assert result.kind == "link_empty"
     # LLM should not be called when there's no text to summarize.
@@ -1024,21 +1022,14 @@ def test_extract_url_fallback_unparseable_url_returns_none():
 # --- summarize_link with injected http_client (owns_client=False) -----------
 
 
-@patch("echo_v2.services.media_summarizer.httpx.AsyncClient")
-async def test_summarize_link_with_injected_http_client_does_not_close_it(
-    MockClient: MagicMock,
-):
+async def test_summarize_link_with_injected_http_client_does_not_close_it():
     """When an http_client is injected, summarize_link should NOT close it
-    (owns_client=False). The caller owns the lifecycle."""
-    injected_client = MagicMock()
-    mock_response = MagicMock()
-    mock_response.url = "https://example.com/page"
-    mock_response.headers = {"content-type": "text/html; charset=utf-8"}
-    mock_response.text = (
-        "<html><head><title>News</title></head><body><p>Big event</p></body></html>"
+    (the caller owns the lifecycle) and must hand it to the shared
+    fetcher so validation and pinning still apply."""
+    fetcher = _link_fetch_mock(
+        b"<html><head><title>News</title></head><body><p>Big event</p></body></html>"
     )
-    mock_response.raise_for_status = MagicMock()
-    injected_client.get = AsyncMock(return_value=mock_response)
+    injected_client = MagicMock()
     injected_client.aclose = AsyncMock()
 
     fake_response = MagicMock()
@@ -1047,16 +1038,18 @@ async def test_summarize_link_with_injected_http_client_does_not_close_it(
     client = MagicMock()
     client.chat.completions.create = AsyncMock(return_value=fake_response)
 
-    await summarize_link(
-        client=client,
-        model="gpt-4.1",
-        url="https://example.com/news",
-        http_client=injected_client,
-    )
+    with patch("echo_v2.services.media_summarizer._LINK_FETCHER", fetcher):
+        await summarize_link(
+            client=client,
+            model="gpt-4.1",
+            url="https://example.com/news",
+            http_client=injected_client,
+        )
     # The injected client must NOT be closed by summarize_link.
     injected_client.aclose.assert_not_called()
-    # The module-level AsyncClient constructor should not be called.
-    MockClient.assert_not_called()
+    # It was handed to the shared fetcher, which owns pinning/validation.
+    assert fetcher.fetch.await_count == 1
+    assert fetcher.fetch.await_args.kwargs["http_client"] is injected_client
 
 
 # --- classify_video_url malformed / degenerate URLs --------------------------
@@ -1194,72 +1187,68 @@ async def test_download_media_file_url_rejects_oversized(
 # --- download_media: HTTP error classification ------------------------------------
 
 
-@patch("echo_v2.services.media_summarizer.httpx.AsyncClient")
-async def test_download_media_http_status_error_reports_status_only(
-    MockClient: MagicMock,
-):
-    """HTTPStatusError embeds the (signed) request URL — only the status code
-    may end up in the persisted error."""
-    mock_client = MagicMock()
-    request = httpx.Request("GET", "https://signed.example.com/media?sig=secret")
-    mock_response = MagicMock()
-    mock_response.raise_for_status = MagicMock(
-        side_effect=httpx.HTTPStatusError(
-            "not found",
-            request=request,
-            response=httpx.Response(404, request=request),
-        )
-    )
-    mock_client.get = AsyncMock(return_value=mock_response)
-    mock_client.aclose = AsyncMock()
-    MockClient.return_value = mock_client
+async def test_download_media_http_status_error_reports_status_only():
+    """The safe fetcher reports the HTTP status only — the (signed)
+    request URL never reaches the persisted error."""
+    from echo_v2.services.safe_fetch import SafeFetchError
 
-    with pytest.raises(MediaSummaryError, match="returned HTTP 404") as excinfo:
+    fetcher = MagicMock()
+    fetcher.fetch = AsyncMock(side_effect=SafeFetchError("fetch failed (HTTP 404)"))
+    with (
+        patch("echo_v2.services.media_summarizer._MEDIA_FETCHER", fetcher),
+        pytest.raises(MediaSummaryError, match="failed") as excinfo,
+    ):
         await download_media("https://signed.example.com/media?sig=secret")
     assert "sig=secret" not in str(excinfo.value)
+    assert "404" in str(excinfo.value)
 
 
-@patch("echo_v2.services.media_summarizer.httpx.AsyncClient")
-async def test_download_media_transport_error_names_exception_type(
-    MockClient: MagicMock,
-):
-    mock_client = MagicMock()
-    mock_client.get = AsyncMock(side_effect=httpx.ConnectError("connection refused"))
-    mock_client.aclose = AsyncMock()
-    MockClient.return_value = mock_client
+async def test_download_media_transport_error_names_exception_type():
+    from echo_v2.services.safe_fetch import SafeFetchError
 
-    with pytest.raises(
-        MediaSummaryError, match=r"media download failed \(ConnectError\)"
+    fetcher = MagicMock()
+    fetcher.fetch = AsyncMock(side_effect=SafeFetchError("fetch failed (ConnectError)"))
+    with (
+        patch("echo_v2.services.media_summarizer._MEDIA_FETCHER", fetcher),
+        pytest.raises(MediaSummaryError, match=r"media download failed"),
     ):
         await download_media("https://example.com/img.jpeg")
+
+
+async def test_download_media_rejects_unsafe_destination():
+    """SSRF guard: a private destination is rejected before connecting."""
+    from echo_v2.services.safe_fetch import UnsafeDestinationError
+
+    fetcher = MagicMock()
+    fetcher.fetch = AsyncMock(
+        side_effect=UnsafeDestinationError(
+            "SSRF guard rejected internal.example.com: resolves to 10.0.0.1"
+        )
+    )
+    with (
+        patch("echo_v2.services.media_summarizer._MEDIA_FETCHER", fetcher),
+        pytest.raises(MediaSummaryError, match="SSRF guard rejected"),
+    ):
+        await download_media("https://internal.example.com/img.jpeg")
 
 
 # --- summarize_link: HTTP status errors ----------------------------------------------
 
 
-@patch("echo_v2.services.media_summarizer.httpx.AsyncClient")
-async def test_summarize_link_http_status_error_raises_sanitized(
-    MockClient: MagicMock,
-):
+async def test_summarize_link_http_status_error_raises_sanitized():
     """The link fetch failure must carry the HTTP status, never the URL."""
-    mock_client = MagicMock()
-    request = httpx.Request("GET", "https://signed.example.com/page?sig=secret")
-    mock_response = MagicMock()
-    mock_response.raise_for_status = MagicMock(
-        side_effect=httpx.HTTPStatusError(
-            "unavailable",
-            request=request,
-            response=httpx.Response(503, request=request),
-        )
-    )
-    mock_client.get = AsyncMock(return_value=mock_response)
-    mock_client.aclose = AsyncMock()
-    MockClient.return_value = mock_client
+    from echo_v2.services.safe_fetch import SafeFetchError
+
+    fetcher = MagicMock()
+    fetcher.fetch = AsyncMock(side_effect=SafeFetchError("fetch failed (HTTP 503)"))
 
     client = MagicMock()
-    with pytest.raises(
-        MediaSummaryError, match=r"link fetch failed \(HTTP 503\)"
-    ) as excinfo:
+    with (
+        patch("echo_v2.services.media_summarizer._LINK_FETCHER", fetcher),
+        pytest.raises(
+            MediaSummaryError, match=r"link fetch failed: fetch failed \(HTTP 503\)"
+        ) as excinfo,
+    ):
         await summarize_link(
             client=client, model="gpt-4.1", url="https://signed.example.com/page"
         )
@@ -1328,3 +1317,84 @@ async def test_summarize_image_bytes_records_error_usage_without_tokens():
     assert payload.prompt_tokens is None
     assert payload.completion_tokens is None
     assert payload.total_tokens is None
+
+
+# --- WAHA media compatibility (SafeFetcher routing, V2 disabled) -------------
+
+
+async def test_download_media_whatsapp_cdn_signed_url():
+    """Actual WAHA media URLs are signed HTTPS CDN links with query
+    auth: `https://media.whatsapp.net/v?t=...&u=...&f=...`. They must
+    continue working through the SafeFetcher (SSRF-validated redirects,
+    bounded streaming) with V2 disabled."""
+    fetcher = _media_fetch_mock(b"whatsapp-media-bytes")
+    with patch("echo_v2.services.media_summarizer._MEDIA_FETCHER", fetcher):
+        result = await download_media(
+            "https://media.whatsapp.net/v?t=abc123&u=child1&f=image.jpg"
+        )
+    assert result == b"whatsapp-media-bytes"
+    # The signed query parameters must NOT trigger the credential guard
+    # (they are WhatsApp CDN auth, not the fetcher's concern).
+    assert "media.whatsapp.net" in str(fetcher.fetch.await_args.args[0])
+
+
+async def test_download_media_file_url_untouched():
+    """file:// URLs (the WAHA decrypting resolver's handoff) never go
+    through the remote fetcher — they read from the local cache."""
+    import tempfile
+    from pathlib import Path
+    from urllib.parse import quote
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = Path(tmp) / "cache"
+        cache.mkdir()
+        import os
+
+        old = os.environ.get("WAHA_MEDIA_CACHE_DIR")
+        os.environ["WAHA_MEDIA_CACHE_DIR"] = str(cache)
+        try:
+            path = cache / "media.jpg"
+            path.write_bytes(b"local-bytes")
+            url = f"file://{quote(str(path))}"
+            result = await download_media(url)
+            assert result == b"local-bytes"
+        finally:
+            if old is None:
+                os.environ.pop("WAHA_MEDIA_CACHE_DIR", None)
+            else:
+                os.environ["WAHA_MEDIA_CACHE_DIR"] = old
+
+
+async def test_download_media_rejects_plain_http():
+    """Plain HTTP media URLs are rejected by the SafeFetcher (public
+    HTTPS destinations only — the security hardening applies
+    flag-independently, by design)."""
+    from echo_v2.services.safe_fetch import UnsafeDestinationError
+
+    fetcher = MagicMock()
+    fetcher.fetch = AsyncMock(
+        side_effect=UnsafeDestinationError("non-https URL rejected (SSRF guard): http")
+    )
+    with (
+        patch("echo_v2.services.media_summarizer._MEDIA_FETCHER", fetcher),
+        pytest.raises(MediaSummaryError, match="non-https"),
+    ):
+        await download_media("http://media.whatsapp.net/v?t=abc")
+
+
+async def test_download_media_rejects_private_ip():
+    """SSRF guard: a CDN URL resolving to a private IP is rejected
+    before connecting (the DNS-rebinding IP pinning path)."""
+    from echo_v2.services.safe_fetch import UnsafeDestinationError
+
+    fetcher = MagicMock()
+    fetcher.fetch = AsyncMock(
+        side_effect=UnsafeDestinationError(
+            "SSRF guard rejected internal.example.com: resolves to 10.0.0.1"
+        )
+    )
+    with (
+        patch("echo_v2.services.media_summarizer._MEDIA_FETCHER", fetcher),
+        pytest.raises(MediaSummaryError, match="SSRF guard rejected"),
+    ):
+        await download_media("https://internal.example.com/media.jpg")

@@ -35,18 +35,28 @@ are replaced with deterministic domain-separated HMAC tokens BEFORE the
 model call and in the persisted text. Raw values never reach logs,
 exception messages, telemetry or debug dumps.
 
-Failure contract: a chat group that cannot be pseudonymized
-(``review_required`` / ``unresolved`` detector outcomes, invalid sender
-identities, malformed envelopes) holds its messages — nothing raw is
-persisted, nothing is ACKed as persisted — and records a durable,
-sanitized failure row per transported triple
-(``waha_ingestion_failures``): redeliveries of the same payload are
-recognized without any model call, attempts are bounded with exponential
-backoff, and terminal records fast-fail until an operator clears them
-(the documented recovery procedure). Environmental failures (unknown
-session, missing child name, secret mismatch, database errors) hold
-WITHOUT a record — the agent's redelivery re-checks them cheaply, and
-fixing the environment recovers the messages immediately.
+Failure contract (Phase 2E PARTIAL-PSEUDONYMIZATION policy —
+uncertainty about personal names never blocks child safety monitoring):
+personal-name uncertainty (ambiguous mentions, coverage gaps, refused
+name links, same-name ambiguity) is a PARTIAL outcome — the validated
+replacements apply independently, unresolved names stay verbatim, the
+messages commit and ACK, and the batch outcome carries aggregate
+fully/partially-pseudonymized and unresolved-name-mention counts
+(never a raw name). Technical privacy failures, registry integrity
+failures, invalid sender identities and malformed envelopes remain
+FAIL-CLOSED holds with durable, sanitized failure rows per transported
+triple (``waha_ingestion_failures``): redeliveries of the same payload
+are recognized without any model call, attempts are bounded with
+exponential backoff, and a TERMINAL record whose code is model-unusable
+(provider/deadline/mismatch/invalid-plan/structural) routes to the
+deterministic-identifier-only FALLBACK — technical identifiers stay
+mandatorily redacted, unresolved personal names stay verbatim, no model
+output is persisted — while every other terminal code fast-fails until
+an operator clears it (the documented recovery procedure).
+Environmental failures (unknown session, missing child name, secret
+mismatch, database errors) hold WITHOUT a record — the agent's
+redelivery re-checks them cheaply, and fixing the environment recovers
+the messages immediately.
 
 Model calls never run inside a database transaction. Concurrent work
 per chat is fenced by the E-registry version compare-and-swap (a stale
@@ -145,6 +155,26 @@ DEFAULT_WAHA_STABLE_BACKOFF_SECONDS = 60
 #: E-registry compare-and-swap retries (a concurrent batch for the same
 #: chat committed first; the caller reloads state and re-runs).
 DEFAULT_WAHA_STABLE_STALE_RETRIES = 3
+
+#: Model-unusable failure codes (Phase 2E partial-pseudonymization
+#: policy, point 5): after the bounded redelivery attempts exhaust, a
+#: message whose pseudonymization failed for one of these codes ingests
+#: through the deterministic-identifier-only FALLBACK — the technical
+#: identifiers stay mandatorily redacted, unresolved personal names
+#: stay verbatim, and no model output is persisted. Every other code
+#: (technical privacy, registry integrity, invalid envelopes) remains
+#: fail-closed.
+WAHA_STABLE_FALLBACK_ELIGIBLE_CODES = frozenset(
+    {
+        "provider_error",
+        "deadline_exceeded",
+        "model_mismatch",
+        "invalid_plan",
+        "Unknown mention message",
+        "Exact mention occurrence not found",
+        "Overlapping or duplicate mentions",
+    }
+)
 
 #: The sanitized-payload media type → GOWS message key (the parser's
 #: ``_MEDIA_KEYS`` inverse). Only these media fields survive into the
@@ -391,6 +421,10 @@ class WahaStableBatchOutcome:
     review_required: int = 0
     registry_conflicts: int = 0
     stale_retries: int = 0
+    fully_pseudonymized: int = 0
+    partially_pseudonymized: int = 0
+    unresolved_name_mentions: int = 0
+    model_unavailable_fallback: int = 0
 
 
 @dataclass
@@ -404,6 +438,7 @@ class _Prepared:
     scope: str
     server: str
     history_sync: bool
+    fallback: bool = False
     sender_identity: str | None = None
     label: str | None = None
 
@@ -421,6 +456,10 @@ class _BatchStats:
     review_required: int = 0
     registry_conflicts: int = 0
     stale_retries: int = 0
+    fully_pseudonymized: int = 0
+    partially_pseudonymized: int = 0
+    unresolved_name_mentions: int = 0
+    model_unavailable_fallback: int = 0
 
     def observe(self, result: GuardPseudonymizationResult) -> None:
         self.model_calls += result.calls
@@ -429,6 +468,20 @@ class _BatchStats:
             self.input_tokens = (self.input_tokens or 0) + result.input_tokens
         if result.output_tokens is not None:
             self.output_tokens = (self.output_tokens or 0) + result.output_tokens
+        if result.status == "ready" and result.messages is not None:
+            # Per-message partial classification (aggregate telemetry only
+            # — no raw names; the Phase 2E policy's recall measurement).
+            self.fully_pseudonymized += sum(
+                1
+                for message in result.messages
+                if not result.unresolved_by_message.get(message.message_id)
+            )
+            self.partially_pseudonymized += sum(
+                1
+                for message in result.messages
+                if result.unresolved_by_message.get(message.message_id)
+            )
+            self.unresolved_name_mentions += result.unresolved_name_mentions
 
 
 class WahaStableIngestionService:
@@ -503,14 +556,17 @@ class WahaStableIngestionService:
                 candidates.append(message)
 
         # -- failure-record gate (terminally held / backed-off) ---------
-        work, gated_held = await self._gate_failures(candidates)
+        work, gated_held, fallback = await self._gate_failures(candidates)
         held.extend(gated_held)
 
         # -- parse the raw envelopes (transient, never logged) ----------
         parsed: list[tuple[WahaInboxMessage, WahaEnvelopeFields]] = []
-        for message in work:
+        fallback_messages: list[WahaInboxMessage] = []
+        for message in (*work, *fallback):
             try:
                 parsed.append((message, parse_envelope_fields(message.data)))
+                if message in fallback:
+                    fallback_messages.append(message)
             except (ValueError, TypeError):
                 held.append(WahaHeldMessage(message, "envelope_invalid", True))
 
@@ -534,6 +590,7 @@ class WahaStableIngestionService:
         newsletter: list[WahaInboxMessage] = []
 
         # -- per-message identity resolution (transient) -----------------
+        fallback_ids = {m.message_id for m in fallback}
         prepared: list[_Prepared] = []
         for message, fields in parsed:
             connection = connections.get(message.session)
@@ -574,6 +631,7 @@ class WahaStableIngestionService:
                     scope=scope,
                     server=chat_server_of(chat.value),
                     history_sync=history_sync,
+                    fallback=message.message_id in fallback_ids,
                     sender_identity=sender_identity,
                 )
             )
@@ -623,6 +681,10 @@ class WahaStableIngestionService:
             review_required=stats.review_required,
             registry_conflicts=stats.registry_conflicts,
             stale_retries=stats.stale_retries,
+            fully_pseudonymized=stats.fully_pseudonymized,
+            partially_pseudonymized=stats.partially_pseudonymized,
+            unresolved_name_mentions=stats.unresolved_name_mentions,
+            model_unavailable_fallback=stats.model_unavailable_fallback,
         )
 
     # -- identity resolution ----------------------------------------------
@@ -653,27 +715,42 @@ class WahaStableIngestionService:
 
     async def _gate_failures(
         self, candidates: Sequence[WahaInboxMessage]
-    ) -> tuple[list[WahaInboxMessage], list[WahaHeldMessage]]:
-        """Split candidates into failure-gated holds and re-attemptable work.
+    ) -> tuple[list[WahaInboxMessage], list[WahaHeldMessage], list[WahaInboxMessage]]:
+        """Split candidates into failure-gated holds, fallback work and
+        re-attemptable work.
 
         A terminally held payload, or one inside its backoff window,
         fast-fails WITHOUT any model call — the bounded-retry contract.
+        A TERMINAL record whose code is model-unusable
+        (``WAHA_STABLE_FALLBACK_ELIGIBLE_CODES``) has exhausted its
+        bounded retries and routes to the deterministic-identifier-only
+        FALLBACK (Phase 2E policy point 5) instead of holding forever:
+        technical identifiers stay redacted, unresolved personal names
+        stay verbatim, and no model output is persisted.
         """
         if not candidates:
-            return list(candidates), []
+            return list(candidates), [], []
         records = await self._failures.get_many(
             [(m.session, m.message_id, m.sha256) for m in candidates]
         )
         now = datetime.now(timezone.utc)
         work: list[WahaInboxMessage] = []
         gated_held: list[WahaHeldMessage] = []
+        fallback: list[WahaInboxMessage] = []
         for message in candidates:
             record = records.get((message.session, message.message_id, message.sha256))
-            if record is not None and (record.terminal or now < record.next_retry_at):
-                # A gate outcome is NOT a processing attempt: the retry
-                # counter is never incremented without an actual model
-                # attempt (recorded=False — the record keeps its own
-                # attempt count and backoff schedule).
+            if record is not None and record.terminal:
+                if record.failure_code in WAHA_STABLE_FALLBACK_ELIGIBLE_CODES:
+                    fallback.append(message)
+                else:
+                    # A gate outcome is NOT a processing attempt: the
+                    # retry counter is never incremented without an actual
+                    # model attempt (recorded=False — the record keeps its
+                    # own attempt count and backoff schedule).
+                    gated_held.append(
+                        WahaHeldMessage(message, record.failure_code, False)
+                    )
+            elif record is not None and now < record.next_retry_at:
                 gated_held.append(WahaHeldMessage(message, record.failure_code, False))
             else:
                 work.append(message)
@@ -683,7 +760,13 @@ class WahaStableIngestionService:
                 len(gated_held),
                 len(work),
             )
-        return work, gated_held
+        if fallback:
+            _logger.info(
+                "waha stable ingestion fallback (bounded retries exhausted)"
+                " fallback=%d",
+                len(fallback),
+            )
+        return work, gated_held, fallback
 
     async def _record_failures(
         self, held: Sequence[WahaHeldMessage], batch_id: str
@@ -749,13 +832,17 @@ class WahaStableIngestionService:
             )
         )
 
+        fallback_items = [p for p in items if p.fallback]
         model_items = [
             p
             for p in items
-            if not p.history_sync and not excluded and (p.fields.text or "").strip()
+            if not p.history_sync
+            and not excluded
+            and not p.fallback
+            and (p.fields.text or "").strip()
         ]
         model_ids = {id(p) for p in model_items}
-        passthrough = [p for p in items if id(p) not in model_ids]
+        passthrough = [p for p in items if id(p) not in model_ids and not p.fallback]
 
         try:
             return await self._run_group(
@@ -766,6 +853,7 @@ class WahaStableIngestionService:
                 excluded,
                 model_items,
                 passthrough,
+                fallback_items,
                 stats,
             )
         except GuardIdentityExhaustionError:
@@ -821,6 +909,7 @@ class WahaStableIngestionService:
         excluded: bool,
         model_items: list[_Prepared],
         passthrough: list[_Prepared],
+        fallback_items: list[_Prepared],
         stats: _BatchStats,
     ) -> tuple[list[WahaInboxMessage], WahaBatchIngestResult, list[WahaHeldMessage]]:
         suppress = _SUPPRESS_EXCLUDED_CHAT if excluded else None
@@ -831,9 +920,10 @@ class WahaStableIngestionService:
         # P — a person previously only MENTIONED keeps their P when they
         # start sending — exclusively: distinct WhatsApp senders are
         # never merged because their names match.
+        labeled_items = model_items + passthrough + fallback_items
         senders: list[tuple[str | None, str | None]] = []
         seen: set[str] = set()
-        for item in model_items + passthrough:
+        for item in labeled_items:
             identity = item.sender_identity
             if identity is not None and identity not in seen:
                 seen.add(identity)
@@ -842,7 +932,7 @@ class WahaStableIngestionService:
             resolution = await self._identity_registry.resolve_or_allocate_senders(
                 child_id, canonical_chat, senders
             )
-            for item in model_items + passthrough:
+            for item in labeled_items:
                 if item.sender_identity is not None:
                     item.label = resolution.labels[item.sender_identity]
 
@@ -851,9 +941,41 @@ class WahaStableIngestionService:
         # name-to-P mapping is never persisted; participants without a
         # name-shaped push name in this batch have no entry).
         roster: dict[str, list[str]] = {}
-        for item in model_items + passthrough:
+        for item in labeled_items:
             if item.is_inbound and item.label and not item.history_sync:
                 self._add_roster_alias(roster, item.label, item.fields.push_name)
+
+        # The deterministic-identifier-only FALLBACK rows (Phase 2E
+        # policy point 5): bounded model retries exhausted; ingestion
+        # proceeds with mandatory technical redaction and unresolved
+        # personal names verbatim — no model output is persisted, no
+        # name keys staged, monitoring continues. They commit right
+        # here (they need no context, child name or model call — only
+        # the P labels allocated above) so a later model failure can
+        # never hold them again.
+        persisted: list[WahaInboxMessage] = []
+        inserted = updated = 0
+        fallback_rows = [
+            self._sanitized_row(
+                p,
+                chat_id,
+                redact_text_identifiers(p.fields.text or "", self._secret),
+                None,
+            )
+            for p in fallback_items
+        ]
+        if fallback_rows:
+            fallback_result = await self._commit_rows(
+                batch_id,
+                fallback_rows,
+                child_id=child_id,
+                canonical_chat=canonical_chat,
+                staging=None,
+            )
+            persisted.extend(fallback_rows)
+            inserted += fallback_result.inserted
+            updated += fallback_result.updated
+            stats.model_unavailable_fallback += len(fallback_rows)
 
         # -- previously pseudonymized context (byte-identical) ----------
         context: list[GuardPseudonymizationMessage] = []
@@ -899,15 +1021,14 @@ class WahaStableIngestionService:
                 )
 
         # -- chunks: ≤ MAX_NEW_MESSAGES model messages each ------------
-        persisted: list[WahaInboxMessage] = []
-        inserted = updated = 0
         chunks = [
             model_items[i : i + MAX_NEW_MESSAGES]
             for i in range(0, len(model_items), MAX_NEW_MESSAGES)
         ]
         if not chunks:
             # No model work: commit the sanitized pass-through rows
-            # directly (no registry state touched).
+            # directly (the fallback rows already committed above; no
+            # registry state touched).
             sanitized_rows = [
                 self._sanitized_row(p, chat_id, None, suppress) for p in passthrough
             ]
@@ -1027,7 +1148,7 @@ class WahaStableIngestionService:
             stats.observe(result)
             await self._record_ai_usage(child_id, state.scope, result)
             if result.status != "ready" or result.messages is None:
-                if result.status == "review_required":
+                if result.status == "review_required":  # pragma: no cover
                     stats.review_required += 1
                 return _ChunkHeld(result.failure_code or result.status)
             assert result.staged_entities is not None

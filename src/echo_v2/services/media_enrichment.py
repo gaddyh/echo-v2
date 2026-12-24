@@ -64,6 +64,11 @@ class EnrichedMessage:
     message: Message
     enrichment: MessageEnrichment | None = None
     effective_text: str = ""
+    #: The LINK_EVIDENCE row for the same message (multi-target
+    #: enrichment): structured per-link evidence under its own
+    #: enrichment version, produced by the LinkEvidenceProducer when
+    #: configured. ``None`` keeps the historical single-target shape.
+    link_evidence: MessageEnrichment | None = None
 
     @property
     def usable_evidence(self) -> bool:
@@ -72,6 +77,44 @@ class EnrichedMessage:
     @property
     def incomplete(self) -> bool:
         return self.enrichment is not None and self.enrichment.is_incomplete
+
+
+class _LinkBudget:
+    """Per-batch (analysis window) link-evidence production budget."""
+
+    def __init__(self, limit: int | None) -> None:
+        self._limit = limit
+        self._remaining: int = limit if limit is not None else 10**9
+
+    def take(self) -> bool:
+        if self._remaining <= 0:
+            return False
+        self._remaining -= 1
+        return True
+
+
+class _OptionalImageBudget:
+    """Per-batch image-inspection budget (unlimited when None)."""
+
+    def __init__(self, limit: int | None) -> None:
+        from echo_v2.services.link_evidence import ImageBudget
+
+        self._budget = ImageBudget(limit) if limit is not None else None
+
+    @property
+    def remaining(self) -> int:
+        if self._budget is None:
+            return 10**9
+        return self._budget.remaining
+
+    @property
+    def exhausted(self) -> bool:
+        return self._budget is not None and self._budget.exhausted
+
+    def take(self, count: int = 1) -> bool:
+        if self._budget is None:
+            return True
+        return self._budget.take(count)
 
 
 class MediaEnrichmentService:
@@ -92,6 +135,10 @@ class MediaEnrichmentService:
         video_link_enabled: bool = False,
         video_link_enrichment_version: str | None = None,
         derived_text_transform: DerivedTextTransform | None = None,
+        link_evidence_producer: Any | None = None,
+        link_evidence_version: str | None = None,
+        link_budget_per_batch: int | None = None,
+        image_budget_per_batch: int | None = None,
     ) -> None:
         self._messages = message_repo
         self._enrichments = enrichment_repo
@@ -113,6 +160,24 @@ class MediaEnrichmentService:
         # own retry/backoff machinery drives bounded retries (the raw
         # derived text is never persisted).
         self._derived_text_transform = derived_text_transform
+        # Newsletter V2 (None keeps the historical behavior
+        # byte-identical): the multi-link evidence producer. When set,
+        # text messages with URLs target LINK_EVIDENCE (structured,
+        # every link) instead of the first-URL LINK_SUMMARY, and media
+        # messages with caption URLs gain a LINK_EVIDENCE row alongside
+        # their media-summary row (own enrichment version = own row).
+        # Claiming, retries, backoff and terminal classification for
+        # both targets run through THIS service's machinery — one
+        # enrichment mechanism, multiple consumers.
+        self._link_producer = link_evidence_producer
+        self._link_version = link_evidence_version
+        # Per-batch (analysis window) budgets for the LINK_EVIDENCE
+        # target: None = unlimited (the historical behavior for every
+        # service without the producer). Checked BEFORE claiming, so a
+        # budget-deferred message consumes no attempt and stays
+        # eligible automatically at the next batch (across days).
+        self._link_budget_per_batch = link_budget_per_batch
+        self._image_budget_per_batch = image_budget_per_batch
 
     async def _record_event(self, event: PipelineEvent) -> None:
         if self._pipeline_events is None:
@@ -154,7 +219,12 @@ class MediaEnrichmentService:
             self._version,
             [message.id for message in messages],
         )
-        results = [await self._enrich_message(message) for message in messages]
+        link_budget = _LinkBudget(self._link_budget_per_batch)
+        image_budget = _OptionalImageBudget(self._image_budget_per_batch)
+        results = [
+            await self._enrich_message(message, link_budget, image_budget)
+            for message in messages
+        ]
         _logger.info(
             "media enrichment batch complete count=%d statuses=%s",
             len(results),
@@ -167,7 +237,39 @@ class MediaEnrichmentService:
         )
         return results
 
-    async def _enrich_message(self, message: Message) -> EnrichedMessage:
+    async def _enrich_message(
+        self,
+        message: Message,
+        link_budget: _LinkBudget,
+        image_budget: _OptionalImageBudget,
+    ) -> EnrichedMessage:
+        """Enrich one message: the primary media target, then the
+        multi-link evidence target (when the producer is configured).
+
+        Document-content URLs: the primary target (document summary)
+        runs first in the multi-target order, so its completed text is
+        available for URL extraction by the link producer. Documents
+        whose extraction completes AFTER their initial link inspection
+        trigger a re-enrichment on the next batch (the link row stays
+        retryable; the producer sees the newly available document text).
+        """
+        enriched = await self._enrich_primary_target(message)
+        document_text = None
+        if (
+            message.message_type == "document"
+            and enriched.enrichment is not None
+            and enriched.enrichment.status is EnrichmentStatus.COMPLETED
+            and enriched.enrichment.text
+        ):
+            document_text = enriched.enrichment.text
+        link_row = await self._enrich_link_evidence(
+            message, link_budget, image_budget, document_text=document_text
+        )
+        if link_row is not None:
+            return dataclasses.replace(enriched, link_evidence=link_row)
+        return enriched
+
+    async def _enrich_primary_target(self, message: Message) -> EnrichedMessage:
         started = time.monotonic()
         target = self._target(message)
         version = self._version_for(message, target)
@@ -437,6 +539,231 @@ class MediaEnrichmentService:
             )
             return EnrichedMessage(message, result, message.text or "")
 
+    async def _enrich_link_evidence(
+        self,
+        message: Message,
+        link_budget: _LinkBudget,
+        image_budget: _OptionalImageBudget,
+        *,
+        document_text: str | None = None,
+    ) -> MessageEnrichment | None:
+        """Run the LINK_EVIDENCE target for one message.
+
+        The same claim/lease/retry/terminal machinery as the primary
+        target, under the link evidence's own enrichment version (a
+        separate row — a media message can carry both its media summary
+        and its link evidence). Returns ``None`` when the producer is
+        not configured or the message text carries no HTTPS URLs.
+        """
+        from echo_v2.services.link_evidence import message_urls
+
+        if self._link_producer is None or self._link_version is None:
+            return None
+        # URLs may live in the message text (captions) OR inside the
+        # document content (the enrichment text).
+        if not message_urls(message.text) and not message_urls(document_text or ""):
+            return None
+        version = self._link_version
+        current = await self._enrichments.get(
+            message_id=message.id, enrichment_version=version
+        )
+        # Completed and terminal rows are returned WITHOUT consuming the
+        # window budget: they are already-done work (cached), and
+        # consuming budget for them would starve pending records that
+        # still need processing.
+        if current is not None and current.status is EnrichmentStatus.COMPLETED:
+            return current
+        if current is not None and current.status is EnrichmentStatus.TERMINAL:
+            return current
+        # Window budget gate BEFORE claiming: a deferred message
+        # consumes no attempt and stays pending (automatically
+        # eligible at the next batch, across day boundaries). Only
+        # messages that actually NEED processing consume budget.
+        if not link_budget.take():
+            return None
+        now = datetime.now(timezone.utc)
+        if (
+            current is not None
+            and current.next_retry_at is not None
+            and current.next_retry_at > now
+        ):
+            return current
+        owner = str(uuid.uuid4())
+        claimed = await self._enrichments.claim(
+            message_id=message.id,
+            enrichment_version=version,
+            owner=owner,
+            lease_seconds=self._lease_seconds,
+            now=now,
+        )
+        if claimed is None or claimed.lease_owner != owner:
+            current = await self._enrichments.get(
+                message_id=message.id, enrichment_version=version
+            )
+            return current
+        started = time.monotonic()
+        try:
+            # Pass the previously persisted evidence (the message's own
+            # row is the source of truth for partial evidence — the
+            # producer reuses successful inspections and retries only
+            # the missing/failed links).
+            previous_evidence = current.text if current is not None else None
+            text = await self._link_producer.produce(
+                message,
+                image_budget=image_budget,
+                document_text=document_text,
+                previous_evidence=previous_evidence,
+            )
+            if not text.strip():
+                raise RuntimeError("link evidence producer returned empty text")
+            if self._derived_text_transform is not None:
+                text = await self._derived_text_transform(message, text)
+            completed = await self._enrichments.complete(
+                message_id=message.id,
+                enrichment_version=version,
+                owner=owner,
+                kind=EnrichmentKind.LINK_EVIDENCE,
+                text=text,
+                model=None,
+                now=datetime.now(timezone.utc),
+            )
+            if not completed:
+                _logger.warning(
+                    "link evidence completion lost message_id=%s", message.id
+                )
+            result = await self._enrichments.get(
+                message_id=message.id, enrichment_version=version
+            )
+            await self._record_event(
+                PipelineEvent(
+                    event_name="media.enrichment.completed",
+                    pipeline="media_enrichment",
+                    status="completed",
+                    message_id=message.id,
+                    attempt=claimed.attempts,
+                    duration_ms=(time.monotonic() - started) * 1000,
+                    metadata={"kind": EnrichmentKind.LINK_EVIDENCE.value},
+                )
+            )
+            return result
+        except Exception as exc:  # noqa: BLE001 - the retry ladder owns failures
+            from echo_v2.services.link_evidence import (
+                LinkBudgetDeferred,
+                LinkEvidenceIncomplete,
+            )
+
+            if isinstance(exc, LinkEvidenceIncomplete) and not isinstance(
+                exc, LinkBudgetDeferred
+            ):
+                # Partial evidence: persist the successful inspections on
+                # the message's own row (the source of truth — including
+                # links ineligible for cross-child sharing) while the
+                # retryable gaps keep the failure ladder running.
+                attempts = claimed.attempts
+                terminal = attempts >= self._max_attempts
+                retry_at = (
+                    None
+                    if terminal
+                    else datetime.now(timezone.utc)
+                    + timedelta(seconds=self._retry_base * (2 ** max(0, attempts - 1)))
+                )
+                await self._enrichments.fail(
+                    message_id=message.id,
+                    enrichment_version=version,
+                    owner=owner,
+                    error=str(exc),
+                    next_retry_at=retry_at,
+                    terminal=terminal,
+                    now=datetime.now(timezone.utc),
+                    text=exc.payload,
+                )
+                _logger.warning(
+                    "link evidence partial message_id=%s attempts=%d retry_at=%s",
+                    message.id,
+                    attempts,
+                    retry_at,
+                )
+                result = await self._enrichments.get(
+                    message_id=message.id, enrichment_version=version
+                )
+                await self._record_event(
+                    PipelineEvent(
+                        event_name="media.enrichment.failed",
+                        pipeline="media_enrichment",
+                        status="terminal" if terminal else "retryable",
+                        message_id=message.id,
+                        attempt=attempts,
+                        duration_ms=(time.monotonic() - started) * 1000,
+                        error_type=type(exc).__name__,
+                        error_message=str(exc),
+                        metadata={"kind": EnrichmentKind.LINK_EVIDENCE.value},
+                    )
+                )
+                return result
+            if isinstance(exc, LinkBudgetDeferred):
+                # Budget deferral is NOT a failed attempt: restore the
+                # row to pending with the deferral cadence, PRESERVING
+                # the partial payload on the message's own row (the
+                # source of truth — the shared cache is only an
+                # optimization). Only the missing work is retried.
+                await self._enrichments.defer(
+                    message_id=message.id,
+                    enrichment_version=version,
+                    owner=owner,
+                    next_retry_at=datetime.now(timezone.utc)
+                    + timedelta(seconds=self._retry_base),
+                    now=datetime.now(timezone.utc),
+                    text=getattr(exc, "payload", None),
+                )
+                _logger.info(
+                    "link evidence deferred by budget message_id=%s", message.id
+                )
+                return await self._enrichments.get(
+                    message_id=message.id, enrichment_version=version
+                )
+            attempts = claimed.attempts
+            terminal = attempts >= self._max_attempts
+            retry_at = (
+                None
+                if terminal
+                else datetime.now(timezone.utc)
+                + timedelta(seconds=self._retry_base * (2 ** max(0, attempts - 1)))
+            )
+            await self._enrichments.fail(
+                message_id=message.id,
+                enrichment_version=version,
+                owner=owner,
+                error=str(exc),
+                next_retry_at=retry_at,
+                terminal=terminal,
+                now=datetime.now(timezone.utc),
+            )
+            _logger.warning(
+                "link evidence %s message_id=%s attempts=%d retry_at=%s error=%s",
+                "terminally_failed" if terminal else "failed",
+                message.id,
+                attempts,
+                retry_at,
+                exc,
+            )
+            result = await self._enrichments.get(
+                message_id=message.id, enrichment_version=version
+            )
+            await self._record_event(
+                PipelineEvent(
+                    event_name="media.enrichment.failed",
+                    pipeline="media_enrichment",
+                    status="terminal" if terminal else "retryable",
+                    message_id=message.id,
+                    attempt=attempts,
+                    duration_ms=(time.monotonic() - started) * 1000,
+                    error_type=type(exc).__name__,
+                    error_message=str(exc),
+                    metadata={"kind": EnrichmentKind.LINK_EVIDENCE.value},
+                )
+            )
+            return result
+
     def _target(self, message: Message) -> EnrichmentKind | None:
         if message.message_type == "audio" and not message.text:
             return EnrichmentKind.TRANSCRIPTION
@@ -444,6 +771,12 @@ class MediaEnrichmentService:
             return EnrichmentKind.MEDIA_SUMMARY
         if message.message_type in MEDIA_TYPES and not message.text:
             return EnrichmentKind.MEDIA_SUMMARY
+        if self._link_producer is not None:
+            # The multi-link evidence producer owns link inspection for
+            # this service: text messages with URLs carry a LINK_EVIDENCE
+            # row (see _enrich_link_evidence) instead of the first-URL
+            # best-effort summary.
+            return None
         if (
             self._video_link_enabled
             and message.message_type == "text"

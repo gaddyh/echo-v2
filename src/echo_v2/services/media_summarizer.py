@@ -41,8 +41,11 @@ import httpx
 
 from echo_v2.domain.ai_usage_event import AiUsageStatus, AiUsageType
 from echo_v2.services.local_media import LocalMediaError, read_local_media_url
+from echo_v2.services.safe_fetch import SafeFetcher, SafeFetchError
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from echo_v2.services.reporting.ai_usage_recorder import AiUsageRecorder
 
 __all__ = [
@@ -99,6 +102,12 @@ _MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # 20 MB safety cap for media downloads.
 _MAX_LINK_BYTES = 500_000  # 500 KB cap for fetched link HTML/text.
 _MAX_DOC_TEXT_CHARS = 12_000  # Truncate document text before sending to the LLM.
 _MAX_LINK_TEXT_CHARS = 12_000  # Truncate fetched link text before summarizing.
+
+# The single shared SSRF-safe fetchers (validation before connecting,
+# IP pinning, per-hop redirect re-validation, bounded streaming — see
+# services/safe_fetch.py). Do not add another fetcher.
+_LINK_FETCHER = SafeFetcher(timeout_seconds=30)
+_MEDIA_FETCHER = SafeFetcher(timeout_seconds=120)
 
 # Regex to detect URLs in text messages. Matches http(s):// URLs that are
 # not surrounded by whitespace-only context (i.e. the message is "mostly a URL").
@@ -434,6 +443,13 @@ async def download_media(
     ``file://`` URLs are also supported: they are produced by Echo's own
     media resolvers (e.g. the WAHA decrypting resolver handing over
     pre-decrypted local files) and never originate from external input.
+
+    Remote retrieval goes through the ONE shared SSRF-safe fetcher
+    (:func:`echo_v2.services.safe_fetch.SafeFetcher.fetch`): public
+    HTTPS destinations only, every redirect hop re-validated before
+    connecting, DNS-rebinding protection through IP pinning, bounded
+    streaming with the same size cap, no cookies or credentials, and
+    sanitized errors (HTTP status codes only — never the signed URL).
     """
     parsed = urlparse(url)
     if parsed.scheme == "file":
@@ -448,31 +464,26 @@ async def download_media(
         return content
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise MediaSummaryError("media download URL must be an absolute HTTP(S) URL")
-    owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=120, follow_redirects=True)
+    from echo_v2.services.safe_fetch import (
+        FetchTooLargeError,
+        SafeFetchError,
+        UnsafeDestinationError,
+    )
+
     try:
-        try:
-            response = await client.get(url)
-            response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            # HTTPStatusError embeds the signed request URL — persist the
-            # status code only, never the URL.
-            raise MediaSummaryError(
-                f"media download returned HTTP {exc.response.status_code}"
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise MediaSummaryError(
-                f"media download failed ({type(exc).__name__})"
-            ) from exc
-        content = response.content
-        if len(content) > _MAX_DOWNLOAD_BYTES:
-            raise MediaSummaryError(
-                f"media download exceeded {_MAX_DOWNLOAD_BYTES} bytes: {len(content)}"
-            )
-        return content
-    finally:
-        if owns_client:
-            await client.aclose()
+        response = await _MEDIA_FETCHER.fetch(
+            url, max_bytes=_MAX_DOWNLOAD_BYTES, http_client=http_client
+        )
+    except FetchTooLargeError as exc:
+        raise MediaSummaryError(
+            f"media download exceeded {_MAX_DOWNLOAD_BYTES} bytes: {exc.at_least}"
+        ) from exc
+    except UnsafeDestinationError as exc:
+        raise MediaSummaryError(str(exc)) from exc
+    except SafeFetchError as exc:
+        # Status codes and exception class names only — never the URL.
+        raise MediaSummaryError(f"media download failed ({exc})") from exc
+    return response.content
 
 
 # --- Image summarization ---------------------------------------------------
@@ -762,33 +773,24 @@ async def summarize_link(
     recorder: AiUsageRecorder | None = None,
     child_user_id: str | None = None,
 ) -> MediaSummary:
-    """Fetch a URL and summarize its text content.
+    """Fetch a URL through the shared SSRF-safe fetcher and summarize it.
+
+    Only public HTTPS destinations are fetched: the shared fetcher
+    validates every destination (including each redirect hop) before
+    connecting and pins the connection to the validated IP
+    (DNS-rebinding protection) — see :mod:`echo_v2.services.safe_fetch`.
 
     Best-effort: any fetch or parse failure raises ``MediaSummaryError``,
     which the caller is expected to catch and degrade to a placeholder.
     """
-    owns_client = http_client is None
-    hc = http_client or httpx.AsyncClient(timeout=30, follow_redirects=True)
     try:
-        response = await hc.get(url)
-        response.raise_for_status()
-    except httpx.HTTPStatusError as exc:
-        # HTTPStatusError embeds the request URL — keep it out of persisted
-        # errors (it may be a signed/credential-bearing URL).
-        raise MediaSummaryError(
-            f"link fetch failed (HTTP {exc.response.status_code})"
-        ) from exc
-    except Exception as exc:
-        raise MediaSummaryError(f"link fetch failed: {type(exc).__name__}") from exc
-    finally:
-        if owns_client:
-            await hc.aclose()
-    content_type = (
-        response.headers.get("content-type", "").split(";")[0].strip().lower()
-    )
-    body = response.text[:_MAX_LINK_BYTES]
-
-    if "html" in content_type:
+        response = await _LINK_FETCHER.fetch(
+            url, max_bytes=_MAX_LINK_BYTES, http_client=http_client
+        )
+    except SafeFetchError as exc:
+        raise MediaSummaryError(f"link fetch failed: {exc}") from exc
+    body = response.content.decode(_response_charset(response.headers), "replace")
+    if "html" in response.content_type:
         text = _strip_html(body)
     else:
         text = body
@@ -800,7 +802,7 @@ async def summarize_link(
         # directly instead of sending it through the LLM, which would
         # hedge ("Sorry, I can't access...") since it's metadata, not
         # page content.
-        fallback = _extract_url_fallback(response.url)
+        fallback = _extract_url_fallback(response.final_url)
         if fallback:
             return MediaSummary(text=fallback, kind="link_url_fallback")
         return MediaSummary(text=f"[link: {url}]", kind="link_empty")
@@ -816,6 +818,16 @@ async def summarize_link(
         child_user_id=child_user_id,
         operation="media_link",
     )
+
+
+def _response_charset(headers: Mapping[str, str]) -> str:
+    """The response charset from Content-Type, defaulting to UTF-8."""
+    content_type = headers.get("content-type", "")
+    for part in content_type.split(";")[1:]:
+        key, _, value = part.strip().partition("=")
+        if key.strip().lower() == "charset" and value.strip():
+            return value.strip().strip('"') or "utf-8"
+    return "utf-8"
 
 
 async def _record_media_usage(

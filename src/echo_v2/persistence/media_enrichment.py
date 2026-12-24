@@ -57,7 +57,24 @@ class MessageEnrichmentRepository(Protocol):  # pragma: no cover - interface onl
         next_retry_at: datetime | None,
         terminal: bool,
         now: datetime,
+        text: str | None = None,
     ) -> bool: ...
+
+    async def defer(
+        self,
+        *,
+        message_id: str,
+        enrichment_version: str,
+        owner: str,
+        next_retry_at: datetime,
+        now: datetime,
+        text: str | None = None,
+    ) -> bool:
+        """Budget deferral — restores PENDING without consuming a failed
+        attempt (rolls the claim's increment back). The partial payload
+        is preserved as the row's text (the per-message source of
+        truth for partial evidence)."""
+        ...
 
 
 class InMemoryMessageEnrichmentRepository:
@@ -159,6 +176,7 @@ class InMemoryMessageEnrichmentRepository:
         next_retry_at: datetime | None,
         terminal: bool,
         now: datetime,
+        text: str | None = None,
     ) -> bool:
         async with self._lock:
             key = (message_id, enrichment_version)
@@ -172,10 +190,50 @@ class InMemoryMessageEnrichmentRepository:
                 if terminal
                 else EnrichmentStatus.FAILED,
                 kind=current.kind,
-                text=None,
+                text=text,
                 model=current.model,
                 error=error,
                 attempts=current.attempts,
+                next_retry_at=next_retry_at,
+                updated_at=now,
+            )
+            return True
+
+    async def defer(
+        self,
+        *,
+        message_id: str,
+        enrichment_version: str,
+        owner: str,
+        next_retry_at: datetime,
+        now: datetime,
+        text: str | None = None,
+    ) -> bool:
+        """Budget deferral — NOT a failed attempt.
+
+        Restores the row to PENDING with a retry time and rolls the
+        claim's attempt increment back, so window-budget deferrals
+        never consume the bounded failure ladder (the deferred work is
+        automatically eligible again at ``next_retry_at``, across day
+        boundaries). The partial payload is preserved as the row's
+        text (never discarded). Only the current lease owner may defer.
+        """
+        async with self._lock:
+            key = (message_id, enrichment_version)
+            current = self.records.get(key)
+            if current is None or current.lease_owner != owner:
+                return False
+            self.records[key] = MessageEnrichment(
+                message_id=message_id,
+                enrichment_version=enrichment_version,
+                status=EnrichmentStatus.PENDING,
+                kind=current.kind,
+                text=text,
+                model=current.model,
+                error="budget_deferred",
+                attempts=max(0, current.attempts - 1),
+                lease_owner=None,
+                lease_expires_at=None,
                 next_retry_at=next_retry_at,
                 updated_at=now,
             )
@@ -315,6 +373,7 @@ class PostgresMessageEnrichmentRepository:  # pragma: no cover - exercised by Po
         next_retry_at: datetime | None,
         terminal: bool,
         now: datetime,
+        text: str | None = None,
     ) -> bool:
         async with self._session_factory() as session:
             result = cast(
@@ -335,9 +394,49 @@ class PostgresMessageEnrichmentRepository:  # pragma: no cover - exercised by Po
                             else EnrichmentStatus.FAILED
                         ).value,
                         error=error,
+                        text=text,
                         next_retry_at=next_retry_at,
                         lease_owner=None,
                         lease_expires_at=None,
+                        updated_at=now,
+                    )
+                ),
+            )
+            await session.commit()
+            return result.rowcount == 1
+
+    async def defer(
+        self,
+        *,
+        message_id: str,
+        enrichment_version: str,
+        owner: str,
+        next_retry_at: datetime,
+        now: datetime,
+        text: str | None = None,
+    ) -> bool:
+        """Budget deferral — NOT a failed attempt (see the in-memory
+        repository's ``defer`` for the semantics)."""
+        async with self._session_factory() as session:
+            result = cast(
+                CursorResult[Any],
+                await session.execute(
+                    update(MessageEnrichmentRow)
+                    .where(
+                        MessageEnrichmentRow.message_id == message_id,
+                        MessageEnrichmentRow.enrichment_version == enrichment_version,
+                        MessageEnrichmentRow.status
+                        == EnrichmentStatus.PROCESSING.value,
+                        MessageEnrichmentRow.lease_owner == owner,
+                    )
+                    .values(
+                        status=EnrichmentStatus.PENDING.value,
+                        error="budget_deferred",
+                        text=text,
+                        attempts=MessageEnrichmentRow.attempts - 1,
+                        lease_owner=None,
+                        lease_expires_at=None,
+                        next_retry_at=next_retry_at,
                         updated_at=now,
                     )
                 ),

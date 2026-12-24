@@ -14,17 +14,20 @@ from echo_v2.domain.guard_exposure import ExposureAssessment
 from echo_v2.domain.guard_judge_evaluation import GuardJudgeJobPayload
 from echo_v2.domain.guard_newsletter import NewsletterAssessment, NewsletterCategory
 from echo_v2.domain.guard_simple import ChildRole, SafetyAssessment, SecurityCategory
+from echo_v2.domain.newsletter_v2 import NewsletterPostAssessment
 from echo_v2.persistence.guard_judge_evaluations import enqueue_guard_judge_job
 from echo_v2.persistence.guard_simple_repositories import (
     BatchCommitOutcome,
     GuardProcessingIntegrityError,
     NewsletterCommitOutcome,
+    NewsletterV2CommitOutcome,
 )
 from echo_v2.persistence.orm import (
     GuardChatStateRow,
     GuardNewsletterAssessmentRow,
     GuardSimpleAssessmentRow,
     MessageRow,
+    NewsletterPostAssessmentRow,
 )
 from echo_v2.persistence.postgres_guard_exposure import (
     find_existing_exposure_id,
@@ -727,6 +730,105 @@ class PostgresGuardSimpleAssessmentRepository:
             ).scalar_one_or_none()
             return _to_newsletter_domain(row) if row is not None else None
 
+    async def commit_newsletter_v2_outcome(
+        self,
+        *,
+        child_user_id: str,
+        chat_id: str,
+        assessment: NewsletterAssessment | None,
+        post_assessments: list[NewsletterPostAssessment],
+        processed_message_ids: list[str],
+        awaiting_retry_at: datetime | None,
+        analyzed_at: datetime,
+        judge_job: GuardJudgeJobPayload | None = None,
+        parent_should_know: bool | None = None,
+    ) -> NewsletterV2CommitOutcome:
+        """Atomically persist one Newsletter V2 window outcome.
+
+        Per-post results, the aggregated window assessment (when the
+        run has one), its judge outbox job, the processing checkpoint
+        (completed posts only — awaiting-evidence posts stay pending)
+        and the awaiting-evidence reschedule persist in ONE
+        transaction; a failure anywhere rolls back everything and the
+        retry starts clean.
+        """
+        async with self._session_factory() as session:
+            try:
+                state = (
+                    await session.execute(
+                        select(GuardChatStateRow)
+                        .where(
+                            GuardChatStateRow.child_user_id == child_user_id,
+                            GuardChatStateRow.chat_id == chat_id,
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if state is None:
+                    await session.rollback()
+                    return NewsletterV2CommitOutcome("missing", None, "missing", 0)
+                for post in post_assessments:
+                    await _upsert_newsletter_v2_post_in_session(session, post)
+                newsletter_id: str | None = None
+                if assessment is not None:
+                    newsletter_id = str(
+                        (
+                            await session.execute(
+                                pg_insert(GuardNewsletterAssessmentRow)
+                                .values(_newsletter_values(assessment))
+                                .returning(GuardNewsletterAssessmentRow.id)
+                            )
+                        ).scalar_one()
+                    )
+                    if judge_job is not None:
+                        await self._enqueue_judge_job(
+                            session,
+                            child_user_id=child_user_id,
+                            assessment_id=newsletter_id,
+                            judge_job=judge_job,
+                        )
+                if processed_message_ids:
+                    checkpoint_status, remaining = await _advance_checkpoint_in_session(
+                        session,
+                        child_user_id=child_user_id,
+                        chat_id=chat_id,
+                        processed_message_ids=processed_message_ids,
+                        analyzed_at=analyzed_at,
+                        parent_should_know=parent_should_know,
+                    )
+                else:
+                    checkpoint_status = "skipped"
+                    remaining = sum(
+                        1
+                        for post in post_assessments
+                        if post.post_state.value == "awaiting_evidence"
+                    )
+                if awaiting_retry_at is not None:
+                    await session.execute(
+                        update(GuardChatStateRow)
+                        .where(
+                            GuardChatStateRow.child_user_id == child_user_id,
+                            GuardChatStateRow.chat_id == chat_id,
+                        )
+                        .values(
+                            next_analysis_at=awaiting_retry_at,
+                            next_analysis_reason="awaiting_evidence_retry",
+                            last_parent_should_know=parent_should_know,
+                            last_analysis_at=analyzed_at,
+                            updated_at=analyzed_at,
+                        )
+                    )
+                await session.commit()
+                status = (
+                    "committed" if processed_message_ids or assessment else "deferred"
+                )
+                return NewsletterV2CommitOutcome(
+                    status, newsletter_id, checkpoint_status, remaining
+                )
+            except Exception:
+                await session.rollback()
+                raise
+
 
 async def _advance_checkpoint_in_session(
     session: AsyncSession,
@@ -924,6 +1026,28 @@ def _to_domain(row: GuardSimpleAssessmentRow) -> SafetyAssessment:
         last_evidence_at=row.last_evidence_at,
         resolved_at=row.resolved_at,
         resolved_by=row.resolved_by,
+    )
+
+
+async def _upsert_newsletter_v2_post_in_session(
+    session: AsyncSession, post: NewsletterPostAssessment
+) -> None:
+    """Upsert one per-post V2 result inside the caller's transaction."""
+    from echo_v2.persistence.postgres_newsletter_v2 import _post_values
+
+    values = _post_values(post)
+    await session.execute(
+        pg_insert(NewsletterPostAssessmentRow)
+        .values(**values)
+        .on_conflict_do_update(
+            constraint="uq_newsletter_posts_child_chat_message",
+            set_={
+                column: values[column]
+                for column in values
+                if column
+                not in ("child_user_id", "chat_id", "message_id", "created_at")
+            },
+        )
     )
 
 

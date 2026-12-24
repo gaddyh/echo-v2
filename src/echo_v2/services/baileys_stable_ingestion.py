@@ -223,6 +223,10 @@ class _Prepared:
 
 @dataclass
 class _BatchStats:
+    """Batch telemetry — the SAME per-message partial classification
+    as the WAHA path (the common pseudonymization result drives both;
+    aggregate counters only, never raw names)."""
+
     model_calls: int = 0
     input_tokens: int | None = None
     output_tokens: int | None = None
@@ -230,6 +234,9 @@ class _BatchStats:
     review_required: int = 0
     registry_conflicts: int = 0
     stale_retries: int = 0
+    fully_pseudonymized: int = 0
+    partially_pseudonymized: int = 0
+    unresolved_name_mentions: int = 0
 
     def observe(self, result: GuardPseudonymizationResult) -> None:
         self.model_calls += result.calls
@@ -238,6 +245,22 @@ class _BatchStats:
             self.input_tokens = (self.input_tokens or 0) + result.input_tokens
         if result.output_tokens is not None:
             self.output_tokens = (self.output_tokens or 0) + result.output_tokens
+        if result.status == "ready" and result.messages is not None:
+            # Per-message partial classification (aggregate telemetry
+            # only — the Phase 2E policy's recall measurement): partial
+            # outcomes COMMIT here exactly like the WAHA path; name
+            # uncertainty never blocks child safety monitoring.
+            self.fully_pseudonymized += sum(
+                1
+                for message in result.messages
+                if not result.unresolved_by_message.get(message.message_id)
+            )
+            self.partially_pseudonymized += sum(
+                1
+                for message in result.messages
+                if result.unresolved_by_message.get(message.message_id)
+            )
+            self.unresolved_name_mentions += result.unresolved_name_mentions
 
 
 @dataclass
