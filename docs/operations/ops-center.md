@@ -668,6 +668,13 @@ surfaces. For AI-cost metric semantics, see
   statistics — they never affect the overall health status on their
   own; the issue message reports the unrecovered count with the
   windowed total for context.
+- **Verification-warning exemptions (owner-designated)**: the
+  `awaiting_account_verification` warning skips the Echo user UUIDs in
+  `GUARD_VERIFICATION_EXEMPT_USER_IDS` (CSV) — e.g. the owner's own
+  canary/test account, intentionally connected without a guardian link
+  so it can never verify. Child-phone verification itself is untouched;
+  only the Ops Center warning is suppressed for those accounts. Default:
+  empty (no exemptions — every connected-but-unverified user warns).
 
 ## Guard health dashboard
 

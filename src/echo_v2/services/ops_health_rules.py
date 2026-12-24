@@ -177,14 +177,23 @@ class OpsHealthRules:
         is NOT being monitored (activation gates on verification), so this
         is actionable — either identity reporting is missing or a wrong
         account was linked.
+
+        Owner-designated exemptions (``verification_exempt_user_ids``,
+        e.g. the owner's own canary account that is intentionally
+        connected without a guardian link) never raise the warning —
+        verification itself is unaffected, only the Ops Center warning
+        is suppressed for those accounts.
         """
         users = sections.get("users") or {}
         if not users.get("available"):
             return
+        exempt = self._settings.verification_exempt_user_ids
         for user in users.get("users", []):
             if not user.get("whatsapp_connected"):
                 continue
             if user.get("child_verified"):
+                continue
+            if user["user_id"] in exempt:
                 continue
             name = user.get("display_name") or user["user_id"][:8]
             if user.get("provider") == "waha" and not user.get(
