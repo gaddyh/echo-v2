@@ -58,7 +58,6 @@ __all__ = [
     "UnsafeDestinationError",
     "ValidatedDestination",
     "validate_public_https_url",
-    "validate_public_https_url_async",
 ]
 
 _logger = logging.getLogger("echo_v2.services.safe_fetch")
@@ -151,62 +150,6 @@ def _resolve_sync(hostname: str, port: int) -> list[tuple[Any, ...]]:
         raise UnsafeDestinationError(
             f"DNS resolution failed for {hostname}: {exc}"
         ) from exc
-
-
-async def _resolve_async(hostname: str, port: int) -> list[tuple[Any, ...]]:
-    """DNS resolution in a thread so asyncio.timeout can bound it."""
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, _resolve_sync, hostname, port)
-
-
-async def validate_public_https_url_async(url: str) -> ValidatedDestination:
-    """Async variant of :func:`validate_public_https_url` — the DNS
-    resolution runs in a thread executor so the caller's asyncio
-    timeout can interrupt it (the synchronous variant would block the
-    event loop and cannot be cancelled)."""
-    try:
-        parsed = urlparse(url)
-    except (ValueError, TypeError) as exc:
-        raise UnsafeDestinationError(f"invalid URL: {exc}") from exc
-    if parsed.scheme != "https":
-        raise UnsafeDestinationError(
-            f"non-https URL rejected (SSRF guard): {parsed.scheme}"
-        )
-    hostname = parsed.hostname
-    if not hostname:
-        raise UnsafeDestinationError("URL has no hostname")
-    if parsed.username or parsed.password:
-        raise UnsafeDestinationError(
-            f"credential-bearing URL rejected (SSRF guard): {hostname}"
-        )
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise UnsafeDestinationError(f"invalid port: {exc}") from exc
-    if port is None:
-        port = 443
-    infos = await _resolve_async(hostname, port)
-    pinned_ip: str | None = None
-    for info in infos:
-        address = info[4][0]
-        if not isinstance(address, str):
-            continue
-        _reject_unsafe_ip(hostname, address)
-        if pinned_ip is None:
-            pinned_ip = address
-    assert pinned_ip is not None
-    host_part = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
-    path_query = parsed.path or "/"
-    if parsed.query:
-        path_query = f"{path_query}?{parsed.query}"
-    netloc = parsed.netloc
-    return ValidatedDestination(
-        url=url,
-        hostname=hostname,
-        port=port,
-        netloc=netloc,
-        pinned_url=f"https://{host_part}:{port}{path_query}",
-    )
 
 
 def validate_public_https_url(url: str) -> ValidatedDestination:

@@ -487,3 +487,40 @@ async def test_fetch_no_cookie_forwarding_between_redirects() -> None:
             max_bytes=100,
             http_client=_CookieClient(),
         )
+
+
+async def test_validation_rejects_urlparse_error() -> None:
+    """An unparseable URL is rejected with a sanitized error."""
+    with pytest.raises(UnsafeDestinationError, match="invalid URL"):
+        validate_public_https_url("https://[invalid")
+
+
+async def test_validation_rejects_invalid_port() -> None:
+    with pytest.raises(UnsafeDestinationError, match="invalid port"):
+        validate_public_https_url("https://example.com:99999/x")
+
+
+async def test_validation_rejects_unparseable_ip() -> None:
+    """A DNS answer with an unparseable address is rejected."""
+
+    def _bad_addrinfo(
+        host: str, port: int | None = None
+    ) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("not-an-ip", port or 443))]
+
+    with (
+        patch("socket.getaddrinfo", side_effect=_bad_addrinfo),
+        pytest.raises(UnsafeDestinationError, match="unparseable"),
+    ):
+        validate_public_https_url("https://example.com/x")
+
+
+async def test_fetch_rejects_invalid_total_deadline() -> None:
+    with pytest.raises(ValueError, match="total_deadline"):
+        SafeFetcher(total_deadline_seconds=0)
+
+
+async def test_fetch_rejects_zero_max_bytes() -> None:
+    fetcher = SafeFetcher()
+    with pytest.raises(ValueError, match="max_bytes"):
+        await fetcher.fetch("https://example.com/x", max_bytes=0)

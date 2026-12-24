@@ -1348,7 +1348,6 @@ async def test_download_media_file_url_untouched():
     with tempfile.TemporaryDirectory() as tmp:
         cache = Path(tmp) / "cache"
         cache.mkdir()
-        monkeypatch_dir = cache
         import os
 
         old = os.environ.get("WAHA_MEDIA_CACHE_DIR")
