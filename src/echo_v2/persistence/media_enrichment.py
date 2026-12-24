@@ -68,9 +68,12 @@ class MessageEnrichmentRepository(Protocol):  # pragma: no cover - interface onl
         owner: str,
         next_retry_at: datetime,
         now: datetime,
+        text: str | None = None,
     ) -> bool:
         """Budget deferral — restores PENDING without consuming a failed
-        attempt (rolls the claim's increment back)."""
+        attempt (rolls the claim's increment back). The partial payload
+        is preserved as the row's text (the per-message source of
+        truth for partial evidence)."""
         ...
 
 
@@ -204,6 +207,7 @@ class InMemoryMessageEnrichmentRepository:
         owner: str,
         next_retry_at: datetime,
         now: datetime,
+        text: str | None = None,
     ) -> bool:
         """Budget deferral — NOT a failed attempt.
 
@@ -211,7 +215,8 @@ class InMemoryMessageEnrichmentRepository:
         claim's attempt increment back, so window-budget deferrals
         never consume the bounded failure ladder (the deferred work is
         automatically eligible again at ``next_retry_at``, across day
-        boundaries). Only the current lease owner may defer.
+        boundaries). The partial payload is preserved as the row's
+        text (never discarded). Only the current lease owner may defer.
         """
         async with self._lock:
             key = (message_id, enrichment_version)
@@ -223,7 +228,7 @@ class InMemoryMessageEnrichmentRepository:
                 enrichment_version=enrichment_version,
                 status=EnrichmentStatus.PENDING,
                 kind=current.kind,
-                text=None,
+                text=text,
                 model=current.model,
                 error="budget_deferred",
                 attempts=max(0, current.attempts - 1),
@@ -408,6 +413,7 @@ class PostgresMessageEnrichmentRepository:  # pragma: no cover - exercised by Po
         owner: str,
         next_retry_at: datetime,
         now: datetime,
+        text: str | None = None,
     ) -> bool:
         """Budget deferral — NOT a failed attempt (see the in-memory
         repository's ``defer`` for the semantics)."""
@@ -426,6 +432,7 @@ class PostgresMessageEnrichmentRepository:  # pragma: no cover - exercised by Po
                     .values(
                         status=EnrichmentStatus.PENDING.value,
                         error="budget_deferred",
+                        text=text,
                         attempts=MessageEnrichmentRow.attempts - 1,
                         lease_owner=None,
                         lease_expires_at=None,

@@ -433,13 +433,18 @@ class LinkBudgetDeferred(MediaSummaryError):
     """Budget deferral — NOT a failure.
 
     The producer raises this when image inspections did not fit the
-    window budget: every successfully collected evidence item is
-    preserved (in the shared cache as an incomplete record or in the
-    returned progress), and only the missing work is retried later.
-    The Media Enricher reacts by DEFERRING the enrichment row (no
-    failed attempt consumed, status back to pending with a retry
-    time).
+    window budget. Carries the partial payload (successful inspections
+    collected before the budget ran out) so the enricher can preserve
+    it on the message's own row — the per-message row is the source of
+    truth for partial evidence, never the shared cache alone. The
+    Media Enricher reacts by DEFERRING the enrichment row (no failed
+    attempt consumed, status back to pending with a retry time, the
+    partial payload preserved).
     """
+
+    def __init__(self, message: str, payload: str | None = None) -> None:
+        super().__init__(message)
+        self.payload = payload
 
 
 class ImageBudget:
@@ -572,9 +577,15 @@ class LinkEvidenceProducer:
         )
         deferred = [record for record in results if record.get("deferred")]
         if deferred:
+            # Preserve all collected evidence in the deferred payload —
+            # budget deferral never discards partial evidence.
             raise LinkBudgetDeferred(
                 f"link evidence deferred by budget: {len(deferred)} of "
-                f"{len(results)} links awaiting image inspections"
+                f"{len(results)} links awaiting image inspections",
+                payload=json.dumps(
+                    {"version": self._version, "links": results},
+                    ensure_ascii=False,
+                ),
             )
         retryable = [record for record in results if record.get("retryable")]
         payload = json.dumps(

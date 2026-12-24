@@ -1651,3 +1651,87 @@ async def test_partial_evidence_reused_on_retry():
     assert payload["links"][0]["text"] == "first success"  # reused
     assert payload["links"][1]["text"] == "retry success"  # retried
     assert call_count == 2
+
+
+async def test_budget_deferral_preserves_partial_evidence():
+    """Budget deferral NEVER discards partial evidence: the partial
+    payload (successful inspections collected before the budget ran
+    out) is preserved on the message's own row via defer(text=payload)."""
+    from echo_v2.services.link_evidence import LinkBudgetDeferred
+
+    class _DeferredProducer:
+        async def produce(
+            self,
+            message,
+            *,
+            image_budget=None,
+            document_text=None,
+            previous_evidence=None,
+            now=None,
+        ):
+            raise LinkBudgetDeferred(
+                "link evidence deferred by budget: 1 of 2 links",
+                payload=json.dumps(
+                    {
+                        "version": "v",
+                        "links": [
+                            {
+                                "index": 1,
+                                "url": "https://example.com/success",
+                                "status": "fetched",
+                                "text": "partial evidence preserved",
+                            },
+                            {
+                                "index": 2,
+                                "url": "https://example.com/deferred",
+                                "status": "deferred_budget",
+                            },
+                        ],
+                    }
+                ),
+            )
+
+    producer = _DeferredProducer()
+    service = _link_service(producer, retry_base_seconds=600)
+    message = _msg(
+        "m1", text="a https://example.com/success b https://example.com/deferred"
+    )
+    [result] = await service.enrich([message])
+    assert result.link_evidence is not None
+    assert result.link_evidence.status is EnrichmentStatus.PENDING
+    # The partial payload is PRESERVED (not discarded).
+    assert result.link_evidence.text is not None
+    payload = json.loads(result.link_evidence.text)
+    assert payload["links"][0]["status"] == "fetched"
+    assert payload["links"][0]["text"] == "partial evidence preserved"
+    assert payload["links"][1]["status"] == "deferred_budget"
+    # No attempt consumed (deferral ≠ failure).
+    assert result.link_evidence.attempts == 0
+
+
+async def test_completed_rows_do_not_consume_budget():
+    """Completed enrichment records do not consume the window link
+    budget: they are cached and returned without processing, so
+    pending records are never starved."""
+    producer = _StubProducer()
+    service = _link_service(producer, link_budget_per_batch=1)
+
+    # Both messages in ONE batch (the budget is per-enrich-call):
+    # m1 takes the single budget slot; m2 is deferred (no row).
+    first = _msg("m1", text="see https://example.com/a")
+    second = _msg("m2", text="see https://example.com/b")
+    [result1, result2] = await service.enrich([first, second])
+    assert result1.link_evidence is not None
+    assert result1.link_evidence.status is EnrichmentStatus.COMPLETED
+    assert result2.link_evidence is None  # budget exhausted for m2
+    assert producer.calls == ["m1"]  # m2 not processed
+
+    # Next batch: the COMPLETED first message does NOT consume budget
+    # (cached row returned before the budget gate) — m2 can now process.
+    [result1_again, result2_again] = await service.enrich([first, second])
+    assert result1_again.link_evidence is not None
+    assert result1_again.link_evidence.status is EnrichmentStatus.COMPLETED
+    # m1 was NOT re-processed (cached, no budget consumed).
+    assert producer.calls == ["m1", "m2"]  # m2 processed this time
+    assert result2_again.link_evidence is not None
+    assert result2_again.link_evidence.status is EnrichmentStatus.COMPLETED

@@ -563,19 +563,24 @@ class MediaEnrichmentService:
         # document content (the enrichment text).
         if not message_urls(message.text) and not message_urls(document_text or ""):
             return None
-        # Window budget gate BEFORE claiming: a deferred message
-        # consumes no attempt and stays pending (automatically
-        # eligible at the next batch, across day boundaries).
-        if not link_budget.take():
-            return None
         version = self._link_version
         current = await self._enrichments.get(
             message_id=message.id, enrichment_version=version
         )
+        # Completed and terminal rows are returned WITHOUT consuming the
+        # window budget: they are already-done work (cached), and
+        # consuming budget for them would starve pending records that
+        # still need processing.
         if current is not None and current.status is EnrichmentStatus.COMPLETED:
             return current
         if current is not None and current.status is EnrichmentStatus.TERMINAL:
             return current
+        # Window budget gate BEFORE claiming: a deferred message
+        # consumes no attempt and stays pending (automatically
+        # eligible at the next batch, across day boundaries). Only
+        # messages that actually NEED processing consume budget.
+        if not link_budget.take():
+            return None
         now = datetime.now(timezone.utc)
         if (
             current is not None
@@ -697,9 +702,10 @@ class MediaEnrichmentService:
                 return result
             if isinstance(exc, LinkBudgetDeferred):
                 # Budget deferral is NOT a failed attempt: restore the
-                # row to pending with the deferral cadence (the
-                # collected evidence is preserved in the shared cache;
-                # only the missing work is retried).
+                # row to pending with the deferral cadence, PRESERVING
+                # the partial payload on the message's own row (the
+                # source of truth — the shared cache is only an
+                # optimization). Only the missing work is retried.
                 await self._enrichments.defer(
                     message_id=message.id,
                     enrichment_version=version,
@@ -707,6 +713,7 @@ class MediaEnrichmentService:
                     next_retry_at=datetime.now(timezone.utc)
                     + timedelta(seconds=self._retry_base),
                     now=datetime.now(timezone.utc),
+                    text=getattr(exc, "payload", None),
                 )
                 _logger.info(
                     "link evidence deferred by budget message_id=%s", message.id
