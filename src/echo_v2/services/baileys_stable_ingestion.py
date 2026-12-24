@@ -60,13 +60,15 @@ lost while its message persists) → route the sanitized
 into ``messages`` (dedup ``(connection_id, provider_message_id)``) →
 the consumer marks the claim processed ONLY after both commits. Every
 claimed event receives EXACTLY ONE outcome: completed, failed with a
-sanitized code, or failed with ``chunk_not_attempted`` when an earlier
-chunk of its chat held (never charged with a model failure it never
-ran — the ledger's retry re-claims it immediately instead of it
-silently waiting for the claim lease to expire). Two claimed events
-carrying the SAME durable message (a redelivery racing its original
-inside one claim) are deduplicated to one pseudonymization request —
-the duplicate shares its primary's outcome.
+sanitized code, or DEFERRED when an earlier chunk of its chat held
+(the model never ran for it — never charged with a model failure, and
+the deferral refunds the claim's attempt increment so the retry budget
+counts only EXAMINED attempts: a persistently failing earlier chunk
+can never exhaust a deferred event's attempt cap before the event is
+examined even once). Two claimed events carrying the SAME durable
+message (a redelivery racing its original inside one claim) are
+deduplicated to one pseudonymization request — the duplicate shares
+its primary's outcome.
 
 Failure contract (the existing Baileys ledger semantics — no
 waha_ingestion_failures records): a chat group that cannot be
@@ -180,11 +182,19 @@ class BaileysStableBatchResult:
     processed. ``failed`` items were NOT persisted as messages and
     carry a sanitized failure code for the ledger; the existing
     lease-based retry and attempt cap drive their reprocessing.
-    Statistics are sanitized, aggregate-only telemetry.
+    ``deferred`` items were never examined — an earlier chunk of their
+    chat held, so the model never ran for them — and are deferred
+    WITHOUT consuming a retry attempt (the consumer's
+    ``defer_claimed`` refunds the claim's increment): the attempt
+    budget counts only examined attempts, so a persistently failing
+    earlier chunk can never exhaust a deferred event's cap before it
+    is examined even once. Statistics are sanitized, aggregate-only
+    telemetry.
     """
 
     completed: tuple[BaileysStableItem, ...]
     failed: tuple[tuple[BaileysStableItem, str], ...]
+    deferred: tuple[BaileysStableItem, ...] = ()
     model_calls: int = 0
     input_tokens: int | None = None
     output_tokens: int | None = None
@@ -363,13 +373,16 @@ class BaileysStableIngestionService:
                 for (child_id, chat), group_entries in groups.items()
             )
         )
-        for group_completed, group_failed in outcomes:
+        deferred: list[BaileysStableItem] = []
+        for group_completed, group_failed, group_deferred in outcomes:
             completed.extend(group_completed)
             failed.extend(group_failed)
+            deferred.extend(group_deferred)
 
         return BaileysStableBatchResult(
             completed=tuple(completed),
             failed=tuple(failed),
+            deferred=tuple(deferred),
             model_calls=stats.model_calls,
             input_tokens=stats.input_tokens,
             output_tokens=stats.output_tokens,
@@ -433,7 +446,11 @@ class BaileysStableIngestionService:
         canonical_chat: str,
         entries: list[_Prepared],
         stats: _BatchStats,
-    ) -> tuple[list[BaileysStableItem], list[tuple[BaileysStableItem, str]]]:
+    ) -> tuple[
+        list[BaileysStableItem],
+        list[tuple[BaileysStableItem, str]],
+        list[BaileysStableItem],
+    ]:
         """Process one (monitored child, chat) group; commits per chunk."""
         stripe = self._stripes[int(entries[0].scope[:16], 16) % len(self._stripes)]
         async with stripe:
@@ -447,7 +464,11 @@ class BaileysStableIngestionService:
         canonical_chat: str,
         entries: list[_Prepared],
         stats: _BatchStats,
-    ) -> tuple[list[BaileysStableItem], list[tuple[BaileysStableItem, str]]]:
+    ) -> tuple[
+        list[BaileysStableItem],
+        list[tuple[BaileysStableItem, str]],
+        list[BaileysStableItem],
+    ]:
         chat_id = pseudonymized_chat_id(entries[0].scope, entries[0].server)
         entries.sort(
             key=lambda p: (p.item.event.timestamp, p.item.event.provider_message_id)
@@ -488,7 +509,7 @@ class BaileysStableIngestionService:
             completed.extend(p.item for p in entries if _is_committed(p))
             entries = [p for p in entries if not _is_committed(p)]
             if not entries:
-                return completed, []
+                return completed, [], []
 
         # -- same-batch duplicates: two claimed events carrying the SAME
         # durable message (a redelivery racing its original inside one
@@ -496,7 +517,8 @@ class BaileysStableIngestionService:
         # a duplicate must never enter the pseudonymization request
         # (duplicate request message ids are refused as invalid input);
         # it shares its primary's outcome — completed when the message
-        # commits, the same failure code when it does not.
+        # commits, the same failure code when it does not, deferred
+        # when the primary was never examined.
         primaries: list[_Prepared] = []
         duplicates: dict[tuple[str, str], list[_Prepared]] = {}
         seen_keys: set[tuple[str, str]] = set()
@@ -512,9 +534,14 @@ class BaileysStableIngestionService:
         def _expand_outcomes(
             run_completed: list[BaileysStableItem],
             run_failed: list[tuple[BaileysStableItem, str]],
-        ) -> tuple[list[BaileysStableItem], list[tuple[BaileysStableItem, str]]]:
+            run_deferred: list[BaileysStableItem],
+        ) -> tuple[
+            list[BaileysStableItem],
+            list[tuple[BaileysStableItem, str]],
+            list[BaileysStableItem],
+        ]:
             outcome_by_key: dict[tuple[str, str], str | None] = {}
-            for item in run_completed:
+            for item in run_completed + run_deferred:
                 outcome_by_key[(item.connection_id, item.event.provider_message_id)] = (
                     None
                 )
@@ -522,24 +549,31 @@ class BaileysStableIngestionService:
                 outcome_by_key[(item.connection_id, item.event.provider_message_id)] = (
                     code
                 )
+            deferred_keys = {
+                (item.connection_id, item.event.provider_message_id)
+                for item in run_deferred
+            }
             for key, dups in duplicates.items():
                 duplicate_code: str | None = outcome_by_key.get(
                     key, "error_outcome_missing"
                 )
                 if duplicate_code is None:
-                    run_completed.extend(dup.item for dup in dups)
+                    if key in deferred_keys:
+                        run_deferred.extend(dup.item for dup in dups)
+                    else:
+                        run_completed.extend(dup.item for dup in dups)
                 else:
                     run_failed.extend((dup.item, duplicate_code) for dup in dups)
-            return run_completed, run_failed
+            return run_completed, run_failed, run_deferred
 
         try:
-            run_completed, failed = await self._run_group(
+            run_completed, failed, deferred = await self._run_group(
                 child_id, canonical_chat, chat_id, entries, stats
             )
-            return _expand_outcomes(completed + run_completed, failed)
+            return _expand_outcomes(completed + run_completed, failed, deferred)
         except GuardIdentityExhaustionError:
             return _expand_outcomes(
-                completed, [(p.item, "identity_exhausted") for p in entries]
+                completed, [(p.item, "identity_exhausted") for p in entries], []
             )
         except (
             GuardIdentitySecretMismatchError,
@@ -548,12 +582,12 @@ class BaileysStableIngestionService:
             # Operator action required (secret restore/rotation): the
             # ledger's retry re-checks cheaply — no model re-run.
             return _expand_outcomes(
-                completed, [(p.item, "identity_key_mismatch") for p in entries]
+                completed, [(p.item, "identity_key_mismatch") for p in entries], []
             )
         except GuardIdentityResolutionError:
             stats.registry_conflicts += 1
             return _expand_outcomes(
-                completed, [(p.item, "registry_conflict") for p in entries]
+                completed, [(p.item, "registry_conflict") for p in entries], []
             )
         except Exception as exc:  # noqa: BLE001 - one chat must not abort the batch
             # Sanitized: only the exception TYPE is logged — never the
@@ -564,7 +598,9 @@ class BaileysStableIngestionService:
                 type(exc).__name__,
             )
             return _expand_outcomes(
-                completed, [(p.item, f"error_{type(exc).__name__}") for p in entries]
+                completed,
+                [(p.item, f"error_{type(exc).__name__}") for p in entries],
+                [],
             )
 
     async def _run_group(
@@ -574,9 +610,14 @@ class BaileysStableIngestionService:
         chat_id: str,
         entries: list[_Prepared],
         stats: _BatchStats,
-    ) -> tuple[list[BaileysStableItem], list[tuple[BaileysStableItem, str]]]:
+    ) -> tuple[
+        list[BaileysStableItem],
+        list[tuple[BaileysStableItem, str]],
+        list[BaileysStableItem],
+    ]:
         completed: list[BaileysStableItem] = []
         failed: list[tuple[BaileysStableItem, str]] = []
+        deferred: list[BaileysStableItem] = []
 
         model_items = [p for p in entries if (p.item.event.text or "").strip()]
         passthrough = [p for p in entries if not (p.item.event.text or "").strip()]
@@ -643,7 +684,7 @@ class BaileysStableIngestionService:
         user_info = await self._users.get_user_info_by_id(child_id)
         child_name = user_info[1] if user_info else None
         if not (child_name or "").strip():
-            return [], [(p.item, "child_name_missing") for p in entries]
+            return [], [(p.item, "child_name_missing") for p in entries], []
 
         # -- chunks: ≤ MAX_NEW_MESSAGES model messages each ------------
         chunks = [
@@ -659,7 +700,7 @@ class BaileysStableIngestionService:
                     completed.append(entry.item)
                 else:
                     failed.append((entry.item, error))
-            return completed, failed
+            return completed, failed, deferred
 
         chunk_context = list(context)
         uncommitted_passthrough = list(passthrough)
@@ -691,18 +732,22 @@ class BaileysStableIngestionService:
                 # failure code; the events that were NEVER attempted —
                 # the uncommitted pass-through events and every LATER
                 # chunk (already-committed chunks stay completed) —
-                # carry an explicit not-attempted code so the ledger's
-                # retry picks them up immediately instead of them
-                # silently waiting for the claim lease to expire. They
-                # are never charged with a model failure they never
-                # ran.
+                # are DEFERRED with an explicit not-attempted code so
+                # the ledger's retry picks them up immediately instead
+                # of them silently waiting for the claim lease to
+                # expire. They are never charged with a model failure
+                # they never ran, and the deferral refunds the claim's
+                # attempt increment — the retry budget counts only
+                # EXAMINED attempts, so a persistently failing earlier
+                # chunk can never exhaust a deferred event's attempt
+                # cap before the event is examined even once.
                 failed.extend((p.item, outcome.failure_code) for p in chunk)
                 not_attempted = list(uncommitted_passthrough)
                 not_attempted.extend(
                     p for later_chunk in chunks[index + 1 :] for p in later_chunk
                 )
-                failed.extend((p.item, CHUNK_NOT_ATTEMPTED) for p in not_attempted)
-                return completed, failed
+                deferred.extend(p.item for p in not_attempted)
+                return completed, failed, deferred
             texts, transformed = outcome
             for entry in chunk:
                 error = await self._ingest_sanitized(
@@ -721,7 +766,7 @@ class BaileysStableIngestionService:
                         failed.append((entry.item, error))
                 uncommitted_passthrough = []
             chunk_context.extend(transformed)
-        return completed, failed
+        return completed, failed, deferred
 
     async def _pseudonymize_chunk(
         self,

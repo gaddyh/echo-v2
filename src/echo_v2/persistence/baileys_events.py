@@ -864,6 +864,42 @@ class BaileysEventRepository:
             )
             await session.commit()
 
+    async def defer_claimed(self, event_id: str, worker_id: str, code: str) -> bool:
+        """Defer a claimed event WITHOUT consuming a retry attempt.
+
+        Stable-pseudonymized ingestion only: an event that was never
+        examined (an earlier chunk of its chat group held — the model
+        never ran for it) is deferred instead of failed, REFUNDING the
+        claim's attempt increment so the attempt budget counts only
+        EXAMINED attempts. Without the refund, a persistently failing
+        earlier chunk could exhaust the event's attempt cap across
+        retry cycles without the event ever reaching the model once.
+        The ledger row keeps the sanitized code for operational
+        visibility and stays re-claimable exactly like a failure; the
+        fenced claim guard (still-``claimed`` by THIS worker) matches
+        ``mark_failed``. Returns whether the deferral was applied.
+        """
+        async with self._session_factory() as session:
+            result = cast(
+                CursorResult[Any],
+                await session.execute(
+                    text(
+                        """
+                        UPDATE baileys_connector_event_processing
+                           SET status = 'failed', last_error = :code,
+                               attempt_count = GREATEST(attempt_count - 1, 1),
+                               updated_at = now()
+                         WHERE event_id = :event_id
+                           AND claimed_by = :worker_id
+                           AND status = 'claimed'
+                        """
+                    ),
+                    {"event_id": event_id, "worker_id": worker_id, "code": code[:2000]},
+                ),
+            )
+            await session.commit()
+            return bool(result.rowcount)
+
     async def touch_claims(self, event_ids: Sequence[str], worker_id: str) -> int:
         """Extend the claim lease for events still claimed by this worker.
 

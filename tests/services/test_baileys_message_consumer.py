@@ -29,6 +29,7 @@ class FakeRepository:
         self.completed: list[str] = []
         self.failed: list[tuple[str, str, str]] = []
         self.touch_calls: list[tuple[list[str], str]] = []
+        self.deferred: list[tuple[tuple[str, ...], str, str]] = []
         self.touched: asyncio.Event | None = None
 
     async def claim_batch(self, worker_id: str, **kwargs: object):
@@ -43,6 +44,10 @@ class FakeRepository:
 
     async def mark_failed(self, event_id: str, worker_id: str, error: str) -> None:
         self.failed.append((event_id, worker_id, error))
+
+    async def defer_claimed(self, event_id: str, worker_id: str, code: str) -> bool:
+        self.deferred.append((event_id, worker_id, code))
+        return True
 
     async def touch_claims(self, event_ids, worker_id: str) -> int:
         self.touch_calls.append((list(event_ids), worker_id))
@@ -226,23 +231,31 @@ class _FakeStable:
         *,
         completed: bool = True,
         failure_code: str = "provider_error",
+        deferred: bool = False,
         started: asyncio.Event | None = None,
         release: asyncio.Event | None = None,
     ) -> None:
         self.completed = completed
         self.failure_code = failure_code
+        self.deferred = deferred
         self.started = started
         self.release = release
         self.batches: list[list[object]] = []
 
     async def process_batch(self, items):
+        from echo_v2.services.baileys_stable_ingestion import BaileysStableBatchResult
+
         self.batches.append(list(items))
         if self.started is not None:
             self.started.set()
         if self.release is not None:
             await self.release.wait()
-        from echo_v2.services.baileys_stable_ingestion import BaileysStableBatchResult
-
+        if self.deferred:
+            # Never examined (an earlier chunk of their chat held):
+            # deferred without consuming a retry attempt.
+            return BaileysStableBatchResult(
+                completed=(), failed=(), deferred=tuple(items)
+            )
         if self.completed:
             return BaileysStableBatchResult(completed=tuple(items), failed=())
         return BaileysStableBatchResult(
@@ -441,3 +454,38 @@ async def test_stable_path_unknown_connection_marks_event_failed() -> None:
     )
     assert repository.failed == [(envelope.event_id, "worker-1", "error_ValueError")]
     assert stable.batches == []
+
+
+async def test_stable_path_defers_never_examined_items_without_attempts() -> None:
+    """Never-examined items (an earlier chunk of their chat held) are
+    DEFERRED through the ledger's deferral transition — not marked
+    failed — so their retry budget is not consumed."""
+    envelope = BaileysMessageEnvelope(
+        event_id="message:connection:message:in",
+        inbox_id=16,
+        connection_id="connection",
+        payload=_stable_payload(),
+    )
+    repository = FakeRepository(envelope)
+    stable = _FakeStable(deferred=True)
+    ingestion = ChatIngestionService(
+        InMemoryIngestionRepository(
+            InMemoryMessageRepository(), InMemoryChatStateRepository()
+        ),
+        private_only=True,
+    )
+
+    assert (
+        await BaileysMessageConsumer(
+            repository,  # type: ignore[arg-type]
+            ingestion,
+            worker_id="worker-1",
+            stable_ingestion=stable,  # type: ignore[arg-type]
+        ).run_once()
+        == 0
+    )
+    assert repository.completed == []
+    assert repository.failed == []
+    assert repository.deferred == [
+        (envelope.event_id, "worker-1", "chunk_not_attempted")
+    ]

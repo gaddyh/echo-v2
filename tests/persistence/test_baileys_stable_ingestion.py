@@ -2001,10 +2001,11 @@ async def test_stable_first_chunk_failure_explicit_outcomes_and_recovery(
 ) -> None:
     """A 50-message chat (two ≤40-message chunks) whose FIRST chunk fails
     at the model: the first chunk's events fail with the model failure
-    code, the second chunk's events — never attempted — fail with the
-    explicit ``chunk_not_attempted`` code (never charged with the model
-    failure), nothing is persisted, and the ledger's retry recovers all
-    50 messages without duplicates."""
+    code and consume their attempts; the second chunk's events — never
+    attempted — are DEFERRED with the ``chunk_not_attempted`` code and
+    consume NO retry attempt (their attempt counter stays at 1 while
+    the examined chunk's grows), nothing is persisted, and the ledger's
+    retry recovers all 50 messages without duplicates."""
     _child_id, connector_id, users = await _setup_child(session_factory)
     events = _bulk_events(connector_id)
     await _insert_events(session_factory, events)
@@ -2029,8 +2030,27 @@ async def test_stable_first_chunk_failure_explicit_outcomes_and_recovery(
     assert {ledger[event_id]["last_error"] for event_id in second_chunk} == {
         "chunk_not_attempted"
     }
+    # The deferral refunded the claim's attempt increment: never-examined
+    # events keep attempt_count == 1 while examined events consume one.
+    assert {ledger[event_id]["attempt_count"] for event_id in second_chunk} == {1}
+    assert {ledger[event_id]["attempt_count"] for event_id in first_chunk} == {1}
     assert await _messages_rows(session_factory) == []
     assert not any((await _inbox_processed(session_factory)).values())
+
+    # A second failing cycle: the examined chunk's attempts grow, the
+    # deferred events' attempt counter DOES NOT (the budget counts only
+    # examined attempts).
+    failing2 = ReferencePlansProvider(
+        _bulk_plans(events),
+        fail_on={("P1", event["text"]) for event in events[:40]},
+    )
+    consumer_fail2, _ = _build_stack(
+        session_factory, failing2, users=users, worker_id="stable-worker-x"
+    )
+    assert await consumer_fail2.run_once() == 0
+    ledger = await _ledger_rows(session_factory)
+    assert {ledger[event_id]["attempt_count"] for event_id in first_chunk} == {2}
+    assert {ledger[event_id]["attempt_count"] for event_id in second_chunk} == {1}
 
     # Recovery: the failed events are immediately re-claimable; with the
     # model stage healthy, all 50 ingest exactly once.
@@ -2047,6 +2067,60 @@ async def test_stable_first_chunk_failure_explicit_outcomes_and_recovery(
         row["status"] == "processed"
         for row in (await _ledger_rows(session_factory)).values()
     )
+
+
+async def test_stable_deferred_events_outlive_a_terminally_failing_chunk(
+    session_factory, clean_db
+) -> None:
+    """The deferral's purpose: a first chunk that NEVER recovers exhausts
+    its own attempt budget and goes terminal, and the deferred later
+    chunk is STILL examined and completes — the never-attempted events
+    can no longer burn out their retry quota without ever reaching the
+    model."""
+    _child_id, connector_id, users = await _setup_child(session_factory)
+    events = _bulk_events(connector_id)
+    await _insert_events(session_factory, events)
+    fail_first_chunk = {("P1", event["text"]) for event in events[:40]}
+
+    # The first chunk fails deterministically for the FULL attempt
+    # budget (10 claim cycles); every cycle defers the second chunk
+    # without consuming its attempts.
+    for cycle in range(10):
+        provider = ReferencePlansProvider(_bulk_plans(events), fail_on=fail_first_chunk)
+        consumer, _ = _build_stack(
+            session_factory,
+            provider,
+            users=users,
+            worker_id=f"cycle-worker-{cycle}",
+        )
+        assert await consumer.run_once() == 0
+
+    ledger = await _ledger_rows(session_factory)
+    first_chunk = [f"e-m{i:02d}" for i in range(40)]
+    second_chunk = [f"e-m{i:02d}" for i in range(40, 50)]
+    # The examined chunk exhausted its own budget and went terminal...
+    assert {ledger[event_id]["attempt_count"] for event_id in first_chunk} == {10}
+    # ...while the never-attempted events' counter never grew: they
+    # remain eligible, not terminal.
+    assert {ledger[event_id]["attempt_count"] for event_id in second_chunk} == {1}
+    assert {ledger[event_id]["status"] for event_id in second_chunk} == {"failed"}
+
+    # The next claim window reaches ONLY the deferred events (the
+    # terminal first chunk is excluded by claim eligibility): they are
+    # now the chat's first chunk, get examined, and complete.
+    provider2 = ReferencePlansProvider(_bulk_plans(events[40:]))
+    consumer2, _ = _build_stack(
+        session_factory, provider2, users=users, worker_id="recovery-worker"
+    )
+    assert await consumer2.run_once() == 10
+    rows = await _messages_rows(session_factory)
+    assert {row["provider_message_id"] for row in rows} == {
+        f"m{i:02d}" for i in range(40, 50)
+    }
+    ledger = await _ledger_rows(session_factory)
+    assert {ledger[event_id]["status"] for event_id in second_chunk} == {"processed"}
+    # The examined events consumed their own (first real) attempt.
+    assert {ledger[event_id]["attempt_count"] for event_id in second_chunk} == {2}
 
 
 async def test_stable_committed_messages_fast_path_on_redelivery(

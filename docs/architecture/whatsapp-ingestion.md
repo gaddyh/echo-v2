@@ -729,14 +729,20 @@ LID↔phone equivalences are invented.
   `child_name_missing`, `registry_conflict`, `identity_exhausted`,
   `identity_key_mismatch`, `error_<Type>`) through `mark_failed`;
   the existing attempt-capped lease retry bounds the re-runs. Every
-  claimed event receives EXACTLY ONE outcome: when a ≤40-message
-  chunk holds, its events carry the model-stage failure code while
-  the never-attempted later chunks and pass-through events carry the
-  explicit `chunk_not_attempted` code (never a model failure they
-  never ran) — the ledger retries them immediately instead of them
-  silently waiting for the claim lease to expire. Already-committed
-  chunks stay completed. Nothing raw is ever persisted, and there is
-  no legacy fallback.
+  claimed event receives EXACTLY ONE outcome: completed, failed with
+  a sanitized code, or DEFERRED when a ≤40-message chunk held and
+  the event was never examined (later chunks and uncommitted
+  pass-through events). A deferral (`defer_claimed`, code
+  `chunk_not_attempted`) keeps the ledger row re-claimable exactly
+  like a failure but REFUNDS the claim's attempt increment — the
+  attempt budget counts only EXAMINED attempts, so a persistently
+  failing earlier chunk can never exhaust a deferred event's attempt
+  cap before the event is examined even once (once the earlier chunk
+  goes terminal, the claim window reaches the deferred events and
+  they are examined with a fresh budget). Already-committed chunks
+  stay completed; never-attempted events are never charged with a
+  model failure they never ran. Nothing raw is ever persisted, and
+  there is no legacy fallback.
 - **Claim leases vs model latency** — pseudonymization can outlast
   the claim lease, so the stable consumer path runs a lease-renewal
   loop (`touch_claims`, cadence `lease_seconds/3`): a live worker's
@@ -792,7 +798,8 @@ phone/JID redaction, duplicate delivery (zero redundant model
 calls), concurrent workers and the allocation fence, worker restart
 after a partial commit (zero redundant model calls), partial failure
 + ledger retry, the 50-message two-chunk batch (first-chunk failure
-→ `chunk_not_attempted` for the never-attempted events; full
+→ the never-attempted events are DEFERRED with no retry-attempt
+consumption and outlive a terminally failing first chunk; full
 recovery without duplicates), partial-batch commit + redelivery with
 the model down (committed messages complete with zero model calls),
 same-batch duplicate events sharing one outcome, a legacy row never

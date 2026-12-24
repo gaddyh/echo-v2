@@ -14,6 +14,7 @@ from echo_v2.persistence.baileys_events import (
     ClaimedBaileysEvent,
 )
 from echo_v2.services.baileys_stable_ingestion import (
+    CHUNK_NOT_ATTEMPTED,
     BaileysStableIngestionService,
     BaileysStableItem,
 )
@@ -182,15 +183,27 @@ class BaileysMessageConsumer:
                     stable_item.claimed.worker_id,
                     code,
                 )
+            for stable_item in result.deferred:
+                # Never examined (an earlier chunk of their chat held):
+                # deferred WITHOUT consuming a retry attempt — the
+                # ledger's re-claim retries them as soon as their chat
+                # recovers, and only examined attempts count against
+                # the attempt cap.
+                await self._repository.defer_claimed(
+                    stable_item.claimed.event.event_id,
+                    stable_item.claimed.worker_id,
+                    CHUNK_NOT_ATTEMPTED,
+                )
         for event_id, code in rejected:
             await self._repository.mark_failed(event_id, self._worker_id, code)
         _logger.info(
             "baileys stable message batch complete processed=%d failed=%d"
-            " model_calls=%d pseudonymize_ms=%.0f",
+            " deferred=%d model_calls=%d pseudonymize_ms=%.0f",
             processed,
             (len(result.failed) + len(rejected))
             if result is not None
             else len(rejected),
+            len(result.deferred) if result is not None else 0,
             result.model_calls if result is not None else 0,
             result.pseudonymize_ms if result is not None else 0.0,
         )
