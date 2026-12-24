@@ -2203,6 +2203,13 @@ def create_app() -> FastAPI:
         expired_lease_grace_seconds=float(
             os.environ.get("OPS_HEALTH_EXPIRED_LEASE_GRACE_SECONDS", "300")
         ),
+        verification_exempt_user_ids=frozenset(
+            user_id.strip()
+            for user_id in os.environ.get(
+                "GUARD_VERIFICATION_EXEMPT_USER_IDS", ""
+            ).split(",")
+            if user_id.strip()
+        ),
     )
     # Cognitive runtime panel metadata — the constants are imported only in
     # cognitive modes so legacy/universal startup never depends on the

@@ -573,6 +573,31 @@ def test_connected_unverified_with_identity_warns_verification() -> None:
     assert len(matches) == 1
 
 
+def test_owner_exempt_user_never_warns_verification() -> None:
+    """Owner-designated exemptions (the owner's own canary account,
+    intentionally connected without a guardian link) never raise the
+    awaiting-verification warning — other unverified users still do."""
+    rules = OpsHealthRules(
+        _settings(verification_exempt_user_ids=frozenset({"owner-canary"}))
+    )
+    snapshot = _snapshot(
+        {
+            "users": {
+                "available": True,
+                "users": [
+                    _user_row(user_id="owner-canary", child_verified=False),
+                    _user_row(user_id="child-2", child_verified=False),
+                ],
+            }
+        }
+    )
+    result = rules.evaluate(snapshot)
+    matches = [
+        i for i in result["issues"] if i["category"] == "awaiting_account_verification"
+    ]
+    assert [m["user_id"] for m in matches] == ["child-2"]
+
+
 def test_verified_connected_user_has_no_verification_warning() -> None:
     rules = OpsHealthRules(_settings())
     snapshot = _snapshot({"users": {"available": True, "users": [_user_row()]}})
