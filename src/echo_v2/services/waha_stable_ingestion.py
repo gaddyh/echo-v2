@@ -561,12 +561,9 @@ class WahaStableIngestionService:
 
         # -- parse the raw envelopes (transient, never logged) ----------
         parsed: list[tuple[WahaInboxMessage, WahaEnvelopeFields]] = []
-        fallback_messages: list[WahaInboxMessage] = []
         for message in (*work, *fallback):
             try:
                 parsed.append((message, parse_envelope_fields(message.data)))
-                if message in fallback:
-                    fallback_messages.append(message)
             except (ValueError, TypeError):
                 held.append(WahaHeldMessage(message, "envelope_invalid", True))
 
@@ -590,7 +587,11 @@ class WahaStableIngestionService:
         newsletter: list[WahaInboxMessage] = []
 
         # -- per-message identity resolution (transient) -----------------
-        fallback_ids = {m.message_id for m in fallback}
+        # The fallback flag propagates by the COMPLETE transported key:
+        # a same-batch message sharing only the message id (another
+        # session, or a same-session revision with a new digest) keeps
+        # the model path.
+        fallback_keys = {(m.session, m.message_id, m.sha256) for m in fallback}
         prepared: list[_Prepared] = []
         for message, fields in parsed:
             connection = connections.get(message.session)
@@ -631,7 +632,10 @@ class WahaStableIngestionService:
                     scope=scope,
                     server=chat_server_of(chat.value),
                     history_sync=history_sync,
-                    fallback=message.message_id in fallback_ids,
+                    fallback=(
+                        (message.session, message.message_id, message.sha256)
+                        in fallback_keys
+                    ),
                     sender_identity=sender_identity,
                 )
             )

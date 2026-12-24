@@ -910,6 +910,102 @@ async def test_stable_model_failure_bounded_then_fallback_ingestion(
     assert not outcome.held
 
 
+async def test_stable_fallback_gate_is_transport_key_isolated(
+    session_factory, clean_db
+) -> None:
+    """Fallback eligibility is isolated by the COMPLETE transported key
+    (session, message_id, sha256): a terminal model-unusable record for
+    one session's message never routes a DIFFERENT session's message
+    carrying the same message id into the deterministic fallback, and a
+    revised payload (same session and id, new content digest)
+    re-enters the model path instead of inheriting the old record's
+    terminality."""
+    child_a = await _insert_child(session_factory, "מיקה")
+    child_b = await _insert_child(session_factory, "נועה")
+    await _insert_waha_connection(session_factory, child_a, "echo-stable-a")
+    await _insert_waha_connection(session_factory, child_b, "echo-stable-b")
+
+    class _TwoUsers:
+        async def get_user_info_by_id(
+            self, user_id: str
+        ) -> tuple[str, str | None] | None:
+            if user_id == child_a:
+                return ("+972500000000", "מיקה")
+            if user_id == child_b:
+                return ("+972500000001", "נועה")
+            return None
+
+    provider = ReferencePlansProvider(
+        {("P1", "שלומי בא?"): [], ("P1", "שלומי הלך"): []}
+    )
+    service = _build_service(
+        session_factory, provider, child_id=child_a, users=_TwoUsers()
+    )
+    # Session A's message id "wDUP" carries a TERMINAL model-unusable
+    # failure record; session B sends its own message with the SAME id.
+    message_a = _wire(
+        "wDUP",
+        _envelope(jid=CHAT_GROUP, sender=S1_JID, push_name=S1_PUSH, body="שלומי בא?"),
+        timestamp=DAY1,
+        seq=1,
+        session="echo-stable-a",
+    )
+    message_b = _wire(
+        "wDUP",
+        _envelope(jid=CHAT_GROUP, sender=S2_JID, push_name=S2_PUSH, body="שלומי בא?"),
+        timestamp=DAY1,
+        seq=1,
+        session="echo-stable-b",
+    )
+    failures = PostgresWahaIngestionFailureRepository(session_factory)
+    for _ in range(2):
+        await failures.record_failure(
+            session=message_a.session,
+            message_id=message_a.message_id,
+            sha256=message_a.sha256,
+            failure_code="provider_error",
+            batch_id="pre",
+            max_attempts=2,
+            backoff_base_seconds=0,
+        )
+    outcome = await service.ingest_batch("iso-1", [message_a, message_b])
+    assert len(outcome.persisted) == 2 and not outcome.held
+    # Exactly ONE fallback row (session A's): session B's same-id
+    # message took the normal model path.
+    assert outcome.model_unavailable_fallback == 1
+    assert provider.calls == 1
+    rows = {
+        (r["session"], r["message_id"]): r for r in await _inbox_rows(session_factory)
+    }
+    row_a = rows[("echo-stable-a", "wDUP")]
+    row_b = rows[("echo-stable-b", "wDUP")]
+    # Both committed in their own sessions' scopes with P-label senders.
+    assert json.loads(row_a["data"])["Info"]["Sender"] == "P1"
+    assert json.loads(row_b["data"])["Info"]["Sender"] == "P1"
+    assert row_a["chat_jid"] != row_b["chat_jid"]
+
+    # A REVISION of session A's message (same id, new content digest)
+    # has no failure record for ITS triple: it re-enters the model
+    # path (re-pseudonymized), never the inherited fallback.
+    revision_a = _wire(
+        "wDUP",
+        _envelope(jid=CHAT_GROUP, sender=S1_JID, push_name=S1_PUSH, body="שלומי הלך"),
+        timestamp=DAY2,
+        seq=2,
+        session="echo-stable-a",
+    )
+    calls = provider.calls
+    outcome = await service.ingest_batch("iso-2", [revision_a])
+    assert len(outcome.persisted) == 1 and not outcome.held
+    assert outcome.model_unavailable_fallback == 0
+    assert provider.calls == calls + 1
+    rows = {
+        (r["session"], r["message_id"]): r for r in await _inbox_rows(session_factory)
+    }
+    assert rows[("echo-stable-a", "wDUP")]["revision"] == 2
+    assert rows[("echo-stable-a", "wDUP")]["status"] == "pending"
+
+
 async def test_stable_provider_failure_holds_without_persisting(
     session_factory, clean_db
 ) -> None:
