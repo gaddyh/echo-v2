@@ -354,10 +354,13 @@ async def test_plan_replacing_a_known_child_alias_is_refused() -> None:
         aliases=("מיקוש", "מיקמק"),
     )
     result = await service.pseudonymize(request)
-    assert result.status == "unresolved"
-    assert result.failure_code == "child_alias_protection"
-    assert result.messages is None
-    assert result.staged_entities is None
+    # Partial pseudonymization: the alias-replacing mention is STRIPPED
+    # locally — the nickname stays verbatim, nothing is staged, and the
+    # run commits (never a block).
+    assert result.status == "ready"
+    assert result.partial is True
+    assert [m.text for m in result.messages or ()] == ["מיקוש באה?"]
+    assert result.staged_entities == {}
     assert result.calls == 1
 
 
@@ -370,8 +373,10 @@ async def test_child_alias_guard_matches_elongations_and_prefixes() -> None:
         aliases=("מיקוש",),
     )
     result = await service.pseudonymize(request)
-    assert result.status == "unresolved"
-    assert result.failure_code == "child_alias_protection"
+    # Stripped locally: the elongated alias stays verbatim, partial ready.
+    assert result.status == "ready"
+    assert result.partial is True
+    assert [m.text for m in result.messages or ()] == ["מיקוששש ילדה"]
 
 
 async def test_child_name_replacement_is_refused_by_the_runtime() -> None:
@@ -386,9 +391,12 @@ async def test_child_name_replacement_is_refused_by_the_runtime() -> None:
         roster={"P1": ["מיקה"]},
     )
     result = await service.pseudonymize(request)
-    assert result.status == "unresolved"
-    assert result.messages is None
-    assert result.failure_code is not None
+    # The runtime refuses the child-name replacement LOCALLY: partial
+    # ready, the name stays verbatim, the refusal recorded.
+    assert result.status == "ready"
+    assert result.partial is True
+    assert [m.text for m in result.messages or ()] == ["מיקה באה"]
+    assert result.refusal_reasons.get("Would replace configured child name")
 
 
 # ---------------------------------------------------------------------------
@@ -428,8 +436,14 @@ async def test_distinct_same_name_entities_in_one_plan_are_refused() -> None:
     service = _service(provider)
     request = _request(new_messages=(_message("w1", "P3", "דני ודני הגיעו"),))
     result = await service.pseudonymize(request)
-    assert result.status == "unresolved"
-    assert result.messages is None
+    # Distinct same-name entities are never merged: both mentions are
+    # refused locally, the names stay verbatim, partial ready.
+    assert result.status == "ready"
+    assert result.partial is True
+    assert [m.text for m in result.messages or ()] == ["דני ודני הגיעו"]
+    assert result.refusal_reasons.get(
+        "Distinct entities share a name; cannot establish durable identity"
+    )
 
 
 async def test_verified_distinct_aliases_link_to_their_participants() -> None:
@@ -547,12 +561,14 @@ async def test_ambiguous_mentions_require_review() -> None:
     service = _service(provider)
     request = _request(new_messages=(_message("w1", "P2", "מיקי פה?"),))
     result = await service.pseudonymize(request)
-    assert result.status == "review_required"
+    # Partial pseudonymization: preserved ambiguity is a partial ready
+    # outcome (the name stays verbatim), never a review block.
+    assert result.status == "ready"
+    assert result.partial is True
     assert result.messages is not None
     assert [m.text for m in result.messages] == ["מיקי פה?"]
     assert result.counts["ambiguous"] == 1
-    # Never staged, never committed.
-    assert result.staged_entities is None
+    assert result.staged_entities == {}
 
 
 async def test_coverage_gap_requires_review() -> None:
@@ -567,8 +583,12 @@ async def test_coverage_gap_requires_review() -> None:
         roster={"P7": ["שלומי"]},
     )
     result = await service.pseudonymize(request)
-    assert result.status == "review_required"
+    # A coverage gap is an unresolved-name position (partial telemetry),
+    # never a review block.
+    assert result.status == "ready"
+    assert result.partial is True
     assert result.coverage_candidate_count >= 1
+    assert result.unresolved_name_mentions >= 1
 
 
 async def test_invalid_plan_is_repaired_then_refused() -> None:
@@ -597,8 +617,12 @@ async def test_unknown_participant_link_is_refused() -> None:
         roster={"P7": ["שלומי"]},
     )
     result = await service.pseudonymize(request)
-    assert result.status == "unresolved"
-    assert result.messages is None
+    # An unknown participant link is refused locally: the name stays
+    # verbatim, partial ready.
+    assert result.status == "ready"
+    assert result.partial is True
+    assert [m.text for m in result.messages or ()] == ["שלומי בא"]
+    assert result.refusal_reasons.get("Unknown P participant")
 
 
 async def test_provider_failure_is_unresolved() -> None:
@@ -884,16 +908,21 @@ def test_apply_identity_plan_stages_entities_without_participants() -> None:
         "latest_messages": [{"id": "M1", "sender": "P2", "text": "אמרתי לדנה לבוא"}],
     }
     registry = ChatIdentityRegistry(key=SECRET, scope="pin-scope")
-    output, counts, gaps, state = apply_identity_plan(
+    application = apply_identity_plan(
         conversation,
         _plan(_mention("M1", "דנה", 1, "other_person", "E1")),
         roster={"P2": ["דנה"]},
         registry=registry,
     )
+    output, counts, state = (
+        application.conversation,
+        application.counts,
+        application.registry_state,
+    )
     assert state["participants"] == {}
     assert output["latest_messages"][0]["text"] == "אמרתי ל־P1 לבוא"
     assert counts["other_person"] == 1
-    assert gaps == ()
+    assert application.unresolved_positions == ()
 
 
 async def test_identity_pseudonymizer_rejects_foreign_registries() -> None:
@@ -1192,11 +1221,16 @@ async def test_child_name_collision_becomes_explicit_alternatives() -> None:
         roster={"P1": ["מיקה"]},
     )
     result = await service.pseudonymize(request)
-    assert result.status == "review_required"  # coverage gaps on the repeats
+    # The explicit alternative token applies; the unclassified repeats are
+    # unresolved-name positions (partial telemetry), never a block.
+    assert result.status == "ready"
+    assert result.partial is True
     assert result.auto_resolved_ambiguous == 1
     assert result.counts.get("alternatives", 0) == 1
     assert result.counts.get("ambiguous", 0) == 0
-    assert result.staged_entities is None
+    # Empty (not absent) staged entities: a ready run always carries the
+    # staged map, even when nothing new was staged.
+    assert result.staged_entities == {}
 
 
 async def test_uncertain_alias_without_corroboration_stays_review_required() -> None:
@@ -1208,7 +1242,10 @@ async def test_uncertain_alias_without_corroboration_stays_review_required() -> 
     result = await service.pseudonymize(
         _request(new_messages=(_message("w1", "P2", "מיקי פה?"),))
     )
-    assert result.status == "review_required"
+    # The resolver never guesses: the ambiguous mention stays verbatim as
+    # a partial ready outcome.
+    assert result.status == "ready"
+    assert result.partial is True
     assert result.auto_resolved_ambiguous == 0
 
 
@@ -1229,9 +1266,15 @@ async def test_resolver_falls_back_when_resolution_violates_child_protection() -
     # participants: class 2 would pseudonymize it as other_person —
     # which the child-alias protection forbids, so the resolution is
     # discarded and the original ambiguous candidate is kept.
-    assert result.status == "review_required"
+    assert result.status == "ready"
+    assert result.partial is True
     assert result.auto_resolved_ambiguous == 0
-    assert result.counts.get("ambiguous", 0) == 1
+    # The amendment was refused by the deterministic validation: the
+    # mention is an unresolved-name position (not an ambiguous count)
+    # with its refusal reason recorded.
+    assert result.counts.get("ambiguous", 0) == 0
+    assert result.refusal_reasons.get("Alternative identities lack surface support")
+    assert result.unresolved_name_mentions == 1
 
 
 async def test_auto_resolution_can_be_disabled() -> None:
@@ -1246,7 +1289,8 @@ async def test_auto_resolution_can_be_disabled() -> None:
             aliases=("מיקוש",),
         )
     )
-    assert result.status == "review_required"
+    assert result.status == "ready"
+    assert result.partial is True
     assert result.auto_resolved_ambiguous == 0
 
 
@@ -1481,7 +1525,8 @@ async def test_resolver_iterates_past_non_ambiguous_mentions() -> None:
             roster={"P1": ["שלומי"]},
         )
     )
-    assert result.status == "review_required"
+    assert result.status == "ready"
+    assert result.partial is True
     assert result.auto_resolved_ambiguous == 0
     assert result.counts.get("participant") == 1
     assert result.counts.get("ambiguous") == 1
@@ -1607,9 +1652,13 @@ async def test_hebrew_prefix_participant_child_name_overlap_is_refused() -> None
             child="אור",
         )
     )
-    assert result.status == "unresolved"
-    assert result.messages is None
-    assert result.staged_entities is None
+    # The conservative child guard refuses the replacement LOCALLY:
+    # the participant-shaped name stays verbatim (partial ready) — no
+    # wrong replacement, no block, monitoring continues.
+    assert result.status == "ready"
+    assert result.partial is True
+    assert [m.text for m in result.messages or ()] == ["לאור בא היום"]
+    assert result.refusal_reasons.get("Would replace configured child name")
     # The child's own prefixed mention is still preserved normally.
     provider2 = ScriptedPlansProvider()
     provider2.script(_plan(_mention("M1", "אור", 1, "monitored_child")))

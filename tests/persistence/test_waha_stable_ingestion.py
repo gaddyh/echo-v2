@@ -794,23 +794,19 @@ async def test_stable_revision_reprocesses_and_overwrites(
     assert "עוד איש" in rows["wA2"]["data"]
 
 
-async def test_stable_held_review_required_records_bounded_failures(
+async def test_stable_coverage_gap_commits_partially(
     session_factory, clean_db
 ) -> None:
+    """Phase 2E partial-pseudonymization policy: an unclassified roster
+    name (a coverage gap) is an unresolved-name position — the message
+    COMMITS partially (the name stays verbatim, the sender keeps its P
+    label), never a review hold."""
     child_id = await _insert_child(session_factory, CHILD_NAME)
     await _insert_waha_connection(session_factory, child_id, SESSION)
-    # An empty plan leaves the roster name unclassified → coverage gap →
-    # review_required (a deterministic, content-stage failure).
+    # An empty plan leaves the roster name unclassified → coverage gap.
     provider = ReferencePlansProvider({("P1", "שלומי בא?"): []})
-    settings = WahaStableIngestionSettings(
-        max_attempts=2, backoff_base_seconds=60, stale_retries=1
-    )
     service = _build_service(
-        session_factory,
-        provider,
-        child_id=child_id,
-        users=_Users(child_id, CHILD_NAME),
-        settings=settings,
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
     )
     batch = [
         _wire(
@@ -823,70 +819,96 @@ async def test_stable_held_review_required_records_bounded_failures(
         )
     ]
     outcome = await service.ingest_batch("h1", batch)
-    assert not outcome.persisted
-    assert not outcome.duplicates
-    assert len(outcome.held) == 1
-    assert outcome.held[0].failure_code == "review_required"
-    assert outcome.review_required == 1
-    # Nothing was persisted and no ACK may claim otherwise.
-    assert await _inbox_rows(session_factory) == []
+    assert len(outcome.persisted) == 1
+    assert not outcome.held
+    assert outcome.partially_pseudonymized == 1
+    assert outcome.fully_pseudonymized == 0
+    assert outcome.unresolved_name_mentions >= 1
+    rows = await _inbox_rows(session_factory)
+    assert len(rows) == 1
+    payload = json.loads(rows[0]["data"])
+    # The unresolved name stays verbatim; the sender is its P label.
+    assert payload["Message"]["conversation"] == "שלומי בא?"
+    assert payload["Info"]["Sender"] == "P1"
 
+
+async def test_stable_model_failure_bounded_then_fallback_ingestion(
+    session_factory, clean_db
+) -> None:
+    """A persistent model failure holds with bounded failure records;
+    once the record is TERMINAL the next redelivery ingests through the
+    deterministic-identifier-only FALLBACK (Phase 2E policy point 5):
+    technical identifiers stay redacted, unresolved personal names stay
+    verbatim, no model output is persisted, and the message ACKs."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider({("P1", "שלומי בא?"): []})
+    provider.fail_on.add(("P1", "שלומי בא?"))
+    settings = WahaStableIngestionSettings(
+        max_attempts=2, backoff_base_seconds=60, stale_retries=1
+    )
+    service = _build_service(
+        session_factory,
+        provider,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+        settings=settings,
+    )
+    batch = [
+        _wire(
+            "wF1",
+            _envelope(
+                jid=CHAT_GROUP, sender=S1_JID, push_name=S1_PUSH, body="שלומי בא?"
+            ),
+            timestamp=DAY1,
+            seq=1,
+        )
+    ]
+    outcome = await service.ingest_batch("f1", batch)
+    assert not outcome.persisted
+    assert len(outcome.held) == 1
+    assert outcome.held[0].failure_code == "provider_error"
     records = await _failure_rows(session_factory)
-    assert len(records) == 1
-    assert records[0]["failure_code"] == "review_required"
-    assert records[0]["attempts"] == 1
+    assert records[0]["failure_code"] == "provider_error"
     assert not records[0]["terminal"]
 
     # The backoff gate: a redelivery inside the window fast-fails
     # without any model call.
     calls = provider.calls
-    outcome = await service.ingest_batch("h1-retry", batch)
+    outcome = await service.ingest_batch("f1-retry", batch)
     assert not outcome.persisted
-    assert outcome.held[0].failure_code == "review_required"
+    assert outcome.held[0].failure_code == "provider_error"
     assert provider.calls == calls
 
-    # Attempts are bounded: the second recorded failure is terminal,
-    # and later redeliveries fast-fail forever (no model calls).
-
+    # Attempts are bounded: the terminal record routes the next
+    # redelivery to the FALLBACK (no model call, technical identifiers
+    # redacted, the personal name verbatim).
     await PostgresWahaIngestionFailureRepository(session_factory).record_failure(
         session=batch[0].session,
         message_id=batch[0].message_id,
         sha256=batch[0].sha256,
-        failure_code="review_required",
-        batch_id="h1",
+        failure_code="provider_error",
+        batch_id="f1",
         max_attempts=2,
         backoff_base_seconds=0,
     )
     calls = provider.calls
-    outcome = await service.ingest_batch("h1-retry2", batch)
-    assert not outcome.persisted
-    assert outcome.held[0].failure_code == "review_required"
-    assert provider.calls == calls
-    records = await _failure_rows(session_factory)
-    assert records[0]["terminal"] is True
-
-    # Recovery: deleting the record re-enables delivery attempts.
-    async with session_factory() as session:
-        await session.execute(text("DELETE FROM waha_ingestion_failures"))
-        await session.commit()
-    fixed = ReferencePlansProvider(
-        {
-            ("P1", "שלומי בא?"): [
-                {
-                    "surface": "שלומי",
-                    "occurrence": 1,
-                    "role": "participant",
-                    "entity_id": "P1",
-                    "evidence_message_id": None,
-                }
-            ]
-        }
-    )
-    service2 = _build_service(
-        session_factory, fixed, child_id=child_id, users=_Users(child_id, CHILD_NAME)
-    )
-    outcome = await service2.ingest_batch("h1-fixed", batch)
+    outcome = await service.ingest_batch("f1-fallback", batch)
     assert len(outcome.persisted) == 1
+    assert not outcome.held
+    assert provider.calls == calls  # zero model calls on the fallback
+    assert outcome.model_unavailable_fallback == 1
+    rows = await _inbox_rows(session_factory)
+    assert len(rows) == 1
+    payload = json.loads(rows[0]["data"])
+    # Unresolved personal name verbatim; the sender keeps its P label;
+    # nothing from the model was persisted.
+    assert payload["Message"]["conversation"] == "שלומי בא?"
+    assert payload["Info"]["Sender"] == "P1"
+    # The terminal record stays as historical telemetry; a further
+    # redelivery ACKs as a pure duplicate.
+    outcome = await service.ingest_batch("f1-dup", batch)
+    assert len(outcome.duplicates) == 1
     assert not outcome.held
 
 

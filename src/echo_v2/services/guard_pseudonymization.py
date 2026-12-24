@@ -350,6 +350,13 @@ class GuardPseudonymizationResult:
     output_tokens: int | None = None
     latency_ms: float = 0.0
     failure_code: str | None = None
+    # Partial-pseudonymization telemetry (Phase 2E policy): name
+    # uncertainty never blocks; the counts distinguish fully from
+    # partially pseudonymized messages without any raw name.
+    partial: bool = False
+    unresolved_name_mentions: int = 0
+    refusal_reasons: Mapping[str, int] = field(default_factory=dict)
+    unresolved_by_message: Mapping[str, int] = field(default_factory=dict)
 
 
 class PseudonymizationProvider(Protocol):
@@ -458,6 +465,9 @@ class GuardPseudonymizationService:
             counts: Mapping[str, int] | None = None,
             coverage: int = 0,
             auto_resolved: int = 0,
+            partial: bool = False,
+            refusals: Mapping[str, int] | None = None,
+            unresolved_by_message: Mapping[str, int] | None = None,
         ) -> GuardPseudonymizationResult:
             return GuardPseudonymizationResult(
                 status=status,
@@ -472,6 +482,10 @@ class GuardPseudonymizationService:
                 output_tokens=(run.output_tokens if run is not None else None),
                 latency_ms=(time.monotonic() - started) * 1000.0,
                 failure_code=failure_code,
+                partial=partial,
+                unresolved_name_mentions=coverage,
+                refusal_reasons=refusals or {},
+                unresolved_by_message=unresolved_by_message or {},
             )
 
         # -- 1. Input validation (never a provider call on failure) ----
@@ -558,9 +572,35 @@ class GuardPseudonymizationService:
         # The pinned runtime deterministically protects the configured
         # child NAME; known aliases are protected here: a plan that
         # would REPLACE a known child alias (nickname) with a P/E label
-        # is refused — no candidate, conservative, sanitized.
-        if self._plan_replaces_child_alias(run.plan, request):
-            return result("unresolved", run=run, failure_code="child_alias_protection")
+        # has those mentions STRIPPED locally (the alias stays verbatim,
+        # the validated replacements apply) — a partial outcome under
+        # the Phase 2E policy, never a block.
+        stripped = self._strip_child_alias_replacements(run.plan, request)
+        if stripped is not None:
+            try:
+                application = _apply_identity_plan(
+                    conversation,
+                    stripped,
+                    roster=roster,
+                    registry=registry,
+                    historical_alias_candidates=request.historical_alias_candidates
+                    or None,
+                )
+                run = replace(
+                    run,
+                    conversation=application.conversation,
+                    counts=application.counts,
+                    coverage_candidates=application.unresolved_positions,
+                    registry_state=application.registry_state,
+                    partial=True,
+                    refusals=dict(application.refusals),
+                )
+                plan = stripped
+            except (IdentityPlanError, ValueError, TypeError, KeyError):
+                # The stripped plan is structurally worse: keep the
+                # runtime's own application (its per-mention guard
+                # already refuses child-name replacements locally).
+                pass
 
         # -- 5. Deterministic ambiguity amendment (no model call) ------
         # Ambiguous mentions (and other_person mentions whose surface
@@ -575,12 +615,7 @@ class GuardPseudonymizationService:
             amended = self._amend_ambiguous_mentions(plan, request, registry)
             if amended is not None:
                 try:
-                    (
-                        amended_output,
-                        amended_counts,
-                        amended_gaps,
-                        amended_state,
-                    ) = _apply_identity_plan(
+                    amended_application = _apply_identity_plan(
                         conversation,
                         amended,
                         roster=roster,
@@ -590,26 +625,32 @@ class GuardPseudonymizationService:
                     )
                     if self._plan_replaces_child_alias(amended, request):
                         raise IdentityPlanError("child alias protection")
-                    auto_resolved = sum(
-                        1
-                        for before, after in zip(plan.mentions, amended.mentions)
-                        if (
-                            after.alternatives is not None
-                            and before.alternatives is None
-                        )
-                        or (before.role == "ambiguous" and after.role != "ambiguous")
+                    # Count only conversions that SURVIVED the deterministic
+                    # validation (a refused amendment is not a resolution):
+                    # the application-count deltas of alternatives and
+                    # monitored_child conversions.
+                    auto_resolved = max(
+                        0,
+                        amended_application.counts.get("alternatives", 0)
+                        - run.counts.get("alternatives", 0),
+                    ) + max(
+                        0,
+                        amended_application.counts.get("monitored_child", 0)
+                        - run.counts.get("monitored_child", 0),
                     )
+                    # Partial pseudonymization: the amended application is
+                    # always ready (name uncertainty never blocks).
                     run = replace(
                         run,
-                        status=(
-                            "review_required"
-                            if amended_gaps or amended_counts.get("ambiguous")
-                            else "ready"
-                        ),
-                        conversation=amended_output,
-                        counts=amended_counts,
-                        coverage_candidates=amended_gaps,
-                        registry_state=amended_state,
+                        status="ready",
+                        conversation=amended_application.conversation,
+                        counts=amended_application.counts,
+                        coverage_candidates=amended_application.unresolved_positions,
+                        registry_state=amended_application.registry_state,
+                        partial=bool(amended_application.refusals)
+                        or bool(amended_application.unresolved_positions)
+                        or bool(amended_application.counts.get("ambiguous")),
+                        refusals=dict(amended_application.refusals),
                     )
                     plan = amended
                 except (IdentityPlanError, ValueError, TypeError, KeyError):
@@ -667,21 +708,30 @@ class GuardPseudonymizationService:
                     timestamp=original.timestamp,
                 )
             )
-        status: Literal["ready", "review_required"] = (
-            "ready" if run.status == "ready" else "review_required"
-        )
-        # The staged entities are returned ONLY on ready: a
-        # review_required run must never commit name keys (the batch is
-        # re-run after review; re-staging from unchanged durable state
-        # is deterministic).
+        # Partial pseudonymization: a validated run is ALWAYS ready
+        # (the runtime refuses name-class failures locally; unresolved
+        # returned earlier). The staged entities commit with the
+        # messages either way — name-key staging is deterministic and
+        # idempotent, so a retry re-derives identical labels.
+        unresolved_by_message: dict[str, int] = {}
+        for local_id, _start, _end in run.coverage_candidates:
+            index = int(local_id[1:]) - 1
+            if index >= context_count:
+                caller = request.new_messages[index - context_count]
+                unresolved_by_message[caller.message_id] = (
+                    unresolved_by_message.get(caller.message_id, 0) + 1
+                )
         return result(
-            status,
+            "ready",
             run=run,
             messages=tuple(messages),
-            staged=staged_entities if status == "ready" else None,
+            staged=staged_entities,
             counts=dict(run.counts),
             coverage=len(run.coverage_candidates),
             auto_resolved=auto_resolved,
+            partial=bool(run.partial),
+            refusals=dict(getattr(run, "refusals", {}) or {}),
+            unresolved_by_message=unresolved_by_message,
         )
 
     # -- internal helpers ------------------------------------------------
@@ -825,6 +875,35 @@ class GuardPseudonymizationService:
             if _surface_matches_child_variant(surface, alias_words):
                 return True
         return False
+
+    def _strip_child_alias_replacements(
+        self, plan: Any, request: GuardPseudonymizationRequest
+    ) -> IdentityPlan | None:
+        """A plan with child-alias-replacing mentions minus those mentions.
+
+        The Phase 2E partial-pseudonymization policy: the runtime's
+        per-mention guard already refuses the configured child NAME
+        locally; this Echo-side strip extends the same local-refusal
+        semantics to known child ALIASES — the mention is dropped (the
+        alias stays verbatim) and the plan re-applies without it,
+        instead of blocking the whole conversation. Returns ``None``
+        when the plan replaces no known child alias.
+        """
+        if not self._plan_replaces_child_alias(plan, request):
+            return None
+        alias_words = self._child_words(request)
+        alias_words.discard(_normalized(request.monitored_child_name))
+        kept = [
+            mention
+            for mention in plan.mentions
+            if not (
+                getattr(mention, "role", None) in ("participant", "other_person")
+                and _surface_matches_child_variant(
+                    getattr(mention, "surface", ""), alias_words
+                )
+            )
+        ]
+        return IdentityPlan(mentions=kept)
 
     def _amend_ambiguous_mentions(
         self,
