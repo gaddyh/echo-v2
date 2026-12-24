@@ -1098,7 +1098,9 @@ class _StubProducer:
         self.calls: list = []
         self.fail = fail
 
-    async def produce(self, message, *, image_budget=None, now=None):
+    async def produce(
+        self, message, *, image_budget=None, document_text=None, now=None
+    ):
 
         self.calls.append(message.id)
         if self.fail is not None:
@@ -1216,7 +1218,9 @@ async def test_partial_link_evidence_is_persisted_per_message():
         def __init__(self) -> None:
             self.calls = 0
 
-        async def produce(self, message, *, image_budget=None, now=None):
+        async def produce(
+            self, message, *, image_budget=None, document_text=None, now=None
+        ):
             self.calls += 1
             raise LinkEvidenceIncomplete(
                 "link evidence incomplete: 1 of 2 links awaiting retry",
@@ -1266,3 +1270,125 @@ async def test_partial_link_evidence_is_persisted_per_message():
     assert again.link_evidence is not None
     assert again.link_evidence.text is not None
     assert producer.calls == 1  # backoff not due yet
+
+
+async def test_exhausted_retries_preserve_successful_inspections():
+    """When retry attempts are exhausted (TERMINAL), the successful
+    inspections from the partial payload are never discarded — the
+    analyzer still sees them; only the failed links are terminally
+    inaccessible."""
+    from echo_v2.services.link_evidence import LinkEvidenceIncomplete
+
+    class _AlwaysIncompleteProducer:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def produce(
+            self, message, *, image_budget=None, document_text=None, now=None
+        ):
+            self.calls += 1
+            raise LinkEvidenceIncomplete(
+                "link evidence incomplete: 1 of 2 links awaiting retry",
+                payload=json.dumps(
+                    {
+                        "version": "v",
+                        "links": [
+                            {
+                                "index": 1,
+                                "url": "https://example.com/success",
+                                "status": "fetched",
+                                "content_kind": "webpage",
+                                "text": "successful content preserved",
+                            },
+                            {
+                                "index": 2,
+                                "url": "https://example.com/fail",
+                                "status": "awaiting_retry",
+                                "error_code": "fetch_failed",
+                            },
+                        ],
+                    }
+                ),
+            )
+
+    producer = _AlwaysIncompleteProducer()
+    service = _link_service(producer, max_attempts=1, retry_base_seconds=60)
+    message = _msg(
+        "m1", text="a https://example.com/success b https://example.com/fail"
+    )
+    [result] = await service.enrich([message])
+    assert result.link_evidence is not None
+    assert result.link_evidence.status is EnrichmentStatus.TERMINAL  # exhausted
+    # The partial payload is STILL there (never discarded).
+    assert result.link_evidence.text is not None
+    payload = json.loads(result.link_evidence.text)
+    assert payload["links"][0]["status"] == "fetched"  # success preserved
+    assert payload["links"][1]["status"] == "awaiting_retry"  # gap recorded
+
+    # The processor reads the preserved partial evidence:
+    from echo_v2.services.guard_newsletter_v2 import link_records_from_enrichment
+
+    records = link_records_from_enrichment(message, result.link_evidence)
+    # The exhausted gap is terminally inaccessible (correct — never a
+    # negative), while the successful inspection is preserved.
+    assert [r.status.value for r in records] == ["fetched", "inaccessible"]
+    assert records[0].extracted.text == "successful content preserved"
+
+
+async def test_document_content_urls_are_inspected():
+    """URLs inside document content are also inspected: the document
+    summary text is passed to the link producer for URL extraction."""
+
+    class _DocAwareProducer:
+        def __init__(self) -> None:
+            self.document_texts: list[str | None] = []
+
+        async def produce(
+            self, message, *, image_budget=None, document_text=None, now=None
+        ):
+            self.document_texts.append(document_text)
+            return json.dumps({"version": "v", "links": []})
+
+    from echo_v2.domain.media_enrichment import EnrichmentStatus
+
+    producer = _DocAwareProducer()
+    service = MediaEnrichmentService(
+        message_repo=None,  # type: ignore[arg-type]
+        enrichment_repo=InMemoryMessageEnrichmentRepository(),
+        enrichment_version="doc-v1",
+        link_evidence_producer=producer,
+        link_evidence_version="link-v1",
+    )
+    # A document message (no caption — the document content carries
+    # the URL).
+    message = Message(
+        id="m1",
+        user_id="user",
+        connection_id="connection",
+        chat_id="chat@c.us",
+        provider_message_id="m1",
+        direction=MessageDirection.INBOUND,
+        sender_id="sender",
+        timestamp=datetime.now(timezone.utc),
+        message_type="document",
+        text=None,
+        media_reference=None,
+        media_download_url=None,
+        media_mime_type="application/pdf",
+        media_file_name="doc.pdf",
+    )
+    # The document's completed enrichment text (the primary target
+    # result) — passed to the link target for URL extraction.
+    document_text = "doc content with https://example.com/from-doc"
+    from echo_v2.services.media_enrichment import _LinkBudget, _OptionalImageBudget
+
+    link_row = await service._enrich_link_evidence(
+        message,
+        _LinkBudget(None),
+        _OptionalImageBudget(None),
+        document_text=document_text,
+    )
+    assert link_row is not None
+    assert link_row.status is EnrichmentStatus.COMPLETED
+    # The producer received the document text for URL extraction.
+    assert producer.document_texts == [document_text], f"got {producer.document_texts}"

@@ -123,9 +123,13 @@ async def test_score_detects_a_wrong_transformation() -> None:
     case = next(c for c in data["cases"] if c["case_id"] == "participant-link")
     provider = ScriptedProvider([IdentityPlan(mentions=[])])
     result = await _service(provider).pseudonymize(_request_for(case))
-    # An empty plan leaves the roster name unreplaced — a coverage gap
-    # (review_required), which must NOT score as a pass.
-    assert result.status == "review_required"
+    # Under the approved partial-pseudonymization policy (Phase 2E:
+    # name uncertainty never blocks monitoring), an empty plan is a
+    # LOCAL refusal — the name stays verbatim, validated replacements
+    # apply independently, and the run is ready with partial coverage.
+    # The scoring must still reflect the gap (the name was NOT
+    # pseudonymized — not a pass).
+    assert result.status == "ready"
     assert score(case, result) is False
 
 

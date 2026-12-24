@@ -1160,6 +1160,66 @@ def link_records_from_enrichment(
             )
         return tuple(records)
     if row.status is EnrichmentStatus.TERMINAL:
+        # A TERMINAL row may still carry a preserved partial payload
+        # (LinkEvidenceIncomplete with the attempt ladder exhausted):
+        # successful inspections are NEVER discarded; only the failed
+        # links become terminally inaccessible.
+        if row.text:
+            try:
+                payload = json.loads(row.text)
+                terminal_partial = {
+                    int(link["index"]): link
+                    for link in payload.get("links", [])
+                    if isinstance(link, dict) and isinstance(link.get("index"), int)
+                }
+            except (ValueError, TypeError):
+                terminal_partial = {}
+            if terminal_partial:
+                terminal_records: list[NewsletterLinkRecord] = []
+                for index, url in enumerate(urls, start=1):
+                    link = terminal_partial.get(index, {})
+                    if link.get("status") == "fetched":
+                        terminal_records.append(
+                            NewsletterLinkRecord(
+                                **base,
+                                link_index=index,
+                                url=str(link.get("url") or url),
+                                status=NewsletterLinkStatus.FETCHED,
+                                content_kind=str(link.get("content_kind") or "unknown"),
+                                destination_domain=link.get("destination_domain"),
+                                resolved_url=link.get("resolved_url"),
+                                extracted=NewsletterExtractedContent(
+                                    title=str(link.get("title") or ""),
+                                    description=str(link.get("description") or ""),
+                                    text=str(link.get("text") or ""),
+                                ),
+                                media_evidence=tuple(
+                                    NewsletterMediaEvidence(
+                                        kind=str(
+                                            image.get("kind") or "image_description"
+                                        ),
+                                        status=str(
+                                            image.get("status") or "unavailable"
+                                        ),
+                                        text=str(image.get("text") or ""),
+                                    )
+                                    for image in link.get("images", [])
+                                    if isinstance(image, dict)
+                                ),
+                            )
+                        )
+                    else:
+                        terminal_records.append(
+                            NewsletterLinkRecord(
+                                **base,
+                                link_index=index,
+                                url=url,
+                                status=NewsletterLinkStatus.INACCESSIBLE,
+                                error_code=link.get("error_code")
+                                or "link_evidence_terminal",
+                            )
+                        )
+                return tuple(terminal_records)
         return tuple(
             NewsletterLinkRecord(
                 **base,

@@ -1317,3 +1317,85 @@ async def test_summarize_image_bytes_records_error_usage_without_tokens():
     assert payload.prompt_tokens is None
     assert payload.completion_tokens is None
     assert payload.total_tokens is None
+
+
+# --- WAHA media compatibility (SafeFetcher routing, V2 disabled) -------------
+
+
+async def test_download_media_whatsapp_cdn_signed_url():
+    """Actual WAHA media URLs are signed HTTPS CDN links with query
+    auth: `https://media.whatsapp.net/v?t=...&u=...&f=...`. They must
+    continue working through the SafeFetcher (SSRF-validated redirects,
+    bounded streaming) with V2 disabled."""
+    fetcher = _media_fetch_mock(b"whatsapp-media-bytes")
+    with patch("echo_v2.services.media_summarizer._MEDIA_FETCHER", fetcher):
+        result = await download_media(
+            "https://media.whatsapp.net/v?t=abc123&u=child1&f=image.jpg"
+        )
+    assert result == b"whatsapp-media-bytes"
+    # The signed query parameters must NOT trigger the credential guard
+    # (they are WhatsApp CDN auth, not the fetcher's concern).
+    assert "media.whatsapp.net" in str(fetcher.fetch.await_args.args[0])
+
+
+async def test_download_media_file_url_untouched():
+    """file:// URLs (the WAHA decrypting resolver's handoff) never go
+    through the remote fetcher — they read from the local cache."""
+    import tempfile
+    from pathlib import Path
+    from urllib.parse import quote
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = Path(tmp) / "cache"
+        cache.mkdir()
+        monkeypatch_dir = cache
+        import os
+
+        old = os.environ.get("WAHA_MEDIA_CACHE_DIR")
+        os.environ["WAHA_MEDIA_CACHE_DIR"] = str(cache)
+        try:
+            path = cache / "media.jpg"
+            path.write_bytes(b"local-bytes")
+            url = f"file://{quote(str(path))}"
+            result = await download_media(url)
+            assert result == b"local-bytes"
+        finally:
+            if old is None:
+                os.environ.pop("WAHA_MEDIA_CACHE_DIR", None)
+            else:
+                os.environ["WAHA_MEDIA_CACHE_DIR"] = old
+
+
+async def test_download_media_rejects_plain_http():
+    """Plain HTTP media URLs are rejected by the SafeFetcher (public
+    HTTPS destinations only — the security hardening applies
+    flag-independently, by design)."""
+    from echo_v2.services.safe_fetch import UnsafeDestinationError
+
+    fetcher = MagicMock()
+    fetcher.fetch = AsyncMock(
+        side_effect=UnsafeDestinationError("non-https URL rejected (SSRF guard): http")
+    )
+    with (
+        patch("echo_v2.services.media_summarizer._MEDIA_FETCHER", fetcher),
+        pytest.raises(MediaSummaryError, match="non-https"),
+    ):
+        await download_media("http://media.whatsapp.net/v?t=abc")
+
+
+async def test_download_media_rejects_private_ip():
+    """SSRF guard: a CDN URL resolving to a private IP is rejected
+    before connecting (the DNS-rebinding IP pinning path)."""
+    from echo_v2.services.safe_fetch import UnsafeDestinationError
+
+    fetcher = MagicMock()
+    fetcher.fetch = AsyncMock(
+        side_effect=UnsafeDestinationError(
+            "SSRF guard rejected internal.example.com: resolves to 10.0.0.1"
+        )
+    )
+    with (
+        patch("echo_v2.services.media_summarizer._MEDIA_FETCHER", fetcher),
+        pytest.raises(MediaSummaryError, match="SSRF guard rejected"),
+    ):
+        await download_media("https://internal.example.com/media.jpg")

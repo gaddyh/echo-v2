@@ -416,3 +416,200 @@ def test_preclassify_and_eligibility() -> None:
         "sensitive_query_parameter",
     )
     assert shared_cache_eligibility("https://t.me/s/channel") == (True, None)
+
+
+async def test_direct_media_links_not_cached_cross_child() -> None:
+    """Direct video/document downloads redirect inside the summarizer
+    (the resolved destination is not returned to the producer) — they
+    are NEVER cached cross-child (resolved=None fails the screen);
+    the per-child inspection still works."""
+
+    class _MediaSummarizer:
+        async def summarize_media(self, **kwargs):
+            return MediaSummary(text="a video", kind="video")
+
+        async def summarize_youtube(self, url):
+            return MediaSummary(text="yt video", kind="video")
+
+    producer = LinkEvidenceProducer(
+        shared_cache=InMemoryNewsletterSharedLinkCache(),
+        image_bytes_summarizer=lambda *a: (_ for _ in ()).throw(AssertionError()),
+        media_summarizer=_MediaSummarizer(),
+        fetcher=_FakeFetcher(),
+    )
+    payload = json.loads(
+        await producer.produce(
+            _message("watch https://cdn.example.com/clip.mp4"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["status"] == "fetched"
+    assert link["resolved_url"] is None  # unknown destination → not shared
+    assert "resolved_url" not in link or link["resolved_url"] is None
+
+    # YouTube (no local redirect): resolved IS the original — shareable.
+    payload_yt = json.loads(
+        await producer.produce(
+            _message("watch https://youtu.be/abc123"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [yt_link] = payload_yt["links"]
+    assert yt_link["resolved_url"] == "https://youtu.be/abc123"
+
+
+async def test_produce_no_urls_returns_empty_payload() -> None:
+    producer, _ = _producer(_FakeFetcher())
+    payload = json.loads(
+        await producer.produce(_message("no links"), image_budget=_budget(), now=NOW)
+    )
+    assert payload == {"version": "2026-12-24.link-evidence.1", "links": []}
+
+
+async def test_produce_caps_links_per_message() -> None:
+    """The contract caps links at 10 per post; beyond that they are
+    simply not included (the analyzer still sees the original text)."""
+    urls = " ".join(f"https://example.com/{i}" for i in range(15))
+    fetcher = _FakeFetcher(
+        {f"https://example.com/{i}": _html("<p>x</p>") for i in range(5)}
+    )
+    producer, _ = _producer(fetcher, links_per_message=5)
+    payload = json.loads(
+        await producer.produce(_message(urls), image_budget=_budget(), now=NOW)
+    )
+    assert len(payload["links"]) == 5  # capped at links_per_message
+
+
+async def test_producer_rejects_invalid_config() -> None:
+    from echo_v2.persistence.newsletter_v2 import InMemoryNewsletterSharedLinkCache
+
+    with pytest.raises(ValueError, match="links_per_message"):
+        LinkEvidenceProducer(
+            shared_cache=InMemoryNewsletterSharedLinkCache(),
+            image_bytes_summarizer=lambda *a: None,
+            links_per_message=0,
+        )
+    with pytest.raises(ValueError, match="images_per_link"):
+        LinkEvidenceProducer(
+            shared_cache=InMemoryNewsletterSharedLinkCache(),
+            image_bytes_summarizer=lambda *a: None,
+            images_per_link=-1,
+        )
+
+
+async def test_document_urls_via_document_text() -> None:
+    """URLs inside document content are extracted when the document
+    enrichment text is passed to the producer."""
+    fetcher = _FakeFetcher(
+        {
+            "https://example.com/from-caption": _html(
+                "<p>caption</p>", "https://example.com/from-caption"
+            ),
+            "https://example.com/from-doc": _html(
+                "<p>doc</p>", "https://example.com/from-doc"
+            ),
+        }
+    )
+    producer, _ = _producer(fetcher)
+    payload = json.loads(
+        await producer.produce(
+            _message("see https://example.com/from-caption"),
+            image_budget=_budget(),
+            document_text="document content with https://example.com/from-doc",
+            now=NOW,
+        )
+    )
+    urls = [link["url"] for link in payload["links"]]
+    assert "https://example.com/from-caption" in urls
+    assert "https://example.com/from-doc" in urls
+
+
+async def test_document_urls_only_in_doc_text() -> None:
+    """URLs only in document text (no caption) are still extracted."""
+    fetcher = _FakeFetcher(
+        {
+            "https://example.com/doc-only": _html(
+                "<p>doc</p>", "https://example.com/doc-only"
+            )
+        }
+    )
+    producer, _ = _producer(fetcher)
+    payload = json.loads(
+        await producer.produce(
+            _message("no links in text"),
+            image_budget=_budget(),
+            document_text="doc with https://example.com/doc-only",
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["url"] == "https://example.com/doc-only"
+    assert link["status"] == "fetched"
+
+
+async def test_cached_failure_terminal() -> None:
+    """A cached failure with a terminal error code maps to inaccessible."""
+    cache = InMemoryNewsletterSharedLinkCache()
+    fingerprint = url_fingerprint("https://example.com/x")
+    await cache.put(
+        NewsletterSharedLinkRecord(
+            url_fingerprint=fingerprint,
+            inspection_version="2026-12-24.link-evidence.1",
+            success=False,
+            error_code="unsafe_destination",
+            fetched_at=NOW,
+        )
+    )
+    fetcher = _FakeFetcher()
+    producer, _ = _producer(fetcher, cache=cache)
+    payload = json.loads(
+        await producer.produce(
+            _message("see https://example.com/x"), image_budget=_budget(), now=NOW
+        )
+    )
+    [link] = payload["links"]
+    assert link["status"] == "inaccessible"
+    assert link["error_code"] == "unsafe_destination"
+    assert fetcher.calls == []  # no re-fetch
+
+
+async def test_cached_incomplete_with_enough_budget_completes() -> None:
+    """An incomplete cached record with enough budget inspects the
+    missing images and finalizes the record as complete."""
+    cache = InMemoryNewsletterSharedLinkCache()
+    fingerprint = url_fingerprint("https://example.com/page")
+    await cache.put(
+        NewsletterSharedLinkRecord(
+            url_fingerprint=fingerprint,
+            inspection_version="2026-12-24.link-evidence.1",
+            success=True,
+            content_kind="webpage",
+            resolved_url="https://example.com/page",
+            extracted={"title": "T", "description": "", "text": "body"},
+            media_evidence=[],
+            planned_images=("https://example.com/a.png",),
+            complete=False,
+            fetched_at=NOW,
+        )
+    )
+    fetcher = _FakeFetcher(
+        {"https://example.com/a.png": _png("https://example.com/a.png")}
+    )
+    producer, _ = _producer(fetcher, cache=cache)
+    payload = json.loads(
+        await producer.produce(
+            _message("see https://example.com/page"), image_budget=_budget(), now=NOW
+        )
+    )
+    [link] = payload["links"]
+    assert link["status"] == "fetched"
+    assert len(link["images"]) == 1
+    record = await cache.get(
+        url_fingerprint=url_fingerprint("https://example.com/page"),
+        inspection_version="2026-12-24.link-evidence.1",
+        now=NOW,
+    )
+    assert record is not None and record.complete is True

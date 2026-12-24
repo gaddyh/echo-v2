@@ -526,6 +526,8 @@ class MediaEnrichmentService:
         message: Message,
         link_budget: _LinkBudget,
         image_budget: _OptionalImageBudget,
+        *,
+        document_text: str | None = None,
     ) -> MessageEnrichment | None:
         """Run the LINK_EVIDENCE target for one message.
 
@@ -539,7 +541,9 @@ class MediaEnrichmentService:
 
         if self._link_producer is None or self._link_version is None:
             return None
-        if not message_urls(message.text):
+        # URLs may live in the message text (captions) OR inside the
+        # document content (the enrichment text).
+        if not message_urls(message.text) and not message_urls(document_text or ""):
             return None
         # Window budget gate BEFORE claiming: a deferred message
         # consumes no attempt and stays pending (automatically
@@ -576,7 +580,9 @@ class MediaEnrichmentService:
             return current
         started = time.monotonic()
         try:
-            text = await self._link_producer.produce(message, image_budget=image_budget)
+            text = await self._link_producer.produce(
+                message, image_budget=image_budget, document_text=document_text
+            )
             if not text.strip():
                 raise RuntimeError("link evidence producer returned empty text")
             if self._derived_text_transform is not None:

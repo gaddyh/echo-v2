@@ -515,9 +515,14 @@ class LinkEvidenceProducer:
         message: Message,
         *,
         image_budget: ImageBudget,
+        document_text: str | None = None,
         now: datetime | None = None,
     ) -> str:
         """Inspect every link in ``message``; return the JSON payload.
+
+        ``document_text``: the completed document-summary enrichment
+        text (the primary target runs first in the multi-target order),
+        so URLs inside document content are also inspected.
 
         Raises :class:`MediaSummaryError` for retryable failures and
         :class:`LinkBudgetDeferred` when image inspections did not fit
@@ -527,6 +532,11 @@ class LinkEvidenceProducer:
         """
         observed_at = now or datetime.now(timezone.utc)
         urls = message_urls(message.text)[: self._links_per_message]
+        if document_text:
+            # Add document-content URLs not already in the text set.
+            for url in message_urls(document_text):
+                if url not in urls and len(urls) < self._links_per_message:
+                    urls.append(url)
         if not urls:
             return json.dumps({"version": self._version, "links": []})
         semaphore = asyncio.Semaphore(self._concurrency)
@@ -889,7 +899,11 @@ class LinkEvidenceProducer:
         if self._media_summarizer is None:
             return self._outcome("video", domain, url, "", "", "", ())
         if classify_video_url(url) == "youtube":
+            # YouTube URLs go directly to Gemini (no local download, no
+            # redirects) — the original URL IS the resolved destination
+            # and passes the eligibility screen normally.
             summary = await self._media_summarizer.summarize_youtube(url)
+            resolved = url
         else:
             summary = await self._media_summarizer.summarize_media(
                 download_url=url,
@@ -897,10 +911,16 @@ class LinkEvidenceProducer:
                 file_name=None,
                 message_type="video",
             )
+            # Direct downloads redirect inside the summarizer (through
+            # SafeFetcher's SSRF-guarded hops); the resolved destination
+            # is not returned to the producer, so the cache eligibility
+            # screen cannot verify it — resolved=None means NEVER
+            # cached cross-child (conservative; per-child still works).
+            resolved = None
         return self._outcome(
             "video",
             domain,
-            url,
+            resolved,
             "",
             "",
             "",
@@ -936,8 +956,11 @@ class LinkEvidenceProducer:
             file_name=None,
             message_type="document",
         )
+        # Direct downloads redirect inside the summarizer; the resolved
+        # destination is not returned — resolved=None means NEVER
+        # cached cross-child (conservative; per-child still works).
         return self._outcome(
-            "document", domain, url, "", "", summary.text[:_MAX_TEXT_CHARS], ()
+            "document", domain, None, "", "", summary.text[:_MAX_TEXT_CHARS], ()
         )
 
     async def _inspect_image_bytes(
@@ -1012,7 +1035,7 @@ class LinkEvidenceProducer:
     def _outcome(
         content_kind: str,
         domain: str | None,
-        resolved_url: str,
+        resolved_url: str | None,
         title: str,
         description: str,
         text: str,

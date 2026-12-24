@@ -360,3 +360,73 @@ async def test_fetch_rejects_non_positive_max_bytes() -> None:
     fetcher = SafeFetcher()
     with pytest.raises(ValueError, match="max_bytes"):
         await fetcher.fetch("https://example.com/page", max_bytes=0)
+
+
+async def test_fetch_deadline_during_slow_stream() -> None:
+    """A slow-drip body cannot outlive the total deadline — the
+    streaming read is inside asyncio.timeout(remaining)."""
+    import asyncio
+
+    class _SlowStream:
+        def __init__(self) -> None:
+            self.status_code = 200
+            self.headers = {}
+            self.raise_for_status = MagicMock()
+
+        async def aiter_bytes(self):
+            for _ in range(10000):
+                yield b"x" * 100
+                await asyncio.sleep(0.01)
+
+    fetcher = SafeFetcher(timeout_seconds=1, total_deadline_seconds=0.5)
+    with (
+        patch.object(
+            httpx.AsyncClient,
+            "stream",
+            return_value=_FakeStreamContext(_SlowStream()),
+        ),
+        patch("socket.getaddrinfo", side_effect=_public_addrinfo),
+        pytest.raises(SafeFetchError, match="deadline"),
+    ):
+        await fetcher.fetch("https://example.com/slow", max_bytes=10**9)
+
+
+async def test_fetch_rejects_client_with_cookies() -> None:
+    """An injected client carrying a cookie jar is refused (the
+    unauthenticated GET contract)."""
+
+    class _CookieClient(httpx.AsyncClient):
+        def __init__(self):
+            super().__init__()
+            self.cookies.set("session", "abc123")
+
+    fetcher = SafeFetcher()
+    with pytest.raises(SafeFetchError, match="cookies"):
+        await fetcher.fetch(
+            "https://example.com/x", max_bytes=100, http_client=_CookieClient()
+        )
+
+
+async def test_fetch_rejects_client_with_auth_header() -> None:
+    """An injected client carrying an Authorization header is refused."""
+
+    class _AuthClient(httpx.AsyncClient):
+        def __init__(self):
+            super().__init__()
+            self.headers["Authorization"] = "Bearer secret"
+
+    fetcher = SafeFetcher()
+    with pytest.raises(SafeFetchError, match="credential"):
+        await fetcher.fetch(
+            "https://example.com/x", max_bytes=100, http_client=_AuthClient()
+        )
+
+
+async def test_fetch_rejects_invalid_timeout() -> None:
+    with pytest.raises(ValueError, match="timeout"):
+        SafeFetcher(timeout_seconds=0)
+
+
+async def test_fetch_rejects_negative_redirects() -> None:
+    with pytest.raises(ValueError, match="redirects"):
+        SafeFetcher(max_redirects=-1)
