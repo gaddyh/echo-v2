@@ -20,12 +20,26 @@ __all__ = [
 #: stay verbatim, and no model output is persisted. Every other code
 #: (technical privacy, registry integrity, invalid envelopes) remains
 #: fail-closed.
+#:
+#: ``immutable_context_violation`` and ``output_contract_violation``
+#: are the service's own POST-RUN verification refusals: the runtime's
+#: structured output altered the immutable previously-pseudonymized
+#: context or violated the output message contract, so the model output
+#: is untrusted and discarded (the run is model-unusable in exactly
+#: the policy's sense — the validation itself is unchanged and still
+#: holds with bounded retries first; only the TERMINAL record routes
+#: to the deterministic fallback instead of parking forever). The
+#: fallback row is built from the ORIGINAL incoming text with
+#: ``redact_text_identifiers`` only — no model output, no staged
+#: name-registry state, existing context untouched.
 WAHA_STABLE_FALLBACK_ELIGIBLE_CODES = frozenset(
     {
         "provider_error",
         "deadline_exceeded",
         "model_mismatch",
         "invalid_plan",
+        "immutable_context_violation",
+        "output_contract_violation",
         "Unknown mention message",
         "Exact mention occurrence not found",
         "Overlapping or duplicate mentions",

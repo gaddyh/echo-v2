@@ -446,8 +446,12 @@ WAHA batch → auth + SHA-256 verification (unchanged)
   failure record (unresolvable personal names stay verbatim and are
   reported as aggregate partial telemetry on the batch outcome), and a
   terminal MODEL-UNUSABLE record (provider error, deadline, model
-  mismatch, invalid/unrepaired plan) ingests through the
-  deterministic-identifier-only FALLBACK on the next redelivery —
+  mismatch, invalid/unrepaired plan, or the service's post-run
+  output-contract refusals — `immutable_context_violation` /
+  `output_contract_violation`, where the runtime's structured output
+  altered the immutable previously-pseudonymized context or broke the
+  output message contract and is discarded untrusted) ingests through
+  the deterministic-identifier-only FALLBACK on the next redelivery —
   technical identifiers stay mandatorily redacted, unresolved personal
   names stay verbatim, no model output is persisted — while every other
   terminal code (invalid envelope, registry integrity) fast-fails on
@@ -984,7 +988,9 @@ the partial-policy line `a36d577` + the deadline-semantics fix
   deterministic pseudonymization; technical privacy failures, registry
   integrity failures and invalid envelopes hold. A TERMINAL
   model-unusable failure record (provider error, deadline, model
-  mismatch, invalid plan, structural plan failures) routes to the
+  mismatch, invalid plan, structural plan failures, or the service's
+  post-run output-contract refusals `immutable_context_violation` /
+  `output_contract_violation`) routes to the
   deterministic-identifier-only FALLBACK: bounded model retries
   exhausted, ingestion proceeds with unresolved personal names
   verbatim and no model output persisted — monitoring continuity over
