@@ -22,19 +22,41 @@ def _service() -> OpsCenterService:
     )
 
 
-def test_user_health_worker_unavailable() -> None:
+def test_user_health_worker_states_are_distinct() -> None:
+    """A missing assignment, a stale heartbeat, a degraded-but-alive
+    worker and a starting worker are DISTINCT operational states —
+    never one collapsed "Worker down"."""
     service = _service()
-    health, reason = service._user_health(
-        provider="waha",
-        connection_status="connected",
-        status_age=10.0,
-        worker_available=False,
-        pending=0,
-        exhausted=0,
-        expired_leases=0,
-    )
-    assert health == "worker_unavailable"
-    assert "stale" in reason
+    cases = {
+        "unassigned": ("worker_unassigned", "assignment"),
+        "unknown_worker": ("worker_offline", "not registered"),
+        "offline": ("worker_offline", "stale"),
+        "degraded": ("worker_degraded", "degraded health"),
+        "starting": ("worker_starting", "starting"),
+        "healthy": None,
+    }
+    for state, expected in cases.items():
+        health, reason = service._user_health(
+            provider="waha",
+            connection_status="connected",
+            status_age=10.0,
+            worker_state=state,
+            pending=0,
+            exhausted=0,
+            expired_leases=0,
+        )
+        if expected is None:
+            # A healthy worker never raises a worker condition; the
+            # connected session continues to the normal statuses.
+            assert health not in {
+                "worker_unassigned",
+                "worker_offline",
+                "worker_degraded",
+                "worker_starting",
+            }
+            continue
+        assert health == expected[0], state
+        assert expected[1] in reason, state
 
 
 def test_user_health_disconnected_statuses() -> None:
@@ -44,7 +66,7 @@ def test_user_health_disconnected_statuses() -> None:
             provider="baileys",
             connection_status=status,
             status_age=10.0,
-            worker_available=True,
+            worker_state=None,
             pending=0,
             exhausted=0,
             expired_leases=0,
@@ -60,7 +82,7 @@ def test_user_health_pairing_and_provisioning() -> None:
             provider="baileys",
             connection_status="pairing_required",
             status_age=1.0,
-            worker_available=True,
+            worker_state=None,
             pending=0,
             exhausted=0,
             expired_leases=0,
@@ -72,7 +94,7 @@ def test_user_health_pairing_and_provisioning() -> None:
             provider="baileys",
             connection_status="connecting",
             status_age=1.0,
-            worker_available=True,
+            worker_state=None,
             pending=0,
             exhausted=0,
             expired_leases=0,
@@ -88,7 +110,7 @@ def test_user_health_backlog_and_failures_before_staleness() -> None:
             provider="baileys",
             connection_status="connected",
             status_age=10.0,
-            worker_available=True,
+            worker_state=None,
             pending=0,
             exhausted=2,
             expired_leases=0,
@@ -100,7 +122,7 @@ def test_user_health_backlog_and_failures_before_staleness() -> None:
             provider="baileys",
             connection_status="connected",
             status_age=10.0,
-            worker_available=True,
+            worker_state=None,
             pending=3,
             exhausted=0,
             expired_leases=1,
@@ -116,7 +138,7 @@ def test_user_health_stale_then_unknown() -> None:
             provider="baileys",
             connection_status="connected",
             status_age=90000.0,
-            worker_available=True,
+            worker_state=None,
             pending=0,
             exhausted=0,
             expired_leases=0,
@@ -127,7 +149,7 @@ def test_user_health_stale_then_unknown() -> None:
         provider="baileys",
         connection_status="unknown",
         status_age=None,
-        worker_available=True,
+        worker_state=None,
         pending=0,
         exhausted=0,
         expired_leases=0,

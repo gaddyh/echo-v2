@@ -1020,9 +1020,14 @@ def test_admin_page_desktop_refactor_structure() -> None:
     assert "max-width:1440px" not in squashed
     assert ".table-wrap{overflow-x:auto" in squashed
     # Existing health classifications are reused, relabeled client-side only.
+    # Worker conditions are DISTINCT (offline / degraded / unassigned /
+    # starting), never one collapsed "Worker down".
     for classification in (
         "connected_processing",
-        "worker_unavailable",
+        "worker_offline",
+        "worker_degraded",
+        "worker_unassigned",
+        "worker_starting",
         "awaiting_pairing",
         "ingestion_backlog",
     ):
