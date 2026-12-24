@@ -613,3 +613,210 @@ async def test_cached_incomplete_with_enough_budget_completes() -> None:
         now=NOW,
     )
     assert record is not None and record.complete is True
+
+
+async def test_webpage_with_non_https_images_skips_them() -> None:
+    """Non-HTTPS image URLs in a webpage are not fetched (the SafeFetcher
+    requires HTTPS) — they are simply not included in the evidence."""
+    fetcher = _FakeFetcher(
+        {
+            "https://example.com/page": _html(
+                '<img src="http://insecure.com/img.png"><p>text</p>'
+            )
+        }
+    )
+    producer, image_calls = _producer(fetcher)
+    payload = json.loads(
+        await producer.produce(
+            _message("see https://example.com/page"), image_budget=_budget(), now=NOW
+        )
+    )
+    [link] = payload["links"]
+    assert link["status"] == "fetched"
+    assert link["images"] == []  # http:// image not fetched
+    assert image_calls == []
+
+
+async def test_webpage_with_no_images_completes_without_image_budget() -> None:
+    """A webpage with no images uses zero image budget."""
+    fetcher = _FakeFetcher({"https://example.com/text-only": _html("<p>just text</p>")})
+    producer, image_calls = _producer(fetcher)
+    budget = _budget(images=0)  # zero image budget
+    payload = json.loads(
+        await producer.produce(
+            _message("see https://example.com/text-only"),
+            image_budget=budget,
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["status"] == "fetched"
+    assert image_calls == []
+
+
+async def test_cache_hit_for_completed_record_no_image_cost() -> None:
+    """A completed cached record (no missing images) uses zero budget."""
+    cache = InMemoryNewsletterSharedLinkCache()
+    fingerprint = url_fingerprint("https://example.com/done")
+    await cache.put(
+        NewsletterSharedLinkRecord(
+            url_fingerprint=fingerprint,
+            inspection_version="2026-12-24.link-evidence.1",
+            success=True,
+            content_kind="webpage",
+            resolved_url="https://example.com/done",
+            extracted={"title": "T", "description": "", "text": "done"},
+            media_evidence=[],
+            complete=True,
+            fetched_at=NOW,
+        )
+    )
+    fetcher = _FakeFetcher()
+    producer, image_calls = _producer(fetcher, cache=cache)
+    budget = _budget(images=0)  # zero budget
+    payload = json.loads(
+        await producer.produce(
+            _message("see https://example.com/done"), image_budget=budget, now=NOW
+        )
+    )
+    [link] = payload["links"]
+    assert link["status"] == "fetched"
+    assert link["cache_hit"] is True
+    assert fetcher.calls == []
+    assert image_calls == []
+
+
+async def test_document_link_without_summarizer_returns_empty() -> None:
+    producer = LinkEvidenceProducer(
+        shared_cache=InMemoryNewsletterSharedLinkCache(),
+        image_bytes_summarizer=lambda *a: (_ for _ in ()).throw(AssertionError()),
+        fetcher=_FakeFetcher(),
+    )
+    payload = json.loads(
+        await producer.produce(
+            _message("read https://example.com/doc.pdf"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["content_kind"] == "document"
+    assert link["text"] == ""
+
+
+async def test_video_link_without_summarizer_returns_empty() -> None:
+    producer = LinkEvidenceProducer(
+        shared_cache=InMemoryNewsletterSharedLinkCache(),
+        image_bytes_summarizer=lambda *a: (_ for _ in ()).throw(AssertionError()),
+        fetcher=_FakeFetcher(),
+    )
+    payload = json.loads(
+        await producer.produce(
+            _message("watch https://cdn.example.com/clip.mp4"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["content_kind"] == "video"
+    assert link["images"] == []
+
+
+async def test_youtube_link_routes_to_summarize_youtube() -> None:
+    class _YtSummarizer:
+        def __init__(self) -> None:
+            self.youtube_calls = 0
+
+        async def summarize_media(self, **kwargs):
+            raise AssertionError("should not be called for YouTube")
+
+        async def summarize_youtube(self, url):
+            self.youtube_calls += 1
+            return MediaSummary(text="yt video", kind="video")
+
+    summarizer = _YtSummarizer()
+    producer, _ = _producer(_FakeFetcher(), media_summarizer=summarizer)
+    payload = json.loads(
+        await producer.produce(
+            _message("watch https://youtu.be/abc123"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["resolved_url"] == "https://youtu.be/abc123"
+    assert link["images"][0]["text"] == "yt video"
+    assert summarizer.youtube_calls == 1
+
+
+async def test_text_plain_content_is_document_kind() -> None:
+    fetcher = _FakeFetcher(
+        {
+            "https://example.com/data": SafeFetchResponse(
+                status_code=200,
+                headers={"content-type": "text/plain"},
+                content=b"just some text",
+                final_url="https://example.com/data",
+                redirect_count=0,
+            )
+        }
+    )
+    producer, _ = _producer(fetcher)
+    payload = json.loads(
+        await producer.produce(
+            _message("read https://example.com/data"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["content_kind"] == "document"
+    assert link["text"] == "just some text"
+
+
+async def test_unknown_content_kind() -> None:
+    fetcher = _FakeFetcher(
+        {
+            "https://example.com/binary": SafeFetchResponse(
+                status_code=200,
+                headers={"content-type": "application/octet-stream"},
+                content=b"\x00\x01",
+                final_url="https://example.com/binary",
+                redirect_count=0,
+            )
+        }
+    )
+    producer, _ = _producer(fetcher)
+    payload = json.loads(
+        await producer.produce(
+            _message("get https://example.com/binary"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["content_kind"] == "unknown"
+
+
+async def test_audio_content_kind() -> None:
+    fetcher = _FakeFetcher(
+        {
+            "https://example.com/audio.mp3": SafeFetchResponse(
+                status_code=200,
+                headers={"content-type": "audio/mpeg"},
+                content=b"audio",
+                final_url="https://example.com/audio.mp3",
+                redirect_count=0,
+            )
+        }
+    )
+    producer, _ = _producer(fetcher)
+    payload = json.loads(
+        await producer.produce(
+            _message("listen https://example.com/audio.mp3"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["content_kind"] == "audio"
