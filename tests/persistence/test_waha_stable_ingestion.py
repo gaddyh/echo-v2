@@ -794,9 +794,7 @@ async def test_stable_revision_reprocesses_and_overwrites(
     assert "עוד איש" in rows["wA2"]["data"]
 
 
-async def test_stable_coverage_gap_commits_partially(
-    session_factory, clean_db
-) -> None:
+async def test_stable_coverage_gap_commits_partially(session_factory, clean_db) -> None:
     """Phase 2E partial-pseudonymization policy: an unclassified roster
     name (a coverage gap) is an unresolved-name position — the message
     COMMITS partially (the name stays verbatim, the sender keeps its P
