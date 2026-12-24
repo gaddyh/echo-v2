@@ -1031,3 +1031,205 @@ async def test_recording_provider_error_path() -> None:
     _, payload = recorded[0]
     assert payload.status == AiUsageStatus.ERROR
     assert payload.error_type == "RuntimeError"
+
+
+async def test_processor_no_pending_returns_none() -> None:
+    """No pending messages → returns None (idle)."""
+    messages = InMemoryMessageRepository()
+    engine = FakeEngine()
+    proc = processor(messages, engine)
+    result = await proc.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id=CHANNEL,
+        child_name="",
+        as_of=BASE,
+    )
+    assert result is None
+    assert engine.requests == []
+
+
+async def test_processor_evidence_hash_changes_on_new_evidence() -> None:
+    """The evidence hash changes when new evidence arrives (link
+    transitions from retryable to fetched), re-enabling analysis."""
+    messages = InMemoryMessageRepository()
+    await messages.save(channel_message("m1", BASE, text="see https://example.com/x"))
+    posts = InMemoryNewsletterPostRepository()
+
+    # First run: link is awaiting retry (partial evidence).
+    link_rows_pending = {
+        "m1": link_row(
+            [link_payload(1, "https://example.com/x", status="awaiting_retry")],
+            status=EnrichmentStatus.FAILED,
+            next_retry_at=BASE + timedelta(minutes=30),
+        )
+    }
+    engine = FakeEngine(
+        responses=[
+            _response([_result("M1", evidence_status="pending", missing=["M1:L1"])])
+        ]
+    )
+    proc = processor(
+        messages,
+        engine,
+        posts=posts,
+        enrichment=FakeEnrichmentService(link_rows=link_rows_pending),
+    )
+    first = await proc.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id=CHANNEL,
+        child_name="",
+        as_of=BASE,
+    )
+    assert first is not None
+    assert first.awaiting_message_ids == ("m1",)
+
+    # Simulate the commit (persist posts).
+    await posts.upsert_posts(list(first.posts))
+
+    # Second run: link is now fetched (evidence changed).
+    link_rows_fetched = {
+        "m1": link_row([link_payload(1, "https://example.com/x", text="now resolved")])
+    }
+    engine2 = FakeEngine(
+        responses=[_response([_result("M1", parent_should_know=False)])]
+    )
+    proc2 = processor(
+        messages,
+        engine2,
+        posts=posts,
+        enrichment=FakeEnrichmentService(link_rows=link_rows_fetched),
+    )
+    second = await proc2.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id=CHANNEL,
+        child_name="",
+        as_of=BASE + timedelta(minutes=31),
+    )
+    # Evidence changed → re-analyzed.
+    assert engine2.requests, "new evidence must re-enable analysis"
+    assert second is not None
+    assert second.completed_message_ids == ("m1",)
+
+
+async def test_processor_empty_text_no_links_terminal() -> None:
+    """A post with no text, no caption, no media, no links: terminally
+    unavailable (no evidence carrier)."""
+    messages = InMemoryMessageRepository()
+    await messages.save(channel_message("m1", BASE, text=""))
+    engine = FakeEngine()
+    proc = processor(messages, engine)
+    prepared = await proc.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id=CHANNEL,
+        child_name="",
+        as_of=BASE,
+    )
+    assert prepared is not None
+    assert engine.requests == []  # no engine call (nothing to analyze)
+    [post] = prepared.posts
+    assert post.post_state is NewsletterPostState.TERMINALLY_UNAVAILABLE
+    assert post.parent_should_know is None
+    assert prepared.completed_message_ids == ("m1",)
+
+
+async def test_processor_media_only_post_with_caption() -> None:
+    """A media post with a caption (not a URL) is analyzed: the caption
+    is the original_text and the media enrichment is the evidence."""
+    messages = InMemoryMessageRepository()
+    await messages.save(
+        channel_message("m1", BASE, text="a party invitation", message_type="image")
+    )
+    enrichment = FakeEnrichmentService(
+        {
+            "m1": MessageEnrichment(
+                message_id="m1",
+                enrichment_version="v",
+                status=EnrichmentStatus.COMPLETED,
+                kind=EnrichmentKind.MEDIA_SUMMARY,
+                text="a photo of a birthday party",
+            )
+        }
+    )
+    engine = FakeEngine(responses=[_response([_result("M1")])])
+    proc = processor(messages, engine, enrichment=enrichment)
+    prepared = await proc.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id=CHANNEL,
+        child_name="",
+        as_of=BASE,
+    )
+    assert engine.requests
+    request = engine.requests[0]
+    post = request.posts[0]
+    assert post.caption == "a party invitation"
+    assert post.media_evidence[0].text == "a photo of a birthday party"
+
+
+async def test_processor_audio_post_transcription() -> None:
+    """An audio post with a transcription: the transcription is the
+    media evidence."""
+    messages = InMemoryMessageRepository()
+    await messages.save(channel_message("m1", BASE, text=None, message_type="audio"))
+    enrichment = FakeEnrichmentService(
+        {
+            "m1": MessageEnrichment(
+                message_id="m1",
+                enrichment_version="v",
+                status=EnrichmentStatus.COMPLETED,
+                kind=EnrichmentKind.TRANSCRIPTION,
+                text="someone talking about drugs",
+            )
+        }
+    )
+    engine = FakeEngine(responses=[_response([_result("M1")])])
+    proc = processor(messages, engine, enrichment=enrichment)
+    prepared = await proc.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id=CHANNEL,
+        child_name="",
+        as_of=BASE,
+    )
+    request = engine.requests[0]
+    post = request.posts[0]
+    assert post.media_evidence[0].kind == "audio_transcription"
+    assert post.media_evidence[0].text == "someone talking about drugs"
+
+
+async def test_processor_terminal_media_enrichment() -> None:
+    """A media post whose enrichment is TERMINAL: unavailable evidence
+    but the caption text is still analyzable."""
+    messages = InMemoryMessageRepository()
+    await messages.save(
+        channel_message("m1", BASE, text="check this out", message_type="image")
+    )
+    enrichment = FakeEnrichmentService(
+        {
+            "m1": MessageEnrichment(
+                message_id="m1",
+                enrichment_version="v",
+                status=EnrichmentStatus.TERMINAL,
+                kind=EnrichmentKind.MEDIA_SUMMARY,
+                error="media unavailable",
+            )
+        }
+    )
+    engine = FakeEngine(responses=[_response([_result("M1")])])
+    proc = processor(messages, engine, enrichment=enrichment)
+    prepared = await proc.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id=CHANNEL,
+        child_name="",
+        as_of=BASE,
+    )
+    request = engine.requests[0]
+    post = request.posts[0]
+    # Caption is the caption field; media evidence is unavailable.
+    assert post.caption == "check this out"
+    assert post.media_evidence[0].status == "unavailable"

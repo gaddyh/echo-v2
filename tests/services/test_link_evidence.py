@@ -1204,3 +1204,89 @@ async def test_non_redirected_content_is_shared() -> None:
         now=NOW,
     )
     assert cached is not None  # shared (no redirects, all eligible)
+
+
+# --- eligibility screen: full branch coverage -----------------------------
+
+
+def test_eligibility_all_rejection_branches():
+    """Every rejection branch in the eligibility screen."""
+    # unparseable
+    assert shared_cache_eligibility("not a url")[1] is not None
+    # non-HTTPS
+    assert shared_cache_eligibility("http://example.com/x") == (False, "non_https")
+    # no host
+    assert shared_cache_eligibility("https:///path") == (False, "no_host")
+    # credentials
+    assert shared_cache_eligibility("https://user:pass@example.com/x") == (
+        False,
+        "credentials",
+    )
+    # personal deep links (all prefixes)
+    for host in (
+        "wa.me",
+        "api.whatsapp.com",
+        "chat.whatsapp.com",
+        "invite.whatsapp.com",
+        "sub.wa.me",
+    ):
+        assert shared_cache_eligibility(f"https://{host}/x")[1] == "personal_deep_link"
+    # Telegram invite tokens
+    for url in (
+        "https://t.me/+AbCdEfGh",
+        "https://t.me/joinchat/AbCdEf",
+        "https://telegram.me/+xyz",
+    ):
+        result = shared_cache_eligibility(url)
+        assert result == (False, "invite_token"), f"{url} -> {result}"
+    # sensitive query parameters
+    for param in ("token", "access_token", "apikey", "key", "sig", "session", "auth"):
+        result = shared_cache_eligibility(f"https://example.com/x?{param}=v")
+        assert result[1] == "sensitive_query_parameter", f"{param} -> {result}"
+    # high-entropy query parameter
+    assert shared_cache_eligibility(
+        "https://example.com/x?ref=aB3dE5fG7hI9jK1lM3nO5pQ7rS9t"
+    ) == (False, "high_entropy_parameter")
+    # high-entropy path segment
+    assert shared_cache_eligibility(
+        "https://example.com/aB3dE5fG7hI9jK1lM3nO5pQ7rS9t"
+    ) == (False, "high_entropy_path")
+    # eligible
+    assert shared_cache_eligibility("https://example.com/page?id=1") == (True, None)
+
+
+def test_high_entropy_heuristics():
+    """The high-entropy value detector: base64url and hex strings."""
+    from echo_v2.services.link_evidence import _looks_high_entropy
+
+    # Too short
+    assert not _looks_high_entropy("short")
+    # Base64url-like, enough distinct chars
+    assert _looks_high_entropy("aB3dE5fG7hI9jK1lM3nO5pQ7rS")
+    # Hex-like, enough distinct chars (case-insensitive)
+    assert _looks_high_entropy("a1b2c3d4e5f6a7b8c9d0e1f2a3b4")
+    # Base64url but too few distinct chars
+    assert not _looks_high_entropy("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    # Hex but too few distinct chars
+    assert not _looks_high_entropy("111111111111111111111111111111")
+    # Mixed (not pure base64url or hex)
+    assert not _looks_high_entropy("not-base64-nor-hex-!@#$%^&*()")
+
+
+def test_url_fingerprint_normalization():
+    """URL fingerprint edge cases."""
+    # Default port stripped
+    assert url_fingerprint("https://example.com:443/x") == url_fingerprint(
+        "https://example.com/x"
+    )
+    # Non-default port kept
+    assert url_fingerprint("https://example.com:8443/x") != url_fingerprint(
+        "https://example.com/x"
+    )
+    # IPv6 with brackets
+    fp = url_fingerprint("https://[::1]:8443/x")
+    assert isinstance(fp, str) and len(fp) == 64
+    # Query order matters
+    assert url_fingerprint("https://example.com/x?a=1&b=2") != url_fingerprint(
+        "https://example.com/x?b=2&a=1"
+    )
