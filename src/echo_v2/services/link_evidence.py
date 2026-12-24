@@ -766,11 +766,14 @@ class LinkEvidenceProducer:
         if not self._cache_eligible(record.resolved_url):
             return
         # 5. Redirected content is EXCLUDED from cross-child caching
-        #    entirely: if the inspection passed through ANY redirect,
-        #    it stays child-scoped (simpler and safer than screening
-        #    every intermediate destination — no integration gap).
+        #    entirely: if the inspection (page OR any image) passed
+        #    through ANY redirect, it stays child-scoped (simpler and
+        #    safer than screening every intermediate destination).
         if record.redirect_destinations:
             return
+        for media in record.media_evidence:
+            if isinstance(media, dict) and media.get("redirect_destinations"):
+                return  # an image redirect blocks sharing
         # 5. Every image's resolved destination must pass: an image
         #    screened as ineligible (resolved_url=None in its
         #    media_evidence entry) blocks the entire record.
@@ -822,6 +825,7 @@ class LinkEvidenceProducer:
                 "status": str(item.get("status") or "unavailable"),
                 "text": str(item.get("text") or ""),
                 "resolved_url": item.get("resolved_url"),
+                "redirect_destinations": item.get("redirect_destinations", []),
             }
             for item in (
                 cached.media_evidence if isinstance(cached.media_evidence, list) else []
@@ -894,6 +898,7 @@ class LinkEvidenceProducer:
                     "status": i["status"],
                     "text": i["text"],
                     "resolved_url": i.get("resolved_url"),
+                    "redirect_destinations": i.get("redirect_destinations", []),
                 }
                 for i in record.get("images", [])
             ],
@@ -1111,6 +1116,7 @@ class LinkEvidenceProducer:
             # inspection is retried later.
             raise LinkBudgetDeferred("link image inspection budget exhausted")
         resolved_url: str | None = image_url
+        image_redirects: list[str] = []
         try:
             if image_bytes is None and image_url is not None:
                 response = await self._fetcher.fetch(
@@ -1123,6 +1129,11 @@ class LinkEvidenceProducer:
                 # and is not cache-eligible, the inspection stays
                 # child-scoped.
                 resolved_url = response.final_url
+                # Track the image's redirect chain: if the image passed
+                # through ANY redirect, it stays child-scoped (same
+                # policy as the page — redirected content is excluded
+                # from cross-child sharing).
+                image_redirects = list(response.redirect_destinations)
             summary = await self._image_bytes_summarizer(
                 image_bytes or b"", mime_type or "image/jpeg", message.user_id
             )
@@ -1143,6 +1154,8 @@ class LinkEvidenceProducer:
                             "kind": "image_description",
                             "status": "unavailable",
                             "text": "",
+                            "resolved_url": resolved_url,
+                            "redirect_destinations": image_redirects,
                         },
                     ),
                 )
@@ -1172,6 +1185,7 @@ class LinkEvidenceProducer:
                     "status": "available",
                     "text": summary.text,
                     "resolved_url": resolved_url,
+                    "redirect_destinations": image_redirects,
                 },
             ),
         )
