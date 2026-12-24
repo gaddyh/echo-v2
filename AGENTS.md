@@ -118,7 +118,17 @@ Migrations: `src/echo_v2/persistence/alembic/versions/` (head
   `tests/evaluation/pseudonymization/PHASE_2D_REPORT_2026-12-23.md`)
   is implemented: CONDITIONAL GO, pending the owner's explicit
   sign-off before the Phase 2E production cutover (not implemented,
-  not approved; nothing activates stable mode automatically).
+  not approved; nothing activates stable mode automatically). The
+  Newsletter Guard V2 arm (`GUARD_NEWSLETTER_ANALYZER_V2_ENABLED`,
+  default off; per-post decisions through the finalized GuardMyTeen
+  Newsletter V2 runtime pinned at `f81f94b`, safe link inspection via
+  the shared SSRF-safe fetcher with DNS-rebinding IP pinning, the
+  privacy-safe cross-child shared link cache, per-post retry
+  orchestration with the five operational states, and window-level
+  notification aggregation through the existing Incident Tracker —
+  see `docs/architecture/guard.md` → Newsletter Guard V2) is
+  implemented and NOT activated in production pending integration
+  testing and explicit owner approval.
 - Full procedures: `docs/engineering-procedures.md`
   (investigation, planning, implementation, evaluation, datasets,
   production investigation, database safety, documentation

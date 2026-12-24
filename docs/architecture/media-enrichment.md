@@ -105,3 +105,43 @@ versioning/caching, or the media download security boundaries (SSRF guard).
 | `VIDEO_LINK_ENRICHMENT_ENABLED` | `false` | Enable video link enrichment |
 | `VIDEO_LINK_ENRICHMENT_VERSION` | `2026-10-24.video_link.1` | Per-kind enrichment version for video links |
 | `GEMINI_VIDEO_YOUTUBE_MAX_SECONDS` | `60` | Cap YouTube analysis to first N seconds |
+
+## Shared SSRF-safe fetcher (`services/safe_fetch.py`)
+
+One fetcher for every external link/media retrieval in Echo — webpage
+link summarization (`summarize_link`), video-link download
+(`GeminiVideoSummarizer._download_bounded` delegates to it) and the
+Newsletter V2 LinkInspector. Do not add a second fetcher; route new
+callers through `SafeFetcher`.
+
+Security invariants (preserve in any change):
+
+- **Public HTTPS destinations only** — non-HTTPS schemes, URLs with
+  embedded credentials (userinfo) and URLs without a hostname are
+  rejected before any connection. Note: the `summarize_link` path
+  previously accepted plain-HTTP URLs; it now rejects them (a
+  deliberate security hardening — the enrichment fails retryably and
+  the analyzer still sees the original message text).
+- **Validation before connecting** — the hostname is resolved and the
+  fetch is rejected when ANY resolved address is private, loopback,
+  link-local, reserved, unspecified or the cloud-metadata address.
+  This includes every redirect hop: auto-redirects are disabled and
+  each hop is re-validated manually (bounded redirect chain).
+- **DNS-rebinding protection through IP pinning** — the connection is
+  made to the pre-validated resolved IP with SNI/`Host` set to the
+  original hostname, so a DNS answer cannot change between validation
+  and connection; TLS certificate verification runs against the
+  original hostname.
+- **Bounded downloads, timeouts and redirect limits** — streaming
+  reads abort as soon as the running total exceeds `max_bytes`; the
+  client has a total request timeout.
+- **No authentication, cookies or user sessions** — a plain
+  unauthenticated GET; no credential headers are ever attached.
+- **Sanitized errors and logging** — error messages carry the
+  hostname, status codes and exception class names only; never full
+  (possibly signed) URLs, never response bodies.
+
+`download_media` (WhatsApp CDN media for image/document/audio
+summarization) remains the connector-trusted path for pre-authorized
+signed CDN URLs; remote fetches inside the enrichment providers route
+through the shared fetcher's validation surface.

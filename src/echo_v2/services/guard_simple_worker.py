@@ -46,6 +46,10 @@ from echo_v2.services.guard_newsletter_processor import (
     GuardNewsletterPreparedAnalysis,
     GuardNewsletterProcessor,
 )
+from echo_v2.services.guard_newsletter_v2 import (
+    GuardNewsletterV2Processor,
+    NewsletterV2PreparedAnalysis,
+)
 from echo_v2.services.guard_simple_processor import (
     GuardSimplePreparedAnalysis,
     GuardSimpleProcessor,
@@ -183,6 +187,7 @@ class GuardSimpleAnalysisWorker:
         judge_retention_days: int = 30,
         chat_lock: GuardChatLock | None = None,
         newsletter_processor: GuardNewsletterProcessor | None = None,
+        newsletter_v2_processor: GuardNewsletterV2Processor | None = None,
         universal_processor: GuardUniversalProcessor | None = None,
     ) -> None:
         self._state = state_repo
@@ -202,6 +207,12 @@ class GuardSimpleAnalysisWorker:
         # the routing branch is never taken and newsletters stay on the
         # Security path exactly as before.
         self._newsletter_processor = newsletter_processor
+        # Newsletter V2 routing: ``newsletter_v2_processor=None`` (feature
+        # off, GUARD_NEWSLETTER_ANALYZER_V2_ENABLED=false) keeps this
+        # worker byte-identical — the branch below is never taken. When
+        # wired, V2 REPLACES the v1 newsletter arm for @newsletter chats
+        # (per-post decisions through the pinned GuardMyTeen runtime).
+        self._newsletter_v2_processor = newsletter_v2_processor
         # Universal mode: wired ONLY when GUARD_ANALYSIS_MODE=universal —
         # None keeps the legacy Security/Exposure path exactly as before,
         # and mutual exclusion is by construction (the legacy analyzers are
@@ -384,6 +395,10 @@ class GuardSimpleAnalysisWorker:
         # when the feature is on (a newsletter processor is wired). The
         # newsletter analyzer REPLACES the Security analysis for channels —
         # it never runs alongside it.
+        if self._newsletter_v2_processor is not None and chat.chat_id.endswith(
+            "@newsletter"
+        ):
+            return await self._process_newsletter_v2_locked(chat, child_name, started)
         if self._newsletter_processor is not None and chat.chat_id.endswith(
             "@newsletter"
         ):
@@ -1042,6 +1057,160 @@ class GuardSimpleAnalysisWorker:
                     "empty_context": not assessment.input_message_ids,
                     "llm_skipped": bool(
                         (assessment.diagnostics or {}).get("llm_skipped")
+                    ),
+                },
+            )
+        )
+        return status
+
+    async def _process_newsletter_v2_locked(
+        self, chat: GuardChatState, child_name: str, started: float
+    ) -> str:
+        """Newsletter V2 routing arm — per-post analysis via the pinned runtime.
+
+        Mirrors ``_process_newsletter_locked`` (per-chat advisory lock,
+        failure backoff, judge outbox, incident evaluation, telemetry)
+        with the V2 processor and its atomic window commit: only
+        completed posts are marked processed; awaiting-evidence posts
+        stay pending and reschedule the chat to their bounded retry.
+        """
+        assert self._newsletter_v2_processor is not None
+        if not chat.connection_id:
+            raise ValueError("Baseline B chat has no monitored connection")
+        prepared: NewsletterV2PreparedAnalysis | None = None
+        try:
+            prepared = await self._newsletter_v2_processor.process_with_context(
+                child_user_id=chat.child_user_id,
+                connection_id=chat.connection_id,
+                chat_id=chat.chat_id,
+                child_name=child_name,
+                target_version=chat.activity_version,
+                chat_name=chat.chat_name,
+            )
+            if prepared is None:
+                drained = await self._commit.drain_if_no_pending(
+                    chat.child_user_id,
+                    chat.chat_id,
+                    analyzed_at=datetime.now(timezone.utc),
+                )
+                _logger.info(
+                    "newsletter v2 idle drain child_user_id=%s chat_id=%s drained=%s",
+                    chat.child_user_id,
+                    chat.chat_id,
+                    drained,
+                )
+                return "drained" if drained else "idle"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self._record_event(
+                PipelineEvent(
+                    event_name="guard.analysis.failed",
+                    pipeline="guard_analysis",
+                    status="failed",
+                    error_type=type(exc).__name__,
+                    user_id_hash=chat.child_user_id,
+                    chat_id_hash=chat.chat_id,
+                    metadata={"analyzer": "newsletter_v2"},
+                )
+            )
+            raise
+        assert prepared is not None
+        assessment = prepared.assessment
+        analysis_ms = (time.perf_counter() - started) * 1000
+        newsletter_judge_job = (
+            self._make_judge_job(
+                guard_type="newsletter",
+                judge=self._newsletter_judge,
+                sample_rate=self._newsletter_judge_sample_rate,
+                assessment=assessment,
+                conversation=prepared.conversation,
+                sample_key=f"{chat.child_user_id}:{chat.chat_id}:{chat.activity_version}",
+            )
+            if assessment is not None
+            else None
+        )
+        outcome = await self._commit.commit_newsletter_v2_outcome(
+            child_user_id=chat.child_user_id,
+            chat_id=chat.chat_id,
+            assessment=assessment,
+            post_assessments=list(prepared.posts),
+            processed_message_ids=list(prepared.completed_message_ids),
+            awaiting_retry_at=prepared.next_retry_at,
+            analyzed_at=datetime.now(timezone.utc),
+            judge_job=newsletter_judge_job,
+            parent_should_know=(
+                assessment.parent_should_know if assessment is not None else None
+            ),
+        )
+        status = outcome.status
+        assessment_id = outcome.newsletter_assessment_id
+        if status not in {"committed", "completed", "deferred"}:
+            _logger.info(
+                "Newsletter v2 analysis %s for %s/%s version=%d (not persisted)",
+                status,
+                chat.child_user_id,
+                chat.chat_id,
+                chat.activity_version,
+            )
+            return status
+        _logger.info(
+            "newsletter v2 window committed child_user_id=%s chat_id=%s status=%s checkpoint=%s remaining=%d completed_posts=%d awaiting_posts=%d",
+            chat.child_user_id,
+            chat.chat_id,
+            status,
+            outcome.checkpoint_status,
+            outcome.remaining_pending,
+            len(prepared.completed_message_ids),
+            len(prepared.awaiting_message_ids),
+        )
+        if (
+            status == "committed"
+            and assessment_id
+            and assessment is not None
+            and self._incident_evaluator is not None
+        ):
+            try:
+                await self._incident_evaluator.evaluate_newsletter(
+                    assessment=assessment,
+                    assessment_id=assessment_id,
+                )
+            except Exception as exc:
+                await self._incident_evaluator.mark_evaluation_failed(
+                    assessment_id=assessment_id,
+                    error=str(exc),
+                )
+                raise
+        diagnostics = prepared.diagnostics or {}
+        await self._record_event(
+            PipelineEvent(
+                event_name="guard.analysis.completed",
+                pipeline="guard_analysis",
+                status=status,
+                duration_ms=analysis_ms,
+                user_id_hash=chat.child_user_id,
+                chat_id_hash=chat.chat_id,
+                metadata={
+                    "analyzer": "newsletter_v2",
+                    "model": assessment.model if assessment else "none",
+                    "chat_type": "channel",
+                    "parent_should_know": (
+                        assessment.parent_should_know if assessment else None
+                    ),
+                    "input_message_count": len(prepared.awaiting_message_ids)
+                    + len(prepared.completed_message_ids),
+                    "completed_post_count": len(prepared.completed_message_ids),
+                    "awaiting_post_count": len(prepared.awaiting_message_ids),
+                    "post_state_counts": diagnostics.get("post_state_counts"),
+                    "links_total": diagnostics.get("links_total"),
+                    "links_fetched": diagnostics.get("links_fetched"),
+                    "links_cache_hits": diagnostics.get("links_cache_hits"),
+                    "model_calls": diagnostics.get("model_calls"),
+                    "latency_p50_ms": _percentile(
+                        diagnostics.get("call_latencies_ms") or [], 50
+                    ),
+                    "latency_p95_ms": _percentile(
+                        diagnostics.get("call_latencies_ms") or [], 95
                     ),
                 },
             )
@@ -1865,3 +2034,12 @@ __all__ = [
     "IncidentEvaluator",
     "ParentAttentionDelivery",
 ]
+
+
+def _percentile(values: list[float], percentile: float) -> float | None:
+    """Nearest-rank percentile over a small latency list (None when empty)."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = max(1, min(len(ordered), round(percentile / 100 * len(ordered))))
+    return float(ordered[rank - 1])

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -255,6 +255,12 @@ class RecordingJudgeEvaluations:
     ) -> None:
         self.enqueued.append((child_user_id, assessment_id, payload))
 
+    async def claim_due(self, *, limit: int, now=None, lease_seconds=None):
+        return []
+
+    async def count_pending(self) -> int:
+        return 0
+
 
 def _newsletter_judge_job(
     assessment: NewsletterAssessment, worker: GuardSimpleAnalysisWorker
@@ -366,3 +372,274 @@ async def test_drain_when_no_pending_on_newsletter_path() -> None:
     state = await states.get("child", CHANNEL)
     assert state is not None
     assert state.next_analysis_at is None
+
+
+# --- Newsletter V2 routing (per-post analyzer behind its own flag) ------------
+
+
+class FakeNewsletterV2Processor:
+    """Returns a prepared V2 analysis; records calls."""
+
+    def __init__(
+        self,
+        *,
+        assessment: NewsletterAssessment | None,
+        posts: list | None = None,
+        completed: tuple = (),
+        awaiting: tuple = (),
+        next_retry_at=None,
+        fail: Exception | None = None,
+    ) -> None:
+        self.assessment = assessment
+        self.posts = posts or []
+        self.completed = completed
+        self.awaiting = awaiting
+        self.next_retry_at = next_retry_at
+        self.fail = fail
+        self.calls: list[str] = []
+
+    async def process_with_context(self, **kwargs):
+        from echo_v2.services.guard_newsletter_v2 import NewsletterV2PreparedAnalysis
+
+        self.calls.append(kwargs["chat_id"])
+        if self.fail is not None:
+            raise self.fail
+        return NewsletterV2PreparedAnalysis(
+            assessment=self.assessment,
+            posts=tuple(self.posts),
+            conversation=SimpleConversation(
+                child_user_id=kwargs["child_user_id"],
+                child_name="",
+                chat_id=kwargs["chat_id"],
+                chat_type="channel",
+                connection_id=kwargs["connection_id"],
+                timezone="UTC",
+                window_start=NOW,
+                window_end=NOW,
+                monitored_child_role="child",
+                messages=(SimpleConversationMessage("m1", "Channel", "channel post"),),
+                pending_message_ids=tuple(self.completed + self.awaiting),
+            ),
+            completed_message_ids=self.completed,
+            awaiting_message_ids=self.awaiting,
+            next_retry_at=self.next_retry_at,
+            diagnostics={
+                "analyzer": "newsletter_v2",
+                "post_state_counts": {"fully_assessed": len(self.completed)},
+                "links_total": 0,
+                "links_fetched": 0,
+                "links_cache_hits": 0,
+                "model_calls": 1 if self.assessment else 0,
+                "call_latencies_ms": [1500] if self.assessment else [],
+            },
+        )
+
+
+def build_v2_worker(
+    *,
+    states: InMemoryGuardChatStateRepository,
+    security_processor: FakeSecurityProcessor,
+    newsletter_processor: FakeNewsletterProcessor | None,
+    newsletter_v2_processor: FakeNewsletterV2Processor | None,
+    incident_evaluator: RecordingIncidentEvaluator | None = None,
+    judge_evaluations=None,
+    newsletter_judge=None,
+) -> tuple[GuardSimpleAnalysisWorker, InMemoryGuardSimpleAssessmentCommitRepository]:
+    assessments = InMemoryGuardSimpleAssessmentRepository()
+    commit = InMemoryGuardSimpleAssessmentCommitRepository(
+        states, assessments, judge_evaluations=judge_evaluations
+    )
+    worker = GuardSimpleAnalysisWorker(
+        state_repo=states,
+        processor=security_processor,  # type: ignore[arg-type]
+        commit_repo=commit,
+        users=FakeUsers(),
+        incident_evaluator=incident_evaluator,
+        judge_evaluations=judge_evaluations,
+        newsletter_judge=newsletter_judge,
+        newsletter_processor=newsletter_processor,  # type: ignore[arg-type]
+        newsletter_v2_processor=newsletter_v2_processor,  # type: ignore[arg-type]
+    )
+    return worker, commit
+
+
+async def test_v2_replaces_v1_and_security_on_channels() -> None:
+    """V2 takes precedence: the channel goes exclusively to the V2
+    processor; v1 and Security never run alongside it."""
+    states = InMemoryGuardChatStateRepository()
+    await arm(states, CHANNEL)
+    await arm(states, "dm@lid")
+    security = FakeSecurityProcessor()
+    v1 = FakeNewsletterProcessor()
+    v2 = FakeNewsletterV2Processor(
+        assessment=NewsletterAssessment(
+            parent_should_know=False,
+            summary="s",
+            evidence_message_ids=(),
+            reason="r",
+            child_user_id="child",
+            connection_id="connection",
+            chat_id=CHANNEL,
+            chat_type="channel",
+            created_at=NOW,
+        ),
+        completed=("m1",),
+    )
+    worker, commit = build_v2_worker(
+        states=states,
+        security_processor=security,
+        newsletter_processor=v1,
+        newsletter_v2_processor=v2,
+    )
+    assert await worker.run_once()
+    assert v2.calls == [CHANNEL]
+    assert v1.calls == []  # V2 replaces the v1 arm
+    assert security.calls == ["dm@lid"]  # non-channel chats unaffected
+    assert [a.chat_id for a in commit.newsletter_assessments] == [CHANNEL]
+
+
+async def test_v2_flag_off_routes_channels_to_v1_exactly_as_before() -> None:
+    states = InMemoryGuardChatStateRepository()
+    await arm(states, CHANNEL)
+    security = FakeSecurityProcessor()
+    v1 = FakeNewsletterProcessor()
+    worker, commit = build_v2_worker(
+        states=states,
+        security_processor=security,
+        newsletter_processor=v1,
+        newsletter_v2_processor=None,
+    )
+    assert await worker.run_once()
+    assert v1.calls == [CHANNEL]
+    assert security.calls == []
+    assert [a.chat_id for a in commit.newsletter_assessments] == [CHANNEL]
+
+
+async def test_v2_committed_positive_window_alerts_through_incident_tracker() -> None:
+    states = InMemoryGuardChatStateRepository()
+    await arm(states, CHANNEL)
+    evaluator = RecordingIncidentEvaluator()
+    judge_evaluations = RecordingJudgeEvaluations()
+    from echo_v2.domain.newsletter_v2 import (
+        NewsletterPostAssessment,
+        NewsletterPostState,
+    )
+
+    post = NewsletterPostAssessment(
+        child_user_id="child",
+        chat_id=CHANNEL,
+        connection_id="connection",
+        message_id="m1",
+        post_state=NewsletterPostState.FULLY_ASSESSED,
+        parent_should_know=True,
+        harm_categories=("scam",),
+        severity="high",
+        evidence_message_ids=("m1",),
+    )
+    v2 = FakeNewsletterV2Processor(
+        assessment=NewsletterAssessment(
+            parent_should_know=True,
+            summary="הערוץ פרסם פוסט אחד שתוכנו מדאיג (הונאה). מומלץ להעביר לבדיקה.",
+            evidence_message_ids=("m1",),
+            reason="post m1: scam",
+            child_user_id="child",
+            connection_id="connection",
+            chat_id=CHANNEL,
+            chat_type="channel",
+            created_at=NOW,
+            first_detected_at=NOW,
+        ),
+        posts=[post],
+        completed=("m1",),
+    )
+    worker, commit = build_v2_worker(
+        states=states,
+        security_processor=FakeSecurityProcessor(),
+        newsletter_processor=None,
+        newsletter_v2_processor=v2,
+        incident_evaluator=evaluator,
+        judge_evaluations=judge_evaluations,
+        newsletter_judge=_FakeJudge(),
+    )
+    assert await worker.run_once()
+    # At most one notification per window: exactly one incident evaluation.
+    assert len(evaluator.newsletter_calls) == 1
+    assessment, _assessment_id = evaluator.newsletter_calls[0]
+    assert assessment.parent_should_know is True
+    # The judge outbox enrolled the binary window assessment.
+    assert len(judge_evaluations.enqueued) == 1
+    assert judge_evaluations.enqueued[0][2].guard_type == "newsletter"
+    # The completed post's message was marked processed.
+    assert commit.newsletter_v2_posts[0].message_id == "m1"
+    assert (
+        commit.newsletter_v2_posts[0].post_state is NewsletterPostState.FULLY_ASSESSED
+    )
+
+
+async def test_v2_awaiting_window_defers_with_retry_and_never_alerts() -> None:
+    """A window containing only pending posts generates no alert; the
+    chat reschedules to the bounded evidence retry."""
+    states = InMemoryGuardChatStateRepository()
+    await arm(states, CHANNEL)
+    evaluator = RecordingIncidentEvaluator()
+    from echo_v2.domain.newsletter_v2 import (
+        NewsletterPostAssessment,
+        NewsletterPostState,
+    )
+
+    post = NewsletterPostAssessment(
+        child_user_id="child",
+        chat_id=CHANNEL,
+        connection_id="connection",
+        message_id="m1",
+        post_state=NewsletterPostState.AWAITING_EVIDENCE,
+        evidence_status="pending",
+        retry_recommended=True,
+        next_retry_at=NOW + timedelta(minutes=20),
+    )
+    v2 = FakeNewsletterV2Processor(
+        assessment=None,
+        posts=[post],
+        awaiting=("m1",),
+        next_retry_at=NOW + timedelta(minutes=20),
+    )
+    worker, commit = build_v2_worker(
+        states=states,
+        security_processor=FakeSecurityProcessor(),
+        newsletter_processor=None,
+        newsletter_v2_processor=v2,
+        incident_evaluator=evaluator,
+    )
+    assert await worker.run_once()
+    assert evaluator.newsletter_calls == []  # no alert from pending windows
+    assert not commit.newsletter_assessments  # no fabricated window verdict
+    state = await states.get("child", CHANNEL)
+    assert state.next_analysis_at == NOW + timedelta(minutes=20)
+    assert state.next_analysis_reason == "awaiting_evidence_retry"
+    # The awaiting post's message stays Guard-unprocessed.
+    assert commit.newsletter_v2_posts[0].post_state is (
+        NewsletterPostState.AWAITING_EVIDENCE
+    )
+
+
+async def test_v2_analyzer_failure_backs_off_without_alert() -> None:
+    from guardmyteen_ai.providers.openai import ProviderError
+
+    states = InMemoryGuardChatStateRepository()
+    await arm(states, CHANNEL)
+    evaluator = RecordingIncidentEvaluator()
+    v2 = FakeNewsletterV2Processor(
+        assessment=None,
+        fail=ProviderError("Contract violation: bad output"),
+    )
+    worker, _commit = build_v2_worker(
+        states=states,
+        security_processor=FakeSecurityProcessor(),
+        newsletter_processor=None,
+        newsletter_v2_processor=v2,
+        incident_evaluator=evaluator,
+    )
+    assert await worker.run_once()
+    assert evaluator.newsletter_calls == []
+    state = await states.get("child", CHANNEL)
+    assert state.next_analysis_reason == "analysis_failure_backoff"

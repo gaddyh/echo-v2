@@ -278,8 +278,8 @@ surfaces. For AI-cost metric semantics, see
 - Snapshot sections (each isolated — a failing section returns
   `{"available": false, "error": ...}`): `providers`,
   `waha_infrastructure`, `users`, `ingestion`, `media`,
-  `guard_analysis`, `notifications`, `management`, `ai_costs`, plus a
-  derived `overview`.
+  `guard_analysis`, `newsletter_v2`, `notifications`, `management`,
+  `ai_costs`, plus a derived `overview`.
 - **WAHA session failures** (System Health — inside the "WAHA
   infrastructure" panel; data from `waha_session_failures`, written only
   while `WAHA_FAILURE_CLASSIFICATION_ENABLED` is on): active classified
@@ -347,6 +347,21 @@ surfaces. For AI-cost metric semantics, see
   versions, analysis delay percentiles, daily decision trends with the
   `'newsletter'` analyzer label); notification metrics include the
   `guard_newsletter_alert` kind.
+- The `newsletter_v2` section (Newsletter Guard V2 — see
+  `docs/architecture/guard.md`; rows exist only while
+  `GUARD_NEWSLETTER_ANALYZER_V2_ENABLED` is on) reports per-window
+  dimensions for the per-post analyzer: link-inspection outcomes
+  (completed / retryable / terminal, from the `newsletter.link.inspection`
+  pipeline events — never URLs), the shared-cache hit rate
+  (eligibility-screened public links only), link latency p50/p95,
+  terminal link error codes, per-post operational states
+  (`fully_assessed` / `partially_assessed` / `awaiting_evidence` /
+  `terminally_unavailable` / `semantically_unresolved`) with
+  retry-due counts, post recovery after retry, window decision stats
+  (positive windows, end-to-end latency) and analyzer usage from the
+  AI usage ledger (operation `guard_newsletter_v2` plus `media_image`
+  link image inspections: calls, tokens, estimated cost per model).
+  Post states are cumulative; link/usage metrics are period-scoped.
 - Cognitive Analyzer modes (`GUARD_ANALYSIS_MODE=cognitive_shadow` /
   `cognitive`, default off — see `docs/architecture/guard.md`): the pinned
   `guardmyteen_ai` runtime records a **two-tier ledger** — one billable

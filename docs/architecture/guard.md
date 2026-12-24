@@ -759,6 +759,124 @@ sampling (`GUARD_NEWSLETTER_JUDGE_SAMPLE_RATE`, default 1.0), the
 agreement matrices, and representative review sampling all extend the
 existing per-guard-type machinery.
 
+## Newsletter Guard V2 (per-post analyzer — pinned GuardMyTeen runtime, default off)
+
+`GUARD_NEWSLETTER_ANALYZER_V2_ENABLED=true` (requires
+`GUARD_NEWSLETTER_ANALYZER_ENABLED=true`) routes `@newsletter` chats to
+the V2 pipeline INSTEAD of the v1 newsletter arm: every channel post is
+an independent broadcast item with its own decision, consumed from the
+finalized GuardMyTeen Newsletter V2 runtime (architecture B — one
+model, independent per-post decisions, prompt
+`newsletter-v2-single-v0.3.1`, owner-approved batch size 10) through
+the immutable `guardmyteen_ai` Git commit pin in `pyproject.toml`
+(`f81f94b…` — the merge of the Newsletter V2 line, the
+identity-pseudonymization line and the partial-pseudonymization
+policy; see `services/guard_newsletter_v2.py`
+`NEWSLETTER_V2_PACKAGE_REVISION`, asserted against pyproject in tests).
+GuardMyTeen owns the AI runtime, prompts, contracts and semantic
+validation; Echo owns evidence collection, orchestration, persistence
+and notifications. Echo never reimplements the analyzer or its prompts
+(the adapter maps evidence onto the finalized contracts
+`guardmyteen_ai.newsletter_v2.contracts` and maps results back onto
+original messages; the pinned runtime derives evidence availability
+deterministically from the supplied retrieval states).
+
+- **Link inspection** (`services/newsletter_link_inspector.py`): every
+  URL is extracted from post text, captions and supported document
+  text, with stable per-post link references (the 1-based order of
+  first appearance in the post's immutable content — refs `M{i}:L{j}`
+  per analysis request). Destinations are fetched through the ONE
+  shared SSRF-safe fetcher (`services/safe_fetch.py` — see
+  `docs/architecture/media-enrichment.md`); supported kinds are
+  webpages (bounded title/description/text plus up to 2 relevant
+  preview images per link via the existing vision path), public social
+  pages, WhatsApp/Telegram public previews, direct images, videos and
+  documents (reusing the existing media enrichment summarizers).
+  Never joins channels, never authenticates, never executes scripts.
+  Budgets per analysis window: up to 10 new links
+  (`GUARD_NEWSLETTER_LINK_MAX_NEW_PER_WINDOW`), fetch concurrency 4,
+  up to 2 images per link and 4 new image inspections
+  (`GUARD_NEWSLETTER_IMAGE_INSPECTIONS_PER_WINDOW`). Budget exhaustion
+  creates retryable work (`deferred_budget`), never silently discarded
+  evidence. Bounded retries with exponential backoff
+  (`GUARD_NEWSLETTER_LINK_MAX_ATTEMPTS`, default 5); deterministic
+  failures (unsafe destination, too many redirects, size overflow) and
+  exhausted attempts become terminally `inaccessible` — never a
+  negative decision, never an alert.
+- **Media evidence**: reuses the existing media enrichment
+  infrastructure (image/video/audio transcription enrichments map onto
+  the contract's `media_evidence` with available/pending/unavailable
+  states); the V2 enrichment service disables the LINK_SUMMARY path so
+  links are inspected exclusively by the LinkInspector. Newsletter
+  content is exempt from pseudonymization (original text, captions and
+  enrichment flow to the runtime as-is; the stable-mode privacy
+  boundary is never applied to `@newsletter` chats).
+- **Per-post persistence** (migrations `0095`/`0096`):
+  `newsletter_post_links` (per-child, per-post link records with retry
+  scheduling) and `newsletter_post_assessments` (one row per child,
+  chat, post). Persisted operational states: `fully_assessed`,
+  `partially_assessed` (decision stands on available evidence; some
+  evidence terminally missing), `awaiting_evidence` (retryable missing
+  evidence — the post is NOT marked Guard-processed and stays eligible
+  for reevaluation when new evidence arrives; re-analysis is gated by
+  an evidence-state hash so unchanged evidence is never re-analyzed),
+  `terminally_unavailable` (nothing analyzable; never a negative,
+  never an alert) and `semantically_unresolved` (the analyzer could
+  not produce valid decisions after
+  `GUARD_NEWSLETTER_V2_MAX_ANALYZER_ATTEMPTS` attempts — persisted for
+  human review, never a negative, never an alert, no automatic
+  retry). One post's result never affects another post's retry
+  eligibility. Retries survive restarts and day boundaries (state in
+  Postgres; the chat reschedules to the earliest evidence retry).
+- **Privacy-safe shared link cache** (`newsletter_shared_link_cache`,
+  migration `0095`): cross-child sharing of PUBLIC link-inspection
+  results only, behind an eligibility screen (credential-bearing URLs,
+  sensitive query parameters, high-entropy access tokens, personal
+  deep links such as `wa.me`, WhatsApp invite links and Telegram
+  join-invites are never shared — they are still inspected per
+  child). Records carry no child-specific information (no child, chat
+  or message columns), are keyed by (URL fingerprint, inspection
+  version — version-based invalidation) and expire after 7 days
+  (success) / 24 hours (failure); expiry means miss plus refresh on
+  the next write. Shared full-post analysis caching is NOT
+  implemented.
+- **Window aggregation** preserves the existing window-level
+  notification contract: only decided-positive posts aggregate (at
+  most one notification per window through the existing Incident
+  Tracker, templates, parent feedback and 24-hour lifecycle; matching
+  key (child, channel, `alert_type='newsletter'`)); the union of
+  supporting message IDs is preserved; the harmful-post count appears
+  in the deterministic Hebrew summary (interaction-neutral by
+  construction — only what the channel published). A window containing
+  only pending or unresolved posts generates no alert. Late evidence
+  triggers a later assessment through the existing incident
+  deduplication mechanism. The window assessment (with the aggregated
+  binary decision, primary category and union evidence) persists in
+  `guard_newsletter_assessments` exactly like v1, so the newsletter
+  judge, agreement matrices and feedback loops extend unchanged.
+- **Atomic commit** (`commit_newsletter_v2_outcome` on the shared
+  repository): per-post results, the aggregated window assessment,
+  its judge outbox job, the processing checkpoint (completed posts
+  only — awaiting posts stay Guard-unprocessed) and the
+  awaiting-evidence reschedule persist in ONE transaction; a failure
+  rolls back everything and the retry starts clean.
+- **Observability**: one billable `ai_usage_events` row per actual
+  model call (operation `guard_newsletter_v2` via a passive provider
+  wrapper, plus `media_image` rows for link image inspections);
+  `newsletter.link.inspection` pipeline events (status, content kind,
+  cache hit, attempt, duration — never URLs); per-window dimensions
+  (post-state counts, link/cache stats, model calls, p50/p95 call
+  latency) on `guard.analysis.completed` (analyzer `newsletter_v2`)
+  and the assessment diagnostics; an Ops Center `newsletter_v2`
+  section reports link-inspection success/failure and cache-hit rates,
+  post states, recovery counts, window stats and analyzer costs (see
+  `docs/operations/ops-center.md`).
+
+Flag-off behavior is byte-identical to the v1 newsletter arm (the V2
+processor is constructed only when both flags are on; `None` keeps the
+worker identical). Do NOT enable V2 in production without explicit
+owner approval.
+
 ## Universal Analyzer (fourth arm — mode switch, default legacy)
 
 `GUARD_ANALYSIS_MODE=universal` routes non-newsletter chats to the frozen

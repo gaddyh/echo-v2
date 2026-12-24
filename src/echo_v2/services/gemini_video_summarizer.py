@@ -11,11 +11,9 @@ to alert. No risk classification or notification policy is added here.
 
 from __future__ import annotations
 
-import ipaddress
 import logging
-import socket
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 from uuid import uuid4
 
 import httpx
@@ -23,6 +21,13 @@ import httpx
 from echo_v2.domain.ai_usage_event import AiUsageStatus, AiUsageType
 from echo_v2.services.local_media import LocalMediaError, read_local_media_url
 from echo_v2.services.media_summarizer import MediaSummary, MediaSummaryError
+from echo_v2.services.safe_fetch import (
+    FetchTooLargeError,
+    SafeFetcher,
+    SafeFetchError,
+    UnsafeDestinationError,
+    validate_public_https_url,
+)
 
 if TYPE_CHECKING:
     from echo_v2.services.reporting.ai_usage_recorder import AiUsageRecorder
@@ -198,43 +203,18 @@ class GeminiVideoSummarizer:
     def _assert_safe_url(url: str) -> None:
         """Validate that ``url`` is safe to fetch (SSRF guard).
 
-        Requires HTTPS scheme. Resolves the hostname and rejects if any
-        resolved address is private, loopback, link-local, reserved, or
-        unspecified. For HTTPS, TLS certificate verification additionally
-        prevents DNS rebinding between this validation and the actual
-        connection — an attacker cannot obtain a valid cert for the
-        original hostname pointing at an internal IP.
+        Delegates to the shared :mod:`echo_v2.services.safe_fetch`
+        validator: HTTPS only, no embedded credentials, hostname
+        resolved and rejected when any resolved address is private,
+        loopback, link-local, reserved, unspecified or the cloud-metadata
+        address. The shared fetcher additionally pins the connection to
+        the validated IP (DNS-rebinding protection) — see
+        :class:`echo_v2.services.safe_fetch.SafeFetcher`.
         """
         try:
-            parsed = urlparse(url)
-        except (ValueError, TypeError) as exc:
-            raise MediaSummaryError(f"invalid URL: {exc}") from exc
-        if parsed.scheme != "https":
-            raise MediaSummaryError(
-                f"non-https URL rejected (SSRF guard): {parsed.scheme}"
-            )
-        hostname = parsed.hostname
-        if not hostname:
-            raise MediaSummaryError("URL has no hostname")
-        try:
-            infos = socket.getaddrinfo(hostname, None)
-        except socket.gaierror as exc:
-            raise MediaSummaryError(
-                f"DNS resolution failed for {hostname}: {exc}"
-            ) from exc
-        for info in infos:
-            ip = ipaddress.ip_address(info[4][0])
-            if (
-                ip.is_private
-                or ip.is_loopback
-                or ip.is_link_local
-                or ip.is_reserved
-                or ip.is_unspecified
-                or str(ip) == "169.254.169.254"
-            ):
-                raise MediaSummaryError(
-                    f"SSRF guard rejected {hostname}: resolves to {ip}"
-                )
+            validate_public_https_url(url)
+        except UnsafeDestinationError as exc:
+            raise MediaSummaryError(str(exc)) from exc
 
     def _read_local(self, url: str) -> bytes:
         """Read a ``file://`` media path from the resolver temp cache.
@@ -259,50 +239,28 @@ class GeminiVideoSummarizer:
     async def _download_bounded(self, url: str) -> bytes:
         """Download ``url`` with a streaming read, aborting on size overflow.
 
-        SSRF-safe: validates every destination (including each redirect
-        hop) **before** connecting. Auto-redirects are disabled; 3xx
+        Delegates to the shared :class:`SafeFetcher` (the single external
+        fetcher): every destination — including each redirect hop — is
+        validated **before** connecting, and the connection is pinned to
+        the validated IP with SNI/Host on the original hostname
+        (DNS-rebinding protection). Auto-redirects are disabled; 3xx
         responses are followed manually with re-validation of each
         ``Location``.
-
-        Accumulates chunks into a ``bytearray`` and raises
-        :class:`VideoTooLargeError` as soon as the running total exceeds
-        ``max_bytes``, without buffering the entire oversized file.
         """
         if url.startswith("file://"):
             return self._read_local(url)
-        owns_client = self._http_client is None
-        client = self._http_client or httpx.AsyncClient(
-            timeout=120, follow_redirects=False
-        )
         try:
-            current_url = url
-            for _hop in range(_MAX_REDIRECTS + 1):
-                self._assert_safe_url(current_url)
-                async with client.stream("GET", current_url) as response:
-                    if response.status_code in (301, 302, 303, 307, 308):
-                        location = response.headers.get("location")
-                        if not location:
-                            raise MediaSummaryError(
-                                f"redirect with no Location from {current_url}"
-                            )
-                        # Read and discard any body before following the redirect.
-                        await response.aread()
-                        current_url = urljoin(current_url, location)
-                        continue
-                    response.raise_for_status()
-                    buf = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        buf.extend(chunk)
-                        if len(buf) > self._max_bytes:
-                            raise VideoTooLargeError(
-                                f"video exceeded size cap {self._max_bytes} bytes "
-                                f"(at least {len(buf)} bytes)"
-                            )
-                    return bytes(buf)
-            raise MediaSummaryError(f"too many redirects (>{_MAX_REDIRECTS})")
-        finally:
-            if owns_client:
-                await client.aclose()
+            response = await SafeFetcher(
+                timeout_seconds=120, max_redirects=_MAX_REDIRECTS
+            ).fetch(url, max_bytes=self._max_bytes, http_client=self._http_client)
+        except FetchTooLargeError as exc:
+            raise VideoTooLargeError(
+                f"video exceeded size cap {exc.max_bytes} bytes "
+                f"(at least {exc.at_least} bytes)"
+            ) from exc
+        except SafeFetchError as exc:
+            raise MediaSummaryError(str(exc)) from exc
+        return response.content
 
     async def _analyze(
         self,

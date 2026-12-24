@@ -48,6 +48,20 @@ certification of compliance.
   transport digest for ACK verification (migration `0092`).
 - Guard assessments/incidents/alerts — AI summaries, reasons, evidence
   message IDs, chat names. Migrations `0040`, `0050`, `0057`, `0038`.
+- Newsletter V2 per-post state (default off,
+  `GUARD_NEWSLETTER_ANALYZER_V2_ENABLED`) — `newsletter_post_links`
+  (original post URLs per child, inspection state),
+  `newsletter_post_assessments` (per-post decisions/reasons), and the
+  cross-child `newsletter_shared_link_cache` (eligibility-screened
+  PUBLIC link-inspection results only — no child, chat or message
+  identifiers; the screen excludes credential-bearing, personalized,
+  high-entropy and invite-token URLs). Migrations `0095`/`0096`;
+  newsletter content is exempt from pseudonymization (original text,
+  captions and enrichment flow to the pinned runtime as-is; the
+  stable-mode boundary is never applied to `@newsletter` chats). All
+  external fetching goes through the shared SSRF-safe fetcher (public
+  HTTPS only, per-hop redirect re-validation, DNS-rebinding IP
+  pinning, no auth/cookies, sanitized errors).
 
 ### 1.3 External processors
 

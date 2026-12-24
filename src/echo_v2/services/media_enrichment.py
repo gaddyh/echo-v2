@@ -92,6 +92,7 @@ class MediaEnrichmentService:
         video_link_enabled: bool = False,
         video_link_enrichment_version: str | None = None,
         derived_text_transform: DerivedTextTransform | None = None,
+        link_summary_enabled: bool = True,
     ) -> None:
         self._messages = message_repo
         self._enrichments = enrichment_repo
@@ -113,6 +114,14 @@ class MediaEnrichmentService:
         # own retry/backoff machinery drives bounded retries (the raw
         # derived text is never persisted).
         self._derived_text_transform = derived_text_transform
+        # Newsletter V2 only (True keeps the historical behavior
+        # byte-identical): disables the LINK_SUMMARY /
+        # VIDEO_LINK_SUMMARY targets so links in newsletter posts are
+        # inspected exclusively by the Newsletter LinkInspector (all
+        # links per post, structured inspection records) instead of the
+        # first-URL best-effort summary. Media enrichments
+        # (images/videos/audio/documents) still run.
+        self._link_summary_enabled = link_summary_enabled
 
     async def _record_event(self, event: PipelineEvent) -> None:
         if self._pipeline_events is None:
@@ -444,6 +453,8 @@ class MediaEnrichmentService:
             return EnrichmentKind.MEDIA_SUMMARY
         if message.message_type in MEDIA_TYPES and not message.text:
             return EnrichmentKind.MEDIA_SUMMARY
+        if not self._link_summary_enabled:
+            return None
         if (
             self._video_link_enabled
             and message.message_type == "text"

@@ -1422,7 +1422,170 @@ def create_app() -> FastAPI:
     # the Security arm; the 60-minute scheduling interval is armed at
     # ingestion (see ChatIngestionService).
     newsletter_processor: Any | None = None
-    if guard_newsletter_analyzer_enabled:
+    # Newsletter V2 (per-post decisions through the pinned GuardMyTeen
+    # Newsletter V2 runtime): constructed ONLY when BOTH
+    # GUARD_NEWSLETTER_ANALYZER_ENABLED and
+    # GUARD_NEWSLETTER_ANALYZER_V2_ENABLED are on — V2 then REPLACES the
+    # v1 newsletter arm for @newsletter chats. Flag off (default): the
+    # v1 arm is constructed exactly as before (byte-identical).
+    newsletter_v2_processor: Any | None = None
+    newsletter_v2_http_client: Any | None = None
+    guard_newsletter_v2_enabled = (
+        os.environ.get("GUARD_NEWSLETTER_ANALYZER_V2_ENABLED", "false").lower()
+        == "true"
+    )
+    if guard_newsletter_analyzer_enabled and guard_newsletter_v2_enabled:
+        from datetime import timedelta as _timedelta
+
+        import httpx as _httpx
+        from guardmyteen_ai.newsletter_v2.runtime import NewsletterV2Engine
+        from guardmyteen_ai.providers.openai import OpenAIProvider as _GmtProvider
+
+        from echo_v2.persistence.postgres_newsletter_v2 import (
+            PostgresNewsletterLinkRepository,
+            PostgresNewsletterPostRepository,
+            PostgresNewsletterSharedLinkCache,
+        )
+        from echo_v2.services.guard_newsletter_v2 import (
+            DEFAULT_NEWSLETTER_V2_BATCH_SIZE,
+            DEFAULT_NEWSLETTER_V2_MAX_ANALYZER_ATTEMPTS,
+            GuardNewsletterV2Processor,
+            RecordingNewsletterProvider,
+        )
+        from echo_v2.services.newsletter_link_inspector import (
+            DEFAULT_LINK_INSPECTION_VERSION,
+            NewsletterLinkInspector,
+        )
+        from echo_v2.services.safe_fetch import SafeFetcher
+
+        newsletter_v2_model = os.environ.get(
+            "GUARD_NEWSLETTER_V2_LLM_MODEL", "gpt-6-luna"
+        )
+        newsletter_v2_batch_size = int(
+            os.environ.get(
+                "GUARD_NEWSLETTER_V2_BATCH_SIZE",
+                str(DEFAULT_NEWSLETTER_V2_BATCH_SIZE),
+            )
+        )
+        newsletter_v2_vision_model = os.environ.get(
+            "GUARD_NEWSLETTER_V2_VISION_MODEL", "gpt-4o"
+        )
+        # One process-wide HTTP client + instrumented provider + engine,
+        # reused across windows (closed in the lifespan shutdown).
+        newsletter_v2_http_client = _httpx.AsyncClient(timeout=120)
+        newsletter_v2_engine = NewsletterV2Engine(
+            RecordingNewsletterProvider(
+                _GmtProvider(
+                    newsletter_v2_http_client,
+                    api_key=os.environ.get("OPENAI_API_KEY", "")
+                    or "dummy-key-for-boot",
+                    model=newsletter_v2_model,
+                ),
+                ai_usage_recorder,
+            ),
+            max_posts_per_call=newsletter_v2_batch_size,
+        )
+
+        async def _newsletter_v2_image_summary(
+            image_bytes: bytes, mime_type: str, child_user_id: str | None
+        ) -> Any:
+            from echo_v2.services.media_summarizer import summarize_image_bytes
+
+            return await summarize_image_bytes(
+                client=openai_client,
+                model=newsletter_v2_vision_model,
+                image_bytes=image_bytes,
+                mime_type=mime_type,
+                child_user_id=child_user_id,
+                recorder=ai_usage_recorder,
+            )
+
+        newsletter_v2_inspector = NewsletterLinkInspector(
+            shared_cache=PostgresNewsletterSharedLinkCache(
+                repos.session_factory,
+                success_ttl=_timedelta(
+                    days=float(
+                        os.environ.get("GUARD_NEWSLETTER_LINK_SUCCESS_TTL_DAYS", "7")
+                    )
+                ),
+                failure_ttl=_timedelta(
+                    hours=float(
+                        os.environ.get("GUARD_NEWSLETTER_LINK_FAILURE_TTL_HOURS", "24")
+                    )
+                ),
+            ),
+            image_bytes_summarizer=_newsletter_v2_image_summary,
+            media_summarizer=media_summarizer,
+            fetcher=SafeFetcher(
+                timeout_seconds=float(
+                    os.environ.get("GUARD_NEWSLETTER_LINK_FETCH_TIMEOUT_SECONDS", "30")
+                )
+            ),
+            inspection_version=os.environ.get(
+                "GUARD_NEWSLETTER_LINK_INSPECTION_VERSION",
+                DEFAULT_LINK_INSPECTION_VERSION,
+            ),
+            max_new_links_per_window=int(
+                os.environ.get("GUARD_NEWSLETTER_LINK_MAX_NEW_PER_WINDOW", "10")
+            ),
+            concurrency=int(os.environ.get("GUARD_NEWSLETTER_LINK_CONCURRENCY", "4")),
+            images_per_link=int(
+                os.environ.get("GUARD_NEWSLETTER_LINK_IMAGES_PER_LINK", "2")
+            ),
+            max_image_inspections_per_window=int(
+                os.environ.get("GUARD_NEWSLETTER_IMAGE_INSPECTIONS_PER_WINDOW", "4")
+            ),
+            max_attempts=int(os.environ.get("GUARD_NEWSLETTER_LINK_MAX_ATTEMPTS", "5")),
+            retry_base_seconds=int(
+                os.environ.get("GUARD_NEWSLETTER_LINK_RETRY_BASE_SECONDS", "600")
+            ),
+            pipeline_events=repos.pipeline_events,
+        )
+        # The V2 enrichment service keeps media enrichments (images,
+        # videos, audio, documents) but disables the LINK_SUMMARY path:
+        # newsletter links are inspected exclusively by the
+        # LinkInspector (every link per post, structured records).
+        newsletter_v2_enrichment = MediaEnrichmentService(
+            message_repo=repos.messages,
+            enrichment_repo=repos.message_enrichments,
+            transcriber=transcriber,
+            media_summarizer=media_summarizer,
+            media_url_resolver=media_url_resolver,
+            enrichment_version=os.environ.get(
+                "MEDIA_ENRICHMENT_VERSION", "2026-10-17.1"
+            ),
+            lease_seconds=int(os.environ.get("MEDIA_ENRICHMENT_LEASE_SECONDS", "300")),
+            max_attempts=int(os.environ.get("MEDIA_ENRICHMENT_MAX_ATTEMPTS", "3")),
+            retry_base_seconds=int(
+                os.environ.get("MEDIA_ENRICHMENT_RETRY_BASE_SECONDS", "60")
+            ),
+            pipeline_events=repos.pipeline_events,
+            video_enrichment_version=(
+                os.environ.get("VIDEO_ENRICHMENT_VERSION", "2026-10-23.video.1")
+                if gemini_video_enabled
+                else None
+            ),
+            video_link_enabled=False,
+            derived_text_transform=derived_text_pseudonymizer,
+            link_summary_enabled=False,
+        )
+        newsletter_v2_processor = GuardNewsletterV2Processor(
+            message_repo=repos.messages,
+            engine=newsletter_v2_engine,
+            link_inspector=newsletter_v2_inspector,
+            link_repo=PostgresNewsletterLinkRepository(repos.session_factory),
+            post_repo=PostgresNewsletterPostRepository(repos.session_factory),
+            timezone_resolver=_ChildTimezoneResolver(),
+            enrichment_service=newsletter_v2_enrichment,
+            max_new_posts=int(os.environ.get("GUARD_MAX_NEW_MESSAGES", "40")),
+            max_analyzer_attempts=int(
+                os.environ.get(
+                    "GUARD_NEWSLETTER_V2_MAX_ANALYZER_ATTEMPTS",
+                    str(DEFAULT_NEWSLETTER_V2_MAX_ANALYZER_ATTEMPTS),
+                )
+            ),
+        )
+    elif guard_newsletter_analyzer_enabled:
         from echo_v2.services.guard_newsletter_analyzer import NewsletterAnalyzer
         from echo_v2.services.guard_newsletter_processor import (
             GuardNewsletterProcessor,
@@ -1462,6 +1625,7 @@ def create_app() -> FastAPI:
         newsletter_judge_sample_rate=newsletter_judge_sample_rate,
         cognitive_judge_sample_rate=cognitive_judge_sample_rate,
         newsletter_processor=newsletter_processor,
+        newsletter_v2_processor=newsletter_v2_processor,
         universal_processor=universal_processor,
         random_audit_sample_rate=_guard_judge_rate(
             "GUARD_JUDGE_RANDOM_AUDIT_SAMPLE_RATE", 0.05
@@ -2757,6 +2921,14 @@ def create_app() -> FastAPI:
                 await cognitive_http_client.aclose()
             except Exception:
                 _logger.exception("error closing cognitive HTTP client")
+
+        # Close the Newsletter V2 runtime's dedicated HTTP client
+        # (GUARD_NEWSLETTER_ANALYZER_V2_ENABLED only).
+        if newsletter_v2_http_client is not None:
+            try:
+                await newsletter_v2_http_client.aclose()
+            except Exception:
+                _logger.exception("error closing newsletter v2 HTTP client")
 
         # Close the pseudonymization stage's dedicated PLAIN HTTP client
         # (stable mode only; never tracing-wrapped).
