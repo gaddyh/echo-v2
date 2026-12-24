@@ -1390,8 +1390,10 @@ class OpsCenterService:
             if worker_state == "unassigned":
                 return (
                     "worker_unassigned",
-                    "No WAHA session assignment (manually-linked session) — "
-                    "worker state unknown",
+                    (
+                        "No WAHA session assignment (manually-linked session) — "
+                        "worker state unknown"
+                    ),
                 )
             if worker_state == "unknown_worker":
                 return "worker_offline", "Assigned WAHA worker is not registered"
