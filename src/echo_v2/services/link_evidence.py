@@ -700,6 +700,7 @@ class LinkEvidenceProducer:
                 "text": outcome["text"],
                 "images": outcome["images"],
                 "planned_images": outcome["planned_images"],
+                "redirect_destinations": outcome.get("redirect_destinations", []),
                 "error_code": None,
             }
         )
@@ -764,13 +765,12 @@ class LinkEvidenceProducer:
         # 4. The link's resolved destination must pass.
         if not self._cache_eligible(record.resolved_url):
             return
-        # 5. EVERY intermediate redirect destination must pass: if the
-        #    content was redirected through any destination that is
-        #    ineligible or uncertain, the entire record stays
-        #    child-scoped (conservative).
-        for redirect_destination in record.redirect_destinations:
-            if not self._cache_eligible(redirect_destination):
-                return
+        # 5. Redirected content is EXCLUDED from cross-child caching
+        #    entirely: if the inspection passed through ANY redirect,
+        #    it stays child-scoped (simpler and safer than screening
+        #    every intermediate destination — no integration gap).
+        if record.redirect_destinations:
+            return
         # 5. Every image's resolved destination must pass: an image
         #    screened as ineligible (resolved_url=None in its
         #    media_evidence entry) blocks the entire record.

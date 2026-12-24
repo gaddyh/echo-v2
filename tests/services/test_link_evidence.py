@@ -1140,3 +1140,67 @@ async def test_producer_prior_evidence_reuse() -> None:
     assert link["status"] == "fetched"
     assert link["text"] == "already inspected"  # reused from prior
     assert fetcher.calls == []  # never re-fetched
+
+
+async def test_redirected_content_excluded_from_shared_cache() -> None:
+    """Redirected content is excluded from cross-child caching entirely:
+    if the inspection passed through ANY redirect (redirect_destinations
+    is non-empty), the record stays child-scoped — simpler and safer
+    than screening every intermediate destination."""
+    # A page that redirects through one hop before landing.
+    fetcher = _FakeFetcher(
+        {
+            "https://example.com/redirecting": SafeFetchResponse(
+                status_code=200,
+                headers={"content-type": "text/html"},
+                content=b"<p>content</p>",
+                final_url="https://example.com/final",
+                redirect_count=1,
+                redirect_destinations=("https://example.com/hop1",),
+            )
+        }
+    )
+    cache = InMemoryNewsletterSharedLinkCache()
+    producer, _ = _producer(fetcher, cache=cache)
+    payload = json.loads(
+        await producer.produce(
+            _message("see https://example.com/redirecting"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    # Per-child inspection works fine.
+    assert link["status"] == "fetched"
+    assert link["resolved_url"] == "https://example.com/final"
+    # But the record is NOT shared cross-child (redirected).
+    cached = await cache.get(
+        url_fingerprint=url_fingerprint("https://example.com/redirecting"),
+        inspection_version="2026-12-24.link-evidence.1",
+        now=NOW,
+    )
+    assert cached is None  # redirected → never shared
+
+
+async def test_non_redirected_content_is_shared() -> None:
+    """Non-redirected content (no redirect_destinations) IS shared
+    cross-child when all destinations pass the screen."""
+    fetcher = _FakeFetcher({"https://example.com/direct": _html("<p>content</p>")})
+    cache = InMemoryNewsletterSharedLinkCache()
+    producer, _ = _producer(fetcher, cache=cache)
+    payload = json.loads(
+        await producer.produce(
+            _message("see https://example.com/direct"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["status"] == "fetched"
+    # No redirects → eligible for sharing.
+    cached = await cache.get(
+        url_fingerprint=url_fingerprint("https://example.com/direct"),
+        inspection_version="2026-12-24.link-evidence.1",
+        now=NOW,
+    )
+    assert cached is not None  # shared (no redirects, all eligible)
