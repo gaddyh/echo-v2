@@ -2656,3 +2656,56 @@ async def test_error_view_reports_pipeline_event_errors(
         e["category"] != "ignored.ok" and e["subsystem"] != "ignored"
         for e in result["errors"]
     )
+
+
+async def test_newsletter_v2_semantic_counts(session_factory, clean_db) -> None:
+    child = await insert_user(session_factory, "+15550009999")
+    connection = await insert_connection(session_factory, child, "waha", "connected")
+    for index, (state, decision, categories, severity, evidence, updated) in enumerate(
+        [
+            (
+                "fully_assessed", True, ["violence", "violence", "sexual"],
+                "high", "complete", NOW,
+            ),
+            ("partially_assessed", False, [], None, "partial", NOW),
+            ("awaiting_evidence", None, ["violence"], None, None, NOW),
+            (
+                "fully_assessed", True, ["violence"], "high", "complete",
+                NOW - timedelta(days=2),
+            ),
+        ]
+    ):
+        await _exec(
+            session_factory,
+            """
+            INSERT INTO newsletter_post_assessments
+                (child_user_id, chat_id, connection_id, message_id, post_state,
+                 parent_should_know, harm_categories, severity, evidence_status, updated_at)
+            VALUES (:child, 'test@newsletter', :connection, :message_id, :state,
+                    :decision, CAST(:categories AS jsonb), :severity, :evidence, :updated)
+            """,
+            {
+                "child": child,
+                "connection": connection,
+                "message_id": str(index),
+                "state": state,
+                "decision": decision,
+                "categories": json.dumps(categories),
+                "severity": severity,
+                "evidence": evidence,
+                "updated": updated,
+            },
+        )
+    async with session_factory() as session:
+        result = await _service(session_factory)._newsletter_v2(
+            session, NOW - timedelta(days=1), NOW
+        )
+    assert {r["decision"]: r["count"] for r in result["semantic_outcomes"]} == {
+        "alert": 1,
+        "no_alert": 1,
+        "unresolved": 1,
+    }
+    assert {r["label"]: r["count"] for r in result["semantic_harms"]} == {
+        "violence": 1,
+        "sexual": 1,
+    }
