@@ -1240,13 +1240,29 @@ class OpsCenterService:
             exp = exposure_stats.get(uid, {})
             chat = chat_stats.get(uid, {})
             worker = workers.get(session_row["worker_id"]) if session_row else None
-            worker_available = bool(
-                worker is not None
-                and worker["health"] == "ok"
-                and worker["heartbeat_age"] is not None
-                and worker["heartbeat_age"]
-                <= self._settings.waha_heartbeat_timeout_seconds
-            )
+            # Distinct worker states — never one collapsed "down" flag: a
+            # manually-linked session has NO waha_sessions assignment (the
+            # worker state is unknown, not down); a registered worker can
+            # be degraded (fresh heartbeat, health != ok) or offline
+            # (stale heartbeat); a missing worker row for an existing
+            # assignment is a registry mismatch.
+            if conn["provider"] != "waha":
+                worker_state = None
+            elif session_row is None:
+                worker_state = "unassigned"
+            elif worker is None:
+                worker_state = "unknown_worker"
+            elif worker["heartbeat_age"] is None or (
+                worker["heartbeat_age"] > self._settings.waha_heartbeat_timeout_seconds
+            ):
+                worker_state = "offline"
+            else:
+                worker_state = {
+                    "ok": "healthy",
+                    "degraded": "degraded",
+                    "starting": "starting",
+                }.get(worker["health"], "degraded")
+            worker_available = worker_state == "healthy"
             pending = (inbox.get("pending") or 0) + (inbox.get("failed_retryable") or 0)
             exhausted = inbox.get("failed_exhausted") or 0
             expired = inbox.get("expired_leases") or 0
@@ -1260,9 +1276,7 @@ class OpsCenterService:
                 provider=conn["provider"],
                 connection_status=conn["connection_status"],
                 status_age=status_age,
-                worker_available=worker_available
-                if conn["provider"] == "waha"
-                else True,
+                worker_state=worker_state,
                 pending=pending,
                 exhausted=exhausted,
                 expired_leases=expired,
@@ -1278,6 +1292,9 @@ class OpsCenterService:
                     "provider": conn["provider"],
                     "connection_id": str(conn["id"]),
                     "worker_id": session_row["worker_id"] if session_row else None,
+                    "worker_state": worker_state
+                    if conn["provider"] == "waha"
+                    else None,
                     "worker_available": (
                         worker_available if conn["provider"] == "waha" else None
                     ),
@@ -1360,13 +1377,30 @@ class OpsCenterService:
         provider: str,
         connection_status: str,
         status_age: float | None,
-        worker_available: bool,
+        worker_state: str | None,
         pending: int,
         exhausted: int,
         expired_leases: int,
     ) -> tuple[str, str]:
-        if provider == "waha" and not worker_available:
-            return "worker_unavailable", "Assigned WAHA worker is stale or unhealthy"
+        if provider == "waha" and worker_state != "healthy":
+            # Distinct worker conditions — never one collapsed "down":
+            # a missing waha_sessions assignment (manually-linked
+            # session), a stale heartbeat and a degraded-but-alive
+            # worker are different operational situations.
+            if worker_state == "unassigned":
+                return (
+                    "worker_unassigned",
+                    "No WAHA session assignment (manually-linked session) — "
+                    "worker state unknown",
+                )
+            if worker_state == "unknown_worker":
+                return "worker_offline", "Assigned WAHA worker is not registered"
+            if worker_state == "offline":
+                return "worker_offline", "Assigned WAHA worker heartbeat is stale"
+            if worker_state == "degraded":
+                return "worker_degraded", "Assigned WAHA worker reports degraded health"
+            if worker_state == "starting":
+                return "worker_starting", "Assigned WAHA worker is starting"
         if connection_status in ("blocked", "suspended", "degraded"):
             return "disconnected", f"Connection status: {connection_status}"
         if connection_status == "pairing_required":

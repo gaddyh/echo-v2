@@ -100,8 +100,8 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .warn-text{color:#b45b00;font-weight:600}.bad-text{color:#c23b3b;font-weight:600}
 .pill{display:inline-block;padding:2px 9px;border-radius:999px;font-size:.72rem;font-weight:600}
 .pill.healthy,.pill.connected_processing,.pill.connected,.pill.ok,.pill.completed,.pill.success,.pill.processed,.pill.sent,.pill.good{background:#e4f6ec;color:#176b43}
-.pill.warning,.pill.degraded,.pill.pairing_required,.pill.retryable,.pill.pending,.pill.scheduled,.pill.claimed,.pill.processing,.pill.starting,.pill.provisioning,.pill.inactive,.pill.awaiting_pairing,.pill.ingestion_backlog,.pill.status_stale,.pill.recovered{background:#fdf3e0;color:#9a6300}
-.pill.critical,.pill.failed,.pill.terminal,.pill.exhausted,.pill.disconnected,.pill.blocked,.pill.suspended,.pill.stale,.pill.error,.pill.worker_unavailable,.pill.processing_failures,.pill.bad{background:#fdeaea;color:#a32020}
+.pill.warning,.pill.degraded,.pill.pairing_required,.pill.retryable,.pill.pending,.pill.scheduled,.pill.claimed,.pill.processing,.pill.starting,.pill.provisioning,.pill.inactive,.pill.awaiting_pairing,.pill.ingestion_backlog,.pill.status_stale,.pill.recovered,.pill.worker_degraded,.pill.worker_unassigned,.pill.worker_starting{background:#fdf3e0;color:#9a6300}
+.pill.critical,.pill.failed,.pill.terminal,.pill.exhausted,.pill.disconnected,.pill.blocked,.pill.suspended,.pill.stale,.pill.error,.pill.worker_offline,.pill.processing_failures,.pill.bad{background:#fdeaea;color:#a32020}
 .pill.unknown,.pill.unavailable,.pill.na{background:#eef1f3;color:#7c8a94}
 .mono{font-family:ui-monospace,monospace;font-size:.74rem;word-break:break-all}
 .empty{padding:14px 0;color:#6d7b86;font-size:.84rem}
@@ -305,11 +305,11 @@ function syncTabsFromHash(){
 
 // Existing health classifications, relabeled for humans. Raw enum values stay
 // in tooltips — no new semantics are introduced on the client.
-const HEALTH_LABELS={connected_processing:'Monitoring',worker_unavailable:'Worker down',disconnected:'Disconnected',awaiting_pairing:'Awaiting pairing',provisioning:'Onboarding',processing_failures:'Delivery failures',ingestion_backlog:'Backlog',status_stale:'Stale status',unknown:'Unknown'};
+const HEALTH_LABELS={connected_processing:'Monitoring',worker_offline:'Worker offline',worker_degraded:'Worker degraded',worker_unassigned:'No worker assignment',worker_starting:'Worker starting',disconnected:'Disconnected',awaiting_pairing:'Awaiting pairing',provisioning:'Onboarding',processing_failures:'Delivery failures',ingestion_backlog:'Backlog',status_stale:'Stale status',unknown:'Unknown'};
 const STATUS_LABELS={connected:'Connected',pairing_required:'Pairing required',provisioning:'Provisioning',disconnected:'Disconnected',blocked:'Blocked',suspended:'Suspended',degraded:'Degraded',init:'Init'};
 const ISSUE_LABELS={worker_stale:'Worker unavailable',worker_degraded:'Worker degraded',session_count_mismatch:'Session count mismatch',capacity_exhausted:'Capacity exhausted',disk_utilization:'Disk utilization',awaiting_account_identity:'Account identity missing',awaiting_account_verification:'Awaiting verification',inbox_retries_exhausted:'Inbox retries exhausted',inbox_backlog_aging:'Inbox backlog aging',expired_leases:'Expired leases',agent_backlog:'Agent delivery backlog',media_backlog_url_expiry:'Media URLs expiring',analysis_overdue:'Analysis overdue',analysis_backlog_growing:'Analysis backlog growing',analyzer_failures:'Analyzer failures',notification_failure:'Notification failed',notification_overdue:'Notification overdue',section_unavailable:'Section unavailable',users_awaiting_pairing:'Users awaiting pairing'};
-const ATTENTION=new Set(['worker_unavailable','processing_failures','disconnected','status_stale','ingestion_backlog','awaiting_pairing','provisioning']);
-const RANK={worker_unavailable:0,processing_failures:1,disconnected:2,status_stale:3,ingestion_backlog:4,awaiting_pairing:5,provisioning:6,connected_processing:8,unknown:9};
+const ATTENTION=new Set(['worker_offline','worker_degraded','worker_unassigned','worker_starting','processing_failures','disconnected','status_stale','ingestion_backlog','awaiting_pairing','provisioning']);
+const RANK={worker_offline:0,worker_degraded:1,worker_unassigned:2,worker_starting:3,processing_failures:4,disconnected:5,status_stale:6,ingestion_backlog:7,awaiting_pairing:8,provisioning:9,connected_processing:10,unknown:11};
 
 async function loadSnapshot(){
   const q=new URLSearchParams({period:$('period').value,provider:$('provider').value});
