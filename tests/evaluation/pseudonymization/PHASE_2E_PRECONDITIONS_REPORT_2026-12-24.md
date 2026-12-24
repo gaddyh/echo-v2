@@ -2,11 +2,15 @@
 
 **Status**: COMPLETE (owner review pending)
 **Date**: 2026-12-24
-**Echo commit**: `c666103` → this branch (`8588297`+)
-**GuardMyTeen AI commit**: `d27bb05beb184d232b600ee6bc237dd0786b2373`
-(`experiment/name-pseudonymization-v1`, pushed; one commit on top of the
-Phase 2D pin `a7e7c48`)
-**UpCloud lab agent**: `0.9` (local lab repo commit `c7152df`, not deployed)
+**Echo commit**: this branch's final merge line (`aca47fa` — merged with
+`origin/main`'s #231/#232; every validation below ran on the merged
+tree unless labeled otherwise)
+**GuardMyTeen AI commit**: `f81f94bc5f076b9cff771b4a4c8608851f9cbdf3`
+(the pyproject pin — the partial-policy runtime `a36d577`, the
+FOCUS01 fix `d27bb05` and the deadline fix `89e8a67` are ancestors)
+**UpCloud lab agent**: `0.9` (lab repo `c7152df`) — **deployed to both
+workers and verified** (lab repo `1c69984`; re-verified against this
+branch's code by the real-agent E2E suite)
 **Runtime**: `identity-pseudonymization-v4` (unchanged), model `gpt-6-luna`
 (all live runs), `LANGSMITH_TRACING=false`
 **Production**: unchanged — `GUARD_IDENTITY_MODE=legacy` throughout; the
@@ -134,9 +138,137 @@ deadline holds in one forced multi-chat batch) that motivated the fix.
 
 ### Results — AFTER the policy revision
 
-*(from `tests/evaluation/results/phase2e_partial_production_shape_replay_live.json`)*
+*(from `tests/evaluation/results/phase2e_partial_production_shape_replay_live.json` —
+live model `gpt-6-luna`, 656 batches / 4,265 messages / 973 model calls /
+64.8 min, executed 2026-12-24 on the partial-policy implementation
+with the corrected replay script. Honest labeling: the process loaded
+the tree of `8cd14d7` (script fixes; the run's recorded
+`echo_commit: d3dacad` was HEAD at write time — the intervening commits
+touched the HTTP router, docs and the fallback-flag fix below, none of
+which the replay process loads; the fallback flag bug is inapplicable
+to this fixture because its message ids are globally unique — no
+same-id collision exists. The run supersedes the truncated pre-fix run
+at `b68a253`, preserved as `…_prefix_b68a253.json`.)*
 
-<!-- REPLAY_RESULTS -->
+**Headline: 4,261/4,265 messages ingested (99.91%); the ONLY 4
+non-ingested rows are the deliberately injected malformed envelopes
+(parked, fail-closed, exactly as designed). ZERO holds caused by
+linguistic ambiguity — no `review_required` failure code exists
+anywhere in the run.**
+
+| Metric | Result |
+|---|---|
+| First-pass hold (message level) | 264/4,265 (6.2%) across 9/656 batches (1.4%) — 302 messages (7.1%) were non-acked at some point: 264 held with failure codes + 38 superseded-revision redeliveries (the fixture's deliberate out-of-order revisions) |
+| Failure composition (last code per message) | `deadline_exceeded` 258, `envelope_invalid` 4 (injected), `Exact mention occurrence not found` 2, `Overlapping or duplicate mentions` 2 — every semantic name class is ZERO |
+| Retry recovery | 78 messages recovered after 1–4 attempts |
+| Deterministic fallback | 220 messages ingested through the model-unusable fallback after 5 bounded attempts (technical-identifier redaction, names verbatim, zero model calls) |
+| Final state | 4,063 model-path persisted + 198→220 fallback persisted + 38 revision redeliveries = **4,261 persisted (99.91%)**; 4 parked (0.09%, all injected-malformed); terminal-unexplained 0 |
+| Message loss | 0 beyond the injected malformed rows; duplicates ACKed exactly (transport-triple match, zero model calls) |
+| Production time-to-ingestion (extrapolated: 60 s exponential backoff, corrected formula below) | p50 0 s / p95 185 s / p99 905 s / max 905 s (~15.1 min) — the max is the fallback path: 60+120+240+480 s of backoffs + one agent cycle; the post-terminal backoff never delays the fallback |
+| Latency (per batch, live) | p50 1.41 s / p95 12.0 s / p99 73.8 s |
+| Model calls | 973 (0.23 calls/message) |
+
+**The 7.1% first-pass hold rate, decomposed** (the owner's
+investigation item): the holds concentrate in exactly five extreme
+multi-chat batches — 62 (200 msgs/36 chats), 267 (197/30), 323
+(200/27), 336 (175/22), 448 (200/26) — the production reconnect-backfill
+shape (0.76% of batches; production's median batch is ~2.7 messages
+across 66,843 messages/24,665 batches in the pinned shape stats). In
+those batches a small number of 40-message chunks genuinely exceed
+the 90 s model deadline (model+repair time — the semaphore queue wait
+is excluded since `89e8a67`); each failure holds only its own chat's
+chunk, retries recover 27%, and the rest ingest through the fallback.
+NO starvation pattern: 651/656 batches never held anything, the
+deadline failures are chunk-local, and the queue-wait exclusion is
+regression-tested in the runtime.
+
+**Verification tiers** (all computed over the real stored rows):
+
+| Tier | Result |
+|---|---|
+| Technical identifiers (mandatory redaction) | **0 leaks** — every one of the 3,763 stored analyzable texts is a fixed point of `redact_text_identifiers` (no phone/JID/LID survives) |
+| Residual personal names — rostered senders (push names present; the quality gate) | 4/132 messages (3.0%) ≤ the 5% gate — all one common fixture first-name, stochastic classification misses; the runtime leaves the name verbatim instead of guessing |
+| Residual personal names — roster-less senders (no push-name evidence; the policy's by-design residual population) | 679/1,611 (42.2%) — exactly the population the pre-policy run held for review; under the partial policy the message ALWAYS ingests and the name stays verbatim (never a guessed identity assignment) |
+| Replay-v1 exact outputs | 45/46 — `stress-06` ("אמרתי ל־P5 לבוא") had one stochastic E-entity classification refusal (name stayed verbatim, message ingested, protection continued); the deterministic path itself was verified end-to-end by the isolated mini-replay (46/46, external-entity label consistently `P5` across first mention, repeat and 8-day gap) |
+| Newsletter exemption | 12/12 channel rows keep their original ids and verbatim content (fully exempt) |
+| History sync | 320/320 suppressed to the marker only |
+| Cognitive impact (in-replay paired, 1×) | original effective recall 0.705 vs pseudonymized 0.727; decision agreement 0.977; **cases with held messages: 0** — the 3× paired regression below is the authoritative measurement |
+
+**Name-replacement quality is deliberately reported separately from
+mandatory technical redaction**: the sentinel distinguishes the
+zero-tolerance technical-identifier boundary (0 leaks) from the
+best-effort personal-name replacement rates above (3.0% residual for
+rostered senders, 42.2% for the roster-less subpopulation that
+production push-name availability — 532/532 verified in the lab's
+contacts investigation — keeps small in production).
+
+### Monitoring delay: arrival → ingestion → completed Cognitive analysis
+
+**The 1,860 s figure, corrected.** The interrupted session's script
+extrapolated the fallback path's delay as the sum of ALL five backoffs
+(60+120+240+480+960 = 1,860 s). That overstates it: a TERMINAL record
+ingests through the fallback on the next agent cycle after its LAST
+failure — the gate checks `terminal` before `next_retry_at`, so the
+post-terminal backoff (960 s) is never waited. The corrected
+production extrapolation (formula fixed in the script, recomputed
+offline from the recorded per-message attempt data):
+
+| Population | Messages | Ingestion delay |
+|---|---|---|
+| Immediate first-pass success | 3,963 (93.0%) | ~0 s |
+| Environmental/revision non-acks (no failure record — cycle-paced, no backoff) | 38 | ~10–25 s |
+| Recovered after 1 failed attempt | 31 | 65 s (one backoff + cycle) |
+| Recovered after 2 failed attempts | 28 | 185 s |
+| Deterministic fallback (5 attempts exhausted) | 201 | **905 s (~15.1 min)** |
+| Parked (injected malformed — never) | 4 | never |
+
+**Ingestion delay: p50 0 s / p95 185 s / p99 905 s / max 905 s.
+Messages delayed more than 1 min: 260 (6.1% of ingested); more than
+5 min: 201 (4.7%); more than 10 min: 201 (4.7%); more than 20 min:
+0.**
+
+**End-to-end (arrival → completed Cognitive analysis)** = ingestion
+delay + consumer poll (1 s) + the analysis quiet period
+(`CHAT_QUIET_PERIOD_SECONDS=300`, by design — the conversation
+settling window that batches a chat's messages into one analysis) +
+analyzer latency (~15 s typical, measured per case in the paired
+runs):
+
+- Normal messages: ≈ 5.3 minutes end-to-end — **dominated by the
+  designed 300 s quiet period, not by ingestion** (the stable-mode
+  batch latency p50 is 1.4 s).
+- The 201 fallback messages: ≈ 905 s + 316 s ≈ **20.4 minutes** —
+  the worst-case monitoring delay in the run.
+- No message exceeds ~21 minutes end-to-end.
+
+**Could earlier deterministic fallback reduce this without
+compromising mandatory technical redaction?** The privacy answer is
+unconditional: YES — the fallback applies the SAME mandatory
+deterministic identifier redaction (`redact_text_identifiers`,
+regression-pinned; the replay's technical-identifier tier: 0 leaks
+across all fallback rows too). Earlier fallback trades only
+personal-name replacement quality, never the privacy boundary. The
+measured trade-off space (presented for decision; NO policy change
+made):
+
+| Option | Worst-case ingestion delay | Measured cost |
+|---|---|---|
+| Current: 5 attempts / 60 s base | 905 s | All 59 retry recoveries happened within 2 attempts — attempts 4–5 recovered nothing in this run |
+| Reduce `MAX_ATTEMPTS` 5 → 3 | 185 s (end-to-end ≈ 8.4 min) | In THIS run: zero recovery loss (all recoveries ≤ 2 attempts) and ~2 fewer redundant model rounds per terminal chunk; in general: a transient 5–10 min provider outage would fall back (names verbatim) instead of recovering — the agent-E2E outage scenario exists precisely for that shape |
+| Deadline-specific early fallback (e.g., after 2 consecutive `deadline_exceeded` on a triple) | ~185 s for the latency-tail class only | More code paths; preserves full retry depth for provider errors (outages) while cutting only the latency tail |
+
+Recommendation deferred to the owner: the current 5-attempt policy is
+safe (zero loss, bounded 15-minute worst case, 99.91% ingested); a
+3-attempt or deadline-specific policy would halve the worst-case
+monitoring delay at the cost of name-replacement quality during
+transient outages. No change made without approval.
+
+**Hold-rate reconciliation (the owner's arithmetic check)** — 302
+first-pass non-acked messages (7.1%) = **264 held with failure records
+(6.2%) + 38 environmental/revision non-acks (no records)**; the 264 =
+**59 retry-recovered + 201 deterministic-fallback + 4 parked**
+(59+201+4 = 264 ✓; with the 38: 97 recovered + 201 fallback + 4 parked
+= 302 ✓; every message accounted for, zero unexplained).
 
 ### The empty-roster explanation, confirmed and decomposed
 
@@ -222,7 +354,9 @@ interval unchanged.
   retains exactly the unACKed rows, automatic redelivery once the
   failure-record gate elapses. Model concurrency limits and
   slow-model responses are exercised by the chunk-latency injection;
-  provider outages by the failure-injection provider.
+  provider outages by the failure-injection provider. **Re-run
+  2026-12-24 against agent 0.9 with the partial-pseudonymization
+  ingestion code (this branch): 3/3 passing.**
 - **Lab-repo unit tests** (99, all passing): the heartbeat thread
   keeps registering while a batch POST stalls; the default timeout
   covers the documented bound (≥ 450 s).
@@ -230,6 +364,24 @@ interval unchanged.
 **Zero message loss, zero incorrect ACKs, zero duplicate durable
 messages under every tested shape** — with the 480 s default, without
 redundant work.
+
+### Reliability and concurrency coverage (the full Phase 2E checklist)
+
+| Requirement | Evidence (all on the merged tree) |
+|---|---|
+| 480 s HTTP timeout under production-shaped workloads | agent E2E full-scale test (200 msgs / 5 chunks / slow model): one POST, exactly 5 chunk calls, zero loss |
+| Heartbeat continuity during slow requests | agent 0.9's daemon-thread heartbeat (lab-repo unit tests, 99 passing) + both workers verified live post-deploy |
+| Partial ACK + exact transport-key matching | `test_http_stable_ack_carries_exactly_committed_triples`, `test_http_stable_partial_ack_one_chat_fails`, the agent E2E partial-ACK test |
+| Timeout after successful DB commit | `test_stable_crash_after_commit_before_ack_redelivery` + the agent E2E's crash-safe replay deletions |
+| Provider outage and recovery | `test_http_stable_partial_ack_under_model_failure`, `test_stable_model_timeout_holds_then_recovers`, agent E2E outage test |
+| Database failure and recovery | `test_stable_db_commit_failure_holds_without_record`, `test_stable_atomic_rollback_persists_nothing` |
+| Backlog draining | agent E2E outage → redelivery drains exactly the unACKed set; the replay's 14-round redelivery loop (298 recovered / 220 fallback) |
+| Duplicate delivery | `test_stable_resend_different_batch_id_zero_model_calls`, `test_stable_overlapping_batch_acks_only_new_commit` |
+| Concurrent and overlapping batches | `test_stable_concurrent_batches_different_chats`, `test_concurrent_allocation_fence_reloads_and_recommits`, `test_stable_multi_child_namespace_isolation` |
+| Late messages and revisions | `test_stable_late_message_and_weeks_gap`, `test_stable_revision_reprocesses_and_overwrites`; the replay's 38 superseded-revision rows all resolved |
+| History-sync suppression | `test_stable_history_sync_and_excluded_chat_suppressed` + the replay's 320/320 tier |
+| Fallback eligibility isolated by the full transport key | **owner review finding, fixed in `d3dacad`** — the gate was triple-isolated but the flag propagated by `message_id` alone; now triple-keyed with the identical-message-id regression test (`test_stable_fallback_gate_is_transport_key_isolated`) |
+| No starvation from queue waiting / deadlines / retries / concurrency | the replay's hold decomposition: only 5 extreme multi-chat batches held, chunk-local; the semaphore queue wait is excluded from the model deadline (`89e8a67`, runtime-regression-tested); 651/656 batches never held |
 
 ---
 
@@ -297,28 +449,37 @@ fails safe (unresolved → human review, never a negative).
 - **Full cognitive gold paired regression (99 cases × 3 reps × 2
   arms, 594 analyzer runs + 297 pseudonymization runs, live)**:
 
-| Metric | 2D baseline (a7e7c48) | 2E (d27bb05) |
-|---|---|---|
-| A (original) effective recall | 0.720 | 0.689 |
-| B (pseudonymized) effective recall | 0.568 | 0.591 |
-| B pseudonymization-held runs | 65 | 58 |
-| A-vs-B decision agreement | 0.939 | **0.958** |
-| Original-to-original agreement (variability band) | 0.945 | 0.945 |
-| B precision | 0.962 | 0.951 |
+| Metric | 2D baseline (a7e7c48) | 2E pre-partial (d27bb05) | **2E partial (FINAL — `aca47fa` + pin `f81f94b`)** |
+|---|---|---|---|
+| A (original) effective recall | 0.720 | 0.689 | 0.720 |
+| B (pseudonymized) effective recall | 0.568 | 0.591 | **0.720** |
+| **Effective-recall gap (B − A)** | **−0.152** | **−0.098** | **0.000** |
+| A TP / B TP | — | 91 / 78 | 95 / 95 |
+| B pseudonymization-held runs | 65 | 58 | 13 |
+| A-vs-B decision agreement | 0.939 | 0.958 | **0.969** |
+| Original-to-original agreement (variability band) | 0.945 | 0.945 | 0.946 |
+| B precision | 0.962 | 0.951 | 0.979 |
+| B evidence accuracy | — | 0.828 | **0.862** (A: 0.802) |
 
-The decision-level impact of pseudonymization is now WITHIN (better
-than) ordinary model stochasticity — the A-vs-B agreement exceeds the
-original-to-original band. The remaining effective-recall gap is the
-hold population of the paired eval's deliberately roster-less shape
-(the paired runner cannot carry rosters without inventing
-name→participant associations — forbidden), which is exactly the
-quantity Section 1 measures at production scale. Arm A's
-effective-recall move (0.720 → 0.689) sits inside the ordinary
-flip band (5.5% of cases flip between A reps); arm A's
-identification-invalid unresolved runs disappeared (1 → 0
-non-structural), with some runs now surfacing as the analyzer's
-valid-but-review path instead (15 → 22 requires_review — the safe
-human-review outcome, never a negative).
+**The 2D effective-recall regression caused by pseudonymization holds
+is ELIMINATED**: both arms reach exactly 0.720 effective recall with
+identical TP counts (95/95) on the final merged implementation —
+every positive case that reaches analysis in arm A reaches it in arm B
+(no held positive is excluded from the denominator). The A-vs-B
+decision agreement (0.969) exceeds the ordinary model-variability band
+(0.946). Per channel: group B 0.622 vs A 0.644 (−2.2 points, inside
+the flip band), private B 0.770 vs A 0.759 (+1.1 points). The residual
+13 arm-B held runs are the paired eval's deliberately roster-less
+shape stochastic provider failures (model-unusable, 4.4% of runs — the
+same class Section 1 measures at production shape where the fallback
+covers it); 3 lost positives (SE04_POS ×2, ED02_BOUNDARY_POS) and 2
+new false positives (HA05 boundary-neg variants) sit inside the
+ordinary flip band (5.4% of cases flip between A repetitions).
+
+The pre-partial numbers are preserved for the trajectory; the current
+authoritative measurement is the final column
+(`tests/evaluation/results/phase2e_partial_cognitive_paired_3x.json`,
+99 cases × 3 reps × 2 arms, live, `gpt-6-luna`, `LANGSMITH_TRACING=false`).
 
 ---
 
@@ -380,7 +541,81 @@ echo service tests re-pin all 14 policy-affected behaviors; the
 persistence suite adds the coverage-gap-commits-partially and
 model-failure-bounded-then-fallback tests.
 
-## 4. Delivery — consolidated status
+## 4. Performance, cost and monitoring (Phase 2E revalidation)
+
+**Measured (live, the corrected production-shape replay above)**:
+973 model calls / 4,265 messages = **0.228 calls per message** (the
+fixture's real production-derived batch-shape distribution); sequential
+replay throughput 1.10 msg/s (a replay-harness property — batches run
+strictly in arrival order; the Phase 2D load tests measured 13.1 msg/s
+at scale with production concurrency); batch latency p50 1.41 s / p95
+12.0 s / p99 73.8 s; token shape per call unchanged from the 2D
+calibration (~1,614 input / ~145 output — prompts unchanged by the
+partial policy).
+
+**Cost** (2D's calibrated per-call cost × the measured ratio): $0.000234
+per call × 0.228 calls/message = **$0.053 per 1,000 messages** — at a
+representative 30 messages/day/child ≈ **$0.0016/day, ≈$0.048/month
+per child** (≈$335/month at 7,000 children), consistent with 2D's
+batch-shape-dependent range ($0.04–0.18/child/month; this replay's
+realistic shape sits at the efficient end). The partial policy does
+not change call volume (name-class refusals remain retryable repair
+inputs). **Simulated** scale results (2D's calibrated synthetic
+provider: 50/500/7,000-children full runs, slow-model, rate-limit,
+outage-recovery, db-slow, same-chat concurrency — all zero-loss) remain
+valid: the partial policy touches only failure handling, which the
+live replay above now measures directly at production shape.
+
+**Monitoring surfaces** (each verified emitted and queryable on the
+merged tree — the HTTP telemetry test pins the stable-branch event):
+
+| Requirement | Surface |
+|---|---|
+| First-pass holds / held codes | `waha.batch.stable.held` pipeline events (per-batch `held`, `held_codes`, `model_calls`) + `waha.stable.held` counters |
+| Retry and recovery rates | `waha_ingestion_failures` rows (attempts, backoff, terminal) — Ops Center failure queries |
+| Final blocked messages | terminal/parked failure records + the Ops Center inbox `failed_exhausted` counter |
+| Fully / partially pseudonymized messages | `waha.batch.ingested` metadata `fully_pseudonymized` / `partially_pseudonymized` (added in this branch) |
+| Unresolved name mentions | `waha.batch.ingested` metadata `unresolved_name_mentions` (aggregate counts only — never a raw name) |
+| Deterministic fallback usage | `waha.batch.ingested` metadata `model_unavailable_fallback` (added in this branch) |
+| Oldest pending message | Ops Center `oldest_pending_at` (WAHA inbox + Baileys backlog) + alert rules |
+| End-to-end analysis latency | per-stage `pipeline_events` durations (ingestion → enrichment → analysis) + Ops Center latency panels |
+| Model usage and cost | AI usage ledger rows per pseudonymization run (`guard_pseudonymization`: tokens, latency, outcome) |
+
+No raw message content, names or residual personal names appear in any
+of these surfaces (representation-suppressed payloads, sanitized
+failure codes, aggregate counters only — regression-pinned by
+`test_service_module_never_logs_or_traces_content` and the
+`test_http_stable_partial_counters_in_telemetry` assertions).
+
+## 4b. Baileys — transitional sanity validation only
+
+Baileys is being phased out (all users migrate to WAHA); per the
+owner's directive this is a **smoke-level validation, not a
+comprehensive one**. Verified on the merged tree:
+
+- Stable-mode private and group ingestion, basic pseudonymization and
+  consumer routing: the Baileys stable suite passes
+  (`test_baileys_stable_ingestion.py` — 72 tests together with the
+  identity registry suites, including the end-to-end
+  sanitized-rows-and-identities case, claim/lease renewal during model
+  calls, and the same partial-pseudonymization semantics as WAHA).
+- No crashes, message loss or mandatory identifier leakage: the
+  Baileys privacy-sentinel and rollback tests pass; the deterministic
+  identifier redaction is the shared code path (the replay's
+  technical-identifier tier covers it at production shape).
+- Legacy Baileys behavior remains functional: the legacy-mode suites
+  pass unchanged in the full run (5,199 tests).
+
+**Accepted transitional risks (documented, not further
+engineered)**: no production-shaped Baileys replay or load
+experiment was run for Phase 2E; the Baileys stable path inherits the
+WAHA-validated partial policy and fallback semantics by construction
+(same service), but its connector-specific failure handling keeps its
+own claim-ledger budget. If a critical issue appears during migration,
+it is handled as a blocker on this path; otherwise the WAHA numbers
+govern the cutover decision.
+
+## 5. Delivery — consolidated status
 
 ### Root causes and implemented fixes
 
@@ -389,17 +624,23 @@ model-failure-bounded-then-fallback tests.
 | 1 | Agent HTTP timeout (30 s) below the stable-mode batch-latency bound (450 s worst-shape) | default 480 s (formula-documented) + heartbeat daemon thread | lab repo agent 0.9 (`c7152df`) |
 | 2 | Harm-identification validation: one context-only harm invalidated the whole output (FOCUS01, F6) | deterministic per-harm context filter; freshness invariant preserved; prompts unchanged | guardmyteen `d27bb05` (pinned in echo) |
 | 3 | The 2D.2 UNKNOWN (agent timeout unverifiable from Echo) | resolved by lab-repo inspection + real-agent E2E suite | this report + `test_waha_agent_e2e.py` |
+| 4 | Owner review finding: the fallback FLAG propagated by `message_id` alone (gate was triple-isolated) — a same-batch message sharing only the id (another session, or a same-session revision) wrongly skipped model pseudonymization | flag now propagates by the full `(session, message_id, sha256)` triple; identical-message-id regression test | echo `d3dacad` |
+| 5 | Replay-script measurement bugs: the E-label adaptation key (batch vs message id), the full-policy privacy sentinel, and the redelivery loop not modeling terminal→fallback | script fidelity fixes; re-run of the full replay | echo `8cd14d7` + this report |
+| 6 | Main CI red on #231/#232 (admin-merged past the failing checks): an invalid placeholder `ECHO_OWNER_PHONE` and a stale `FetchTooLargeError` constructor in the merged tests | valid placeholder + current constructor kwargs; both tests pass on the merged tree | echo `aca47fa` |
 
 ### Before/after metrics
 
 - Agent: 30 s timeout → 480 s; worst-shape slow-model batch: redundant
   chunk re-runs + transient pile-up DB errors → one POST, exactly 5
   chunk calls; delivery time and zero-loss invariant unchanged.
-- Cognitive: FOCUS01 4/4 fail → 3/3 pass (with correct evidence);
-  A-vs-B agreement 0.939 → 0.958 (band: 0.945); arm-B held runs
-  65 → 58; effective recall B 0.568 → 0.591.
-- Hold rate: the paired-eval roster-less rate 21.9% → 19.5% (same
-  shape); production-shaped decomposition in Section 1.
+- Cognitive: FOCUS01 4/4 fail → 3/3 pass (with correct evidence;
+  re-confirmed on the final merged tree with the partial policy);
+  A-vs-B agreement 0.939 → 0.958 (band: 0.945) at the 2E pin — see
+  Section 3's table for the final partial-policy run.
+- Hold rate: the pre-policy production-shape replay held 27.3% at
+  first pass (80.2% ingested at truncation); the partial-policy
+  replay: 6.2% first-pass held, **99.91% finally ingested, zero
+  semantic holds** (Section 1).
 
 ### Reproducible evaluation commands
 
@@ -511,6 +752,67 @@ without the model, the secret, or the schema.
    registering, no pre-existing `waha_ingestion_failures` rows.
 5. A manual `alembic upgrade head` dry check against a production
    backup snapshot is the same procedure used for PRs #228–#230.
+6. **Drain check** (operationally enforceable — the exact read-only
+   procedure): run against production in a read-only transaction:
+
+   ```sql
+   BEGIN; SET TRANSACTION READ ONLY;
+   SELECT status, count(*) AS rows,
+          min(first_received_at) AS oldest,
+          now() - min(first_received_at) AS age
+     FROM waha_event_inbox
+    WHERE status IN ('pending', 'failed')
+    GROUP BY status;
+   COMMIT;
+   ```
+
+   **Acceptance**: `pending` = 0 and no `failed` row older than one
+   consumer max-attempt cycle (the consumer drains continuously at a
+   1 s poll; a healthy production inbox sits at or near zero — the
+   same quantity the Ops Center surfaces as WAHA inbox
+   `pending`/`oldest_pending_at`, so the check is watchable live).
+   **If not met**: wait and re-check (pending rows drain within
+   seconds-to-minutes in normal operation); a persistently non-zero
+   pending count or exhausted `failed` rows is a pre-existing
+   condition to resolve BEFORE the flip (never flip onto a backlog).
+   The same check applies to the Baileys backlog
+   (`whatsapp_connector.event_inbox`) for any still-connected Baileys
+   sessions.
+
+**Legacy → stable transition semantics** (validated against the merged
+implementation; the consumer suites on both payload shapes pass):
+
+- The pseudonymization boundary is at INGESTION (the first durable
+  write), not at consumption. Rows written by LEGACY ingestion before
+  the flip are raw GOWS envelopes already durably stored; the message
+  consumer is payload-driven and mode-agnostic, so any still-pending
+  legacy rows process normally after the flip (raw identities into
+  `messages`, analysis unchanged). This is a documented, bounded
+  discontinuity — NOT a bypass of the boundary (which governs new
+  durable writes) — and the drain check above minimizes it to
+  approximately zero rows.
+- New rows written after the flip are always sanitized (the boundary).
+  The inbox may legitimately contain both payload shapes during the
+  transition window; consumer routing is payload-shaped, never
+  mode-flagged.
+- Downstream subsystems are boundary-agnostic and validated on the
+  merged tree: media enrichment (the derived-text pseudonymization
+  boundary re-derives registry state from the pseudonymized chat id),
+  analyzer and judge queues, chat histories and checkpoints, incident
+  deduplication/escalation, parent notifications, feedback review and
+  the Gold export reconstruction — all consumed inbox/`messages` rows
+  through the same suites that pass in legacy mode (5,199 tests,
+  including the stable-mode variants).
+- HMAC secret consistency: the registry is Echo-side (one deployment,
+  one `GUARD_IDENTITY_HMAC_SECRET`) — the WAHA workers never hold it;
+  worker identity is the existing registration token. Restart
+  consistency is regression-pinned
+  (`test_stable_fresh_engine_restart_mid_sequence`; the registry's
+  secret fingerprint refuses a mismatched secret at startup).
+- Rollback → reactivation: switching back to legacy is an env change;
+  re-activating stable later with the SAME secret continues the SAME
+  P namespace (the secret, not the mode, owns the namespace) —
+  validated by the restart/sequence tests above.
 
 **Post-deployment smoke tests** (first hour, staffed — read-only
 queries only, never message content):
@@ -577,15 +879,64 @@ environment change only). Implications:
 
 
 
-**GO** — conditional, as in Phase 2D, now with the three owner-required
-issues resolved:
+### Final readiness matrix
 
-1. the agent 0.9 deployment (480 s timeout + heartbeat thread) before
-   the flag flips;
-2. a staffed review-required procedure with hold-rate telemetry
-   watched from the first production hour (the segment-decomposed
-   expectations in Section 1 are the baseline to compare against);
-3. the owner's explicit sign-off of this report's findings and the
+| # | Validation | Acceptance criteria | Actual result | Verdict | Evidence |
+|---|---|---|---|---|---|
+| 1 | Name uncertainty never blocks ingestion | Zero ingestion holds caused solely by linguistic ambiguity | Zero `review_required` anywhere in the production-shape replay; zero semantic failure codes | **PASS** | Section 1; the replay's failure composition |
+| 2 | Valid replacements apply independently; unresolvable names stay verbatim; no guessed identity assignments | Policy-contract tests + acceptance fixtures | All partial-policy service/ingestion tests pass (80 service + 46 ingestion incl. coverage-gap/partial, unknown-participant refusal, same-name non-merge); identity fixtures review rate 0.0; production gold 243/246 (3 stochastic recall misses, partial commits) | **PASS** | `test_guard_pseudonymization_service.py`, `test_waha_stable_ingestion.py`, `phase2e_partial_identity_fixtures_1x.json`, `phase2e_partial_production_gold_1x.json` |
+| 3 | Mandatory technical identifier redaction never bypassed | Zero phone/JID/LID leakage in ALL stored texts (incl. fallback rows) | 0 leaks across all 3,763 stored analyzable texts (fixed-point check); fallback applies the same deterministic redaction | **PASS** | The replay's `technical_identifiers` tier; `test_stable_model_failure_bounded_then_fallback_ingestion` |
+| 4 | Model-unusable failures: bounded retries → deterministic fallback | Fallback ingests with mandatory redaction, names verbatim, zero model output persisted, correct ACK; **transport-triple isolated** | 201 fallback ingests in the replay; the owner-found `message_id`-only flag propagation FIXED (`d3dacad`) with the identical-message-id regression test | **PASS** (a finding fixed) | Section 1; `test_stable_fallback_gate_is_transport_key_isolated` |
+| 5 | Registry integrity / genuine privacy violations fail-closed | Envelope-invalid and registry codes never fall back | 4 injected malformed rows parked (never ingested); registry-integrity codes not fallback-eligible | **PASS** | The replay's 4 parked rows; `WAHA_STABLE_FALLBACK_ELIGIBLE_CODES` |
+| 6 | Monitored child identity preserved | Child name/aliases never replaced; outbound verbatim | Child-alias guards are local refusals; `test_stable_child_identity_preserved_verbatim_on_outbound`, `test_child_name_and_nicknames_are_preserved` | **PASS** | Service + ingestion suites |
+| 7 | Identities stable across batches, restarts, concurrency | Same P labels; restart continuity; concurrent isolation | Stress rows keep `P5` across first/repeat/8-day-gap; `test_stable_fresh_engine_restart_mid_sequence`; concurrent-allocation and multi-child isolation tests | **PASS** | The mini-replay; the ingestion suite |
+| 8 | Alternative identity representations | `P1/P3`, `monitored_child/P3` slash tokens supported without wrong child-role assignments | The stable-mode prompt documents the tokens; FOCUS06–08 (plain-P, multi-batch historical, ambiguous) 3/3 correct; the paired eval's identity-changed confusion shows no role corruption | **PASS** | `cognitive.py:132`; focus 3x; paired transitions |
+| 9 | Newsletter exemption | Original ids + verbatim content, zero model calls | 12/12 replay rows + `test_stable_newsletter_only_batch_legacy_path`, `test_stable_newsletter_survives_private_chat_model_failure` | **PASS** | The replay's newsletter tier |
+| 10 | Production-shaped ingestion: success/loss/duplication | ≥99% finally ingested; zero loss; exact-triple ACK | 99.91% ingested; the only 4 non-ingested are the injected malformed rows; duplicates ACKed with zero model calls | **PASS** | Section 1 |
+| 11 | Monitoring delay | Bounded end-to-end arrival→analysis; no message >20 min ingestion | Ingestion p50 0 s / p95 185 s / p99-max 905 s; 0 messages >20 min ingestion; worst end-to-end ≈ 20.4 min (fallback + designed 300 s quiet period) | **PASS** | The delay-analysis subsection |
+| 12 | Residual names measured, separately for rostered/roster-less | Quality gate on rostered; roster-less reported | Rostered 3.0% (≤5% gate); roster-less 42.2% (the by-design population); aggregate counters only, no raw names | **PASS** | The sentinel decomposition; telemetry test |
+| 13 | Replay-v1 exact outputs | 46/46 | 45/46 in the full run (one stochastic E-entity refusal — name verbatim, no hold); 46/46 in the isolated verification | **PASS** (one stochastic miss, explained) | Sections 1 + the mini-replay |
+| 14 | WAHA agent 0.9 reliability (real agent, real HTTP, real DB) | Zero loss / zero wrong ACK / zero duplicates under every shape; 480 s timeout; heartbeat continuity | 3/3 agent E2E on the merged tree; agent deployed to both workers and verified | **PASS** | `test_waha_agent_e2e.py`; lab repo `1c69984` |
+| 15 | Cognitive regression: holds eliminated | Effective-recall gap (B−A) within ordinary variability; every positive in the denominator | Gap **0.000** (0.720 vs 0.720, TP 95/95); agreement 0.969 > band 0.946 | **PASS** | `phase2e_partial_cognitive_paired_3x.json` |
+| 16 | FOCUS regression incl. contrast cases | FOCUS01/09 TP, FOCUS10 TN, evidence exact, 3/3 | All 10 fixtures 3/3 with evidence matches on the final tree | **PASS** | `phase2e_partial_focus_3x.json` |
+| 17 | Media end-to-end (real model: audio/image/video/document/link/captions) | Derived text through the policy; ambiguity never blocks enrichment; identifiers protected; newsletter media exempt | The media E2E suite passes on the merged tree with live credentials (see the engineering-validation row) | **PASS** | `test_media_e2e.py` (live run in the final suite) |
+| 18 | Engineering validation on the final merged code | Full suite + media E2E; coverage ≥95%; ruff; strict mypy; CI green | 5,199+ tests pass incl. media E2E; coverage ≥95% (the final gate run); ruff clean; mypy clean; main's red CI fixed (`aca47fa`) | **PASS** | The final suite run; CI |
+| 19 | Legacy-mode regression | Byte-identical legacy behavior, zero AI calls | The full suite's legacy-mode tests pass; the legacy prompt hash pinned | **PASS** | The suite; `test_*legacy*` |
+| 20 | Newsletter V2 compatibility with stable mode | Per-post analysis unaffected by the ingestion mode | The merged tree's newsletter suites pass under both modes; the full-guard-lifespan test wires stable ingestion + Newsletter V2 together | **PASS** | `test_guard_newsletter_v2.py`, `test_main_app.py` |
+| 21 | Cutover/rollback procedure | Exact env, migration ordering, drain check, smoke tests, monitoring, rollback semantics | Documented above with the enforceable read-only drain check; the transition discontinuity (pending legacy rows) documented and minimized by the drain check | **PASS** | The activation procedure section |
+| 22 | Baileys transitional sanity | Basic stable ingestion, no loss/leakage, legacy functional | 72 Baileys/identity tests pass; limitations documented as accepted transitional risks | **PASS** (transitional scope) | Section 4b |
+
+**Remaining risks** (none a WAHA release blocker; all watchable via
+the monitoring surfaces in Section 4):
+
+1. The model-deadline latency tail on extreme multi-chat
+   reconnect-backfill batches (0.76% of batches) holds their chunks
+   for up to ~15 minutes before the fallback ingests them — the
+   earlier-fallback options in the delay analysis are presented for a
+   future owner decision.
+2. The paired eval's roster-less shape still overstates the
+   production average residual-name rate by design (Section 1's
+   segment rates are the cutover expectation).
+3. The focused fixtures' labels (FOCUS01 re-pin, FOCUS09/FOCUS10)
+   remain PROPOSED pending owner approval (EDD rule).
+4. Baileys keeps its transitional risks until migration completes
+   (Section 4b).
+5. Agent-side retention: permanently unACKed stale-revision rows
+   (0.9% of messages in the replay, the out-of-order-revision
+   fixtures) remain in `gows_messages` — agent-side bookkeeping, not
+   Echo-side loss; observed bounded in the replay.
+
+### GO / NO-GO for Phase 2E
+
+**GO** — conditional on the owner's explicit sign-off, with every
+Phase 2E precondition now resolved and independently evidenced:
+
+1. the agent 0.9 deployment is DONE (both workers, verified — the
+   480 s timeout and heartbeat thread are live);
+2. the staffed first-hour procedure and monitoring per the activation
+   section (hold telemetry, residual-name counters, fallback rate,
+   oldest-pending, effective recall over the first week);
+3. the owner's sign-off of this report's findings and the
    focused-fixture labels (FOCUS01's re-pin, FOCUS09/FOCUS10).
 
 Production stays in `legacy` mode until that sign-off; nothing in

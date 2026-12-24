@@ -122,6 +122,11 @@ E_LABEL_ADAPTATIONS: dict[str, dict[str, str]] = {
 #: time-to-ingestion is extrapolated as backoff * 2**(attempt-1).
 PRODUCTION_BACKOFF_BASE_SECONDS = 60
 
+#: The agent's batch-redelivery cycle (~5 s, lab-repo verified) — the
+#: wait between a gate opening (backoff elapsed / record terminal) and
+#: the message actually being re-sent.
+AGENT_CYCLE_SECONDS = 5
+
 #: Quality gate for residual personal names among ROSTERED senders
 #: (push names present — the population where replacement is expected
 #: to succeed; the Phase 2D identity-gold residual rate was 0.4%).
@@ -696,14 +701,27 @@ def _production_time_to_ingestion(state: _MessageState) -> float:
     The compressed run uses a 1 s exponential backoff; production uses
     ``PRODUCTION_BACKOFF_BASE_SECONDS`` (60 s). ``state.attempts``
     counts the FAILED attempts before the success: each failure k
-    delays the next try by backoff * 2**(k-1), so the total wait is
-    the sum over the failures.
+    delays the next try by backoff * 2**(k-1), so a RETRY-RECOVERED
+    message waits the sum over all its failures. A TERMINAL record
+    that ingests through the deterministic fallback does NOT wait the
+    record's own post-terminal backoff (the gate checks ``terminal``
+    before ``next_retry_at``): the fallback fires on the next agent
+    cycle (~5 s) after the LAST failure, so only the backoffs gating
+    attempts 2..N apply. Parked messages never ingest (NaN).
     """
     if state.status != "persisted":
         return float("nan")
-    return sum(
-        PRODUCTION_BACKOFF_BASE_SECONDS * 2 ** (i - 1)
-        for i in range(1, state.attempts + 1)
+    if not state.failure_codes:
+        # Environmental/revision non-acks hold WITHOUT a failure record:
+        # no backoff applies — the agent re-sends every cycle until the
+        # condition clears.
+        return state.attempts * AGENT_CYCLE_SECONDS
+    budget = state.attempts - 1 if state.fallback else state.attempts
+    return (
+        sum(
+            PRODUCTION_BACKOFF_BASE_SECONDS * 2 ** (i - 1) for i in range(1, budget + 1)
+        )
+        + AGENT_CYCLE_SECONDS
     )
 
 
@@ -832,8 +850,12 @@ def _summarize(
             "max": round(prod_times[-1], 1) if prod_times else None,
             "note": (
                 "extrapolated from the recorded attempt counts under the "
-                "production 60 s exponential backoff (sum of 60*2^(i-1); "
-                "first attempt immediate)"
+                "production 60 s exponential backoff: retry-recovered "
+                "messages wait every failure's backoff; terminal records "
+                "ingest through the fallback on the next agent cycle "
+                "(~5 s) after their LAST failure (the post-terminal "
+                "backoff never delays the fallback); parked messages "
+                "never ingest"
             ),
         },
         "elapsed_seconds": round(time.monotonic() - started, 1),
