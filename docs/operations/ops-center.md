@@ -395,6 +395,13 @@ surfaces. For AI-cost metric semantics, see
   AI usage ledger (operation `guard_newsletter_v2` plus `media_image`
   link image inspections: calls, tokens, estimated cost per model).
   Post states are cumulative; link/usage metrics are period-scoped.
+  The Overview also shows semantic decisions, categories, post-level severity
+  and evidence status from latest retained assessments updated in the selected
+  period (per monitored-child post). Only fully or partially assessed posts with
+  a recorded decision count as positive/negative analyzer decisions, not
+  delivered notifications; other states are unresolved.
+  Category counts may overlap; missing labels are unknown. No raw content
+  or reasoning is read by these aggregates.
 - Cognitive Analyzer modes (`GUARD_ANALYSIS_MODE=cognitive_shadow` /
   `cognitive`, default off — see `docs/architecture/guard.md`): the pinned
   `guardmyteen_ai` runtime records a **two-tier ledger** — one billable
