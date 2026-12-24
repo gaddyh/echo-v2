@@ -11,6 +11,7 @@ mode where the enclosing unit of work owns the transaction boundary.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from types import TracebackType
 from typing import Any, cast
@@ -334,6 +335,29 @@ class PostgresMessageRepository:
             )
             rows = (await session.execute(stmt)).scalars().all()
             return [self._row_to_domain(row) for row in reversed(rows)]
+
+    async def existing_stable_message_ids(
+        self,
+        *,
+        connection_id: str,
+        chat_id: str,
+        provider_message_ids: Sequence[str],
+    ) -> set[str]:
+        """The subset of ids already durably committed for this chat.
+
+        Stable-pseudonymized ingestion fast path (see the protocol doc):
+        the chat id is the stable-contract discriminator — a legacy-era
+        row (raw chat JID) never matches the opaque pseudonymized id.
+        """
+        if not provider_message_ids:
+            return set()
+        async with self._session() as session:
+            stmt = select(MessageRow.provider_message_id).where(
+                MessageRow.connection_id == connection_id,
+                MessageRow.chat_id == chat_id,
+                MessageRow.provider_message_id.in_(provider_message_ids),
+            )
+            return set((await session.execute(stmt)).scalars().all())
 
     async def get_latest_inbound(
         self,

@@ -92,6 +92,18 @@ class BaileysEventRepository:
         max_attempts: int = 10,
         event_type: str = "connection_state",
     ) -> list[ClaimedBaileysEvent]:
+        """Claim up to ``batch_size`` ELIGIBLE events atomically.
+
+        Claim eligibility (a fresh/failed/expired-lease ledger row
+        under the attempt cap) is applied BEFORE the ``LIMIT``: rows
+        that are terminally failed (``attempt_count`` exhausted) or
+        actively held by another worker (unexpired claim lease) are
+        excluded from the candidate set, so a backlog of dead or
+        in-flight events can never starve newer messages out of the
+        batch window. Ordering (``received_at, id``), ``SKIP LOCKED``
+        and the atomic upsert claim stay unchanged — the upsert's
+        WHERE clause remains the authoritative race-safe gate.
+        """
         now = datetime.now(timezone.utc)
         lease_cutoff = now - timedelta(seconds=lease_seconds)
         async with self._session_factory() as session, session.begin():
@@ -108,14 +120,26 @@ class BaileysEventRepository:
                                    SELECT 1
                                      FROM baileys_connector_event_processing p
                                     WHERE p.event_id = e.event_id
-                                      AND p.status = 'processed'
+                                      AND (
+                                          p.status = 'processed'
+                                          OR p.attempt_count >= :max_attempts
+                                          OR (
+                                              p.status = 'claimed'
+                                              AND p.claimed_at >= :lease_cutoff
+                                          )
+                                      )
                                )
                              ORDER BY e.received_at, e.id
                              LIMIT :batch_size
                              FOR UPDATE SKIP LOCKED
                             """
                         ),
-                        {"batch_size": batch_size, "event_type": event_type},
+                        {
+                            "batch_size": batch_size,
+                            "event_type": event_type,
+                            "lease_cutoff": lease_cutoff,
+                            "max_attempts": max_attempts,
+                        },
                     )
                 )
                 .mappings()

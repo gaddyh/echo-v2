@@ -1180,6 +1180,10 @@ async def test_stable_duplicate_delivery_dedups(session_factory, clean_db) -> No
         session_factory, provider2, users=users, worker_id="stable-worker-2"
     )
     assert await consumer2.run_once() == 1
+    # The committed-message fast path: the duplicate completed with
+    # ZERO model calls (no repeated pseudonymization, no identity
+    # changes).
+    assert provider2.calls == 0
     rows = await _messages_rows(session_factory)
     assert len(rows) == 1
     assert rows[0]["sender_name"] == "P1"
@@ -1233,7 +1237,9 @@ async def test_stable_worker_restart_after_partial_commit_recovers(
     )
     assert not any((await _inbox_processed(session_factory)).values())
 
-    # The lease expires; a fresh worker re-claims and re-processes.
+    # The lease expires; a fresh worker re-claims and re-processes. The
+    # already-committed messages complete through the fast path with
+    # ZERO model calls — the recovery never re-pseudonymizes them.
     async with session_factory() as session:
         await session.execute(
             text(
@@ -1247,6 +1253,7 @@ async def test_stable_worker_restart_after_partial_commit_recovers(
         session_factory, provider2, users=users, worker_id="fresh-worker"
     )
     assert await consumer2.run_once() == 2
+    assert provider2.calls == 0
 
     rows = await _messages_rows(session_factory)
     assert len(rows) == 2  # no duplicates
@@ -1953,3 +1960,326 @@ async def test_stable_baileys_and_waha_equivalent_analyzer_inputs(
     assert rows["bm2"]["sender_name"] == "P1"
     assert rows["bm1"]["text"] == "P1 בא מחר?"
     assert rows["bm2"]["text"] == "כן, אני מגיע עם P2"
+
+
+# ---------------------------------------------------------------------------
+# Review fixes — explicit outcomes for every claimed event, and the
+# committed-message fast path (no repeated pseudonymization).
+# ---------------------------------------------------------------------------
+
+
+def _bulk_events(
+    connector_id: str, *, count: int = 50, prefix: str = "m", event_prefix: str = "e"
+) -> list[dict[str, Any]]:
+    return [
+        _message_event(
+            event_id=f"{event_prefix}-{prefix}{i:02d}",
+            message_id=f"{prefix}{i:02d}",
+            connection_id=connector_id,
+            chat_id=CHAT_GROUP,
+            is_group=True,
+            direction="inbound",
+            timestamp=DAY1 + timedelta(minutes=i),
+            text=f"שלומי הודעה {i:02d}",
+            sender=_sender(S1_JID, S1_PUSH),
+        )
+        for i in range(count)
+    ]
+
+
+def _bulk_plans(
+    events: list[dict[str, Any]],
+) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    return {
+        ("P1", event["text"]): [_mention("שלומי", role="participant", entity="P1")]
+        for event in events
+    }
+
+
+async def test_stable_first_chunk_failure_explicit_outcomes_and_recovery(
+    session_factory, clean_db
+) -> None:
+    """A 50-message chat (two ≤40-message chunks) whose FIRST chunk fails
+    at the model: the first chunk's events fail with the model failure
+    code, the second chunk's events — never attempted — fail with the
+    explicit ``chunk_not_attempted`` code (never charged with the model
+    failure), nothing is persisted, and the ledger's retry recovers all
+    50 messages without duplicates."""
+    _child_id, connector_id, users = await _setup_child(session_factory)
+    events = _bulk_events(connector_id)
+    await _insert_events(session_factory, events)
+
+    # The model fails for the FIRST chunk's 40 messages; the second
+    # chunk never runs.
+    provider = ReferencePlansProvider(
+        _bulk_plans(events),
+        fail_on={("P1", event["text"]) for event in events[:40]},
+    )
+    consumer, _ = _build_stack(session_factory, provider, users=users)
+    assert await consumer.run_once() == 0
+    assert provider.calls == 1  # only the first chunk ran
+
+    ledger = await _ledger_rows(session_factory)
+    assert len(ledger) == 50
+    first_chunk = [f"e-m{i:02d}" for i in range(40)]
+    second_chunk = [f"e-m{i:02d}" for i in range(40, 50)]
+    assert {ledger[event_id]["last_error"] for event_id in first_chunk} == {
+        "provider_error"
+    }
+    assert {ledger[event_id]["last_error"] for event_id in second_chunk} == {
+        "chunk_not_attempted"
+    }
+    assert await _messages_rows(session_factory) == []
+    assert not any((await _inbox_processed(session_factory)).values())
+
+    # Recovery: the failed events are immediately re-claimable; with the
+    # model stage healthy, all 50 ingest exactly once.
+    provider2 = ReferencePlansProvider(_bulk_plans(events))
+    consumer2, _ = _build_stack(
+        session_factory, provider2, users=users, worker_id="stable-worker-2"
+    )
+    assert await consumer2.run_once() == 50
+    rows = await _messages_rows(session_factory)
+    assert len(rows) == 50  # no duplicates
+    assert all(row["sender_name"] == "P1" for row in rows)
+    assert {row["text"] for row in rows} == {f"P1 הודעה {i:02d}" for i in range(50)}
+    assert all(
+        row["status"] == "processed"
+        for row in (await _ledger_rows(session_factory)).values()
+    )
+
+
+async def test_stable_committed_messages_fast_path_on_redelivery(
+    session_factory, clean_db
+) -> None:
+    """Partial batch commit (chunk 1 committed, chunk 2 held) followed by
+    a full redelivery under NEW event ids: the 40 already-committed
+    messages complete with ZERO model calls and no identity changes;
+    only the 10 uncommitted messages are re-pseudonymized — and when the
+    model is unavailable for exactly those, the committed ones still
+    complete and the uncommitted ones fail sanitized."""
+    _child_id, connector_id, users = await _setup_child(session_factory)
+    events = _bulk_events(connector_id)
+    await _insert_events(session_factory, events)
+
+    # Run 1: chunk 1 (40 messages) succeeds, chunk 2 (10) fails.
+    provider = ReferencePlansProvider(
+        _bulk_plans(events[:40]),
+        fail_on={("P1", event["text"]) for event in events[40:]},
+    )
+    consumer, _ = _build_stack(session_factory, provider, users=users)
+    assert await consumer.run_once() == 40
+    assert provider.calls == 2  # both chunks ran
+    rows = await _messages_rows(session_factory)
+    assert len(rows) == 40
+    registry_before = await _registry_rows(session_factory)
+    ledger = await _ledger_rows(session_factory)
+    assert {ledger[f"e-m{i:02d}"]["last_error"] for i in range(40, 50)} == {
+        "provider_error"
+    }
+
+    # Redelivery of ALL 50 under new event ids; the model is unavailable
+    # for the 10 uncommitted messages. The claim also legitimately
+    # re-picks the 10 original failed events (failed events are
+    # immediately re-claimable) — the claim window (50) covers them
+    # plus the first 40 redelivery events.
+    redelivery = _bulk_events(connector_id, event_prefix="e2")
+    await _insert_events(session_factory, redelivery)
+    provider2 = ReferencePlansProvider(
+        {},
+        fail_on={("P1", event["text"]) for event in events[40:]},
+    )
+    consumer2, _ = _build_stack(
+        session_factory, provider2, users=users, worker_id="stable-worker-2"
+    )
+    processed = await consumer2.run_once()
+    # The 40 committed messages completed via the fast path — WITH THE
+    # MODEL DOWN for the uncommitted ones: the model ran only for the
+    # 10-message chunk of uncommitted messages (the original failed
+    # events, re-claimed first).
+    assert processed == 40
+    assert provider2.calls == 1
+    assert len(provider2.payloads[0]["conversation"]["latest_messages"]) == 10
+    assert len(await _messages_rows(session_factory)) == 40  # no duplicate rows
+    assert (
+        await _registry_rows(session_factory) == registry_before
+    )  # no identity changes
+    ledger2 = await _ledger_rows(session_factory)
+    assert {ledger2[f"e2-m{i:02d}"]["status"] for i in range(40)} == {"processed"}
+    assert {ledger2[f"e-m{i:02d}"]["last_error"] for i in range(40, 50)} == {
+        "provider_error"
+    }
+
+    # Final recovery: the remaining 10 redelivery events plus the
+    # re-tried originals — every message ingested exactly once (the
+    # duplicate provider_message_ids dedup at the messages table).
+    provider3 = ReferencePlansProvider(_bulk_plans(events[40:]))
+    consumer3, _ = _build_stack(
+        session_factory, provider3, users=users, worker_id="stable-worker-3"
+    )
+    assert await consumer3.run_once() == 20
+    rows = await _messages_rows(session_factory)
+    assert len(rows) == 50
+    assert {row["provider_message_id"] for row in rows} == {
+        f"m{i:02d}" for i in range(50)
+    }
+    assert all(
+        row["status"] == "processed"
+        for row in (await _ledger_rows(session_factory)).values()
+    )
+
+
+async def test_stable_legacy_row_is_not_treated_as_committed(
+    session_factory, clean_db
+) -> None:
+    """A legacy-era row with the SAME (connection, provider_message_id)
+    under the RAW chat id is never mistaken for a stable-pseudonymized
+    row: the redelivered event runs the full pseudonymization path (the
+    model is called), and the legacy row is left untouched."""
+    _child_id, connector_id, users = await _setup_child(session_factory)
+
+    legacy_ingestion = ChatIngestionService(
+        PostgresIngestionRepository(session_factory), private_only=False
+    )
+    legacy_event = BaileysMessageEvent.from_payload(
+        _message_event(
+            event_id="legacy-e1",
+            message_id="lm1",
+            connection_id=connector_id,
+            chat_id=CHAT_GROUP,
+            is_group=True,
+            direction="inbound",
+            timestamp=DAY1 - timedelta(days=1),
+            text="הודעה ישנה של שלומי",
+            sender=_sender(S1_JID, S1_PUSH),
+        )
+    )
+    resolved = await BaileysEventRepository(session_factory).resolve_message_user(
+        legacy_event
+    )
+    assert resolved is not None
+    assert await legacy_ingestion.ingest_message(
+        legacy_event, user_id=resolved[0], connection_id=resolved[1]
+    )
+
+    # The same message id redelivered in stable mode: the legacy row's
+    # raw chat id never matches the pseudonymized id, so the fast path
+    # does NOT apply — the model runs.
+    await _insert_events(
+        session_factory,
+        [
+            _message_event(
+                event_id="e1",
+                message_id="lm1",
+                connection_id=connector_id,
+                chat_id=CHAT_GROUP,
+                is_group=True,
+                direction="inbound",
+                timestamp=DAY1 - timedelta(days=1),
+                text="הודעה ישנה של שלומי",
+                sender=_sender(S1_JID, S1_PUSH),
+            )
+        ],
+    )
+    provider = ReferencePlansProvider(
+        {
+            ("P1", "הודעה ישנה של שלומי"): [
+                _mention("שלומי", role="participant", entity="P1")
+            ]
+        }
+    )
+    consumer, _ = _build_stack(session_factory, provider, users=users)
+    assert await consumer.run_once() == 1
+    assert provider.calls == 1  # NOT fast-pathed: pseudonymization ran
+
+    rows = await _messages_rows(session_factory)
+    # The messages-table dedup keeps the legacy row (pre-existing
+    # semantics); it is untouched and no duplicate was created.
+    assert len(rows) == 1
+    assert rows[0]["chat_id"] == CHAT_GROUP
+    assert rows[0]["sender_name"] == S1_PUSH
+    assert rows[0]["text"] == "הודעה ישנה של שלומי"
+
+
+async def test_stable_same_batch_duplicate_events_share_outcome(
+    session_factory, clean_db
+) -> None:
+    """Two claimed events carrying the SAME durable message (a redelivery
+    racing its original inside one claim): the duplicate never enters
+    the pseudonymization request (duplicate message ids would be
+    refused as invalid input) — both claims complete with ONE model
+    call and ONE message row; on failure both carry the same code."""
+    _child_id, connector_id, users = await _setup_child(session_factory)
+    await _insert_events(
+        session_factory,
+        [
+            _message_event(
+                event_id="e1",
+                message_id="m1",
+                connection_id=connector_id,
+                chat_id=CHAT_GROUP,
+                is_group=True,
+                direction="inbound",
+                timestamp=DAY1,
+                text="שלום",
+                sender=_sender(S1_JID, S1_PUSH),
+            ),
+            _message_event(
+                event_id="e2",
+                message_id="m1",
+                connection_id=connector_id,
+                chat_id=CHAT_GROUP,
+                is_group=True,
+                direction="inbound",
+                timestamp=DAY1,
+                text="שלום",
+                sender=_sender(S1_JID, S1_PUSH),
+            ),
+        ],
+    )
+    provider = ReferencePlansProvider({("P1", "שלום"): []})
+    consumer, _ = _build_stack(session_factory, provider, users=users)
+    assert await consumer.run_once() == 2
+    assert provider.calls == 1
+    rows = await _messages_rows(session_factory)
+    assert len(rows) == 1
+    ledger = await _ledger_rows(session_factory)
+    assert {row["status"] for row in ledger.values()} == {"processed"}
+
+    # The failure variant: both duplicate claims carry the same code.
+    await _insert_events(
+        session_factory,
+        [
+            _message_event(
+                event_id="e3",
+                message_id="m2",
+                connection_id=connector_id,
+                chat_id=CHAT_GROUP,
+                is_group=True,
+                direction="inbound",
+                timestamp=DAY2,
+                text="קורה?",
+                sender=_sender(S1_JID, S1_PUSH),
+            ),
+            _message_event(
+                event_id="e4",
+                message_id="m2",
+                connection_id=connector_id,
+                chat_id=CHAT_GROUP,
+                is_group=True,
+                direction="inbound",
+                timestamp=DAY2,
+                text="קורה?",
+                sender=_sender(S1_JID, S1_PUSH),
+            ),
+        ],
+    )
+    failing = ReferencePlansProvider({}, fail_on={("P1", "קורה?")})
+    consumer2, _ = _build_stack(
+        session_factory, failing, users=users, worker_id="stable-worker-2"
+    )
+    assert await consumer2.run_once() == 0
+    ledger2 = await _ledger_rows(session_factory)
+    assert {ledger2["e3"]["last_error"], ledger2["e4"]["last_error"]} == {
+        "provider_error"
+    }

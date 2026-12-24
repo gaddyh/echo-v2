@@ -25,6 +25,17 @@ Provider map (three ingestion paths):
   same transaction as the ledger update and is idempotent
   (`processed_at IS NULL` guard). Failed events stay unprocessed so they
   remain retryable.
+- **Claim eligibility applies BEFORE the claim window's LIMIT**: the
+  inbox query excludes events that are terminally failed
+  (`attempt_count` exhausted), actively claimed by another worker
+  (unexpired lease) or already processed — so a backlog of dead or
+  in-flight events can never starve newer messages out of the batch
+  window. Ordering (`received_at, id`), `SKIP LOCKED` and the atomic
+  upsert claim (whose WHERE clause remains the race-safe gate) are
+  unchanged; expired claims stay eligible (the crash safety net), and
+  terminal failures remain visible through
+  `recent_processing_failures` with their attempt counters and last
+  errors.
 - In stable-pseudonymized mode (Phase 2E compatibility) the message
   consumer claims through the same contract but pseudonymizes BEFORE
   the first durable write (see "Baileys stable-pseudonymized
@@ -692,22 +703,40 @@ LID↔phone equivalences are invented.
   scheduling in one transaction, dedup
   `(connection_id, provider_message_id)`). The claim is marked
   processed only after both commits.
+- **Committed-message fast path**: before any identity allocation or
+  model call, messages already durably committed under the stable
+  contract (same connection + this scope's pseudonymized chat id —
+  `existing_stable_message_ids`) complete their claims with ZERO
+  model calls and no registry mutation. Duplicate deliveries under
+  new event ids, crash-after-commit redeliveries and partial-batch
+  redeliveries never re-pseudonymize; a legacy-era row (raw chat id)
+  never matches the pseudonymized id, so it is never mistaken for a
+  stable-pseudonymized row. Two claimed events carrying the SAME
+  durable message are deduplicated to one pseudonymization request
+  and share their primary's outcome.
 - **Recovery** — every crash point is idempotent: a crash between
   the name-key commit and the message insert, after the message
   insert but before the claim completion, or mid-batch, leaves the
   event unprocessed; the existing lease-based re-claim re-runs the
   same idempotent steps (registry mappings, append-only name keys,
-  message dedup) and completes. One chat's failure never blocks
-  unrelated chats (independent per-group commits, gathered
-  concurrently).
+  message dedup, the committed-message fast path) and completes. One
+  chat's failure never blocks unrelated chats (independent per-group
+  commits, gathered concurrently).
 - **Failure semantics** — the existing Baileys ledger (no
   `waha_ingestion_failures` records): a chat that cannot be
   pseudonymized fails its events with a SANITIZED code
   (`review_required`, `provider_error`, `sender_identity_invalid`,
   `child_name_missing`, `registry_conflict`, `identity_exhausted`,
   `identity_key_mismatch`, `error_<Type>`) through `mark_failed`;
-  the existing attempt-capped lease retry bounds the re-runs.
-  Nothing raw is ever persisted, and there is no legacy fallback.
+  the existing attempt-capped lease retry bounds the re-runs. Every
+  claimed event receives EXACTLY ONE outcome: when a ≤40-message
+  chunk holds, its events carry the model-stage failure code while
+  the never-attempted later chunks and pass-through events carry the
+  explicit `chunk_not_attempted` code (never a model failure they
+  never ran) — the ledger retries them immediately instead of them
+  silently waiting for the claim lease to expire. Already-committed
+  chunks stay completed. Nothing raw is ever persisted, and there is
+  no legacy fallback.
 - **Claim leases vs model latency** — pseudonymization can outlast
   the claim lease, so the stable consumer path runs a lease-renewal
   loop (`touch_claims`, cadence `lease_seconds/3`): a live worker's
@@ -759,14 +788,23 @@ children per batch, consecutive batches with stable labels and
 byte-identical context, fresh-service restart semantics, the
 monitored child's preserved identity, ambiguous names
 (distinct senders never merged; `P1/P2` alternative tokens),
-phone/JID redaction, duplicate delivery, concurrent workers and
-the allocation fence, worker restart after a partial commit,
-partial failure + ledger retry, media fields (file name dropped),
-newsletter bypass, the excluded service chat, the legacy→stable
-cutover (legacy rows never context, never valid stable-mode
-analysis input), lease renewal, unknown connections, and a
-privacy-sentinel sweep across every durable store. The final test
-proves cross-provider equivalence: the same logical conversation
+phone/JID redaction, duplicate delivery (zero redundant model
+calls), concurrent workers and the allocation fence, worker restart
+after a partial commit (zero redundant model calls), partial failure
++ ledger retry, the 50-message two-chunk batch (first-chunk failure
+→ `chunk_not_attempted` for the never-attempted events; full
+recovery without duplicates), partial-batch commit + redelivery with
+the model down (committed messages complete with zero model calls),
+same-batch duplicate events sharing one outcome, a legacy row never
+treated as committed, media fields (file name dropped), newsletter
+bypass, the excluded service chat, the legacy→stable cutover (legacy
+rows never context, never valid stable-mode analysis input), lease
+renewal, unknown connections, and a privacy-sentinel sweep across
+every durable store. `tests/persistence/test_postgres_baileys_events.py`
+pins the claim-eligibility-before-LIMIT contract (terminal failures
+and active claims never starve newer events; expired claims stay
+eligible; terminal failures stay operationally visible). The final
+test proves cross-provider equivalence: the same logical conversation
 through the WAHA stack and the Baileys stack persists the IDENTICAL
 analyzer-relevant shape (opaque chat id, P labels, texts,
 directions), differing only in genuinely provider-specific fields.

@@ -42,11 +42,15 @@ them) → newsletter (``@newsletter``) posts bypass pseudonymization
 entirely and route through the EXISTING ingestion verbatim (published
 channel content; zero model calls, zero registry allocations) →
 private/group messages split by (monitored child, canonical chat) →
-TX-A: allocate stable P identifiers (idempotent, BEFORE any model
-call; a crash afterwards leaves harmless labels a retry maps
-identically) → trusted roster from THIS batch's connector sender
-display names (transient; a plaintext name→P mapping is never
-persisted) → load previously pseudonymized context → Phase 2B
+messages already durably committed under the stable contract (same
+connection + this scope's pseudonymized chat id) complete immediately
+with no model call (duplicate deliveries and crash-after-commit
+redeliveries never re-pseudonymize; a legacy-era row never matches the
+pseudonymized chat id) → TX-A: allocate stable P identifiers
+(idempotent, BEFORE any model call; a crash afterwards leaves harmless
+labels a retry maps identically) → trusted roster from THIS batch's
+connector sender display names (transient; a plaintext name→P mapping
+is never persisted) → load previously pseudonymized context → Phase 2B
 pseudonymization with NO transaction open (≤40-message chunks; each
 chunk's context chains the previous chunk's transformed output) →
 commit the staged name keys (idempotent, append-only, in their own
@@ -54,7 +58,15 @@ transaction BEFORE the messages — a name→P association may never be
 lost while its message persists) → route the sanitized
 ``ProviderMessageEvent`` through the existing ``ChatIngestionService``
 into ``messages`` (dedup ``(connection_id, provider_message_id)``) →
-the consumer marks the claim processed ONLY after both commits.
+the consumer marks the claim processed ONLY after both commits. Every
+claimed event receives EXACTLY ONE outcome: completed, failed with a
+sanitized code, or failed with ``chunk_not_attempted`` when an earlier
+chunk of its chat held (never charged with a model failure it never
+ran — the ledger's retry re-claims it immediately instead of it
+silently waiting for the claim lease to expire). Two claimed events
+carrying the SAME durable message (a redelivery racing its original
+inside one claim) are deduplicated to one pseudonymization request —
+the duplicate shares its primary's outcome.
 
 Failure contract (the existing Baileys ledger semantics — no
 waha_ingestion_failures records): a chat group that cannot be
@@ -129,12 +141,19 @@ from echo_v2.services.waha_stable_ingestion import (
 )
 
 __all__ = [
+    "CHUNK_NOT_ATTEMPTED",
     "BaileysStableBatchResult",
     "BaileysStableIngestionService",
     "BaileysStableItem",
 ]
 
 _logger = logging.getLogger("echo_v2.services.baileys_stable_ingestion")
+
+#: The sanitized failure code for events that were never attempted
+#: because an earlier chunk of their chat group held: the ledger's
+#: retry re-claims them immediately (they carry no model-failure
+#: attribution — the model never ran for them).
+CHUNK_NOT_ATTEMPTED = "chunk_not_attempted"
 
 
 @dataclass(frozen=True)
@@ -433,22 +452,109 @@ class BaileysStableIngestionService:
         entries.sort(
             key=lambda p: (p.item.event.timestamp, p.item.event.provider_message_id)
         )
+
+        # -- already-durably-committed fast path (stable contract only),
+        # OUTSIDE the group error handling so its outcome is never
+        # lost: a redelivered event whose SANITIZED message already
+        # persists under the same connection and this scope's
+        # pseudonymized chat id is committed — its claim completes with
+        # no model call, no identity allocation and no registry
+        # mutation (duplicate deliveries and crash-after-commit
+        # redeliveries never re-pseudonymize). A legacy-era row (raw
+        # chat JID) never matches the opaque pseudonymized id, so it is
+        # never mistaken for a stable-pseudonymized row.
+        completed: list[BaileysStableItem] = []
+        committed_keys: set[tuple[str, str]] = set()
+        by_connection: dict[str, list[str]] = {}
+        for entry in entries:
+            by_connection.setdefault(entry.item.connection_id, []).append(
+                entry.item.event.provider_message_id
+            )
+        for connection_id, message_ids in by_connection.items():
+            for message_id in await self._messages.existing_stable_message_ids(
+                connection_id=connection_id,
+                chat_id=chat_id,
+                provider_message_ids=message_ids,
+            ):
+                committed_keys.add((connection_id, message_id))
+        if committed_keys:
+
+            def _is_committed(entry: _Prepared) -> bool:
+                return (
+                    entry.item.connection_id,
+                    entry.item.event.provider_message_id,
+                ) in committed_keys
+
+            completed.extend(p.item for p in entries if _is_committed(p))
+            entries = [p for p in entries if not _is_committed(p)]
+            if not entries:
+                return completed, []
+
+        # -- same-batch duplicates: two claimed events carrying the SAME
+        # durable message (a redelivery racing its original inside one
+        # claim). The messages-table dedup persists the message once, so
+        # a duplicate must never enter the pseudonymization request
+        # (duplicate request message ids are refused as invalid input);
+        # it shares its primary's outcome — completed when the message
+        # commits, the same failure code when it does not.
+        primaries: list[_Prepared] = []
+        duplicates: dict[tuple[str, str], list[_Prepared]] = {}
+        seen_keys: set[tuple[str, str]] = set()
+        for entry in entries:
+            key = (entry.item.connection_id, entry.item.event.provider_message_id)
+            if key in seen_keys:
+                duplicates.setdefault(key, []).append(entry)
+            else:
+                seen_keys.add(key)
+                primaries.append(entry)
+        entries = primaries
+
+        def _expand_outcomes(
+            run_completed: list[BaileysStableItem],
+            run_failed: list[tuple[BaileysStableItem, str]],
+        ) -> tuple[list[BaileysStableItem], list[tuple[BaileysStableItem, str]]]:
+            outcome_by_key: dict[tuple[str, str], str | None] = {}
+            for item in run_completed:
+                outcome_by_key[(item.connection_id, item.event.provider_message_id)] = (
+                    None
+                )
+            for item, code in run_failed:
+                outcome_by_key[(item.connection_id, item.event.provider_message_id)] = (
+                    code
+                )
+            for key, dups in duplicates.items():
+                duplicate_code: str | None = outcome_by_key.get(
+                    key, "error_outcome_missing"
+                )
+                if duplicate_code is None:
+                    run_completed.extend(dup.item for dup in dups)
+                else:
+                    run_failed.extend((dup.item, duplicate_code) for dup in dups)
+            return run_completed, run_failed
+
         try:
-            return await self._run_group(
+            run_completed, failed = await self._run_group(
                 child_id, canonical_chat, chat_id, entries, stats
             )
+            return _expand_outcomes(completed + run_completed, failed)
         except GuardIdentityExhaustionError:
-            return [], [(p.item, "identity_exhausted") for p in entries]
+            return _expand_outcomes(
+                completed, [(p.item, "identity_exhausted") for p in entries]
+            )
         except (
             GuardIdentitySecretMismatchError,
             GuardIdentityVerificationMissingError,
         ):
             # Operator action required (secret restore/rotation): the
             # ledger's retry re-checks cheaply — no model re-run.
-            return [], [(p.item, "identity_key_mismatch") for p in entries]
+            return _expand_outcomes(
+                completed, [(p.item, "identity_key_mismatch") for p in entries]
+            )
         except GuardIdentityResolutionError:
             stats.registry_conflicts += 1
-            return [], [(p.item, "registry_conflict") for p in entries]
+            return _expand_outcomes(
+                completed, [(p.item, "registry_conflict") for p in entries]
+            )
         except Exception as exc:  # noqa: BLE001 - one chat must not abort the batch
             # Sanitized: only the exception TYPE is logged — never the
             # message or traceback (SQLAlchemy and DB errors can embed
@@ -457,7 +563,9 @@ class BaileysStableIngestionService:
                 "baileys stable ingestion group failed error_type=%s",
                 type(exc).__name__,
             )
-            return [], [(p.item, f"error_{type(exc).__name__}") for p in entries]
+            return _expand_outcomes(
+                completed, [(p.item, f"error_{type(exc).__name__}") for p in entries]
+            )
 
     async def _run_group(
         self,
@@ -555,7 +663,7 @@ class BaileysStableIngestionService:
 
         chunk_context = list(context)
         uncommitted_passthrough = list(passthrough)
-        for chunk in chunks:
+        for index, chunk in enumerate(chunks):
             request_messages = tuple(
                 GuardPseudonymizationMessage(
                     message_id=p.item.event.provider_message_id,
@@ -578,13 +686,22 @@ class BaileysStableIngestionService:
                 stats=stats,
             )
             if isinstance(outcome, _ChunkHeld):
-                # The chunk's messages are content/model-stage failures;
-                # the not-yet-ingested pass-through events are collateral
-                # holds (they re-run with the next ledger retry).
+                # EVERY claimed event gets exactly one outcome. The
+                # held chunk's messages carry the content/model-stage
+                # failure code; the events that were NEVER attempted —
+                # the uncommitted pass-through events and every LATER
+                # chunk (already-committed chunks stay completed) —
+                # carry an explicit not-attempted code so the ledger's
+                # retry picks them up immediately instead of them
+                # silently waiting for the claim lease to expire. They
+                # are never charged with a model failure they never
+                # ran.
                 failed.extend((p.item, outcome.failure_code) for p in chunk)
-                failed.extend(
-                    (p.item, outcome.failure_code) for p in uncommitted_passthrough
+                not_attempted = list(uncommitted_passthrough)
+                not_attempted.extend(
+                    p for later_chunk in chunks[index + 1 :] for p in later_chunk
                 )
+                failed.extend((p.item, CHUNK_NOT_ATTEMPTED) for p in not_attempted)
                 return completed, failed
             texts, transformed = outcome
             for entry in chunk:
