@@ -2434,6 +2434,38 @@ class OpsCenterService:
               FROM newsletter_post_assessments
             """,
         )
+        semantic_outcomes = await self._rows(
+            session,
+            """
+            SELECT CASE
+                       WHEN post_state IN ('fully_assessed', 'partially_assessed')
+                            AND parent_should_know IS TRUE THEN 'alert'
+                       WHEN post_state IN ('fully_assessed', 'partially_assessed')
+                            AND parent_should_know IS FALSE THEN 'no_alert'
+                       ELSE 'unresolved'
+                   END AS decision, severity, evidence_status, count(*) AS count
+              FROM newsletter_post_assessments
+             WHERE updated_at >= :since AND updated_at <= :now
+             GROUP BY 1, severity, evidence_status
+             ORDER BY 1, severity, evidence_status
+            """,
+            {"since": since, "now": now},
+        )
+        semantic_harms = await self._rows(
+            session,
+            """
+            SELECT category.label, count(DISTINCT p.id) AS count
+              FROM newsletter_post_assessments p
+              CROSS JOIN LATERAL jsonb_array_elements_text(p.harm_categories)
+                  AS category(label)
+             WHERE p.updated_at >= :since AND p.updated_at <= :now
+               AND p.post_state IN ('fully_assessed', 'partially_assessed')
+               AND p.parent_should_know IS NOT NULL
+             GROUP BY category.label
+             ORDER BY count DESC, category.label
+            """,
+            {"since": since, "now": now},
+        )
         window_stats = await self._rows(
             session,
             """
@@ -2478,6 +2510,8 @@ class OpsCenterService:
             "post_states": post_states,
             "recovery": recovery,
             "window_stats": window_stats,
+            "semantic_outcomes": semantic_outcomes,
+            "semantic_harms": semantic_harms,
             "analyzer_usage": analyzer_usage,
             "notes": (
                 "Post states are cumulative (all time); link outcomes, "
