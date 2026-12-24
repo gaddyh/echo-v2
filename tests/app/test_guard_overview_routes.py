@@ -2290,8 +2290,8 @@ def test_guard_overview_cognitive_discovery_renders_taxonomy_visualizations() ->
       {status: 'committed', count: 8, positive_windows: 2},
       {status: 'deferred', count: 5, positive_windows: 3}
     ], semantic_outcomes: [
-      {decision: 'alert', severity: 'high', evidence_status: 'complete', count: 7},
-      {decision: 'no_alert', severity: null, evidence_status: 'complete', count: 11},
+      {decision: 'alert', severity: 'high', evidence_status: 'sufficient', count: 7},
+      {decision: 'no_alert', severity: 'none', evidence_status: 'unavailable', count: 11},
       {decision: 'unresolved', severity: null, evidence_status: null, count: 2}
     ], semantic_harms: [{label: 'violence', count: 7}]}, true);
     const newsletter = elements.get('category-table').innerHTML.slice(discovery.length);
@@ -2303,7 +2303,7 @@ def test_guard_overview_cognitive_discovery_renders_taxonomy_visualizations() ->
       'Newsletter semantic analysis', '<b>7</b><span>Parent should know',
       '<b>11</b><span>Parent need not know',
       '<b>2</b><span>Unresolved', 'Harm categories', 'violence', 'Post severity',
-      'high', 'Evidence status', 'complete', 'unknown',
+      'high', 'Evidence status', 'sufficient', 'unavailable', 'unknown',
       '<details class="metric-note" data-note-key="newsletter-summary">']) {
       if (!newsletter.includes(fragment)) throw new Error('newsletter summary missing: ' + fragment);
     }
