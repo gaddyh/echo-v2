@@ -54,10 +54,75 @@ __all__ = [
     "SUPPORTED_PERIODS",
     "OpsCenterService",
     "OpsCenterSettings",
+    "classify_agent_delivery",
     "period_since",
 ]
 
 _logger = logging.getLogger("echo_v2.services.ops_center_service")
+
+
+def classify_agent_delivery(record: dict[str, Any] | None) -> tuple[str, str]:
+    """Classify one agent-reported delivery record (per session or fleet).
+
+    Echo-side derivation over the agent 1.1 ``delivery`` snapshot. The
+    states deliberately separate **active problems** from history:
+
+    * ``terminal`` — parked messages exist on the worker: the agent
+      stopped retrying them (validation-rejected after bounded attempts,
+      or a single oversized message). Unresolved terminal failure —
+      requires intervention; the messages are retained on the worker.
+    * ``retrying`` — temporary retries in progress (consecutive failed
+      delivery cycles, or the agent's own degraded state: backlog older
+      than its stale threshold). May self-heal; watch, do not page.
+    * ``degraded`` — the session's local gows.db failed to open/read
+      (``scan_error``): a worker-side data problem for that session.
+    * ``recovered`` — currently healthy, but delivery retries happened
+      since the agent started (attempted > acked + pending + parked):
+      historical failures that got through — informational, NEVER an
+      active problem.
+    * ``healthy`` — no issues and no retry history in the current agent
+      run.
+    * ``unknown`` — no delivery telemetry (pre-1.1 agent, session not
+      discovered by any worker, or ambiguous attribution). Unknown is
+      never healthy and never zero.
+
+    Message inactivity is not a delivery state: an idle session (no
+    attempts, nothing pending) is ``healthy`` — a child not using
+    WhatsApp is not a monitoring failure.
+    """
+    if not record:
+        return "unknown", "no agent delivery telemetry"
+    parked = record.get("parked") or 0
+    pending = record.get("pending") or 0
+    consecutive = record.get("consecutive_failed_cycles") or 0
+    if parked > 0:
+        reason = (
+            f"{parked} message(s) parked on the worker — terminal delivery "
+            "failure (validation-rejected or oversized; the agent will not "
+            "retry them)"
+        )
+        return "terminal", reason
+    if record.get("scan_error"):
+        return "degraded", f"session storage scan error: {record['scan_error']}"
+    if consecutive > 0 or record.get("state") == "degraded":
+        if consecutive > 0:
+            reason = (
+                f"{consecutive} consecutive delivery cycle(s) without an ACK "
+                "— temporary retries in progress"
+            )
+            return "retrying", reason
+        return "retrying", "delivery degraded (stale pending backlog)"
+    recovered = max(
+        0,
+        (record.get("attempted") or 0) - (record.get("acked") or 0) - pending - parked,
+    )
+    if recovered > 0:
+        return (
+            "recovered",
+            f"{recovered} delivery retry/retries recovered since agent start",
+        )
+    return "healthy", "no active delivery issues"
+
 
 # The operational to-do per canonical WAHA failure category. Mirrors the
 # recovery policy: infrastructure upgrades and parental re-pairing are
@@ -417,6 +482,11 @@ class OpsCenterService:
                     self._waha_infrastructure,
                     {"worker_id": worker_id},
                 ),
+                (
+                    "waha_delivery",
+                    self._waha_delivery,
+                    {"worker_id": worker_id},
+                ),
                 ("users", self._users_section, {"user_id": user_id}),
                 ("ingestion", self._ingestion, {}),
                 ("media", self._media, {}),
@@ -492,7 +562,7 @@ class OpsCenterService:
             "stale_status_users": connection_summary.get("stale"),
             "healthy_workers": worker_summary.get("healthy"),
             "unavailable_workers": (
-                (worker_summary.get("stale") or 0)
+                (worker_summary.get("offline") or 0)
                 + (worker_summary.get("degraded") or 0)
                 if waha.get("available")
                 else None
@@ -731,6 +801,7 @@ class OpsCenterService:
                    w.agent_version, w.health, w.last_seen_at,
                    w.first_registered_at, w.pending, w.management_protocol,
                    w.resources, w.resources_observed_at,
+                   w.delivery, w.delivery_observed_at,
                    EXTRACT(EPOCH FROM (now() - w.last_seen_at))
                        AS heartbeat_age_seconds
               FROM waha_workers w
@@ -778,15 +849,25 @@ class OpsCenterService:
                 heartbeat_age is not None
                 and heartbeat_age <= self._settings.waha_heartbeat_timeout_seconds
             )
+            # Worker health states: offline = stale Echo-side heartbeat
+            # (availability is heartbeat freshness only — an agent whose
+            # batch POSTs Echo rejects keeps heartbeating and is never
+            # offline); healthy/degraded/starting come from the agent's
+            # worker dimension (agent 1.1: process + local WAHA API +
+            # session storage, never Echo POST outcomes). "unknown" is the
+            # assignment view (a session's worker missing from the
+            # registry) — see the users section.
             derived = (
                 "healthy"
                 if available and row["health"] == "ok"
-                else "stale"
+                else "offline"
                 if not available
                 else "degraded"
                 if row["health"] == "degraded"
                 else "starting"
             )
+            delivery = row["delivery"] or None
+            delivery_state, delivery_reason = classify_agent_delivery(delivery)
             workers.append(
                 {
                     "worker_id": wid,
@@ -824,6 +905,24 @@ class OpsCenterService:
                     "resources": row["resources"],
                     "resources_observed_at": row["resources_observed_at"],
                     "resources_available": row["resources"] is not None,
+                    # Agent 1.1 delivery dimension — independent of worker
+                    # health; NULL (no telemetry) stays unknown, never
+                    # healthy and never zero.
+                    "delivery_available": delivery is not None,
+                    "delivery_state": delivery_state,
+                    "delivery_reason": delivery_reason,
+                    "delivery_pending": (delivery or {}).get("pending"),
+                    "delivery_parked": (delivery or {}).get("parked"),
+                    "delivery_oldest_pending_age_s": (delivery or {}).get(
+                        "oldest_pending_age_s"
+                    ),
+                    "delivery_last_delivered_at": (delivery or {}).get(
+                        "last_delivered_at"
+                    ),
+                    "delivery_consecutive_failed_cycles": (delivery or {}).get(
+                        "consecutive_failed_cycles"
+                    ),
+                    "delivery_observed_at": row["delivery_observed_at"],
                 }
             )
 
@@ -843,7 +942,9 @@ class OpsCenterService:
             "degraded": sum(
                 1 for w in workers if w["derived_availability"] == "degraded"
             ),
-            "stale": sum(1 for w in workers if w["derived_availability"] == "stale"),
+            "offline": sum(
+                1 for w in workers if w["derived_availability"] == "offline"
+            ),
             "management_capable": sum(1 for w in workers if w["management_capable"]),
             "eligible_capacity": sum(w["max_sessions"] for w in eligible),
             "assigned_sessions": sum(w["assigned_sessions"] for w in eligible),
@@ -892,7 +993,193 @@ class OpsCenterService:
                     "downtime). Stale = connecting longer than "
                     "WAHA_CONNECTING_STALE_SECONDS."
                 ),
+                "worker_health": (
+                    "Worker health: offline = stale heartbeat (availability "
+                    "is heartbeat freshness only — an agent whose batches "
+                    "Echo rejects keeps heartbeating and is never offline); "
+                    "healthy/degraded/starting = the agent's worker "
+                    "dimension (process + local WAHA API + storage, agent "
+                    "1.1: never derived from Echo batch POST outcomes); "
+                    "unknown = a session's worker missing from the "
+                    "registry (shown per user)."
+                ),
+                "delivery": (
+                    "Delivery health is an independent dimension (agent "
+                    "1.1 heartbeat); workers without the telemetry show "
+                    "unknown, never healthy. See the WAHA delivery panel."
+                ),
             },
+        }
+
+    async def _waha_delivery(
+        self,
+        session: AsyncSession,
+        since: datetime,
+        now: datetime,
+        *,
+        worker_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Agent-reported delivery health (worker → Echo message delivery).
+
+        The agent 1.1 heartbeat carries fleet + per-session delivery
+        metrics independently of worker health and of Echo-side inbox
+        processing. This section lists every session the workers know
+        about (assigned Echo sessions AND unassigned sessions living on
+        a worker — e.g. a manually linked session before its assignment
+        row exists) plus every Echo assignment whose delivery telemetry
+        is missing (explicitly unknown). Recovered historical retries are
+        reported but never as active problems; idle sessions (no
+        attempts, nothing pending) are healthy — message inactivity is
+        not a delivery failure.
+        """
+        worker_rows = await self._rows(
+            session,
+            """
+            SELECT worker_id, agent_version, delivery, delivery_observed_at
+              FROM waha_workers
+             WHERE (CAST(:worker_id AS text) IS NULL OR worker_id = :worker_id)
+             ORDER BY worker_id
+            """,
+            {"worker_id": worker_id},
+        )
+        assignment_rows = await self._rows(
+            session,
+            """
+            SELECT s.session_name, s.worker_id, s.user_id::text AS user_id,
+                   u.first_name, u.phone_number
+              FROM waha_sessions s
+              JOIN users u ON u.id = s.user_id
+             WHERE (CAST(:worker_id AS text) IS NULL OR s.worker_id = :worker_id)
+            """,
+            {"worker_id": worker_id},
+        )
+        assignments = {row["session_name"]: row for row in assignment_rows}
+
+        sessions: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for worker in worker_rows:
+            delivery = worker["delivery"] or None
+            if delivery is None:
+                continue
+            for name, record in (delivery.get("sessions") or {}).items():
+                key = (worker["worker_id"], name)
+                seen.add(key)
+                assignment = assignments.get(name)
+                state, reason = classify_agent_delivery(record)
+                sessions.append(
+                    {
+                        "session": name,
+                        "worker_id": worker["worker_id"],
+                        "user_id": assignment["user_id"] if assignment else None,
+                        "display_name": (
+                            assignment["first_name"]
+                            or _mask_phone(assignment["phone_number"])
+                            if assignment
+                            else None
+                        ),
+                        "assigned": assignment is not None,
+                        "state": state,
+                        "reason": reason,
+                        **{
+                            field: record.get(field)
+                            for field in (
+                                "pending",
+                                "parked",
+                                "oldest_pending_age_s",
+                                "last_delivered_at",
+                                "consecutive_failed_cycles",
+                                "attempted",
+                                "acked",
+                                "scan_error",
+                            )
+                        },
+                    }
+                )
+        # Echo assignments with no worker-reported record: explicitly
+        # unknown (never healthy, never zero) — covers agents that do
+        # not report delivery and sessions whose worker lost the local
+        # session DB.
+        for name, assignment in assignments.items():
+            key = (assignment["worker_id"], name)
+            if key in seen:
+                continue
+            sessions.append(
+                {
+                    "session": name,
+                    "worker_id": assignment["worker_id"],
+                    "user_id": assignment["user_id"],
+                    "display_name": (
+                        assignment["first_name"]
+                        or _mask_phone(assignment["phone_number"])
+                    ),
+                    "assigned": True,
+                    "state": "unknown",
+                    "reason": "no delivery record from the assigned worker",
+                    "pending": None,
+                    "parked": None,
+                    "oldest_pending_age_s": None,
+                    "last_delivered_at": None,
+                    "consecutive_failed_cycles": None,
+                    "attempted": None,
+                    "acked": None,
+                    "scan_error": None,
+                }
+            )
+        sessions.sort(key=lambda item: (item["state"] != "terminal", item["session"]))
+
+        fleet = [
+            {
+                "worker_id": worker["worker_id"],
+                "agent_version": worker["agent_version"],
+                "state": classify_agent_delivery(worker["delivery"] or None)[0],
+                **{
+                    field: (worker["delivery"] or {}).get(field)
+                    for field in (
+                        "pending",
+                        "parked",
+                        "oldest_pending_age_s",
+                        "last_delivered_at",
+                        "consecutive_failed_cycles",
+                        "attempted",
+                        "acked",
+                        "failures",
+                    )
+                },
+                "delivery_observed_at": worker["delivery_observed_at"],
+            }
+            for worker in worker_rows
+        ]
+        by_state: dict[str, int] = {}
+        for item in sessions:
+            by_state[item["state"]] = by_state.get(item["state"], 0) + 1
+        return {
+            "available": True,
+            "fleet": fleet,
+            "sessions": sessions,
+            "summary": {
+                "workers_reporting_delivery": sum(
+                    1 for worker in worker_rows if worker["delivery"] is not None
+                ),
+                "workers_registered": len(worker_rows),
+                "sessions_total": len(sessions),
+                "sessions_by_state": by_state,
+                "unassigned_sessions": sum(
+                    1 for item in sessions if not item["assigned"]
+                ),
+            },
+            "notes": (
+                "Agent 1.1 delivery telemetry: an independent dimension "
+                "from worker health and from Echo-side inbox processing. "
+                "terminal = parked messages the agent will not retry "
+                "(operator intervention); retrying = temporary retries in "
+                "progress; recovered = historical retries that got through "
+                "(informational, never an active problem); unknown = no "
+                "telemetry (pre-1.1 agents or a session its worker does "
+                "not report) — never assumed healthy or zero. Idle "
+                "sessions are healthy: message inactivity is not a "
+                "delivery failure. No message content, identifiers or "
+                "credentials are included."
+            ),
         }
 
     async def _waha_session_failures(
@@ -1118,8 +1405,8 @@ class OpsCenterService:
         session_rows = await self._rows(
             session,
             """
-            SELECT s.user_id::text AS user_id, s.worker_id, s.status
-                   AS session_status, s.raw_status, s.last_status_at,
+            SELECT s.session_name, s.user_id::text AS user_id, s.worker_id,
+                   s.status AS session_status, s.raw_status, s.last_status_at,
                    s.account_phone, s.account_identity_at,
                    s.created_at AS allocated_at
               FROM waha_sessions s
@@ -1129,12 +1416,23 @@ class OpsCenterService:
         worker_rows = await self._rows(
             session,
             """
-            SELECT worker_id, health, EXTRACT(EPOCH FROM (now() - last_seen_at))
+            SELECT worker_id, health, delivery,
+                   EXTRACT(EPOCH FROM (now() - last_seen_at))
                        AS heartbeat_age
               FROM waha_workers
             """,
         )
         workers = {row["worker_id"]: row for row in worker_rows}
+        # Delivery records by session name across all workers — used for
+        # manually linked sessions (no waha_sessions assignment row, so
+        # the owning worker is not known from the assignment) and for
+        # attribution ambiguity detection.
+        delivery_by_session: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for row in worker_rows:
+            for name, record in ((row["delivery"] or {}).get("sessions") or {}).items():
+                delivery_by_session.setdefault(name, []).append(
+                    (row["worker_id"], record)
+                )
         verified_links = await self._rows(
             session,
             """
@@ -1263,6 +1561,39 @@ class OpsCenterService:
                     "starting": "starting",
                 }.get(worker["health"], "degraded")
             worker_available = worker_state == "healthy"
+            # Delivery health: an independent dimension from worker and
+            # connection health. Assigned sessions read their assigned
+            # worker's record; manually linked sessions (no assignment
+            # row) are located across workers by session name — exactly
+            # one owner is required, otherwise the metric is unknown.
+            if conn["provider"] != "waha":
+                delivery_record: dict[str, Any] | None = None
+                delivery_worker_id = None
+            elif session_row is not None:
+                worker_delivery = (worker or {}).get("delivery") or {}
+                delivery_record = (worker_delivery.get("sessions") or {}).get(
+                    session_row["session_name"]
+                )
+                delivery_worker_id = session_row["worker_id"]
+            else:
+                matches = delivery_by_session.get(conn["provider_connection_id"], [])
+                if len(matches) == 1:
+                    delivery_worker_id, delivery_record = matches[0]
+                else:
+                    delivery_worker_id = None
+                    delivery_record = None
+            delivery_state, delivery_reason = classify_agent_delivery(delivery_record)
+            delivery_recovered = (
+                max(
+                    0,
+                    (delivery_record.get("attempted") or 0)
+                    - (delivery_record.get("acked") or 0)
+                    - (delivery_record.get("pending") or 0)
+                    - (delivery_record.get("parked") or 0),
+                )
+                if delivery_record
+                else None
+            )
             pending = (inbox.get("pending") or 0) + (inbox.get("failed_retryable") or 0)
             exhausted = inbox.get("failed_exhausted") or 0
             expired = inbox.get("expired_leases") or 0
@@ -1298,6 +1629,45 @@ class OpsCenterService:
                     "worker_available": (
                         worker_available if conn["provider"] == "waha" else None
                     ),
+                    # Delivery health (agent 1.1): independent of worker
+                    # and connection health; unknown when the worker
+                    # reports no telemetry — never healthy, never zero.
+                    "delivery_state": (
+                        delivery_state if conn["provider"] == "waha" else None
+                    ),
+                    "delivery_reason": (
+                        delivery_reason if conn["provider"] == "waha" else None
+                    ),
+                    "delivery_worker_id": (
+                        delivery_worker_id if conn["provider"] == "waha" else None
+                    ),
+                    "delivery_available": (
+                        delivery_record is not None
+                        if conn["provider"] == "waha"
+                        else None
+                    ),
+                    "delivery_pending": (
+                        delivery_record.get("pending") if delivery_record else None
+                    ),
+                    "delivery_parked": (
+                        delivery_record.get("parked") if delivery_record else None
+                    ),
+                    "delivery_oldest_pending_age_s": (
+                        delivery_record.get("oldest_pending_age_s")
+                        if delivery_record
+                        else None
+                    ),
+                    "delivery_last_delivered_at": (
+                        delivery_record.get("last_delivered_at")
+                        if delivery_record
+                        else None
+                    ),
+                    "delivery_consecutive_failed_cycles": (
+                        delivery_record.get("consecutive_failed_cycles")
+                        if delivery_record
+                        else None
+                    ),
+                    "delivery_recovered_retries": delivery_recovered,
                     "persisted_status": conn["connection_status"],
                     "provider_raw_status": conn["provider_raw_status"],
                     "status_age_seconds": status_age,

@@ -128,7 +128,20 @@ Migrations: `src/echo_v2/persistence/alembic/versions/` (head
   notification aggregation through the existing Incident Tracker —
   see `docs/architecture/guard.md` → Newsletter Guard V2) is
   implemented and NOT activated in production pending integration
-  testing and explicit owner approval.
+  testing and explicit owner approval. Independent worker/session/
+  delivery health monitoring (the agent 1.1 heartbeat contract — the
+  worker `health` field is the worker dimension only, never derived
+  from Echo batch POST outcomes; the `delivery` object persisted as
+  `waha_workers.delivery` JSONB with migration `0097`, consumed by the
+  Ops Center `waha_delivery` section and per-user delivery fields with
+  terminal/retrying/degraded/recovered/unknown classification; manual
+  linking via `scripts/link_waha_session.py` records the
+  `waha_sessions` assignment with normal-provisioning invariants —
+  see `docs/architecture/whatsapp-ingestion.md` and
+  `docs/operations/ops-center.md`; contract in the upcloud-waha-lab
+  repository, `exp/ECHO_API.md`) is implemented and backward
+  compatible with pre-1.1 agents (missing telemetry renders as
+  explicitly unknown, never healthy or zero).
 - Full procedures: `docs/engineering-procedures.md`
   (investigation, planning, implementation, evaluation, datasets,
   production investigation, database safety, documentation

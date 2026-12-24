@@ -93,8 +93,50 @@ async def seed(session_factory) -> None:
     await connection(ids["bailey_kid"], "baileys", "connected", "b-conn-1")
     await connection(ids["bailey_pairing"], "baileys", "pairing_required", "b-conn-2")
 
-    # Workers: one healthy with resources, one stale, one degraded.
-    for wid, health, seen_minutes_ago, resources in (
+    # Workers: one healthy with resources + agent 1.1 delivery telemetry,
+    # one degraded (old agent — no delivery), one offline (stale heartbeat).
+    healthy_delivery = {
+        "state": "degraded",
+        "pending": 4,
+        "parked": 2,
+        "oldest_pending_age_s": 412.5,
+        "last_delivered_at": (NOW - timedelta(seconds=30)).timestamp(),
+        "consecutive_failed_cycles": 1,
+        "attempted": 250,
+        "acked": 244,
+        "failures": {
+            "transient": 3,
+            "auth": 0,
+            "validation": 2,
+            "oversized": 0,
+            "unacked_200": 1,
+        },
+        "sessions": {
+            "echo-waha-1": {
+                "state": "ok",
+                "pending": 0,
+                "parked": 0,
+                "oldest_pending_age_s": None,
+                "last_delivered_at": (NOW - timedelta(seconds=30)).timestamp(),
+                "consecutive_failed_cycles": 0,
+                "attempted": 120,
+                "acked": 116,
+                "scan_error": None,
+            },
+            "echo-waha-2": {
+                "state": "degraded",
+                "pending": 4,
+                "parked": 2,
+                "oldest_pending_age_s": 412.5,
+                "last_delivered_at": (NOW - timedelta(minutes=12)).timestamp(),
+                "consecutive_failed_cycles": 1,
+                "attempted": 130,
+                "acked": 128,
+                "scan_error": None,
+            },
+        },
+    }
+    for wid, health, seen_minutes_ago, resources, delivery in (
         (
             "upcloud-vm-01",
             "ok",
@@ -116,19 +158,21 @@ async def seed(session_factory) -> None:
                 "waha_version": "WWE-4.6",
                 "last_batch_delivery_at": (NOW - timedelta(seconds=30)).timestamp(),
             },
+            healthy_delivery,
         ),
-        ("upcloud-vm-02", "degraded", 1, None),
-        ("upcloud-vm-03", "ok", 240, None),
+        ("upcloud-vm-02", "degraded", 1, None, None),
+        ("upcloud-vm-03", "ok", 240, None, None),
     ):
         await exec(
             """
             INSERT INTO waha_workers (worker_id, region, endpoint, max_sessions,
                 active_sessions, agent_version, health, reported_heartbeat,
                 last_seen_at, first_registered_at, pending, management_protocol,
-                resources, resources_observed_at)
+                resources, resources_observed_at, delivery, delivery_observed_at)
             VALUES (:wid, 'il-1', 'https://w.example', 10, :active, '1.4.0',
                     :health, now() - :seen, now() - :seen, now() - interval '10 days',
-                    :pending, 1, CAST(:resources AS jsonb), :observed)
+                    :pending, 1, CAST(:resources AS jsonb), :observed,
+                    CAST(:delivery AS jsonb), :delivery_observed)
             """,
             {
                 "wid": wid,
@@ -138,6 +182,8 @@ async def seed(session_factory) -> None:
                 "pending": 3 if wid == "upcloud-vm-01" else 0,
                 "resources": json.dumps(resources) if resources else None,
                 "observed": NOW if resources else None,
+                "delivery": json.dumps(delivery) if delivery else None,
+                "delivery_observed": NOW if delivery else None,
             },
         )
 

@@ -84,6 +84,37 @@ _RESOURCE_NUMBER_FIELDS = (
 )
 _RESOURCE_STRING_FIELDS = ("waha_version",)
 
+# Optional agent 1.1 delivery-health telemetry (Operations Center contract,
+# migration 0097). Whitelisted and type-checked exactly like ``resources``
+# so a buggy agent cannot stuff arbitrary JSON into the registry; delivery is
+# an INDEPENDENT dimension from the worker ``health`` field (never derived
+# from Echo batch POST outcomes on agents >= 1.1).
+_DELIVERY_STATE_VALUES = ("ok", "degraded")
+_DELIVERY_INT_FIELDS = (
+    "pending",
+    "parked",
+    "consecutive_failed_cycles",
+    "attempted",
+    "acked",
+)
+_DELIVERY_FAILURE_CLASSES = (
+    "transient",
+    "auth",
+    "validation",
+    "oversized",
+    "unacked_200",
+)
+_DELIVERY_SESSION_INT_FIELDS = (
+    "pending",
+    "parked",
+    "consecutive_failed_cycles",
+    "attempted",
+    "acked",
+)
+_MAX_DELIVERY_SESSIONS = 256
+_MAX_DELIVERY_SESSION_NAME = 128
+_MAX_DELIVERY_SCAN_ERROR = 200
+
 
 def _headers() -> dict[str, str]:
     return {
@@ -283,6 +314,126 @@ def _parse_resources(payload: dict[str, Any]) -> tuple[dict[str, Any], datetime 
     return resources, _parse_epoch(observed, "resources.observed_at")
 
 
+def _parse_delivery(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Parse the optional agent 1.1 ``delivery`` health object.
+
+    Backward compatible: absence returns ``None`` so pre-1.1 agents
+    continue to register unchanged (the registry stores NULL and every
+    delivery metric renders as explicitly unknown). Present but malformed
+    values are rejected (400) — the agent should send valid metrics or
+    none at all. Unknown fields are ignored (forward compatible); the
+    parsed snapshot is the normalized Echo-side shape.
+    """
+    raw = payload.get("delivery")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400, detail="invalid delivery")
+
+    def _int(source: dict[str, Any], field: str, *, scope: str = "delivery") -> int:
+        value = source.get(field)
+        if value is None:
+            return 0
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise HTTPException(status_code=400, detail=f"invalid {scope}.{field}")
+        return value
+
+    def _age(source: dict[str, Any], *, scope: str = "delivery") -> float | None:
+        value = source.get("oldest_pending_age_s")
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            raise HTTPException(
+                status_code=400, detail=f"invalid {scope}.oldest_pending_age_s"
+            )
+        return float(value)
+
+    state = raw.get("state")
+    if state is None or state not in _DELIVERY_STATE_VALUES:
+        raise HTTPException(status_code=400, detail="invalid delivery.state")
+
+    last_delivered = raw.get("last_delivered_at")
+    if last_delivered is not None and (
+        isinstance(last_delivered, bool) or not isinstance(last_delivered, (int, float))
+    ):
+        raise HTTPException(
+            status_code=400, detail="invalid delivery.last_delivered_at"
+        )
+
+    raw_failures = raw.get("failures")
+    if raw_failures is None:
+        raw_failures = {}
+    if not isinstance(raw_failures, dict):
+        raise HTTPException(status_code=400, detail="invalid delivery.failures")
+    failures = {cls: _int(raw_failures, cls) for cls in _DELIVERY_FAILURE_CLASSES}
+
+    raw_sessions = raw.get("sessions")
+    if raw_sessions is None:
+        raw_sessions = {}
+    if not isinstance(raw_sessions, dict):
+        raise HTTPException(status_code=400, detail="invalid delivery.sessions")
+    if len(raw_sessions) > _MAX_DELIVERY_SESSIONS:
+        raise HTTPException(status_code=400, detail="invalid delivery.sessions")
+    sessions: dict[str, dict[str, Any]] = {}
+    for name, record in raw_sessions.items():
+        if (
+            not isinstance(name, str)
+            or not name
+            or len(name) > _MAX_DELIVERY_SESSION_NAME
+        ):
+            raise HTTPException(status_code=400, detail="invalid delivery.sessions")
+        if not isinstance(record, dict):
+            raise HTTPException(status_code=400, detail="invalid delivery.sessions")
+        session_scope = f"delivery.sessions.{name}"
+        session_state = record.get("state")
+        if session_state is None or session_state not in _DELIVERY_STATE_VALUES:
+            raise HTTPException(
+                status_code=400, detail="invalid delivery.sessions.state"
+            )
+        scan_error = record.get("scan_error")
+        if scan_error is not None and (
+            not isinstance(scan_error, str)
+            or len(scan_error) > _MAX_DELIVERY_SCAN_ERROR
+        ):
+            raise HTTPException(
+                status_code=400, detail="invalid delivery.sessions.scan_error"
+            )
+        session_last_delivered = record.get("last_delivered_at")
+        if session_last_delivered is not None and (
+            isinstance(session_last_delivered, bool)
+            or not isinstance(session_last_delivered, (int, float))
+        ):
+            raise HTTPException(
+                status_code=400, detail="invalid delivery.sessions.last_delivered_at"
+            )
+        sessions[name] = {
+            "state": session_state,
+            **{
+                field: _int(record, field, scope=session_scope)
+                for field in _DELIVERY_SESSION_INT_FIELDS
+            },
+            "oldest_pending_age_s": _age(record, scope=session_scope),
+            "last_delivered_at": (
+                float(session_last_delivered)
+                if session_last_delivered is not None
+                else None
+            ),
+            "scan_error": scan_error,
+        }
+
+    delivery: dict[str, Any] = {
+        "state": state,
+        **{field: _int(raw, field) for field in _DELIVERY_INT_FIELDS},
+        "oldest_pending_age_s": _age(raw),
+        "last_delivered_at": (
+            float(last_delivered) if last_delivered is not None else None
+        ),
+        "failures": failures,
+        "sessions": sessions,
+    }
+    return delivery
+
+
 def _parse_registration(payload: Any) -> WahaWorkerRegistration:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
@@ -297,6 +448,7 @@ def _parse_registration(payload: Any) -> WahaWorkerRegistration:
     ):
         raise HTTPException(status_code=400, detail="invalid management_protocol")
     resources, resources_observed_at = _parse_resources(payload)
+    delivery = _parse_delivery(payload)
     return WahaWorkerRegistration(
         worker_id=_require_str(payload, "worker_id"),
         region=_require_str(payload, "region"),
@@ -312,6 +464,8 @@ def _parse_registration(payload: Any) -> WahaWorkerRegistration:
         management_protocol=management_protocol,
         resources=resources or None,
         resources_observed_at=resources_observed_at if resources else None,
+        delivery=delivery,
+        delivery_observed_at=(datetime.now(timezone.utc) if delivery else None),
     )
 
 

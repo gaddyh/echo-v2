@@ -176,6 +176,14 @@ class WahaWorkerRegistration:
     ``resources`` is the optional agent-reported VM/container/disk telemetry
     object (Operations Center contract, migration 0067). Backward
     compatible: old agents never send it and the registry stores NULL.
+
+    ``delivery`` is the optional agent 1.1 delivery-health object (fleet +
+    per-session message-delivery metrics, migration 0097) — an INDEPENDENT
+    dimension from the worker ``health`` field, which agent 1.1 derives only
+    from local infrastructure (process + WAHA API + session storage), never
+    from Echo batch POST outcomes. Old agents never send it and the
+    registry stores NULL; Echo renders missing delivery telemetry as
+    explicitly unknown, never healthy and never zero.
     """
 
     worker_id: str
@@ -190,6 +198,8 @@ class WahaWorkerRegistration:
     management_protocol: int = 0
     resources: dict[str, Any] | None = None
     resources_observed_at: datetime | None = None
+    delivery: dict[str, Any] | None = None
+    delivery_observed_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -199,6 +209,8 @@ class WahaWorkerStatus:
     ``available`` combines a fresh Echo-side heartbeat with
     ``health == "ok"``. ``has_capacity`` is deliberately separate: capacity
     eligibility is a placement decision, not part of availability.
+    ``delivery`` is the agent 1.1 delivery-health snapshot (NULL for agents
+    that do not report it — unknown, not healthy).
     """
 
     worker_id: str
@@ -217,6 +229,8 @@ class WahaWorkerStatus:
     management_protocol: int = 0
     resources: dict[str, Any] | None = None
     resources_observed_at: datetime | None = None
+    delivery: dict[str, Any] | None = None
+    delivery_observed_at: datetime | None = None
 
 
 # --- Phase 3: session management --------------------------------------------

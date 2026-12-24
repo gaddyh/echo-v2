@@ -99,8 +99,8 @@ th.s-asc::after{content:" ↑";font-size:.8em}th.s-desc::after{content:" ↓";fo
 td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .warn-text{color:#b45b00;font-weight:600}.bad-text{color:#c23b3b;font-weight:600}
 .pill{display:inline-block;padding:2px 9px;border-radius:999px;font-size:.72rem;font-weight:600}
-.pill.healthy,.pill.connected_processing,.pill.connected,.pill.ok,.pill.completed,.pill.success,.pill.processed,.pill.sent,.pill.good{background:#e4f6ec;color:#176b43}
-.pill.warning,.pill.degraded,.pill.pairing_required,.pill.retryable,.pill.pending,.pill.scheduled,.pill.claimed,.pill.processing,.pill.starting,.pill.provisioning,.pill.inactive,.pill.awaiting_pairing,.pill.ingestion_backlog,.pill.status_stale,.pill.recovered,.pill.worker_degraded,.pill.worker_unassigned,.pill.worker_starting{background:#fdf3e0;color:#9a6300}
+.pill.healthy,.pill.connected_processing,.pill.connected,.pill.ok,.pill.completed,.pill.success,.pill.processed,.pill.sent,.pill.good,.pill.recovered{background:#e4f6ec;color:#176b43}
+.pill.warning,.pill.degraded,.pill.pairing_required,.pill.retryable,.pill.pending,.pill.scheduled,.pill.claimed,.pill.processing,.pill.starting,.pill.provisioning,.pill.inactive,.pill.awaiting_pairing,.pill.ingestion_backlog,.pill.status_stale,.pill.retrying,.pill.worker_degraded,.pill.worker_unassigned,.pill.worker_starting{background:#fdf3e0;color:#9a6300}
 .pill.critical,.pill.failed,.pill.terminal,.pill.exhausted,.pill.disconnected,.pill.blocked,.pill.suspended,.pill.stale,.pill.error,.pill.worker_offline,.pill.processing_failures,.pill.bad{background:#fdeaea;color:#a32020}
 .pill.unknown,.pill.unavailable,.pill.na{background:#eef1f3;color:#7c8a94}
 .mono{font-family:ui-monospace,monospace;font-size:.74rem;word-break:break-all}
@@ -206,12 +206,15 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 
 <section class="panel cognitive-perf" id="cognitive-performance"><h2>Cognitive Analyzer — Performance</h2><p class="muted">The active analyzer for private and group conversations. Batch latency is the marker row's end-to-end duration — stages run in parallel and are never summed. Requires review is semantic uncertainty, never a failure; technical failures are reported separately.</p><div id="cognitive-performance-body"></div></section>
 
-<section class="panel"><h2>WAHA infrastructure</h2><p class="muted">Echo-assigned session counts are authoritative; agent-reported counts are observational. CPU / RAM come from optional agent resource telemetry; missing telemetry shows N/A. Click a worker for secondary detail.</p>
+<section class="panel"><h2>WAHA infrastructure</h2><p class="muted">Echo-assigned session counts are authoritative; agent-reported counts are observational. Worker health: offline = stale heartbeat; healthy/degraded/starting = the agent's worker dimension (never Echo batch POST outcomes on agents 1.1+). CPU / RAM come from optional agent resource telemetry; missing telemetry shows N/A. Click a worker for secondary detail.</p>
 <div id="waha-summary" class="grid"></div><div id="workers"></div>
 <h3>Session failures</h3><p class="muted">Classified WhatsApp session failures with the original whatsmeow error preserved (agent 0.7+, WAHA_FAILURE_CLASSIFICATION_ENABLED). Active = no WORKING observed since the failure. SELF_RECOVERABLE interruptions never appear here — they show as connecting-state downtime below.</p>
 <div id="waha-failures-summary" class="grid"></div><div id="waha-failures"></div>
 <h3>Connecting sessions (self-recovery in progress)</h3><p class="muted">Sessions in connecting state — whatsmeow auto-reconnect handling EOF / resets / stream 503. Stale = connecting longer than the escalation threshold.</p>
 <div id="waha-connecting"></div></section>
+
+<section class="panel"><h2>WAHA delivery health</h2><p class="muted">Agent-reported message delivery (worker → Echo), an independent dimension from worker health and from Echo-side inbox processing. terminal = parked messages the agent will not retry (operator intervention); retrying = temporary retries in progress; recovered = historical retries that got through — informational, never an active problem; unknown = no telemetry (pre-1.1 agents) — never assumed healthy or zero. Idle sessions are healthy: message inactivity is not a delivery failure.</p>
+<div id="waha-delivery-summary" class="grid"></div><div id="waha-delivery-sessions"></div></section>
 
 <section class="panel"><h2>Per-user monitoring health</h2><p class="muted">Monitoring health and message inactivity are separate concepts. Click a row for full detail (no message content).</p>
 <div class="toolbar"><input id="q" placeholder="Search name or user ID"><select id="view"><option value="all">All users</option><option value="attention">Needs attention</option><option value="healthy">Healthy</option></select><select id="pfilter"><option value="">Provider: all</option><option value="waha">WAHA</option><option value="baileys">Baileys</option></select><span class="tiny count" id="ucount"></span></div>
@@ -307,7 +310,9 @@ function syncTabsFromHash(){
 // in tooltips — no new semantics are introduced on the client.
 const HEALTH_LABELS={connected_processing:'Monitoring',worker_offline:'Worker offline',worker_degraded:'Worker degraded',worker_unassigned:'No worker assignment',worker_starting:'Worker starting',disconnected:'Disconnected',awaiting_pairing:'Awaiting pairing',provisioning:'Onboarding',processing_failures:'Delivery failures',ingestion_backlog:'Backlog',status_stale:'Stale status',unknown:'Unknown'};
 const STATUS_LABELS={connected:'Connected',pairing_required:'Pairing required',provisioning:'Provisioning',disconnected:'Disconnected',blocked:'Blocked',suspended:'Suspended',degraded:'Degraded',init:'Init'};
-const ISSUE_LABELS={worker_stale:'Worker unavailable',worker_degraded:'Worker degraded',session_count_mismatch:'Session count mismatch',capacity_exhausted:'Capacity exhausted',disk_utilization:'Disk utilization',awaiting_account_identity:'Account identity missing',awaiting_account_verification:'Awaiting verification',inbox_retries_exhausted:'Inbox retries exhausted',inbox_backlog_aging:'Inbox backlog aging',expired_leases:'Expired leases',agent_backlog:'Agent delivery backlog',media_backlog_url_expiry:'Media URLs expiring',analysis_overdue:'Analysis overdue',analysis_backlog_growing:'Analysis backlog growing',analyzer_failures:'Analyzer failures',notification_failure:'Notification failed',notification_overdue:'Notification overdue',section_unavailable:'Section unavailable',users_awaiting_pairing:'Users awaiting pairing'};
+const DELIVERY_LABELS={healthy:'Healthy',recovered:'Recovered',retrying:'Retrying',terminal:'Terminal',degraded:'Scan error',unknown:'Unknown'};
+const DELIVERY_RANK={terminal:0,degraded:1,retrying:2,unknown:3,recovered:4,healthy:5};
+const ISSUE_LABELS={worker_offline:'Worker unavailable',worker_degraded:'Worker degraded',session_count_mismatch:'Session count mismatch',capacity_exhausted:'Capacity exhausted',disk_utilization:'Disk utilization',awaiting_account_identity:'Account identity missing',awaiting_account_verification:'Awaiting verification',inbox_retries_exhausted:'Inbox retries exhausted',inbox_backlog_aging:'Inbox backlog aging',expired_leases:'Expired leases',agent_backlog:'Agent delivery backlog',agent_delivery_parked:'Messages parked (terminal)',agent_delivery_retrying:'Delivery retrying',agent_delivery_scan_error:'Session storage unreadable',media_backlog_url_expiry:'Media URLs expiring',analysis_overdue:'Analysis overdue',analysis_backlog_growing:'Analysis backlog growing',analyzer_failures:'Analyzer failures',notification_failure:'Notification failed',notification_overdue:'Notification overdue',section_unavailable:'Section unavailable',users_awaiting_pairing:'Users awaiting pairing'};
 const ATTENTION=new Set(['worker_offline','worker_degraded','worker_unassigned','worker_starting','processing_failures','disconnected','status_stale','ingestion_backlog','awaiting_pairing','provisioning']);
 const RANK={worker_offline:0,worker_degraded:1,worker_unassigned:2,worker_starting:3,processing_failures:4,disconnected:5,status_stale:6,ingestion_backlog:7,awaiting_pairing:8,provisioning:9,connected_processing:10,unknown:11};
 
@@ -415,6 +420,7 @@ function render(d){
   renderSummary(s.overview||{},s.waha_infrastructure||{},s.users||{});
   renderIssues(h,s.overview||{});
   renderWaha(s.waha_infrastructure||{});
+  renderWahaDelivery(s.waha_delivery||{});
   renderUsers(s.users||{});
   renderProviders(s.providers||{});
   renderIngestion(s.ingestion||{});
@@ -514,7 +520,7 @@ function renderWaha(w){
   if(!w.available){$('waha-summary').innerHTML='';$('workers').innerHTML=unavailable('WAHA infrastructure');$('waha-failures-summary').innerHTML='';$('waha-failures').innerHTML='';$('waha-connecting').innerHTML='';state.workersCache=[];state.wahaNotes={};return}
   const s=w.worker_summary||{};
   state.workersCache=w.workers||[];state.wahaNotes=w.notes||{};
-  $('waha-summary').innerHTML=[['Registered',s.registered],['Starting',s.starting],['Degraded',s.degraded,'warn'],['Stale',s.stale,'bad'],['Mgmt capable',s.management_capable],['Eligible capacity',s.eligible_capacity],['Assigned (eligible)',s.assigned_sessions]]
+  $('waha-summary').innerHTML=[['Registered',s.registered],['Starting',s.starting],['Degraded',s.degraded,'warn'],['Offline',s.offline,'bad'],['Mgmt capable',s.management_capable],['Eligible capacity',s.eligible_capacity],['Assigned (eligible)',s.assigned_sessions]]
     .map(([l,v,c])=>`<div class="card ${v>0&&c==='bad'?'bad':v>0&&c==='warn'?'warn':c==='good'?'good':''}"><span>${esc(l)}</span><strong>${num(v)}</strong></div>`).join('');
   const workers=w.workers||[];
   const sel=$('worker');const cur=sel.value;
@@ -523,6 +529,20 @@ function renderWaha(w){
   renderWorkersTable(workers,state.wahaNotes);
   renderWahaFailures(w.session_failures||{});
   renderWahaConnecting(w.connecting_sessions||{});
+}
+const deliveryPill=x=>x.delivery_available===false?'<span class="pill na" title="no agent delivery telemetry (pre-1.1 agent) — unknown, not healthy">N/A</span>':pill(x.delivery_state,DELIVERY_LABELS[x.delivery_state]);
+const epochCell=v=>v===null||v===undefined?'<span class="na">N/A</span>':ago(new Date(v*1000).toISOString())||'never';
+function renderWahaDelivery(w){
+  if(!w.available){$('waha-delivery-summary').innerHTML='';$('waha-delivery-sessions').innerHTML=unavailable('WAHA delivery health');return}
+  const s=w.summary||{},by=s.sessions_by_state||{};
+  $('waha-delivery-summary').innerHTML=[['Terminal (parked)',by.terminal||0,'bad'],['Retrying',by.retrying||0,'warn'],['Scan errors',by.degraded||0,'warn'],['Recovered',by.recovered||0,'good'],['Healthy',by.healthy||0,'good'],['Unknown',by.unknown||0,''],['Unassigned sessions',s.unassigned_sessions||0,'warn'],['Workers reporting',s.workers_reporting_delivery,'']]
+    .map(([l,v,c])=>`<div class="card ${v>0&&c==='bad'?'bad':v>0&&c==='warn'?'warn':c==='good'?'good':''}"><span>${esc(l)}</span><strong>${num(v)}</strong></div>`).join('')
+    +`<p class="tiny">of ${num(s.workers_registered)} registered worker(s) — agents without the telemetry (pre-1.1) report unknown, never healthy.</p>`;
+  const sessions=w.sessions||[];
+  if(!sessions.length){$('waha-delivery-sessions').innerHTML='<p class="empty">No delivery records.</p>';return}
+  const rows=sessions.map(x=>`<tr class="clickable" ${x.user_id?`data-uid="${esc(x.user_id)}"`:''}><td class="mono">${esc(x.session)}</td><td class="mono tiny">${esc(x.worker_id)}</td><td>${x.user_id?`<b dir="auto">${esc(x.display_name||'')}</b>`:'<span class="pill warn" title="session exists on the worker but has no Echo assignment row">unassigned</span>'}</td><td>${pill(x.state,DELIVERY_LABELS[x.state])}</td><td class="num">${num(x.pending)}</td><td class="num ${x.parked>0?'bad-text':''}">${num(x.parked)}</td><td class="num">${secs(x.oldest_pending_age_s)}</td><td>${epochCell(x.last_delivered_at)}</td><td class="num">${num(x.consecutive_failed_cycles)}</td><td class="tiny reason" title="${esc(x.reason||'')}">${esc(x.reason||'')}</td></tr>`);
+  $('waha-delivery-sessions').innerHTML=table(['Session','Worker','User','Delivery','Pending','Parked','Oldest pending','Last delivered','Failed cycles','Reason'],rows,{sortKeys:['session','worker_id','display_name','state','pending','parked','oldest_pending_age_s','last_delivered_at','consecutive_failed_cycles','reason'],tall:true})
+    +`<p class="tiny">${esc(w.notes||'')}</p>`;
 }
 function renderWahaFailures(f){
   const active=f.active||[],recovered=f.recovered||[],superseded=f.superseded||[],by=f.active_by_category||{};
@@ -547,17 +567,17 @@ function renderWahaConnecting(c){
 }
 function renderWorkersTable(workers,notes){
   const rows=workers.map(x=>{
-    const main=`<tr class="clickable" data-wid="${esc(x.worker_id)}"><td class="mono">${state.expanded.has(x.worker_id)?'▾':'▸'} ${esc(x.worker_id)}</td><td>${cell(x.region)}</td><td>${pill(x.derived_availability)}${x.reported_health&&x.reported_health!==x.derived_availability?` <span class="tiny" title="agent-reported health: ${esc(x.reported_health)}">(agent: ${esc(x.reported_health)})</span>`:''}</td><td class="num">${pctCell(vmCpu(x))}</td><td class="num">${pctCell(vmRam(x))}</td><td>${hbCell(x)}</td><td class="mono">${cell(x.agent_version)}</td><td>${sessionsCell(x)}</td><td class="num">${num(x.reported_active_sessions)}</td><td class="num ${x.session_count_mismatch>0?'warn-text':''}">${num(x.session_count_mismatch)}</td><td class="num">${num(x.reported_pending_backlog)}</td><td class="num">${num(x.pending_commands)}</td><td class="num ${x.failed_commands>0?'bad-text':''}">${num(x.failed_commands)}</td></tr>`;
+    const main=`<tr class="clickable" data-wid="${esc(x.worker_id)}"><td class="mono">${state.expanded.has(x.worker_id)?'▾':'▸'} ${esc(x.worker_id)}</td><td>${cell(x.region)}</td><td>${pill(x.derived_availability)}${x.reported_health&&x.reported_health!==x.derived_availability?` <span class="tiny" title="agent-reported health: ${esc(x.reported_health)}">(agent: ${esc(x.reported_health)})</span>`:''}</td><td>${deliveryPill(x)}</td><td class="num">${pctCell(vmCpu(x))}</td><td class="num">${pctCell(vmRam(x))}</td><td>${hbCell(x)}</td><td class="mono">${cell(x.agent_version)}</td><td>${sessionsCell(x)}</td><td class="num">${num(x.reported_active_sessions)}</td><td class="num ${x.session_count_mismatch>0?'warn-text':''}">${num(x.session_count_mismatch)}</td><td class="num">${num(x.reported_pending_backlog)}</td><td class="num">${num(x.pending_commands)}</td><td class="num ${x.failed_commands>0?'bad-text':''}">${num(x.failed_commands)}</td></tr>`;
     return state.expanded.has(x.worker_id)?main+workerExpandRow(x):main;
   });
-  $('workers').innerHTML=table(['Worker','Region','Health','CPU','RAM','Heartbeat','Agent','Sessions','Reported','Mismatch','Backlog','Pending cmds','Failed cmds'],rows)
-    +`<p class="tiny">Sessions: Echo-assigned / maximum. ${esc(notes.assigned_vs_reported||'')} ${esc(notes.resources||'')}</p>`;
+  $('workers').innerHTML=table(['Worker','Region','Health','Delivery','CPU','RAM','Heartbeat','Agent','Sessions','Reported','Mismatch','Backlog','Pending cmds','Failed cmds'],rows)
+    +`<p class="tiny">Sessions: Echo-assigned / maximum. ${esc(notes.assigned_vs_reported||'')} ${esc(notes.worker_health||'')} ${esc(notes.resources||'')}</p>`;
 }
 function workerExpandRow(x){
   const r=x.resources||{};
   const disk=r.disk_total_bytes?Math.round(100*(r.disk_used_bytes||0)/r.disk_total_bytes):null;
   const kv=(l,v)=>`<div class="kv"><span>${esc(l)}</span><b>${v}</b></div>`;
-  return `<tr class="xrow"><td colspan="13"><div class="row"><div>
+  return `<tr class="xrow"><td colspan="14"><div class="row"><div>
   ${kv('Management protocol',num(x.management_protocol)+(x.management_capable?' (capable)':' (not capable)'))}
   ${kv('First registered',fmt(x.first_registered_at))}
   ${kv('Agent-reported health',pill(x.reported_health))}
@@ -566,6 +586,13 @@ function workerExpandRow(x){
   ${kv('Expired command leases',num(x.expired_command_leases))}
   ${kv('Oldest outstanding command',fmt(x.oldest_outstanding_command_at))}
   ${kv('Sessions with pending effects',num(x.sessions_with_pending_effects))}
+  </div><div>
+  ${kv('Delivery state',deliveryPill(x))}
+  ${kv('Delivery pending / parked',num(x.delivery_pending)+' / '+num(x.delivery_parked))}
+  ${kv('Delivery oldest pending',secs(x.delivery_oldest_pending_age_s))}
+  ${kv('Delivery last ACK',epochCell(x.delivery_last_delivered_at))}
+  ${kv('Delivery failed cycles',num(x.delivery_consecutive_failed_cycles))}
+  ${kv('Delivery observed',fmt(x.delivery_observed_at))}
   </div><div>
   ${kv('CPU',pctCell(vmCpu(x)))}
   ${kv('RAM',pctCell(vmRam(x)))}
@@ -595,8 +622,8 @@ function renderUsers(u){
   if(u.notes)state.userNotes=u.notes;
   const wrap=$('users').querySelector('.table-wrap');
   const st=wrap?{t:wrap.scrollTop,l:wrap.scrollLeft}:null;
-  const rows=sortedUsers().map(x=>`<tr class="clickable" data-uid="${esc(x.user_id)}"><td class="user-cell"><b dir="auto">${esc(x.display_name)}</b><span class="uid mono">${esc(x.user_id).slice(0,8)}…</span></td><td>${pill(x.provider)}</td><td class="mono tiny">${x.worker_id?esc(x.worker_id)+(x.worker_available===false?' ⚠':''):'—'}</td><td>${pill(x.persisted_status,STATUS_LABELS[x.persisted_status])}</td><td>${pill(x.monitoring_health,HEALTH_LABELS[x.monitoring_health])}</td><td class="tiny reason">${esc(x.monitoring_health_reason||'')}</td><td class="num" title="messages in selected window">${num(x.messages_period)}</td><td>${agoCell(x.last_whatsapp_at)}</td><td>${agoCell(x.last_ingested_at)}</td></tr>`);
-  $('users').innerHTML=table(['User','Provider','Worker','Status','Monitoring health','Reason','Msgs','Last WhatsApp','Last ingest'],rows,{sortKeys:['display_name','provider','worker_id','persisted_status','monitoring_health','monitoring_health_reason','messages_period','last_whatsapp_at','last_ingested_at'],tall:true})
+  const rows=sortedUsers().map(x=>`<tr class="clickable" data-uid="${esc(x.user_id)}"><td class="user-cell"><b dir="auto">${esc(x.display_name)}</b><span class="uid mono">${esc(x.user_id).slice(0,8)}…</span></td><td>${pill(x.provider)}</td><td class="mono tiny">${x.worker_id?esc(x.worker_id)+(x.worker_available===false?' ⚠':''):'—'}</td><td>${pill(x.persisted_status,STATUS_LABELS[x.persisted_status])}</td><td>${pill(x.monitoring_health,HEALTH_LABELS[x.monitoring_health])}</td><td class="tiny reason">${esc(x.monitoring_health_reason||'')}</td><td>${x.provider==='waha'?(x.delivery_state?pill(x.delivery_state,DELIVERY_LABELS[x.delivery_state]):'<span class="pill na">N/A</span>'):'—'}</td><td class="num" title="messages in selected window">${num(x.messages_period)}</td><td>${agoCell(x.last_whatsapp_at)}</td><td>${agoCell(x.last_ingested_at)}</td></tr>`);
+  $('users').innerHTML=table(['User','Provider','Worker','Status','Monitoring health','Reason','Delivery','Msgs','Last WhatsApp','Last ingest'],rows,{sortKeys:['display_name','provider','worker_id','persisted_status','monitoring_health','monitoring_health_reason','delivery_state','messages_period','last_whatsapp_at','last_ingested_at'],tall:true})
     +`<p class="tiny">Click a column header to sort. Click a row for detail. ${esc(state.userNotes||'')}</p>`;
   const att=state.users.filter(x=>ATTENTION.has(x.monitoring_health)).length;
   $('ucount').textContent=`${state.users.length} user(s) · ${att} needing attention`;
@@ -628,7 +655,7 @@ function renderUserDetail(d,row){
   return `<div class="user-detail"><b dir="auto">${esc(u.first_name||'User')}</b> <span class="tiny mono">${esc(u.user_id)}</span> · ${pill(c.connection_status,STATUS_LABELS[c.connection_status])} · ${esc(c.provider||'—')}
   <div style="margin:6px 0">${row?pipelineStates(row):''}</div>
   <span class="tiny">Connected since ${fmt(c.created_at)} · last authenticated ${fmt(c.last_authenticated_at)}</span>
-  ${row?`<div style="margin-top:8px">${stat('Status age',secs(row.status_age_seconds))}${stat('Messages (window)',num(row.messages_period))}${stat('Incoming',num(row.incoming_period))}${stat('Phone-sent',num(row.phone_sent_period))}${stat('Group',num(row.group_messages_period))}${stat('Inbox pending',num(row.inbox_pending))}${stat('Retryable',num(row.inbox_failed_retryable))}${stat('Exhausted',num(row.inbox_failed_exhausted))}${stat('Oldest pending',ago(row.oldest_pending_at)||'—')}${stat('Media disc/failed',num(row.media_discovered_period)+'/'+num(row.media_failed_period))}${stat('Last security',fmt(row.last_security_analysis_at))}${stat('Last exposure',fmt(row.last_exposure_analysis_at))}${stat('Scheduled (overdue)',num(row.scheduled_analyses)+' ('+num(row.overdue_analyses)+')')}${stat('Alerts (window)',num(row.alerts_period))}${stat('Notifications sent',num(row.notifications_sent_period))}${stat('Activity',esc(row.message_activity)+(row.inactive_hours!=null?' ('+Math.round(row.inactive_hours)+'h)':''))}</div>`:''}
+  ${row?`<div style="margin-top:8px">${stat('Status age',secs(row.status_age_seconds))}${stat('Messages (window)',num(row.messages_period))}${stat('Incoming',num(row.incoming_period))}${stat('Phone-sent',num(row.phone_sent_period))}${stat('Group',num(row.group_messages_period))}${stat('Inbox pending',num(row.inbox_pending))}${stat('Retryable',num(row.inbox_failed_retryable))}${stat('Exhausted',num(row.inbox_failed_exhausted))}${stat('Oldest pending',ago(row.oldest_pending_at)||'—')}${stat('Delivery',row.delivery_state?DELIVERY_LABELS[row.delivery_state]:'N/A')}${stat('Delivery pending / parked',row.provider==='waha'?(num(row.delivery_pending)+' / '+num(row.delivery_parked)):'—')}${stat('Delivery oldest pending',row.provider==='waha'?secs(row.delivery_oldest_pending_age_s):'—')}${stat('Delivery last ACK',row.delivery_last_delivered_at!=null?(ago(new Date(row.delivery_last_delivered_at*1000).toISOString())||'never'):'—')}${stat('Delivery failed cycles',row.delivery_consecutive_failed_cycles)}${stat('Delivery recovered retries',row.delivery_recovered_retries)}${stat('Media disc/failed',num(row.media_discovered_period)+'/'+num(row.media_failed_period))}${stat('Last security',fmt(row.last_security_analysis_at))}${stat('Last exposure',fmt(row.last_exposure_analysis_at))}${stat('Scheduled (overdue)',num(row.scheduled_analyses)+' ('+num(row.overdue_analyses)+')')}${stat('Alerts (window)',num(row.alerts_period))}${stat('Notifications sent',num(row.notifications_sent_period))}${stat('Activity',esc(row.message_activity)+(row.inactive_hours!=null?' ('+Math.round(row.inactive_hours)+'h)':''))}</div>`:''}
   <div class="counters">${(d.messages_7d||[]).map(m=>`<div class="chip">${new Date(m.day).toLocaleDateString()}<b>${num(m.messages)} msgs (${num(m.incoming)} in / ${num(m.phone_sent)} sent)</b></div>`).join('')||'<p class="empty">No messages in 7 days.</p>'}</div>
   <div class="counters">${(d.inbox&&d.inbox.waha_inbox||[]).map(i=>`<div class="chip">inbox ${esc(i.status)}<b>${num(i.count)}</b></div>`).join('')}</div>
   <div class="tiny">Security 7d: ${num(d.analyses_7d&&d.analyses_7d.security&&d.analyses_7d.security.committed)} committed (${num(d.analyses_7d&&d.analyses_7d.security&&d.analyses_7d.security.parent_should_know_true)} yes / ${num(d.analyses_7d&&d.analyses_7d.security&&d.analyses_7d.security.parent_should_know_false)} no / ${num(d.analyses_7d&&d.analyses_7d.security&&d.analyses_7d.security.parent_should_know_null)} uncertain: ${num(d.analyses_7d&&d.analyses_7d.security&&d.analyses_7d.security.parent_should_know_semantic_uncertain)} semantic / ${num(d.analyses_7d&&d.analyses_7d.security&&d.analyses_7d.security.parent_should_know_operational_uncertain)} operational) · Exposure: ${num(d.analyses_7d&&d.analyses_7d.exposure&&d.analyses_7d.exposure.committed)} (${num(d.analyses_7d&&d.analyses_7d.exposure&&d.analyses_7d.exposure.significant_true)} yes / ${num(d.analyses_7d&&d.analyses_7d.exposure&&d.analyses_7d.exposure.significant_false)} no / ${num(d.analyses_7d&&d.analyses_7d.exposure&&d.analyses_7d.exposure.significant_null)} uncertain) · Newsletter: ${num(d.analyses_7d&&d.analyses_7d.newsletter&&d.analyses_7d.newsletter.committed)} (${num(d.analyses_7d&&d.analyses_7d.newsletter&&d.analyses_7d.newsletter.parent_should_know_true)} yes / ${num(d.analyses_7d&&d.analyses_7d.newsletter&&d.analyses_7d.newsletter.parent_should_know_false)} no / ${num(d.analyses_7d&&d.analyses_7d.newsletter&&d.analyses_7d.newsletter.parent_should_know_null)} uncertain)</div>
@@ -1001,7 +1028,7 @@ document.addEventListener('click',e=>{
     if(issue.dataset.worker){activateTab('pane-system-health');toggleWorker(issue.dataset.worker);$('workers').closest('.panel').scrollIntoView({behavior:'smooth',block:'start'});return}
     if(issue.id==='pairing-issue'){activateTab('pane-system-health');$('view').value='attention';renderUsers({available:true,users:state.users,notes:''});$('users').closest('.panel').scrollIntoView({behavior:'smooth',block:'start'});return}
   }
-  const ur=e.target.closest('#users tbody tr[data-uid]');
+  const ur=e.target.closest('#users tbody tr[data-uid],#waha-delivery-sessions tbody tr[data-uid]');
   if(ur){openDrawer(ur.dataset.uid);return}
   const wr=e.target.closest('#workers tbody tr[data-wid]');
   if(wr&&!e.target.closest('details,summary,a')){toggleWorker(wr.dataset.wid);renderWorkersTable(state.workersCache||[],state.wahaNotes||{})}

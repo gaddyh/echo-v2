@@ -1,5 +1,6 @@
-"""Unit tests for OpsCenterService user-health classification, caching,
-and helpers that need no database (pure logic paths)."""
+"""Unit tests for OpsCenterService user-health classification, delivery
+classification, caching, and helpers that need no database (pure logic
+paths)."""
 
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ from echo_v2.services.ops_center_service import (
     OpsCenterService,
     OpsCenterSettings,
     _mask_phone,
+    classify_agent_delivery,
 )
 
 
@@ -154,6 +156,91 @@ def test_user_health_stale_then_unknown() -> None:
         exhausted=0,
         expired_leases=0,
     ) == ("unknown", "Connection status: unknown")
+
+
+# --- agent 1.1 delivery classification ---------------------------------------------
+
+
+def _record(**overrides: object) -> dict:
+    record: dict = {
+        "state": "ok",
+        "pending": 0,
+        "parked": 0,
+        "oldest_pending_age_s": None,
+        "last_delivered_at": None,
+        "consecutive_failed_cycles": 0,
+        "attempted": 10,
+        "acked": 10,
+        "scan_error": None,
+    }
+    record.update(overrides)
+    return record
+
+
+def test_delivery_unknown_when_no_telemetry() -> None:
+    """Pre-1.1 agents report nothing: unknown — never healthy, never zero."""
+    assert classify_agent_delivery(None) == ("unknown", "no agent delivery telemetry")
+    assert classify_agent_delivery({}) == ("unknown", "no agent delivery telemetry")
+
+
+def test_delivery_idle_session_is_healthy_not_a_failure() -> None:
+    """Message inactivity is not a delivery failure: a session with no
+    attempts and nothing pending classifies healthy."""
+    state, reason = classify_agent_delivery(
+        _record(attempted=0, acked=0, last_delivered_at=None)
+    )
+    assert state == "healthy"
+    assert reason == "no active delivery issues"
+
+
+def test_delivery_terminal_when_messages_parked() -> None:
+    state, reason = classify_agent_delivery(_record(parked=3))
+    assert state == "terminal"
+    assert "3 message(s) parked" in reason
+    assert "will not" in reason
+
+
+def test_delivery_retrying_distinguishes_temporary_retries() -> None:
+    state, reason = classify_agent_delivery(_record(consecutive_failed_cycles=2))
+    assert state == "retrying"
+    assert "2 consecutive delivery cycle(s)" in reason
+    # The agent's own degraded state (stale pending backlog) without
+    # parked messages is also a temporary retry.
+    state, _ = classify_agent_delivery(
+        _record(state="degraded", oldest_pending_age_s=412.0, pending=2)
+    )
+    assert state == "retrying"
+
+
+def test_delivery_scan_error_is_degraded() -> None:
+    state, reason = classify_agent_delivery(
+        _record(scan_error="unable to open database file")
+    )
+    assert state == "degraded"
+    assert "unable to open database file" in reason
+
+
+def test_delivery_recovered_history_is_not_an_active_problem() -> None:
+    """Retries that got through are recovered (informational), never an
+    active problem — attempted > acked + pending + parked."""
+    state, reason = classify_agent_delivery(
+        _record(attempted=15, acked=10, pending=0, parked=0)
+    )
+    assert state == "recovered"
+    assert "5 delivery retry/retries recovered" in reason
+    # A young in-flight backlog is healthy, not recovered: the pending
+    # messages account for the attempt/ack gap.
+    state, _ = classify_agent_delivery(_record(attempted=15, acked=10, pending=5))
+    assert state == "healthy"
+
+
+def test_delivery_parked_takes_precedence_over_retries() -> None:
+    """Parked messages are the worst active condition: terminal even
+    while retries also run."""
+    state, _ = classify_agent_delivery(
+        _record(parked=1, consecutive_failed_cycles=3, attempted=9, acked=0)
+    )
+    assert state == "terminal"
 
 
 async def test_ai_execution_history_is_bounded_filtered_and_privacy_safe() -> None:

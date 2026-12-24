@@ -277,9 +277,42 @@ surfaces. For AI-cost metric semantics, see
   grouping.
 - Snapshot sections (each isolated — a failing section returns
   `{"available": false, "error": ...}`): `providers`,
-  `waha_infrastructure`, `users`, `ingestion`, `media`,
-  `guard_analysis`, `newsletter_v2`, `notifications`, `management`,
-  `ai_costs`, plus a derived `overview`.
+  `waha_infrastructure`, `waha_delivery`, `users`, `ingestion`,
+  `media`, `guard_analysis`, `newsletter_v2`, `notifications`,
+  `management`, `ai_costs`, plus a derived `overview`.
+- **WAHA worker health** (System Health — "WAHA infrastructure"
+  panel): workers are presented with distinct states — `healthy`
+  (fresh heartbeat + worker-dimension health ok), `degraded` (fresh
+  heartbeat, health != ok), `offline` (stale heartbeat — availability
+  is heartbeat freshness only, so an agent whose batches Echo rejects
+  is never offline) and `starting`; per-user views add `unassigned`
+  (manually linked session without a `waha_sessions` assignment row)
+  and `unknown_worker` (assignment references a worker missing from
+  the registry). On agents >= 1.1 the reported `health` field is the
+  worker dimension only (process + local WAHA API + session storage,
+  never Echo batch POST outcomes). Resource telemetry stays optional
+  (missing = N/A, unknown — never an issue by itself).
+- **WAHA delivery health** (System Health — "WAHA delivery health"
+  panel, section `waha_delivery`, agent 1.1 + migration `0097`): an
+  INDEPENDENT dimension from worker health, connection health and
+  Echo-side inbox processing. Per session and per worker fleet: pending
+  messages, oldest pending age, parked (terminally failed) messages,
+  last successful delivery, consecutive failed delivery cycles and
+  failure classes. Echo-side classification distinguishes `terminal`
+  (parked messages — the agent will not retry them; operator
+  intervention), `retrying` (temporary retries in progress), `degraded`
+  (the worker cannot read the session's local storage), `recovered`
+  (historical retries that got through since agent start —
+  informational, NEVER an active problem) and `unknown` (no telemetry —
+  pre-1.1 agents or a session its worker does not report — never
+  assumed healthy or zero). Sessions that exist on a worker without an
+  Echo assignment row are listed as `unassigned` (the manually linked
+  case); a user's delivery row is located by assignment, or across
+  workers by session name for manually linked sessions. Message
+  inactivity is not a delivery failure — idle sessions are healthy.
+  Health rules raise `agent_delivery_parked` (critical, user/session
+  scoped), `agent_delivery_retrying` and `agent_delivery_scan_error`
+  (warnings) — never for recovered, idle or unknown states.
 - **WAHA session failures** (System Health — inside the "WAHA
   infrastructure" panel; data from `waha_session_failures`, written only
   while `WAHA_FAILURE_CLASSIFICATION_ENABLED` is on): active classified

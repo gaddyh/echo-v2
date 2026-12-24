@@ -464,7 +464,7 @@ approval). `delete_green_instance` has no dry-run. Env:
 `GREEN_API_PARTNER_TOKEN`.
 
 ```bash
-.venv/bin/python scripts/link_waha_session.py --session <name> (--user-phone <phone> | --user-id <id>) [--status connected]
+.venv/bin/python scripts/link_waha_session.py --session <name> (--user-phone <phone> | --user-id <id>) [--worker <worker_id>] [--status connected]
 .venv/bin/python scripts/seed_guard_link.py --guardian-phone <p> --child-phone <p> --consent-confirmed
 .venv/bin/python scripts/waha_reverify_child.py --phone <p> [--check]
 .venv/bin/python scripts/issue_waiting_list_link.py <phone>
@@ -475,7 +475,13 @@ approval). `delete_green_instance` has no dry-run. Env:
 - `link_waha_session` / `seed_guard_link` / `issue_waiting_list_link`:
   MUT-prod (DB writes), no dry-run. `seed_guard_link` refuses without
   `--consent-confirmed`; it bypasses the consent challenge flow —
-  approval required.
+  approval required. `link_waha_session` also records the
+  `waha_sessions` assignment with the same invariants as normal
+  provisioning (`--worker` required for a new assignment: one row per
+  user, session pinned to one registered worker, a `create_and_start`
+  command enqueued in the same transaction — idempotent on re-run;
+  refuses conflicting assignments; the agent's create reuses an
+  existing session, no re-pairing).
 - `waha_reverify_child --check` is RO-prod; without `--check` it
   enqueues a `get_status` command (MUT-prod).
 - `send_digest`: **hardcoded production recipient** (see script

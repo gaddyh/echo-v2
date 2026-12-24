@@ -79,6 +79,26 @@ Provider map (three ingestion paths):
   (`WAHA_WORKER_HEARTBEAT_TIMEOUT_SECONDS`, default 90); worker-reported
   `last_heartbeat` is stored but never authoritative. Capacity eligibility
   (`active < max`) is kept separate from availability.
+- **Worker vs. delivery health (agent 1.1, migration `0097`)**: the
+  heartbeat carries three INDEPENDENT dimensions (contract:
+  upcloud-waha-lab `exp/ECHO_API.md`). The `health` field is the
+  *worker* dimension only (process + local WAHA API + session
+  storage — on agents >= 1.1 NEVER derived from Echo batch POST
+  outcomes, which until 1.0 made workers flap "degraded" during
+  Echo's stable-mode ingestion gate). The optional `delivery` object
+  (fleet + per-session metrics: pending, parked, oldest pending age,
+  last successful delivery, consecutive failed cycles, failure
+  classes) is persisted as a JSONB snapshot + `delivery_observed_at`
+  on `waha_workers` and consumed by the Operations Center
+  (`waha_delivery` section). Old agents (pre-1.1) never send it: the
+  columns stay NULL and every delivery metric renders as explicitly
+  unknown — never healthy, never zero; the upsert clears them when a
+  heartbeat stops carrying the object (agent downgrade leaves no
+  stale data). Batch ingestion rejection (Echo answering 503/4xx to
+  `/internal/waha/batch`) never classifies an online worker as
+  offline — availability is heartbeat freshness only; on 1.1 agents
+  it is delivery telemetry, on older agents at worst a `degraded`
+  worker state.
 - Phase 1 has no consumer/normalizer: unassigned canary sessions are
   persisted only, no analysis dispatch, no media transfer. An ACK confirms
   durable receipt of the raw payload ONLY.
@@ -97,8 +117,19 @@ Provider map (three ingestion paths):
 - Session→user mapping: `whatsapp_connections` row with
   `provider='waha'`, `provider_connection_id=<session>`, empty credentials
   (Echo never calls WAHA). Link with
-  `scripts/link_waha_session.py --session <name> --user-phone <phone>`;
-  one waha connection per user (DB constraint).
+  `scripts/link_waha_session.py --session <name> --user-phone <phone>
+  --worker <worker_id>`; one waha connection per user (DB constraint).
+  The script also records the `waha_sessions` assignment with the SAME
+  invariants as normal provisioning (one row per user, session name
+  pinned to one registered worker, never a duplicate assignment, and a
+  `create_and_start` command enqueued in the same transaction — an
+  assignment never exists without an executable provisioning command;
+  the agent's create is idempotent, so an already-paired session is
+  reused, not re-created or re-paired). Idempotent re-runs leave an
+  existing matching assignment untouched and refuse conflicting ones.
+  Lifecycle management (QR, status events) still applies only to
+  `echo-*` sessions — a manually linked session keeps the status passed
+  with `--status`.
 - Media is CDN-direct: the envelope's `URL` serves *ciphertext*; Echo
   decrypts itself (`services/waha_media.py`, port of the verified
   `decrypt_media.py`): bounded HTTPS download → HKDF-SHA256(mediaKey,
