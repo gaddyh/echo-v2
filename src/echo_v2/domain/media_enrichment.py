@@ -20,6 +20,12 @@ class EnrichmentKind(str, Enum):
     MEDIA_SUMMARY = "media_summary"
     LINK_SUMMARY = "link_summary"
     VIDEO_LINK_SUMMARY = "video_link_summary"
+    #: Newsletter V2 multi-link structured evidence (all links per
+    #: message, per-link statuses, in-webpage images) — produced by the
+    #: LinkEvidenceProducer under its own enrichment version, so one
+    #: message can carry both its media-summary row and its link-
+    #: evidence row.
+    LINK_EVIDENCE = "link_evidence"
 
 
 @dataclass(frozen=True)

@@ -37,6 +37,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import socket
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlparse
@@ -46,6 +47,7 @@ import httpx
 __all__ = [
     "DEFAULT_SAFE_FETCH_MAX_REDIRECTS",
     "DEFAULT_SAFE_FETCH_TIMEOUT_SECONDS",
+    "DEFAULT_SAFE_FETCH_TOTAL_DEADLINE_SECONDS",
     "FetchTooLargeError",
     "SafeFetchError",
     "SafeFetchResponse",
@@ -59,6 +61,7 @@ __all__ = [
 _logger = logging.getLogger("echo_v2.services.safe_fetch")
 
 DEFAULT_SAFE_FETCH_TIMEOUT_SECONDS = 30.0
+DEFAULT_SAFE_FETCH_TOTAL_DEADLINE_SECONDS = 60.0
 DEFAULT_SAFE_FETCH_MAX_REDIRECTS = 5
 
 _REDIRECT_STATUSES = (301, 302, 303, 307, 308)
@@ -189,6 +192,36 @@ def validate_public_https_url(url: str) -> ValidatedDestination:
     )
 
 
+def _assert_unauthenticated_client(client: httpx.AsyncClient) -> None:
+    """No cookies, authentication or credential forwarding (contract).
+
+    A shared/injected client must not carry a cookie jar or
+    authorization headers: the fetcher issues unauthenticated GETs
+    only. Tolerant of non-httpx stand-ins used in tests (anything
+    without introspectable cookies/headers passes).
+    """
+    cookies = getattr(client, "cookies", None)
+    if cookies is not None:
+        try:
+            if len(cookies) > 0:
+                raise SafeFetchError(
+                    "injected client carries cookies (unauthenticated fetch contract)"
+                )
+        except TypeError:
+            pass  # non-introspectable stand-in
+    headers = getattr(client, "headers", None)
+    if headers is not None:
+        try:
+            for key in ("authorization", "cookie", "proxy-authorization"):
+                if key in headers:
+                    raise SafeFetchError(
+                        "injected client carries credential headers "
+                        "(unauthenticated fetch contract)"
+                    )
+        except TypeError:
+            pass
+
+
 class SafeFetcher:
     """Fetch external content over validated, IP-pinned HTTPS connections."""
 
@@ -197,13 +230,19 @@ class SafeFetcher:
         *,
         timeout_seconds: float = DEFAULT_SAFE_FETCH_TIMEOUT_SECONDS,
         max_redirects: int = DEFAULT_SAFE_FETCH_MAX_REDIRECTS,
+        total_deadline_seconds: float = DEFAULT_SAFE_FETCH_TOTAL_DEADLINE_SECONDS,
     ) -> None:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
         if max_redirects < 0:
             raise ValueError("max_redirects must be non-negative")
+        if total_deadline_seconds <= 0:
+            raise ValueError("total_deadline_seconds must be positive")
         self._timeout = timeout_seconds
         self._max_redirects = max_redirects
+        # Total execution deadline across the WHOLE redirect chain —
+        # bounded work even against a chain of slow-but-alive hops.
+        self._total_deadline = total_deadline_seconds
 
     async def fetch(
         self,
@@ -224,10 +263,16 @@ class SafeFetcher:
             raise ValueError("max_bytes must be positive")
         owns_client = http_client is None
         client = http_client or httpx.AsyncClient(timeout=self._timeout)
+        _assert_unauthenticated_client(client)
+        deadline = time.monotonic() + self._total_deadline
         try:
             current_url = url
             redirects = 0
             for _hop in range(self._max_redirects + 1):
+                if time.monotonic() > deadline:
+                    raise SafeFetchError(
+                        f"fetch deadline exceeded ({self._total_deadline}s)"
+                    )
                 destination = validate_public_https_url(current_url)
                 _logger.debug(
                     "safe fetch host=%s port=%d redirects=%d",
@@ -246,8 +291,9 @@ class SafeFetcher:
                         location = response.headers.get("location")
                         if not location:
                             raise SafeFetchError("redirect with no Location header")
-                        # Drain the redirect body before the next hop.
-                        await response.aread()
+                        # The stream context closes the (untrusted,
+                        # potentially unbounded) redirect body without
+                        # reading or buffering it.
                         current_url = urljoin(current_url, location)
                         redirects += 1
                         continue

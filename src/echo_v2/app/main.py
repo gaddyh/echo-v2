@@ -1442,7 +1442,6 @@ def create_app() -> FastAPI:
         from guardmyteen_ai.providers.openai import OpenAIProvider as _GmtProvider
 
         from echo_v2.persistence.postgres_newsletter_v2 import (
-            PostgresNewsletterLinkRepository,
             PostgresNewsletterPostRepository,
             PostgresNewsletterSharedLinkCache,
         )
@@ -1452,9 +1451,9 @@ def create_app() -> FastAPI:
             GuardNewsletterV2Processor,
             RecordingNewsletterProvider,
         )
-        from echo_v2.services.newsletter_link_inspector import (
-            DEFAULT_LINK_INSPECTION_VERSION,
-            NewsletterLinkInspector,
+        from echo_v2.services.link_evidence import (
+            DEFAULT_LINK_EVIDENCE_VERSION,
+            LinkEvidenceProducer,
         )
         from echo_v2.services.safe_fetch import SafeFetcher
 
@@ -1500,7 +1499,11 @@ def create_app() -> FastAPI:
                 recorder=ai_usage_recorder,
             )
 
-        newsletter_v2_inspector = NewsletterLinkInspector(
+        # The link-evidence PRODUCER: the Media Enricher owns claiming,
+        # retries, backoff and persistence (one enrichment mechanism);
+        # this engine only inspects. Configured with the V2 service's
+        # longer link backoff so fetch retries match the link cadence.
+        newsletter_v2_link_producer = LinkEvidenceProducer(
             shared_cache=PostgresNewsletterSharedLinkCache(
                 repos.session_factory,
                 success_ttl=_timedelta(
@@ -1523,28 +1526,21 @@ def create_app() -> FastAPI:
             ),
             inspection_version=os.environ.get(
                 "GUARD_NEWSLETTER_LINK_INSPECTION_VERSION",
-                DEFAULT_LINK_INSPECTION_VERSION,
+                DEFAULT_LINK_EVIDENCE_VERSION,
             ),
-            max_new_links_per_window=int(
-                os.environ.get("GUARD_NEWSLETTER_LINK_MAX_NEW_PER_WINDOW", "10")
+            links_per_message=int(
+                os.environ.get("GUARD_NEWSLETTER_LINK_MAX_PER_MESSAGE", "10")
             ),
-            concurrency=int(os.environ.get("GUARD_NEWSLETTER_LINK_CONCURRENCY", "4")),
             images_per_link=int(
                 os.environ.get("GUARD_NEWSLETTER_LINK_IMAGES_PER_LINK", "2")
             ),
-            max_image_inspections_per_window=int(
-                os.environ.get("GUARD_NEWSLETTER_IMAGE_INSPECTIONS_PER_WINDOW", "4")
-            ),
-            max_attempts=int(os.environ.get("GUARD_NEWSLETTER_LINK_MAX_ATTEMPTS", "5")),
-            retry_base_seconds=int(
-                os.environ.get("GUARD_NEWSLETTER_LINK_RETRY_BASE_SECONDS", "600")
-            ),
             pipeline_events=repos.pipeline_events,
         )
-        # The V2 enrichment service keeps media enrichments (images,
-        # videos, audio, documents) but disables the LINK_SUMMARY path:
-        # newsletter links are inspected exclusively by the
-        # LinkInspector (every link per post, structured records).
+        # The V2 enrichment service extends the Media Enricher with the
+        # link-evidence producer: media enrichments (images, videos,
+        # audio, documents) run as before, and messages with URLs gain a
+        # structured LINK_EVIDENCE row under its own enrichment version
+        # (one enrichment mechanism, multiple consumers).
         newsletter_v2_enrichment = MediaEnrichmentService(
             message_repo=repos.messages,
             enrichment_repo=repos.message_enrichments,
@@ -1555,10 +1551,6 @@ def create_app() -> FastAPI:
                 "MEDIA_ENRICHMENT_VERSION", "2026-10-17.1"
             ),
             lease_seconds=int(os.environ.get("MEDIA_ENRICHMENT_LEASE_SECONDS", "300")),
-            max_attempts=int(os.environ.get("MEDIA_ENRICHMENT_MAX_ATTEMPTS", "3")),
-            retry_base_seconds=int(
-                os.environ.get("MEDIA_ENRICHMENT_RETRY_BASE_SECONDS", "60")
-            ),
             pipeline_events=repos.pipeline_events,
             video_enrichment_version=(
                 os.environ.get("VIDEO_ENRICHMENT_VERSION", "2026-10-23.video.1")
@@ -1567,13 +1559,22 @@ def create_app() -> FastAPI:
             ),
             video_link_enabled=False,
             derived_text_transform=derived_text_pseudonymizer,
-            link_summary_enabled=False,
+            link_evidence_producer=newsletter_v2_link_producer,
+            link_evidence_version=os.environ.get(
+                "GUARD_NEWSLETTER_LINK_INSPECTION_VERSION",
+                DEFAULT_LINK_EVIDENCE_VERSION,
+            ),
+            # Retries back off on the link cadence, not the media
+            # cadence (the shared cache makes retries cheap): the V2
+            # service's rows are dominated by link fetches.
+            retry_base_seconds=int(
+                os.environ.get("GUARD_NEWSLETTER_LINK_RETRY_BASE_SECONDS", "600")
+            ),
+            max_attempts=int(os.environ.get("GUARD_NEWSLETTER_LINK_MAX_ATTEMPTS", "5")),
         )
         newsletter_v2_processor = GuardNewsletterV2Processor(
             message_repo=repos.messages,
             engine=newsletter_v2_engine,
-            link_inspector=newsletter_v2_inspector,
-            link_repo=PostgresNewsletterLinkRepository(repos.session_factory),
             post_repo=PostgresNewsletterPostRepository(repos.session_factory),
             timezone_resolver=_ChildTimezoneResolver(),
             enrichment_service=newsletter_v2_enrichment,

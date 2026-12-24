@@ -486,7 +486,7 @@ async def test_gemini_video_summarizer_records_usage_on_success() -> None:
             "stream",
             return_value=_FakeStreamContext(),
         ),
-        patch.object(GeminiVideoSummarizer, "_assert_safe_url"),
+        patch("echo_v2.services.safe_fetch.validate_public_https_url"),
         patch("google.genai.Client") as mock_client_cls,
     ):
         mock_client = MagicMock()
@@ -548,7 +548,7 @@ async def test_gemini_video_summarizer_records_usage_on_error() -> None:
             "stream",
             return_value=_FakeStreamContext(),
         ),
-        patch.object(GeminiVideoSummarizer, "_assert_safe_url"),
+        patch("echo_v2.services.safe_fetch.validate_public_https_url"),
         patch("google.genai.Client") as mock_client_cls,
     ):
         mock_client = MagicMock()

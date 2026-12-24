@@ -2,9 +2,6 @@
 
 Three stores:
 
-- :class:`NewsletterLinkRepository` — per-child, per-post link records
-  (original URLs, inspection state, bounded extracted content, retry
-  scheduling). Child-scoped by design; never shared across children.
 - :class:`NewsletterPostRepository` — per-post decisions and operational
   states (independent retry eligibility per post).
 - :class:`NewsletterSharedLinkCache` — the privacy-safe cross-child
@@ -25,7 +22,6 @@ from datetime import datetime, timedelta, timezone
 from typing import Protocol, runtime_checkable
 
 from echo_v2.domain.newsletter_v2 import (
-    NewsletterLinkRecord,
     NewsletterPostAssessment,
     NewsletterSharedLinkRecord,
 )
@@ -33,10 +29,8 @@ from echo_v2.domain.newsletter_v2 import (
 __all__ = [
     "DEFAULT_SHARED_LINK_FAILURE_TTL",
     "DEFAULT_SHARED_LINK_SUCCESS_TTL",
-    "InMemoryNewsletterLinkRepository",
     "InMemoryNewsletterPostRepository",
     "InMemoryNewsletterSharedLinkCache",
-    "NewsletterLinkRepository",
     "NewsletterPostRepository",
     "NewsletterSharedLinkCache",
 ]
@@ -46,27 +40,6 @@ __all__ = [
 #: record refreshes on the next inspection).
 DEFAULT_SHARED_LINK_SUCCESS_TTL = timedelta(days=7)
 DEFAULT_SHARED_LINK_FAILURE_TTL = timedelta(hours=24)
-
-
-@runtime_checkable
-class NewsletterLinkRepository(Protocol):
-    async def list_for_messages(
-        self,
-        *,
-        child_user_id: str,
-        chat_id: str,
-        message_ids: list[str],
-    ) -> list[NewsletterLinkRecord]:
-        """All link records for the given posts, ordered by
-        (message, link_index)."""
-        ...
-
-    async def upsert_links(self, records: list[NewsletterLinkRecord]) -> None:
-        """Persist link records (create or update by child/chat/message/
-        link_index). A URL change at a stable index replaces the record's
-        inspection state (a post is immutable, so this only happens on a
-        data correction)."""
-        ...
 
 
 @runtime_checkable
@@ -106,41 +79,6 @@ class NewsletterSharedLinkCache(Protocol):
     async def put(self, record: NewsletterSharedLinkRecord) -> None:
         """Insert or replace the record for (fingerprint, version)."""
         ...
-
-
-class InMemoryNewsletterLinkRepository:
-    """In-memory link records for tests and the local harness."""
-
-    def __init__(self) -> None:
-        self._records: dict[tuple[str, str, str, int], NewsletterLinkRecord] = {}
-
-    async def list_for_messages(
-        self,
-        *,
-        child_user_id: str,
-        chat_id: str,
-        message_ids: list[str],
-    ) -> list[NewsletterLinkRecord]:
-        wanted = {(child_user_id, chat_id, message_id) for message_id in message_ids}
-        return sorted(
-            (
-                record
-                for (child, chat, message, _index), record in self._records.items()
-                if (child, chat, message) in wanted
-            ),
-            key=lambda record: (record.message_id, record.link_index),
-        )
-
-    async def upsert_links(self, records: list[NewsletterLinkRecord]) -> None:
-        for record in records:
-            self._records[
-                (
-                    record.child_user_id,
-                    record.chat_id,
-                    record.message_id,
-                    record.link_index,
-                )
-            ] = record
 
 
 class InMemoryNewsletterPostRepository:
@@ -212,6 +150,8 @@ class InMemoryNewsletterSharedLinkCache:
                 resolved_url=record.resolved_url,
                 extracted=record.extracted,
                 media_evidence=record.media_evidence,
+                planned_images=record.planned_images,
+                complete=record.complete,
                 error_code=record.error_code,
                 fetched_at=record.fetched_at,
                 expires_at=expires_at,

@@ -103,10 +103,11 @@ _MAX_LINK_BYTES = 500_000  # 500 KB cap for fetched link HTML/text.
 _MAX_DOC_TEXT_CHARS = 12_000  # Truncate document text before sending to the LLM.
 _MAX_LINK_TEXT_CHARS = 12_000  # Truncate fetched link text before summarizing.
 
-# The single shared SSRF-safe fetcher for link summarization (validation
-# before connecting, IP pinning, per-hop redirect re-validation, bounded
-# streaming — see services/safe_fetch.py). Do not add another fetcher.
+# The single shared SSRF-safe fetchers (validation before connecting,
+# IP pinning, per-hop redirect re-validation, bounded streaming — see
+# services/safe_fetch.py). Do not add another fetcher.
 _LINK_FETCHER = SafeFetcher(timeout_seconds=30)
+_MEDIA_FETCHER = SafeFetcher(timeout_seconds=120)
 
 # Regex to detect URLs in text messages. Matches http(s):// URLs that are
 # not surrounded by whitespace-only context (i.e. the message is "mostly a URL").
@@ -442,6 +443,13 @@ async def download_media(
     ``file://`` URLs are also supported: they are produced by Echo's own
     media resolvers (e.g. the WAHA decrypting resolver handing over
     pre-decrypted local files) and never originate from external input.
+
+    Remote retrieval goes through the ONE shared SSRF-safe fetcher
+    (:func:`echo_v2.services.safe_fetch.SafeFetcher.fetch`): public
+    HTTPS destinations only, every redirect hop re-validated before
+    connecting, DNS-rebinding protection through IP pinning, bounded
+    streaming with the same size cap, no cookies or credentials, and
+    sanitized errors (HTTP status codes only — never the signed URL).
     """
     parsed = urlparse(url)
     if parsed.scheme == "file":
@@ -456,31 +464,26 @@ async def download_media(
         return content
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise MediaSummaryError("media download URL must be an absolute HTTP(S) URL")
-    owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=120, follow_redirects=True)
+    from echo_v2.services.safe_fetch import (
+        FetchTooLargeError,
+        SafeFetchError,
+        UnsafeDestinationError,
+    )
+
     try:
-        try:
-            response = await client.get(url)
-            response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            # HTTPStatusError embeds the signed request URL — persist the
-            # status code only, never the URL.
-            raise MediaSummaryError(
-                f"media download returned HTTP {exc.response.status_code}"
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise MediaSummaryError(
-                f"media download failed ({type(exc).__name__})"
-            ) from exc
-        content = response.content
-        if len(content) > _MAX_DOWNLOAD_BYTES:
-            raise MediaSummaryError(
-                f"media download exceeded {_MAX_DOWNLOAD_BYTES} bytes: {len(content)}"
-            )
-        return content
-    finally:
-        if owns_client:
-            await client.aclose()
+        response = await _MEDIA_FETCHER.fetch(
+            url, max_bytes=_MAX_DOWNLOAD_BYTES, http_client=http_client
+        )
+    except FetchTooLargeError as exc:
+        raise MediaSummaryError(
+            f"media download exceeded {_MAX_DOWNLOAD_BYTES} bytes: {exc.at_least}"
+        ) from exc
+    except UnsafeDestinationError as exc:
+        raise MediaSummaryError(str(exc)) from exc
+    except SafeFetchError as exc:
+        # Status codes and exception class names only — never the URL.
+        raise MediaSummaryError(f"media download failed ({exc})") from exc
+    return response.content
 
 
 # --- Image summarization ---------------------------------------------------

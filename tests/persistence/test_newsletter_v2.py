@@ -16,10 +16,6 @@ from sqlalchemy import text
 
 from echo_v2.domain.guard_newsletter import NewsletterAssessment
 from echo_v2.domain.newsletter_v2 import (
-    NewsletterExtractedContent,
-    NewsletterLinkRecord,
-    NewsletterLinkStatus,
-    NewsletterMediaEvidence,
     NewsletterPostAssessment,
     NewsletterPostState,
     NewsletterSharedLinkRecord,
@@ -32,7 +28,6 @@ from echo_v2.persistence.postgres_guard_simple import (
     PostgresGuardSimpleAssessmentRepository,
 )
 from echo_v2.persistence.postgres_newsletter_v2 import (
-    PostgresNewsletterLinkRepository,
     PostgresNewsletterPostRepository,
     PostgresNewsletterSharedLinkCache,
 )
@@ -67,19 +62,6 @@ async def _child_and_connection(session_factory) -> tuple[str, str]:
     return child, connection_id
 
 
-def _link(child: str, message_id: str, index: int = 1, **kwargs):
-    base = {
-        "child_user_id": child,
-        "chat_id": CHANNEL,
-        "message_id": message_id,
-        "link_index": index,
-        "url": f"https://example.com/{message_id}/{index}",
-        "status": NewsletterLinkStatus.PENDING,
-    }
-    base.update(kwargs)
-    return NewsletterLinkRecord(**base)
-
-
 def _post(child: str, connection_id: str, message_id: str, **kwargs):
     base = {
         "child_user_id": child,
@@ -100,65 +82,6 @@ def _post(child: str, connection_id: str, message_id: str, **kwargs):
     }
     base.update(kwargs)
     return NewsletterPostAssessment(**base)
-
-
-async def test_link_repository_roundtrip_and_retry_state(session_factory, clean_db):
-    child, _connection = await _child_and_connection(session_factory)
-    repo = PostgresNewsletterLinkRepository(session_factory)
-    await repo.upsert_links(
-        [
-            _link(
-                child,
-                "m1",
-                status=NewsletterLinkStatus.AWAITING_RETRY,
-                attempts=2,
-                next_retry_at=NOW + timedelta(minutes=10),
-                error_code="fetch_failed",
-            ),
-            _link(
-                child,
-                "m1",
-                index=2,
-                status=NewsletterLinkStatus.FETCHED,
-                content_kind="webpage",
-                extracted=NewsletterExtractedContent(title="T", text="body"),
-                media_evidence=(
-                    NewsletterMediaEvidence(
-                        kind="image_description", status="available", text="img"
-                    ),
-                ),
-            ),
-        ]
-    )
-    stored = await repo.list_for_messages(
-        child_user_id=child, chat_id=CHANNEL, message_ids=["m1"]
-    )
-    assert [record.link_index for record in stored] == [1, 2]
-    first, second = stored
-    assert first.status is NewsletterLinkStatus.AWAITING_RETRY
-    assert first.attempts == 2
-    assert first.next_retry_at == NOW + timedelta(minutes=10)
-    assert second.status is NewsletterLinkStatus.FETCHED
-    assert second.extracted.title == "T"
-    assert second.media_evidence[0].text == "img"
-    # Update in place: the retry ladder advances on the same row.
-    await repo.upsert_links(
-        [
-            _link(
-                child,
-                "m1",
-                status=NewsletterLinkStatus.INACCESSIBLE,
-                attempts=5,
-                error_code="fetch_failed",
-            )
-        ]
-    )
-    stored = await repo.list_for_messages(
-        child_user_id=child, chat_id=CHANNEL, message_ids=["m1"]
-    )
-    assert stored[0].status is NewsletterLinkStatus.INACCESSIBLE
-    assert stored[0].attempts == 5
-    assert stored[0].next_retry_at is None
 
 
 async def test_post_repository_roundtrip(session_factory, clean_db):
@@ -210,11 +133,9 @@ async def test_shared_cache_ttl_versioning_and_isolation(session_factory, clean_
             content_kind="webpage",
             destination_domain="example.com",
             resolved_url="https://example.com/x",
-            extracted=NewsletterExtractedContent(title="T", text="body"),
+            extracted={"title": "T", "description": "", "text": "body"},
             media_evidence=(
-                NewsletterMediaEvidence(
-                    kind="image_description", status="available", text="img"
-                ),
+                {"kind": "image_description", "status": "available", "text": "img"},
             ),
             fetched_at=NOW,
         )

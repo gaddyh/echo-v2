@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
@@ -1087,3 +1088,118 @@ async def test_derived_text_refusal_never_persists_raw_text() -> None:
     assert record.status is EnrichmentStatus.FAILED
     assert result.effective_text == ""
     assert "review_required" in (record.error or "")
+
+
+# --- LINK_EVIDENCE target (multi-link, budget deferral) ----------------------
+
+
+class _StubProducer:
+    def __init__(self, *, fail: Exception | None = None) -> None:
+        self.calls: list = []
+        self.fail = fail
+
+    async def produce(self, message, *, image_budget=None, now=None):
+
+        self.calls.append(message.id)
+        if self.fail is not None:
+            raise self.fail
+        return '{"version": "v", "links": []}'
+
+
+def _msg(message_id: str, *, text: str | None = None) -> Message:
+    return Message(
+        id=message_id,
+        user_id="user",
+        connection_id="connection",
+        chat_id="chat@c.us",
+        provider_message_id=message_id,
+        direction=MessageDirection.INBOUND,
+        sender_id="sender",
+        timestamp=datetime.now(timezone.utc),
+        message_type="text",
+        text=text if text is not None else message_id,
+    )
+
+
+def _link_service(producer, **kwargs):
+    return MediaEnrichmentService(
+        message_repo=None,  # type: ignore[arg-type]
+        enrichment_repo=InMemoryMessageEnrichmentRepository(),
+        link_evidence_producer=producer,
+        link_evidence_version="link-v1",
+        **kwargs,
+    )
+
+
+async def test_link_evidence_row_completes_and_is_cached():
+    producer = _StubProducer()
+    service = _link_service(producer)
+    message = _msg("m1", text="see https://example.com/a")
+    [result] = await service.enrich([message])
+    assert result.link_evidence is not None
+    assert result.link_evidence.status is EnrichmentStatus.COMPLETED
+    assert result.link_evidence.kind is EnrichmentKind.LINK_EVIDENCE
+    assert json.loads(result.link_evidence.text) == {"version": "v", "links": []}
+    # Second enrichment: cache hit, no new producer call.
+    [again] = await service.enrich([message])
+    assert again.link_evidence.status is EnrichmentStatus.COMPLETED
+    assert producer.calls == ["m1"]
+
+
+async def test_budget_deferral_consumes_no_failed_attempt():
+    from echo_v2.services.link_evidence import LinkBudgetDeferred
+
+    producer = _StubProducer(fail=LinkBudgetDeferred("budget"))
+    service = _link_service(producer, retry_base_seconds=600)
+    message = _msg("m1", text="see https://example.com/a")
+    [result] = await service.enrich([message])
+    assert result.link_evidence is not None
+    assert result.link_evidence.status is EnrichmentStatus.PENDING
+    assert result.link_evidence.error == "budget_deferred"
+    # No attempt consumed: repeated deferrals never exhaust the ladder.
+    for _ in range(5):
+        [result] = await service.enrich([message])
+        assert result.link_evidence.attempts == 0
+
+
+async def test_link_budget_gate_skips_before_claiming():
+    producer = _StubProducer()
+    service = _link_service(producer, link_budget_per_batch=1)
+    first = _msg("m1", text="see https://example.com/a")
+    second = _msg("m2", text="see https://example.com/b")
+    results = await service.enrich([first, second])
+    # Only the first message's link work ran; the second stayed
+    # untouched (no row, no attempt — eligible again next batch).
+    assert producer.calls == ["m1"]
+    assert results[0].link_evidence is not None
+    assert results[1].link_evidence is None
+
+
+async def test_retryable_link_failure_uses_the_failure_ladder():
+    from echo_v2.services.media_summarizer import MediaSummaryError
+
+    producer = _StubProducer(fail=MediaSummaryError("link fetch failed"))
+    service = _link_service(producer, max_attempts=2, retry_base_seconds=60)
+    message = _msg("m1", text="see https://example.com/a")
+    [result] = await service.enrich([message])
+    assert result.link_evidence.status is EnrichmentStatus.FAILED
+    assert result.link_evidence.attempts == 1
+    assert result.link_evidence.next_retry_at is not None
+    # Before the backoff elapses the row defers (no new attempt).
+    [result] = await service.enrich([message])
+    assert result.link_evidence.status is EnrichmentStatus.FAILED
+    assert result.link_evidence.attempts == 1
+    assert producer.calls == ["m1"]  # not re-submitted before due
+
+
+async def test_no_urls_no_link_row_and_link_summary_skipped():
+    producer = _StubProducer()
+    service = _link_service(producer)
+    plain = _msg("m1", text="no links here")
+    linky = _msg("m2", text="check https://example.com/x")
+    results = await service.enrich([plain, linky])
+    assert results[0].link_evidence is None  # no URLs -> no link target
+    assert results[1].link_evidence is not None
+    # With the producer configured, text-with-URL messages never target
+    # the first-URL LINK_SUMMARY (the structured row replaces it).
+    assert results[1].enrichment is None

@@ -3847,6 +3847,12 @@ class NewsletterSharedLinkCacheRow(Base):
         JSONB, nullable=False, server_default=text("'[]'::jsonb")
     )
     error_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    complete: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+    planned_images: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
     fetched_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False
     )
@@ -3953,73 +3959,6 @@ class NewsletterPostAssessmentRow(Base):
         ),
         Index(
             "ix_newsletter_posts_next_retry",
-            "child_user_id",
-            "chat_id",
-            "next_retry_at",
-        ),
-    )
-
-
-class NewsletterPostLinkRow(Base):
-    """Per-post link inspection state (child-scoped, never shared).
-
-    ``link_index`` is the 1-based order of first appearance of the URL
-    in the post's immutable original content — stable across retries,
-    restarts and day boundaries.
-    """
-
-    __tablename__ = "newsletter_post_links"
-
-    id: Mapped[str] = mapped_column(
-        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
-    )
-    child_user_id: Mapped[str] = mapped_column(
-        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
-    )
-    chat_id: Mapped[str] = mapped_column(Text, nullable=False)
-    message_id: Mapped[str] = mapped_column(Text, nullable=False)
-    link_index: Mapped[int] = mapped_column(Integer, nullable=False)
-    url: Mapped[str] = mapped_column(Text, nullable=False)
-    status: Mapped[str] = mapped_column(Text, nullable=False)
-    content_kind: Mapped[str] = mapped_column(
-        Text, nullable=False, server_default="unknown"
-    )
-    destination_domain: Mapped[str | None] = mapped_column(Text, nullable=True)
-    resolved_url: Mapped[str | None] = mapped_column(Text, nullable=True)
-    extracted: Mapped[dict[str, Any]] = mapped_column(
-        JSONB, nullable=False, server_default=text("'{}'::jsonb")
-    )
-    media_evidence: Mapped[list[dict[str, Any]]] = mapped_column(
-        JSONB, nullable=False, server_default=text("'[]'::jsonb")
-    )
-    error_code: Mapped[str | None] = mapped_column(Text, nullable=True)
-    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
-    next_retry_at: Mapped[datetime | None] = mapped_column(
-        TIMESTAMP(timezone=True), nullable=True
-    )
-    cache_hit: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, server_default=text("false")
-    )
-    fetched_at: Mapped[datetime | None] = mapped_column(
-        TIMESTAMP(timezone=True), nullable=True
-    )
-    created_at: Mapped[datetime] = mapped_column(
-        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
-    )
-    updated_at: Mapped[datetime] = mapped_column(
-        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
-    )
-
-    __table_args__ = (
-        UniqueConstraint(
-            "child_user_id",
-            "chat_id",
-            "message_id",
-            "link_index",
-            name="uq_newsletter_links_child_chat_message_index",
-        ),
-        Index(
-            "ix_newsletter_links_next_retry",
             "child_user_id",
             "chat_id",
             "next_retry_at",

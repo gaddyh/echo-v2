@@ -1,32 +1,29 @@
-"""Newsletter V2 per-post assessments and link records.
+"""Newsletter V2 per-post assessments.
 
 Revision ID: 0096_newsletter_v2_posts
 Revises: 0095_newsletter_link_cache
 
-Per-post persistence for the GuardMyTeen Newsletter V2 integration
-(steps B–C). Posts are independent broadcast items — each post's
-decision and retry eligibility persist independently:
+Per-post persistence for the GuardMyTeen Newsletter V2 integration.
+Posts are independent broadcast items — each post's decision and retry
+eligibility persist independently in ``newsletter_post_assessments``
+(one row per child, chat, post message): the current notification
+decision (when the post has one), the derived evidence availability,
+and the operational state (``fully_assessed`` / ``partially_assessed``
+/ ``awaiting_evidence`` / ``terminally_unavailable`` /
+``semantically_unresolved``). Completed states mark the message
+Guard-processed; ``awaiting_evidence`` posts stay pending for
+reevaluation when new evidence arrives (never silently completed by a
+no-alert decision, never treated as negatives).
 
-- ``newsletter_post_assessments`` — one row per (child, chat, post
-  message): the current notification decision (when the post has
-  one), the derived evidence availability, and the operational state
-  (``fully_assessed`` / ``partially_assessed`` /
-  ``awaiting_evidence`` / ``terminally_unavailable`` /
-  ``semantically_unresolved``). Completed states mark the message
-  Guard-processed; ``awaiting_evidence`` posts stay pending for
-  reevaluation when new evidence arrives (never silently completed by
-  a no-alert decision, never treated as negatives).
-- ``newsletter_post_links`` — one row per (child, chat, post message,
-  link index): the original URL and its inspection state with bounded
-  retry scheduling (attempts, ``next_retry_at``). ``link_index`` is
-  the order of first appearance in the post's immutable original
-  content, so per-post link references stay stable across retries,
-  restarts and day boundaries.
+Link inspection state lives in the EXISTING ``message_enrichments``
+machinery (the Media Enricher's LINK_EVIDENCE kind under its own
+enrichment version — one enrichment mechanism, multiple consumers);
+there is deliberately no separate per-post links table. The
+cross-child shared link cache is migration ``0095``.
 
-Both tables are child-scoped (never shared across children — that is
-the separate eligibility-screened shared cache). Additive and
-backward-compatible: created empty; only the Newsletter V2 pipeline
-(``GUARD_NEWSLETTER_ANALYZER_V2_ENABLED``, default off) writes here.
+Additive and backward-compatible: created empty; only the Newsletter V2
+pipeline (``GUARD_NEWSLETTER_ANALYZER_V2_ENABLED``, default off) writes
+here.
 """
 
 from __future__ import annotations
@@ -41,7 +38,6 @@ branch_labels = None
 depends_on = None
 
 _POSTS = "newsletter_post_assessments"
-_LINKS = "newsletter_post_links"
 
 
 def upgrade() -> None:
@@ -155,80 +151,8 @@ def upgrade() -> None:
         ["child_user_id", "chat_id", "next_retry_at"],
     )
 
-    op.create_table(
-        _LINKS,
-        sa.Column(
-            "id", UUID, primary_key=True, server_default=sa.text("gen_random_uuid()")
-        ),
-        sa.Column(
-            "child_user_id",
-            UUID,
-            sa.ForeignKey("users.id", ondelete="CASCADE"),
-            nullable=False,
-        ),
-        sa.Column("chat_id", sa.Text, nullable=False),
-        sa.Column("message_id", sa.Text, nullable=False),
-        sa.Column("link_index", sa.Integer, nullable=False),
-        sa.Column("url", sa.Text, nullable=False),
-        sa.Column("status", sa.Text, nullable=False),
-        sa.Column("content_kind", sa.Text, nullable=False, server_default="unknown"),
-        sa.Column("destination_domain", sa.Text, nullable=True),
-        sa.Column("resolved_url", sa.Text, nullable=True),
-        sa.Column(
-            "extracted", JSONB, nullable=False, server_default=sa.text("'{}'::jsonb")
-        ),
-        sa.Column(
-            "media_evidence",
-            JSONB,
-            nullable=False,
-            server_default=sa.text("'[]'::jsonb"),
-        ),
-        sa.Column("error_code", sa.Text, nullable=True),
-        sa.Column("attempts", sa.Integer, nullable=False, server_default=sa.text("0")),
-        sa.Column("next_retry_at", sa.TIMESTAMP(timezone=True), nullable=True),
-        sa.Column(
-            "cache_hit", sa.Boolean, nullable=False, server_default=sa.text("false")
-        ),
-        sa.Column("fetched_at", sa.TIMESTAMP(timezone=True), nullable=True),
-        sa.Column(
-            "created_at",
-            sa.TIMESTAMP(timezone=True),
-            nullable=False,
-            server_default=sa.text("now()"),
-        ),
-        sa.Column(
-            "updated_at",
-            sa.TIMESTAMP(timezone=True),
-            nullable=False,
-            server_default=sa.text("now()"),
-        ),
-        sa.UniqueConstraint(
-            "child_user_id",
-            "chat_id",
-            "message_id",
-            "link_index",
-            name="uq_newsletter_links_child_chat_message_index",
-        ),
-        sa.CheckConstraint(
-            "status IN ('pending', 'fetched', 'awaiting_retry', "
-            "'deferred_budget', 'inaccessible')",
-            name="newsletter_links_status_check",
-        ),
-        sa.CheckConstraint(
-            "content_kind IN ('webpage', 'image', 'video', 'audio', 'document', 'unknown')",
-            name="newsletter_links_content_kind_check",
-        ),
-    )
-    op.create_index(
-        "ix_newsletter_links_next_retry",
-        _LINKS,
-        ["child_user_id", "chat_id", "next_retry_at"],
-    )
-
 
 def downgrade() -> None:
-    op.drop_index("ix_newsletter_links_next_retry", table_name=_LINKS)
-    op.drop_table(_LINKS)
     op.drop_index("ix_newsletter_posts_next_retry", table_name=_POSTS)
     op.drop_index("ix_newsletter_posts_awaiting", table_name=_POSTS)
     op.drop_table(_POSTS)

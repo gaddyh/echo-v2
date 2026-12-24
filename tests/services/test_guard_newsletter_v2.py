@@ -8,6 +8,7 @@ invented here). No network or model calls are made.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,17 +24,51 @@ from echo_v2.domain.media_enrichment import (
     EnrichmentStatus,
     MessageEnrichment,
 )
+
+LINK_VERSION = "2026-12-24.link-evidence.1"
+
+
+def link_payload(
+    index: int = 1,
+    url: str = "https://example.com/a",
+    status: str = "fetched",
+    **kwargs,
+) -> dict:
+    payload = {
+        "index": index,
+        "url": url,
+        "status": status,
+        "content_kind": "webpage",
+        "title": "",
+        "description": "",
+        "text": "",
+        "images": [],
+    }
+    payload.update(kwargs)
+    return payload
+
+
+def link_row(
+    links: list[dict],
+    *,
+    status: EnrichmentStatus = EnrichmentStatus.COMPLETED,
+    next_retry_at=None,
+) -> MessageEnrichment:
+    return MessageEnrichment(
+        message_id="",
+        enrichment_version=LINK_VERSION,
+        status=status,
+        kind=EnrichmentKind.LINK_EVIDENCE,
+        text=json.dumps({"version": LINK_VERSION, "links": links}),
+        next_retry_at=next_retry_at,
+    )
+
+
 from echo_v2.domain.newsletter_v2 import (
-    NewsletterExtractedContent,
-    NewsletterLinkRecord,
-    NewsletterLinkStatus,
     NewsletterPostState,
 )
 from echo_v2.persistence.chat_repositories import InMemoryMessageRepository
-from echo_v2.persistence.newsletter_v2 import (
-    InMemoryNewsletterLinkRepository,
-    InMemoryNewsletterPostRepository,
-)
+from echo_v2.persistence.newsletter_v2 import InMemoryNewsletterPostRepository
 from echo_v2.ports.whatsapp import MessageDirection
 from echo_v2.services.guard_newsletter_v2 import (
     DEFAULT_NEWSLETTER_V2_BATCH_SIZE,
@@ -73,7 +108,12 @@ def channel_message(
 
 @dataclass
 class FakeEnrichmentService:
+    """Stands in for the Media Enricher: media enrichments plus the
+    structured LINK_EVIDENCE rows (payload JSON under the link
+    version, exactly as the real service stores them)."""
+
     enrichments: dict[str, MessageEnrichment] = field(default_factory=dict)
+    link_rows: dict[str, MessageEnrichment] = field(default_factory=dict)
 
     async def enrich(self, messages: list[Message]) -> list[Any]:
         return [
@@ -87,6 +127,7 @@ class FakeEnrichmentService:
                     is EnrichmentStatus.COMPLETED
                     else message.text or ""
                 ),
+                link_evidence=self.link_rows.get(message.id),
             )
             for message in messages
         ]
@@ -97,6 +138,7 @@ class _EnrichedView:
     message: Message
     enrichment: MessageEnrichment | None
     effective_text: str
+    link_evidence: MessageEnrichment | None = None
 
 
 @dataclass
@@ -112,26 +154,6 @@ class FakeEngine:
         if not self.responses:
             raise AssertionError("no canned response")
         return self.responses.pop(0)
-
-
-@dataclass
-class StubInspector:
-    """The processor only calls ``inspect(records, child_user_id=, now=)``."""
-
-    records_by_message: dict[str, list[NewsletterLinkRecord]] = field(
-        default_factory=dict
-    )
-
-    async def inspect(
-        self,
-        records: list[NewsletterLinkRecord],
-        *,
-        child_user_id: str | None = None,
-        now: datetime | None = None,
-    ) -> list[NewsletterLinkRecord]:
-        for record in records:
-            self.records_by_message.setdefault(record.message_id, []).append(record)
-        return records
 
 
 def _response(
@@ -180,16 +202,12 @@ def processor(
     messages: InMemoryMessageRepository,
     engine: FakeEngine,
     *,
-    inspector: StubInspector | None = None,
-    links: InMemoryNewsletterLinkRepository | None = None,
     posts: InMemoryNewsletterPostRepository | None = None,
     enrichment: FakeEnrichmentService | None = None,
 ) -> GuardNewsletterV2Processor:
     return GuardNewsletterV2Processor(
         message_repo=messages,
         engine=engine,
-        link_inspector=inspector or StubInspector(),
-        link_repo=links or InMemoryNewsletterLinkRepository(),
         post_repo=posts or InMemoryNewsletterPostRepository(),
         enrichment_service=enrichment or FakeEnrichmentService(),
     )
@@ -255,34 +273,8 @@ async def test_builds_contract_conformant_request_with_links_and_media() -> None
             )
         ]
     )
-    links = InMemoryNewsletterLinkRepository()
-    # Pre-existing inspection state: link 1 fetched, link 2 deferred.
-    await links.upsert_links(
-        [
-            NewsletterLinkRecord(
-                child_user_id="child",
-                chat_id=CHANNEL,
-                message_id="m1",
-                link_index=1,
-                url="https://example.com/a",
-                status=NewsletterLinkStatus.FETCHED,
-                content_kind="webpage",
-                destination_domain="example.com",
-                resolved_url="https://example.com/a",
-                extracted=NewsletterExtractedContent(
-                    title="Prizes", text="send payment details"
-                ),
-            ),
-            NewsletterLinkRecord(
-                child_user_id="child",
-                chat_id=CHANNEL,
-                message_id="m1",
-                link_index=2,
-                url="https://example.com/b",
-                status=NewsletterLinkStatus.DEFERRED_BUDGET,
-            ),
-        ]
-    )
+    # Pre-existing inspection state (the Media Enricher's LINK_EVIDENCE
+    # rows): link 1 fetched, link 2 budget-deferred (pending).
     enrichment = FakeEnrichmentService(
         {
             "m2": MessageEnrichment(
@@ -292,9 +284,26 @@ async def test_builds_contract_conformant_request_with_links_and_media() -> None
                 kind=EnrichmentKind.MEDIA_SUMMARY,
                 text="a photo of a party flyer",
             )
-        }
+        },
+        link_rows={
+            "m1": link_row(
+                [
+                    link_payload(
+                        1,
+                        "https://example.com/a",
+                        status="fetched",
+                        content_kind="webpage",
+                        destination_domain="example.com",
+                        resolved_url="https://example.com/a",
+                        title="Prizes",
+                        text="send payment details",
+                    ),
+                    link_payload(2, "https://example.com/b", status="deferred_budget"),
+                ]
+            )
+        },
     )
-    proc = processor(messages, engine, links=links, enrichment=enrichment)
+    proc = processor(messages, engine, enrichment=enrichment)
     prepared = await proc.process_with_context(
         child_user_id="child",
         connection_id="connection",
@@ -354,8 +363,10 @@ async def test_document_text_folds_into_post_text() -> None:
     post = engine.requests[0].posts[0]
     assert "see attached" in post.original_text
     assert "flyer content" in post.original_text
-    # Document-derived URLs are extracted as links.
-    assert [link.url for link in post.links] == ["https://example.com/flyer"]
+    # Document-derived text folds into the post text (visible to the
+    # analyzer as content); URLs inside document text are not
+    # separately inspected links (documented limitation — the LINK
+    # evidence target extracts from the message text/captions).
 
 
 # --- result mapping: the five operational states ------------------------------
@@ -380,37 +391,19 @@ async def test_state_mapping_all_five_operational_states() -> None:
         )
     )
     await messages.save(channel_message("m5", BASE + timedelta(minutes=4), text=""))
-    links = InMemoryNewsletterLinkRepository()
-    await links.upsert_links(
-        [
-            NewsletterLinkRecord(
-                child_user_id="child",
-                chat_id=CHANNEL,
-                message_id="m1",
-                link_index=1,
-                url="https://example.com/a",
-                status=NewsletterLinkStatus.FETCHED,
-                extracted=NewsletterExtractedContent(text="payment scam"),
-            ),
-            NewsletterLinkRecord(
-                child_user_id="child",
-                chat_id=CHANNEL,
-                message_id="m3",
-                link_index=1,
-                url="https://example.com/x",
-                status=NewsletterLinkStatus.AWAITING_RETRY,
-                next_retry_at=BASE + timedelta(minutes=10),
-            ),
-            NewsletterLinkRecord(
-                child_user_id="child",
-                chat_id=CHANNEL,
-                message_id="m4",
-                link_index=1,
-                url="https://example.com/y",
-                status=NewsletterLinkStatus.INACCESSIBLE,
-            ),
-        ]
-    )
+    # Link evidence rows from the Media Enricher: m1 fetched, m3
+    # retryable (row FAILED with a backoff), m4 terminally inaccessible.
+    link_rows = {
+        "m1": link_row([link_payload(1, "https://example.com/a", text="payment scam")]),
+        "m3": link_row(
+            [link_payload(1, "https://example.com/x", status="awaiting_retry")],
+            status=EnrichmentStatus.FAILED,
+            next_retry_at=BASE + timedelta(minutes=10),
+        ),
+        "m4": link_row(
+            [link_payload(1, "https://example.com/y", status="inaccessible")],
+        ),
+    }
     engine = FakeEngine(
         responses=[
             _response(
@@ -429,7 +422,9 @@ async def test_state_mapping_all_five_operational_states() -> None:
             )
         ]
     )
-    proc = processor(messages, engine, links=links)
+    proc = processor(
+        messages, engine, enrichment=FakeEnrichmentService(link_rows=link_rows)
+    )
     prepared = await proc.process_with_context(
         child_user_id="child",
         connection_id="connection",
@@ -466,29 +461,14 @@ async def test_window_aggregates_only_positive_posts() -> None:
             "m3", BASE + timedelta(minutes=2), text="pending https://example.com/x"
         )
     )
-    links = InMemoryNewsletterLinkRepository()
-    await links.upsert_links(
-        [
-            NewsletterLinkRecord(
-                child_user_id="child",
-                chat_id=CHANNEL,
-                message_id="m1",
-                link_index=1,
-                url="https://example.com/a",
-                status=NewsletterLinkStatus.FETCHED,
-                extracted=NewsletterExtractedContent(text="scam content"),
-            ),
-            NewsletterLinkRecord(
-                child_user_id="child",
-                chat_id=CHANNEL,
-                message_id="m3",
-                link_index=1,
-                url="https://example.com/x",
-                status=NewsletterLinkStatus.DEFERRED_BUDGET,
-                next_retry_at=BASE + timedelta(minutes=10),
-            ),
-        ]
-    )
+    link_rows = {
+        "m1": link_row([link_payload(1, "https://example.com/a", text="scam content")]),
+        "m3": link_row(
+            [link_payload(1, "https://example.com/x", status="deferred_budget")],
+            status=EnrichmentStatus.PENDING,
+            next_retry_at=BASE + timedelta(minutes=10),
+        ),
+    }
     engine = FakeEngine(
         responses=[
             _response(
@@ -506,7 +486,9 @@ async def test_window_aggregates_only_positive_posts() -> None:
             )
         ]
     )
-    proc = processor(messages, engine, links=links)
+    proc = processor(
+        messages, engine, enrichment=FakeEnrichmentService(link_rows=link_rows)
+    )
     prepared = await proc.process_with_context(
         child_user_id="child",
         connection_id="connection",
@@ -537,27 +519,25 @@ async def test_window_aggregates_only_positive_posts() -> None:
 async def test_pending_only_window_never_alerts_and_defers() -> None:
     messages = InMemoryMessageRepository()
     await messages.save(channel_message("m1", BASE, text="see https://example.com/x"))
-    links = InMemoryNewsletterLinkRepository()
-    await links.upsert_links(
-        [
-            NewsletterLinkRecord(
-                child_user_id="child",
-                chat_id=CHANNEL,
-                message_id="m1",
-                link_index=1,
-                url="https://example.com/x",
-                status=NewsletterLinkStatus.DEFERRED_BUDGET,
-                next_retry_at=BASE + timedelta(minutes=30),
-            )
-        ]
-    )
+    link_rows = {
+        "m1": link_row(
+            [link_payload(1, "https://example.com/x", status="deferred_budget")],
+            status=EnrichmentStatus.PENDING,
+            next_retry_at=BASE + timedelta(minutes=30),
+        )
+    }
     posts = InMemoryNewsletterPostRepository()
     engine = FakeEngine(
         responses=[
             _response([_result("M1", evidence_status="pending", missing=["M1:L1"])])
         ]
     )
-    proc = processor(messages, engine, links=links, posts=posts)
+    proc = processor(
+        messages,
+        engine,
+        posts=posts,
+        enrichment=FakeEnrichmentService(link_rows=link_rows),
+    )
     first = await proc.process_with_context(
         child_user_id="child",
         connection_id="connection",
@@ -625,17 +605,11 @@ async def test_pending_only_window_never_alerts_and_defers() -> None:
 async def test_new_evidence_re_enables_analysis() -> None:
     messages = InMemoryMessageRepository()
     await messages.save(channel_message("m1", BASE, text="see https://example.com/x"))
-    links = InMemoryNewsletterLinkRepository()
-    fetched = NewsletterLinkRecord(
-        child_user_id="child",
-        chat_id=CHANNEL,
-        message_id="m1",
-        link_index=1,
-        url="https://example.com/x",
-        status=NewsletterLinkStatus.FETCHED,
-        extracted=NewsletterExtractedContent(text="drug sale solicitation"),
-    )
-    await links.upsert_links([fetched])
+    link_rows = {
+        "m1": link_row(
+            [link_payload(1, "https://example.com/x", text="drug sale solicitation")]
+        )
+    }
     posts = InMemoryNewsletterPostRepository()
     from echo_v2.domain.newsletter_v2 import NewsletterPostAssessment
 
@@ -668,7 +642,12 @@ async def test_new_evidence_re_enables_analysis() -> None:
             )
         ]
     )
-    proc = processor(messages, engine, links=links, posts=posts)
+    proc = processor(
+        messages,
+        engine,
+        posts=posts,
+        enrichment=FakeEnrichmentService(link_rows=link_rows),
+    )
     prepared = await proc.process_with_context(
         child_user_id="child",
         connection_id="connection",
@@ -743,20 +722,13 @@ async def test_one_posts_result_never_affects_another_retry() -> None:
     await messages.save(
         channel_message("m2", BASE + timedelta(minutes=1), text="https://example.com/x")
     )
-    links = InMemoryNewsletterLinkRepository()
-    await links.upsert_links(
-        [
-            NewsletterLinkRecord(
-                child_user_id="child",
-                chat_id=CHANNEL,
-                message_id="m2",
-                link_index=1,
-                url="https://example.com/x",
-                status=NewsletterLinkStatus.DEFERRED_BUDGET,
-                next_retry_at=BASE + timedelta(minutes=15),
-            )
-        ]
-    )
+    link_rows = {
+        "m2": link_row(
+            [link_payload(1, "https://example.com/x", status="deferred_budget")],
+            status=EnrichmentStatus.PENDING,
+            next_retry_at=BASE + timedelta(minutes=15),
+        )
+    }
     engine = FakeEngine(
         responses=[
             _response(
@@ -772,7 +744,9 @@ async def test_one_posts_result_never_affects_another_retry() -> None:
             )
         ]
     )
-    proc = processor(messages, engine, links=links)
+    proc = processor(
+        messages, engine, enrichment=FakeEnrichmentService(link_rows=link_rows)
+    )
     prepared = await proc.process_with_context(
         child_user_id="child",
         connection_id="connection",
@@ -787,16 +761,25 @@ async def test_one_posts_result_never_affects_another_retry() -> None:
     assert by_id["m2"].next_retry_at == BASE + timedelta(minutes=15)
 
 
-async def test_link_persistence_survives_restart() -> None:
-    """Link records persist through the shared repo: a second processor
-    instance (simulated restart) sees the same stable link references."""
+async def test_stable_link_references_across_restart() -> None:
+    """Link references stay stable across processor restarts: the Media
+    Enricher's LINK_EVIDENCE rows (payload order) are the source, and
+    the derived per-post refs keep the 1-based extraction order."""
     messages = InMemoryMessageRepository()
     await messages.save(
         channel_message("m1", BASE, text="https://example.com/a https://example.com/b")
     )
-    links = InMemoryNewsletterLinkRepository()
+    link_rows = {
+        "m1": link_row(
+            [
+                link_payload(1, "https://example.com/a", status="fetched"),
+                link_payload(2, "https://example.com/b", status="fetched"),
+            ]
+        )
+    }
+    service = FakeEnrichmentService(link_rows=link_rows)
     engine = FakeEngine(responses=[_response([_result("M1")])])
-    first = processor(messages, engine, links=links)
+    first = processor(messages, engine, enrichment=service)
     prepared_one = await first.process_with_context(
         child_user_id="child",
         connection_id="connection",
@@ -805,18 +788,10 @@ async def test_link_persistence_survives_restart() -> None:
         as_of=BASE,
     )
     assert prepared_one is not None
-    stored = await links.list_for_messages(
-        child_user_id="child", chat_id=CHANNEL, message_ids=["m1"]
-    )
-    assert [record.link_index for record in stored] == [1, 2]
-    assert [record.url for record in stored] == [
-        "https://example.com/a",
-        "https://example.com/b",
-    ]
-    # Restart: a fresh processor over the same repos keeps stable refs.
+    # Restart: a fresh processor over the same enrichment rows.
     engine_two = FakeEngine(responses=[_response([_result("M1")])])
     posts = InMemoryNewsletterPostRepository()
-    second = processor(messages, engine_two, links=links, posts=posts)
+    second = processor(messages, engine_two, posts=posts, enrichment=service)
     prepared_two = await second.process_with_context(
         child_user_id="child",
         connection_id="connection",
@@ -825,10 +800,15 @@ async def test_link_persistence_survives_restart() -> None:
         as_of=BASE + timedelta(minutes=1),
     )
     assert prepared_two is not None
-    stored_again = await links.list_for_messages(
-        child_user_id="child", chat_id=CHANNEL, message_ids=["m1"]
-    )
-    assert [record.link_index for record in stored_again] == [1, 2]
+    request_two = engine_two.requests[0]
+    assert [link.ref for link in request_two.posts[0].links] == [
+        "M1:L1",
+        "M1:L2",
+    ]
+    assert [link.url for link in request_two.posts[0].links] == [
+        "https://example.com/a",
+        "https://example.com/b",
+    ]
 
 
 async def test_max_posts_bounds_the_window() -> None:
@@ -841,8 +821,6 @@ async def test_max_posts_bounds_the_window() -> None:
     proc = GuardNewsletterV2Processor(
         message_repo=messages,
         engine=engine,
-        link_inspector=StubInspector(),
-        link_repo=InMemoryNewsletterLinkRepository(),
         post_repo=InMemoryNewsletterPostRepository(),
         enrichment_service=FakeEnrichmentService(),
         max_new_posts=5,
@@ -861,23 +839,15 @@ async def test_max_posts_bounds_the_window() -> None:
 async def test_diagnostics_carry_observability_dimensions() -> None:
     messages = InMemoryMessageRepository()
     await messages.save(channel_message("m1", BASE, text="hi https://example.com/a"))
-    links = InMemoryNewsletterLinkRepository()
-    await links.upsert_links(
-        [
-            NewsletterLinkRecord(
-                child_user_id="child",
-                chat_id=CHANNEL,
-                message_id="m1",
-                link_index=1,
-                url="https://example.com/a",
-                status=NewsletterLinkStatus.FETCHED,
-                cache_hit=True,
-                extracted=NewsletterExtractedContent(text="x"),
-            )
-        ]
-    )
+    link_rows = {
+        "m1": link_row(
+            [link_payload(1, "https://example.com/a", text="x", cache_hit=True)]
+        )
+    }
     engine = FakeEngine(responses=[_response([_result("M1")])])
-    proc = processor(messages, engine, links=links)
+    proc = processor(
+        messages, engine, enrichment=FakeEnrichmentService(link_rows=link_rows)
+    )
     prepared = await proc.process_with_context(
         child_user_id="child",
         connection_id="connection",

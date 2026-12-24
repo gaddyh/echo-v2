@@ -68,25 +68,20 @@ from echo_v2.domain.ai_usage_event import AiUsageStatus, AiUsageType
 from echo_v2.domain.chat import Message
 from echo_v2.domain.guard_newsletter import NewsletterAssessment
 from echo_v2.domain.guard_simple import SimpleConversation, SimpleConversationMessage
-from echo_v2.domain.media_enrichment import MessageEnrichment
+from echo_v2.domain.media_enrichment import EnrichmentStatus, MessageEnrichment
 from echo_v2.domain.newsletter_v2 import (
     NEWSLETTER_POST_COMPLETED_STATES,
+    NewsletterExtractedContent,
     NewsletterLinkRecord,
     NewsletterLinkStatus,
+    NewsletterMediaEvidence,
     NewsletterPostAssessment,
     NewsletterPostState,
 )
 from echo_v2.persistence.chat_repositories import MessageRepository
-from echo_v2.persistence.newsletter_v2 import (
-    NewsletterLinkRepository,
-    NewsletterPostRepository,
-)
+from echo_v2.persistence.newsletter_v2 import NewsletterPostRepository
+from echo_v2.services.link_evidence import message_urls
 from echo_v2.services.media_summarizer import extract_urls
-from echo_v2.services.newsletter_link_inspector import (
-    NewsletterLinkInspector,
-    enrichment_media_evidence,
-    extract_post_urls,
-)
 
 __all__ = [
     "DEFAULT_NEWSLETTER_V2_BATCH_SIZE",
@@ -265,7 +260,8 @@ class _PostDraft:
     message: Message
     enrichment: MessageEnrichment | None
     effective_text: str
-    links: tuple[NewsletterLinkRecord, ...]
+    link_evidence: MessageEnrichment | None = None
+    links: tuple[NewsletterLinkRecord, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -289,8 +285,6 @@ class GuardNewsletterV2Processor:
         *,
         message_repo: MessageRepository,
         engine: _Engine,
-        link_inspector: NewsletterLinkInspector,
-        link_repo: NewsletterLinkRepository,
         post_repo: NewsletterPostRepository,
         timezone_resolver: ChildTimezoneResolver | None = None,
         enrichment_service: Any | None = None,
@@ -306,8 +300,6 @@ class GuardNewsletterV2Processor:
             raise ValueError("max_analyzer_attempts must be positive")
         self._messages = message_repo
         self._engine = engine
-        self._inspector = link_inspector
-        self._links = link_repo
         self._posts = post_repo
         self._timezone_resolver = timezone_resolver
         self._enrichment = enrichment_service
@@ -337,39 +329,11 @@ class GuardNewsletterV2Processor:
             if self._enrichment is not None
             else [_Enriched(message, None, message.text or "") for message in pending]
         )
+        # The Media Enricher owns link inspection (claiming, retries,
+        # backoff, shared cache) — the structured per-link evidence
+        # arrives as the LINK_EVIDENCE enrichment row on each message.
         drafts = [self._draft(item) for item in enriched]
         message_ids = [draft.message.id for draft in drafts]
-        prior_links = await self._links.list_for_messages(
-            child_user_id=child_user_id, chat_id=chat_id, message_ids=message_ids
-        )
-        link_records = self._merge_link_records(
-            drafts, prior_links, child_user_id, chat_id
-        )
-        due = [record for records in link_records.values() for record in records]
-        inspected = await self._inspector.inspect(
-            due, child_user_id=child_user_id, now=observed_at
-        )
-        by_key = {
-            (r.child_user_id, r.chat_id, r.message_id, r.link_index): r
-            for r in inspected
-        }
-        for message_id, records in link_records.items():
-            link_records[message_id] = [
-                by_key.get(
-                    (child_user_id, chat_id, message_id, record.link_index), record
-                )
-                for record in records
-            ]
-        # Persist link outcomes before analysis: a crash between
-        # inspection and the window commit keeps the (bounded, paid
-        # for) evidence and the retry schedule — never discards it.
-        await self._links.upsert_links(
-            [record for records in link_records.values() for record in records]
-        )
-        drafts = [
-            replace(draft, links=tuple(link_records.get(draft.message.id, ())))
-            for draft in drafts
-        ]
         prior_posts = {
             post.message_id: post
             for post in await self._posts.list_for_messages(
@@ -390,6 +354,11 @@ class GuardNewsletterV2Processor:
         for draft in drafts:
             if not self._has_evidence_carrier(draft):
                 empty_drafts.append(draft)
+                continue
+            if draft.message.id in unresolved_now:
+                # Retry allowance exhausted: NEVER re-submitted to the
+                # analyzer — the post flips to semantically unresolved
+                # (completed, observable, never a negative/alert).
                 continue
             prior = prior_posts.get(draft.message.id)
             if prior is None:
@@ -435,7 +404,6 @@ class GuardNewsletterV2Processor:
         )
         next_retry_at = self._earliest_retry(
             [draft for draft in drafts if draft.message.id not in unresolved_now],
-            link_records,
             observed_at,
         )
         response: NewsletterV2Response | None = None
@@ -467,7 +435,6 @@ class GuardNewsletterV2Processor:
                     child_user_id,
                     chat_id,
                     connection_id,
-                    link_records,
                     observed_at,
                 )
             )
@@ -491,9 +458,7 @@ class GuardNewsletterV2Processor:
             chat_name=chat_name,
             timezone_name=timezone_name,
             observed_at=observed_at,
-            diagnostics=self._diagnostics(
-                response, post_results, inspected, link_records
-            ),
+            diagnostics=self._diagnostics(response, post_results, drafts),
         )
         conversation = self._conversation(
             drafts,
@@ -511,9 +476,7 @@ class GuardNewsletterV2Processor:
             completed_message_ids=tuple(completed_ids),
             awaiting_message_ids=tuple(awaiting_ids),
             next_retry_at=next_retry_at,
-            diagnostics=self._diagnostics(
-                response, post_results, inspected, link_records
-            ),
+            diagnostics=self._diagnostics(response, post_results, drafts),
         )
 
     # --- helpers ------------------------------------------------------------
@@ -542,50 +505,16 @@ class GuardNewsletterV2Processor:
             message=message,
             enrichment=enrichment,
             effective_text=item.effective_text,
-            links=(),
+            link_evidence=getattr(item, "link_evidence", None),
+            links=link_records_from_enrichment(
+                message, getattr(item, "link_evidence", None)
+            ),
         )
 
-    def _merge_link_records(
-        self,
-        drafts: list[_PostDraft],
-        prior_links: list[NewsletterLinkRecord],
-        child_user_id: str,
-        chat_id: str,
-    ) -> dict[str, list[NewsletterLinkRecord]]:
-        """Stable per-post link references: the 1-based order of first
-        appearance in the post's immutable original content."""
-        prior_by_key = {
-            (record.message_id, record.link_index): record for record in prior_links
-        }
-        merged: dict[str, list[NewsletterLinkRecord]] = {}
-        for draft in drafts:
-            sources = [draft.message.text]
-            if (
-                draft.enrichment is not None
-                and draft.enrichment.text
-                and draft.message.message_type == "document"
-            ):
-                sources.append(draft.enrichment.text)
-            urls = extract_post_urls(sources)[:10]  # contract cap: 10 links per post
-            records: list[NewsletterLinkRecord] = []
-            for index, url in enumerate(urls, start=1):
-                prior = prior_by_key.get((draft.message.id, index))
-                if prior is not None and prior.url == url:
-                    records.append(prior)
-                else:
-                    records.append(
-                        NewsletterLinkRecord(
-                            child_user_id=child_user_id,
-                            chat_id=chat_id,
-                            message_id=draft.message.id,
-                            link_index=index,
-                            url=url,
-                        )
-                    )
-            merged[draft.message.id] = records
-        return merged
-
     def _evidence_hash(self, draft: _PostDraft) -> str:
+        """The evidence-state gate for re-analysis: the enrichment rows
+        (media summary + structured link evidence) are the source of
+        truth — a post is re-analyzed only when they change."""
         payload = {
             "text": draft.message.text or "",
             "type": draft.message.message_type,
@@ -593,43 +522,30 @@ class GuardNewsletterV2Processor:
                 draft.enrichment.status.value if draft.enrichment else None
             ),
             "enrichment_text": draft.enrichment.text if draft.enrichment else None,
-            "links": [
-                {
-                    "index": record.link_index,
-                    "url": record.url,
-                    "status": record.status.value,
-                    "extracted": {
-                        "title": record.extracted.title,
-                        "description": record.extracted.description,
-                        "text": record.extracted.text,
-                    },
-                    "media": [
-                        {"kind": m.kind, "status": m.status, "text": m.text}
-                        for m in record.media_evidence
-                    ],
-                }
-                for record in draft.links
-            ],
+            "link_status": (
+                draft_links_row.status.value
+                if (draft_links_row := _link_row(draft))
+                else None
+            ),
+            "link_text": draft_links_row.text if draft_links_row else None,
         }
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
     def _earliest_retry(
-        self,
-        drafts: list[_PostDraft],
-        link_records: dict[str, list[NewsletterLinkRecord]],
-        now: datetime,
+        self, drafts: list[_PostDraft], now: datetime
     ) -> datetime | None:
+        """The earliest retryable enrichment (media or link evidence)
+        across the drafts — the Media Enricher's own backoff schedule."""
         candidates: list[datetime] = []
         for draft in drafts:
-            for record in link_records.get(draft.message.id, ()):
-                if record.retryable and record.next_retry_at is not None:
-                    candidates.append(_aware_utc(record.next_retry_at))
-            enrichment = draft.enrichment
-            if enrichment is not None and enrichment.next_retry_at is not None:
-                candidates.append(_aware_utc(enrichment.next_retry_at))
-            elif enrichment is not None and enrichment.is_retryable:
-                candidates.append(now + timedelta(minutes=10))
+            for row in (draft.enrichment, _link_row(draft)):
+                if row is None:
+                    continue
+                if row.next_retry_at is not None:
+                    candidates.append(_aware_utc(row.next_retry_at))
+                elif row.is_retryable:
+                    candidates.append(now + timedelta(minutes=10))
         return min(candidates) if candidates else None
 
     def _build_request(
@@ -719,14 +635,11 @@ class GuardNewsletterV2Processor:
         child_user_id: str,
         chat_id: str,
         connection_id: str,
-        link_records: dict[str, list[NewsletterLinkRecord]],
         now: datetime,
     ) -> list[NewsletterPostAssessment]:
         draft_by_id = {draft.message.id: draft for draft in drafts}
         retry_by_message = {
-            message_id: self._earliest_retry(
-                [draft_by_id[message_id]], link_records, now
-            )
+            message_id: self._earliest_retry([draft_by_id[message_id]], now)
             for message_id in ref_map.values()
         }
         results: list[NewsletterPostAssessment] = []
@@ -765,7 +678,7 @@ class GuardNewsletterV2Processor:
                         or record.extracted.description
                         or any(m.status == "available" for m in record.media_evidence)
                     )
-                    for record in link_records.get(message_id, ())
+                    for record in draft.links
                 )
             )
             if result.evidence_status == "pending":
@@ -1092,15 +1005,14 @@ class GuardNewsletterV2Processor:
         self,
         response: NewsletterV2Response | None,
         post_results: list[NewsletterPostAssessment],
-        inspected: list[NewsletterLinkRecord],
-        link_records: dict[str, list[NewsletterLinkRecord]],
+        drafts: list[_PostDraft],
     ) -> dict[str, Any]:
         state_counts: dict[str, int] = {}
         for result in post_results:
             state_counts[result.post_state.value] = (
                 state_counts.get(result.post_state.value, 0) + 1
             )
-        all_records = [r for records in link_records.values() for r in records]
+        all_records = [record for draft in drafts for record in draft.links]
         return {
             "analyzer": "newsletter_v2",
             "post_state_counts": state_counts,
@@ -1142,10 +1054,163 @@ class _Enriched:
         message: Message,
         enrichment: MessageEnrichment | None,
         effective_text: str,
+        link_evidence: MessageEnrichment | None = None,
     ) -> None:
         self.message = message
         self.enrichment = enrichment
         self.effective_text = effective_text
+        self.link_evidence = link_evidence
+
+
+def _link_row(draft: _PostDraft) -> MessageEnrichment | None:
+    """The LINK_EVIDENCE enrichment row attached to a draft (if any)."""
+    return draft.link_evidence
+
+
+def link_records_from_enrichment(
+    message: Message, row: MessageEnrichment | None
+) -> tuple[NewsletterLinkRecord, ...]:
+    """Derive in-memory per-link records from a LINK_EVIDENCE row.
+
+    Stable per-post link references: the 1-based order of first
+    appearance in the post's immutable text (the payload preserves the
+    extraction order). A completed row yields per-link statuses from
+    its structured JSON; a retryable row (pending/processing/failed)
+    leaves every link awaiting retry under the enricher's backoff; a
+    terminal row marks every link inaccessible (never a negative, never
+    an alert — the post may still decide on its own text).
+    """
+    urls = message_urls(message.text)[:10]  # contract cap: 10 links per post
+    if row is None or not urls:
+        return ()
+    base: dict[str, Any] = {
+        "child_user_id": message.user_id,
+        "chat_id": message.chat_id,
+        "message_id": message.id,
+    }
+    if row.status is EnrichmentStatus.COMPLETED:
+        try:
+            payload = json.loads(row.text or "{}")
+            by_index = {
+                link.get("index"): link
+                for link in payload.get("links", [])
+                if isinstance(link, dict)
+            }
+        except ValueError:
+            payload, by_index = {}, {}
+        records = []
+        for index, url in enumerate(urls, start=1):
+            link = by_index.get(index, {}) if index in by_index else {}
+            payload_status = str(link.get("status") or "inaccessible")
+            if payload_status == "fetched":
+                status = NewsletterLinkStatus.FETCHED
+            elif payload_status == "inaccessible":
+                status = NewsletterLinkStatus.INACCESSIBLE
+            elif payload_status == "deferred_budget":
+                status = NewsletterLinkStatus.DEFERRED_BUDGET
+            else:
+                # awaiting_retry / unknown-pending: retryable missing
+                # evidence, never a negative.
+                status = NewsletterLinkStatus.AWAITING_RETRY
+            images = [
+                NewsletterMediaEvidence(
+                    kind=str(image.get("kind") or "image_description"),
+                    status=str(image.get("status") or "unavailable"),
+                    text=str(image.get("text") or ""),
+                )
+                for image in link.get("images", [])
+                if isinstance(image, dict)
+            ]
+            records.append(
+                NewsletterLinkRecord(
+                    **base,
+                    link_index=index,
+                    url=str(link.get("url") or url),
+                    status=status,
+                    content_kind=str(link.get("content_kind") or "unknown"),
+                    destination_domain=link.get("destination_domain"),
+                    resolved_url=link.get("resolved_url"),
+                    extracted=NewsletterExtractedContent(
+                        title=str(link.get("title") or ""),
+                        description=str(link.get("description") or ""),
+                        text=str(link.get("text") or ""),
+                    ),
+                    media_evidence=tuple(images),
+                    error_code=link.get("error_code"),
+                    cache_hit=bool(link.get("cache_hit")),
+                )
+            )
+        return tuple(records)
+    if row.status is EnrichmentStatus.TERMINAL:
+        return tuple(
+            NewsletterLinkRecord(
+                **base,
+                link_index=index,
+                url=url,
+                status=NewsletterLinkStatus.INACCESSIBLE,
+                error_code="link_evidence_terminal",
+            )
+            for index, url in enumerate(urls, start=1)
+        )
+    # Retryable row: every link awaits the enricher's backoff.
+    return tuple(
+        NewsletterLinkRecord(
+            **base,
+            link_index=index,
+            url=url,
+            status=NewsletterLinkStatus.AWAITING_RETRY,
+            next_retry_at=row.next_retry_at,
+        )
+        for index, url in enumerate(urls, start=1)
+    )
+
+
+def enrichment_media_evidence(
+    enrichment: MessageEnrichment | None,
+    *,
+    message_type: str | None = None,
+) -> NewsletterMediaEvidence | None:
+    """Map one message enrichment onto post media evidence (or ``None``).
+
+    Completed enrichments supply available evidence text; retryable
+    enrichments (pending/processing/failed) stay pending; terminal
+    enrichments are unavailable. No enrichment row means the post never
+    targeted this media kind (e.g. an image with a caption) — no media
+    evidence entry. ``message_type`` disambiguates image vs video
+    descriptions for ``media_summary`` enrichments.
+    """
+    if enrichment is None or enrichment.kind is None:
+        return None
+    if enrichment.kind.value == "transcription":
+        media_kind = "audio_transcription"
+    elif enrichment.kind.value == "media_summary":
+        media_kind = (
+            "video_description" if message_type == "video" else "image_description"
+        )
+    else:
+        return None
+    status = _enrichment_media_status(enrichment.status)
+    if status is None:
+        return None
+    return NewsletterMediaEvidence(
+        kind=media_kind,
+        status=status,
+        text=(enrichment.text or "") if status == "available" else "",
+    )
+
+
+def _enrichment_media_status(status: EnrichmentStatus) -> str | None:
+    if status is EnrichmentStatus.COMPLETED:
+        return "available"
+    if status in (
+        EnrichmentStatus.PENDING,
+        EnrichmentStatus.PROCESSING,
+        EnrichmentStatus.FAILED,
+    ):
+        return "pending"
+    if status is EnrichmentStatus.TERMINAL:
+        return "unavailable"
+    return None
 
 
 def _has_non_url_text(text: str | None) -> bool:

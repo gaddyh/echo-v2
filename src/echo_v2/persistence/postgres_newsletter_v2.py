@@ -1,7 +1,5 @@
 """Postgres repositories for the Newsletter V2 (per-post) pipeline.
 
-- :class:`PostgresNewsletterLinkRepository` — per-child, per-post link
-  records with bounded retry scheduling.
 - :class:`PostgresNewsletterPostRepository` — per-post decisions and
   operational states.
 - :class:`PostgresNewsletterSharedLinkCache` — the privacy-safe
@@ -25,8 +23,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from echo_v2.domain.newsletter_v2 import (
     NewsletterExtractedContent,
-    NewsletterLinkRecord,
-    NewsletterLinkStatus,
     NewsletterMediaEvidence,
     NewsletterPostAssessment,
     NewsletterPostState,
@@ -38,155 +34,13 @@ from echo_v2.persistence.newsletter_v2 import (
 )
 from echo_v2.persistence.orm import (
     NewsletterPostAssessmentRow,
-    NewsletterPostLinkRow,
     NewsletterSharedLinkCacheRow,
 )
 
 __all__ = [
-    "PostgresNewsletterLinkRepository",
     "PostgresNewsletterPostRepository",
     "PostgresNewsletterSharedLinkCache",
 ]
-
-
-def _extracted_to_json(extracted: NewsletterExtractedContent) -> dict[str, Any]:
-    return {
-        "title": extracted.title,
-        "description": extracted.description,
-        "text": extracted.text,
-    }
-
-
-def _json_to_extracted(value: Any) -> NewsletterExtractedContent:
-    if not isinstance(value, dict):
-        return NewsletterExtractedContent()
-    return NewsletterExtractedContent(
-        title=str(value.get("title") or ""),
-        description=str(value.get("description") or ""),
-        text=str(value.get("text") or ""),
-    )
-
-
-def _media_to_json(media: NewsletterMediaEvidence) -> dict[str, Any]:
-    return {"kind": media.kind, "status": media.status, "text": media.text}
-
-
-def _json_to_media(value: Any) -> NewsletterMediaEvidence:
-    if not isinstance(value, dict):
-        return NewsletterMediaEvidence(kind="image_description", status="unavailable")
-    return NewsletterMediaEvidence(
-        kind=str(value.get("kind") or "image_description"),
-        status=str(value.get("status") or "unavailable"),
-        text=str(value.get("text") or ""),
-    )
-
-
-def _link_values(record: NewsletterLinkRecord) -> dict[str, Any]:
-    values: dict[str, Any] = {
-        "child_user_id": record.child_user_id,
-        "chat_id": record.chat_id,
-        "message_id": record.message_id,
-        "link_index": record.link_index,
-        "url": record.url,
-        "status": record.status.value,
-        "content_kind": record.content_kind,
-        "destination_domain": record.destination_domain,
-        "resolved_url": record.resolved_url,
-        "extracted": _extracted_to_json(record.extracted),
-        "media_evidence": [_media_to_json(m) for m in record.media_evidence],
-        "error_code": record.error_code,
-        "attempts": record.attempts,
-        "next_retry_at": record.next_retry_at,
-        "cache_hit": record.cache_hit,
-        "fetched_at": record.fetched_at,
-        "updated_at": datetime.now(timezone.utc),
-    }
-    return values
-
-
-def _link_to_domain(row: NewsletterPostLinkRow) -> NewsletterLinkRecord:
-    return NewsletterLinkRecord(
-        child_user_id=str(row.child_user_id),
-        chat_id=row.chat_id,
-        message_id=row.message_id,
-        link_index=row.link_index,
-        url=row.url,
-        status=NewsletterLinkStatus(row.status),
-        content_kind=row.content_kind,
-        destination_domain=row.destination_domain,
-        resolved_url=row.resolved_url,
-        extracted=_json_to_extracted(row.extracted),
-        media_evidence=tuple(_json_to_media(m) for m in row.media_evidence or []),
-        error_code=row.error_code,
-        attempts=row.attempts,
-        next_retry_at=row.next_retry_at,
-        cache_hit=row.cache_hit,
-        fetched_at=row.fetched_at,
-        updated_at=row.updated_at,
-    )
-
-
-class PostgresNewsletterLinkRepository:
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
-        self._sessions = session_factory
-
-    async def list_for_messages(
-        self,
-        *,
-        child_user_id: str,
-        chat_id: str,
-        message_ids: list[str],
-    ) -> list[NewsletterLinkRecord]:
-        if not message_ids:
-            return []
-        async with self._sessions() as session:
-            rows = (
-                (
-                    await session.execute(
-                        select(NewsletterPostLinkRow)
-                        .where(
-                            NewsletterPostLinkRow.child_user_id
-                            == uuid.UUID(child_user_id),
-                            NewsletterPostLinkRow.chat_id == chat_id,
-                            NewsletterPostLinkRow.message_id.in_(message_ids),
-                        )
-                        .order_by(
-                            NewsletterPostLinkRow.message_id,
-                            NewsletterPostLinkRow.link_index,
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            return [_link_to_domain(row) for row in rows]
-
-    async def upsert_links(self, records: list[NewsletterLinkRecord]) -> None:
-        if not records:
-            return
-        async with self._sessions() as session:
-            for record in records:
-                values = _link_values(record)
-                await session.execute(
-                    pg_insert(NewsletterPostLinkRow)
-                    .values(**values)
-                    .on_conflict_do_update(
-                        constraint="uq_newsletter_links_child_chat_message_index",
-                        set_={
-                            column: values[column]
-                            for column in values
-                            if column
-                            not in (
-                                "child_user_id",
-                                "chat_id",
-                                "message_id",
-                                "link_index",
-                                "created_at",
-                            )
-                        },
-                    )
-                )
-            await session.commit()
 
 
 def _post_values(assessment: NewsletterPostAssessment) -> dict[str, Any]:
@@ -261,6 +115,52 @@ def _json_safe(value: Any) -> Any:
     if isinstance(value, datetime):
         return value.isoformat()
     return str(value)
+
+
+def _extracted_to_json(extracted: Any) -> dict[str, Any]:
+    """Serialize the extracted content (accepts the dataclass or the
+    equivalent dict payload the producer produces)."""
+    if isinstance(extracted, dict):
+        return {
+            "title": str(extracted.get("title") or ""),
+            "description": str(extracted.get("description") or ""),
+            "text": str(extracted.get("text") or ""),
+        }
+    return {
+        "title": extracted.title,
+        "description": extracted.description,
+        "text": extracted.text,
+    }
+
+
+def _json_to_extracted(value: Any) -> NewsletterExtractedContent:
+    if not isinstance(value, dict):
+        return NewsletterExtractedContent()
+    return NewsletterExtractedContent(
+        title=str(value.get("title") or ""),
+        description=str(value.get("description") or ""),
+        text=str(value.get("text") or ""),
+    )
+
+
+def _media_to_json(media: Any) -> dict[str, Any]:
+    if isinstance(media, dict):
+        return {
+            "kind": str(media.get("kind") or "image_description"),
+            "status": str(media.get("status") or "unavailable"),
+            "text": str(media.get("text") or ""),
+        }
+    return {"kind": media.kind, "status": media.status, "text": media.text}
+
+
+def _json_to_media(value: Any) -> NewsletterMediaEvidence:
+    if not isinstance(value, dict):
+        return NewsletterMediaEvidence(kind="image_description", status="unavailable")
+    return NewsletterMediaEvidence(
+        kind=str(value.get("kind") or "image_description"),
+        status=str(value.get("status") or "unavailable"),
+        text=str(value.get("text") or ""),
+    )
 
 
 class PostgresNewsletterPostRepository:
@@ -362,6 +262,8 @@ class PostgresNewsletterSharedLinkCache:
                 media_evidence=tuple(
                     _json_to_media(m) for m in row.media_evidence or []
                 ),
+                planned_images=tuple(row.planned_images or ()),
+                complete=row.complete,
                 error_code=row.error_code,
                 fetched_at=row.fetched_at,
                 expires_at=row.expires_at,
@@ -381,6 +283,8 @@ class PostgresNewsletterSharedLinkCache:
             "resolved_url": record.resolved_url,
             "extracted": _extracted_to_json(record.extracted),
             "media_evidence": [_media_to_media_json(m) for m in record.media_evidence],
+            "planned_images": list(record.planned_images),
+            "complete": record.complete,
             "error_code": record.error_code,
             "fetched_at": fetched_at,
             "expires_at": expires_at,

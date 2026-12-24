@@ -165,9 +165,16 @@ class NewsletterPostAssessment:
 class NewsletterSharedLinkRecord:
     """A cross-child shared link-inspection result (no child data).
 
-    Eligibility-screened public-link inspections only: the record
-    carries the URL fingerprint and inspection version, the bounded
-    extracted content, and TTLs (success 7 days, failure 24 hours).
+    Eligibility-screened public-link inspections only (both the
+    original URL and the resolved destination pass the screen): the
+    record carries the URL fingerprint and inspection version, the
+    bounded extracted content, and TTLs (success 7 days, failure 24
+    hours). ``complete=False`` marks an inspection whose webpage
+    content was fetched but whose required image inspections were
+    budget-deferred: the successfully collected evidence is preserved
+    (``planned_images`` lists the intended image URLs) and only the
+    missing work is retried — an incomplete record is never treated as
+    a completed inspection.
     """
 
     url_fingerprint: str
@@ -176,10 +183,12 @@ class NewsletterSharedLinkRecord:
     content_kind: str = "unknown"
     destination_domain: str | None = None
     resolved_url: str | None = None
-    extracted: NewsletterExtractedContent = field(
-        default_factory=NewsletterExtractedContent
-    )
-    media_evidence: tuple[NewsletterMediaEvidence, ...] = ()
+    # Payload-shaped (dicts cross the JSON boundary; the persistence
+    # layer serializes both the dataclass and dict forms).
+    extracted: Any = field(default_factory=NewsletterExtractedContent)
+    media_evidence: Any = ()
+    planned_images: tuple[str, ...] = ()
+    complete: bool = True
     error_code: str | None = None
     fetched_at: datetime | None = None
     expires_at: datetime | None = None
