@@ -516,6 +516,7 @@ class LinkEvidenceProducer:
         *,
         image_budget: ImageBudget,
         document_text: str | None = None,
+        previous_evidence: str | None = None,
         now: datetime | None = None,
     ) -> str:
         """Inspect every link in ``message``; return the JSON payload.
@@ -539,11 +540,32 @@ class LinkEvidenceProducer:
                     urls.append(url)
         if not urls:
             return json.dumps({"version": self._version, "links": []})
+        # Parse the previously persisted evidence: successful inspections
+        # are reused (the message's own row is the source of truth —
+        # including non-cacheable links; the shared cache is only an
+        # optimization). Only missing or failed evidence is retried.
+        prior_by_url: dict[str, dict[str, Any]] = {}
+        if previous_evidence:
+            try:
+                prior_payload = json.loads(previous_evidence)
+                prior_by_url = {
+                    str(link.get("url")): link
+                    for link in prior_payload.get("links", [])
+                    if isinstance(link, dict) and link.get("url")
+                }
+            except (ValueError, TypeError):
+                prior_by_url = {}
         semaphore = asyncio.Semaphore(self._concurrency)
         results = await asyncio.gather(
             *(
                 self._inspect_link(
-                    url, index, image_budget, message, semaphore, observed_at
+                    url,
+                    index,
+                    image_budget,
+                    message,
+                    semaphore,
+                    observed_at,
+                    prior=prior_by_url.get(url),
                 )
                 for index, url in enumerate(urls, start=1)
             )
