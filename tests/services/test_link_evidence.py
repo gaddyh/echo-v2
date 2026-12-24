@@ -1182,6 +1182,49 @@ async def test_redirected_content_excluded_from_shared_cache() -> None:
     assert cached is None  # redirected → never shared
 
 
+@pytest.mark.parametrize(
+    "content_type",
+    ["image/png", "text/plain", "application/octet-stream"],
+)
+async def test_redirected_content_type_detected_link_not_shared(
+    content_type: str,
+) -> None:
+    """An extensionless URL must retain redirects through MIME dispatch."""
+    url = "https://example.com/resource"
+    fetcher = _FakeFetcher(
+        {
+            url: SafeFetchResponse(
+                status_code=200,
+                headers={"content-type": content_type},
+                content=b"content",
+                final_url="https://example.com/final",
+                redirect_count=2,
+                redirect_destinations=(
+                    "https://example.com/intermediate?token=private",
+                    "https://example.com/final",
+                ),
+            )
+        }
+    )
+    cache = InMemoryNewsletterSharedLinkCache()
+    producer, _ = _producer(fetcher, cache=cache)
+    payload = json.loads(
+        await producer.produce(
+            _message(f"see {url}"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["status"] == "fetched"
+    cached = await cache.get(
+        url_fingerprint=url_fingerprint(url),
+        inspection_version="2026-12-24.link-evidence.1",
+        now=NOW,
+    )
+    assert cached is None
+
+
 async def test_non_redirected_content_is_shared() -> None:
     """Non-redirected content (no redirect_destinations) IS shared
     cross-child when all destinations pass the screen."""
@@ -1290,3 +1333,121 @@ def test_url_fingerprint_normalization():
     assert url_fingerprint("https://example.com/x?a=1&b=2") != url_fingerprint(
         "https://example.com/x?b=2&a=1"
     )
+
+
+async def test_html_metadata_and_script_content_are_separated() -> None:
+    from echo_v2.services.link_evidence import extract_html_evidence
+
+    title, description, text, images = extract_html_evidence(
+        '<meta property="og:title" content="News &amp; events">'
+        '<meta name="description" content="A &lt;b&gt; preview">'
+        '<meta property="og:image" content="/cover.png">'
+        '<script>ignore this script</script><style>ignore this style</style>'
+        '<p>Public body</p><img src="/other.png">'
+    )
+    assert title == "News & events"
+    assert description == "A <b> preview"
+    assert text == "News & events. Public body"
+    assert images == ["/cover.png", "/other.png"]
+
+
+async def test_corrupt_prior_payload_is_reinspected() -> None:
+    url = "https://example.com/article"
+    fetcher = _FakeFetcher({url: _html("<p>fresh content</p>", url)})
+    producer, _ = _producer(fetcher)
+    payload = json.loads(
+        await producer.produce(
+            _message(url),
+            previous_evidence="{invalid json",
+            document_text=url,
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    assert len(payload["links"]) == 1
+    assert payload["links"][0]["text"] == "fresh content"
+    assert fetcher.calls == [url]
+
+
+async def test_old_incomplete_cache_with_no_remaining_image_budget_defers() -> None:
+    url = "https://example.com/article"
+    image_url = "https://example.com/cover.png"
+    cache = InMemoryNewsletterSharedLinkCache()
+    await cache.put(
+        NewsletterSharedLinkRecord(
+            url_fingerprint=url_fingerprint(url),
+            inspection_version="2026-12-24.link-evidence.1",
+            success=True,
+            content_kind="webpage",
+            resolved_url=url,
+            extracted={"text": "article"},
+            planned_images=(image_url,),
+            complete=False,
+            fetched_at=NOW,
+        )
+    )
+    fetcher = _FakeFetcher()
+    producer, _ = _producer(fetcher, cache=cache)
+    with pytest.raises(LinkBudgetDeferred) as caught:
+        await producer.produce(_message(url), image_budget=_budget(0), now=NOW)
+    [link] = json.loads(caught.value.payload)["links"]
+    assert link["status"] == "deferred_budget"
+    assert fetcher.calls == []
+
+
+async def test_inspection_telemetry_is_sanitized_and_best_effort() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    good = "https://example.com/article"
+    blocked = "https://example.com/blocked"
+    retry = "https://example.com/retry"
+    fetcher = _FakeFetcher(
+        {good: _html("<p>private fixture body</p>", good)},
+        errors={
+            blocked: UnsafeDestinationError("blocked"),
+            retry: SafeFetchError("timeout"),
+        },
+    )
+    recorder = AsyncMock()
+    producer, _ = _producer(fetcher, pipeline_events=SimpleNamespace(record=recorder))
+    with pytest.raises(MediaSummaryError):
+        await producer.produce(
+            _message(f"{good} {blocked} {retry}"), image_budget=_budget(), now=NOW
+        )
+    events = [call.args[0] for call in recorder.await_args_list]
+    assert {event.status for event in events} == {"completed", "terminal", "retryable"}
+    for event in events:
+        assert event.event_name == "newsletter.link.inspection"
+        assert event.message_id == "m1"
+        assert set(event.metadata) == {
+            "link_status", "content_kind", "cache_hit", "error_code"
+        }
+        assert "private fixture body" not in repr(event.metadata)
+        assert "example.com" not in repr(event.metadata)
+
+    recorder.side_effect = RuntimeError("telemetry unavailable")
+    result = await producer.produce(
+        _message(good), image_budget=_budget(), now=NOW
+    )
+    assert json.loads(result)["links"][0]["status"] == "fetched"
+
+
+async def test_embedded_image_terminal_failure_keeps_visible_page_evidence() -> None:
+    from echo_v2.services.safe_fetch import FetchTooLargeError
+
+    url = "https://example.com/page"
+    image = "https://example.com/cover.png"
+    fetcher = _FakeFetcher(
+        {url: _html('<p>page content</p><img src="/cover.png">', url)},
+        errors={image: FetchTooLargeError("image exceeds size limit")},
+    )
+    producer, image_calls = _producer(fetcher)
+    payload = json.loads(
+        await producer.produce(_message(url), image_budget=_budget(), now=NOW)
+    )
+    [link] = payload["links"]
+    assert link["status"] == "fetched"
+    assert link["text"] == "page content"
+    assert link["images"][0]["status"] == "unavailable"
+    assert image_calls == []
