@@ -394,10 +394,13 @@ async def test_full_guard_lifespan_wires_stable_ingestion_and_newsletter_v2(
 
     from echo_v2.app import main
     from echo_v2.observability.alert_checker import AlertChecker
+    from echo_v2.services.digest_worker import DigestWorker
     from echo_v2.services.guard_cognitive_analyzer import GuardCognitiveAnalyzer
     from echo_v2.services.guard_live_compare_service import GuardLiveCompareService
     from echo_v2.services.guard_newsletter_v2 import GuardNewsletterV2Processor
-    from echo_v2.services.guard_parent_feedback_handler import GuardParentFeedbackHandler
+    from echo_v2.services.guard_parent_feedback_handler import (
+        GuardParentFeedbackHandler,
+    )
     from echo_v2.services.guard_parent_feedback_review_worker import (
         GuardParentFeedbackReviewRetentionSweeper,
         GuardParentFeedbackReviewWorker,
@@ -408,7 +411,6 @@ async def test_full_guard_lifespan_wires_stable_ingestion_and_newsletter_v2(
     from echo_v2.services.reporting.daily_stats_worker import DailyStatsWorker
     from echo_v2.services.waha_chat_metadata_sync import WahaChatMetadataSyncService
     from echo_v2.services.waha_message_consumer import WahaMessageConsumer
-    from echo_v2.services.digest_worker import DigestWorker
 
     _set_required_env(monkeypatch, postgres_url)
     for key, value in {
