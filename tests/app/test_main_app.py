@@ -375,3 +375,255 @@ def test_create_app_with_waha_onboarding_enabled(monkeypatch, postgres_url):
     # Agent management endpoints (always mounted, per-worker-token auth).
     assert "/internal/waha/commands" in paths
     assert "/internal/waha/events" in paths
+
+
+async def test_full_guard_lifespan_wires_stable_ingestion_and_newsletter_v2(
+    monkeypatch, postgres_url, clean_db
+):
+    """Exercise the real production dependency graph without network calls.
+
+    Both connector consumers must coexist with the cognitive analyzer and
+    the V2 newsletter arm. Every enabled worker starts, receives cancellation,
+    and the dedicated HTTP clients are closed on shutdown.
+    """
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from echo_v2.app import main
+    from echo_v2.observability.alert_checker import AlertChecker
+    from echo_v2.services.guard_cognitive_analyzer import GuardCognitiveAnalyzer
+    from echo_v2.services.guard_live_compare_service import GuardLiveCompareService
+    from echo_v2.services.guard_newsletter_v2 import GuardNewsletterV2Processor
+    from echo_v2.services.guard_parent_feedback_handler import GuardParentFeedbackHandler
+    from echo_v2.services.guard_parent_feedback_review_worker import (
+        GuardParentFeedbackReviewRetentionSweeper,
+        GuardParentFeedbackReviewWorker,
+    )
+    from echo_v2.services.guard_review_sampling import GuardReviewSamplingService
+    from echo_v2.services.guard_simple_worker import GuardSimpleAnalysisWorker
+    from echo_v2.services.ops_metrics_recorder import OpsMetricsRecorder
+    from echo_v2.services.reporting.daily_stats_worker import DailyStatsWorker
+    from echo_v2.services.waha_chat_metadata_sync import WahaChatMetadataSyncService
+    from echo_v2.services.waha_message_consumer import WahaMessageConsumer
+    from echo_v2.services.digest_worker import DigestWorker
+
+    _set_required_env(monkeypatch, postgres_url)
+    for key, value in {
+        "WHATSAPP_PROVIDER": "baileys",
+        "BAILEYS_CONNECTOR_TOKEN": "dummy-baileys-token",
+        "BAILEYS_EVENT_CONSUMER_ENABLED": "true",
+        "BAILEYS_MESSAGE_CONSUMER_ENABLED": "true",
+        "WAHA_MESSAGE_CONSUMER_ENABLED": "true",
+        "WAHA_CHAT_METADATA_ENABLED": "true",
+        "GUARD_SIMPLE_ENABLED": "true",
+        "GUARD_ANALYSIS_MODE": "cognitive",
+        "GUARD_IDENTITY_MODE": "stable_pseudonymized",
+        "GUARD_IDENTITY_HMAC_SECRET": "local-test-key-" * 4,
+        "GUARD_PSEUDONYMIZATION_MODEL": "gpt-6-luna",
+        "OPENAI_API_KEY": "dummy-key",
+        "GUARD_NEWSLETTER_ANALYZER_ENABLED": "true",
+        "GUARD_NEWSLETTER_ANALYZER_V2_ENABLED": "true",
+        "GUARD_INCIDENT_TRACKER_ENABLED": "true",
+        "GUARD_REVIEW_SAMPLING_ENABLED": "true",
+        "GUARD_PARENT_FEEDBACK_ENABLED": "true",
+        "GUARD_FEEDBACK_TEMPLATE_ENABLED": "true",
+        "GUARD_PARENT_FEEDBACK_RETENTION_DAYS": "30",
+        "GUARD_PARENT_FEEDBACK_REVIEW_ENABLED": "true",
+        "GUARD_PARENT_FEEDBACK_ANNOTATION_QUEUE_ID": "test-queue",
+        "GUARD_PARENT_FEEDBACK_REVIEW_RETENTION_DAYS": "90",
+        "LANGSMITH_API_KEY": "dummy-key",
+        "OBSERVABILITY_HASH_KEY": "local-test-key-" * 4,
+        "CHAT_ANALYSIS_ENABLED": "true",
+        "DIGEST_ENABLED": "true",
+        "GUARD_REPORTING_ENABLED": "true",
+        "ECHO_OWNER_PHONE": "972540000000",
+        "OPS_METRICS_ENABLED": "true",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    started = {}
+    stopped = set()
+
+    def track(cls, method="run_loop"):
+        key = (cls.__name__, method)
+
+        async def loop(self):
+            started[key] = self
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.add(key)
+
+        monkeypatch.setattr(cls, method, loop)
+        return key
+
+    expected = {
+        track(main.Scheduler),
+        track(main.BaileysConnectionStateConsumer),
+        track(main.BaileysMessageConsumer),
+        track(WahaMessageConsumer),
+        track(WahaChatMetadataSyncService),
+        track(OpsMetricsRecorder, "run"),
+        track(GuardSimpleAnalysisWorker),
+        track(GuardSimpleAnalysisWorker, "run_retention_loop"),
+        track(GuardReviewSamplingService),
+        track(GuardParentFeedbackHandler, "run_feedback_retention_loop"),
+        track(GuardParentFeedbackReviewWorker),
+        track(GuardParentFeedbackReviewRetentionSweeper),
+        track(main.ChatAnalysisWorker),
+        track(DigestWorker),
+        track(DailyStatsWorker),
+        track(AlertChecker),
+    }
+    recover = AsyncMock(return_value=1)
+    monkeypatch.setattr(main.Scheduler, "recover", recover)
+    compare_recover = AsyncMock(return_value=1)
+    monkeypatch.setattr(GuardLiveCompareService, "recover_stale_runs", compare_recover)
+    drain = AsyncMock()
+    monkeypatch.setattr(GuardSimpleAnalysisWorker, "drain_judge_tasks", drain)
+
+    build_repos = main.build_postgres_repos
+    gauge_samples = []
+
+    def repos_with_gauges(settings):
+        repos = build_repos(settings)
+        monkeypatch.setattr(
+            type(repos.waha_event_inbox),
+            "backlog_stats",
+            AsyncMock(return_value=(2, 1, 15.0)),
+        )
+        monkeypatch.setattr(
+            type(repos.waha_workers),
+            "list_workers",
+            AsyncMock(
+                return_value=[
+                    SimpleNamespace(worker_id="fixture", pending=2, active_sessions=1)
+                ]
+            ),
+        )
+        return repos
+
+    def gauge(self, name, value, **dimensions):
+        gauge_samples.append((name, value, dimensions))
+
+    monkeypatch.setattr(main, "build_postgres_repos", repos_with_gauges)
+    monkeypatch.setattr(OpsMetricsRecorder, "gauge", gauge)
+    flush = AsyncMock()
+    monkeypatch.setattr(OpsMetricsRecorder, "flush", flush)
+
+    # Track actual clients constructed by the application, including those
+    # owned by the pinned runtimes. No HTTP request is permitted in the test.
+    clients = []
+    init = httpx.AsyncClient.__init__
+
+    def record_client(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        clients.append(self)
+
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", record_client)
+    monkeypatch.setattr(
+        httpx.AsyncClient, "send", AsyncMock(side_effect=AssertionError("network call"))
+    )
+
+    app = main.create_app()
+    async with app.router.lifespan_context(app):
+        await asyncio.sleep(0)
+        assert set(started) == expected
+        worker = started[("GuardSimpleAnalysisWorker", "run_loop")]
+        assert isinstance(worker._newsletter_v2_processor, GuardNewsletterV2Processor)
+        assert worker._newsletter_processor is None
+        assert worker._processor is None
+        assert isinstance(worker._universal_processor._analyzer, GuardCognitiveAnalyzer)
+        assert worker._universal_processor._identity_mode == "stable_pseudonymized"
+        assert worker._incident_evaluator is not None
+        assert ("waha.inbox.pending", 2, {"provider": "waha"}) in gauge_samples
+        assert ("waha.inbox.oldest_age_seconds", 15.0, {"provider": "waha"}) in gauge_samples
+        assert (
+            "waha.worker.active_sessions", 1,
+            {"provider": "waha", "worker_id": "fixture"},
+        ) in gauge_samples
+    assert stopped == expected
+    recover.assert_awaited_once()
+    compare_recover.assert_awaited_once()
+    drain.assert_awaited_once()
+    flush.assert_awaited_once()
+    # At least three plain clients are created for cognitive, identity and
+    # newsletter V2. Unlike the connector wrapper, they are directly owned.
+    assert sum(client.is_closed for client in clients) >= 3
+
+
+async def test_newsletter_lifespan_legacy_and_master_flag(
+    monkeypatch, postgres_url, clean_db
+):
+    """V1 stays available and V2 alone must not enable newsletter analysis."""
+    import asyncio
+
+    from echo_v2.app.main import create_app
+    from echo_v2.services.guard_newsletter_processor import GuardNewsletterProcessor
+    from echo_v2.services.guard_simple_worker import GuardSimpleAnalysisWorker
+
+    _set_required_env(monkeypatch, postgres_url)
+    monkeypatch.setenv("GREEN_INSTANCE_POOL_SIZE", "0")
+    monkeypatch.setenv("GUARD_SIMPLE_ENABLED", "true")
+    monkeypatch.setenv("GUARD_IDENTITY_MODE", "legacy")
+    monkeypatch.setenv("GUARD_ANALYSIS_MODE", "legacy")
+    monkeypatch.setenv("GUARD_INCIDENT_TRACKER_ENABLED", "true")
+    monkeypatch.setenv("OPS_METRICS_ENABLED", "false")
+
+    workers = []
+
+    async def run(self):
+        workers.append(self)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(GuardSimpleAnalysisWorker, "run_loop", run)
+
+    for master, v2 in (("true", "false"), ("false", "true")):
+        monkeypatch.setenv("GUARD_NEWSLETTER_ANALYZER_ENABLED", master)
+        monkeypatch.setenv("GUARD_NEWSLETTER_ANALYZER_V2_ENABLED", v2)
+        app = create_app()
+        async with app.router.lifespan_context(app):
+            await asyncio.sleep(0)
+            worker = workers[-1]
+            assert worker._newsletter_v2_processor is None
+            assert worker._processor is not None
+            assert worker._universal_processor is None
+            if master == "true":
+                assert isinstance(worker._newsletter_processor, GuardNewsletterProcessor)
+            else:
+                assert worker._newsletter_processor is None
+    assert len(workers) == 2
+
+
+def test_guard_boot_refuses_incomplete_activation(monkeypatch, postgres_url):
+    """Neither a missing identity provider nor an unsafe alert configuration
+    can fall back to a less protective production path."""
+    import pytest
+
+    from echo_v2.app.main import create_app
+
+    _set_required_env(monkeypatch, postgres_url)
+    monkeypatch.setenv("GREEN_INSTANCE_POOL_SIZE", "0")
+    monkeypatch.setenv("GUARD_ANALYSIS_MODE", "cognitive")
+    monkeypatch.setenv("GUARD_SIMPLE_ENABLED", "false")
+    with pytest.raises(RuntimeError, match="requires GUARD_SIMPLE_ENABLED"):
+        create_app()
+
+    monkeypatch.setenv("GUARD_SIMPLE_ENABLED", "true")
+    monkeypatch.setenv("GUARD_IDENTITY_MODE", "stable_pseudonymized")
+    monkeypatch.setenv("GUARD_PSEUDONYMIZATION_MODEL", "")
+    with pytest.raises(RuntimeError, match="requires GUARD_PSEUDONYMIZATION_MODEL"):
+        create_app()
+
+    monkeypatch.setenv("GUARD_PSEUDONYMIZATION_MODEL", "gpt-6-luna")
+    with pytest.raises(RuntimeError, match="requires OPENAI_API_KEY"):
+        create_app()
+
+    monkeypatch.setenv("GUARD_IDENTITY_MODE", "legacy")
+    monkeypatch.setenv("GUARD_NEWSLETTER_ANALYZER_ENABLED", "true")
+    monkeypatch.setenv("GUARD_INCIDENT_TRACKER_ENABLED", "false")
+    with pytest.raises(RuntimeError, match="requires GUARD_INCIDENT_TRACKER_ENABLED"):
+        create_app()
