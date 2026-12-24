@@ -1233,3 +1233,146 @@ async def test_processor_terminal_media_enrichment() -> None:
     # Caption is the caption field; media evidence is unavailable.
     assert post.caption == "check this out"
     assert post.media_evidence[0].status == "unavailable"
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (EnrichmentStatus.COMPLETED, "inaccessible"),
+        (EnrichmentStatus.TERMINAL, "inaccessible"),
+        (EnrichmentStatus.FAILED, "awaiting_retry"),
+    ],
+)
+async def test_corrupt_link_payload_never_invents_available_evidence(
+    status, expected
+) -> None:
+    from echo_v2.services.guard_newsletter_v2 import link_records_from_enrichment
+
+    message = channel_message("m1", BASE, text="https://example.com/document")
+    row = MessageEnrichment(
+        message_id="m1",
+        enrichment_version=LINK_VERSION,
+        status=status,
+        kind=EnrichmentKind.LINK_EVIDENCE,
+        text="{broken payload",
+    )
+    [link] = link_records_from_enrichment(message, row)
+    assert link.status.value == expected
+    assert not link.extracted.text
+    assert not link.media_evidence
+
+
+async def test_unavailable_url_only_post_is_not_a_negative_decision() -> None:
+    messages = InMemoryMessageRepository()
+    await messages.save(channel_message("m1", BASE, text="https://example.com/a"))
+    enrichment = FakeEnrichmentService(
+        link_rows={
+            "m1": link_row(
+                [link_payload(status="inaccessible")],
+                status=EnrichmentStatus.TERMINAL,
+            )
+        }
+    )
+    engine = FakeEngine(
+        responses=[
+            _response(
+                [_result("M1", evidence_status="unavailable", missing=["M1:L1"])]
+            )
+        ]
+    )
+    prepared = await processor(
+        messages, engine, enrichment=enrichment
+    ).process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id=CHANNEL,
+        child_name="",
+        as_of=BASE,
+    )
+    assert prepared is not None
+    [post] = prepared.posts
+    assert post.post_state is NewsletterPostState.TERMINALLY_UNAVAILABLE
+    assert post.parent_should_know is None
+    assert post.severity is None
+    assert post.harm_categories == ()
+    assert prepared.completed_message_ids == ("m1",)
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        (None, "Asia/Jerusalem"),
+        ("invalid/timezone", "Asia/Jerusalem"),
+        ("America/New_York", "America/New_York"),
+    ],
+)
+async def test_timezone_resolution_falls_back_safely(configured, expected) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    resolver = SimpleNamespace(get_timezone=AsyncMock(return_value=configured))
+    proc = GuardNewsletterV2Processor(
+        message_repo=InMemoryMessageRepository(),
+        engine=FakeEngine(),
+        post_repo=InMemoryNewsletterPostRepository(),
+        timezone_resolver=resolver,
+    )
+    assert await proc._timezone("child") == expected
+    resolver.get_timezone.assert_awaited_once_with("child")
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {"max_new_posts": 0},
+        {"max_new_posts": 51},
+        {"max_analyzer_attempts": 0},
+    ],
+)
+async def test_invalid_processor_resource_limits_are_rejected(limits) -> None:
+    with pytest.raises(ValueError):
+        GuardNewsletterV2Processor(
+            message_repo=InMemoryMessageRepository(),
+            engine=FakeEngine(),
+            post_repo=InMemoryNewsletterPostRepository(),
+            **limits,
+        )
+
+
+async def test_two_positive_posts_share_one_window_alert() -> None:
+    messages = InMemoryMessageRepository()
+    await messages.save(channel_message("m1", BASE, text="scam"))
+    await messages.save(
+        channel_message("m2", BASE + timedelta(seconds=1), text="more scam")
+    )
+    engine = FakeEngine(
+        responses=[
+            _response(
+                [
+                    _result(
+                        ref, parent_should_know=True,
+                        harm_categories=["scam"], severity="moderate",
+                    )
+                    for ref in ("M1", "M2")
+                ]
+            )
+        ]
+    )
+    proc = GuardNewsletterV2Processor(
+        message_repo=messages,
+        engine=engine,
+        post_repo=InMemoryNewsletterPostRepository(),
+    )
+    prepared = await proc.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id=CHANNEL,
+        child_name="",
+        as_of=BASE + timedelta(minutes=1),
+    )
+    assert prepared is not None
+    assert prepared.assessment is not None
+    assert prepared.assessment.parent_should_know is True
+    assert set(prepared.assessment.evidence_message_ids) == {"m1", "m2"}
+    assert "2 פוסטים" in prepared.assessment.summary
+    assert len(prepared.posts) == 2
