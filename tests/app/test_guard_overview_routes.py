@@ -551,6 +551,22 @@ async def test_guard_overview_page_serves_product_dashboard() -> None:
         assert forbidden not in lowered
 
 
+def test_guard_overview_explanations_are_collapsible_and_scoped() -> None:
+    for label in (
+        "About incident counts",
+        "About agreement",
+        "About Gold candidates",
+        "About accuracy estimates",
+        "About reporting periods",
+    ):
+        assert f"<summary>{label}</summary>" in GUARD_OVERVIEW_PAGE
+        assert f"<summary>{label}</summary>" not in ADMIN_DASHBOARD_PAGE
+    assert '<details class="metric-note" id="candidates-caption">' in (
+        GUARD_OVERVIEW_PAGE
+    )
+    assert '<details class="metric-note" open' not in GUARD_OVERVIEW_PAGE
+
+
 def test_guard_overview_page_defaults_to_last_24_hours() -> None:
     # The reporting-period selector defaults to the last 24 hours; all
     # period options stay available and all-time is no longer preselected.
@@ -2206,6 +2222,18 @@ def test_guard_overview_cognitive_discovery_renders_taxonomy_visualizations() ->
       },
     }});
     const discovery = elements.get('category-table').innerHTML;
+    // Explanations stay available, but do not consume the default layout.
+    if (!discovery.includes('<details class="metric-note" data-note-key="harm-taxonomy"><summary>About the harm taxonomy</summary>') ||
+        !discovery.includes("The active analyzer's actual category breakdown") ||
+        !discovery.includes('<details class="metric-note" data-note-key="policy-outcomes">') ||
+        !discovery.includes('<details class="metric-note" data-note-key="harm-charts">')) {
+      throw new Error('taxonomy explanations must be collapsed by default');
+    }
+    openMetricNotes.add('harm-taxonomy');
+    if (metricNoteOpen('harm-taxonomy') !== ' open' || metricNoteOpen('policy-outcomes') !== '') {
+      throw new Error('expanded notes must keep independent refresh state');
+    }
+    openMetricNotes.delete('harm-taxonomy');
     // Policy outcomes: colored chips, requires review exactly once,
     // technical failures separate.
     if (discovery.split('Requires review · semantic uncertainty').length !== 2 ||
@@ -2249,6 +2277,31 @@ def test_guard_overview_cognitive_discovery_renders_taxonomy_visualizations() ->
     if (!discovery.includes('Newsletter incidents (preserved reporting)') ||
         !discovery.includes('data-alert-type="newsletter"')) {
       throw new Error('newsletter incident reporting must be preserved');
+    }
+    // Newsletter V2 is a separate population: post states are retained,
+    // while window events belong to the selected reporting period.
+    renderNewsletterSummary({available: true, post_states: [
+      {post_state: 'fully_assessed', count: 19},
+      {post_state: 'partially_assessed', count: 3},
+      {post_state: 'awaiting_evidence', count: 2},
+      {post_state: 'semantically_unresolved', count: 1},
+      {post_state: 'terminally_unavailable', count: 4}
+    ], window_stats: [
+      {status: 'committed', count: 8, positive_windows: 2},
+      {status: 'deferred', count: 5, positive_windows: 3}
+    ]}, true);
+    const newsletter = elements.get('category-table').innerHTML.slice(discovery.length);
+    for (const fragment of ['Newsletter Analysis Summary', 'all retained posts',
+      '<b>29</b><span>Total tracked posts', '<b>19</b><span>Fully assessed',
+      '<b>3</b><span>Partially assessed', '<b>2</b><span>Awaiting evidence',
+      '<b>1</b><span>Semantically unresolved', '<b>4</b><span>Terminally unavailable',
+      '<b>8</b><span>Committed windows', '<b>2</b><span>Positive windows',
+      '<details class="metric-note" data-note-key="newsletter-summary">']) {
+      if (!newsletter.includes(fragment)) throw new Error('newsletter summary missing: ' + fragment);
+    }
+    renderNewsletterSummary({available: true, post_states: [], window_stats: []}, false);
+    if (!elements.get('category-table').innerHTML.endsWith('Newsletter V2 summary is currently unavailable.</p>')) {
+      throw new Error('stale newsletter snapshot must not render zero metrics');
     }
     // The legacy analyzer–judge sections are replaced by the
     // situation-level Cognitive Judge matrix in cognitive mode and
