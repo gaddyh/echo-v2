@@ -540,19 +540,37 @@ async def test_previous_context_is_byte_identical_and_never_re_transformed() -> 
 
 async def test_context_transformation_is_refused_as_immutable_violation() -> None:
     """A plan touching a previously-pseudonymized context message is
-    refused — historical context is never rewritten."""
+    refused — historical context is never rewritten.
+
+    With the immutable-context-anchor runtime fix (pin d386fa7) the
+    refusal happens INSIDE the pinned runtime: the mention anchored to
+    the immutable context message is dropped locally under the partial
+    policy (name verbatim, no registry change), the repair loop cannot
+    produce a better plan (the scripted provider returns the same
+    context-anchored plan on every round), and the result is a READY
+    partial outcome with the sanitized per-reason refusal — never a
+    rewritten context, never an unresolved run."""
     provider = ScriptedPlansProvider()
-    provider.script(_plan(_mention("M1", "דני", 1, "other_person", "E1")))
+    plan = _plan(_mention("M1", "דני", 1, "other_person", "E1"))
+    provider.script(plan, plan, plan)  # initial + both repair rounds
     service = _service(provider)
     request = _request(
         new_messages=(_message("w1", "P3", "דני הגיע"),),
         context=(_message("c1", "P5", "אמרתי לדני לבוא"),),
     )
     result = await service.pseudonymize(request)
-    assert result.status == "unresolved"
-    assert result.failure_code == "immutable_context_violation"
-    assert result.messages is None
-    assert result.staged_entities is None
+    # The refusal is local and partial — the run is usable, the context
+    # is preserved byte-identically by the runtime contract.
+    assert result.status == "ready"
+    assert result.partial is True
+    assert result.failure_code is None
+    assert result.messages is not None
+    # The scripted mention targeted the context message: nothing in the
+    # new message was transformed (the name stays verbatim).
+    assert [m.text for m in result.messages] == ["דני הגיע"]
+    assert result.refusal_reasons.get("Mention anchored to immutable context") == 1
+    # No staged entities — a refused context anchor never allocates one.
+    assert result.staged_entities in (None, {})
 
 
 async def test_ambiguous_mentions_require_review() -> None:
