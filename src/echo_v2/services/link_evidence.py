@@ -952,6 +952,7 @@ class LinkEvidenceProducer:
                 message,
                 response.final_url,
                 domain,
+                redirect_destinations=response.redirect_destinations,
             )
         if content_type.startswith("video/"):
             return await self._inspect_video_link(url, domain)
@@ -1028,7 +1029,16 @@ class LinkEvidenceProducer:
             or content_type in {"application/json", "application/xml"}
             else "unknown"
         )
-        return self._outcome(kind, domain, response.final_url, "", "", body, ())
+        return self._outcome(
+            kind,
+            domain,
+            response.final_url,
+            "",
+            "",
+            body,
+            (),
+            redirect_destinations=list(response.redirect_destinations),
+        )
 
     async def _inspect_video_link(self, url: str, domain: str | None) -> dict[str, Any]:
         """Video links reuse the existing video enrichment (Gemini):
@@ -1109,6 +1119,8 @@ class LinkEvidenceProducer:
         message: Message,
         image_url: str,
         domain: str | None,
+        *,
+        redirect_destinations: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         if not image_budget.take(1):
             # Budget deferral — not a failure: the surrounding link
@@ -1116,7 +1128,7 @@ class LinkEvidenceProducer:
             # inspection is retried later.
             raise LinkBudgetDeferred("link image inspection budget exhausted")
         resolved_url: str | None = image_url
-        image_redirects: list[str] = []
+        image_redirects = list(redirect_destinations)
         try:
             if image_bytes is None and image_url is not None:
                 response = await self._fetcher.fetch(
