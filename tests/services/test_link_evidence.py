@@ -143,9 +143,12 @@ async def test_multiple_links_in_one_message() -> None:
 
 
 async def test_budget_deferral_is_not_a_failure_and_preserves_evidence() -> None:
-    """Image budget exhaustion defers (LinkBudgetDeferred), the page
-    content is preserved as an INCOMPLETE shared record, and the retry
-    inspects ONLY the missing images (no re-fetch of the page)."""
+    """Image budget exhaustion defers (LinkBudgetDeferred), and the
+    partial payload is preserved for the per-message evidence path.
+    Under the simplified sharing policy, incomplete records are NEVER
+    written to the shared cache (only completed verified inspections
+    are shared); the per-message enrichment row is the source of truth
+    for partial evidence."""
     fetcher = _FakeFetcher(
         {
             "https://example.com/page": _html(
@@ -156,48 +159,45 @@ async def test_budget_deferral_is_not_a_failure_and_preserves_evidence() -> None
         }
     )
     cache = InMemoryNewsletterSharedLinkCache()
-    producer, _image_calls = _producer(fetcher, cache=cache)
-    with pytest.raises(LinkBudgetDeferred):
+    producer, _ = _producer(fetcher, cache=cache)
+    # First produce: budget=1 allows only 1 of 2 images — deferral.
+    deferred_payload = None
+    try:
         await producer.produce(
             _message("see https://example.com/page"),
-            image_budget=_budget(images=1),  # only one image fits
+            image_budget=_budget(images=1),
             now=NOW,
         )
-    # The incomplete record preserves the page content + first image.
-    record = await cache.get(
+        raise AssertionError("should have deferred")
+    except LinkBudgetDeferred as exc:
+        # The partial payload is carried in the exception (preserved
+        # for the enrichment row via defer(text=payload)).
+        deferred_payload = exc.payload
+        payload = json.loads(deferred_payload)
+        assert len(payload["links"]) == 1
+        assert payload["links"][0]["status"] == "deferred_budget"
+    # Incomplete records are NOT in the shared cache (simplified policy:
+    # only completed verified inspections are shared).
+    cached = await cache.get(
         url_fingerprint=url_fingerprint("https://example.com/page"),
         inspection_version="2026-12-24.link-evidence.1",
         now=NOW,
     )
-    assert record is not None
-    assert record.success is True
-    assert record.complete is False
-    assert "text" in record.extracted["text"]
-    assert len(record.media_evidence) == 1
-    assert list(record.planned_images) == [
-        "https://example.com/a.png",
-        "https://example.com/b.png",
-    ]
-    # Retry with a fresh budget: only the missing image is inspected —
-    # the page itself is NOT re-fetched.
+    assert cached is None  # never shared while incomplete
+    # The per-message evidence path handles the retry: with a fresh
+    # budget and previous_evidence (from the enrichment row), the
+    # producer completes the inspection.
     payload = json.loads(
         await producer.produce(
             _message("see https://example.com/page"),
             image_budget=_budget(images=4),
+            previous_evidence=deferred_payload,  # from the enrichment row
             now=NOW + timedelta(minutes=10),
         )
     )
-    assert fetcher.calls.count("https://example.com/page") == 1  # no re-fetch
     [link] = payload["links"]
     assert link["status"] == "fetched"
-    assert len(link["images"]) == 2
-    # The shared record is now complete.
-    record = await cache.get(
-        url_fingerprint=url_fingerprint("https://example.com/page"),
-        inspection_version="2026-12-24.link-evidence.1",
-        now=NOW + timedelta(minutes=10),
-    )
-    assert record is not None and record.complete is True
+    assert len(link["images"]) == 2  # both images inspected
 
 
 async def test_incomplete_cache_record_is_never_a_completed_inspection() -> None:

@@ -738,11 +738,16 @@ class LinkEvidenceProducer:
     ) -> None:
         """ONE common eligibility check before EVERY shared-cache write.
 
-        If eligibility is uncertain for ANY destination — the original
-        URL, the link's resolved destination, or any image's resolved
-        destination — the result stays child-scoped (never written to
-        the shared cache). Terminal failure records (success=False)
-        carry no content and only need the original URL check.
+        Simplified policy: share ONLY completed inspections whose
+        destinations are verified. If eligibility is uncertain for ANY
+        destination — the original URL, the link's resolved destination,
+        any image's resolved destination, or any intermediate redirect —
+        the result stays child-scoped (never written to the shared
+        cache). Incomplete records (budget-deferred, retryable) are
+        NEVER shared: the per-message enrichment row preserves partial
+        evidence; the shared cache contains only verified complete
+        inspections. Terminal failure records carry no content and
+        only need the original URL check.
         """
         # 1. The original URL must pass the screen.
         if not self._cache_eligible(original_url):
@@ -751,10 +756,15 @@ class LinkEvidenceProducer:
         if not record.success:
             await self._cache.put(record)
             return
-        # 3. The link's resolved destination must pass.
+        # 3. ONLY completed inspections are shared: incomplete records
+        #    (awaiting image inspections, retryable failures) stay
+        #    child-scoped — the per-message row is the source of truth.
+        if not record.complete:
+            return
+        # 4. The link's resolved destination must pass.
         if not self._cache_eligible(record.resolved_url):
             return
-        # 4. Every image's resolved destination must pass: an image
+        # 5. Every image's resolved destination must pass: an image
         #    screened as ineligible (resolved_url=None in its
         #    media_evidence entry) blocks the entire record.
         for media in record.media_evidence:
