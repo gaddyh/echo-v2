@@ -1200,6 +1200,83 @@ async def test_health_rules_flag_exhausted_retries_and_stale_workers(
     assert "worker-stale" in stale["message"]
 
 
+async def test_analyzer_failures_only_unrecovered_affect_status(
+    session_factory, clean_db
+) -> None:
+    """The analyzer-failures health rule fires only on failures whose
+    chat is STILL in the failure-retry loop. Windowed failures on chats
+    that recovered (backoff reason cleared/replaced) remain statistics
+    and never affect the overall status on their own."""
+    failing_child = await insert_user(session_factory, "+972500000041")
+    recovered_child = await insert_user(session_factory, "+972500000042")
+    fresh = datetime.now(timezone.utc)
+    for child, chat, reason in (
+        (failing_child, "chat-stuck@lid", "analysis_failure_backoff"),
+        (recovered_child, "chat-fixed@lid", None),
+    ):
+        await _exec(
+            session_factory,
+            """
+            INSERT INTO guard_chat_state (child_user_id, chat_id,
+                activity_version, last_analyzed_version, next_analysis_at,
+                next_analysis_reason, last_message_at, created_at, updated_at)
+            VALUES (:child, :chat, 2, 1, :next_at, :reason, :at, :at, :at)
+            """,
+            {
+                "child": child,
+                "chat": chat,
+                "next_at": fresh + timedelta(minutes=5),
+                "reason": reason,
+                "at": fresh - timedelta(hours=1),
+            },
+        )
+        for index in range(3):
+            await _exec(
+                session_factory,
+                """
+                INSERT INTO pipeline_events (event_name, pipeline, status,
+                    error_type, user_id_hash, chat_id_hash, created_at)
+                VALUES ('guard.analysis.failed', 'guard_analysis', 'failed',
+                        'CognitiveAnalysisError', :child, :chat, :at)
+                """,
+                {
+                    "child": child,
+                    "chat": chat,
+                    "at": fresh - timedelta(minutes=30 - index),
+                },
+            )
+
+    service = _service(session_factory, analyzer_failure_threshold=5)
+    snapshot = await service.snapshot(period="24h")
+    guard = snapshot["sections"]["guard_analysis"]
+    # Six windowed failures total, but only the still-backing-off chat's
+    # three count as unrecovered.
+    total = sum(
+        row["count"]
+        for row in guard["analysis_events"]
+        if row["event_name"] == "guard.analysis.failed"
+    )
+    assert total == 6
+    assert guard["unrecovered_analysis_failures"] == 3
+
+    from echo_v2.services.ops_health_rules import OpsHealthRules
+
+    health = OpsHealthRules(service._settings).evaluate(snapshot)
+    assert not any(i["category"] == "analyzer_failures" for i in health["issues"])
+    # Below the threshold (3 < 5): no issue even though some are
+    # unrecovered. Raise the unrecovered population above the threshold
+    # and the rule fires with the unrecovered count.
+    guard["unrecovered_analysis_failures"] = 6
+    health = OpsHealthRules(service._settings).evaluate(snapshot)
+    issue = next(
+        (i for i in health["issues"] if i["category"] == "analyzer_failures"),
+        None,
+    )
+    assert issue is not None
+    assert "6 Guard analysis failures are UNRECOVERED" in issue["message"]
+    assert "6 total attempts" in issue["message"]
+
+
 async def test_snapshot_empty_database_is_all_na_not_zero(
     session_factory, clean_db
 ) -> None:

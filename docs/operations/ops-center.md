@@ -658,6 +658,16 @@ surfaces. For AI-cost metric semantics, see
 - Ops telemetry persistence: `ops_metrics_recorder` /
   `persistence/ops_metrics.py` (migration `0067_ops_center_telemetry`);
   health rules in `services/ops_health_rules.py`.
+- **Analyzer-failures rule (unrecovered only)**: the critical
+  `analyzer_failures` alert fires only on failures whose chat is STILL
+  in the failure-retry loop (`guard_chat_state.next_analysis_reason =
+  'analysis_failure_backoff'` — the worker's fixed 5-minute backoff),
+  surfaced by the guard-analysis section's
+  `unrecovered_analysis_failures`. Windowed failures on chats that
+  recovered (or were resolved operationally) remain historical
+  statistics — they never affect the overall health status on their
+  own; the issue message reports the unrecovered count with the
+  windowed total for context.
 
 ## Guard health dashboard
 

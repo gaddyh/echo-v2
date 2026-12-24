@@ -349,6 +349,7 @@ def test_analysis_overdue_and_persistent_failures() -> None:
                 "analysis_events": [
                     {"event_name": "guard.analysis.failed", "count": 6},
                 ],
+                "unrecovered_analysis_failures": 6,
             },
         }
     )
@@ -356,6 +357,31 @@ def test_analysis_overdue_and_persistent_failures() -> None:
     assert result["status"] == "critical"
     categories = {i["category"] for i in result["issues"]}
     assert categories == {"analysis_overdue", "analyzer_failures"}
+
+
+def test_recovered_analyzer_failures_are_statistics_only() -> None:
+    """Windowed failures on chats that have RECOVERED never affect the
+    overall status — they remain historical statistics (the analyzer
+    alert fires only on failures whose chat is still in the
+    failure-retry loop)."""
+    rules = OpsHealthRules(
+        _settings(analysis_overdue_seconds=600, analyzer_failure_threshold=5)
+    )
+    snapshot = _snapshot(
+        {
+            "guard_analysis": {
+                "available": True,
+                "scheduled": {"overdue": 0, "significantly_overdue": 0},
+                "analysis_events": [
+                    {"event_name": "guard.analysis.failed", "count": 106},
+                ],
+                "unrecovered_analysis_failures": 0,
+            },
+        }
+    )
+    result = rules.evaluate(snapshot)
+    assert result["status"] == "healthy"
+    assert result["issues"] == []
 
 
 def test_growing_analysis_backlog_threshold() -> None:
