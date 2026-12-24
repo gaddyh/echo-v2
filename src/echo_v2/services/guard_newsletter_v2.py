@@ -1081,8 +1081,26 @@ def link_records_from_enrichment(
     an alert — the post may still decide on its own text).
     """
     urls = message_urls(message.text)[:10]  # contract cap: 10 links per post
-    if row is None or not urls:
+    if not urls:
         return ()
+    if row is None:
+        # Budget-deferred before claiming (no row yet): the links MUST
+        # stay visible to the analyzer as pending evidence — never
+        # dropped from the input entirely.
+        base = {
+            "child_user_id": message.user_id,
+            "chat_id": message.chat_id,
+            "message_id": message.id,
+        }
+        return tuple(
+            NewsletterLinkRecord(
+                **base,
+                link_index=index,
+                url=url,
+                status=NewsletterLinkStatus.AWAITING_RETRY,
+            )
+            for index, url in enumerate(urls, start=1)
+        )
     base: dict[str, Any] = {
         "child_user_id": message.user_id,
         "chat_id": message.chat_id,
