@@ -146,7 +146,14 @@ _logger = logging.getLogger("echo_v2.services.guard_cognitive_analyzer")
 #: tail with spurious deadline_exceeded holds — the Phase 2E
 #: production-shape replay finding). Prompts are unchanged and the
 #: legacy identity prompt stays byte-identical.
-COGNITIVE_PACKAGE_REVISION = "89e8a6730ff3163a2913a7a3b15acb405820e69a"
+#: f81f94b merges the partial-pseudonymization policy (a36d577 —
+#: name-class failures are local refusals, never blocks; the
+#: model-unavailable fallback taxonomy) and the deadline-semantics fix
+#: (89e8a67) with the owner's Newsletter V2 integration line
+#: (integration/echo-newsletter-v2-partial-pin): one runtime pin for
+#: both workstreams. Prompts are unchanged; the legacy identity prompt
+#: stays byte-identical.
+COGNITIVE_PACKAGE_REVISION = "f81f94bc5f076b9cff771b4a4c8608851f9cbdf3"
 
 #: The Echo adapter version — bumped when the adapter mapping changes.
 COGNITIVE_GUARD_ANALYZER_VERSION = "2026-12-21.1"
