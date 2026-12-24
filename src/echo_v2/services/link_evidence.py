@@ -718,7 +718,19 @@ class LinkEvidenceProducer:
                 record.update({"status": "awaiting_retry", "retryable": True})
             await self._record_event(message, record, started)
             return record
-        if eligible and self._cache_eligible(outcome["resolved_url"]):
+        # Comprehensive privacy screen before ANY cross-child sharing:
+        # the link's resolved URL AND every image's resolved URL must
+        # all pass. If ANY destination is ineligible or unknown, the
+        # entire inspection stays child-scoped (conservative).
+        all_shareable = outcome["resolved_url"] is not None
+        for image in outcome.get("images", []):
+            if image.get("resolved_url") is None:
+                # An image that was screened as ineligible (redirected
+                # to a personal deep link, token URL, etc.) blocks the
+                # ENTIRE link from cross-child sharing.
+                all_shareable = False
+                break
+        if eligible and all_shareable and self._cache_eligible(outcome["resolved_url"]):
             await self._cache.put(
                 self._shared_record(fingerprint, record, complete=True, now=now)
             )
@@ -871,8 +883,16 @@ class LinkEvidenceProducer:
         response = await self._fetcher.fetch(url, max_bytes=self._page_max_bytes)
         content_type = response.content_type
         if content_type.startswith("image/"):
+            # Pass the RESOLVED destination (after redirects) so the
+            # privacy screen can verify it (the original URL may have
+            # redirected to an ineligible destination).
             return await self._inspect_image_bytes(
-                response.content, content_type, image_budget, message, url, domain
+                response.content,
+                content_type,
+                image_budget,
+                message,
+                response.final_url,
+                domain,
             )
         if content_type.startswith("video/"):
             return await self._inspect_video_link(url, domain)
@@ -1034,6 +1054,11 @@ class LinkEvidenceProducer:
                 )
                 image_bytes = response.content
                 mime_type = mime_type or response.content_type or "image/jpeg"
+                # Track the resolved destination (after redirects) for
+                # the privacy screen: if it differs from the original
+                # and is not cache-eligible, the inspection stays
+                # child-scoped.
+                resolved_url = response.final_url
             summary = await self._image_bytes_summarizer(
                 image_bytes or b"", mime_type or "image/jpeg", message.user_id
             )
@@ -1065,10 +1090,15 @@ class LinkEvidenceProducer:
                 type(exc).__name__,
             )
             raise MediaSummaryError("link image inspection failed") from exc
+        # Screen the resolved destination for cache eligibility: if it
+        # is not eligible (whether the original URL or a redirect
+        # destination), the inspection stays child-scoped.
+        if not self._cache_eligible(resolved_url):
+            resolved_url = None  # ineligible destination → never shared
         return self._outcome(
             "image",
             domain,
-            image_url,
+            resolved_url,
             "",
             "",
             "",
@@ -1077,6 +1107,7 @@ class LinkEvidenceProducer:
                     "kind": "image_description",
                     "status": "available",
                     "text": summary.text,
+                    "resolved_url": resolved_url,
                 },
             ),
         )

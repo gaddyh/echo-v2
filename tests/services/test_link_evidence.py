@@ -820,3 +820,108 @@ async def test_audio_content_kind() -> None:
     )
     [link] = payload["links"]
     assert link["content_kind"] == "audio"
+
+
+async def test_image_redirect_to_ineligible_destination_not_shared() -> None:
+    """A direct image link that redirects to an ineligible destination
+    (personal deep link) is inspected per-child but NEVER cached
+    cross-child — the image's resolved URL fails the screen."""
+    fetcher = _FakeFetcher(
+        {
+            "https://example.com/redirect-img": SafeFetchResponse(
+                status_code=200,
+                headers={"content-type": "image/png"},
+                content=b"png",
+                final_url="https://wa.me/972501234567",  # ineligible
+                redirect_count=1,
+            )
+        }
+    )
+    cache = InMemoryNewsletterSharedLinkCache()
+    producer, _ = _producer(fetcher, cache=cache)
+    payload = json.loads(
+        await producer.produce(
+            _message("see https://example.com/redirect-img"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["status"] == "fetched"  # per-child inspection works
+    assert link["resolved_url"] is None  # ineligible → not shared
+    cached = await cache.get(
+        url_fingerprint=url_fingerprint("https://example.com/redirect-img"),
+        inspection_version="2026-12-24.link-evidence.1",
+        now=NOW,
+    )
+    assert cached is None  # never cached cross-child
+
+
+async def test_embedded_image_redirect_to_ineligible_not_shared() -> None:
+    """An embedded webpage image that redirects to an ineligible
+    destination prevents the ENTIRE link from being cached cross-child
+    (conservative: any ineligible destination → child-scoped)."""
+    fetcher = _FakeFetcher(
+        {
+            "https://example.com/page": _html(
+                '<img src="/redirect.png"><p>content</p>'
+            ),
+            "https://example.com/redirect.png": SafeFetchResponse(
+                status_code=200,
+                headers={"content-type": "image/png"},
+                content=b"png",
+                final_url="https://chat.whatsapp.com/InviteCode",  # ineligible
+                redirect_count=1,
+            ),
+        }
+    )
+    cache = InMemoryNewsletterSharedLinkCache()
+    producer, _ = _producer(fetcher, cache=cache)
+    payload = json.loads(
+        await producer.produce(
+            _message("see https://example.com/page"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["status"] == "fetched"
+    # The image's resolved URL is tracked and screened.
+    image_resolved = link["images"][0].get("resolved_url")
+    assert image_resolved is None  # ineligible → not shared
+    # The ENTIRE link is not cached cross-child (any image failing
+    # the screen blocks sharing).
+    cached = await cache.get(
+        url_fingerprint=url_fingerprint("https://example.com/page"),
+        inspection_version="2026-12-24.link-evidence.1",
+        now=NOW,
+    )
+    assert cached is None  # never cached
+
+
+async def test_all_eligible_image_destinations_are_shared() -> None:
+    """When all destinations (link + images) pass the screen, the
+    inspection IS cached cross-child."""
+    fetcher = _FakeFetcher(
+        {
+            "https://example.com/page": _html('<img src="/ok.png"><p>content</p>'),
+            "https://example.com/ok.png": _png("https://example.com/ok.png"),
+        }
+    )
+    cache = InMemoryNewsletterSharedLinkCache()
+    producer, _ = _producer(fetcher, cache=cache)
+    payload = json.loads(
+        await producer.produce(
+            _message("see https://example.com/page"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["status"] == "fetched"
+    cached = await cache.get(
+        url_fingerprint=url_fingerprint("https://example.com/page"),
+        inspection_version="2026-12-24.link-evidence.1",
+        now=NOW,
+    )
+    assert cached is not None  # shared (all destinations eligible)
