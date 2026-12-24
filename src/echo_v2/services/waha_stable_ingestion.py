@@ -124,6 +124,10 @@ from echo_v2.services.waha_messages import (
     WahaEnvelopeFields,
     parse_envelope_fields,
 )
+from echo_v2.services.waha_stable_policy import (
+    WAHA_STABLE_FALLBACK_ELIGIBLE_CODES,
+    GuardDerivedTextPseudonymizationError,
+)
 
 __all__ = [
     "DEFAULT_WAHA_STABLE_BACKOFF_SECONDS",
@@ -147,9 +151,14 @@ WAHA_STABLE_BACKOFF_SECONDS_ENV = "WAHA_STABLE_PSEUDONYMIZATION_BACKOFF_SECONDS"
 WAHA_STABLE_STALE_RETRIES_ENV = "WAHA_STABLE_PSEUDONYMIZATION_STALE_RETRIES"
 
 #: Model-stage delivery attempts per transported triple before the
-#: failure record turns terminal (every later redelivery fast-fails
-#: without a model call).
-DEFAULT_WAHA_STABLE_MAX_ATTEMPTS = 5
+#: failure record turns terminal (a terminal MODEL-UNUSABLE record then
+#: ingests through the deterministic-identifier-only fallback on the
+#: next redelivery; every other code fast-fails fail-closed). Reduced
+#: 5 → 3 by owner decision (2026-12-24): every successful retry
+#: recovery in the production-shape replay occurred within the first
+#: two retries, and the third attempt halves the worst-case
+#: fallback-to-analysis delay (~28 min → ~13.7 min end-to-end).
+DEFAULT_WAHA_STABLE_MAX_ATTEMPTS = 3
 #: Exponential backoff base for held-message retries.
 DEFAULT_WAHA_STABLE_BACKOFF_SECONDS = 60
 #: E-registry compare-and-swap retries (a concurrent batch for the same
@@ -157,24 +166,16 @@ DEFAULT_WAHA_STABLE_BACKOFF_SECONDS = 60
 DEFAULT_WAHA_STABLE_STALE_RETRIES = 3
 
 #: Model-unusable failure codes (Phase 2E partial-pseudonymization
-#: policy, point 5): after the bounded redelivery attempts exhaust, a
-#: message whose pseudonymization failed for one of these codes ingests
-#: through the deterministic-identifier-only FALLBACK — the technical
-#: identifiers stay mandatorily redacted, unresolved personal names
-#: stay verbatim, and no model output is persisted. Every other code
-#: (technical privacy, registry integrity, invalid envelopes) remains
-#: fail-closed.
-WAHA_STABLE_FALLBACK_ELIGIBLE_CODES = frozenset(
-    {
-        "provider_error",
-        "deadline_exceeded",
-        "model_mismatch",
-        "invalid_plan",
-        "Unknown mention message",
-        "Exact mention occurrence not found",
-        "Overlapping or duplicate mentions",
-    }
-)
+#: policy, point 5) — defined in the leaf module
+#: :mod:`echo_v2.services.waha_stable_policy` (shared with the
+#: media-enrichment pipeline) and re-exported here for API
+#: compatibility: after the bounded redelivery attempts exhaust, a
+#: message whose pseudonymization failed for one of these codes
+#: ingests through the deterministic-identifier-only FALLBACK — the
+#: technical identifiers stay mandatorily redacted, unresolved
+#: personal names stay verbatim, and no model output is persisted.
+#: Every other code (technical privacy, registry integrity, invalid
+#: envelopes) remains fail-closed.
 
 #: The sanitized-payload media type → GOWS message key (the parser's
 #: ``_MEDIA_KEYS`` inverse). Only these media fields survive into the
@@ -210,17 +211,6 @@ _PHONE_TOKEN = re.compile(r"\+?[0-9][0-9\s\-.()/]{6,}[0-9]")
 _MIN_REDACT_DIGITS = 9
 
 _SUPPRESS_EXCLUDED_CHAT = "excluded_chat"
-
-
-class GuardDerivedTextPseudonymizationError(RuntimeError):
-    """Media-derived text could not be pseudonymized.
-
-    Raised by :class:`DerivedTextPseudonymizer` so the enrichment
-    pipeline's existing retry/backoff machinery drives bounded retries;
-    after its attempt budget the enrichment turns terminal (the
-    derived text is never persisted raw). The message carries ONLY the
-    sanitized failure code — never derived-text content or names.
-    """
 
 
 @dataclass(frozen=True)
@@ -561,12 +551,9 @@ class WahaStableIngestionService:
 
         # -- parse the raw envelopes (transient, never logged) ----------
         parsed: list[tuple[WahaInboxMessage, WahaEnvelopeFields]] = []
-        fallback_messages: list[WahaInboxMessage] = []
         for message in (*work, *fallback):
             try:
                 parsed.append((message, parse_envelope_fields(message.data)))
-                if message in fallback:
-                    fallback_messages.append(message)
             except (ValueError, TypeError):
                 held.append(WahaHeldMessage(message, "envelope_invalid", True))
 
@@ -590,7 +577,11 @@ class WahaStableIngestionService:
         newsletter: list[WahaInboxMessage] = []
 
         # -- per-message identity resolution (transient) -----------------
-        fallback_ids = {m.message_id for m in fallback}
+        # The fallback flag propagates by the COMPLETE transported key:
+        # a same-batch message sharing only the message id (another
+        # session, or a same-session revision with a new digest) keeps
+        # the model path.
+        fallback_keys = {(m.session, m.message_id, m.sha256) for m in fallback}
         prepared: list[_Prepared] = []
         for message, fields in parsed:
             connection = connections.get(message.session)
@@ -631,7 +622,10 @@ class WahaStableIngestionService:
                     scope=scope,
                     server=chat_server_of(chat.value),
                     history_sync=history_sync,
-                    fallback=message.message_id in fallback_ids,
+                    fallback=(
+                        (message.session, message.message_id, message.sha256)
+                        in fallback_keys
+                    ),
                     sender_identity=sender_identity,
                 )
             )
@@ -1535,3 +1529,14 @@ class DerivedTextPseudonymizer:
                 ) from None
             return result.messages[0].text
         raise GuardDerivedTextPseudonymizationError("registry_stale_exhausted")
+
+    def fallback_text(self, text: str) -> str:
+        """The deterministic-identifier-only fallback value (Phase 2E
+        partial-pseudonymization policy point 5, mirroring the
+        ingestion path): applied by the enrichment pipeline AFTER its
+        bounded retries exhaust with a model-unusable code. Mandatory
+        technical redaction (phone/JID/LID — the same transform the
+        model request already received), personal names verbatim, no
+        model call, no name keys staged.
+        """
+        return redact_text_identifiers(text or "", self._secret)

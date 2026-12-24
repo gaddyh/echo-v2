@@ -436,15 +436,24 @@ WAHA batch → auth + SHA-256 verification (unchanged)
   model call repeating is the documented CAS cost). Groups commit
   independently — one chat's failure never blocks unrelated chats.
 - **Failure records** (`waha_ingestion_failures`): content/model-stage
-  holds (`review_required` / `unresolved` outcomes, invalid sender
-  identities, malformed envelopes, chat identity invalid, registry
-  conflicts, exhaustion) persist a sanitized record per transported
+  holds (`unresolved` outcomes, invalid sender identities, malformed
+  envelopes, chat identity invalid, registry conflicts, exhaustion)
+  persist a sanitized record per transported
   triple `(session, message_id, sha256)` — bounded attempts
-  (`WAHA_STABLE_PSEUDONYMIZATION_MAX_ATTEMPTS`, default 5) with
-  exponential backoff (`…BACKOFF_SECONDS`, default 60), terminal
-  fast-fail on every later redelivery (no model call), and recovery =
-  the documented operator procedure of deleting the row (or resetting
-  attempts). Environmental failures (unknown session, missing child
+  (`WAHA_STABLE_PSEUDONYMIZATION_MAX_ATTEMPTS`, default 3 — reduced from 5 by owner decision 2026-12-24: all replay retry recoveries occurred within two attempts; the fallback-to-analysis worst case halves to ~13.7 min) with
+  exponential backoff (`…BACKOFF_SECONDS`, default 60). Phase 2E
+  partial-pseudonymization policy: name uncertainty NEVER creates a
+  failure record (unresolvable personal names stay verbatim and are
+  reported as aggregate partial telemetry on the batch outcome), and a
+  terminal MODEL-UNUSABLE record (provider error, deadline, model
+  mismatch, invalid/unrepaired plan) ingests through the
+  deterministic-identifier-only FALLBACK on the next redelivery —
+  technical identifiers stay mandatorily redacted, unresolved personal
+  names stay verbatim, no model output is persisted — while every other
+  terminal code (invalid envelope, registry integrity) fast-fails on
+  every later redelivery (no model call), with recovery = the documented
+  operator procedure of deleting the row (or resetting attempts).
+  Environmental failures (unknown session, missing child
   name, secret mismatch, DB errors) hold WITHOUT a record — the agent's
   redelivery re-checks cheaply and fixing the environment recovers
   immediately.

@@ -1090,6 +1090,80 @@ async def test_derived_text_refusal_never_persists_raw_text() -> None:
     assert "review_required" in (record.error or "")
 
 
+class ExhaustedModelUnusableTransform:
+    """Fails every attempt with a model-unusable code and exposes the
+    deterministic fallback (the real DerivedTextPseudonymizer's
+    ``fallback_text`` contract)."""
+
+    def __init__(self, code: str = "provider_error") -> None:
+        self.code = code
+        self.calls = 0
+
+    def fallback_text(self, text: str) -> str:
+        return f"[FB]{text}"
+
+    async def __call__(self, message: Message, text: str) -> str:
+        self.calls += 1
+        from echo_v2.services.waha_stable_ingestion import (
+            GuardDerivedTextPseudonymizationError,
+        )
+
+        raise GuardDerivedTextPseudonymizationError(self.code)
+
+
+async def test_derived_text_model_unusable_falls_back_after_bounded_retries() -> None:
+    """Phase 2E partial policy point 5, applied to media-derived text:
+    after the enrichment pipeline's bounded retries exhaust with a
+    MODEL-UNUSABLE code, the derived text persists through the
+    deterministic-identifier-only fallback — the alert keeps the
+    transcript/summary content instead of losing it."""
+    repo = InMemoryMessageEnrichmentRepository()
+    transform = ExhaustedModelUnusableTransform()
+    worker = service(
+        repo,
+        Summarizer(),
+        derived_text_transform=transform,
+        max_attempts=2,
+        retry_base_seconds=0,
+    )
+    first = (await worker.enrich([image()]))[0]
+    # Attempt 1 of 2: retryable failure — nothing persisted, never the
+    # raw derived text.
+    record = repo.records[("message-1", "2026-10-17.1")]
+    assert record.status is EnrichmentStatus.FAILED
+    assert record.text is None
+    assert first.effective_text == ""
+    # Attempt 2 (the budget's last): the deterministic fallback
+    # persists the technically-redacted text.
+    second = (await worker.enrich([image()]))[0]
+    record = repo.records[("message-1", "2026-10-17.1")]
+    assert record.status is EnrichmentStatus.COMPLETED
+    assert record.text == "[FB]a threatening image"
+    assert second.effective_text == "[FB]a threatening image"
+    assert transform.calls == 2
+
+
+async def test_derived_text_technical_code_stays_fail_closed() -> None:
+    """Non-eligible codes (technical privacy, environment) NEVER fall
+    back: even at retry exhaustion the derived text is dropped rather
+    than persisted without the boundary."""
+    repo = InMemoryMessageEnrichmentRepository()
+    transform = ExhaustedModelUnusableTransform(code="child_name_missing")
+    worker = service(
+        repo,
+        Summarizer(),
+        derived_text_transform=transform,
+        max_attempts=1,
+        retry_base_seconds=0,
+    )
+    result = (await worker.enrich([image()]))[0]
+    record = repo.records[("message-1", "2026-10-17.1")]
+    assert record.status is EnrichmentStatus.TERMINAL
+    assert record.text is None
+    assert result.effective_text == ""
+    assert "child_name_missing" in (record.error or "")
+
+
 # --- LINK_EVIDENCE target (multi-link, budget deferral) ----------------------
 
 
@@ -1735,3 +1809,40 @@ async def test_completed_rows_do_not_consume_budget():
     assert producer.calls == ["m1", "m2"]  # m2 processed this time
     assert result2_again.link_evidence is not None
     assert result2_again.link_evidence.status is EnrichmentStatus.COMPLETED
+
+
+async def test_pending_enrichment_gets_boundary_after_mode_flip() -> None:
+    """Race-safe legacy→stable cutover: an enrichment job that fails
+    retryably under the LEGACY process (no derived-text transform) and
+    is re-claimed by the STABLE process after the flip completes with
+    the pseudonymization boundary applied at completion time — a
+    pending job never bypasses the new boundary, and the boundary is
+    applied by whichever process executes the job."""
+    from echo_v2.services.waha_media import WahaMediaDownloadError
+
+    repo = InMemoryMessageEnrichmentRepository()
+    legacy = MediaEnrichmentService(
+        message_repo=InMemoryMessageRepository(),
+        enrichment_repo=repo,
+        media_summarizer=Summarizer(),
+        media_url_resolver=FailingResolver(WahaMediaDownloadError("CDN 503")),
+        max_attempts=3,
+        retry_base_seconds=0,
+    )
+    (await legacy.enrich([image()]))[0]
+    record = repo.records[("message-1", "2026-10-17.1")]
+    assert record.status is EnrichmentStatus.FAILED  # retryable, pending
+    # The mode flips: the SAME durable job is re-claimed by a process
+    # constructed with the stable-mode derived-text transform.
+    stable = service(
+        repo,
+        Summarizer(),
+        derived_text_transform=PseudonymizingTransform(),
+        max_attempts=3,
+        retry_base_seconds=0,
+    )
+    result = (await stable.enrich([image()]))[0]
+    record = repo.records[("message-1", "2026-10-17.1")]
+    assert record.status is EnrichmentStatus.COMPLETED
+    assert record.text == "[P]a threatening image"
+    assert result.effective_text == "[P]a threatening image"

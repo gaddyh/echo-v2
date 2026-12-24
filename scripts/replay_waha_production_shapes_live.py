@@ -12,12 +12,19 @@ schedule is extrapolated from the failure records).
 
 Measures:
 * first-attempt hold rate (batches and messages), failure reasons;
-* recovery rate after retries and terminal hold rate;
+* recovery rate after retries, the deterministic-fallback ingestion of
+  terminally failed model-unusable records (the agent keeps
+  redelivering unACKed rows — Phase 2E policy point 5) and the final
+  parked (fail-closed) rate;
 * time until successful ingestion (compressed-run empirical + the
   production 60 s-backoff schedule extrapolation);
 * ingestion latency and model-call counts;
-* the privacy sentinel (no third-party name from any source fixture
-  survives into stored text) and the replay-v1 exact-output checks;
+* the technical-identifier sentinel (every stored analyzable text is
+  a fixed point of the deterministic redactor — no phone/JID/LID
+  survives), the residual personal-name rate by sender class (the
+  partial-pseudonymization policy's by-design residual population is
+  roster-less senders; rostered senders are the quality gate) and the
+  replay-v1 exact-output checks;
 * the effective impact on cognitive analysis (paired original vs
   stored-pseudonymized Cognitive Analyzer runs on the fixture's
   dedicated cognitive segment, with held messages counted as blocked).
@@ -90,8 +97,10 @@ from echo_v2.services.guard_pseudonymization import (
     load_guard_pseudonymization_settings,
 )
 from echo_v2.services.waha_stable_ingestion import (
+    WAHA_STABLE_FALLBACK_ELIGIBLE_CODES,
     WahaStableIngestionService,
     WahaStableIngestionSettings,
+    redact_text_identifiers,
 )
 
 DEFAULT_OUTPUT_DIR = _REPO_ROOT / "tests" / "evaluation" / "results"
@@ -113,6 +122,18 @@ E_LABEL_ADAPTATIONS: dict[str, dict[str, str]] = {
 #: time-to-ingestion is extrapolated as backoff * 2**(attempt-1).
 PRODUCTION_BACKOFF_BASE_SECONDS = 60
 
+#: The agent's batch-redelivery cycle (~5 s, lab-repo verified) — the
+#: wait between a gate opening (backoff elapsed / record terminal) and
+#: the message actually being re-sent.
+AGENT_CYCLE_SECONDS = 5
+
+#: Quality gate for residual personal names among ROSTERED senders
+#: (push names present — the population where replacement is expected
+#: to succeed; the Phase 2D identity-gold residual rate was 0.4%).
+#: Roster-less senders are the partial policy's by-design residual
+#: population and are reported without a gate.
+ROSTERED_RESIDUAL_GATE = 0.05
+
 
 @dataclass
 class _MessageState:
@@ -121,11 +142,12 @@ class _MessageState:
     sha256: str
     batch_index: int
     first_attempt_at: float
-    status: str = "held"  # held | persisted | terminal
+    status: str = "held"  # held | persisted | parked | terminal
     attempts: int = 0  # FAILED ingest attempts (the failure count)
     held_first_pass: bool = False
     failure_codes: list[str] = field(default_factory=list)
     persisted_at: float | None = None
+    fallback: bool = False  # persisted via the deterministic-identifier fallback
 
 
 def _timestamp(value: Any) -> datetime:
@@ -238,7 +260,7 @@ def _build_service(
         # Compressed backoff: the production 60 s schedule is
         # extrapolated analytically from the recorded attempts.
         settings=WahaStableIngestionSettings(
-            max_attempts=5, backoff_base_seconds=1, stale_retries=3
+            max_attempts=3, backoff_base_seconds=1, stale_retries=3
         ),
     )
 
@@ -390,7 +412,13 @@ async def run_replay(
     first_pass_rows = [dict(r) for r in batch_rows]
 
     # -- pass 2: the agent's redelivery loop (compressed backoff) ------
-    [s.message_id for s in states.values() if s.status == "held"]
+    # The agent re-sends the WHOLE unACKed set every cycle: backed-off
+    # records once their gate opens; terminally failed records too —
+    # Echo's gate routes terminal model-unusable records into the
+    # deterministic-identifier-only fallback (Phase 2E policy point 5)
+    # and ACKs them, while non-eligible terminal rows (invalid
+    # envelopes, registry integrity) fast-fail forever and park (the
+    # agent's validation_max_attempts path).
     redelivery_log: list[dict[str, Any]] = []
     for round_index in range(1, redelivery_rounds + 1):
         pending = [s for s in states.values() if s.status == "held"]
@@ -402,6 +430,7 @@ async def run_replay(
         keys = [(p.session, p.message_id, p.sha256) for p in pending]
         records = await _failure_records(factory, keys)
         actionable: dict[int, list[dict[str, Any]]] = {}
+        fallback_ids: set[str] = set()
         for state in pending:
             record = records.get(f"{state.session}|{state.message_id}|{state.sha256}")
             if record is None:
@@ -411,7 +440,13 @@ async def run_replay(
                 )
                 continue
             if record["terminal"]:
-                state.status = "terminal"
+                if record["failure_code"] in WAHA_STABLE_FALLBACK_ELIGIBLE_CODES:
+                    fallback_ids.add(state.message_id)
+                    actionable.setdefault(state.batch_index, []).append(
+                        by_id[state.message_id]
+                    )
+                else:
+                    state.status = "parked"
             elif time.time() >= record["next_retry"]:
                 actionable.setdefault(state.batch_index, []).append(
                     by_id[state.message_id]
@@ -421,17 +456,22 @@ async def run_replay(
                 "batch_id": f"redelivery-r{round_index}-b{index}",
                 "messages": actionable[index],
             }
-            await ingest(index, batch, redelivery=True)
+            batch_rows.append(await ingest(index, batch, redelivery=True))
+        for mid in fallback_ids:
+            state = states.get(mid)
+            if state is not None and state.status == "persisted":
+                state.fallback = True
         still_held = sum(1 for s in states.values() if s.status == "held")
         redelivery_log.append(
             {
                 "round": round_index,
                 "attempted_batches": len(actionable),
+                "fallback_eligible_messages": len(fallback_ids),
                 "still_held": still_held,
             }
         )
         if still_held and not actionable:
-            # Only backoff-gated or terminal records remain; sleep once
+            # Only backoff-gated or parked records remain; sleep once
             # more so their gates open within the next rounds.
             continue
 
@@ -482,29 +522,81 @@ async def _verify(
 ) -> dict[str, Any]:
     result: dict[str, Any] = {}
 
-    # Tier 3: the privacy sentinel — no source-fixture third-party name
-    # survives into any stored text.
+    # Tier 3a: mandatory technical-identifier redaction — every stored
+    # analyzable text must be a fixed point of the deterministic
+    # redactor (no phone number, JID or LID can survive). The newsletter
+    # exemption and history-sync markers carry no analyzable text.
+    identifier_leaks: list[str] = []
+    identifier_checked = 0
+    for message_id, row in stored.items():
+        if row["chat_jid"].endswith("@newsletter"):
+            continue
+        text = _text_of(row["payload"])
+        if not text:
+            continue
+        identifier_checked += 1
+        if redact_text_identifiers(text, EVAL_SECRET) != text:
+            identifier_leaks.append(message_id)
+    result["technical_identifiers"] = {
+        "checked_messages": identifier_checked,
+        "leaks": identifier_leaks,
+        "passed": not identifier_leaks,
+    }
+
+    # Tier 3b: residual personal-name rate by sender class. Under the
+    # Phase 2E partial-pseudonymization policy an unresolvable personal
+    # name stays verbatim (never a hold). Senders WITHOUT push-name
+    # evidence are the expected residual population (the runtime never
+    # guesses a name→participant link), so that class is reported, not
+    # gated; rostered senders (push names present) are the quality gate.
+    by_id = {m["id"]: m for b in data["batches"] for m in b["messages"]}
     sentinel = data.get("privacy_sentinel", {})
     leaks: list[dict[str, str]] = []
+    residual: dict[str, dict[str, Any]] = {}
     checked = 0
     for message_id, names in sentinel.items():
         row = stored.get(message_id)
         if row is None:
-            continue  # never persisted (held) — nothing to leak
+            continue  # never persisted (held/parked) — nothing to check
         text = _text_of(row["payload"])
         checked += 1
-        for name in names:
-            if name and name in text:
-                leaks.append({"message_id": message_id, "name": name})
+        source = by_id.get(message_id)
+        info = json.loads(source["data"]).get("Info", {}) if source else {}
+        sender_class = (
+            "child_outbound"
+            if info.get("IsFromMe")
+            else "rostered"
+            if info.get("PushName")
+            else "no_push_name"
+        )
+        entry = residual.setdefault(
+            sender_class, {"checked": 0, "residual_messages": 0}
+        )
+        entry["checked"] += 1
+        if any(name and name in text for name in names):
+            entry["residual_messages"] += 1
+            leaks.append(
+                {
+                    "message_id": message_id,
+                    "sender_class": sender_class,
+                    "names": [n for n in names if n and n in text],
+                }
+            )
+    for entry in residual.values():
+        entry["residual_rate"] = round(
+            entry["residual_messages"] / max(1, entry["checked"]), 4
+        )
+    rostered_rate = residual.get("rostered", {}).get("residual_rate", 0.0)
     result["privacy_sentinel"] = {
         "checked_messages": checked,
+        "residual_by_sender_class": residual,
         "leaks": leaks,
-        "passed": not leaks,
+        "rostered_residual_gate": ROSTERED_RESIDUAL_GATE,
+        "passed": rostered_rate <= ROSTERED_RESIDUAL_GATE,
     }
 
     # Tier 2: the replay-v1 block's exact expected outputs.
     expected = data.get("expected", {})
-    by_id = {m["id"]: m for b in data["batches"] for m in b["messages"]}
     matches = mismatches = missing = 0
     mismatch_rows: list[dict[str, str]] = []
     for message_id, row_expected in expected.items():
@@ -593,13 +685,13 @@ async def _verify(
 
 
 def _replay_source_key(message: dict[str, Any], data: dict[str, Any]) -> str:
-    """The replay-v1 E-label adaptation key (stress-05..07 batches)."""
+    """The replay-v1 E-label adaptation key (stress-05..07 messages)."""
     for batch in data["batches"]:
         for m in batch["messages"]:
             if m["id"] == message["id"] and batch["batch_id"].startswith(
                 "replay-stress"
             ):
-                return batch["batch_id"].replace("replay-", "")
+                return message["id"]
     return ""
 
 
@@ -609,14 +701,27 @@ def _production_time_to_ingestion(state: _MessageState) -> float:
     The compressed run uses a 1 s exponential backoff; production uses
     ``PRODUCTION_BACKOFF_BASE_SECONDS`` (60 s). ``state.attempts``
     counts the FAILED attempts before the success: each failure k
-    delays the next try by backoff * 2**(k-1), so the total wait is
-    the sum over the failures.
+    delays the next try by backoff * 2**(k-1), so a RETRY-RECOVERED
+    message waits the sum over all its failures. A TERMINAL record
+    that ingests through the deterministic fallback does NOT wait the
+    record's own post-terminal backoff (the gate checks ``terminal``
+    before ``next_retry_at``): the fallback fires on the next agent
+    cycle (~5 s) after the LAST failure, so only the backoffs gating
+    attempts 2..N apply. Parked messages never ingest (NaN).
     """
     if state.status != "persisted":
         return float("nan")
-    return sum(
-        PRODUCTION_BACKOFF_BASE_SECONDS * 2 ** (i - 1)
-        for i in range(1, state.attempts + 1)
+    if not state.failure_codes:
+        # Environmental/revision non-acks hold WITHOUT a failure record:
+        # no backoff applies — the agent re-sends every cycle until the
+        # condition clears.
+        return state.attempts * AGENT_CYCLE_SECONDS
+    budget = state.attempts - 1 if state.fallback else state.attempts
+    return (
+        sum(
+            PRODUCTION_BACKOFF_BASE_SECONDS * 2 ** (i - 1) for i in range(1, budget + 1)
+        )
+        + AGENT_CYCLE_SECONDS
     )
 
 
@@ -645,12 +750,22 @@ def _summarize(
         segment = _segment_of(index_to_batch.get(state.batch_index, ""))
         entry = by_segment.setdefault(
             segment,
-            {"messages": 0, "held_first_pass": 0, "persisted": 0, "terminal": 0},
+            {
+                "messages": 0,
+                "held_first_pass": 0,
+                "persisted": 0,
+                "fallback_persisted": 0,
+                "parked": 0,
+                "terminal": 0,
+            },
         )
         entry["messages"] += 1
         if state.held_first_pass:
             entry["held_first_pass"] += 1
-        entry[state.status if state.status != "held" else "terminal"] += 1
+        if state.status == "persisted" and state.fallback:
+            entry["fallback_persisted"] += 1
+        else:
+            entry[state.status if state.status != "held" else "terminal"] += 1
     for entry in by_segment.values():
         messages = entry.pop("messages")
         entry["messages"] = messages
@@ -661,7 +776,13 @@ def _summarize(
     first_pass_held = sum(1 for r in first_pass_rows if r["held"] > 0)
     first_pass_held_messages = sum(r["held"] for r in first_pass_rows)
     first_pass_messages = sum(r["messages"] for r in first_pass_rows)
-    persisted = sum(1 for s in states.values() if s.status == "persisted")
+    persisted = sum(
+        1 for s in states.values() if s.status == "persisted" and not s.fallback
+    )
+    fallback_persisted = sum(
+        1 for s in states.values() if s.status == "persisted" and s.fallback
+    )
+    parked = sum(1 for s in states.values() if s.status == "parked")
     terminal = [s for s in states.values() if s.status == "terminal"]
     failure_reasons: Counter[str] = Counter()
     for state in states.values():
@@ -704,18 +825,24 @@ def _summarize(
             "latency_ms_p50": round(pct(latencies, 0.50), 1),
             "latency_ms_p95": round(pct(latencies, 0.95), 1),
             "latency_ms_p99": round(pct(latencies, 0.99), 1),
-            "model_calls": sum(r["model_calls"] for r in batch_rows),
+            "model_calls": sum(r["model_calls"] for r in first_pass_rows),
         },
         "after_redelivery": {
             "persisted": persisted,
-            "persisted_rate": round(persisted / max(1, total), 4),
+            "fallback_persisted": fallback_persisted,
+            "persisted_rate": round(
+                (persisted + fallback_persisted) / max(1, total), 4
+            ),
             "recovered_after_retry": recovered,
             "recovery_rate_of_held": round(
                 recovered / max(1, first_pass_held_messages), 4
             ),
+            "parked": parked,
+            "parked_rate": round(parked / max(1, total), 4),
             "terminal_held": len(terminal),
             "terminal_rate": round(len(terminal) / max(1, total), 4),
             "redelivery_rounds": len(redelivery_log),
+            "model_calls_total": sum(r["model_calls"] for r in batch_rows),
         },
         "failure_reasons": dict(failure_reasons.most_common()),
         "time_to_ingestion_production_seconds": {
@@ -724,8 +851,12 @@ def _summarize(
             "max": round(prod_times[-1], 1) if prod_times else None,
             "note": (
                 "extrapolated from the recorded attempt counts under the "
-                "production 60 s exponential backoff (sum of 60*2^(i-1); "
-                "first attempt immediate)"
+                "production 60 s exponential backoff: retry-recovered "
+                "messages wait every failure's backoff; terminal records "
+                "ingest through the fallback on the next agent cycle "
+                "(~5 s) after their LAST failure (the post-terminal "
+                "backoff never delays the fallback); parked messages "
+                "never ingest"
             ),
         },
         "elapsed_seconds": round(time.monotonic() - started, 1),
@@ -1027,8 +1158,10 @@ def main() -> int:
     verification = payload["verification"]
     failed = (
         not verification["privacy_sentinel"]["passed"]
+        or not verification["technical_identifiers"]["passed"]
         or not verification["replay_v1_expectations"]["passed"]
-        or payload["summary"]["after_redelivery"]["terminal_rate"] > 0.05
+        or payload["summary"]["after_redelivery"]["parked_rate"] > 0.01
+        or payload["summary"]["after_redelivery"]["terminal_rate"] > 0.01
     )
     return 1 if failed else 0
 

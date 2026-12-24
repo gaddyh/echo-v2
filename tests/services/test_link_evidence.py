@@ -1342,7 +1342,7 @@ async def test_html_metadata_and_script_content_are_separated() -> None:
         '<meta property="og:title" content="News &amp; events">'
         '<meta name="description" content="A &lt;b&gt; preview">'
         '<meta property="og:image" content="/cover.png">'
-        '<script>ignore this script</script><style>ignore this style</style>'
+        "<script>ignore this script</script><style>ignore this style</style>"
         '<p>Public body</p><img src="/other.png">'
     )
     assert title == "News & events"
@@ -1421,15 +1421,16 @@ async def test_inspection_telemetry_is_sanitized_and_best_effort() -> None:
         assert event.event_name == "newsletter.link.inspection"
         assert event.message_id == "m1"
         assert set(event.metadata) == {
-            "link_status", "content_kind", "cache_hit", "error_code"
+            "link_status",
+            "content_kind",
+            "cache_hit",
+            "error_code",
         }
         assert "private fixture body" not in repr(event.metadata)
         assert "example.com" not in repr(event.metadata)
 
     recorder.side_effect = RuntimeError("telemetry unavailable")
-    result = await producer.produce(
-        _message(good), image_budget=_budget(), now=NOW
-    )
+    result = await producer.produce(_message(good), image_budget=_budget(), now=NOW)
     assert json.loads(result)["links"][0]["status"] == "fetched"
 
 
@@ -1440,7 +1441,11 @@ async def test_embedded_image_terminal_failure_keeps_visible_page_evidence() -> 
     image = "https://example.com/cover.png"
     fetcher = _FakeFetcher(
         {url: _html('<p>page content</p><img src="/cover.png">', url)},
-        errors={image: FetchTooLargeError("image exceeds size limit")},
+        errors={
+            image: FetchTooLargeError(
+                "image exceeds size limit", max_bytes=1000, at_least=10
+            )
+        },
     )
     producer, image_calls = _producer(fetcher)
     payload = json.loads(

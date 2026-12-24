@@ -536,6 +536,14 @@ def build_waha_router(
                             "review_required": outcome.review_required,
                             "registry_conflicts": outcome.registry_conflicts,
                             "stale_retries": outcome.stale_retries,
+                            "fully_pseudonymized": outcome.fully_pseudonymized,
+                            "partially_pseudonymized": outcome.partially_pseudonymized,
+                            "unresolved_name_mentions": (
+                                outcome.unresolved_name_mentions
+                            ),
+                            "model_unavailable_fallback": (
+                                outcome.model_unavailable_fallback
+                            ),
                             "body_bytes": actual_bytes,
                             "persistence_ms": round(persistence_ms, 1),
                         },

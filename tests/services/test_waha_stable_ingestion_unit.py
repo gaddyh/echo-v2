@@ -88,7 +88,10 @@ def test_pseudonymized_chat_id_shape_and_validation() -> None:
 
 
 def test_settings_defaults_and_env_parsing() -> None:
-    assert WahaStableIngestionSettings().max_attempts == 5
+    # The 3-attempt budget is the owner decision of 2026-12-24 (all
+    # replay retry recoveries occurred within two attempts; the
+    # fallback-to-analysis worst case halves to ~13.7 minutes).
+    assert WahaStableIngestionSettings().max_attempts == 3
     settings = load_waha_stable_ingestion_settings(
         {
             "WAHA_STABLE_PSEUDONYMIZATION_MAX_ATTEMPTS": "3",
@@ -599,3 +602,35 @@ async def test_derived_text_pseudonymizer_newsletter_exempt() -> None:
     assert result == text
     assert provider.calls == 0
     assert registry.commits == []
+
+
+async def test_derived_text_fallback_redacts_identifiers_only() -> None:
+    """The deterministic-identifier-only fallback for media-derived text
+    (Phase 2E policy point 5): technical identifiers redacted with the
+    same HMAC tokens, personal names verbatim, zero model calls."""
+    from echo_v2.persistence.chat_repositories import InMemoryMessageRepository
+    from echo_v2.services.guard_pseudonymization import GuardPseudonymizationService
+    from echo_v2.services.waha_stable_ingestion import (
+        DerivedTextPseudonymizer,
+        redact_text_identifiers,
+    )
+
+    class _Unused:
+        async def complete_structured(self, **kwargs: Any) -> Any:  # pragma: no cover
+            raise AssertionError("the fallback must not call the model")
+
+    transform = DerivedTextPseudonymizer(
+        identity_registry=_FakeIdentityRegistry(),
+        messages=InMemoryMessageRepository(),
+        users=_FakeUsers(),
+        pseudonymization=GuardPseudonymizationService(
+            _Unused(), model="unit-model", hmac_secret=SECRET
+        ),
+        hmac_secret=SECRET,
+    )
+    text = "שלומי אמר להתקשר ל־972501234567 או בקבוצה 123456789012345@g.us"
+    out = transform.fallback_text(text)
+    assert out == redact_text_identifiers(text, SECRET)
+    assert "972501234567" not in out
+    assert "@g.us" not in out
+    assert "שלומי" in out
