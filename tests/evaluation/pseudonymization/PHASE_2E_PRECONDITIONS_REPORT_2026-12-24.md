@@ -95,9 +95,46 @@ review-required procedure. See "GO / NO-GO".
   name survives into stored text), the replay-v1 exact outputs, the
   newsletter exemption and history-sync markers.
 
-### Results
+### Results — BEFORE the policy revision (the Phase 2D-semantics baseline)
 
-*(filled from `tests/evaluation/results/phase2e_production_shape_replay_live.json`)*
+The full live replay ran the SAME fixture under the pre-policy runtime
+(`89e8a67`: the deadline fix, review-hold semantics). Truncated at the
+redelivery phase (the run was stopped once its headline numbers were
+captured, to free the model bandwidth for the after-run; the
+cognitive-impact stage of THIS arm did not run — the paired
+cognitive regression covers that axis):
+
+- **First-pass hold rate**: 1,164/4,265 messages (27.3%) held at first
+  attempt — concentrated in the roster-less cognitive segment (262 of
+  263 review holds traced there in the smoke; the full run's
+  composition below).
+- **At truncation**: 3,420/4,265 (80.2%) durably ingested; 1,071
+  failure records (663 terminal after ~3.8 average attempts, 408 still
+  inside the bounded retry budget).
+- **Failure composition** (records × attempts): `review_required`
+  556 — the generic coverage-gap review, 52% of records;
+  `deadline_exceeded` 253 (the queue-starvation bug, since FIXED in
+  `89e8a67` — this run predates the fix in its main pass... see the
+  correction below); `Participant link lacks explicit sender
+  self-identification` 117; `Exact mention occurrence not found` 52;
+  `Conflicting previous entity aliases` 34; `Distinct entities share a
+  name` 33; `Participant link lacks unique roster match` 21;
+  `envelope_invalid` 4 (the deliberately injected malformed rows);
+  `Would replace configured child name` 1.
+- **The empty-roster explanation confirmed**: the semantic holds are
+  exactly the name-uncertainty classes the owner's policy revision then
+  converted to partial outcomes; the deadline holds were the
+  starvation bug (fixed same day).
+
+*Correction (honest labeling)*: this run's main pass executed with the
+pre-deadline-fix runtime loaded at process start; the fix landed during
+the run. The deadline_exceeded counts above therefore measure the
+UNFIXED semantics — consistent with the batch-0062 finding (78
+deadline holds in one forced multi-chat batch) that motivated the fix.
+
+### Results — AFTER the policy revision
+
+*(from `tests/evaluation/results/phase2e_partial_production_shape_replay_live.json`)*
 
 <!-- REPLAY_RESULTS -->
 
@@ -420,7 +457,125 @@ verified expansion.)
    expansion (the 2026-12-20 file predates the current gold); the
    gold content itself is unchanged since the 2D baseline.
 
-### GO / NO-GO for Phase 2E
+### Phase 2E activation and rollback procedure (draft for owner approval)
+
+**Pinned, tested versions** (all validations in this report ran on
+exactly these):
+
+| Component | Version |
+|---|---|
+| Echo | the merge commit of this branch (supersedes `main`'s #231/#232 with the consolidated link-inspection line) |
+| guardmyteen_ai runtime | `f81f94bc5f076b9cff771b4a4c8608851f9cbdf3` (pyproject pin; partial policy `a36d577`, FOCUS01 fix `d27bb05`, deadline fix `89e8a67` all ancestors) |
+| WAHA lab agent | 0.9 (`c7152df`) — **deployed to both workers and verified** (lab repo `1c69984`); 480 s batch HTTP timeout + heartbeat daemon thread |
+
+**Required environment variables** (beyond the existing
+`OPENAI_API_KEY`):
+
+```
+GUARD_IDENTITY_MODE=stable_pseudonymized
+GUARD_PSEUDONYMIZATION_MODEL=gpt-6-luna
+GUARD_IDENTITY_HMAC_SECRET=<openssl rand -hex 32 — generate ONCE, back up like the database>
+```
+
+Recommended knobs stay at their validated defaults (do not set unless
+alerted): `GUARD_PSEUDONYMIZATION_TIMEOUT_SECONDS=90`,
+`GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY=4`,
+`WAHA_STABLE_PSEUDONYMIZATION_MAX_ATTEMPTS=5`,
+`WAHA_STABLE_PSEUDONYMIZATION_BACKOFF_SECONDS=60`,
+`WAHA_STABLE_PSEUDONYMIZATION_STALE_RETRIES=3`; agent
+`--http-timeout` keeps the deployed 480 s default;
+`WAHA_WORKER_HEARTBEAT_TIMEOUT_SECONDS=90` unchanged.
+
+**Database**: migrations run BEFORE the flag flip (they are additive
+and nullable — backward-compatible per policy). Production must be at
+alembic head `0096_newsletter_v2_posts` when the branch deploys: the
+pseudonymization chain is `0089`–`0094` (registry, key checks,
+external entities, `waha_ingestion_failures`, unified + sender alias
+keys); `0095`/`0096` belong to the Newsletter V2 line. Deploy order:
+merge + deploy the branch (migrations apply) → verify
+`alembic current` = head → THEN flip `GUARD_IDENTITY_MODE` (a
+separate env change + restart). Startup fails closed if the flag is on
+without the model, the secret, or the schema.
+
+**Pre-deployment checks**:
+
+1. CI `Test (Python 3.13)` green on the PR; this report's validations
+   accepted by the owner.
+2. `GUARD_IDENTITY_HMAC_SECRET` generated and backed up BEFORE the
+   first stable-mode start: the registry pins a verification
+   fingerprint at its first allocation and refuses a different secret —
+   a lost secret means a new identity namespace (no recovery).
+3. Agent 0.9 confirmed on both workers (registration heartbeats with
+   `resources`, 480 s timeout documented in `--help`).
+4. Read-only production DB check: migration head, worker rows
+   registering, no pre-existing `waha_ingestion_failures` rows.
+5. A manual `alembic upgrade head` dry check against a production
+   backup snapshot is the same procedure used for PRs #228–#230.
+
+**Post-deployment smoke tests** (first hour, staffed — read-only
+queries only, never message content):
+
+- `waha.batch.ingested` events flow with
+  `identity_mode=stable_pseudonymized`; the partial counters
+  (`fully_pseudonymized`, `partially_pseudonymized`,
+  `unresolved_name_mentions`, `model_unavailable_fallback`) are
+  present and nonzero (the telemetry added in this branch).
+- `waha.batch.stable.held` events: hold rate versus the segment
+  expectations in Section 1 (roster-less senders are the expected
+  partial population; semantic holds should be ZERO — any
+  `review_required` failure code is an incident).
+- `waha_ingestion_failures` by code: `deadline_exceeded` /
+  `provider_error` recover or fall back within the bounded budget;
+  terminal eligible rows clear via fallback redelivery; anything else
+  is investigated.
+- Spot check (read-only, metadata only): inbox rows carry P-label
+  senders and opaque chat ids; newsletter rows keep their channel ids
+  verbatim (exemption); `guard_participant_identities` allocates; AI
+  usage ledger rows appear for `guard_pseudonymization`.
+- Agent backlog: worker heartbeats steady, `gows_messages` retention
+  bounded (redelivery drains), no 5xx storm.
+- Analyzer impact: Guard Overview quality estimation unchanged
+  within ordinary variance; effective recall watched for the
+  first digest cycle.
+
+**Monitoring and alerting (ongoing)**:
+
+- **Ingestion failures**: `waha_ingestion_failures` count by
+  `failure_code` + `waha.batch.stable.held` rate; alert on any
+  semantic (`review_required`-class) hold, on terminal-rate exceeding
+  the Section 1 baseline, and on `model_unavailable_fallback` spiking
+  (a provider-degradation signal).
+- **Residual names**: `partially_pseudonymized` /
+  `unresolved_name_mentions` per batch (aggregate counters only) —
+  the rostered-sender residual share is the number to watch against
+  the ~1% measured baseline.
+- **Backlog**: worker heartbeat age, batch latency percentiles,
+  agent-side unACKed retention.
+- **Effective recall**: the Guard Overview stratified estimator,
+  compared over the first week (not the first hour).
+- **Cost**: the `guard_pseudonymization` AI usage ledger (the §
+  performance extrapolations are the expectations).
+
+**Rollback**: set `GUARD_IDENTITY_MODE=legacy` and restart (an
+environment change only). Implications:
+
+- Already-pseudonymized inbox rows remain valid: the sanitized
+  GOWS-shaped payloads parse through the unchanged consumer path
+  (documented Phase 2C behavior — the inbox may legitimately contain
+  both modes; consumer routing is payload-driven, not mode-driven).
+- Persisted identity state (`guard_participant_identities`, alias
+  keys) is retained and reusable: re-activation with the SAME
+  `GUARD_IDENTITY_HMAC_SECRET` continues the same P namespace
+  (the secret, not the mode, owns the namespace).
+- Messages ingested through the deterministic fallback stay as
+  committed (identifiers redacted, unresolved names verbatim).
+- Late agent redeliveries after rollback ingest through the legacy
+  path (raw envelopes, no pseudonymization) — the documented mixed-mode
+  transition; failure records and their backoff state persist.
+- The reverse flip re-runs the same procedure (schema already
+  present; no migration concerns).
+
+
 
 **GO** — conditional, as in Phase 2D, now with the three owner-required
 issues resolved:

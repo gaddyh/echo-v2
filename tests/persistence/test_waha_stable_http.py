@@ -197,6 +197,7 @@ def _http_app(
     provider: InjectedProvider,
     *,
     model_timeout: float = 30.0,
+    events: Any = None,
 ) -> FastAPI:
     service = WahaStableIngestionService(
         session_factory=session_factory,
@@ -229,6 +230,7 @@ def _http_app(
             workers=_NoopWorkers(),  # type: ignore[arg-type]
             token=TOKEN,
             stable_ingestion=service,  # type: ignore[arg-type]
+            pipeline_events=events,
         )
     )
     return app
@@ -298,6 +300,45 @@ async def test_http_stable_ack_carries_exactly_committed_triples(
     assert [a["id"] for a in body["acked"]] == ["H1", "H2"]
     assert provider.calls == calls
     assert await _inbox_count(session_factory) == 2
+
+
+class _CaptureEvents:
+    """A PipelineEventRepository capture sink (telemetry assertions)."""
+
+    def __init__(self) -> None:
+        self.events: list[Any] = []
+
+    async def record(self, event: Any) -> None:
+        self.events.append(event)
+
+
+async def test_http_stable_partial_counters_in_telemetry(
+    session_factory, clean_db
+) -> None:
+    """The Phase 2E partial-pseudonymization counters (aggregate counts
+    only — never a raw name) reach the waha.batch.ingested telemetry:
+    the residual-name-rate monitoring surface for the stable-mode
+    rollout."""
+    _child_id, users = await _seed_child(session_factory)
+    provider = InjectedProvider()
+    events = _CaptureEvents()
+    app = _http_app(session_factory, users, provider, events=events)
+    # The sender's push name makes the name in the text a roster alias;
+    # the injected EMPTY plan leaves it unclassified → a coverage gap →
+    # a PARTIAL commit (the name stays verbatim, never a hold).
+    messages = [_http_message("H1", "דנה באה?", seq=1)]
+    async with _client(app) as client:
+        response = await _post_batch(client, "b-http-partial", messages)
+    assert response.status_code == 200
+    assert [a["id"] for a in response.json()["acked"]] == ["H1"]
+    ingested = [e for e in events.events if e.event_name == "waha.batch.ingested"]
+    assert len(ingested) == 1
+    meta = ingested[0].metadata
+    assert meta["identity_mode"] == "stable_pseudonymized"
+    assert meta["partially_pseudonymized"] == 1
+    assert meta["fully_pseudonymized"] == 0
+    assert meta["unresolved_name_mentions"] >= 1
+    assert meta["model_unavailable_fallback"] == 0
 
 
 async def test_http_stable_partial_ack_under_model_failure(
