@@ -260,14 +260,23 @@ existing behavior:
   `persistence/postgres_guard_identity.py`, migrations `0089`/`0090`,
   `GUARD_IDENTITY_HMAC_SECRET`), Phase 2B (the identity-pseudonymization
   service — `services/guard_pseudonymization.py`, migration `0091`,
-  `GUARD_PSEUDONYMIZATION_*`), and Phase 2C (the stable-mode WAHA
+  `GUARD_PSEUDONYMIZATION_*`), Phase 2C (the stable-mode WAHA
   ingestion wiring before the first durable database write:
   `services/waha_stable_ingestion.py`, the sanitized inbox contract
   with `content_sha256`, the `waha_ingestion_failures` records with
   migration `0092`, the media-derived-text pseudonymization boundary
   and fail-closed startup validation — see
   `docs/architecture/whatsapp-ingestion.md` → "WAHA
-  stable-pseudonymized ingestion (Phase 2C)").
+  stable-pseudonymized ingestion (Phase 2C)"), and the Phase 2E
+  compatibility step (the stable-mode Baileys ingestion wiring inside
+  the existing `BaileysMessageConsumer` claim/ledger path, with
+  claim-lease renewal during model calls and the same identity
+  semantics as WAHA — `services/baileys_stable_ingestion.py`; legacy
+  mode constructs none of it — see
+  `docs/architecture/whatsapp-ingestion.md` → "Baileys
+  stable-pseudonymized ingestion (Phase 2E compatibility)"), plus
+  the Phase 2D verification and Phase 2E preconditions suites
+  (`tests/evaluation/pseudonymization/PHASE_2E_PRECONDITIONS_REPORT_2026-12-24.md`).
 - (the PPI estimator and the unified feedback-candidate lifecycle
   are implemented; see `docs/architecture/guard.md` → "Guard production
   quality estimation" and "Guard feedback loops".)

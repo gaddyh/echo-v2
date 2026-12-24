@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from sqlalchemy import CursorResult, text
+from sqlalchemy import CursorResult, bindparam, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.types import String
 
 from echo_v2.integrations.baileys.events import BaileysConnectionStateEvent
 from echo_v2.observability.privacy import correlation_id
@@ -90,6 +92,18 @@ class BaileysEventRepository:
         max_attempts: int = 10,
         event_type: str = "connection_state",
     ) -> list[ClaimedBaileysEvent]:
+        """Claim up to ``batch_size`` ELIGIBLE events atomically.
+
+        Claim eligibility (a fresh/failed/expired-lease ledger row
+        under the attempt cap) is applied BEFORE the ``LIMIT``: rows
+        that are terminally failed (``attempt_count`` exhausted) or
+        actively held by another worker (unexpired claim lease) are
+        excluded from the candidate set, so a backlog of dead or
+        in-flight events can never starve newer messages out of the
+        batch window. Ordering (``received_at, id``), ``SKIP LOCKED``
+        and the atomic upsert claim stay unchanged — the upsert's
+        WHERE clause remains the authoritative race-safe gate.
+        """
         now = datetime.now(timezone.utc)
         lease_cutoff = now - timedelta(seconds=lease_seconds)
         async with self._session_factory() as session, session.begin():
@@ -106,14 +120,26 @@ class BaileysEventRepository:
                                    SELECT 1
                                      FROM baileys_connector_event_processing p
                                     WHERE p.event_id = e.event_id
-                                      AND p.status = 'processed'
+                                      AND (
+                                          p.status = 'processed'
+                                          OR p.attempt_count >= :max_attempts
+                                          OR (
+                                              p.status = 'claimed'
+                                              AND p.claimed_at >= :lease_cutoff
+                                          )
+                                      )
                                )
                              ORDER BY e.received_at, e.id
                              LIMIT :batch_size
                              FOR UPDATE SKIP LOCKED
                             """
                         ),
-                        {"batch_size": batch_size, "event_type": event_type},
+                        {
+                            "batch_size": batch_size,
+                            "event_type": event_type,
+                            "lease_cutoff": lease_cutoff,
+                            "max_attempts": max_attempts,
+                        },
                     )
                 )
                 .mappings()
@@ -837,6 +863,75 @@ class BaileysEventRepository:
                 {"event_id": event_id, "worker_id": worker_id, "error": error[:2000]},
             )
             await session.commit()
+
+    async def defer_claimed(self, event_id: str, worker_id: str, code: str) -> bool:
+        """Defer a claimed event WITHOUT consuming a retry attempt.
+
+        Stable-pseudonymized ingestion only: an event that was never
+        examined (an earlier chunk of its chat group held — the model
+        never ran for it) is deferred instead of failed, REFUNDING the
+        claim's attempt increment so the attempt budget counts only
+        EXAMINED attempts. Without the refund, a persistently failing
+        earlier chunk could exhaust the event's attempt cap across
+        retry cycles without the event ever reaching the model once.
+        The ledger row keeps the sanitized code for operational
+        visibility and stays re-claimable exactly like a failure; the
+        fenced claim guard (still-``claimed`` by THIS worker) matches
+        ``mark_failed``. Returns whether the deferral was applied.
+        """
+        async with self._session_factory() as session:
+            result = cast(
+                CursorResult[Any],
+                await session.execute(
+                    text(
+                        """
+                        UPDATE baileys_connector_event_processing
+                           SET status = 'failed', last_error = :code,
+                               attempt_count = GREATEST(attempt_count - 1, 1),
+                               updated_at = now()
+                         WHERE event_id = :event_id
+                           AND claimed_by = :worker_id
+                           AND status = 'claimed'
+                        """
+                    ),
+                    {"event_id": event_id, "worker_id": worker_id, "code": code[:2000]},
+                ),
+            )
+            await session.commit()
+            return bool(result.rowcount)
+
+    async def touch_claims(self, event_ids: Sequence[str], worker_id: str) -> int:
+        """Extend the claim lease for events still claimed by this worker.
+
+        Stable-pseudonymized ingestion only: pseudonymization model
+        calls can outlast the claim lease, so the consumer renews its
+        claims while a batch is in flight — a live worker's claim never
+        expires mid-processing, while a dead worker's claim still
+        expires (and is re-claimed idempotently by another worker).
+        Only rows still ``claimed`` by THIS worker are touched, so a
+        stolen or completed claim is never resurrected; returns the
+        number of leases extended.
+        """
+        if not event_ids:
+            return 0
+        async with self._session_factory() as session:
+            result = cast(
+                CursorResult[Any],
+                await session.execute(
+                    text(
+                        """
+                        UPDATE baileys_connector_event_processing
+                           SET claimed_at = now(), updated_at = now()
+                         WHERE status = 'claimed'
+                           AND claimed_by = :worker_id
+                           AND event_id IN :event_ids
+                        """
+                    ).bindparams(bindparam("event_ids", type_=String, expanding=True)),
+                    {"event_ids": list(event_ids), "worker_id": worker_id},
+                ),
+            )
+            await session.commit()
+            return int(result.rowcount or 0)
 
     async def _fail(self, session: AsyncSession, event_id: str, error: str) -> None:
         await session.execute(

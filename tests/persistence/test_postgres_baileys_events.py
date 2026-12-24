@@ -923,3 +923,221 @@ async def test_open_reconnect_request_upsert_is_idempotent(session_factory, clea
             )
         ).scalar()
     assert status == "closed"
+
+
+# ---------------------------------------------------------------------------
+# Claim eligibility before LIMIT — regression tests for claim starvation.
+# The inbox query must exclude terminally-failed and actively-claimed
+# events BEFORE applying LIMIT, so a backlog of dead/in-flight events can
+# never starve newer messages out of the batch window.
+# ---------------------------------------------------------------------------
+
+
+def _message_payload(event_id: str, connection_id: str) -> dict:
+    return {
+        "schema_version": 1,
+        "event_type": "message",
+        "event_id": event_id,
+        "provider": "baileys",
+        "connection_id": connection_id,
+        "chat_id": "972501234567@s.whatsapp.net",
+        "provider_message_id": event_id,
+        "direction": "inbound",
+        "source": None,
+        "timestamp": "2026-12-20T09:00:00Z",
+        "kind": "text",
+        "text": "hello",
+        "is_group": False,
+    }
+
+
+async def _insert_message_events(
+    session_factory, connection_id: str, count: int, *, prefix: str
+) -> list[str]:
+    event_ids = [f"{prefix}-{i}" for i in range(count)]
+    async with session_factory() as session:
+        for event_id in event_ids:
+            await session.execute(
+                text(
+                    "INSERT INTO whatsapp_connector.event_inbox"
+                    " (event_id, connection_id, event_type, payload)"
+                    " VALUES (:event_id, :connection_id, 'message',"
+                    " CAST(:payload AS jsonb))"
+                ),
+                {
+                    "event_id": event_id,
+                    "connection_id": connection_id,
+                    "payload": json.dumps(_message_payload(event_id, connection_id)),
+                },
+            )
+        await session.commit()
+    return event_ids
+
+
+async def test_claim_batch_terminal_failures_do_not_starve_newer_events(
+    session_factory, clean_db
+) -> None:
+    """55 terminally-failed events ahead of 5 valid ones: the LIMIT
+    must apply to ELIGIBLE events only — the 5 valid ones are claimed
+    (previously the first 50 dead events filled the window and the
+    valid events starved forever)."""
+    await _create_connector_tables(session_factory)
+    repository = BaileysEventRepository(session_factory)
+    dead = await _insert_message_events(
+        session_factory, await _insert_connector(session_factory), 55, prefix="dead"
+    )
+    valid = await _insert_message_events(
+        session_factory, await _insert_connector(session_factory), 5, prefix="live"
+    )
+
+    # Exhaust the dead events' attempt budget directly (the terminal
+    # state the ledger itself produces after max_attempts claims).
+    async with session_factory() as session:
+        for event_id in dead:
+            await session.execute(
+                text(
+                    "INSERT INTO baileys_connector_event_processing"
+                    " (event_id, inbox_id, status, claimed_by, claimed_at,"
+                    "  attempt_count, updated_at)"
+                    " SELECT :event_id, e.id, 'failed', 'dead-worker', now(),"
+                    " 10, now()"
+                    "   FROM whatsapp_connector.event_inbox e"
+                    "  WHERE e.event_id = :event_id"
+                ),
+                {"event_id": event_id},
+            )
+        await session.commit()
+
+    claimed = await repository.claim_batch(
+        "healthy-worker",
+        batch_size=50,
+        lease_seconds=60,
+        max_attempts=10,
+        event_type="message",
+    )
+    assert sorted(item.event.event_id for item in claimed) == sorted(valid)
+    for item in claimed:
+        assert isinstance(item.event.payload, dict)
+
+
+async def test_claim_batch_active_claims_do_not_starve_newer_events(
+    session_factory, clean_db
+) -> None:
+    """Events actively claimed by another worker (unexpired lease) are
+    excluded from the candidate set BEFORE the LIMIT — a second worker
+    still reaches the newer unclaimed events behind them."""
+    await _create_connector_tables(session_factory)
+    connector_id = await _insert_connector(session_factory)
+    held = await _insert_message_events(session_factory, connector_id, 5, prefix="held")
+    newer = await _insert_message_events(session_factory, connector_id, 5, prefix="new")
+    repository = BaileysEventRepository(session_factory)
+    first = await repository.claim_batch(
+        "worker-a", batch_size=5, lease_seconds=60, event_type="message"
+    )
+    assert sorted(item.event.event_id for item in first) == sorted(held)
+
+    second = await repository.claim_batch(
+        "worker-b", batch_size=5, lease_seconds=60, event_type="message"
+    )
+    # Previously: the SELECT returned worker-a's 5 held events, the
+    # atomic upsert refused them all, and the newer 5 starved.
+    assert sorted(item.event.event_id for item in second) == sorted(newer)
+
+
+async def test_claim_batch_expired_claims_remain_eligible(
+    session_factory, clean_db
+) -> None:
+    """An expired claim lease keeps the event eligible — the crash
+    safety net (a dead worker's claim is re-claimed idempotently)."""
+    await _create_connector_tables(session_factory)
+    connector_id = await _insert_connector(session_factory)
+    event_ids = await _insert_message_events(
+        session_factory, connector_id, 3, prefix="exp"
+    )
+    repository = BaileysEventRepository(session_factory)
+    first = await repository.claim_batch(
+        "worker-a", batch_size=10, lease_seconds=60, event_type="message"
+    )
+    assert len(first) == 3
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "UPDATE baileys_connector_event_processing"
+                " SET claimed_at = now() - interval '120 seconds'"
+            )
+        )
+        await session.commit()
+    second = await repository.claim_batch(
+        "worker-b", batch_size=10, lease_seconds=60, event_type="message"
+    )
+    assert sorted(item.event.event_id for item in second) == sorted(event_ids)
+
+
+async def test_terminal_failures_remain_visible_for_operational_review(
+    session_factory, clean_db
+) -> None:
+    """Terminal failures are excluded from claiming but never hidden:
+    the ledger rows keep their failed status, attempt counters and
+    last errors; the transport rows stay unprocessed; the operational
+    failure listing still surfaces them."""
+    await _create_connector_tables(session_factory)
+    connector_id = await _insert_connector(session_factory)
+    dead = await _insert_message_events(session_factory, connector_id, 2, prefix="dead")
+    await _insert_message_events(session_factory, connector_id, 1, prefix="live")
+    repository = BaileysEventRepository(session_factory)
+    async with session_factory() as session:
+        for event_id in dead:
+            await session.execute(
+                text(
+                    "INSERT INTO baileys_connector_event_processing"
+                    " (event_id, inbox_id, status, claimed_by, claimed_at,"
+                    "  attempt_count, last_error, updated_at)"
+                    " SELECT :event_id, e.id, 'failed', 'dead-worker', now(),"
+                    " 10, 'sender_identity_invalid', now()"
+                    "   FROM whatsapp_connector.event_inbox e"
+                    "  WHERE e.event_id = :event_id"
+                ),
+                {"event_id": event_id},
+            )
+        await session.commit()
+
+    claimed = await repository.claim_batch(
+        "worker", batch_size=10, lease_seconds=60, max_attempts=10, event_type="message"
+    )
+    assert [item.event.event_id for item in claimed] == ["live-0"]
+
+    failures = await repository.recent_processing_failures(limit=10)
+    assert [row["event_id"] for row in failures] == sorted(dead, reverse=True)
+    for row in failures:
+        assert row["status"] == "failed"
+        assert row["attempt_count"] == 10
+        assert row["last_error"] == "sender_identity_invalid"
+    async with session_factory() as session:
+        processed = {
+            row[0]: row[1]
+            for row in (
+                await session.execute(
+                    text(
+                        "SELECT event_id, processed_at IS NOT NULL"
+                        " FROM whatsapp_connector.event_inbox"
+                    )
+                )
+            ).fetchall()
+        }
+    assert processed["dead-0"] is False and processed["dead-1"] is False
+    assert processed["live-0"] is False  # claimed but not yet completed
+
+
+async def _insert_connector(session_factory) -> str:
+    """A connector connection row for message-event fixtures."""
+    connector_id = str(uuid.uuid4())
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO whatsapp_connector.connections(id, status,"
+                " raw_status) VALUES (:id, 'connected', 'open')"
+            ),
+            {"id": connector_id},
+        )
+        await session.commit()
+    return connector_id

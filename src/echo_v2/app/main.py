@@ -574,7 +574,8 @@ def create_app() -> FastAPI:
         _logger.warning(
             "GUARD_IDENTITY_MODE=%s active: incoming participant identities are "
             "passed through verbatim (no alias generation, no P-renumbering), "
-            "and WAHA ingestion pseudonymizes before the first durable write "
+            "and BOTH ingestion providers (WAHA batch and Baileys message "
+            "consumer) pseudonymize before the first durable write "
             "(Phase 2C). Do not enable it in production before the Phase 2D "
             "verification and the Phase 2E cutover approval.",
             guard_identity_mode,
@@ -838,6 +839,36 @@ def create_app() -> FastAPI:
         "true",
         "yes",
     ):
+        # Stable-pseudonymized mode only (None in legacy — the consumer
+        # keeps its byte-identical per-event loop): pseudonymization
+        # before the first durable write, inside the existing consumer
+        # path (see services/baileys_stable_ingestion.py).
+        baileys_stable_ingestion: BaileysStableIngestionService | None = None
+        if stable_identity_mode:
+            from echo_v2.services.baileys_stable_ingestion import (
+                BaileysStableIngestionService,
+            )
+
+            baileys_stable_ingestion = BaileysStableIngestionService(
+                messages=repos.messages,
+                ingestion=ingestion_service,
+                users=stable_users,
+                identity_registry=participant_identity_registry,
+                pseudonymization=pseudonymization_service,
+                hmac_secret=identity_hmac_secret,
+                excluded_chat_ids=excluded_chat_ids,
+                settings=stable_ingestion_settings,
+                ai_usage=ai_usage_recorder,
+            )
+            _logger.warning(
+                "Baileys stable-pseudonymized ingestion ACTIVE: claimed "
+                "connector events are pseudonymized before their first "
+                "durable write (P-label senders, opaque chat ids, "
+                "identifier-redacted text; model=%s)",
+                pseudonymization_settings.model
+                if pseudonymization_settings is not None
+                else "?",
+            )
         baileys_message_consumer = BaileysMessageConsumer(
             repos.baileys_events,
             ingestion_service,
@@ -848,6 +879,7 @@ def create_app() -> FastAPI:
             batch_size=int(os.environ.get("BAILEYS_MESSAGE_BATCH_SIZE", "50")),
             lease_seconds=int(os.environ.get("BAILEYS_MESSAGE_LEASE_SECONDS", "60")),
             max_attempts=int(os.environ.get("BAILEYS_MESSAGE_MAX_ATTEMPTS", "10")),
+            stable_ingestion=baileys_stable_ingestion,
         )
 
     # --- WAHA message consumer (inbox rows → chat ingestion) ---------------

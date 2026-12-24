@@ -21,6 +21,7 @@ The repos are thin persistence layers.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -147,6 +148,25 @@ class MessageRepository(Protocol):
         they are never re-transformed) with non-empty text; the monitored
         child's outbound messages are included (child attribution is
         direction-derived).
+        """
+        ...
+
+    async def existing_stable_message_ids(
+        self,
+        *,
+        connection_id: str,
+        chat_id: str,
+        provider_message_ids: Sequence[str],
+    ) -> set[str]:
+        """The subset of ids already durably committed for this chat.
+
+        Stable-pseudonymized ingestion fast path: a redelivered event
+        whose SANITIZED message already persists under the same
+        connection and the PSEUDONYMIZED chat id is already committed —
+        its claim can complete with no model call. The chat id is the
+        discriminator: a legacy-era row (raw chat JID) never matches
+        the opaque pseudonymized id, so legacy rows are never mistaken
+        for stable-pseudonymized rows.
         """
         ...
 
@@ -339,6 +359,22 @@ class InMemoryMessageRepository:
         ]
         context.sort(key=lambda m: (m.timestamp, m.id))
         return context[-max(0, limit) :] if limit else []
+
+    async def existing_stable_message_ids(
+        self,
+        *,
+        connection_id: str,
+        chat_id: str,
+        provider_message_ids: Sequence[str],
+    ) -> set[str]:
+        wanted = set(provider_message_ids)
+        return {
+            message.provider_message_id
+            for message in self._messages.values()
+            if message.connection_id == connection_id
+            and message.chat_id == chat_id
+            and message.provider_message_id in wanted
+        }
 
     async def list_for_chat_window(
         self,

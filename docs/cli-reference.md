@@ -548,3 +548,68 @@ Never push feature work directly to `main`. CI = `ruff check` →
 - No LangSmith per-run deletion API (langsmith 0.16.7 SDK limitation).
 - No Makefile/task runner; no `[project.scripts]` entry points — all
   CLIs are `scripts/*.py` files.
+
+## WAHA batch shape statistics (Phase 2E; PRODUCTION READ-ONLY)
+
+Extracts the ACTUAL production ingestion patterns from
+`waha_event_inbox` as aggregates only (one explicit READ-ONLY
+transaction, METADATA columns only — never `data`; no identifiers in
+the output: batch-size/chats-per-batch/sessions-per-batch histograms,
+chat-type mix by server suffix, direction mix, late-arrival share,
+inter-batch gap distribution, agent latency percentiles, per-session
+batch cadence, per-chat activity deciles). Requires
+`WAHA_SHAPE_STATS_ALLOW_REMOTE=1` for a non-local (production)
+database — a deliberate operator decision; the output stays local.
+
+```bash
+set -a && . ./.env && set +a
+WAHA_SHAPE_STATS_ALLOW_REMOTE=1 .venv/bin/python scripts/extract_waha_batch_shape_stats.py
+```
+
+The pinned aggregate snapshot used by the replay builder is committed
+at `tests/evaluation/pseudonymization/waha_batch_shape_stats_v1.json`.
+
+## Production-shape replay fixture builder (Phase 2E; LOCAL ONLY)
+
+Builds a `waha-production-shape-replay-v1` fixture (LOCAL-ONLY —
+production-derived content, never upload): batch shapes drawn from the
+pinned production aggregates; message content reused VERBATIM from
+privacy-reviewed fixtures only (the production-derived identity gold
+v3 — operator-supplied local path; the committed synthetic identity
+fixtures; the canonical cognitive gold — operator-supplied local path;
+the scrubbed WAHA identity replay v1 — operator-supplied local path).
+No participant-name association is invented: the generator only
+assigns synthetic sessions, chat ids, LIDs and timestamps. Includes
+the dedicated cognitive-impact segment (each cognitive-gold case
+ingested exactly once in its own scope) and the replay-v1 verbatim
+block with its pinned expectations.
+
+```bash
+.venv/bin/python scripts/build_waha_production_shape_replay.py \
+  --gold-v3 /path/to/guardmyteen_ai/datasets/private/production_identity_gold_v3.json \
+  --replay-fixture /path/to/guardmyteen_ai/datasets/private/waha_identity_replay_v1.json \
+  --cognitive-gold-root /path/to/guardmyteen_ai/experiments/cases \
+  --batches 520
+```
+
+## Production-shape stable-ingestion live replay (Phase 2E Task 1; COST + local DB mutation)
+
+Replays the fixture through the REAL stable-mode stack (throwaway
+migrated testcontainer Postgres, real registries/services/orchestrator,
+real model) and the agent's redelivery loop (compressed 1 s backoff;
+the production 60 s schedule is extrapolated from the recorded attempt
+counts). Measures first-attempt / recovery / terminal hold rates per
+segment, failure reasons, time-to-ingestion, latency and model calls;
+verifies the privacy sentinel (no source-fixture third-party name
+survives into stored text), the replay-v1 exact outputs, the newsletter
+exemption and history-sync markers; optionally runs the paired
+cognitive-impact stage (original vs stored-pseudonymized analyzer
+runs, held messages counted as blocked — `--no-cognitive-impact` to
+skip, `--cognitive-impact-limit N` to cap).
+
+```bash
+set -a && . ./.env && set +a
+.venv/bin/python scripts/replay_waha_production_shapes_live.py \
+  --fixture tests/evaluation/results/waha_production_shape_replay_v1.json
+.venv/bin/python scripts/replay_waha_production_shapes_live.py ... --live
+```
