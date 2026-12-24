@@ -610,8 +610,59 @@ class MediaEnrichmentService:
             )
             return result
         except Exception as exc:  # noqa: BLE001 - the retry ladder owns failures
-            from echo_v2.services.link_evidence import LinkBudgetDeferred
+            from echo_v2.services.link_evidence import (
+                LinkBudgetDeferred,
+                LinkEvidenceIncomplete,
+            )
 
+            if isinstance(exc, LinkEvidenceIncomplete) and not isinstance(
+                exc, LinkBudgetDeferred
+            ):
+                # Partial evidence: persist the successful inspections on
+                # the message's own row (the source of truth — including
+                # links ineligible for cross-child sharing) while the
+                # retryable gaps keep the failure ladder running.
+                attempts = claimed.attempts
+                terminal = attempts >= self._max_attempts
+                retry_at = (
+                    None
+                    if terminal
+                    else datetime.now(timezone.utc)
+                    + timedelta(seconds=self._retry_base * (2 ** max(0, attempts - 1)))
+                )
+                await self._enrichments.fail(
+                    message_id=message.id,
+                    enrichment_version=version,
+                    owner=owner,
+                    error=str(exc),
+                    next_retry_at=retry_at,
+                    terminal=terminal,
+                    now=datetime.now(timezone.utc),
+                    text=exc.payload,
+                )
+                _logger.warning(
+                    "link evidence partial message_id=%s attempts=%d retry_at=%s",
+                    message.id,
+                    attempts,
+                    retry_at,
+                )
+                result = await self._enrichments.get(
+                    message_id=message.id, enrichment_version=version
+                )
+                await self._record_event(
+                    PipelineEvent(
+                        event_name="media.enrichment.failed",
+                        pipeline="media_enrichment",
+                        status="terminal" if terminal else "retryable",
+                        message_id=message.id,
+                        attempt=attempts,
+                        duration_ms=(time.monotonic() - started) * 1000,
+                        error_type=type(exc).__name__,
+                        error_message=str(exc),
+                        metadata={"kind": EnrichmentKind.LINK_EVIDENCE.value},
+                    )
+                )
+                return result
             if isinstance(exc, LinkBudgetDeferred):
                 # Budget deferral is NOT a failed attempt: restore the
                 # row to pending with the deferral cadence (the

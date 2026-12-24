@@ -415,6 +415,20 @@ def _error_code(exc: BaseException) -> str:
 # --- The producer ------------------------------------------------------------
 
 
+class LinkEvidenceIncomplete(MediaSummaryError):
+    """Retryable link gaps WITH the partial evidence preserved.
+
+    Carries the structured payload (successful inspections included,
+    ineligible-for-sharing URLs included) so the enricher can persist it
+    on the message's own row — the per-message row is the source of
+    truth for partial evidence, never the shared cache.
+    """
+
+    def __init__(self, message: str, payload: str) -> None:
+        super().__init__(message)
+        self.payload = payload
+
+
 class LinkBudgetDeferred(MediaSummaryError):
     """Budget deferral — NOT a failure.
 
@@ -531,15 +545,17 @@ class LinkEvidenceProducer:
                 f"{len(results)} links awaiting image inspections"
             )
         retryable = [record for record in results if record.get("retryable")]
-        if retryable:
-            raise MediaSummaryError(
-                f"link evidence incomplete: {len(retryable)} of "
-                f"{len(results)} links awaiting retry"
-            )
-        return json.dumps(
+        payload = json.dumps(
             {"version": self._version, "links": results},
             ensure_ascii=False,
         )
+        if retryable:
+            raise LinkEvidenceIncomplete(
+                f"link evidence incomplete: {len(retryable)} of "
+                f"{len(results)} links awaiting retry",
+                payload=payload,
+            )
+        return payload
 
     # --- per-link inspection -------------------------------------------------
 

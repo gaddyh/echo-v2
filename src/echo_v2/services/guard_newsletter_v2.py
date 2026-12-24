@@ -1087,14 +1087,14 @@ def link_records_from_enrichment(
         # Budget-deferred before claiming (no row yet): the links MUST
         # stay visible to the analyzer as pending evidence — never
         # dropped from the input entirely.
-        base = {
+        pending_base: dict[str, Any] = {
             "child_user_id": message.user_id,
             "chat_id": message.chat_id,
             "message_id": message.id,
         }
         return tuple(
             NewsletterLinkRecord(
-                **base,
+                **pending_base,
                 link_index=index,
                 url=url,
                 status=NewsletterLinkStatus.AWAITING_RETRY,
@@ -1170,17 +1170,61 @@ def link_records_from_enrichment(
             )
             for index, url in enumerate(urls, start=1)
         )
-    # Retryable row: every link awaits the enricher's backoff.
-    return tuple(
-        NewsletterLinkRecord(
-            **base,
-            link_index=index,
-            url=url,
-            status=NewsletterLinkStatus.AWAITING_RETRY,
-            next_retry_at=row.next_retry_at,
-        )
-        for index, url in enumerate(urls, start=1)
-    )
+    # Retryable row: a preserved partial payload (LinkEvidenceIncomplete)
+    # supplies the successful inspections per link — including URLs
+    # ineligible for cross-child sharing — while the gaps await the
+    # enricher's backoff. Without a payload, every link awaits retry.
+    partial: dict[int, dict[str, Any]] = {}
+    if row.text:
+        try:
+            payload = json.loads(row.text)
+            partial = {
+                int(link["index"]): link
+                for link in payload.get("links", [])
+                if isinstance(link, dict) and isinstance(link.get("index"), int)
+            }
+        except (ValueError, TypeError):
+            partial = {}
+    partial_records: list[NewsletterLinkRecord] = []
+    for index, url in enumerate(urls, start=1):
+        link = partial.get(index, {})
+        if link.get("status") == "fetched":
+            partial_records.append(
+                NewsletterLinkRecord(
+                    **base,
+                    link_index=index,
+                    url=str(link.get("url") or url),
+                    status=NewsletterLinkStatus.FETCHED,
+                    content_kind=str(link.get("content_kind") or "unknown"),
+                    destination_domain=link.get("destination_domain"),
+                    resolved_url=link.get("resolved_url"),
+                    extracted=NewsletterExtractedContent(
+                        title=str(link.get("title") or ""),
+                        description=str(link.get("description") or ""),
+                        text=str(link.get("text") or ""),
+                    ),
+                    media_evidence=tuple(
+                        NewsletterMediaEvidence(
+                            kind=str(image.get("kind") or "image_description"),
+                            status=str(image.get("status") or "unavailable"),
+                            text=str(image.get("text") or ""),
+                        )
+                        for image in link.get("images", [])
+                        if isinstance(image, dict)
+                    ),
+                )
+            )
+        else:
+            partial_records.append(
+                NewsletterLinkRecord(
+                    **base,
+                    link_index=index,
+                    url=url,
+                    status=NewsletterLinkStatus.AWAITING_RETRY,
+                    next_retry_at=row.next_retry_at,
+                )
+            )
+    return tuple(partial_records)
 
 
 def enrichment_media_evidence(

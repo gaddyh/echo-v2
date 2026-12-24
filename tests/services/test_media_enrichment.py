@@ -1203,3 +1203,66 @@ async def test_no_urls_no_link_row_and_link_summary_skipped():
     # With the producer configured, text-with-URL messages never target
     # the first-URL LINK_SUMMARY (the structured row replaces it).
     assert results[1].enrichment is None
+
+
+async def test_partial_link_evidence_is_persisted_per_message():
+    """One failed link must not make successfully inspected links
+    unavailable: the partial payload (successful inspections, including
+    URLs ineligible for cross-child sharing) persists on the message's
+    own row while the retryable gap keeps the failure ladder running."""
+    from echo_v2.services.link_evidence import LinkEvidenceIncomplete
+
+    class _PartialProducer:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def produce(self, message, *, image_budget=None, now=None):
+            self.calls += 1
+            raise LinkEvidenceIncomplete(
+                "link evidence incomplete: 1 of 2 links awaiting retry",
+                payload=json.dumps(
+                    {
+                        "version": "v",
+                        "links": [
+                            {
+                                "index": 1,
+                                "url": "https://example.com/ok",
+                                "status": "fetched",
+                                "content_kind": "webpage",
+                                "text": "successful inspection",
+                            },
+                            {
+                                "index": 2,
+                                "url": "https://chat.whatsapp.com/Invite",
+                                "status": "awaiting_retry",
+                                "error_code": "fetch_failed",
+                            },
+                        ],
+                    }
+                ),
+            )
+
+    producer = _PartialProducer()
+    service = _link_service(producer, retry_base_seconds=600)
+    message = _msg(
+        "m1", text="a https://example.com/ok b https://chat.whatsapp.com/Invite"
+    )
+    [result] = await service.enrich([message])
+    assert result.link_evidence is not None
+    assert result.link_evidence.status is EnrichmentStatus.FAILED
+    # The partial payload survives on the row (source of truth).
+    payload = json.loads(result.link_evidence.text or "{}")
+    assert payload["links"][0]["status"] == "fetched"
+    assert payload["links"][1]["status"] == "awaiting_retry"
+
+    # The processor derives per-link state from the preserved payload:
+    from echo_v2.services.guard_newsletter_v2 import link_records_from_enrichment
+
+    records = link_records_from_enrichment(message, result.link_evidence)
+    assert [r.status.value for r in records] == ["fetched", "awaiting_retry"]
+    assert records[0].extracted.text == "successful inspection"
+    # The retry ladder still runs (bounded), with the payload preserved.
+    [again] = await service.enrich([message])
+    assert again.link_evidence is not None
+    assert again.link_evidence.text is not None
+    assert producer.calls == 1  # backoff not due yet

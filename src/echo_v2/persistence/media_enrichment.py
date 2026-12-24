@@ -57,6 +57,7 @@ class MessageEnrichmentRepository(Protocol):  # pragma: no cover - interface onl
         next_retry_at: datetime | None,
         terminal: bool,
         now: datetime,
+        text: str | None = None,
     ) -> bool: ...
 
     async def defer(
@@ -172,6 +173,7 @@ class InMemoryMessageEnrichmentRepository:
         next_retry_at: datetime | None,
         terminal: bool,
         now: datetime,
+        text: str | None = None,
     ) -> bool:
         async with self._lock:
             key = (message_id, enrichment_version)
@@ -185,7 +187,7 @@ class InMemoryMessageEnrichmentRepository:
                 if terminal
                 else EnrichmentStatus.FAILED,
                 kind=current.kind,
-                text=None,
+                text=text,
                 model=current.model,
                 error=error,
                 attempts=current.attempts,
@@ -366,6 +368,7 @@ class PostgresMessageEnrichmentRepository:  # pragma: no cover - exercised by Po
         next_retry_at: datetime | None,
         terminal: bool,
         now: datetime,
+        text: str | None = None,
     ) -> bool:
         async with self._session_factory() as session:
             result = cast(
@@ -386,6 +389,7 @@ class PostgresMessageEnrichmentRepository:  # pragma: no cover - exercised by Po
                             else EnrichmentStatus.FAILED
                         ).value,
                         error=error,
+                        text=text,
                         next_retry_at=next_retry_at,
                         lease_owner=None,
                         lease_expires_at=None,
