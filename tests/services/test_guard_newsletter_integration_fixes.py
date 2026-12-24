@@ -59,7 +59,16 @@ class CaptureSession:
     async def execute(self, statement: Any, params: Any = None) -> _Result:
         sql = str(statement)
         self.queries.append(sql)
-        return _Result([{"status": "sent", "count": 0, "last_at": None}])
+        return _Result(
+            [
+                {
+                    "status": "sent",
+                    "count": 0,
+                    "last_at": None,
+                    "unrecovered": 0,
+                }
+            ]
+        )
 
 
 class _SessionContext:
