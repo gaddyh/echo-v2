@@ -455,6 +455,26 @@ ${summaryBlock}
 // Newsletter V2 assesses individual posts, not cognitive situations or harms.
 // Its current post states are all-time; window events follow the selected
 // Ops Center period. Never infer a negative decision from a missing state.
+function renderNewsletterSemantics(section){
+  const rows=section.semantic_outcomes, harms=section.semantic_harms;
+  if(!Array.isArray(rows)||!Array.isArray(harms))return unavailable('Newsletter semantic analysis');
+  const sum=items=>items.reduce((n,r)=>n+Number(r.count),0);
+  const by=key=>sum(rows.filter(r=>r.decision===key));
+  const decided=rows.filter(r=>r.decision==='alert'||r.decision==='no_alert');
+  const distribution=(items,key)=>{
+    const values=new Map();
+    for(const r of items){const label=r[key]==null?'unknown':String(r[key]);values.set(label,(values.get(label)||0)+Number(r.count))}
+    return [...values].map(([label,count])=>({label,count})).sort((a,b)=>b.count-a.count||a.label.localeCompare(b.label));
+  };
+  const chart=(title,items,unit)=>{
+    const max=Math.max(1,...items.map(r=>r.count));
+    return `<div class="dist"><h4>${esc(title)} <span class="tiny" style="text-transform:none">· ${esc(unit)}</span></h4>${items.length?items.map(r=>`<div class="drow"><span class="dl" title="${esc(r.label)}">${esc(r.label)}</span><span class="dt"><span class="db" style="width:${r.count/max*100}%"></span></span><span class="dv">${num(r.count)}</span></div>`).join(''):'<p class="tiny">No observations in this period.</p>'}</div>`;
+  };
+  const chips=[['Parent should know',by('alert'),'oc-alert'],['Parent need not know',by('no_alert'),'oc-noalert'],['Unresolved',by('unresolved'),'oc-review']];
+  return `<div class="cog-level"><h4>Newsletter semantic analysis <span class="tiny" style="font-weight:400">· ${esc(periodLabel())}</span></h4><div class="cognitive-outcomes">${chips.map(([label,value,cls])=>`<div class="ochip ${cls}"><b>${num(value)}</b><span>${esc(label)}</span></div>`).join('')}</div>
+  <div class="dists">${chart('Harm categories',harms,'posts per category')}${chart('Post severity',distribution(decided,'severity'),'decided posts')}${chart('Evidence status',distribution(rows,'evidence_status'),'all posts')}</div>
+  <details class="metric-note" data-note-key="newsletter-semantics"${metricNoteOpen('newsletter-semantics')}><summary>About newsletter semantic analysis</summary><p class="tiny">Latest retained post assessments updated in the selected period, one per monitored-child post, not unique broadcasts or window attempts. Categories can overlap; severity is post-level, not per harm. Only fully or partially assessed posts with a recorded decision count as positive or negative analyzer decisions (not delivered alerts); all other posts are unresolved. Unknown means no stored label.</p></details></div>`;
+}
 function renderNewsletterSummary(section,matchingPeriod){
   const target=$('category-table');
   const title='<h3 style="margin:18px 0 6px">Newsletter Analysis Summary</h3>';
@@ -473,7 +493,7 @@ function renderNewsletterSummary(section,matchingPeriod){
 <div class="cog-level"><h4>Post states <span class="tiny" style="font-weight:400">· all retained posts</span></h4>
 ${chips([['Total tracked posts',sum(states,'count'),'oc-tech'],['Fully assessed',countState('fully_assessed'),'oc-noalert'],['Partially assessed',countState('partially_assessed'),'oc-review'],['Awaiting evidence',countState('awaiting_evidence'),'oc-review'],['Semantically unresolved',countState('semantically_unresolved'),'oc-review'],['Terminally unavailable',countState('terminally_unavailable'),'oc-alert']])}</div>
 <div class="cog-level"><h4>Analysis windows <span class="tiny" style="font-weight:400">· ${esc(periodLabel())}</span></h4>
-${chips([['Committed windows',sum(committed,'count'),'oc-tech'],['Positive windows',sum(committed,'positive_windows'),'oc-alert']])}</div>`;
+${chips([['Committed windows',sum(committed,'count'),'oc-tech'],['Positive windows',sum(committed,'positive_windows'),'oc-alert']])}</div>${renderNewsletterSemantics(section)}`;
 }
 function renderDetail(overview){
   const incidents=overview.sections?.incidents||{},assessments=overview.sections?.assessments||{};
