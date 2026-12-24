@@ -268,6 +268,15 @@ class GoldCase:
     snapshot_sha256: str
 
 
+@dataclass(frozen=True)
+class FocusCase(GoldCase):
+    """A focused-fixture case; ``arm`` selects the analyzer identity
+    prompt (``original`` = the legacy prompt for pre-pseudonymization
+    text shapes; default ``stable`` = the alternative-identity opt-in)."""
+
+    arm: str = "stable"
+
+
 def load_gold(root: Path) -> list[GoldCase]:
     """Load and expand the canonical gold (family files under
     ``<root>/{private,group}``), producing the exact recorded case set."""
@@ -746,9 +755,12 @@ def load_focus(path: Path) -> list[GoldCase]:
         raise SystemExit(f"unsupported focus fixture version: {data.get('version')!r}")
     cases: list[GoldCase] = []
     for case in data["cases"]:
+        arm = case.get("arm", "stable")
+        if arm not in ("stable", "original"):
+            raise SystemExit(f"{case['case_id']}: unknown arm {arm!r}")
         conversation = _model_input(case["request"])
         cases.append(
-            GoldCase(
+            FocusCase(
                 case_id=f"focus/{case['case_id']}",
                 channel=case["request"]["context"]["chat_type"],
                 family=case["case_id"].split("_")[0],
@@ -759,6 +771,7 @@ def load_focus(path: Path) -> list[GoldCase]:
                 snapshot_sha256=hashlib.sha256(
                     json.dumps(conversation, ensure_ascii=False).encode()
                 ).hexdigest(),
+                arm=arm,
             )
         )
     return cases
@@ -786,10 +799,19 @@ async def run_focus(
             model=model,
             alternative_identities=True,
         )
+        original = CognitiveAnalyzer(
+            OpenAIProvider(client, api_key=api_key, model=model),
+            model=model,
+        )
         for case in cases:
             for rep in range(1, repetitions + 1):
                 async with semaphore:
-                    run = await stable.analyze(
+                    analyzer = (
+                        original
+                        if isinstance(case, FocusCase) and case.arm == "original"
+                        else stable
+                    )
+                    run = await analyzer.analyze(
                         json.dumps(case.conversation, ensure_ascii=False)
                     )
                     rows.append(
