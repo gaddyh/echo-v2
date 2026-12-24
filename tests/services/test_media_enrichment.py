@@ -1143,6 +1143,57 @@ async def test_derived_text_model_unusable_falls_back_after_bounded_retries() ->
     assert transform.calls == 2
 
 
+async def test_derived_text_output_contract_codes_fall_back_after_bounded_retries() -> (
+    None
+):
+    """The same Phase 2E policy applies to media-derived text: the
+    service's post-run output-contract refusals
+    (``immutable_context_violation`` / ``output_contract_violation``)
+    are model-unusable — after the enrichment budget exhausts, the
+    derived text persists through the deterministic-identifier-only
+    fallback instead of being dropped, while a registry-integrity
+    code stays fail-closed (never persisted without the boundary)."""
+    for code in ("immutable_context_violation", "output_contract_violation"):
+        repo = InMemoryMessageEnrichmentRepository()
+        transform = ExhaustedModelUnusableTransform(code=code)
+        worker = service(
+            repo,
+            Summarizer(),
+            derived_text_transform=transform,
+            max_attempts=2,
+            retry_base_seconds=0,
+        )
+        first = (await worker.enrich([image()]))[0]
+        record = repo.records[("message-1", "2026-10-17.1")]
+        assert record.status is EnrichmentStatus.FAILED
+        assert record.text is None
+        assert first.effective_text == ""
+        second = (await worker.enrich([image()]))[0]
+        record = repo.records[("message-1", "2026-10-17.1")]
+        assert record.status is EnrichmentStatus.COMPLETED
+        assert record.text == "[FB]a threatening image"
+        assert second.effective_text == "[FB]a threatening image"
+        assert transform.calls == 2
+
+    # Non-eligible (registry integrity): fail-closed even at budget
+    # exhaustion — the derived text is dropped, never persisted.
+    repo = InMemoryMessageEnrichmentRepository()
+    transform = ExhaustedModelUnusableTransform(code="registry_conflict")
+    worker = service(
+        repo,
+        Summarizer(),
+        derived_text_transform=transform,
+        max_attempts=1,
+        retry_base_seconds=0,
+    )
+    result = (await worker.enrich([image()]))[0]
+    record = repo.records[("message-1", "2026-10-17.1")]
+    assert record.status is EnrichmentStatus.TERMINAL
+    assert record.text is None
+    assert result.effective_text == ""
+    assert "registry_conflict" in (record.error or "")
+
+
 async def test_derived_text_technical_code_stays_fail_closed() -> None:
     """Non-eligible codes (technical privacy, environment) NEVER fall
     back: even at retry exhaustion the derived text is dropped rather

@@ -67,6 +67,7 @@ from echo_v2.services.waha_stable_ingestion import (
     WahaStableIngestionService,
     WahaStableIngestionSettings,
     pseudonymized_chat_id,
+    redact_text_identifiers,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -1004,6 +1005,187 @@ async def test_stable_fallback_gate_is_transport_key_isolated(
     }
     assert rows[("echo-stable-a", "wDUP")]["revision"] == 2
     assert rows[("echo-stable-a", "wDUP")]["status"] == "pending"
+
+
+async def test_stable_output_contract_codes_recover_terminal_records_via_fallback(
+    session_factory, clean_db
+) -> None:
+    """The service's own post-run output-contract refusals
+    (``immutable_context_violation`` — the runtime altered the immutable
+    previously-pseudonymized context; ``output_contract_violation`` —
+    the output message contract broke) are MODEL-UNUSABLE: the strict
+    validation is unchanged (non-terminal records still hold with
+    bounded retries), but once TERMINAL the next redelivery ingests
+    through the deterministic-identifier-only FALLBACK — the ORIGINAL
+    incoming text with mandatory technical redaction, the personal name
+    verbatim, no model output, no staged name-registry state, and the
+    message ACKs (recovery of existing terminal records)."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    body = "שלומי בא? התקשר 972501234567"
+    provider = ReferencePlansProvider(
+        {
+            ("P1", redact_text_identifiers(body, SECRET)): [],
+            ("P1", "שלומי חזר"): [],
+        }
+    )
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    batch = [
+        _wire(
+            "wOC1",
+            _envelope(jid=CHAT_GROUP, sender=S1_JID, push_name=S1_PUSH, body=body),
+            timestamp=DAY1,
+            seq=1,
+        ),
+        _wire(
+            "wOC2",
+            _envelope(jid=CHAT_GROUP, sender=S2_JID, push_name=S2_PUSH, body=body),
+            timestamp=DAY1 + timedelta(minutes=1),
+            seq=2,
+        ),
+    ]
+    failures = PostgresWahaIngestionFailureRepository(session_factory)
+    codes = {
+        batch[0].message_id: "immutable_context_violation",
+        batch[1].message_id: "output_contract_violation",
+    }
+    # One recorded attempt (non-terminal, backoff window open): the
+    # redelivery still HOLDS — the strict validation is preserved, the
+    # gate fast-fails with zero model calls inside the backoff window.
+    for message in batch:
+        await failures.record_failure(
+            session=message.session,
+            message_id=message.message_id,
+            sha256=message.sha256,
+            failure_code=codes[message.message_id],
+            batch_id="oc",
+            max_attempts=2,
+            backoff_base_seconds=3600,
+        )
+    calls = provider.calls
+    outcome = await service.ingest_batch("oc-retry", batch)
+    assert not outcome.persisted
+    assert {h.failure_code for h in outcome.held} == set(codes.values())
+    assert provider.calls == calls
+    assert outcome.model_unavailable_fallback == 0
+
+    # TERMINAL records: the next redelivery routes BOTH messages to the
+    # deterministic fallback (no model call, original text redacted).
+    for message in batch:
+        await failures.record_failure(
+            session=message.session,
+            message_id=message.message_id,
+            sha256=message.sha256,
+            failure_code=codes[message.message_id],
+            batch_id="oc",
+            max_attempts=2,
+            backoff_base_seconds=0,
+        )
+    calls = provider.calls
+    outcome = await service.ingest_batch("oc-fallback", batch)
+    assert len(outcome.persisted) == 2
+    assert not outcome.held
+    assert provider.calls == calls  # zero model calls on the fallback
+    assert outcome.model_unavailable_fallback == 2
+    rows = {r["message_id"]: r for r in await _inbox_rows(session_factory)}
+    assert set(rows) == {"wOC1", "wOC2"}
+    labels = {"wOC1": "P1", "wOC2": "P2"}
+    for message in batch:
+        payload = json.loads(rows[message.message_id]["data"])
+        # The ORIGINAL incoming text: the personal name verbatim, the
+        # phone number mandatorily redacted to its stable HMAC token;
+        # the sender keeps its P label; nothing from the model was
+        # persisted.
+        stored = payload["Message"]["conversation"]
+        assert stored.startswith("שלומי בא? התקשר #")
+        assert "972501234567" not in stored
+        assert payload["Info"]["Sender"] == labels[message.message_id]
+        assert rows[message.message_id]["content_sha256"] is not None
+    # No name-registry state was staged for the fallback rows: a fresh
+    # service redelivering a NEW message from the same sender resolves
+    # the same P label through the model path (the failed model output
+    # left no alias behind).
+    fresh = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    follow_up = _wire(
+        "wOC3",
+        _envelope(
+            jid=CHAT_GROUP,
+            sender=S1_JID,
+            push_name=S1_PUSH,
+            body="שלומי חזר",
+        ),
+        timestamp=DAY2,
+        seq=3,
+    )
+    outcome = await fresh.ingest_batch("oc-follow", [follow_up])
+    assert len(outcome.persisted) == 1 and not outcome.held
+    assert outcome.model_unavailable_fallback == 0
+    assert provider.calls == calls + 1
+    rows = {r["message_id"]: r for r in await _inbox_rows(session_factory)}
+    assert json.loads(rows["wOC3"]["data"])["Info"]["Sender"] == "P1"
+    # The terminal records stay as historical telemetry; a further
+    # redelivery ACKs as a pure duplicate.
+    outcome = await service.ingest_batch("oc-dup", batch)
+    assert len(outcome.duplicates) == 2
+    assert not outcome.held
+
+
+async def test_stable_non_eligible_terminal_records_stay_fail_closed(
+    session_factory, clean_db
+) -> None:
+    """Genuine registry-integrity failures and invalid envelopes never
+    fall back: TERMINAL records with non-eligible codes keep fast-
+    failing every redelivery (no model call, nothing persisted) — the
+    fail-closed boundary is untouched by the output-contract codes'
+    fallback eligibility."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider({("P1", "שלומי בא?"): []})
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    codes = ["registry_conflict", "envelope_invalid", "chat_identity_invalid"]
+    batch = [
+        _wire(
+            f"wFC{i}",
+            _envelope(
+                jid=CHAT_GROUP, sender=S1_JID, push_name=S1_PUSH, body="שלומי בא?"
+            ),
+            timestamp=DAY1,
+            seq=i + 1,
+        )
+        for i in range(len(codes))
+    ]
+    failures = PostgresWahaIngestionFailureRepository(session_factory)
+    for message, code in zip(batch, codes, strict=True):
+        for _ in range(2):
+            await failures.record_failure(
+                session=message.session,
+                message_id=message.message_id,
+                sha256=message.sha256,
+                failure_code=code,
+                batch_id="fc",
+                max_attempts=2,
+                backoff_base_seconds=0,
+            )
+    calls = provider.calls
+    outcome = await service.ingest_batch("fc-terminal", batch)
+    assert not outcome.persisted
+    assert len(outcome.held) == len(codes)
+    assert {h.failure_code for h in outcome.held} == set(codes)
+    assert provider.calls == calls
+    assert outcome.model_unavailable_fallback == 0
+    # A second redelivery changes nothing — terminal non-eligible
+    # records park forever (recovery is the documented operator
+    # procedure, never a silent fallback).
+    outcome = await service.ingest_batch("fc-terminal-2", batch)
+    assert not outcome.persisted
+    assert {h.failure_code for h in outcome.held} == set(codes)
+    assert provider.calls == calls
 
 
 async def test_stable_provider_failure_holds_without_persisting(
