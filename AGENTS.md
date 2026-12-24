@@ -105,7 +105,12 @@ Migrations: `src/echo_v2/persistence/alembic/versions/` (head
   media-derived-text pseudonymization boundary and fail-closed startup
   validation under `GUARD_IDENTITY_MODE=stable_pseudonymized`; the
   legacy default keeps byte-identical ingestion with zero AI calls) is
-  implemented and default-off. Phase 2D (the comprehensive
+  implemented and default-off. The Phase 2E compatibility step
+  (stable-mode Baileys ingestion inside the existing
+  `BaileysMessageConsumer` claim/ledger path —
+  `services/baileys_stable_ingestion.py`, claim-lease renewal during
+  model calls, the same identity semantics as WAHA; legacy constructs
+  none of it) is implemented and default-off. Phase 2D (the comprehensive
   verification: identity-quality suites on the unified P namespace,
   the live production-shaped WAHA replay, the paired Cognitive
   Analyzer regression, load/failure-injection runs and the

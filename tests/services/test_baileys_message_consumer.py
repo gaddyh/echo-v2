@@ -28,6 +28,8 @@ class FakeRepository:
         self.complete_result = complete_result
         self.completed: list[str] = []
         self.failed: list[tuple[str, str, str]] = []
+        self.touch_calls: list[tuple[list[str], str]] = []
+        self.touched: asyncio.Event | None = None
 
     async def claim_batch(self, worker_id: str, **kwargs: object):
         return [type("Claimed", (), {"event": self.envelope, "worker_id": worker_id})()]
@@ -41,6 +43,12 @@ class FakeRepository:
 
     async def mark_failed(self, event_id: str, worker_id: str, error: str) -> None:
         self.failed.append((event_id, worker_id, error))
+
+    async def touch_claims(self, event_ids, worker_id: str) -> int:
+        self.touch_calls.append((list(event_ids), worker_id))
+        if self.touched is not None:
+            self.touched.set()
+        return len(event_ids)
 
 
 def _payload() -> dict[str, object]:
@@ -202,3 +210,234 @@ async def test_message_consumer_marks_lost_completion_failed() -> None:
         == 0
     )  # type: ignore[arg-type]
     assert repository.failed and "claim was lost" in repository.failed[0][2]
+
+
+# ---------------------------------------------------------------------------
+# Stable-pseudonymized path (Phase 2E compatibility) — the claim/ledger/
+# completion semantics around the stable ingestion service.
+# ---------------------------------------------------------------------------
+
+
+class _FakeStable:
+    """A controllable stable-ingestion stand-in (no model calls)."""
+
+    def __init__(
+        self,
+        *,
+        completed: bool = True,
+        failure_code: str = "provider_error",
+        started: asyncio.Event | None = None,
+        release: asyncio.Event | None = None,
+    ) -> None:
+        self.completed = completed
+        self.failure_code = failure_code
+        self.started = started
+        self.release = release
+        self.batches: list[list[object]] = []
+
+    async def process_batch(self, items):
+        self.batches.append(list(items))
+        if self.started is not None:
+            self.started.set()
+        if self.release is not None:
+            await self.release.wait()
+        from echo_v2.services.baileys_stable_ingestion import BaileysStableBatchResult
+
+        if self.completed:
+            return BaileysStableBatchResult(completed=tuple(items), failed=())
+        return BaileysStableBatchResult(
+            completed=(), failed=tuple((item, self.failure_code) for item in items)
+        )
+
+
+def _stable_payload(
+    event_id: str = "message:connection:message:in",
+) -> dict[str, object]:
+    payload = _payload()
+    payload["event_id"] = event_id
+    return payload
+
+
+async def test_stable_path_completes_claims_for_ingested_items() -> None:
+    envelope = BaileysMessageEnvelope(
+        event_id="message:connection:message:in",
+        inbox_id=10,
+        connection_id="connection",
+        payload=_stable_payload(),
+    )
+    repository = FakeRepository(envelope)
+    stable = _FakeStable()
+    ingestion = ChatIngestionService(
+        InMemoryIngestionRepository(
+            InMemoryMessageRepository(), InMemoryChatStateRepository()
+        ),
+        private_only=True,
+    )
+
+    processed = await BaileysMessageConsumer(
+        repository,  # type: ignore[arg-type]
+        ingestion,
+        worker_id="worker-1",
+        stable_ingestion=stable,  # type: ignore[arg-type]
+    ).run_once()
+
+    assert processed == 1
+    assert repository.completed == [envelope.event_id]
+    assert repository.failed == []
+    # The stable service received the parsed, user-resolved items.
+    assert len(stable.batches) == 1
+    assert stable.batches[0][0].user_id == "user-1"
+    assert stable.batches[0][0].connection_id == "connection-db-id"
+
+
+async def test_stable_path_marks_failed_items_with_sanitized_codes() -> None:
+    envelope = BaileysMessageEnvelope(
+        event_id="message:connection:message:in",
+        inbox_id=11,
+        connection_id="connection",
+        payload=_stable_payload(),
+    )
+    repository = FakeRepository(envelope)
+    stable = _FakeStable(completed=False, failure_code="review_required")
+    ingestion = ChatIngestionService(
+        InMemoryIngestionRepository(
+            InMemoryMessageRepository(), InMemoryChatStateRepository()
+        ),
+        private_only=True,
+    )
+
+    assert (
+        await BaileysMessageConsumer(
+            repository,  # type: ignore[arg-type]
+            ingestion,
+            worker_id="worker-1",
+            stable_ingestion=stable,  # type: ignore[arg-type]
+        ).run_once()
+        == 0
+    )
+    assert repository.completed == []
+    assert repository.failed == [(envelope.event_id, "worker-1", "review_required")]
+
+
+async def test_stable_path_marks_lost_completion_failed() -> None:
+    envelope = BaileysMessageEnvelope(
+        event_id="message:connection:message:in",
+        inbox_id=12,
+        connection_id="connection",
+        payload=_stable_payload(),
+    )
+    repository = FakeRepository(envelope, complete_result=False)
+    stable = _FakeStable()
+    ingestion = ChatIngestionService(
+        InMemoryIngestionRepository(
+            InMemoryMessageRepository(), InMemoryChatStateRepository()
+        ),
+        private_only=True,
+    )
+
+    assert (
+        await BaileysMessageConsumer(
+            repository,  # type: ignore[arg-type]
+            ingestion,
+            worker_id="worker-1",
+            stable_ingestion=stable,  # type: ignore[arg-type]
+        ).run_once()
+        == 0
+    )
+    assert repository.failed and "claim_lost" in repository.failed[0][2]
+
+
+async def test_stable_path_rejects_malformed_payload_with_sanitized_code() -> None:
+    payload = _stable_payload()
+    payload["schema_version"] = 99  # unsupported contract version
+    envelope = BaileysMessageEnvelope(
+        event_id="message:connection:message:in",
+        inbox_id=13,
+        connection_id="connection",
+        payload=payload,
+    )
+    repository = FakeRepository(envelope)
+    stable = _FakeStable()
+    ingestion = ChatIngestionService(
+        InMemoryIngestionRepository(
+            InMemoryMessageRepository(), InMemoryChatStateRepository()
+        ),
+        private_only=True,
+    )
+
+    assert (
+        await BaileysMessageConsumer(
+            repository,  # type: ignore[arg-type]
+            ingestion,
+            worker_id="worker-1",
+            stable_ingestion=stable,  # type: ignore[arg-type]
+        ).run_once()
+        == 0
+    )
+    # A sanitized exception-type code — never the raw payload content.
+    assert repository.failed == [(envelope.event_id, "worker-1", "error_ValueError")]
+    assert stable.batches == []
+
+
+async def test_stable_path_renews_claims_while_batch_runs() -> None:
+    envelope = BaileysMessageEnvelope(
+        event_id="message:connection:message:in",
+        inbox_id=14,
+        connection_id="connection",
+        payload=_stable_payload(),
+    )
+    repository = FakeRepository(envelope)
+    repository.touched = asyncio.Event()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    stable = _FakeStable(started=started, release=release)
+    ingestion = ChatIngestionService(
+        InMemoryIngestionRepository(
+            InMemoryMessageRepository(), InMemoryChatStateRepository()
+        ),
+        private_only=True,
+    )
+    consumer = BaileysMessageConsumer(
+        repository,  # type: ignore[arg-type]
+        ingestion,
+        worker_id="worker-1",
+        lease_seconds=60,
+        stable_ingestion=stable,  # type: ignore[arg-type]
+    )
+
+    task = asyncio.create_task(consumer.run_once())
+    await started.wait()  # the stable batch is in flight
+    await repository.touched.wait()  # the lease was renewed meanwhile
+    release.set()
+    assert await task == 1
+    assert repository.completed == [envelope.event_id]
+    assert repository.touch_calls == [([envelope.event_id], "worker-1")]
+
+
+async def test_stable_path_unknown_connection_marks_event_failed() -> None:
+    envelope = BaileysMessageEnvelope(
+        event_id="message:unknown:message:in",
+        inbox_id=15,
+        connection_id="unknown",
+        payload=_stable_payload("message:unknown:message:in"),
+    )
+    repository = FakeRepository(envelope, resolve_result=None)
+    stable = _FakeStable()
+    ingestion = ChatIngestionService(
+        InMemoryIngestionRepository(
+            InMemoryMessageRepository(), InMemoryChatStateRepository()
+        ),
+        private_only=True,
+    )
+
+    assert (
+        await BaileysMessageConsumer(
+            repository,  # type: ignore[arg-type]
+            ingestion,
+            worker_id="worker-1",
+            stable_ingestion=stable,  # type: ignore[arg-type]
+        ).run_once()
+        == 0
+    )
+    assert repository.failed == [(envelope.event_id, "worker-1", "error_ValueError")]
+    assert stable.batches == []

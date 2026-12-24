@@ -25,6 +25,13 @@ Provider map (three ingestion paths):
   same transaction as the ledger update and is idempotent
   (`processed_at IS NULL` guard). Failed events stay unprocessed so they
   remain retryable.
+- In stable-pseudonymized mode (Phase 2E compatibility) the message
+  consumer claims through the same contract but pseudonymizes BEFORE
+  the first durable write (see "Baileys stable-pseudonymized
+  ingestion"); an event is marked processed only after its
+  pseudonymized message and required identity state are durably
+  committed, and the consumer renews its claim leases while model
+  calls run (`touch_claims`).
 - The claim partial index is typed:
   `(event_type, received_at, id) WHERE processed_at IS NULL`
   (connector migration `008_event_inbox_typed_index`). Unmarked transport
@@ -548,9 +555,6 @@ the approved OpenAI infrastructure.
 
 ### Known limitations (Phase 2D inputs)
 
-- Stable mode is WAHA-only: a child ingested through Baileys would fail
-  the stable-mode analysis identity validation (fail-closed Phase 1
-  behavior) — Baileys-monitored children must not run under the flag.
 - A legacy→stable switch starts NEW chat rows for the same physical
   chats (the pseudonymized chat id differs from the raw JID);
   historical messages are never migrated or rewritten, and
@@ -614,6 +618,159 @@ P-identity architecture unchanged:
    no pseudonymization service, performs zero identity-registry
    allocations, and changes no analyzer input construction,
    notification or analysis behavior.
+
+## Baileys stable-pseudonymized ingestion (Phase 2E compatibility)
+
+Extends the stable-pseudonymized identity architecture to children
+monitored through the **Baileys connector** — the final compatibility
+step before any Phase 2E cutover decision: existing Baileys users keep
+operating normally when `GUARD_IDENTITY_MODE=stable_pseudonymized` is
+activated, with **no WAHA migration, no re-pairing, and no user
+deletion**. Active only under the flag (default `legacy` — the
+consumer's per-event loop is byte-identical, zero AI calls; production
+stays in legacy mode until the Phase 2E cutover approval). Components:
+`services/baileys_stable_ingestion.py` (the thin adapter +
+orchestrator), the stable branch of `BaileysMessageConsumer`
+(`services/baileys_message_consumer.py`), and
+`BaileysEventRepository.touch_claims` (lease renewal).
+
+### Ingestion path (the existing one, unchanged)
+
+```
+whatsapp_connector.event_inbox
+  → BaileysMessageConsumer.claim_batch (unchanged claim/lease/dedup/
+    ledger/retry semantics)
+  → payload parse + user resolution (transient — never logged)
+  → BaileysStableIngestionService.process_batch
+      · excluded service chats: claim completes, nothing ingested
+        (no model call, no registry allocation)
+      · @newsletter posts: the ORIGINAL event routes through the
+        existing ChatIngestionService verbatim (the newsletter
+        exemption — zero model calls)
+      · private/group messages: split by (monitored child, canonical
+        chat) → TX-A P allocation (idempotent, BEFORE the model call)
+        → batch-local roster from the connector's sender display names
+        → previously pseudonymized context → Phase 2B pseudonymization
+        (no transaction open, ≤40-message chunks) → staged name-key
+        commit (idempotent, append-only, BEFORE the messages) →
+        sanitized ProviderMessageEvent → ChatIngestionService →
+        messages
+  → complete_claimed_event ONLY after both commits are durable
+```
+
+Everything reused from the provider-neutral implementation — the
+Phase 2A registry, the Phase 2B service (model, prompts,
+deterministic replacement), the HMAC secret/fingerprint formulas, the
+persistent identity mappings, `redact_text_identifiers`,
+`pseudonymized_chat_id` (the same scope fingerprint per (child,
+canonical chat) — for the same child and chat, WAHA and Baileys
+produce the IDENTICAL pseudonymized chat id and P labels),
+`list_pseudonymized_context`, and the ambiguous-identity handling.
+The only extracted component is `add_roster_alias` (the
+identifier-shaped roster filter, shared by both providers). Nothing
+provider-specific is re-implemented: the adapter maps
+`BaileysMessageEvent` (connector `sender.canonical_id` /
+`sender.display_name`) onto the existing pseudonymization input
+contract with the SAME identity semantics as WAHA — a private chat's
+missing sender falls back to the chat JID (the exact counterpart
+equivalence); groups without a sender hold
+(`sender_identity_invalid`); the monitored child is identified by
+direction and keeps their own sender identity on outbound; no
+LID↔phone equivalences are invented.
+
+### Transaction boundaries and reliability
+
+- **Commit order** (the Phase 2C contract adapted to this path): P
+  allocation commits in its own transaction BEFORE any model call
+  (idempotent — a crash leaves harmless labels a retry maps
+  identically); the staged name keys commit in their own
+  append-only transaction BEFORE their messages (a name→P
+  association may never be lost while its message persists — the
+  messages-table insert would otherwise reference a label a later
+  batch could not resolve); each message persists through the
+  EXISTING `ChatIngestionService` (message + chat state + guard
+  scheduling in one transaction, dedup
+  `(connection_id, provider_message_id)`). The claim is marked
+  processed only after both commits.
+- **Recovery** — every crash point is idempotent: a crash between
+  the name-key commit and the message insert, after the message
+  insert but before the claim completion, or mid-batch, leaves the
+  event unprocessed; the existing lease-based re-claim re-runs the
+  same idempotent steps (registry mappings, append-only name keys,
+  message dedup) and completes. One chat's failure never blocks
+  unrelated chats (independent per-group commits, gathered
+  concurrently).
+- **Failure semantics** — the existing Baileys ledger (no
+  `waha_ingestion_failures` records): a chat that cannot be
+  pseudonymized fails its events with a SANITIZED code
+  (`review_required`, `provider_error`, `sender_identity_invalid`,
+  `child_name_missing`, `registry_conflict`, `identity_exhausted`,
+  `identity_key_mismatch`, `error_<Type>`) through `mark_failed`;
+  the existing attempt-capped lease retry bounds the re-runs.
+  Nothing raw is ever persisted, and there is no legacy fallback.
+- **Claim leases vs model latency** — pseudonymization can outlast
+  the claim lease, so the stable consumer path runs a lease-renewal
+  loop (`touch_claims`, cadence `lease_seconds/3`): a live worker's
+  claim never expires mid-batch (only rows still `claimed` by THIS
+  worker are touched — a stolen or completed claim is never
+  resurrected), while a dead worker's claim still expires and is
+  re-claimed idempotently by another worker.
+- **Observability** — AI usage ledger rows per pseudonymization run
+  (operation `guard_pseudonymization`, identical to the WAHA path)
+  plus sanitized batch-level logs (counts, model calls, latency,
+  failure codes). Raw names, phone numbers, JIDs, LIDs, payloads
+  and message content never reach logs on this path.
+
+### Privacy boundary (what durable storage keeps)
+
+The connector's `event_inbox` row remains the temporary raw-message
+transport buffer (an explicitly accepted transitional limitation —
+unchanged from legacy mode). `messages` and every downstream store
+receive ONLY sanitized values: P-label senders for inbound (the
+monitored child's own identity preserved on outbound, as agreed),
+the opaque chat id, pseudonymized text with identifier-shaped runs
+as deterministic HMAC tokens, and media routing/decryption fields
+WITHOUT the file name (mirroring the WAHA `fileName` drop — the
+existing media enrichment and derived-text boundary work
+unchanged). Third-party chat display names are never persisted
+(`chat_name=None`): groups display the opaque id, private chats the
+P label. Newsletter chats keep the original channel id, text and
+metadata exactly like legacy (published channel content).
+
+**Raw-event cleanup proposal** (no production data is deleted in
+this change): the existing retention mechanism already covers the
+stable path — `complete_claimed_event` marks the transport row
+`processed_at` in the same transaction as the ledger update, and
+the connector's own retention sweep deletes consumed rows after 7
+days (vs the 30-day never-consumed safety valve). A cutover
+prerequisite decision for Phase 2E: consider shortening the
+connector's 7-day consumed-row retention once stable mode is
+active (the sanitized message is durable after the claim
+completes, so the raw buffer's holding period is the only reason
+raw content survives processing at all) — a connector-side change,
+deliberate and separately deployed.
+
+### Testing
+
+`tests/persistence/test_baileys_stable_ingestion.py` (production-
+shaped, synthetic connector events through the REAL stack on a
+migrated Postgres): private/group/lid chats, multiple chats and
+children per batch, consecutive batches with stable labels and
+byte-identical context, fresh-service restart semantics, the
+monitored child's preserved identity, ambiguous names
+(distinct senders never merged; `P1/P2` alternative tokens),
+phone/JID redaction, duplicate delivery, concurrent workers and
+the allocation fence, worker restart after a partial commit,
+partial failure + ledger retry, media fields (file name dropped),
+newsletter bypass, the excluded service chat, the legacy→stable
+cutover (legacy rows never context, never valid stable-mode
+analysis input), lease renewal, unknown connections, and a
+privacy-sentinel sweep across every durable store. The final test
+proves cross-provider equivalence: the same logical conversation
+through the WAHA stack and the Baileys stack persists the IDENTICAL
+analyzer-relevant shape (opaque chat id, P labels, texts,
+directions), differing only in genuinely provider-specific fields.
+The WAHA Phase 2C/2D regression suite runs unchanged.
 
 ## Pseudonymization Phase 2D — verification (Dec 2026, implemented)
 
@@ -730,3 +887,16 @@ mode):
   reasons, time-to-ingestion, and the paired cognitive impact. The
   measured results and the GO/NO-GO recommendation live in the dated
   report `tests/evaluation/pseudonymization/PHASE_2E_PRECONDITIONS_REPORT_2026-12-24.md`.
+
+**Phase 2E compatibility (Dec 2026, implemented, default-off)**: the
+Baileys stable-pseudonymized ingestion above extends stable mode to
+existing Baileys users (no WAHA migration, no re-pairing, no user
+deletion), removing the former WAHA-only limitation. It is implemented
+and tested but NOT activated anywhere; production remains in `legacy`
+mode, and the Phase 2E cutover still requires the owner's explicit
+sign-off of the Phase 2D/2E-preconditions reports plus the additional
+cutover prerequisites those reports list (the agent 0.9 deployment,
+the staffed review-required procedure, and — newly applicable — the
+Baileys consumer's `BAILEYS_MESSAGE_CONSUMER_ENABLED` must be on for
+the child fleet being cut over, with the same fail-closed startup
+validation covering the shared pipeline configuration).

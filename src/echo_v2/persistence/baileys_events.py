@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from sqlalchemy import CursorResult, text
+from sqlalchemy import CursorResult, bindparam, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.types import String
 
 from echo_v2.integrations.baileys.events import BaileysConnectionStateEvent
 from echo_v2.observability.privacy import correlation_id
@@ -837,6 +839,39 @@ class BaileysEventRepository:
                 {"event_id": event_id, "worker_id": worker_id, "error": error[:2000]},
             )
             await session.commit()
+
+    async def touch_claims(self, event_ids: Sequence[str], worker_id: str) -> int:
+        """Extend the claim lease for events still claimed by this worker.
+
+        Stable-pseudonymized ingestion only: pseudonymization model
+        calls can outlast the claim lease, so the consumer renews its
+        claims while a batch is in flight — a live worker's claim never
+        expires mid-processing, while a dead worker's claim still
+        expires (and is re-claimed idempotently by another worker).
+        Only rows still ``claimed`` by THIS worker are touched, so a
+        stolen or completed claim is never resurrected; returns the
+        number of leases extended.
+        """
+        if not event_ids:
+            return 0
+        async with self._session_factory() as session:
+            result = cast(
+                CursorResult[Any],
+                await session.execute(
+                    text(
+                        """
+                        UPDATE baileys_connector_event_processing
+                           SET claimed_at = now(), updated_at = now()
+                         WHERE status = 'claimed'
+                           AND claimed_by = :worker_id
+                           AND event_id IN :event_ids
+                        """
+                    ).bindparams(bindparam("event_ids", type_=String, expanding=True)),
+                    {"event_ids": list(event_ids), "worker_id": worker_id},
+                ),
+            )
+            await session.commit()
+            return int(result.rowcount or 0)
 
     async def _fail(self, session: AsyncSession, event_id: str, error: str) -> None:
         await session.execute(

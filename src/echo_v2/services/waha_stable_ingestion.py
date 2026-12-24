@@ -317,6 +317,28 @@ def chat_server_of(canonical_chat_id: str) -> str:
     return server
 
 
+def add_roster_alias(
+    roster: dict[str, list[str]], label: str, push_name: str | None
+) -> None:
+    """Add a name-shaped push name to the roster (transient only).
+
+    Shared by every stable-pseudonymized ingestion provider (WAHA and
+    Baileys): the trusted roster is batch-local display-name evidence
+    per P label, never persisted. Identifier-shaped or blank push
+    names are dropped, never refused — a participant whose display name
+    is a phone number simply has no roster evidence this batch (the
+    Phase 2B request validation refuses identifier-shaped roster
+    aliases).
+    """
+    if not push_name or not push_name.strip() or len(push_name) > 128:
+        return
+    if "@" in push_name or re.search(r"[0-9]{4,}", push_name):
+        return
+    aliases = roster.setdefault(label, [])
+    if push_name not in aliases:
+        aliases.append(push_name)
+
+
 class ChildNameResolver(Protocol):
     async def get_user_info_by_id(
         self, user_id: str
@@ -1069,20 +1091,7 @@ class WahaStableIngestionService:
     def _add_roster_alias(
         self, roster: dict[str, list[str]], label: str, push_name: str | None
     ) -> None:
-        """Add a name-shaped push name to the roster (transient only).
-
-        Identifier-shaped or blank push names are dropped, never
-        refused — a participant whose display name is a phone number
-        simply has no roster evidence this batch (the Phase 2B request
-        validation refuses identifier-shaped roster aliases).
-        """
-        if not push_name or not push_name.strip() or len(push_name) > 128:
-            return
-        if "@" in push_name or re.search(r"[0-9]{4,}", push_name):
-            return
-        aliases = roster.setdefault(label, [])
-        if push_name not in aliases:
-            aliases.append(push_name)
+        add_roster_alias(roster, label, push_name)
 
     # -- sanitized payload construction --------------------------------
 

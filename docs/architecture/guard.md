@@ -568,11 +568,16 @@ the `guard_external_entity_states` + `guard_external_entities` tables
   a known child alias (nickname) with a P/E label, using the pinned
   runtime's own surface-matching semantics.
 - **Model calls stay outside database transactions** (the Phase 2C
-  commit contract, implemented by the stable WAHA ingestion path):
+  commit contract, implemented by both stable ingestion paths —
+  WAHA and, since the Phase 2E compatibility step, Baileys):
   load state → pseudonymize with no transaction
   open → when (and only when) `ready`, commit the staged entity
   state and the transformed messages in ONE caller-managed
-  transaction (repository methods join the caller's session); a
+  transaction (repository methods join the caller's session; the
+  Baileys path commits the append-only staged entity state in its
+  own transaction BEFORE routing the sanitized events through the
+  existing `ChatIngestionService`, whose messages-table dedup makes
+  the re-run idempotent); a
   stale-version refusal is retried from the load. No partial
   persistence, no raw-data fallback.
 - **Configuration** (dedicated, default-off): 
