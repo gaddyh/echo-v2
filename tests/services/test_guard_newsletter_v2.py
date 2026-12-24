@@ -901,3 +901,133 @@ async def test_recording_provider_wraps_calls_with_ledger_rows() -> None:
     assert context.operation == "guard_newsletter_v2"
     assert payload.prompt_tokens == 10
     assert payload.completion_tokens == 5
+
+
+async def test_failed_row_with_partial_payload_reads_successes() -> None:
+    """A FAILED enrichment row with a preserved partial payload: the
+    processor reads successful inspections from the payload while
+    failed links await retry (the per-message row is the source of
+    truth for partial evidence)."""
+    from echo_v2.domain.media_enrichment import (
+        EnrichmentKind,
+        EnrichmentStatus,
+        MessageEnrichment,
+    )
+    from echo_v2.services.guard_newsletter_v2 import link_records_from_enrichment
+
+    message = channel_message(
+        "m1", BASE, text="a https://example.com/ok b https://example.com/bad"
+    )
+    # A FAILED row carrying a partial payload (via fail(text=payload)).
+    row = MessageEnrichment(
+        message_id="m1",
+        enrichment_version="link-v1",
+        status=EnrichmentStatus.FAILED,
+        kind=EnrichmentKind.LINK_EVIDENCE,
+        text=json.dumps(
+            {
+                "version": "v",
+                "links": [
+                    {
+                        "index": 1,
+                        "url": "https://example.com/ok",
+                        "status": "fetched",
+                        "content_kind": "webpage",
+                        "text": "successful content",
+                    },
+                    {
+                        "index": 2,
+                        "url": "https://example.com/bad",
+                        "status": "awaiting_retry",
+                        "error_code": "fetch_failed",
+                    },
+                ],
+            }
+        ),
+        next_retry_at=BASE + timedelta(minutes=10),
+    )
+    records = link_records_from_enrichment(message, row)
+    assert len(records) == 2
+    assert records[0].status.value == "fetched"
+    assert records[0].extracted.text == "successful content"
+    assert records[1].status.value == "awaiting_retry"
+    assert records[1].next_retry_at == BASE + timedelta(minutes=10)
+
+
+async def test_terminal_row_with_partial_payload_preserves_successes() -> None:
+    """A TERMINAL row with a preserved partial payload: successful
+    inspections are still available; exhausted gaps are inaccessible."""
+    from echo_v2.domain.media_enrichment import (
+        EnrichmentKind,
+        EnrichmentStatus,
+        MessageEnrichment,
+    )
+    from echo_v2.services.guard_newsletter_v2 import link_records_from_enrichment
+
+    message = channel_message(
+        "m1", BASE, text="a https://example.com/ok b https://example.com/bad"
+    )
+    row = MessageEnrichment(
+        message_id="m1",
+        enrichment_version="link-v1",
+        status=EnrichmentStatus.TERMINAL,
+        kind=EnrichmentKind.LINK_EVIDENCE,
+        text=json.dumps(
+            {
+                "version": "v",
+                "links": [
+                    {
+                        "index": 1,
+                        "url": "https://example.com/ok",
+                        "status": "fetched",
+                        "text": "preserved",
+                    },
+                    {
+                        "index": 2,
+                        "url": "https://example.com/bad",
+                        "status": "awaiting_retry",
+                    },
+                ],
+            }
+        ),
+    )
+    records = link_records_from_enrichment(message, row)
+    assert records[0].status.value == "fetched"
+    assert records[0].extracted.text == "preserved"
+    assert records[1].status.value == "inaccessible"
+
+
+async def test_recording_provider_error_path() -> None:
+    """The RecordingNewsletterProvider records errors in the ledger."""
+    from echo_v2.domain.ai_usage_event import AiUsageStatus
+    from echo_v2.services.guard_newsletter_v2 import RecordingNewsletterProvider
+
+    class _FailingInner:
+        model = "gpt-6-luna"
+
+        async def complete_structured(self, **kwargs):
+            raise RuntimeError("provider down")
+
+        async def complete(self, **kwargs):
+            raise RuntimeError("provider down")
+
+    recorder = type(
+        "R", (), {"rows": [], "record": staticmethod(lambda ctx, p: None)}
+    )()
+    recorded = []
+
+    async def _record(ctx, payload):
+        recorded.append((ctx, payload))
+
+    recorder.record = _record
+    provider = RecordingNewsletterProvider(_FailingInner(), recorder)  # type: ignore
+    import pytest as _pytest
+
+    with _pytest.raises(RuntimeError):
+        await provider.complete_structured(
+            prompt="p", data="d", decision_type=dict, schema_name="x"
+        )
+    assert len(recorded) == 1
+    _, payload = recorded[0]
+    assert payload.status == AiUsageStatus.ERROR
+    assert payload.error_type == "RuntimeError"
