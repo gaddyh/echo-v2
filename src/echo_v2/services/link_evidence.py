@@ -577,9 +577,25 @@ class LinkEvidenceProducer:
         message: Message,
         semaphore: asyncio.Semaphore,
         now: datetime,
+        *,
+        prior: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         started = time.monotonic()
         record: dict[str, Any] = {
+            "index": index,
+            "url": url,
+            "status": "inaccessible",
+            "content_kind": "unknown",
+        }
+        if prior is not None and prior.get("status") == "fetched":
+            # Reuse the previously persisted successful inspection —
+            # the message's own row is the source of truth (never
+            # re-fetch, never consume the budget for already-collected
+            # evidence, including non-cacheable links).
+            record.update(prior)
+            record["index"] = index  # ensure the current position
+            return record
+        record = {
             "index": index,
             "url": url,
             "status": "inaccessible",
@@ -977,6 +993,7 @@ class LinkEvidenceProducer:
             # preserves its collected evidence and only this missing
             # inspection is retried later.
             raise LinkBudgetDeferred("link image inspection budget exhausted")
+        resolved_url: str | None = image_url
         try:
             if image_bytes is None and image_url is not None:
                 response = await self._fetcher.fetch(
@@ -995,7 +1012,7 @@ class LinkEvidenceProducer:
                 return self._outcome(
                     "image",
                     domain,
-                    image_url,
+                    resolved_url,
                     "",
                     "",
                     "",

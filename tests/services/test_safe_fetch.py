@@ -430,3 +430,60 @@ async def test_fetch_rejects_invalid_timeout() -> None:
 async def test_fetch_rejects_negative_redirects() -> None:
     with pytest.raises(ValueError, match="redirects"):
         SafeFetcher(max_redirects=-1)
+
+
+async def test_fetch_deadline_during_slow_dns() -> None:
+    """The total deadline must cover DNS resolution too — a slow DNS
+    response cannot outlive it (the blocking getaddrinfo runs in a
+    thread executor so asyncio.timeout can interrupt the future)."""
+
+    def _slow_addrinfo(
+        host: str, port: int | None = None
+    ) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+        import time as _time
+
+        _time.sleep(2.0)  # deliberately slow DNS (longer than deadline)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", port or 443))]
+
+    fetcher = SafeFetcher(timeout_seconds=1, total_deadline_seconds=0.5)
+    with (
+        patch("socket.getaddrinfo", side_effect=_slow_addrinfo),
+        pytest.raises(SafeFetchError, match="deadline"),
+    ):
+        await fetcher.fetch("https://example.com/x", max_bytes=100)
+
+
+async def test_fetch_no_cookie_forwarding_between_redirects() -> None:
+    """The unauthenticated-fetch contract: no cookies are forwarded
+    between redirect hops (the fetcher creates fresh requests per hop;
+    any cookie the client jar might hold is never sent)."""
+    redirect = AsyncMock()
+    redirect.status_code = 302
+    redirect.headers = {"location": "https://hop2.example.com/x"}
+    redirect.aread = AsyncMock()
+
+    final = _make_stream_response(b"ok")
+    call_count = 0
+
+    class _RedirectThenFinal:
+        async def __aenter__(self) -> Any:
+            nonlocal call_count
+            call_count += 1
+            return redirect if call_count == 1 else final
+
+        async def __aexit__(self, *args: object) -> None:
+            pass
+
+    # A client with cookies (which the fetcher should refuse).
+    class _CookieClient(httpx.AsyncClient):
+        def __init__(self):
+            super().__init__()
+            self.cookies.set("session", "leaked")
+
+    fetcher = SafeFetcher()
+    with pytest.raises(SafeFetchError, match="cookies"):
+        await fetcher.fetch(
+            "https://hop1.example.com/x",
+            max_bytes=100,
+            http_client=_CookieClient(),
+        )

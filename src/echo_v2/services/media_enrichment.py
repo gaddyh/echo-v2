@@ -244,9 +244,27 @@ class MediaEnrichmentService:
         image_budget: _OptionalImageBudget,
     ) -> EnrichedMessage:
         """Enrich one message: the primary media target, then the
-        multi-link evidence target (when the producer is configured)."""
+        multi-link evidence target (when the producer is configured).
+
+        Document-content URLs: the primary target (document summary)
+        runs first in the multi-target order, so its completed text is
+        available for URL extraction by the link producer. Documents
+        whose extraction completes AFTER their initial link inspection
+        trigger a re-enrichment on the next batch (the link row stays
+        retryable; the producer sees the newly available document text).
+        """
         enriched = await self._enrich_primary_target(message)
-        link_row = await self._enrich_link_evidence(message, link_budget, image_budget)
+        document_text = None
+        if (
+            message.message_type == "document"
+            and enriched.enrichment is not None
+            and enriched.enrichment.status is EnrichmentStatus.COMPLETED
+            and enriched.enrichment.text
+        ):
+            document_text = enriched.enrichment.text
+        link_row = await self._enrich_link_evidence(
+            message, link_budget, image_budget, document_text=document_text
+        )
         if link_row is not None:
             return dataclasses.replace(enriched, link_evidence=link_row)
         return enriched
@@ -580,8 +598,16 @@ class MediaEnrichmentService:
             return current
         started = time.monotonic()
         try:
+            # Pass the previously persisted evidence (the message's own
+            # row is the source of truth for partial evidence — the
+            # producer reuses successful inspections and retries only
+            # the missing/failed links).
+            previous_evidence = current.text if current is not None else None
             text = await self._link_producer.produce(
-                message, image_budget=image_budget, document_text=document_text
+                message,
+                image_budget=image_budget,
+                document_text=document_text,
+                previous_evidence=previous_evidence,
             )
             if not text.strip():
                 raise RuntimeError("link evidence producer returned empty text")

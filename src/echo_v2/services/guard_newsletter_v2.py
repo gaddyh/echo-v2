@@ -507,7 +507,9 @@ class GuardNewsletterV2Processor:
             effective_text=item.effective_text,
             link_evidence=getattr(item, "link_evidence", None),
             links=link_records_from_enrichment(
-                message, getattr(item, "link_evidence", None)
+                message,
+                getattr(item, "link_evidence", None),
+                document_text=_document_text(message, enrichment),
             ),
         )
 
@@ -1067,8 +1069,26 @@ def _link_row(draft: _PostDraft) -> MessageEnrichment | None:
     return draft.link_evidence
 
 
+def _document_text(
+    message: Message, enrichment: MessageEnrichment | None
+) -> str | None:
+    """The completed document-summary enrichment text (for URL
+    extraction from document content)."""
+    if (
+        message.message_type == "document"
+        and enrichment is not None
+        and enrichment.status is EnrichmentStatus.COMPLETED
+        and enrichment.text
+    ):
+        return enrichment.text
+    return None
+
+
 def link_records_from_enrichment(
-    message: Message, row: MessageEnrichment | None
+    message: Message,
+    row: MessageEnrichment | None,
+    *,
+    document_text: str | None = None,
 ) -> tuple[NewsletterLinkRecord, ...]:
     """Derive in-memory per-link records from a LINK_EVIDENCE row.
 
@@ -1080,7 +1100,13 @@ def link_records_from_enrichment(
     terminal row marks every link inaccessible (never a negative, never
     an alert — the post may still decide on its own text).
     """
-    urls = message_urls(message.text)[:10]  # contract cap: 10 links per post
+    # Consistent URL extraction with the producer: message text first,
+    # then document-content URLs not already present (stable indices).
+    urls = message_urls(message.text)[:10]
+    if document_text:
+        for url in message_urls(document_text):
+            if url not in urls and len(urls) < 10:
+                urls.append(url)
     if not urls:
         return ()
     if row is None:

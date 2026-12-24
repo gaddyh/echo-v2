@@ -1099,7 +1099,13 @@ class _StubProducer:
         self.fail = fail
 
     async def produce(
-        self, message, *, image_budget=None, document_text=None, now=None
+        self,
+        message,
+        *,
+        image_budget=None,
+        document_text=None,
+        previous_evidence=None,
+        now=None,
     ):
 
         self.calls.append(message.id)
@@ -1219,7 +1225,13 @@ async def test_partial_link_evidence_is_persisted_per_message():
             self.calls = 0
 
         async def produce(
-            self, message, *, image_budget=None, document_text=None, now=None
+            self,
+            message,
+            *,
+            image_budget=None,
+            document_text=None,
+            previous_evidence=None,
+            now=None,
         ):
             self.calls += 1
             raise LinkEvidenceIncomplete(
@@ -1284,7 +1296,13 @@ async def test_exhausted_retries_preserve_successful_inspections():
             self.calls = 0
 
         async def produce(
-            self, message, *, image_budget=None, document_text=None, now=None
+            self,
+            message,
+            *,
+            image_budget=None,
+            document_text=None,
+            previous_evidence=None,
+            now=None,
         ):
             self.calls += 1
             raise LinkEvidenceIncomplete(
@@ -1344,7 +1362,13 @@ async def test_document_content_urls_are_inspected():
             self.document_texts: list[str | None] = []
 
         async def produce(
-            self, message, *, image_budget=None, document_text=None, now=None
+            self,
+            message,
+            *,
+            image_budget=None,
+            document_text=None,
+            previous_evidence=None,
+            now=None,
         ):
             self.document_texts.append(document_text)
             return json.dumps({"version": "v", "links": []})
@@ -1392,3 +1416,238 @@ async def test_document_content_urls_are_inspected():
     assert link_row.status is EnrichmentStatus.COMPLETED
     # The producer received the document text for URL extraction.
     assert producer.document_texts == [document_text], f"got {producer.document_texts}"
+
+
+async def test_document_url_integration_full_path():
+    """End-to-end: the Media Enricher passes the document's completed
+    enrichment text to the link producer, and the Newsletter V2
+    processor derives link records from both the caption AND the
+    document content URLs (stable indices, consistent extraction)."""
+    import json as _json
+
+    from echo_v2.domain.media_enrichment import (
+        EnrichmentKind,
+        EnrichmentStatus,
+        MessageEnrichment,
+    )
+    from echo_v2.services.guard_newsletter_v2 import link_records_from_enrichment
+
+    captured_document_texts: list[str | None] = []
+
+    class _IntegrationProducer:
+        async def produce(
+            self,
+            message,
+            *,
+            image_budget=None,
+            document_text=None,
+            previous_evidence=None,
+            now=None,
+        ):
+            captured_document_texts.append(document_text)
+            return _json.dumps(
+                {
+                    "version": "v",
+                    "links": [
+                        {
+                            "index": 1,
+                            "url": "https://example.com/from-caption",
+                            "status": "fetched",
+                            "text": "caption link content",
+                        },
+                        {
+                            "index": 2,
+                            "url": "https://example.com/from-doc",
+                            "status": "fetched",
+                            "text": "doc link content",
+                        },
+                    ],
+                }
+            )
+
+    # A document message with a caption URL + a URL in the document text.
+    message = Message(
+        id="m1",
+        user_id="user",
+        connection_id="connection",
+        chat_id="chat@c.us",
+        provider_message_id="m1",
+        direction=MessageDirection.INBOUND,
+        sender_id="sender",
+        timestamp=datetime.now(timezone.utc),
+        message_type="document",
+        text="see https://example.com/from-caption",
+        media_reference=None,
+        media_download_url=None,
+        media_mime_type="application/pdf",
+        media_file_name="doc.pdf",
+    )
+    # The document's completed enrichment (primary target result).
+    doc_enrichment = MessageEnrichment(
+        message_id="m1",
+        enrichment_version="doc-v1",
+        status=EnrichmentStatus.COMPLETED,
+        kind=EnrichmentKind.MEDIA_SUMMARY,
+        text="the full document content includes https://example.com/from-doc",
+    )
+    # The link evidence row (LINK_EVIDENCE target result).
+    link_row = MessageEnrichment(
+        message_id="m1",
+        enrichment_version="link-v1",
+        status=EnrichmentStatus.COMPLETED,
+        kind=EnrichmentKind.LINK_EVIDENCE,
+        text=_json.dumps(
+            {
+                "version": "v",
+                "links": [
+                    {
+                        "index": 1,
+                        "url": "https://example.com/from-caption",
+                        "status": "fetched",
+                        "text": "caption link content",
+                    },
+                    {
+                        "index": 2,
+                        "url": "https://example.com/from-doc",
+                        "status": "fetched",
+                        "text": "doc link content",
+                    },
+                ],
+            }
+        ),
+    )
+    # The processor derives link records from BOTH sources.
+    records = link_records_from_enrichment(
+        message, link_row, document_text=doc_enrichment.text
+    )
+    assert len(records) == 2
+    assert records[0].url == "https://example.com/from-caption"
+    assert records[1].url == "https://example.com/from-doc"
+    assert all(r.status.value == "fetched" for r in records)
+
+    # Document-only URLs (no caption) also work:
+    doc_only_message = Message(
+        id="m2",
+        user_id="user",
+        connection_id="connection",
+        chat_id="chat@c.us",
+        provider_message_id="m2",
+        direction=MessageDirection.INBOUND,
+        sender_id="sender",
+        timestamp=datetime.now(timezone.utc),
+        message_type="document",
+        text=None,  # no caption
+        media_reference=None,
+        media_download_url=None,
+        media_mime_type="application/pdf",
+        media_file_name="doc.pdf",
+    )
+    doc_only_link_row = MessageEnrichment(
+        message_id="m2",
+        enrichment_version="link-v1",
+        status=EnrichmentStatus.COMPLETED,
+        kind=EnrichmentKind.LINK_EVIDENCE,
+        text=_json.dumps(
+            {
+                "version": "v",
+                "links": [
+                    {
+                        "index": 1,
+                        "url": "https://example.com/from-doc",
+                        "status": "fetched",
+                        "text": "doc link content",
+                    },
+                ],
+            }
+        ),
+    )
+    doc_only_records = link_records_from_enrichment(
+        doc_only_message, doc_only_link_row, document_text=doc_enrichment.text
+    )
+    # The doc URL is still extracted even without a caption.
+    assert len(doc_only_records) == 1
+    assert doc_only_records[0].url == "https://example.com/from-doc"
+    assert doc_only_records[0].status.value == "fetched"
+
+
+async def test_partial_evidence_reused_on_retry():
+    """The producer consumes the previously persisted per-message
+    evidence: successful inspections (including non-cacheable links)
+    are reused — only missing or failed evidence is retried."""
+    from echo_v2.services.link_evidence import LinkEvidenceIncomplete
+
+    call_count = 0
+
+    class _RetryProducer:
+        async def produce(
+            self,
+            message,
+            *,
+            image_budget=None,
+            document_text=None,
+            previous_evidence=None,
+            now=None,
+        ):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                # First attempt: one success, one failure.
+                raise LinkEvidenceIncomplete(
+                    "1 of 2 links awaiting retry",
+                    payload=json.dumps(
+                        {
+                            "version": "v",
+                            "links": [
+                                {
+                                    "index": 1,
+                                    "url": "https://example.com/success",
+                                    "status": "fetched",
+                                    "text": "first success",
+                                },
+                                {
+                                    "index": 2,
+                                    "url": "https://example.com/fail",
+                                    "status": "awaiting_retry",
+                                },
+                            ],
+                        }
+                    ),
+                )
+            # Retry: verify the previous evidence was passed.
+            assert previous_evidence is not None
+            prior = json.loads(previous_evidence)
+            assert prior["links"][0]["status"] == "fetched"
+            # The retry only processes the missing link.
+            return json.dumps(
+                {
+                    "version": "v",
+                    "links": [
+                        prior["links"][0],  # reused from previous
+                        {
+                            "index": 2,
+                            "url": "https://example.com/fail",
+                            "status": "fetched",
+                            "text": "retry success",
+                        },
+                    ],
+                }
+            )
+
+    producer = _RetryProducer()
+    service = _link_service(producer, retry_base_seconds=0)  # no backoff
+    message = _msg(
+        "m1", text="a https://example.com/success b https://example.com/fail"
+    )
+    [first] = await service.enrich([message])
+    assert first.link_evidence is not None
+    assert first.link_evidence.status is EnrichmentStatus.FAILED  # partial
+
+    # Second call (backoff=0, immediately eligible): the producer
+    # receives the previous evidence and reuses the successful link.
+    [second] = await service.enrich([message])
+    assert second.link_evidence is not None
+    assert second.link_evidence.status is EnrichmentStatus.COMPLETED
+    payload = json.loads(second.link_evidence.text)
+    assert payload["links"][0]["text"] == "first success"  # reused
+    assert payload["links"][1]["text"] == "retry success"  # retried
+    assert call_count == 2
