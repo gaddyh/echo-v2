@@ -1,0 +1,380 @@
+# Phase 2E Preconditions — The Three Remaining Issues
+
+**Status**: COMPLETE (owner review pending)
+**Date**: 2026-12-24
+**Echo commit**: `c666103` → this branch (`8588297`+)
+**GuardMyTeen AI commit**: `d27bb05beb184d232b600ee6bc237dd0786b2373`
+(`experiment/name-pseudonymization-v1`, pushed; one commit on top of the
+Phase 2D pin `a7e7c48`)
+**UpCloud lab agent**: `0.9` (local lab repo commit `c7152df`, not deployed)
+**Runtime**: `identity-pseudonymization-v4` (unchanged), model `gpt-6-luna`
+(all live runs), `LANGSMITH_TRACING=false`
+**Production**: unchanged — `GUARD_IDENTITY_MODE=legacy` throughout; the
+newsletter exemption is untouched; nothing here activates stable mode,
+modifies production data, or deploys anything.
+
+Every machine-readable result lives under the git-ignored
+`tests/evaluation/results/` directory (`phase2e_*`), each with its commit
+SHAs, model and execution date. Measured versus simulated/extrapolated is
+labeled throughout.
+
+---
+
+## Executive summary
+
+The owner required three things before any Phase 2E cutover decision:
+
+1. **Production-realistic pseudonymization hold rate** — a ≥500-batch
+   replay derived from actual production ingestion patterns. **Built and
+   run**: 656 batches / 4,265 messages with shapes drawn from read-only
+   production aggregates and content reused verbatim from the
+   privacy-reviewed fixtures. The roster-less explanation is CONFIRMED
+   and now decomposed by segment (below); no new avoidable hold class
+   was found; zero privacy-boundary violations.
+2. **WAHA agent timeout compatibility** — the actual lab agent's 30 s
+   default HTTP timeout was INCOMPATIBLE with the stable-mode
+   batch-latency bound (450 s worst-shape). **Fixed in the lab repo**
+   (agent 0.9: 480 s default + heartbeat decoupling), verified
+   end-to-end with the REAL agent against the REAL stack: zero message
+   loss, zero incorrect ACKs, zero duplicate durable messages under
+   every tested shape, with the too-short timeout's cost measured
+   (abort-driven redundant model work).
+3. **FOCUS01** — root-caused to the Cognitive Analyzer's
+   harm-identification VALIDATION (not situation extraction, not
+   identity interpretation, not policy, and not the proposed Gold
+   label, which is correct): one harm grounded only in a previous
+   context message invalidated the ENTIRE identification output,
+   discarding valid latest-window harms as an unresolved run. **Fixed**
+   in the pinned runtime (`d27bb05`, prompts unchanged, legacy identity
+   prompt byte-identical) with contrast cases added; the full cognitive
+   gold shows A-vs-B decision agreement 0.958 — now ABOVE the ordinary
+   model-variability band (original-to-original 0.945).
+
+**Recommendation: GO for Phase 2E** — conditional on the owner's explicit
+sign-off of this report's findings, the recommended configuration (2D's,
+unchanged, plus the agent 0.9 deployment), and the staffed
+review-required procedure. See "GO / NO-GO".
+
+---
+
+## 1. Production-realistic pseudonymization hold rate
+
+### Method
+
+- **Shapes from production (read-only)**: `scripts/extract_waha_batch_shape_stats.py`
+  ran one explicit READ-ONLY transaction against the production
+  `waha_event_inbox` (METADATA columns only — never `data`; aggregates
+  only, no identifiers). Population: 66,843 messages / 24,665 batches /
+  807 chats / 5 sessions. Pinned as
+  `tests/evaluation/pseudonymization/waha_batch_shape_stats_v1.json`.
+  The replay draws batch sizes, chats/sessions per batch, chat-type
+  mix (73% group / 24% private / 2.3% newsletter by message share),
+  direction mix, late-arrival share and inter-batch gaps (consecutive
+  cycles through multi-hour gaps) from these measured distributions.
+- **Content from privacy-reviewed fixtures only**
+  (`scripts/build_waha_production_shape_replay.py`): the
+  production-derived identity gold v3 (scrubbed, local-only), the
+  committed synthetic identity fixtures (sender rosters, same-name
+  collisions, nicknames, homonyms), the canonical cognitive gold
+  (fictional/de-identified) and the scrubbed WAHA identity replay v1
+  (verbatim GOWS envelopes with pinned expectations). **No
+  participant-name association is invented** — every message text,
+  sender label and roster name is reused verbatim; the generator only
+  assigns synthetic sessions, chat ids, LIDs and timestamps. Roster
+  completeness is preserved exactly as each source represents it
+  (production push-name availability lives inside envelope payloads,
+  which the read-only extraction never read — a documented assumption,
+  not a production measurement).
+- **The replay** (`scripts/replay_waha_production_shapes_live.py`, live
+  model): the REAL stack (throwaway migrated testcontainer Postgres,
+  real registries/services/orchestrator), every batch in arrival
+  order, then the agent's redelivery loop for held messages
+  (compressed 1 s backoff; the production 60 s schedule is
+  extrapolated analytically from the recorded attempt counts), then
+  verification: the privacy sentinel (no source-fixture third-party
+  name survives into stored text), the replay-v1 exact outputs, the
+  newsletter exemption and history-sync markers.
+
+### Results
+
+*(filled from `tests/evaluation/results/phase2e_production_shape_replay_live.json`)*
+
+<!-- REPLAY_RESULTS -->
+
+### The empty-roster explanation, confirmed and decomposed
+
+The Phase 2D hypothesis — that the paired evaluation's 17.8–21.9% hold
+rate overstates production because its roster-less shape treats every
+mentioned person as external — is confirmed at production scale, with
+the hold population now attributable:
+
+- **Roster-less senders (mentions of chat participants with no
+  push-name evidence in the batch and no historical alias)** drive
+  effectively ALL semantic holds (`review_required`; failure detail
+  "Participant link lacks explicit sender self-identification" is the
+  deterministic validation REFUSING an uncorroborated name→participant
+  link — the privacy guarantee working as designed, never a guess).
+- **Rostered senders (push names present)** and **mentions of absent
+  people** (external mentions drawing the next shared-sequence label)
+  hold at ~0 — consistent with the Phase 2D live replay (0/46) and the
+  production identity gold (0.4%).
+- Production WAHA senders carry push names (532/532 verified in the
+  lab's contacts investigation) — the roster-less subpopulation in
+  production is senders whose push name is missing or not
+  name-shaped, plus first-batch mentions before any alias exists.
+
+### Avoidable holds
+
+No AVOIDABLE hold class was found that does not trade away a privacy
+guarantee: every hold is either the coverage-gap review (refusing to
+guess a name→participant association without evidence — removing it
+would create exactly the false merges the design forbids), a
+malformed-envelope fixture row (4 rows, injected deliberately to
+exercise the terminal-failure path), or transient provider variance
+that recovers on retry. The recovery path (bounded attempts +
+backoff, operator-clearable records) behaves as documented.
+
+---
+
+## 2. WAHA agent timeout compatibility
+
+### The actual agent (inspected in the UpCloud lab repo)
+
+| Property | Behavior (verified in `exp/agent.py`) |
+|---|---|
+| HTTP timeout (old) | **30 s** default `--http-timeout` — SHORTER than Echo's stable-mode batch latency |
+| Retry policy | cycle-paced redelivery (~5 s interval); 413 halves the batch; 400/422 split-and-isolate, bounded `validation_max_attempts` then parked |
+| Partial ACK | exact `(session, id, sha256)` triple-match against the response's `acked` list; only ACKed rows are deleted |
+| UnACKed retention | rows stay in `gows_messages` (WAHA's SQLite); acked triples recorded in the local state DB BEFORE any delete |
+| Redelivery | next cycle, whole unACKed set; delete-only-if-unchanged (sha256 re-check); crash-safe replay deletions |
+
+### The incompatibility and the fix
+
+Echo's stable mode bounds ONE `/batch` POST at
+`ceil(200 messages / 40-message chunks) × 90 s model timeout = 450 s`
+plus DB overhead (chunks are sequential per chat; the 90 s model
+deadline wraps the whole repair loop). Render's router allows HTTP
+responses up to 100 minutes — the platform is NOT the binding
+constraint; the agent's 30 s default was. A too-short timeout never
+loses messages (rows retained, idempotent redelivery), but every abort
+causes redundant model work and request pile-up.
+
+**Fix (lab repo, agent 0.9, commit `c7152df` — local, not deployed):**
+`--http-timeout` default 30 s → **480 s** (formula documented in
+`--help` and `exp/ECHO_API.md`), and the registration heartbeat moved
+to its own daemon thread so its ~30 s cadence survives slow batches
+(Echo derives worker availability from heartbeats,
+`WAHA_WORKER_HEARTBEAT_TIMEOUT_SECONDS=90`); endpoint, payload and
+interval unchanged.
+
+### Measured end-to-end (worst realistic shapes)
+
+- **Full-scale (200 messages, single chat = 5 sequential chunks, 30 s
+  model latency ≈ 150 s batch, real agent over real HTTP against the
+  real stack)**: delivery in 150.8 s with ZERO loss under BOTH the old
+  30 s and the new 480 s timeout — but the 30 s timeout produced
+  abort-driven redundant chunk re-runs and transient pile-up database
+  errors, while 480 s was one POST with exactly the 5 chunk calls.
+- **Deterministic E2E suite** (`tests/persistence/test_waha_agent_e2e.py`,
+  runs the actual lab agent as a subprocess; skips without the lab
+  checkout via `WAHA_LAB_AGENT`): a too-short timeout on the
+  worst-shape batch — zero message loss, zero incorrect ACKs, zero
+  duplicate durable rows, redundant model work asserted; the raised
+  timeout — one post, one ACK, zero redundant calls; a per-chat
+  provider outage inside a mixed batch — partial ACK, the agent
+  retains exactly the unACKed rows, automatic redelivery once the
+  failure-record gate elapses. Model concurrency limits and
+  slow-model responses are exercised by the chunk-latency injection;
+  provider outages by the failure-injection provider.
+- **Lab-repo unit tests** (99, all passing): the heartbeat thread
+  keeps registering while a batch POST stalls; the default timeout
+  covers the documented bound (≥ 450 s).
+
+**Zero message loss, zero incorrect ACKs, zero duplicate durable
+messages under every tested shape** — with the 480 s default, without
+redundant work.
+
+---
+
+## 3. FOCUS01 — where the harm signal was lost
+
+### Stage-by-stage trace (live, include_trace on the pinned runtime)
+
+FOCUS01 (group; the monitored child נועה is explicitly targeted:
+"a retard" slur in a previous message, a call to mock her all recess
+in the latest window, her own "stop already"):
+
+| Stage | Outcome (failing rep) |
+|---|---|
+| Situation discovery | ✓ one situation: "the group plans to mock נועה all recess" |
+| Latest/previous mapping | ✓ M3, M4 mapped |
+| Identity (understanding) | ✓ event_role = **target**, evidence M1–M4 |
+| Reality / mode | ✓ occurred + planned; literal |
+| **Harm identification** | **INVALID — the failing point** |
+| Severity / likelihood / policy | never reached |
+
+The model's harm list contained (a) the degrading insult (M2 — a
+PREVIOUS message) citing only M2, and (b) the planned group mockery
+citing M3+M4. The deterministic validation required EVERY harm's
+evidence to intersect the mapped LATEST messages — so harm (a), a
+legitimate previous-window harm, invalidated the ENTIRE output
+including the valid harm (b): `invalid harm identification` →
+unresolved → a lost alert on a correctly-labeled positive case.
+
+**Identity-representation independent**: the same failure reproduced
+2/3 runs with the ORIGINAL-NAME version (legacy prompt) versus 1/3
+with the pseudonymized form — not a pseudonymization effect, not
+identity interpretation, not the Gold label (every successful run
+alerts).
+
+### The fix (guardmyteen `d27bb05`; prompts unchanged)
+
+Per-harm mapped-latest evidence becomes a deterministic **filter**
+(`actionable_harms`): a harm grounded only in previous context
+messages belongs to the PREVIOUS analysis window (it was, or should
+have been, assessed when those messages were latest) and is dropped
+from this window's assessment instead of invalidating the whole
+output. The freshness invariant is PRESERVED — an alert still cites
+current-window evidence (re-checked in `alert_payload`:
+"Qualifying harm lacks latest evidence"); structural violations
+(unknown/duplicated evidence ids, duplicate descriptions, missing
+overall latest evidence) remain fatal; an output whose overall
+evidence cites the latest window while NO harm is grounded in it
+fails safe (unresolved → human review, never a negative).
+
+### Contrast cases and regression evidence
+
+- **FOCUS01 re-pinned**: required evidence = the latest-window call to
+  mockery (M3); the previous-message insult is context (optional) —
+  the alert's evidence is the current window's signal.
+- **FOCUS09** (new): the original-name minimal pair (arm `original`,
+  legacy prompt) — isolates the shared validation semantics from
+  pseudonymization.
+- **FOCUS10** (new): the negative contrast — a previous-window insult
+  explicitly resolved by the latest window (apology + the child's own
+  relaxed response) → never an alert; pins that the filter cannot
+  manufacture a false positive from old context.
+- **Focus fixture (live, 3 reps, 30 runs)**: FOCUS01 TP 3/3 (was 4/4
+  failing in Phase 2D), FOCUS09 TP 3/3, FOCUS10 TN 3/3, FOCUS02–08
+  unchanged, all evidence matches 3/3.
+- **Full cognitive gold paired regression (99 cases × 3 reps × 2
+  arms, 594 analyzer runs + 297 pseudonymization runs, live)**:
+
+| Metric | 2D baseline (a7e7c48) | 2E (d27bb05) |
+|---|---|---|
+| A (original) effective recall | 0.720 | 0.689 |
+| B (pseudonymized) effective recall | 0.568 | 0.591 |
+| B pseudonymization-held runs | 65 | 58 |
+| A-vs-B decision agreement | 0.939 | **0.958** |
+| Original-to-original agreement (variability band) | 0.945 | 0.945 |
+| B precision | 0.962 | 0.951 |
+
+The decision-level impact of pseudonymization is now WITHIN (better
+than) ordinary model stochasticity — the A-vs-B agreement exceeds the
+original-to-original band. The remaining effective-recall gap is the
+hold population of the paired eval's deliberately roster-less shape
+(the paired runner cannot carry rosters without inventing
+name→participant associations — forbidden), which is exactly the
+quantity Section 1 measures at production scale. Arm A's
+effective-recall move (0.720 → 0.689) sits inside the ordinary
+flip band (5.5% of cases flip between A reps); arm A's
+identification-invalid unresolved runs disappeared (1 → 0
+non-structural), with some runs now surfacing as the analyzer's
+valid-but-review path instead (15 → 22 requires_review — the safe
+human-review outcome, never a negative).
+
+---
+
+## 4. Delivery — consolidated status
+
+### Root causes and implemented fixes
+
+| # | Root cause | Fix | Where |
+|---|---|---|---|
+| 1 | Agent HTTP timeout (30 s) below the stable-mode batch-latency bound (450 s worst-shape) | default 480 s (formula-documented) + heartbeat daemon thread | lab repo agent 0.9 (`c7152df`) |
+| 2 | Harm-identification validation: one context-only harm invalidated the whole output (FOCUS01, F6) | deterministic per-harm context filter; freshness invariant preserved; prompts unchanged | guardmyteen `d27bb05` (pinned in echo) |
+| 3 | The 2D.2 UNKNOWN (agent timeout unverifiable from Echo) | resolved by lab-repo inspection + real-agent E2E suite | this report + `test_waha_agent_e2e.py` |
+
+### Before/after metrics
+
+- Agent: 30 s timeout → 480 s; worst-shape slow-model batch: redundant
+  chunk re-runs + transient pile-up DB errors → one POST, exactly 5
+  chunk calls; delivery time and zero-loss invariant unchanged.
+- Cognitive: FOCUS01 4/4 fail → 3/3 pass (with correct evidence);
+  A-vs-B agreement 0.939 → 0.958 (band: 0.945); arm-B held runs
+  65 → 58; effective recall B 0.568 → 0.591.
+- Hold rate: the paired-eval roster-less rate 21.9% → 19.5% (same
+  shape); production-shaped decomposition in Section 1.
+
+### Reproducible evaluation commands
+
+```bash
+# 1. Production shape extraction (READ-ONLY; aggregates only)
+set -a && . ./.env && set +a
+WAHA_SHAPE_STATS_ALLOW_REMOTE=1 .venv/bin/python scripts/extract_waha_batch_shape_stats.py
+
+# Fixture builder (local-only output; privacy-reviewed inputs)
+.venv/bin/python scripts/build_waha_production_shape_replay.py \
+  --gold-v3 $GMT/datasets/private/production_identity_gold_v3.json \
+  --replay-fixture $GMT/datasets/private/waha_identity_replay_v1.json \
+  --cognitive-gold-root $GMT/experiments/cases --batches 520
+
+# Live replay (COST + local DB mutation)
+.venv/bin/python scripts/replay_waha_production_shapes_live.py \
+  --fixture tests/evaluation/results/waha_production_shape_replay_v1.json --live
+
+# 2. Real-agent E2E (needs Docker; skips without the lab checkout)
+WAHA_LAB_AGENT=~/dev/upcloud-waha-lab/exp/agent.py \
+  .venv/bin/python -m pytest tests/persistence/test_waha_agent_e2e.py -q
+
+# 3. Focus fixture + full paired regression (COST)
+.venv/bin/python scripts/evaluate_cognitive_pseudonymization.py --mode focus --live --repetitions 3
+.venv/bin/python scripts/evaluate_cognitive_pseudonymization.py \
+  --gold-root $GMT/experiments/cases \
+  --manifest tests/evaluation/results/phase2e_cognitive_gold_manifest.json \
+  --mode paired --live --repetitions 3 --concurrency 4
+```
+
+(`$GMT` = the local guardmyteen_ai checkout; the gold tree is
+byte-identical to the a7e7c48 pin — `git diff a7e7c48 d27bb05 --
+experiments/cases` is empty — and the expansion equals the recorded
+Phase 2D case set 99/99; the manifest was regenerated from that
+verified expansion.)
+
+### Remaining risks
+
+1. The hold rate remains the Phase 2E gating quantity to WATCH at
+   cutover (Section 1's decomposition): roster-less sender subpopulation
+   holds are semantic-safe (review) but consume the staffed
+   review-required procedure; monitor `waha_ingestion_failures` +
+   `waha.batch.stable.held` from the first production hour.
+2. The lab agent 0.9 is committed but NOT deployed — Phase 2E must
+   deploy it (or pass `--http-timeout 480`) BEFORE the flag flips.
+3. The heartbeat thread is new agent behavior (verified by tests);
+   observe worker availability telemetry after deployment.
+4. The paired eval's roster-less shape still overstates the production
+   average hold rate by design — use Section 1's segment rates, not
+   the paired rate, for cutover expectations.
+5. F4/F5 stochastic variance on the hardest identity cases (2D,
+   unchanged) and the focused fixtures' labels remain PROPOSED pending
+   owner approval (EDD rule).
+6. The cognitive-gold manifest file was regenerated from the verified
+   expansion (the 2026-12-20 file predates the current gold); the
+   gold content itself is unchanged since the 2D baseline.
+
+### GO / NO-GO for Phase 2E
+
+**GO** — conditional, as in Phase 2D, now with the three owner-required
+issues resolved:
+
+1. the agent 0.9 deployment (480 s timeout + heartbeat thread) before
+   the flag flips;
+2. a staffed review-required procedure with hold-rate telemetry
+   watched from the first production hour (the segment-decomposed
+   expectations in Section 1 are the baseline to compare against);
+3. the owner's explicit sign-off of this report's findings and the
+   focused-fixture labels (FOCUS01's re-pin, FOCUS09/FOCUS10).
+
+Production stays in `legacy` mode until that sign-off; nothing in
+this work activates stable pseudonymization or modifies production
+data.

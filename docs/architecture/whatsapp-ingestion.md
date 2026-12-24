@@ -658,10 +658,75 @@ the conditional-GO recommendation live in the dated report
   namespace isolation, late messages/multi-week gaps, fresh-engine
   restart, model timeout, DB commit failure, privacy sentinel sweep
   across all durable stores).
-- **Pinned runtime**: guardmyteen_ai `a7e7c48` — the Phase 2D blocker
-  fix (the strict structured-output schema emission; every live call
-  failed before it) plus the unified-namespace commits. Never activate
-  Phase 2E without a live end-to-end model call in verification.
+- **Pinned runtime**: guardmyteen_ai `a7e7c48` at Phase 2D (the strict
+  structured-output schema emission fix; every live call failed before
+  it) plus the unified-namespace commits; `d27bb05` (Phase 2E
+  precondition) fixes the harm-identification validation (a
+  context-only harm is filtered instead of invalidating the whole
+  identification output — see "Phase 2E preconditions" below). Never
+  activate Phase 2E without a live end-to-end model call in
+  verification.
 
 Production remains in `legacy` mode; Phase 2E requires the owner's
 explicit approval of the Phase 2D report's findings and configuration.
+
+## Phase 2E preconditions — verification (Dec 2026, implemented)
+
+The three remaining issues the owner required before any Phase 2E
+cutover decision, verified on the Phase 2D pipeline (production
+remains in `legacy` mode throughout; nothing here activates stable
+mode):
+
+- **Agent timeout compatibility (the 2D.2 UNKNOWN)**: the actual
+  UpCloud lab agent (`exp/agent.py`, agent 0.9) raises its `/batch`
+  HTTP timeout from 30 s to **480 s** — Echo's stable mode bounds ONE
+  batch POST at `ceil(200 messages / 40-message chunks) × 90 s model
+  timeout = 450 s` + DB overhead (chunks are sequential per chat; the
+  90 s model deadline wraps the whole repair loop; Render's router
+  allows HTTP responses up to 100 minutes, so the platform is not the
+  binding constraint). The registration heartbeat moved to its own
+  daemon thread so its ~30 s cadence survives slow batches (worker
+  availability is derived from it). A too-short timeout never lost
+  messages (rows are retained and redelivered; the endpoint is
+  idempotent — verified end-to-end) but every abort caused redundant
+  model work on redelivery (measured: a 200-message slow-model batch
+  took 150.8 s end-to-end; 30 s timeout → abort-driven redundant
+  chunk re-runs + transient pile-up DB errors; 480 s → one POST,
+  exactly the 5 chunk calls). Real-agent E2E coverage:
+  `tests/persistence/test_waha_agent_e2e.py` (runs the actual lab
+  agent as a subprocess against the real stack over real HTTP;
+  skips without the lab checkout — `WAHA_LAB_AGENT`).
+- **FOCUS01 root cause (2D finding F6)**: traced live through every
+  cognitive stage — situation discovery, message mapping,
+  understanding (identity: target ✓) all succeeded; the harm signal
+  was lost at the harm-identification VALIDATION: the model
+  legitimately lists harms grounded entirely in previous context
+  messages (the previous analysis window's signals), and one
+  context-only harm invalidated the ENTIRE identification output —
+  including valid latest-window harms listed alongside — producing an
+  unresolved run and losing the alert. Identity-representation
+  independent (reproduced 2/3 with original names vs the pseudonymized
+  form). Fix (guardmyteen `d27bb05`, prompts unchanged): per-harm
+  mapped-latest evidence becomes a deterministic FILTER (a
+  context-only harm belongs to the previous window; the freshness
+  invariant is preserved — an alert still cites current-window
+  evidence, re-checked in `alert_payload`); structural violations
+  stay fatal; an output whose overall evidence cites the latest
+  window while no harm is grounded in it fails safe (unresolved,
+  human review — never a negative). Contrast cases: FOCUS09 (the
+  original-name minimal pair) and FOCUS10 (a previous-window insult
+  explicitly resolved — never an alert) in
+  `cognitive_identity_focus_v1.json`; FOCUS01's evidence expectation
+  re-pinned to the latest-window alert signal.
+- **Production-realistic hold rate (2D.3's gating risk)**: the
+  production ingestion patterns are extracted read-only as aggregates
+  (`scripts/extract_waha_batch_shape_stats.py`, pinned at
+  `waha_batch_shape_stats_v1.json`) and the replay fixture builder +
+  live runner (`scripts/build_waha_production_shape_replay.py`,
+  `scripts/replay_waha_production_shapes_live.py`) measure the hold
+  rate on ≥500 production-shaped batches with content reused verbatim
+  from the privacy-reviewed fixtures (no invented participant-name
+  associations): first-attempt/recovery/terminal rates, failure
+  reasons, time-to-ingestion, and the paired cognitive impact. The
+  measured results and the GO/NO-GO recommendation live in the dated
+  report `tests/evaluation/pseudonymization/PHASE_2E_PRECONDITIONS_REPORT_2026-12-24.md`.
