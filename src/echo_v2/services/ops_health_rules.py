@@ -8,7 +8,8 @@ severity; sections that failed to load degrade the overall status too.
 All thresholds come from :class:`OpsCenterSettings` (env-configurable;
 defaults documented in the dashboard). Rules are deliberately conservative
 about normal transient behavior: a single failed retry, a short lease
-expiry or an idle child never raises an issue.
+expiry, an idle child or a RECOVERED historical failure never raises an
+issue.
 """
 
 from __future__ import annotations
@@ -371,13 +372,22 @@ class OpsHealthRules:
         for row in guard.get("analysis_events", []):
             if row.get("event_name") == "guard.analysis.failed":
                 failures += row.get("count") or 0
-        if failures >= self._settings.analyzer_failure_threshold:
+        # Only UNRECOVERED failures affect the overall status: a failure
+        # counts while its chat is still in the failure-retry loop; once
+        # the chat recovers (or is resolved operationally) its windowed
+        # failures remain statistics and never raise an issue on their
+        # own. A single failed retry — or a resolved incident storm — is
+        # not an active analyzer problem.
+        unrecovered = guard.get("unrecovered_analysis_failures") or 0
+        if unrecovered >= self._settings.analyzer_failure_threshold:
             issues.add(
                 _CRITICAL,
                 "analyzer_failures",
                 "guard_analysis",
-                f"{failures} Guard analysis attempts failed in the "
-                "selected period — analyzers are not keeping up.",
+                f"{unrecovered} Guard analysis failures are UNRECOVERED "
+                "(chats still in the failure-retry loop) — analyzers are "
+                f"not keeping up ({failures} total attempts in the window; "
+                "recovered failures are statistics only).",
             )
         # Cognitive runtime: abnormal technical-failure volume.
         # requires_review outcomes are VALID semantic-uncertainty results,

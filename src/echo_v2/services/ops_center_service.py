@@ -2740,6 +2740,29 @@ class OpsCenterService:
             """,
             {"since": since},
         )
+        # UNRECOVERED failures: windowed guard.analysis.failed events on
+        # chats that are CURRENTLY still in the failure-retry loop
+        # (guard_chat_state.next_analysis_reason = 'analysis_failure_backoff'
+        # — the worker's fixed 5-minute backoff). A chat that recovered
+        # (a later successful analysis drained its backlog) or was
+        # resolved operationally has the reason cleared or replaced, so
+        # its failures stay windowed statistics and never affect the
+        # overall health status on their own.
+        unrecovered_failures = await self._one(
+            session,
+            """
+            SELECT count(*) AS unrecovered
+              FROM pipeline_events e
+              JOIN guard_chat_state c
+                ON c.child_user_id::text = e.user_id_hash
+               AND c.chat_id = e.chat_id_hash
+             WHERE e.pipeline = 'guard_analysis'
+               AND e.event_name = 'guard.analysis.failed'
+               AND e.created_at >= :since
+               AND c.next_analysis_reason = 'analysis_failure_backoff'
+            """,
+            {"since": since},
+        )
         scheduled = await self._one(
             session,
             """
@@ -2792,6 +2815,7 @@ class OpsCenterService:
             "ai_call_attempts": ai_attempts,
             "ai_execution_metrics": ai_execution_metrics,
             "analysis_events": analysis_events,
+            "unrecovered_analysis_failures": unrecovered_failures["unrecovered"],
             "scheduled": scheduled,
             "legacy_attempts": legacy_attempts,
             "notes": (
