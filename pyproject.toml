@@ -55,9 +55,12 @@ prod = [
     # verification finding). d27bb05 fixes the harm-identification
     # validation (a context-only harm no longer invalidates the whole
     # identification output; it is filtered — Phase 2E precondition,
-    # FOCUS01). Prompts are unchanged; the legacy identity prompt stays
-    # byte-identical.
-    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@d27bb05beb184d232b600ee6bc237dd0786b2373 ; python_version >= '3.12'",
+    # FOCUS01); 89e8a67 makes the identity-pseudonymizer model deadline
+    # exclude the semaphore queue wait (a multi-chat batch fan-out
+    # starved the queue tail with spurious deadline_exceeded holds —
+    # the Phase 2E production-shape replay finding). Prompts are
+    # unchanged; the legacy identity prompt stays byte-identical.
+    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@89e8a6730ff3163a2913a7a3b15acb405820e69a ; python_version >= '3.12'",
 ]
 dev = [
     "pytest>=7.0",
@@ -80,7 +83,7 @@ dev = [
     "langsmith==0.16.7",
     "google-genai>=1.0.0",
     "pyyaml>=6.0",
-    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@d27bb05beb184d232b600ee6bc237dd0786b2373 ; python_version >= '3.12'",
+    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@89e8a6730ff3163a2913a7a3b15acb405820e69a ; python_version >= '3.12'",
 ]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

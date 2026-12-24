@@ -140,9 +140,13 @@ _logger = logging.getLogger("echo_v2.services.guard_cognitive_analyzer")
 #: cognitive modules byte-identical to the original 979a50c pin;
 #: d27bb05 changes the cognitive harm-identification validation
 #: (context-only harms are filtered instead of invalidating the whole
-#: identification output — the Phase 2E precondition fix; prompts are
-#: unchanged and the legacy identity prompt stays byte-identical).
-COGNITIVE_PACKAGE_REVISION = "d27bb05beb184d232b600ee6bc237dd0786b2373"
+#: identification output — the Phase 2E precondition fix); 89e8a67
+#: makes the identity-pseudonymizer model deadline exclude the
+#: semaphore queue wait (multi-chat batch fan-outs starved the queue
+#: tail with spurious deadline_exceeded holds — the Phase 2E
+#: production-shape replay finding). Prompts are unchanged and the
+#: legacy identity prompt stays byte-identical.
+COGNITIVE_PACKAGE_REVISION = "89e8a6730ff3163a2913a7a3b15acb405820e69a"
 
 #: The Echo adapter version — bumped when the adapter mapping changes.
 COGNITIVE_GUARD_ANALYZER_VERSION = "2026-12-21.1"

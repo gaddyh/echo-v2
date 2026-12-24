@@ -104,10 +104,13 @@ class _ChatScope:
     # (source-case sender label) -> _Sender — the same source participant
     # keeps the same LID across batches (stable identity, P-label reuse).
     senders: dict[str, _Sender] = field(default_factory=dict)
+    # shared mutable counter for deterministic LID numbering
+    lid_counter: list[int] = field(default_factory=lambda: [0])
 
     def sender(self, label: str, push_name: str | None) -> _Sender:
         if label not in self.senders:
-            lid = f"9725{random.randrange(10**8):08d}@lid"
+            self.lid_counter[0] += 1
+            lid = f"9725{self.lid_counter[0]:08d}@lid"
             self.senders[label] = _Sender(lid=lid, push_name=push_name)
         elif push_name is not None:
             self.senders[label].push_name = push_name
@@ -169,6 +172,21 @@ def _draw_gap(rng: random.Random, histogram: dict[str, int]) -> float:
     buckets = sorted(histogram, key=float)
     weights = [histogram[b] for b in buckets]
     return float(rng.choices(buckets, weights=weights, k=1)[0])
+
+
+def _pool_of(source_case: str) -> str:
+    """The content pool a generated message came from (provenance)."""
+    if source_case.startswith("production-"):
+        return "identity_gold_v3"
+    if source_case in ("synthetic-history-sync",):
+        return "history_sync"
+    if source_case in ("synthetic-newsletter",):
+        return "newsletter"
+    if source_case == "malformed":
+        return "malformed"
+    if "/" in source_case:
+        return "cognitive_gold"
+    return "identity_fixtures"
 
 
 class FixtureBuilder:
@@ -377,7 +395,8 @@ class FixtureBuilder:
             )
         if msg.from_me:
             child = self.sessions[msg.session]["child_name"]
-            info["Sender"] = f"97254{abs(hash(msg.session)) % 10**8:08d}@s.whatsapp.net"
+            stable = hashlib.sha256(msg.session.encode("utf-8")).hexdigest()[:8]
+            info["Sender"] = f"97254{stable}@s.whatsapp.net"
             info["PushName"] = child
         else:
             sender = msg.scope.sender(msg.sender_label, msg.push_name)
@@ -439,6 +458,7 @@ class FixtureBuilder:
         batches: list[dict[str, Any]] = []
         privacy_sentinel: dict[str, list[str]] = {}
         cognitive_map: dict[str, dict[str, Any]] = {}
+        provenance: dict[str, str] = {}
         clock = _NOW
         per_batch = {int(k): v for k, v in self.shape["messages_per_batch"].items()}
         per_chat = {int(k): v for k, v in self.shape["messages_per_batch_chat"].items()}
@@ -505,6 +525,7 @@ class FixtureBuilder:
                         sender_label="malformed",
                         push_name=None,
                         malformed=True,
+                        source_case="malformed",
                     )
                     broken.late_minutes = bad.late_minutes
                     messages.append(broken)
@@ -513,6 +534,7 @@ class FixtureBuilder:
                 wire = self._wire(msg, clock, seq)
                 wire_messages.append(wire)
                 meta = wire["_meta"]
+                provenance[wire["id"]] = _pool_of(meta["source_case"])
                 if meta["sentinel_names"]:
                     privacy_sentinel[wire["id"]] = meta["sentinel_names"]
             data = {
@@ -523,8 +545,7 @@ class FixtureBuilder:
                     {k: v for k, v in m.items() if k != "_meta"} for m in wire_messages
                 ],
             }
-            meta_rows = [m["_meta"] for m in wire_messages]
-            batches.append((data, meta_rows))
+            batches.append((data, [m["_meta"] for m in wire_messages]))
 
         # The cognitive-impact segment: each cognitive-gold case ingested
         # exactly once as its own single-chat batch (its own dedicated
@@ -537,6 +558,7 @@ class FixtureBuilder:
             for seq, msg in enumerate(case_messages, start=1):
                 wire = self._wire(msg, clock, seq)
                 wire_messages.append(wire)
+                provenance[wire["id"]] = "cognitive_gold"
             cognitive_map[case["case_id"]] = {
                 "message_ids": [m["id"] for m in wire_messages],
                 "conversation": case["conversation"],
@@ -594,6 +616,7 @@ class FixtureBuilder:
                     + rebase
                 ).timestamp()
                 wire.append(row)
+                provenance[row["id"]] = "replay_v1"
                 if m["id"] in self.replay_fixture["expected"]:
                     replay_expected[row["id"]] = self.replay_fixture["expected"][
                         m["id"]
@@ -646,6 +669,7 @@ class FixtureBuilder:
             "sessions": self.sessions,
             "batches": [b for b, _ in batches] + cognitive_batches + replay_batches,
             "privacy_sentinel": privacy_sentinel,
+            "provenance": provenance,
             "expected": replay_expected,
             "cognitive_impact": cognitive_map,
         }
