@@ -605,7 +605,7 @@ async def scenario_rate_limit(engine: Any) -> RunResult:
         hmac_secret=EVAL_SECRET,
         max_concurrency=4,
     )
-    service = _build_service(factory, users, pseudonymization, max_attempts=5)
+    service = _build_service(factory, users, pseudonymization, max_attempts=3)
     batches = [
         batch
         for child in range(3)

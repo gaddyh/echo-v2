@@ -241,7 +241,7 @@ window) + analyzer latency (~15 s typical, per the paired runs):
 | Normal first-pass success (93.0%) | batch wall p50 1.4 s / p95 12 s + 316 s ≈ **5.3 min** (quiet-period dominated) |
 | Recovered after 1 failed attempt (31) | ~90 s execution + 60 s backoff + re-execution + 316 s ≈ **8.1 min** |
 | Recovered after 2 failed attempts (28) | ~90 + 60 + 90 + 120 s + re-execution + 316 s ≈ **11.4 min** |
-| Deterministic fallback (201) | 5 × ~90 s execution (each failed attempt runs to the model deadline) + 900 s backoffs + cycle + 316 s ≈ **~28 min worst case** |
+| Deterministic fallback (201, at the run's 5-attempt budget) | 5 × ~90 s execution (each failed attempt runs to the model deadline) + 900 s backoffs + cycle + 316 s ≈ **~28 min worst case** — **at the adopted 3-attempt budget: ≈ 13.7 min** |
 
 (The earlier 20.4-minute figure omitted the failed attempts' execution
 walls — each `deadline_exceeded` attempt consumes up to the full 90 s
@@ -261,11 +261,24 @@ personal-name replacement quality, never the privacy boundary. The
 measured trade-off space (presented for decision; NO policy change
 made):
 
-| Option | Worst-case end-to-end (arrival → completed analysis) | Measured cost |
+**DECIDED (owner, 2026-12-24): `WAHA_STABLE_PSEUDONYMIZATION_MAX_ATTEMPTS`
+reduced 5 → 3** — every successful retry recovery in the replay occurred
+within the first two retries, and the third attempt halves the
+worst-case fallback-to-analysis delay:
+
+| Option | Worst-case end-to-end (arrival → completed analysis) | Status |
 |---|---|---|
-| Current: 5 attempts / 60 s base | ≈ 28 min (fallback path: 5 × 90 s execution + 900 s backoffs + 316 s post-ingestion) | All 59 retry recoveries happened within 2 attempts — attempts 4–5 recovered nothing in this run |
-| Reduce `MAX_ATTEMPTS` 5 → 3 | ≈ 13.7 min (3 × 90 s + 180 s backoffs + 316 s) | In THIS run: zero recovery loss (all recoveries ≤ 2 attempts) and ~2 fewer redundant model rounds per terminal chunk; in general: a transient 5–10 min provider outage would fall back (names verbatim) instead of recovering — the agent-E2E outage scenario exists precisely for that shape |
-| Deadline-specific early fallback (e.g., after 2 consecutive `deadline_exceeded` on a triple) | ≈ 10.4 min for the latency-tail class only (2 × 90 s + 60+120 s + 316 s) | More code paths; preserves full retry depth for provider errors (outages) while cutting only the latency tail |
+| Previous: 5 attempts / 60 s base (the replay's configuration) | ≈ 28 min (5 × 90 s execution + 900 s backoffs + 316 s post-ingestion) | The measured run; attempts 4–5 recovered nothing in it |
+| **Adopted: 3 attempts / 60 s base** | **≈ 13.7 min** (3 × 90 s + 180 s backoffs + 316 s) | **The new default** (`DEFAULT_WAHA_STABLE_MAX_ATTEMPTS = 3`, pinned by the timeout-ladder test as a deliberate decision) |
+
+The accepted trade-off: a transient provider outage longer than the
+~3-minute retry window now ends in deterministic fallback for the
+affected messages (names verbatim, identifiers redacted — protection
+continues; the residual-name and fallback counters are exactly the
+monitoring surfaces to watch during provider incidents), instead of
+model recovery after the outage clears. Deadline-specific early
+fallback remains a future option if the 13.7-minute tail ever matters
+operationally.
 
 Recommendation deferred to the owner: the current 5-attempt policy is
 safe (zero loss, bounded 15-minute worst case, 99.91% ingested); a
@@ -753,7 +766,8 @@ GUARD_IDENTITY_HMAC_SECRET=<openssl rand -hex 32 — generate ONCE, back up like
 Recommended knobs stay at their validated defaults (do not set unless
 alerted): `GUARD_PSEUDONYMIZATION_TIMEOUT_SECONDS=90`,
 `GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY=4`,
-`WAHA_STABLE_PSEUDONYMIZATION_MAX_ATTEMPTS=5`,
+`WAHA_STABLE_PSEUDONYMIZATION_MAX_ATTEMPTS=3` (owner decision
+2026-12-24; previously 5),
 `WAHA_STABLE_PSEUDONYMIZATION_BACKOFF_SECONDS=60`,
 `WAHA_STABLE_PSEUDONYMIZATION_STALE_RETRIES=3`; agent
 `--http-timeout` keeps the deployed 480 s default;
@@ -925,7 +939,7 @@ environment change only). Implications:
 | 8 | Alternative identity representations | `P1/P3`, `monitored_child/P3` slash tokens supported without wrong child-role assignments | The stable-mode prompt documents the tokens; FOCUS06–08 (plain-P, multi-batch historical, ambiguous) 3/3 correct; the paired eval's identity-changed confusion shows no role corruption | **PASS** | `cognitive.py:132`; focus 3x; paired transitions |
 | 9 | Newsletter exemption | Original ids + verbatim content, zero model calls | 12/12 replay rows + `test_stable_newsletter_only_batch_legacy_path`, `test_stable_newsletter_survives_private_chat_model_failure` | **PASS** | The replay's newsletter tier |
 | 10 | Production-shaped ingestion: success/loss/duplication | ≥99% finally ingested; zero loss; exact-triple ACK | 99.91% ingested; the only 4 non-ingested are the injected malformed rows; duplicates ACKed with zero model calls | **PASS** | Section 1 |
-| 11 | Monitoring delay | Bounded end-to-end arrival→analysis (execution + semaphore + retries + scheduling) | Ingestion backoff p50 0 s / p95 185 s / p99-max 905 s; normal messages ≈ 5.3 min end-to-end; the 201 fallback messages ≈ 28 min worst case (5 × 90 s execution + 900 s backoffs + the designed 300 s quiet period + analysis) | **PASS** (bounded; earlier-fallback options presented) | The delay-analysis subsection |
+| 11 | Monitoring delay | Bounded end-to-end arrival→analysis (execution + semaphore + retries + scheduling) | Ingestion backoff p50 0 s / p95 185 s / p99-max 905 s; normal messages ≈ 5.3 min end-to-end; the fallback path ≈ 28 min at the run's 5-attempt budget → **≈ 13.7 min at the adopted 3-attempt default** (owner decision 2026-12-24; all replay recoveries occurred within two attempts) | **PASS** (bounded; the retry-budget reduction adopted) | The delay-analysis subsection; `DEFAULT_WAHA_STABLE_MAX_ATTEMPTS = 3` pinned by the timeout-ladder test |
 | 12 | Residual names measured, separately for rostered/roster-less | Quality gate on rostered; roster-less reported | Rostered 3.0% (≤5% gate); roster-less 42.2% (the by-design population); aggregate counters only, no raw names | **PASS** | The sentinel decomposition; telemetry test |
 | 13 | Replay-v1 exact outputs | 46/46 | 45/46 in the full run — **an ACCEPTANCE EXCEPTION**: one stochastic E-entity classification refusal (`stress-06`, the name stayed verbatim per policy, the message ingested and analyzed, no hold); the deterministic path verified 46/46 in the isolated mini-replay; the same stochastic class is documented at ~1% in the identity-gold acceptance runs | **PASS — acceptance exception documented** | Sections 1 + the mini-replay; `phase2e_partial_production_gold_1x.json` (3/246 same class) |
 | 14 | WAHA agent 0.9 reliability (real agent, real HTTP, real DB) | Zero loss / zero wrong ACK / zero duplicates under every shape; 480 s timeout; heartbeat continuity | 3/3 agent E2E on the merged tree; agent deployed to both workers and verified | **PASS** | `test_waha_agent_e2e.py`; lab repo `1c69984` |
@@ -945,9 +959,12 @@ the monitoring surfaces in Section 4):
 
 1. The model-deadline latency tail on extreme multi-chat
    reconnect-backfill batches (0.76% of batches) holds their chunks
-   for up to ~15 minutes before the fallback ingests them — the
-   earlier-fallback options in the delay analysis are presented for a
-   future owner decision.
+   before the fallback ingests them — bounded at ≈ 13.7 minutes
+   end-to-end by the adopted 3-attempt budget; during transient
+   provider outages longer than the ~3-minute retry window the
+   affected messages fall back (names verbatim) instead of recovering
+   — watch the residual-name and fallback counters in exactly those
+   windows.
 2. The paired eval's roster-less shape still overstates the
    production average residual-name rate by design (Section 1's
    segment rates are the cutover expectation).

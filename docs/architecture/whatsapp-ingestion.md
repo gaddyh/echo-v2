@@ -440,7 +440,7 @@ WAHA batch → auth + SHA-256 verification (unchanged)
   envelopes, chat identity invalid, registry conflicts, exhaustion)
   persist a sanitized record per transported
   triple `(session, message_id, sha256)` — bounded attempts
-  (`WAHA_STABLE_PSEUDONYMIZATION_MAX_ATTEMPTS`, default 5) with
+  (`WAHA_STABLE_PSEUDONYMIZATION_MAX_ATTEMPTS`, default 3 — reduced from 5 by owner decision 2026-12-24: all replay retry recoveries occurred within two attempts; the fallback-to-analysis worst case halves to ~13.7 min) with
   exponential backoff (`…BACKOFF_SECONDS`, default 60). Phase 2E
   partial-pseudonymization policy: name uncertainty NEVER creates a
   failure record (unresolvable personal names stay verbatim and are

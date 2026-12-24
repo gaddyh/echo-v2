@@ -499,7 +499,11 @@ async def test_http_stable_timeout_ladder_is_compatible() -> None:
     assert model_timeout >= 90  # the documented batch-latency bound
     assert 30.0 < model_timeout  # the measured slow-model scenario fits
     # Bounded redelivery: attempts × backoff base is finite and small.
-    assert 1 <= DEFAULT_WAHA_STABLE_MAX_ATTEMPTS <= 10
+    # The 3-attempt budget is the owner decision of 2026-12-24 (every
+    # replay retry recovery occurred within two attempts; the
+    # fallback-to-analysis worst case is ~13.7 min) — changing it is a
+    # deliberate decision, pinned here.
+    assert DEFAULT_WAHA_STABLE_MAX_ATTEMPTS == 3
     assert DEFAULT_WAHA_STABLE_BACKOFF_SECONDS >= 1
 
 

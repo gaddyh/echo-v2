@@ -88,7 +88,10 @@ def test_pseudonymized_chat_id_shape_and_validation() -> None:
 
 
 def test_settings_defaults_and_env_parsing() -> None:
-    assert WahaStableIngestionSettings().max_attempts == 5
+    # The 3-attempt budget is the owner decision of 2026-12-24 (all
+    # replay retry recoveries occurred within two attempts; the
+    # fallback-to-analysis worst case halves to ~13.7 minutes).
+    assert WahaStableIngestionSettings().max_attempts == 3
     settings = load_waha_stable_ingestion_settings(
         {
             "WAHA_STABLE_PSEUDONYMIZATION_MAX_ATTEMPTS": "3",

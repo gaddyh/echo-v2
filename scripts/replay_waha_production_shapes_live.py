@@ -260,7 +260,7 @@ def _build_service(
         # Compressed backoff: the production 60 s schedule is
         # extrapolated analytically from the recorded attempts.
         settings=WahaStableIngestionSettings(
-            max_attempts=5, backoff_base_seconds=1, stale_retries=3
+            max_attempts=3, backoff_base_seconds=1, stale_retries=3
         ),
     )
 

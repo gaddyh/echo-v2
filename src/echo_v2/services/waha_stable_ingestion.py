@@ -151,9 +151,14 @@ WAHA_STABLE_BACKOFF_SECONDS_ENV = "WAHA_STABLE_PSEUDONYMIZATION_BACKOFF_SECONDS"
 WAHA_STABLE_STALE_RETRIES_ENV = "WAHA_STABLE_PSEUDONYMIZATION_STALE_RETRIES"
 
 #: Model-stage delivery attempts per transported triple before the
-#: failure record turns terminal (every later redelivery fast-fails
-#: without a model call).
-DEFAULT_WAHA_STABLE_MAX_ATTEMPTS = 5
+#: failure record turns terminal (a terminal MODEL-UNUSABLE record then
+#: ingests through the deterministic-identifier-only fallback on the
+#: next redelivery; every other code fast-fails fail-closed). Reduced
+#: 5 → 3 by owner decision (2026-12-24): every successful retry
+#: recovery in the production-shape replay occurred within the first
+#: two retries, and the third attempt halves the worst-case
+#: fallback-to-analysis delay (~28 min → ~13.7 min end-to-end).
+DEFAULT_WAHA_STABLE_MAX_ATTEMPTS = 3
 #: Exponential backoff base for held-message retries.
 DEFAULT_WAHA_STABLE_BACKOFF_SECONDS = 60
 #: E-registry compare-and-swap retries (a concurrent batch for the same
