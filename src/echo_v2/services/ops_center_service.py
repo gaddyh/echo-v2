@@ -289,6 +289,12 @@ class OpsCenterSettings:
     media_url_expiry_seconds: float = 86400.0
     expired_lease_grace_seconds: float = 300.0
     snapshot_cache_seconds: float = 15.0
+    #: Echo user UUIDs the owner explicitly exempted from the
+    #: awaiting-account-verification Ops Center warning (e.g. the owner's
+    #: own canary/test account, intentionally connected without a
+    #: guardian link so it can never verify). Verification itself is
+    #: untouched — only the health warning is suppressed.
+    verification_exempt_user_ids: frozenset[str] = frozenset()
 
 
 class OpsCenterService:
