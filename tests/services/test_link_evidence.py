@@ -925,3 +925,218 @@ async def test_all_eligible_image_destinations_are_shared() -> None:
         now=NOW,
     )
     assert cached is not None  # shared (all destinations eligible)
+
+
+async def test_produce_no_urls_with_document_text() -> None:
+    """A message with no URLs in text but document_text with no URLs
+    returns an empty payload."""
+    producer, _ = _producer(_FakeFetcher())
+    payload = json.loads(
+        await producer.produce(
+            _message("no links"),
+            image_budget=_budget(),
+            document_text="no urls here either",
+            now=NOW,
+        )
+    )
+    assert payload == {"version": "2026-12-24.link-evidence.1", "links": []}
+
+
+async def test_producer_youtube_via_media_summarizer() -> None:
+    class _Summarizer:
+        async def summarize_media(self, **kwargs):
+            return MediaSummary(text="video", kind="video")
+
+        async def summarize_youtube(self, url):
+            return MediaSummary(text="yt", kind="video")
+
+    producer, _ = _producer(_FakeFetcher(), media_summarizer=_Summarizer())
+    payload = json.loads(
+        await producer.produce(
+            _message("watch https://youtu.be/xyz"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["content_kind"] == "video"
+    assert link["images"][0]["text"] == "yt"
+
+
+async def test_producer_document_via_media_summarizer() -> None:
+    class _Summarizer:
+        async def summarize_media(self, **kwargs):
+            assert kwargs["message_type"] == "document"
+            return MediaSummary(text="a doc", kind="document")
+
+        async def summarize_youtube(self, url):
+            raise AssertionError("not youtube")
+
+    producer, _ = _producer(_FakeFetcher(), media_summarizer=_Summarizer())
+    payload = json.loads(
+        await producer.produce(
+            _message("read https://example.com/file.pdf"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["content_kind"] == "document"
+    assert link["text"] == "a doc"
+
+
+async def test_producer_video_without_summarizer() -> None:
+    producer, _ = _producer(_FakeFetcher())
+    payload = json.loads(
+        await producer.produce(
+            _message("watch https://cdn.example.com/v.mp4"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["content_kind"] == "video"
+    assert link["images"] == []
+
+
+async def test_producer_document_without_summarizer() -> None:
+    producer, _ = _producer(_FakeFetcher())
+    payload = json.loads(
+        await producer.produce(
+            _message("read https://example.com/d.pdf"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["content_kind"] == "document"
+    assert link["text"] == ""
+
+
+async def test_producer_audio_content_type() -> None:
+    fetcher = _FakeFetcher(
+        {
+            "https://example.com/sound": SafeFetchResponse(
+                status_code=200,
+                headers={"content-type": "audio/mpeg"},
+                content=b"audio",
+                final_url="https://example.com/sound",
+                redirect_count=0,
+            )
+        }
+    )
+    producer, _ = _producer(fetcher)
+    payload = json.loads(
+        await producer.produce(
+            _message("listen https://example.com/sound"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["content_kind"] == "audio"
+
+
+async def test_producer_unknown_content_type() -> None:
+    fetcher = _FakeFetcher(
+        {
+            "https://example.com/bin": SafeFetchResponse(
+                status_code=200,
+                headers={"content-type": "application/octet-stream"},
+                content=b"\x00",
+                final_url="https://example.com/bin",
+                redirect_count=0,
+            )
+        }
+    )
+    producer, _ = _producer(fetcher)
+    payload = json.loads(
+        await producer.produce(
+            _message("get https://example.com/bin"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["content_kind"] == "unknown"
+
+
+async def test_producer_retryable_link_failure() -> None:
+    """A retryable fetch failure surfaces as LinkEvidenceIncomplete
+    with the failed link in the payload."""
+    from echo_v2.services.link_evidence import LinkEvidenceIncomplete
+
+    fetcher = _FakeFetcher(
+        errors={
+            "https://example.com/fail": SafeFetchError("fetch failed (ConnectError)")
+        }
+    )
+    producer, _ = _producer(fetcher)
+    try:
+        await producer.produce(
+            _message("see https://example.com/fail"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+        raise AssertionError("should have raised")
+    except LinkEvidenceIncomplete as exc:
+        payload = json.loads(exc.payload)
+        [link] = payload["links"]
+        assert link["status"] == "awaiting_retry"
+        assert link["error_code"] == "fetch_failed"
+
+
+async def test_producer_terminal_link_failure() -> None:
+    """A terminal fetch failure (too many redirects) is recorded as
+    inaccessible in the payload (no exception)."""
+    fetcher = _FakeFetcher(
+        errors={
+            "https://example.com/loops": TooManyRedirectsError(
+                "too many redirects (>5)"
+            )
+        }
+    )
+    producer, _ = _producer(fetcher)
+    payload = json.loads(
+        await producer.produce(
+            _message("see https://example.com/loops"),
+            image_budget=_budget(),
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["status"] == "inaccessible"
+    assert link["error_code"] == "too_many_redirects"
+
+
+async def test_producer_prior_evidence_reuse() -> None:
+    """previous_evidence is consumed: successful inspections are
+    reused without re-fetching."""
+    fetcher = _FakeFetcher({"https://example.com/ok": _html("<p>ok</p>")})
+    producer, _ = _producer(fetcher)
+    prior = json.dumps(
+        {
+            "version": "2026-12-24.link-evidence.1",
+            "links": [
+                {
+                    "index": 1,
+                    "url": "https://example.com/ok",
+                    "status": "fetched",
+                    "content_kind": "webpage",
+                    "text": "already inspected",
+                }
+            ],
+        }
+    )
+    payload = json.loads(
+        await producer.produce(
+            _message("see https://example.com/ok"),
+            image_budget=_budget(),
+            previous_evidence=prior,
+            now=NOW,
+        )
+    )
+    [link] = payload["links"]
+    assert link["status"] == "fetched"
+    assert link["text"] == "already inspected"  # reused from prior
+    assert fetcher.calls == []  # never re-fetched
