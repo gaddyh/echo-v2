@@ -285,6 +285,64 @@ human-review outcome, never a negative).
 
 ---
 
+## 3b. The revised failure policy (owner directive, same day)
+
+Mid-verification the owner directed a revision of the identity
+pseudonymization failure policy: **uncertainty about personal names must
+not block child safety monitoring** — partial pseudonymization is
+preferred over withholding a message or conversation from analysis.
+
+**Runtime (`guardmyteen a36d577`, merged into the integration pin
+`f81f94b` with the owner's Newsletter V2 line):** per-mention
+name-class validation failures are LOCAL refusals — the mention is
+dropped, its name stays verbatim, every validated replacement applies
+independently, and the refusal is reported per reason (child-name
+protection, roster match, self-identification, unknown P participant,
+E-entity contracts, alternative support, same-name collisions,
+conflicting aliases, registry-ID collapse). Distinct authoritative
+identities are never merged by name. Unresolved name positions
+(coverage gaps, refused mentions, preserved ambiguity without a
+deterministic alternative token) are aggregate telemetry — never a
+review block. The repair loop still retries name refusals (improving
+name-replacement recall) and accepts the best application. Plan-level
+structural failures repair; exhaustion is model-unusable (the caller's
+fallback). Registry integrity stays fail-closed. Prompts unchanged.
+
+**Echo:** the service always returns ready for validated runs with
+partial telemetry (`partial`, `unresolved_name_mentions`,
+`refusal_reasons`, per-message `unresolved_by_message` — aggregate
+counts only, never a raw name); the Echo-side child-alias protection
+strips alias-replacing mentions and re-applies instead of holding; the
+ingestion commits partial outcomes with fully/partially-pseudonymized
+counters, and a TERMINAL model-unusable failure record
+(provider/deadline/mismatch/invalid-plan/structural) routes to the
+deterministic-identifier-only FALLBACK — technical identifiers stay
+mandatorily redacted, unresolved personal names stay verbatim, no
+model output is persisted. Technical privacy, registry integrity and
+invalid envelopes remain fail-closed. Legacy mode, the newsletter
+exemption and Baileys identity consistency are untouched (the Baileys
+stable path — PR #230 — consumes the same service and inherits the
+partial semantics).
+
+**Acceptance-criteria results** (live, `gpt-6-luna`):
+
+| Criterion | Result |
+|---|---|
+| Zero holds caused solely by name ambiguity | **Identity fixtures: review rate 0.0** (was 0.9%); production gold v3: review rate 0.0 (was 0.4%) |
+| Zero blocked conversations from uncertain names | fixtures 23/23 PASS (1 rep; the `child-uncertain-alias` fixture re-pinned to the partial outcome — its expected text is unchanged); production gold **243/246** (the 3 failures are the known stochastic class — 2D's F4 band — now PARTIAL commits with a name-replacement recall miss, not holds) |
+| Zero technical identifier leakage | the deterministic `redact_text_identifiers` boundary unchanged; the privacy sentinel in the replay re-verifies at scale |
+| No regression in monitored-child protection | the child-name/alias guards are LOCAL refusals now — the child's name can still never be replaced (regression-pinned by the runtime tests) |
+| No new incorrect identity merges | same-name/alias-conflict refusals remain (never merged by name); the fixtures' merge-negative cases pass |
+| Residual personal names measured | the batch outcome's `unresolved_name_mentions` + the evaluation's `missed_name_candidates` (fixtures: 1 — the re-pinned uncertain-alias case) |
+
+**Deterministic regression coverage**: every previously observed
+semantic hold class has a runtime regression test (partial-result
+contract, repair-best-of, structural-exhaustion-keeps-partial,
+conflicting-aliases refusal, model-unavailable-is-unresolved); the
+echo service tests re-pin all 14 policy-affected behaviors; the
+persistence suite adds the coverage-gap-commits-partially and
+model-failure-bounded-then-fallback tests.
+
 ## 4. Delivery — consolidated status
 
 ### Root causes and implemented fixes
