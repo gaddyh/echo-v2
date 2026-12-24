@@ -2289,15 +2289,27 @@ def test_guard_overview_cognitive_discovery_renders_taxonomy_visualizations() ->
     ], window_stats: [
       {status: 'committed', count: 8, positive_windows: 2},
       {status: 'deferred', count: 5, positive_windows: 3}
-    ]}, true);
+    ], semantic_outcomes: [
+      {decision: 'alert', severity: 'high', evidence_status: 'complete', count: 7},
+      {decision: 'no_alert', severity: null, evidence_status: 'complete', count: 11},
+      {decision: 'unresolved', severity: null, evidence_status: null, count: 2}
+    ], semantic_harms: [{label: 'violence', count: 7}]}, true);
     const newsletter = elements.get('category-table').innerHTML.slice(discovery.length);
     for (const fragment of ['Newsletter Analysis Summary', 'all retained posts',
       '<b>29</b><span>Total tracked posts', '<b>19</b><span>Fully assessed',
       '<b>3</b><span>Partially assessed', '<b>2</b><span>Awaiting evidence',
       '<b>1</b><span>Semantically unresolved', '<b>4</b><span>Terminally unavailable',
       '<b>8</b><span>Committed windows', '<b>2</b><span>Positive windows',
+      'Newsletter semantic analysis', '<b>7</b><span>Parent should know',
+      '<b>11</b><span>Parent need not know',
+      '<b>2</b><span>Unresolved', 'Harm categories', 'violence', 'Post severity',
+      'high', 'Evidence status', 'complete', 'unknown',
       '<details class="metric-note" data-note-key="newsletter-summary">']) {
       if (!newsletter.includes(fragment)) throw new Error('newsletter summary missing: ' + fragment);
+    }
+    renderNewsletterSummary({available: true, post_states: [], window_stats: []}, true);
+    if (!elements.get('category-table').innerHTML.endsWith('Newsletter semantic analysis is currently unavailable.</p>')) {
+      throw new Error('missing semantic data must not render zero metrics');
     }
     renderNewsletterSummary({available: true, post_states: [], window_stats: []}, false);
     if (!elements.get('category-table').innerHTML.endsWith('Newsletter V2 summary is currently unavailable.</p>')) {
