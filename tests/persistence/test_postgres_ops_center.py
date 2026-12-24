@@ -2665,12 +2665,12 @@ async def test_newsletter_v2_semantic_counts(session_factory, clean_db) -> None:
         [
             (
                 "fully_assessed", True, ["violence", "violence", "sexual"],
-                "high", "complete", NOW,
+                "high", "sufficient", NOW,
             ),
-            ("partially_assessed", False, [], None, "partial", NOW),
-            ("awaiting_evidence", None, ["violence"], None, None, NOW),
+            ("partially_assessed", False, [], "none", "unavailable", NOW),
+            ("awaiting_evidence", None, ["violence"], None, "pending", NOW),
             (
-                "fully_assessed", True, ["violence"], "high", "complete",
+                "fully_assessed", True, ["violence"], "high", "sufficient",
                 NOW - timedelta(days=2),
             ),
         ]
@@ -2700,10 +2700,13 @@ async def test_newsletter_v2_semantic_counts(session_factory, clean_db) -> None:
         result = await _service(session_factory)._newsletter_v2(
             session, NOW - timedelta(days=1), NOW
         )
-    assert {r["decision"]: r["count"] for r in result["semantic_outcomes"]} == {
-        "alert": 1,
-        "no_alert": 1,
-        "unresolved": 1,
+    assert {
+        (r["decision"], r["severity"], r["evidence_status"]): r["count"]
+        for r in result["semantic_outcomes"]
+    } == {
+        ("alert", "high", "sufficient"): 1,
+        ("no_alert", "none", "unavailable"): 1,
+        ("unresolved", None, "pending"): 1,
     }
     assert {r["label"]: r["count"] for r in result["semantic_harms"]} == {
         "violence": 1,
