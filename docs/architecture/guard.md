@@ -334,7 +334,14 @@ single-row `guard_identity_key_checks` HMAC-key verification table
   `canonicalize_chat_identity` additionally accepts the CHAT-only
   namespaces (`@g.us` groups, `@newsletter` channels) — a
   group/channel identifier is never a person, so participant
-  allocation refuses it (Phase 2A gap closed in Phase 2B).
+  allocation refuses it (Phase 2A gap closed in Phase 2B). In the
+  group namespace the LEGACY id shape is equally valid:
+  `<creator-phone>-<creation-timestamp>@g.us` (groups created before
+  WhatsApp's ~November 2021 id-format change; verified live against
+  deployed `gows_groups`/`gows_messages`, where ordinary named groups
+  carry both shapes) resolves verbatim with its composite user part —
+  the id is opaque, and no equivalence is inferred between the
+  creator phone and the group.
   Authoritative equivalences merge into one canonical identity —
   case/whitespace folding, ONE valid `:<digits>` per-device suffix
   stripped (`972…:70@s.whatsapp.net` → `972…@s.whatsapp.net`,

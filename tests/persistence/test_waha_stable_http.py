@@ -198,6 +198,7 @@ def _http_app(
     *,
     model_timeout: float = 30.0,
     events: Any = None,
+    settings: WahaStableIngestionSettings | None = None,
 ) -> FastAPI:
     service = WahaStableIngestionService(
         session_factory=session_factory,
@@ -219,7 +220,8 @@ def _http_app(
             timeout_seconds=model_timeout,
         ),
         hmac_secret=SECRET,
-        settings=WahaStableIngestionSettings(
+        settings=settings
+        or WahaStableIngestionSettings(
             max_attempts=5, backoff_base_seconds=60, stale_retries=3
         ),
     )
@@ -568,3 +570,123 @@ async def test_http_stable_newsletter_ingests_while_private_fails(
     acked = {a["id"] for a in response.json()["acked"]}
     assert acked == {"PRIV-1", "NEWS-1"}
     assert await _inbox_count(session_factory) == 2
+
+
+# ---------------------------------------------------------------------------
+# Per-message terminal-reject contract (agent 1.2): `rejected` rides
+# the 200 body; a batch with only terminal rejections answers 200; a
+# batch with retryable holds still answers 503 (carrying `rejected`).
+# ---------------------------------------------------------------------------
+
+
+async def test_http_stable_terminal_rejection_reported_per_message(
+    session_factory, clean_db
+) -> None:
+    """A mixed batch (one valid message, one with an unsupported chat
+    identity): the valid one is ACKed, the invalid one rides the
+    `rejected` list with its exact triple and failure code — and is
+    never ACKed. A redelivery repeats the rejection idempotently."""
+    _child_id, users = await _seed_child(session_factory)
+    provider = InjectedProvider()
+    app = _http_app(
+        session_factory,
+        users,
+        provider,
+        settings=WahaStableIngestionSettings(
+            max_attempts=1, backoff_base_seconds=60, stale_retries=3
+        ),
+    )
+    good = _http_message("t-good", "שלום")
+    bad = _http_message("t-bad", "שלום", seq=2, chat="status@broadcast")
+    async with _client(app) as client:
+        response = await _post_batch(client, "term-1", [good, bad])
+    assert response.status_code == 200
+    body = response.json()
+    assert body["acked"] == [
+        {"session": SESSION, "id": "t-good", "sha256": good["sha256"]}
+    ]
+    assert body["rejected"] == [
+        {
+            "session": SESSION,
+            "id": "t-bad",
+            "sha256": bad["sha256"],
+            "code": "chat_identity_invalid",
+        }
+    ]
+    # the rejected triple is never ACKed (deletion only on ACK)
+    assert all(a["id"] != "t-bad" for a in body["acked"])
+    # redelivery: the duplicate is ACKed, the rejection repeats
+    async with _client(app) as client:
+        response = await _post_batch(client, "term-2", [good, bad])
+    assert response.status_code == 200
+    body = response.json()
+    assert {a["id"] for a in body["acked"]} == {"t-good"}
+    assert body["rejected"][0]["id"] == "t-bad"
+
+
+async def test_http_stable_all_terminal_batch_answers_200(
+    session_factory, clean_db
+) -> None:
+    """A batch where EVERY message is terminally rejected answers 200
+    (nothing left to retry — the agent parks and stops), where the
+    pre-1.2 contract kept answering 503 forever (the production
+    gaddy-test incident: 356+ consecutive failed cycles)."""
+    _child_id, users = await _seed_child(session_factory)
+    provider = InjectedProvider()
+    app = _http_app(
+        session_factory,
+        users,
+        provider,
+        settings=WahaStableIngestionSettings(
+            max_attempts=1, backoff_base_seconds=60, stale_retries=3
+        ),
+    )
+    bad = _http_message("t-only-bad", "שלום", chat="status@broadcast")
+    async with _client(app) as client:
+        response = await _post_batch(client, "term-only", [bad])
+    assert response.status_code == 200
+    body = response.json()
+    assert body["acked"] == []
+    assert body["rejected"] == [
+        {
+            "session": SESSION,
+            "id": "t-only-bad",
+            "sha256": bad["sha256"],
+            "code": "chat_identity_invalid",
+        }
+    ]
+
+
+async def test_http_stable_retryable_hold_still_503_with_rejected(
+    session_factory, clean_db
+) -> None:
+    """A batch where nothing was ACKed and something is still RETRYABLE
+    keeps the 503 whole-batch contract (unchanged for pre-1.2 agents)
+    — but the terminal rejections ride the 503 body too, so a 1.2
+    agent parks them immediately."""
+    _child_id, users = await _seed_child(session_factory)
+    provider = InjectedProvider()
+    app = _http_app(
+        session_factory,
+        users,
+        provider,
+        settings=WahaStableIngestionSettings(
+            max_attempts=1, backoff_base_seconds=60, stale_retries=3
+        ),
+    )
+    bad = _http_message("r-bad", "שלום", chat="status@broadcast")
+    retryable = _http_message("r-retry", FAIL_MARKER, seq=2)
+    async with _client(app) as client:
+        response = await _post_batch(client, "mixed-1", [bad, retryable])
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert isinstance(detail, dict)
+    assert detail["rejected"] == [
+        {
+            "session": SESSION,
+            "id": "r-bad",
+            "sha256": bad["sha256"],
+            "code": "chat_identity_invalid",
+        }
+    ]
+    assert await _inbox_count(session_factory) == 0

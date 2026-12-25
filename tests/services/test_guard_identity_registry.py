@@ -379,6 +379,50 @@ def test_canonical_chat_identity_shares_the_sender_rules() -> None:
     )
 
 
+def test_canonical_chat_identity_accepts_legacy_group_ids() -> None:
+    """Legacy group JIDs — ``<creator-phone>-<creation-timestamp>@g.us``,
+    the id format of groups created before WhatsApp's ~November 2021
+    change (newer groups use one long numeric id) — are legitimate
+    GROUP chats. Verified live on the deployed workers (2026-12-26):
+    ordinary named groups carry both shapes in ``gows_groups`` and
+    ``gows_messages``, and whatsmeow's ``ParseJID`` never restricts the
+    group user part. The chat canonicalization resolves them verbatim
+    (the id is opaque — no equivalence is inferred between the creator
+    phone and the group), while the participant canonicalization keeps
+    refusing them (a group is never a person)."""
+    assert canonicalize_chat_identity("972506205483-1352614031@g.us") == (
+        CanonicalParticipantIdentity("resolved", "972506205483-1352614031@g.us")
+    )
+    assert canonicalize_chat_identity("972546610653-1492611986@g.us") == (
+        CanonicalParticipantIdentity("resolved", "972546610653-1492611986@g.us")
+    )
+    assert canonicalize_participant_identity("972506205483-1352614031@g.us") == (
+        CanonicalParticipantIdentity("invalid", None)
+    )
+
+
+def test_legacy_group_id_malformed_variants_stay_invalid() -> None:
+    """Strict validation for the composite user part: exactly one
+    hyphen between two non-empty digit runs, only in the ``@g.us``
+    namespace."""
+    for raw in (
+        "972508765432-@g.us",  # empty timestamp
+        "-1580000000@g.us",  # empty creator
+        "972508765432--1580000000@g.us",  # double hyphen
+        "972508765432-1580000000-1@g.us",  # three segments
+        "abc-1580000000@g.us",  # non-digit creator
+        "972508765432-abc@g.us",  # non-digit timestamp
+        # the shape never addresses a person or private chat: outside
+        # the group namespace it is not a supported identifier
+        "972508765432-1580000000@lid",
+        "972508765432-1580000000@s.whatsapp.net",
+        "972508765432-1580000000@newsletter",
+    ):
+        assert canonicalize_chat_identity(raw) == (
+            CanonicalParticipantIdentity("invalid", None)
+        ), raw
+
+
 async def test_group_and_newsletter_senders_are_refused_as_participants() -> None:
     """Phase 2A gap (closed in Phase 2B): a group or newsletter JID is
     a CHAT identity, never a third-party person — allocating a P label

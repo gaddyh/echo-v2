@@ -106,8 +106,8 @@ class PostgresWahaIngestionFailureRepository:
                                 (session, message_id, sha256, failure_code,
                                  attempts, terminal, batch_id, next_retry_at)
                             VALUES (:session, :message_id, :sha256, :code, 1,
-                                    false, :batch_id, now() + make_interval(
-                                        secs => :backoff))
+                                    (1 >= :max_attempts), :batch_id,
+                                    now() + make_interval(secs => :backoff))
                             ON CONFLICT (session, message_id, sha256) DO UPDATE SET
                                 failure_code = EXCLUDED.failure_code,
                                 attempts = waha_ingestion_failures.attempts + 1,
@@ -138,6 +138,31 @@ class PostgresWahaIngestionFailureRepository:
             )
             await db_session.commit()
             return _to_domain(row)
+
+    async def clear_failure(
+        self, *, session: str, message_id: str, sha256: str
+    ) -> bool:
+        """Delete one failure record; ``True`` when a row was removed.
+
+        The recovery point of the bounded-retry contract: the next
+        redelivery of the exact triple starts a fresh attempt budget.
+        """
+        async with self._session_factory() as db_session:
+            result = await db_session.execute(
+                text(
+                    "DELETE FROM waha_ingestion_failures"
+                    " WHERE session = :session AND message_id = :message_id"
+                    " AND sha256 = :sha256 RETURNING sha256"
+                ),
+                {
+                    "session": session,
+                    "message_id": message_id,
+                    "sha256": sha256,
+                },
+            )
+            existed = result.first() is not None
+            await db_session.commit()
+            return existed
 
     async def counts(self) -> tuple[int, int]:
         async with self._session_factory() as session:

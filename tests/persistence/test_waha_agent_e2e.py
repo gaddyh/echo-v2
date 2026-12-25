@@ -34,6 +34,7 @@ sibling checkout). CI therefore runs the rest of the suite unchanged.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import signal
@@ -411,6 +412,8 @@ class _AgentHarness:
             con.close()
 
     def state_acked(self) -> set[tuple[str, str, str]]:
+        if not (self.workdir / "state.db").exists():
+            return set()
         con = sqlite3.connect(self.workdir / "state.db")
         try:
             return {
@@ -419,6 +422,8 @@ class _AgentHarness:
                     "SELECT session, id, sha256 FROM acked"
                 )
             }
+        except sqlite3.OperationalError:
+            return set()
         finally:
             con.close()
 
@@ -657,3 +662,189 @@ async def test_agent_e2e_outage_then_recovery_no_loss(seeded, tmp_path) -> None:
         await harness.stop()
     acked = harness.state_acked()
     assert len(acked) == len(healthy) + len(failing)
+
+
+# ---------------------------------------------------------------------------
+# Per-message terminal-reject contract with the REAL agent (agent 1.2):
+# a terminal rejection parks the message (no infinite retry), and a
+# seeded terminal record for a legacy-group message — the exact
+# production state of the 2026-12-25 incident — self-heals.
+# ---------------------------------------------------------------------------
+
+#: A sanitized legacy-format group chat: the shape of the production
+#: incident message (creator phone + "-" + creation timestamp).
+LEGACY_GROUP_CHAT = "972506205483-1352614031@g.us"
+
+
+def _agent_parked(workdir: Path) -> list[tuple[str, str, str]]:
+    """The agent's parked rows; [] before the state DB exists."""
+    if not (workdir / "state.db").exists():
+        return []
+    con = sqlite3.connect(workdir / "state.db")
+    try:
+        return [
+            (session, mid, reason)
+            for session, mid, reason in con.execute(
+                "SELECT session, id, reason FROM parked"
+            )
+        ]
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        con.close()
+
+
+async def _failure_attempts(
+    session_factory: async_sessionmaker[AsyncSession],
+    message_id: str,
+) -> int | None:
+    async with session_factory() as session:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT attempts FROM waha_ingestion_failures"
+                    " WHERE session = :s AND message_id = :m"
+                ),
+                {"s": SESSION, "m": message_id},
+            )
+        ).scalar_one_or_none()
+    return row
+
+
+@requires_agent
+async def test_agent_e2e_terminal_rejection_parks_and_others_flow(
+    seeded, tmp_path
+) -> None:
+    """A permanently rejected message (unsupported chat identity, 5th
+    attempt) is parked by the agent — kept in gows_messages, never
+    ACKed, never re-sent — while an unrelated message in the same
+    batch is delivered. The pre-1.2 behavior retried forever (the
+    production gaddy-test incident: 356+ consecutive failed cycles)."""
+    session_factory, users = seeded
+    provider = InjectedProvider()
+    app = _build_app(session_factory, users, provider)
+    bad_env = _envelope("עדכון סטטוס", chat="status@broadcast")
+    good_env = _envelope("שלום")
+    harness = _AgentHarness(
+        app=app,
+        workdir=tmp_path,
+        messages=[("e2e-bad", bad_env), ("e2e-good", good_env)],
+        http_timeout=30.0,
+    )
+    # four prior attempts: the agent's first delivery is the 5th, so
+    # the record turns terminal in ONE POST (fast test, same contract)
+    repo = PostgresWahaIngestionFailureRepository(session_factory)
+    for _ in range(4):
+        await repo.record_failure(
+            session=SESSION,
+            message_id="e2e-bad",
+            sha256=hashlib.sha256(bad_env.encode("utf-8")).hexdigest(),
+            failure_code="chat_identity_invalid",
+            batch_id="seeded",
+            max_attempts=5,
+            backoff_base_seconds=0,
+        )
+    harness.start()
+    try:
+        await harness.wait_until(
+            lambda: asyncio.to_thread(_agent_parked, tmp_path),
+            timeout=60,
+            description="terminal rejection parked by the agent",
+        )
+        parked = _agent_parked(tmp_path)
+        assert parked == [(SESSION, "e2e-bad", "echo-terminal:chat_identity_invalid")]
+        # the unrelated message is delivered while the bad one parks
+        good_triple = (
+            SESSION,
+            "e2e-good",
+            hashlib.sha256(good_env.encode("utf-8")).hexdigest(),
+        )
+
+        async def _good_acked() -> bool:
+            return await asyncio.to_thread(harness.state_acked) == {good_triple}
+
+        await harness.wait_until(
+            _good_acked,
+            timeout=60,
+            description="unrelated message acked",
+        )
+        assert await harness.gows_rows() == 1, (
+            "the parked row must stay in gows_messages (never deleted)"
+        )
+        # the parked message is never re-sent: the record's attempts
+        # stay at the terminal value across later cycles
+        await asyncio.sleep(2)
+        assert await _failure_attempts(session_factory, "e2e-bad") == 5
+        assert _agent_parked(tmp_path) == parked
+    finally:
+        await harness.stop()
+
+
+@requires_agent
+async def test_agent_e2e_seeded_terminal_record_self_heals(seeded, tmp_path) -> None:
+    """The production incident, end to end: a TERMINAL
+    chat_identity_invalid record written by the previous canonicalizer
+    for a legacy-group message (worker waha-01-8e3dfc4bab32, session
+    gaddy-test, 2026-12-25). With the canonicalizer fixed, the agent's
+    next redelivery self-heals — the record is cleared, the message
+    ingests through the normal pseudonymization pipeline and is ACKed
+    (no operator database surgery, no parked residue)."""
+    session_factory, users = seeded
+    provider = InjectedProvider()
+    app = _build_app(session_factory, users, provider)
+    legacy_env = _envelope("שלום מהקהילה", chat=LEGACY_GROUP_CHAT)
+    harness = _AgentHarness(
+        app=app,
+        workdir=tmp_path,
+        messages=[("e2e-legacy", legacy_env)],
+        http_timeout=30.0,
+    )
+    repo = PostgresWahaIngestionFailureRepository(session_factory)
+    for _ in range(3):
+        await repo.record_failure(
+            session=SESSION,
+            message_id="e2e-legacy",
+            sha256=hashlib.sha256(legacy_env.encode("utf-8")).hexdigest(),
+            failure_code="chat_identity_invalid",
+            batch_id="seeded",
+            max_attempts=3,
+            backoff_base_seconds=0,
+        )
+    harness.start()
+    try:
+        legacy_triple = (
+            SESSION,
+            "e2e-legacy",
+            hashlib.sha256(legacy_env.encode("utf-8")).hexdigest(),
+        )
+
+        async def _legacy_acked() -> bool:
+            return await asyncio.to_thread(harness.state_acked) == {legacy_triple}
+
+        await harness.wait_until(
+            _legacy_acked,
+            timeout=60,
+            description="legacy-group message acked after self-heal",
+        )
+        assert await harness.gows_rows() == 0
+        assert await _failure_attempts(session_factory, "e2e-legacy") is None, (
+            "the stale terminal record must be cleared"
+        )
+        assert _agent_parked(tmp_path) == [], "nothing parks when it heals"
+        async with session_factory() as session:
+            row = (
+                (
+                    await session.execute(
+                        text(
+                            "SELECT chat_jid FROM waha_event_inbox"
+                            " WHERE message_id = 'e2e-legacy'"
+                        )
+                    )
+                )
+                .mappings()
+                .one()
+            )
+        assert row["chat_jid"].endswith("@g.us")
+        assert LEGACY_GROUP_CHAT not in row["chat_jid"]
+    finally:
+        await harness.stop()

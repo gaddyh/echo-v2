@@ -112,6 +112,18 @@ _PHONE_SERVERS = frozenset({"s.whatsapp.net", "c.us"})
 _PARTICIPANT_SERVERS = _PHONE_SERVERS | {"lid"}
 _CHAT_SERVERS = _PHONE_SERVERS | {"lid", "g.us", "newsletter"}
 
+#: WhatsApp's legacy group-JID user part: groups created before the
+#: ~November 2021 id-format change carry the CREATOR'S PHONE NUMBER, a
+#: hyphen and the creation timestamp (``972508765432-1580000000@g.us``);
+#: newer groups use one long numeric id (``120363012345678901@g.us``).
+#: Both shapes address the SAME kind of chat (whatsmeow's ``ParseJID``
+#: never restricts the group user part — the id is opaque; verified
+#: live against ``gows_groups``/``gows_messages`` on the deployed
+#: workers, where ordinary named groups carry both shapes, 2026-12-26).
+#: Valid only in the GROUP chat namespace — a participant identity in
+#: this shape is refused exactly like every other ``@g.us`` value.
+_LEGACY_GROUP_USER = re.compile(r"[0-9]+-[0-9]+")
+
 # Domain-separation tags — the first element of every canonical
 # fingerprint serialization, so a scope fingerprint can never collide
 # with a participant fingerprint (or with any other HMAC use of the
@@ -290,8 +302,18 @@ def _canonicalize(raw: str, servers: frozenset[str]) -> CanonicalParticipantIden
         # the real identifier shape.
         return CanonicalParticipantIdentity("invalid", None)
     user = _strip_device(user_part)
-    if user is None or not _DIGITS_ONLY.fullmatch(user):
-        # Malformed user part or an invalid device suffix.
+    if user is None:
+        # Malformed device suffix (empty user, non-numeric device or a
+        # second colon) — not a JID shape WhatsApp emits.
+        return CanonicalParticipantIdentity("invalid", None)
+    # The legacy group id (creator phone + "-" + creation timestamp)
+    # is valid ONLY in the group chat namespace; participant callers
+    # never pass ``g.us`` through the server check above, so this
+    # stays chat-only by construction.
+    legacy_group = server == "g.us" and _LEGACY_GROUP_USER.fullmatch(user)
+    if not _DIGITS_ONLY.fullmatch(user) and not legacy_group:
+        # Malformed user part (non-digit, or a hyphen outside the
+        # legacy group shape).
         return CanonicalParticipantIdentity("invalid", None)
     if server in _PHONE_SERVERS:
         # Authoritative equivalence: the @c.us rendering and the
@@ -365,7 +387,13 @@ def canonicalize_chat_identity(raw: str | None) -> CanonicalParticipantIdentity:
     :func:`canonicalize_participant_identity` apply unchanged and the
     two chat-only namespaces are additionally accepted here (they are
     rejected for participants — a group/channel identifier is never a
-    person). The same canonicalization must be used for a chat by
+    person). In the group namespace the LEGACY id shape is equally
+    valid: ``<creator-phone>-<creation-timestamp>@g.us`` (groups
+    created before WhatsApp's ~Nov-2021 format change; verified live
+    against deployed ``gows_groups``/``gows_messages``) canonicalizes
+    verbatim with its full composite user part — the id is opaque, so
+    no equivalence is inferred between the creator phone and the
+    group. The same canonicalization must be used for a chat by
     every caller, or one physical chat could split into two registry
     scopes.
     """

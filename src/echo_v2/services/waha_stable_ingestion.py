@@ -77,7 +77,7 @@ import logging
 import os
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Protocol, cast
 
@@ -211,6 +211,19 @@ _PHONE_TOKEN = re.compile(r"\+?[0-9][0-9\s\-.()/]{6,}[0-9]")
 _MIN_REDACT_DIGITS = 9
 
 _SUPPRESS_EXCLUDED_CHAT = "excluded_chat"
+
+#: Terminal failure codes whose rejection condition is a PURE
+#: structural check over the raw envelope (chat/sender identity shape,
+#: envelope parseability): the gate re-validates these on every
+#: redelivery, so a canonicalizer/parser fix SELF-HEALS existing
+#: terminal records on the agent's next redelivery (the record is
+#: cleared and the message re-ingests through the normal path)
+#: without any operator database surgery. Model-stage and
+#: environmental codes never re-validate here — their conditions are
+#: not pure functions of the payload.
+_REVALIDATABLE_FAILURE_CODES = frozenset(
+    {"chat_identity_invalid", "sender_identity_invalid", "envelope_invalid"}
+)
 
 
 @dataclass(frozen=True)
@@ -380,11 +393,20 @@ class WahaHeldMessage:
     environmental and collateral holds carry ``recorded=False`` — the
     agent's redelivery re-checks them without a model call and without
     consuming a retry budget.
+
+    ``terminal`` marks holds whose failure record has exhausted its
+    bounded attempts AND is not fallback-eligible: Echo has
+    permanently refused the message until an operator clears the
+    condition. The route surfaces exactly these as the per-message
+    ``rejected`` list (the agent 1.2 delivery contract): the agent
+    parks them instead of retrying forever. A hold is never both
+    terminal and persisted — a terminal flag never ACKs anything.
     """
 
     message: WahaInboxMessage
     failure_code: str
     recorded: bool
+    terminal: bool = False
 
 
 @dataclass(frozen=True)
@@ -629,8 +651,9 @@ class WahaStableIngestionService:
                     sender_identity=sender_identity,
                 )
             )
-        # Durably record the content-stage holds parsed so far.
-        await self._record_failures(held, batch_id)
+        # Durably record the content-stage holds parsed so far (freshly
+        # terminal records come back marked terminal=True).
+        held = await self._record_failures(held, batch_id)
 
         # -- newsletter posts: the existing ingestion path ----------------
         # Written FIRST (durably, before any model call): a later
@@ -707,6 +730,32 @@ class WahaStableIngestionService:
 
     # -- failure records ---------------------------------------------------
 
+    def _rejection_healed(self, message: WahaInboxMessage, code: str) -> bool:
+        """Re-validate one structural terminal rejection (pure, no I/O).
+
+        Returns ``True`` when the condition that created ``code`` no
+        longer holds for this payload — the record is stale and the
+        message must re-enter the normal path (which re-derives every
+        condition fresh). A still-invalid envelope or identity keeps
+        the terminal rejection.
+        """
+        try:
+            fields = parse_envelope_fields(message.data)
+        except (ValueError, TypeError):
+            return False
+        if code == "envelope_invalid":
+            return True
+        if code == "chat_identity_invalid":
+            return canonicalize_chat_identity(fields.chat_id).status == "resolved"
+        if code == "sender_identity_invalid":
+            if fields.is_from_me or fields.is_history_sync:
+                return True  # no sender identity is required
+            chat = canonicalize_chat_identity(fields.chat_id)
+            if chat.status != "resolved" or chat.value is None:
+                return True  # re-derive: the fresh path re-holds it as chat
+            return self._resolve_sender_identity(fields, chat.value) is not None
+        return False
+
     async def _gate_failures(
         self, candidates: Sequence[WahaInboxMessage]
     ) -> tuple[list[WahaInboxMessage], list[WahaHeldMessage], list[WahaInboxMessage]]:
@@ -720,7 +769,14 @@ class WahaStableIngestionService:
         bounded retries and routes to the deterministic-identifier-only
         FALLBACK (Phase 2E policy point 5) instead of holding forever:
         technical identifiers stay redacted, unresolved personal names
-        stay verbatim, and no model output is persisted.
+        stay verbatim, and no model output is persisted. Every OTHER
+        terminal record is marked ``terminal`` on its hold (the
+        per-message ``rejected`` delivery contract) — except structural
+        codes (``_REVALIDATABLE_FAILURE_CODES``) whose condition is
+        re-validated first: a payload whose rejection no longer holds
+        (canonicalizer/parser fix deployed) has its record CLEARED and
+        re-enters the normal path, so existing terminal rows self-heal
+        on the agent's next redelivery without operator DB surgery.
         """
         if not candidates:
             return list(candidates), [], []
@@ -731,18 +787,34 @@ class WahaStableIngestionService:
         work: list[WahaInboxMessage] = []
         gated_held: list[WahaHeldMessage] = []
         fallback: list[WahaInboxMessage] = []
+        healed = 0
         for message in candidates:
             record = records.get((message.session, message.message_id, message.sha256))
             if record is not None and record.terminal:
                 if record.failure_code in WAHA_STABLE_FALLBACK_ELIGIBLE_CODES:
                     fallback.append(message)
+                elif (
+                    record.failure_code in _REVALIDATABLE_FAILURE_CODES
+                    and self._rejection_healed(message, record.failure_code)
+                ):
+                    await self._failures.clear_failure(
+                        session=message.session,
+                        message_id=message.message_id,
+                        sha256=message.sha256,
+                    )
+                    healed += 1
+                    work.append(message)
                 else:
                     # A gate outcome is NOT a processing attempt: the
                     # retry counter is never incremented without an actual
                     # model attempt (recorded=False — the record keeps its
-                    # own attempt count and backoff schedule).
+                    # own attempt count and backoff schedule). terminal=True:
+                    # the route surfaces this hold in the per-message
+                    # `rejected` list so the agent parks it.
                     gated_held.append(
-                        WahaHeldMessage(message, record.failure_code, False)
+                        WahaHeldMessage(
+                            message, record.failure_code, False, terminal=True
+                        )
                     )
             elif record is not None and now < record.next_retry_at:
                 gated_held.append(WahaHeldMessage(message, record.failure_code, False))
@@ -754,6 +826,12 @@ class WahaStableIngestionService:
                 len(gated_held),
                 len(work),
             )
+        if healed:
+            _logger.info(
+                "waha stable ingestion failure gate healed=%d (stale terminal"
+                " records cleared)",
+                healed,
+            )
         if fallback:
             _logger.info(
                 "waha stable ingestion fallback (bounded retries exhausted)"
@@ -764,18 +842,24 @@ class WahaStableIngestionService:
 
     async def _record_failures(
         self, held: Sequence[WahaHeldMessage], batch_id: str
-    ) -> None:
+    ) -> list[WahaHeldMessage]:
         """Persist sanitized failure records (best-effort, never raises).
 
         Only content/model-stage holds (``recorded=True``) consume the
         bounded retry budget; environmental holds stay unrecorded so
         fixing the environment recovers the message immediately.
+        Returns the holds with freshly-terminal records marked
+        ``terminal=True`` (the bump is atomic in the repository, so the
+        returned record's flag is authoritative) — the route surfaces
+        exactly those in the per-message ``rejected`` list.
         """
+        out: list[WahaHeldMessage] = []
         for item in held:
             if not item.recorded:
+                out.append(item)
                 continue
             try:
-                await self._failures.record_failure(
+                record = await self._failures.record_failure(
                     session=item.message.session,
                     message_id=item.message.message_id,
                     sha256=item.message.sha256,
@@ -784,12 +868,18 @@ class WahaStableIngestionService:
                     max_attempts=self._settings.max_attempts,
                     backoff_base_seconds=self._settings.backoff_base_seconds,
                 )
+                terminal = record.terminal and (
+                    record.failure_code not in WAHA_STABLE_FALLBACK_ELIGIBLE_CODES
+                )
+                out.append(replace(item, terminal=item.terminal or terminal))
             except Exception as exc:  # noqa: BLE001 - best-effort diagnostics
                 _logger.error(
                     "waha stable ingestion failure record failed code=%s error_type=%s",
                     item.failure_code,
                     type(exc).__name__,
                 )
+                out.append(item)
+        return out
 
     # -- group processing ---------------------------------------------------
 
@@ -854,7 +944,7 @@ class WahaStableIngestionService:
             held = [
                 WahaHeldMessage(p.message, "identity_exhausted", True) for p in items
             ]
-            await self._record_failures(held, batch_id)
+            held = await self._record_failures(held, batch_id)
             return [], WahaBatchIngestResult(0, 0, 0), held
         except (
             GuardIdentitySecretMismatchError,
@@ -875,7 +965,7 @@ class WahaStableIngestionService:
             held = [
                 WahaHeldMessage(p.message, "registry_conflict", True) for p in items
             ]
-            await self._record_failures(held, batch_id)
+            held = await self._record_failures(held, batch_id)
             return [], WahaBatchIngestResult(0, 0, 0), held
         except Exception as exc:  # noqa: BLE001 - one chat must not abort the batch
             # Sanitized: only the exception TYPE is logged — never the
@@ -1076,7 +1166,7 @@ class WahaStableIngestionService:
                     WahaHeldMessage(p.message, outcome.failure_code, False)
                     for p in uncommitted_passthrough
                 ]
-                await self._record_failures(held, batch_id)
+                held = await self._record_failures(held, batch_id)
                 return persisted, WahaBatchIngestResult(inserted, updated, 0), held
             committed_rows, result, transformed = outcome
             persisted.extend(committed_rows)
