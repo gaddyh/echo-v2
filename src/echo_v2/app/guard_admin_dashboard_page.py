@@ -1067,9 +1067,10 @@ document.addEventListener('click',e=>{
   if(reviewRow&&!e.target.closest('button')){openReviewSample(reviewRow.dataset.reviewSampleId);return}
   const th=e.target.closest('#users th[data-k]');
   if(th){const key=th.dataset.k;state.sortUsers={key,dir:state.sortUsers.key===key?-state.sortUsers.dir:1};renderUsers({available:true,users:state.users,notes:''});return}
-  const issue=e.target.closest('.issue[data-user],.issue[data-worker],.issue[data-upgrade-monitor],#pairing-issue');
+  const upgradeIssue=e.target.closest('.issue[data-upgrade-monitor]');
+  if(upgradeIssue){activateTab('pane-system-health');$('waha-upgrade-monitor').scrollIntoView({behavior:'smooth',block:'start'});return}
+  const issue=e.target.closest('.issue[data-user],.issue[data-worker],#pairing-issue');
   if(issue){
-    if(issue.dataset.upgradeMonitor){activateTab('pane-system-health');$('waha-upgrade-monitor').scrollIntoView({behavior:'smooth',block:'start'});return}
     if(issue.dataset.user){openDrawer(issue.dataset.user);return}
     if(issue.dataset.worker){activateTab('pane-system-health');toggleWorker(issue.dataset.worker);$('workers').closest('.panel').scrollIntoView({behavior:'smooth',block:'start'});return}
     if(issue.id==='pairing-issue'){activateTab('pane-system-health');$('view').value='attention';renderUsers({available:true,users:state.users,notes:''});$('users').closest('.panel').scrollIntoView({behavior:'smooth',block:'start'});return}
