@@ -32,6 +32,8 @@ class WahaSettings:
     chat_metadata_poll_seconds: float = 300.0
     failure_classification_enabled: bool = False
     connecting_stale_seconds: float = 600.0
+    upgrade_monitor_enabled: bool = False
+    upgrade_monitor_interval_seconds: float = 3600.0
 
 
 def load_waha_settings(
@@ -62,6 +64,13 @@ def load_waha_settings(
             "WAHA_FAILURE_CLASSIFICATION_ENABLED", "false"
         ).lower()
         in ("1", "true", "yes"),
+        upgrade_monitor_enabled=source.get(
+            "WAHA_UPGRADE_MONITOR_ENABLED", "false"
+        ).lower()
+        in ("1", "true", "yes"),
+        upgrade_monitor_interval_seconds=float(
+            source.get("WAHA_UPGRADE_MONITOR_INTERVAL_SECONDS", "3600")
+        ),
         connecting_stale_seconds=float(
             source.get("WAHA_CONNECTING_STALE_SECONDS", "600")
         ),

@@ -82,6 +82,7 @@ class OpsHealthRules:
         sections = snapshot.get("sections", {})
         issues = _Issues()
         self._infrastructure(sections, issues)
+        self._waha_upgrade(sections, issues)
         self._verification(sections, issues)
         self._message_delivery(sections, issues)
         self._agent_delivery(sections, issues)
@@ -165,6 +166,40 @@ class OpsHealthRules:
                     f"{round(disk_used / disk_total * 100, 1)}%.",
                     worker_id=worker["worker_id"],
                 )
+
+    def _waha_upgrade(self, sections: dict[str, Any], issues: _Issues) -> None:
+        if "waha_upgrade_monitor" not in sections:
+            return
+        infrastructure = sections.get("waha_infrastructure") or {}
+        active = (infrastructure.get("session_failures") or {}).get(
+            "active_by_category"
+        ) or {}
+        if active.get("upgrade_required", 0) > 0:
+            issues.add(
+                _CRITICAL,
+                "waha_upgrade_required",
+                "waha_upgrade_monitor",
+                f"{active['upgrade_required']} active WhatsApp sessions require an infrastructure upgrade.",
+            )
+        monitor = sections.get("waha_upgrade_monitor") or {}
+        latest = monitor.get("latest") or {}
+        observation = latest.get("observation") or {}
+        if (observation.get("whatsapp") or {}).get("changed") is True:
+            issues.add(
+                _WARNING,
+                "whatsapp_version_changed",
+                "waha_upgrade_monitor",
+                "A new WhatsApp Web version was observed. Check compatibility.",
+            )
+        if (observation.get("waha_release") or {}).get(
+            "changed"
+        ) is True or observation.get("waha_update_available") is True:
+            issues.add(
+                _WARNING,
+                "waha_release_available",
+                "waha_upgrade_monitor",
+                "WAHA release changed or a newer release is available. Validate in Lab; compatibility fix not yet proven.",
+            )
 
     # -- message delivery ---------------------------------------------------------
 

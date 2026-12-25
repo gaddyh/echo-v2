@@ -2865,3 +2865,90 @@ async def test_newsletter_v2_semantic_counts(session_factory, clean_db) -> None:
         "violence": 1,
         "sexual": 1,
     }
+
+
+async def test_waha_upgrade_monitor_persists_and_attention_is_independent(
+    session_factory, clean_db
+) -> None:
+    import httpx
+
+    from echo_v2.persistence.postgres_waha_upgrade_monitor import (
+        PostgresWahaUpgradeMonitor,
+        read_upgrade_checks,
+    )
+    from echo_v2.services.waha_upgrade_monitor import WahaUpgradeProbe
+
+    await _exec(session_factory, "DELETE FROM waha_upgrade_checks")
+    await insert_worker(session_factory, "worker-upgrade")
+    await _exec(
+        session_factory,
+        'UPDATE waha_workers SET resources=\'{"waha_version":"2026.10.1"}\'::jsonb, '
+        "resources_observed_at=:now, last_seen_at=:now WHERE worker_id='worker-upgrade'",
+        {"now": NOW},
+    )
+    clock = _FixedClock(NOW)
+
+    def respond(request):
+        if request.url.host == "web.whatsapp.com":
+            version = 1056491763 if clock.moment == NOW else 1056491764
+            return httpx.Response(200, text=f'"client_revision":{version}')
+        if request.url.path.endswith("/releases/latest"):
+            return httpx.Response(200, json={"tag_name": "2026.11.1"})
+        return httpx.Response(200, json=[])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        probe = WahaUpgradeProbe(client)
+        monitor = PostgresWahaUpgradeMonitor(session_factory, clock=clock)
+        assert await monitor.check_once(probe)
+        assert not await monitor.check_once(probe)
+        clock.moment += timedelta(hours=1)
+        assert await monitor.check_once(probe)
+
+    async with session_factory() as session:
+        section = await read_upgrade_checks(session, NOW - timedelta(days=1))
+    assert len(section["history"]) == 2
+    assert section["latest"]["observation"]["whatsapp"]["changed"] is True
+    assert section["history"][1]["observation"]["waha_update_available"] is True
+    snapshot = await OpsCenterService(
+        session_factory=session_factory,
+        clock=clock,
+        upgrade_monitor_enabled=True,
+    ).snapshot(period="24h")
+    assert snapshot["sections"]["waha_upgrade_monitor"]["latest"] is not None
+
+    def categories(active, wa, release, candidate):
+        snapshot = {
+            "sections": {
+                "waha_infrastructure": {
+                    "available": True,
+                    "session_failures": {
+                        "active_by_category": {"upgrade_required": active}
+                    },
+                },
+                "waha_upgrade_monitor": {
+                    "available": True,
+                    "latest": {
+                        "observation": {
+                            "whatsapp": {"changed": wa},
+                            "waha_release": {"changed": release},
+                            "waha_update_available": candidate,
+                        }
+                    },
+                },
+            }
+        }
+        return {
+            issue["category"] for issue in OpsHealthRules().evaluate(snapshot)["issues"]
+        }
+
+    assert categories(1, False, False, False) == {"waha_upgrade_required"}
+    assert categories(0, True, False, False) == {"whatsapp_version_changed"}
+    assert categories(0, False, True, False) == {"waha_release_available"}
+    assert categories(0, False, False, True) == {"waha_release_available"}
+    assert categories(0, False, False, False) == set()
+    assert categories(1, True, True, True) == {
+        "waha_upgrade_required",
+        "whatsapp_version_changed",
+        "waha_release_available",
+    }
+    await _exec(session_factory, "DELETE FROM waha_upgrade_checks")

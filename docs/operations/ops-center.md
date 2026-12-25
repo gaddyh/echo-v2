@@ -743,3 +743,23 @@ counts or model invocation counts. WFM, judges, notifications and historical
 failures are not part of this queue. The endpoint is a single read-only
 grouped query; it never acquires locks or changes scheduling. Failure is
 shown as unavailable, not zero or a stale snapshot.
+
+### WhatsApp Upgrade Monitor
+
+With `WAHA_UPGRADE_MONITOR_ENABLED=true`, an independent lifespan task checks
+once per hour (configurable), writing a metadata-only observation to
+`waha_upgrade_checks` (30-day retention). It reads the deployed WAHA version
+from the existing worker resources heartbeat, probes the live WhatsApp Web
+revision, checks the latest stable WAHA release, and lists recent default-branch
+commits in WAHA, GOWS Plus, the whatsmeow fork/upstream and Baileys. It also
+observes the dated whatsmeow fork branch heads. External source failures are
+explicitly unknown, never no changes. A read-only GitHub token is optional;
+private repository access requires a suitably scoped token.
+
+Attention Required independently raises active Upgrade Required failures,
+a changed WhatsApp Web version, or a changed/newer WAHA stable release.
+A newer release is a candidate, not evidence that compatibility is fixed.
+The first valid observation is a baseline; a newer stable release than the
+deployed version still raises attention immediately. The monitor panel shows
+the last check and relevant historical rows; ordinary healthy checks are
+persisted for comparison but not shown in history.
