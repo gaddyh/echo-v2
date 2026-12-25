@@ -234,7 +234,7 @@ def test_pyproject_pins_the_newsletter_v2_runtime() -> None:
     for pin in pins:
         assert pin.startswith(expected)
         assert "python_version >= '3.12'" in pin
-    assert NEWSLETTER_V2_PROMPT_VERSION == "newsletter-v2-single-v0.3.1"
+    assert NEWSLETTER_V2_PROMPT_VERSION == "newsletter-v2-single-v0.3.2"
     assert DEFAULT_NEWSLETTER_V2_BATCH_SIZE == 10  # owner-approved
 
 
