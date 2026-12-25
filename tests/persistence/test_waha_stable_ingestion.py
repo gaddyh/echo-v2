@@ -3749,12 +3749,11 @@ async def test_stable_newsletter_survives_private_chat_model_failure(
 # (production incident 2026-12-25: chat_identity_invalid terminal rows)
 # ---------------------------------------------------------------------------
 
-#: A sanitized legacy-format group chat (creator phone + "-" + creation
-#: timestamp) — the exact shape of the production incident message
-#: ACC37AA8751664FC9609368C4BDE52 (worker waha-01-8e3dfc4bab32,
-#: session gaddy-test, chat 972546610653-1492611986@g.us), digits
-#: replaced but the structure identical.
-LEGACY_CHAT = "972506205483-1352614031@g.us"
+#: A synthetic legacy-format group chat (creator phone + "-" + creation
+#: timestamp) — the exact id SHAPE of the production incident (a
+#: legacy group on a deployed worker, 2026-12-25), with synthetic
+#: digits: same structure, no production identifier.
+LEGACY_CHAT = "972509876543-1357924680@g.us"
 
 
 async def test_stable_legacy_group_chat_ingests(session_factory, clean_db) -> None:

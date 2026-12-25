@@ -671,9 +671,10 @@ async def test_agent_e2e_outage_then_recovery_no_loss(seeded, tmp_path) -> None:
 # production state of the 2026-12-25 incident — self-heals.
 # ---------------------------------------------------------------------------
 
-#: A sanitized legacy-format group chat: the shape of the production
-#: incident message (creator phone + "-" + creation timestamp).
-LEGACY_GROUP_CHAT = "972506205483-1352614031@g.us"
+#: A synthetic legacy-format group chat: the id shape of the
+#: production incident (creator phone + "-" + creation timestamp),
+#: with synthetic digits.
+LEGACY_GROUP_CHAT = "972509876543-1357924680@g.us"
 
 
 def _agent_parked(workdir: Path) -> list[tuple[str, str, str]]:
@@ -784,8 +785,8 @@ async def test_agent_e2e_terminal_rejection_parks_and_others_flow(
 async def test_agent_e2e_seeded_terminal_record_self_heals(seeded, tmp_path) -> None:
     """The production incident, end to end: a TERMINAL
     chat_identity_invalid record written by the previous canonicalizer
-    for a legacy-group message (worker waha-01-8e3dfc4bab32, session
-    gaddy-test, 2026-12-25). With the canonicalizer fixed, the agent's
+    for a legacy-group message (a deployed worker's session,
+    2026-12-25). With the canonicalizer fixed, the agent's
     next redelivery self-heals — the record is cleared, the message
     ingests through the normal pseudonymization pipeline and is ACKed
     (no operator database surgery, no parked residue)."""

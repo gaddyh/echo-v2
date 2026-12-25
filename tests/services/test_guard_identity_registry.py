@@ -390,13 +390,13 @@ def test_canonical_chat_identity_accepts_legacy_group_ids() -> None:
     (the id is opaque — no equivalence is inferred between the creator
     phone and the group), while the participant canonicalization keeps
     refusing them (a group is never a person)."""
-    assert canonicalize_chat_identity("972506205483-1352614031@g.us") == (
-        CanonicalParticipantIdentity("resolved", "972506205483-1352614031@g.us")
+    assert canonicalize_chat_identity("972508765432-1580000000@g.us") == (
+        CanonicalParticipantIdentity("resolved", "972508765432-1580000000@g.us")
     )
-    assert canonicalize_chat_identity("972546610653-1492611986@g.us") == (
-        CanonicalParticipantIdentity("resolved", "972546610653-1492611986@g.us")
+    assert canonicalize_chat_identity("972509876543-1357924680@g.us") == (
+        CanonicalParticipantIdentity("resolved", "972509876543-1357924680@g.us")
     )
-    assert canonicalize_participant_identity("972506205483-1352614031@g.us") == (
+    assert canonicalize_participant_identity("972508765432-1580000000@g.us") == (
         CanonicalParticipantIdentity("invalid", None)
     )
 

@@ -194,12 +194,16 @@ _MEDIA_TYPE_TO_KEY = {
 # maps to the same opaque token forever (context consistency) with no
 # plaintext mapping stored anywhere.
 _TEXT_IDENTIFIER_DOMAIN = "guard-text-identifier-v1"
-#: A WhatsApp JID/LID shape (with one optional device suffix). No
-#: digit floor: the known server namespace proves the run is an
-#: identifier, so even a short LID (``123456@lid``) or group id is
-#: always redacted.
+#: A WhatsApp JID/LID shape (with one optional device suffix, and the
+#: optional hyphenated composite user part of LEGACY group ids:
+#: ``<creator-phone>-<creation-timestamp>@g.us`` — the whole JID is one
+#: opaque identifier, so the creator's phone digits are never left
+#: exposed for short components that fall below the phone-digit
+#: threshold). No digit floor: the known server namespace proves the
+#: run is an identifier, so even a short LID (``123456@lid``) or group
+#: id is always redacted.
 _JID_TOKEN = re.compile(
-    r"[0-9]+(?::[0-9]+)?@"
+    r"[0-9]+(?:-[0-9]+)?(?::[0-9]+)?@"
     r"(?:s\.whatsapp\.net|c\.us|lid|g\.us|newsletter)"
 )
 #: A phone-number-shaped run: a leading ``+`` optional, then ≥9 total
