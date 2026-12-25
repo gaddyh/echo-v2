@@ -1037,3 +1037,11 @@ context message is refused locally, never held and never relocated).
   by the evaluation suites separately from ingestion success.
 - **Echo-side child-alias protection** strips alias-replacing mentions
   and re-applies the plan (a local refusal), never a hold.
+
+### WAHA compatibility monitoring
+
+The optional independent `WAHA_UPGRADE_MONITOR_ENABLED` background task
+records hourly external version/repository observations (see Ops Center).
+It uses existing heartbeat resource version data and classified session
+failures. It neither connects to individual WhatsApp sessions nor issues
+management commands, upgrades, restarts, or re-pairing requests.

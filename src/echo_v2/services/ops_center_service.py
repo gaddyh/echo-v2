@@ -307,7 +307,9 @@ class OpsCenterService:
         ai_runtime_config: dict[str, Any] | None = None,
         pricing: PricingService | None = None,
         excluded_chat_ids: frozenset[str] = frozenset(),
+        upgrade_monitor_enabled: bool = False,
     ) -> None:
+        self._upgrade_monitor_enabled = upgrade_monitor_enabled
         self._session_factory = session_factory
         self._excluded_chat_ids = excluded_chat_ids
         self._settings = settings or OpsCenterSettings()
@@ -612,6 +614,23 @@ class OpsCenterService:
                         pass
                     _logger.exception("ops center section failed section=%s", name)
                     sections[name] = {"available": False, "error": type(exc).__name__}
+
+        if self._upgrade_monitor_enabled:
+            from echo_v2.persistence.postgres_waha_upgrade_monitor import (
+                read_upgrade_checks,
+            )
+
+            try:
+                async with self._session_factory() as session:
+                    sections["waha_upgrade_monitor"] = await read_upgrade_checks(
+                        session, since
+                    )
+            except Exception as exc:
+                _logger.exception("WAHA upgrade monitor snapshot failed")
+                sections["waha_upgrade_monitor"] = {
+                    "available": False,
+                    "error": type(exc).__name__,
+                }
 
         sections["overview"] = self._overview(sections)
         return {

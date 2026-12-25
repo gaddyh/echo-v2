@@ -333,6 +333,20 @@ def create_app() -> FastAPI:
     stable_identity_mode = guard_identity_mode == "stable_pseudonymized"
 
     waha_settings = load_waha_settings()
+    from echo_v2.persistence.postgres_waha_upgrade_monitor import (
+        PostgresWahaUpgradeMonitor,
+    )
+
+    upgrade_monitor = (
+        PostgresWahaUpgradeMonitor(
+            repos.session_factory,
+            interval_seconds=waha_settings.upgrade_monitor_interval_seconds,
+            heartbeat_timeout_seconds=waha_settings.heartbeat_timeout_seconds,
+            github_token=os.environ.get("WAHA_UPGRADE_MONITOR_GITHUB_TOKEN", ""),
+        )
+        if waha_settings.upgrade_monitor_enabled
+        else None
+    )
     waha_provisioner = WahaProvisioner(
         sessions=repos.waha_sessions,
         settings=waha_settings,
@@ -2233,6 +2247,7 @@ def create_app() -> FastAPI:
         cognitive_prompt_sha256 = ""
     ops_center_service = OpsCenterService(
         session_factory=repos.session_factory,
+        upgrade_monitor_enabled=waha_settings.upgrade_monitor_enabled,
         excluded_chat_ids=excluded_chat_ids,
         settings=ops_center_settings,
         pricing=pricing_service,
@@ -2680,6 +2695,11 @@ def create_app() -> FastAPI:
                 waha_chat_metadata_sync.run_loop()
             )
             _logger.info("WAHA chat metadata sync loop started")
+        upgrade_monitor_task = (
+            asyncio.create_task(upgrade_monitor.run_loop())
+            if upgrade_monitor is not None
+            else None
+        )
         if ops_metrics_recorder is not None:
             ops_metrics_task = asyncio.create_task(ops_metrics_recorder.run())
             ops_gauge_task = asyncio.create_task(_sample_ops_gauges())
@@ -2775,6 +2795,12 @@ def create_app() -> FastAPI:
         yield
 
         # Shutdown: cancel the loops.
+        if upgrade_monitor_task is not None:
+            upgrade_monitor_task.cancel()
+            try:
+                await upgrade_monitor_task
+            except asyncio.CancelledError:
+                pass
         if baileys_event_consumer_task is not None:
             baileys_event_consumer_task.cancel()
             try:

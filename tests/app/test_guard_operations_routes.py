@@ -945,6 +945,21 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
     if (elements.get('pane-system-health').hidden !== false || !workersScrolled) {
       throw new Error('attention issue did not reveal the System Health tab and workers panel');
     }
+    renderIssues({issues:[{category:'waha_release_available',severity:'warning',
+      subsystem:'waha_upgrade_monitor',message:'New WAHA release available'}]}, {});
+    if (!elements.get('issues').innerHTML.includes('data-upgrade-monitor="true"') ||
+        !elements.get('issues').innerHTML.includes('WAHA release available')) {
+      throw new Error('WAHA release warning did not render independently of user failures');
+    }
+    activateTab('pane-errors-incidents');
+    let monitorScrolled = false;
+    document.getElementById('waha-upgrade-monitor').scrollIntoView = () => {monitorScrolled = true};
+    listeners.click({target: {closest(selector) {
+      return selector === '.issue[data-upgrade-monitor]' ? {dataset: {upgradeMonitor:'true'}} : null;
+    }}});
+    if (elements.get('pane-system-health').hidden !== false || !monitorScrolled) {
+      throw new Error('WAHA upgrade warning did not open the monitor panel');
+    }
     let requested = '';
     let scrolled = false;
     document.getElementById('judge-evaluation-browser').scrollIntoView = () => {scrolled = true};
