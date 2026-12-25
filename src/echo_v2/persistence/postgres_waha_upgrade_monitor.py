@@ -74,6 +74,13 @@ class PostgresWahaUpgradeMonitor:
                     "ORDER BY checked_at DESC LIMIT 1"
                 )
             )
+            old_wppconnect = await session.scalar(
+                text(
+                    "SELECT observation->'wppconnect'->>'version' FROM waha_upgrade_checks "
+                    "WHERE observation->'wppconnect'->>'version' IS NOT NULL "
+                    "ORDER BY checked_at DESC LIMIT 1"
+                )
+            )
             old_branches = await session.scalar(
                 text(
                     "SELECT observation->'fork_branches'->'heads' FROM waha_upgrade_checks "
@@ -135,7 +142,12 @@ class PostgresWahaUpgradeMonitor:
                 ).mappings()
             ]
             annotate_observation(
-                observation, workers, old_whatsapp, old_branches, old_release
+                observation,
+                workers,
+                old_whatsapp,
+                old_branches,
+                old_release,
+                old_wppconnect,
             )
             await session.execute(
                 text(
@@ -180,7 +192,7 @@ async def read_upgrade_checks(
         await session.execute(
             text(
                 "SELECT checked_at, active_failures, new_failures, observation FROM waha_upgrade_checks "
-                "WHERE checked_at >= :since AND (active_failures > 0 OR new_failures > 0 OR observation->'whatsapp'->>'changed' = 'true' OR observation->'waha_release'->>'changed' = 'true' OR observation->>'waha_update_available' = 'true') "
+                "WHERE checked_at >= :since AND (active_failures > 0 OR new_failures > 0 OR observation->'whatsapp'->>'changed' = 'true' OR observation->'wppconnect'->>'changed' = 'true' OR observation->'waha_release'->>'changed' = 'true' OR observation->>'waha_update_available' = 'true') "
                 "ORDER BY checked_at DESC LIMIT 720"
             ),
             {"since": since},
