@@ -1605,6 +1605,7 @@ def create_app() -> FastAPI:
             max_new_messages=int(os.environ.get("GUARD_MAX_NEW_MESSAGES", "40")),
             identity_mode=guard_identity_mode,
         )
+    guard_analysis_concurrency = int(os.environ.get("GUARD_ANALYSIS_CONCURRENCY", "1"))
     simple_worker = GuardSimpleAnalysisWorker(
         state_repo=repos.guard_chat_state,
         processor=simple_processor,
@@ -1612,6 +1613,7 @@ def create_app() -> FastAPI:
         users=user_repo,
         exposure_repo=repos.guard_exposure_assessments,
         chat_lock=PostgresGuardChatLock(repos.session_factory),
+        analysis_concurrency=guard_analysis_concurrency,
         poll_interval_seconds=float(
             os.environ.get("GUARD_SIMPLE_ANALYSIS_POLL_INTERVAL", "10")
         ),
@@ -2748,6 +2750,9 @@ def create_app() -> FastAPI:
         if guard_simple_enabled:
             guard_simple_worker_task = asyncio.create_task(simple_worker.run_loop())
             _logger.info("Baseline B parent-attention worker loop started")
+            _logger.info(
+                "Guard chat analysis concurrency=%d", guard_analysis_concurrency
+            )
         elif guard_shadow_enabled and chat_analysis_enabled:
             guard_worker_task = asyncio.create_task(guard_worker.run_loop())
             _logger.info("Guard shadow analysis worker loop started")

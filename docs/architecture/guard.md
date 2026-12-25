@@ -99,6 +99,20 @@ bounded, day-scoped batches:
   to the pool while potentially holding the lock. Judge execution stays on
   the outbox and never blocks analyzer batches. Different chats lock
   independently.
+- **Bounded chat concurrency**: `GUARD_ANALYSIS_CONCURRENCY` (default 1,
+  serial operation) controls the number of distinct chat analyses in a
+  single worker process, shared between private, group and newsletter.
+  A bounded semaphore covers the full per-chat processing attempt, including
+  lock, checkpoint and failure backoff; a failed chat does not cancel
+  unrelated work. The poll limit remains 20, and each poll finishes before
+  the next; queued tasks take a slot as earlier tasks finish. Cancellation
+  cancels and joins the remaining tasks, including those waiting for slots.
+  There is no additional queue or new claim mechanism. The setting is
+  per-process, not a distributed rate limit. Tune against PostgreSQL
+  connection usage (each active advisory lock owns a connection), model
+  rate limits, memory and decision/notification correctness before increasing
+  production concurrency. It does not change batch sizes or the judge
+  outbox concurrency.
 - **Checkpoint**: messages are marked processed only after ALL required
   analyzer results (Security, and Exposure when required) are durably
   persisted — the atomic batch commit below persists both assessments,

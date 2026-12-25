@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -13,6 +14,7 @@ from echo_v2.domain.guard_simple import (
     SimpleConversation,
     SimpleConversationMessage,
 )
+from echo_v2.persistence.guard_chat_lock import InMemoryGuardChatLock
 from echo_v2.persistence.guard_repositories import InMemoryGuardChatStateRepository
 from echo_v2.persistence.guard_simple_repositories import (
     InMemoryGuardSimpleAssessmentCommitRepository,
@@ -643,3 +645,74 @@ async def test_v2_analyzer_failure_backs_off_without_alert() -> None:
     assert evaluator.newsletter_calls == []
     state = await states.get("child", CHANNEL)
     assert state.next_analysis_reason == "analysis_failure_backoff"
+
+
+async def test_private_group_and_newsletter_v2_share_concurrent_poll():
+    states = InMemoryGuardChatStateRepository()
+    await arm(states, CHANNEL)
+    await arm(states, "dm@lid")
+    await states.upsert_on_message(
+        child_user_id="child",
+        chat_id="group@g.us",
+        observed_at=NOW,
+        next_analysis_at=NOW,
+        pending_since=NOW,
+        connection_id="connection",
+        is_group=True,
+    )
+    entered = set()
+    all_entered = asyncio.Event()
+
+    async def rendezvous(chat_id):
+        entered.add(chat_id)
+        if len(entered) == 3:
+            all_entered.set()
+        await asyncio.wait_for(all_entered.wait(), timeout=3)
+
+    class ConcurrentSecurity(FakeSecurityProcessor):
+        async def process_with_context(self, **kwargs):
+            await rendezvous(kwargs["chat_id"])
+            return await super().process_with_context(**kwargs)
+
+    class ConcurrentNewsletter(FakeNewsletterV2Processor):
+        async def process_with_context(self, **kwargs):
+            await rendezvous(kwargs["chat_id"])
+            return await super().process_with_context(**kwargs)
+
+    security = ConcurrentSecurity()
+    v1 = FakeNewsletterProcessor()
+    v2 = ConcurrentNewsletter(
+        assessment=NewsletterAssessment(
+            parent_should_know=False,
+            summary="s",
+            evidence_message_ids=(),
+            reason="r",
+            child_user_id="child",
+            connection_id="connection",
+            chat_id=CHANNEL,
+            chat_type="channel",
+            created_at=NOW,
+        ),
+        completed=("m1",),
+    )
+    assessments = InMemoryGuardSimpleAssessmentRepository()
+    commit = InMemoryGuardSimpleAssessmentCommitRepository(states, assessments)
+    worker = GuardSimpleAnalysisWorker(
+        state_repo=states,
+        processor=security,
+        commit_repo=commit,
+        users=FakeUsers(),
+        newsletter_processor=v1,
+        newsletter_v2_processor=v2,
+        chat_lock=InMemoryGuardChatLock(),
+        analysis_concurrency=3,
+    )
+    assert await worker.run_once()
+    assert sorted(security.calls) == ["dm@lid", "group@g.us"]
+    assert v1.calls == []
+    assert v2.calls == [CHANNEL]
+    assert len(assessments.assessments) == 2
+    assert [a.chat_id for a in commit.newsletter_assessments] == [CHANNEL]
+    for chat_id in entered:
+        state = await states.get("child", chat_id)
+        assert state.last_analyzed_version == state.activity_version

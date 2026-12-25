@@ -13,6 +13,7 @@ from echo_v2.domain.guard_simple import (
     SafetyAssessment,
     SimpleConversation,
 )
+from echo_v2.persistence.guard_chat_lock import InMemoryGuardChatLock
 from echo_v2.persistence.guard_exposure_repositories import (
     InMemoryGuardExposureAssessmentRepository,
 )
@@ -878,3 +879,152 @@ async def test_worker_exposure_delivery_failure_marks_and_reraises() -> None:
     )
 
     assert await worker.run_once()
+
+
+async def _concurrent_worker(chat_ids, processor, **kwargs):
+    states = InMemoryGuardChatStateRepository()
+    for chat_id in chat_ids:
+        await states.upsert_on_message(
+            child_user_id="child",
+            chat_id=chat_id,
+            observed_at=NOW,
+            next_analysis_at=NOW,
+            pending_since=NOW,
+            connection_id="connection",
+        )
+    assessments = InMemoryGuardSimpleAssessmentRepository()
+    worker = GuardSimpleAnalysisWorker(
+        state_repo=states,
+        processor=processor,
+        commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(states, assessments),
+        users=FakeUsers(),
+        **kwargs,
+    )
+    return worker, states, assessments
+
+
+@pytest.mark.parametrize("concurrency", [1, 3])
+async def test_poll_respects_chat_concurrency_and_processes_each_chat_once(concurrency):
+    chat_ids = [f"chat-{i}@lid" for i in range(6)]
+    saturated = asyncio.Event()
+    release = asyncio.Event()
+
+    class GatedProcessor(FakeProcessor):
+        def __init__(self):
+            super().__init__()
+            self.active = 0
+            self.peak = 0
+            self.started = []
+
+        async def process_with_context(self, **kwargs):
+            self.started.append(kwargs["chat_id"])
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            if self.active == concurrency:
+                saturated.set()
+            try:
+                await release.wait()
+                return await super().process_with_context(**kwargs)
+            finally:
+                self.active -= 1
+
+    processor = GatedProcessor()
+    options = {} if concurrency == 1 else {"analysis_concurrency": concurrency}
+    worker, states, assessments = await _concurrent_worker(
+        chat_ids, processor, chat_lock=InMemoryGuardChatLock(), **options
+    )
+    poll = asyncio.create_task(worker.run_once())
+    try:
+        await asyncio.wait_for(saturated.wait(), timeout=3)
+        assert processor.active == concurrency
+        assert len(processor.started) == concurrency
+    finally:
+        release.set()
+        await asyncio.wait_for(poll, timeout=3)
+    assert processor.peak == concurrency
+    assert sorted(processor.started) == sorted(chat_ids)
+    assert sorted(a.chat_id for a in assessments.assessments) == sorted(chat_ids)
+    for chat_id in chat_ids:
+        state = await states.get("child", chat_id)
+        assert state.last_analyzed_version == state.activity_version
+
+
+async def test_concurrent_poll_isolates_failure_and_skips_locked_chat():
+    lock = InMemoryGuardChatLock()
+    worker, states, assessments = await _concurrent_worker(
+        ["failing@lid", "healthy@lid", "locked@lid"],
+        ChatFailingProcessor("failing@lid"),
+        chat_lock=lock,
+        analysis_concurrency=3,
+    )
+    async with lock.try_acquire(
+        child_user_id="child", chat_id="locked@lid"
+    ) as acquired:
+        assert acquired
+        assert await worker.run_once()
+        assert [a.chat_id for a in assessments.assessments] == ["healthy@lid"]
+        failed = await states.get("child", "failing@lid")
+        blocked = await states.get("child", "locked@lid")
+        assert failed.next_analysis_reason == "analysis_failure_backoff"
+        assert blocked.next_analysis_at == NOW
+        assert blocked.last_analyzed_version < blocked.activity_version
+    assert await worker.run_once()
+    assert sorted(a.chat_id for a in assessments.assessments) == [
+        "healthy@lid",
+        "locked@lid",
+    ]
+
+
+@pytest.mark.parametrize("child_cancels", [False, True])
+async def test_concurrent_poll_cancellation_releases_all_locks(child_cancels):
+    lock = InMemoryGuardChatLock()
+    chat_ids = ["first@lid", "second@lid"]
+    saturated = asyncio.Event()
+    never = asyncio.Event()
+    active = set()
+
+    class BlockingProcessor(FakeProcessor):
+        async def process_with_context(self, **kwargs):
+            chat_id = kwargs["chat_id"]
+            active.add(chat_id)
+            if len(active) == 2:
+                saturated.set()
+            try:
+                await saturated.wait()
+                if child_cancels and chat_id == "first@lid":
+                    raise asyncio.CancelledError()
+                await never.wait()
+            finally:
+                active.remove(chat_id)
+
+    worker, states, assessments = await _concurrent_worker(
+        chat_ids, BlockingProcessor(), chat_lock=lock, analysis_concurrency=2
+    )
+    poll = asyncio.create_task(worker.run_once())
+    try:
+        await asyncio.wait_for(saturated.wait(), timeout=3)
+        if not child_cancels:
+            poll.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(poll, timeout=3)
+    finally:
+        if not poll.done():
+            poll.cancel()
+            await asyncio.gather(poll, return_exceptions=True)
+    assert not active
+    assert not assessments.assessments
+    for chat_id in chat_ids:
+        state = await states.get("child", chat_id)
+        assert state.next_analysis_at == NOW
+        assert state.next_analysis_reason != "analysis_failure_backoff"
+        async with lock.try_acquire(child_user_id="child", chat_id=chat_id) as acquired:
+            assert acquired
+
+
+@pytest.mark.parametrize(
+    ("concurrency", "error"),
+    [(0, "at least 1"), (2, "per-chat lock")],
+)
+async def test_invalid_analysis_concurrency_rejected(concurrency, error):
+    with pytest.raises(ValueError, match=error):
+        await _concurrent_worker([], FakeProcessor(), analysis_concurrency=concurrency)

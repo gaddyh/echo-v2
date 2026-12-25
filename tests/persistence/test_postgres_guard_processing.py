@@ -856,3 +856,49 @@ async def test_postgres_guard_chat_lock_invalidates_connection_on_cancelled_acqu
         child_user_id="child", chat_id=CHAT
     ) as reacquired:
         assert reacquired is True
+
+
+async def test_concurrent_worker_holds_distinct_postgres_locks(
+    session_factory, clean_db
+):
+    """Three real advisory locks remain held throughout overlapping chat work."""
+    from tests.services.test_guard_simple_worker import (
+        FakeProcessor,
+        _concurrent_worker,
+    )
+
+    lock = PostgresGuardChatLock(session_factory)
+    chat_ids = ["private@lid", "group@g.us", "other@lid"]
+    entered = set()
+    all_entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingProcessor(FakeProcessor):
+        async def process_with_context(self, **kwargs):
+            entered.add(kwargs["chat_id"])
+            if len(entered) == len(chat_ids):
+                all_entered.set()
+            await release.wait()
+            return await super().process_with_context(**kwargs)
+
+    worker, states, assessments = await _concurrent_worker(
+        chat_ids, BlockingProcessor(), chat_lock=lock, analysis_concurrency=3
+    )
+    poll = asyncio.create_task(worker.run_once())
+    try:
+        await asyncio.wait_for(all_entered.wait(), timeout=10)
+        # Independent DB sessions cannot take any of the active chat locks.
+        for chat_id in chat_ids:
+            async with lock.try_acquire(
+                child_user_id="child", chat_id=chat_id
+            ) as acquired:
+                assert not acquired
+    finally:
+        release.set()
+        await asyncio.wait_for(poll, timeout=10)
+    assert sorted(a.chat_id for a in assessments.assessments) == sorted(chat_ids)
+    for chat_id in chat_ids:
+        state = await states.get("child", chat_id)
+        assert state.last_analyzed_version == state.activity_version
+        async with lock.try_acquire(child_user_id="child", chat_id=chat_id) as acquired:
+            assert acquired

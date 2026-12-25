@@ -13,6 +13,7 @@ reconstruction, and shadow mode (no additional notifications).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from datetime import datetime, timedelta, timezone
@@ -29,6 +30,7 @@ from echo_v2.persistence.alerted_incident_repository import (
     InMemoryAlertedIncidentRepository,
 )
 from echo_v2.persistence.chat_repositories import InMemoryMessageRepository
+from echo_v2.persistence.guard_chat_lock import InMemoryGuardChatLock
 from echo_v2.persistence.guard_repositories import (
     InMemoryGuardChatStateRepository,
     InMemoryGuardianChildLinkRepository,
@@ -243,6 +245,7 @@ class CognitiveHarness:
         cognitive_judge: Any | None = None,
         cognitive_judge_sample_rate: float = 1.0,
         potential_missed_queue_id: str = "",
+        analysis_concurrency: int = 1,
     ) -> None:
         from echo_v2.persistence.guard_exposure_repositories import (
             InMemoryGuardExposureAssessmentRepository,
@@ -341,6 +344,8 @@ class CognitiveHarness:
             universal_processor=self.processor,
             incident_evaluator=self.tracker,
             pipeline_events=self.events,
+            chat_lock=InMemoryGuardChatLock(),
+            analysis_concurrency=analysis_concurrency,
             **judge_kwargs,
         )
 
@@ -1483,3 +1488,64 @@ def test_default_universal_mode_stays_byte_identical() -> None:
         analyzer=StaticAnalyzer(),
     )
     assert processor._analysis_mode == "universal"
+
+
+async def test_concurrent_cognitive_runs_isolate_evidence_and_telemetry():
+    both_started = asyncio.Event()
+    discovery_count = 0
+
+    class ConcurrentProvider(FakeProvider):
+        async def complete_structured(self, **kwargs):
+            nonlocal discovery_count
+            if kwargs["schema_name"] == "situation_discovery":
+                discovery_count += 1
+                if discovery_count == 2:
+                    both_started.set()
+                await asyncio.wait_for(both_started.wait(), timeout=3)
+            return await super().complete_structured(**kwargs)
+
+    harness = CognitiveHarness(
+        chat=PRIVATE, provider=ConcurrentProvider(), analysis_concurrency=2
+    )
+    await harness.seed()
+    for index in range(3):
+        await harness.messages.save(
+            Message(
+                id=f"group-m{index}",
+                user_id="child",
+                connection_id="connection",
+                chat_id=GROUP["chat_id"],
+                provider_message_id=f"group-provider-{index}",
+                direction=MessageDirection.INBOUND,
+                sender_id="peer",
+                sender_name="Dani",
+                timestamp=NOW - timedelta(minutes=3 - index),
+                message_type="text",
+                text=f"Group message {index}",
+            )
+        )
+    await harness.states.upsert_on_message(
+        child_user_id="child",
+        chat_id=GROUP["chat_id"],
+        observed_at=NOW,
+        pending_since=NOW,
+        next_analysis_at=NOW,
+        connection_id="connection",
+        chat_name=GROUP["chat_name"],
+        is_group=True,
+    )
+    assert await harness.worker.run_once()
+    assert discovery_count == 2
+    by_chat = {a.chat_id: a for a in harness.assessments.assessments}
+    assert set(by_chat) == {PRIVATE["chat_id"], GROUP["chat_id"]}
+    for chat_id, prefix in [(PRIVATE["chat_id"], "m"), (GROUP["chat_id"], "group-m")]:
+        assessment = by_chat[chat_id]
+        assert assessment.parent_should_know is True
+        assert assessment.evidence_message_ids
+        assert all(mid.startswith(prefix) for mid in assessment.evidence_message_ids)
+        assert (
+            assessment.diagnostics["cognitive_calls_by_stage"]["cognitive_parent_draft"]
+            == 1
+        )
+        state = await harness.states.get("child", chat_id)
+        assert state.last_analyzed_version == state.activity_version
