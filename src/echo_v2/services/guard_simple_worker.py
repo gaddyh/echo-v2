@@ -166,6 +166,7 @@ class GuardSimpleAnalysisWorker:
         exposure_delivery: ExposureDelivery | None = None,
         incident_evaluator: IncidentEvaluator | None = None,
         poll_interval_seconds: float = 10.0,
+        analysis_concurrency: int = 1,
         excluded_chat_ids: frozenset[str] = frozenset(),
         pipeline_events: PipelineEventRepository | None = None,
         security_judge: GuardJudge | None = None,
@@ -199,6 +200,12 @@ class GuardSimpleAnalysisWorker:
         self._exposure_delivery = exposure_delivery
         self._incident_evaluator = incident_evaluator
         self._poll_interval = poll_interval_seconds
+        if analysis_concurrency < 1:
+            raise ValueError("analysis_concurrency must be at least 1")
+        if analysis_concurrency > 1 and chat_lock is None:
+            raise ValueError("concurrent Guard analysis requires a per-chat lock")
+        self._analysis_concurrency = analysis_concurrency
+        self._analysis_slots = asyncio.Semaphore(analysis_concurrency)
         self._excluded = excluded_chat_ids
         self._pipeline_events = pipeline_events
         self._chat_lock = chat_lock
@@ -282,15 +289,11 @@ class GuardSimpleAnalysisWorker:
     def set_incident_evaluator(self, evaluator: IncidentEvaluator) -> None:
         self._incident_evaluator = evaluator
 
-    async def run_once(self, *, limit: int = 20) -> bool:
-        due = await self._state.list_due(datetime.now(timezone.utc), limit=limit)
-        if due:
-            _logger.info("guard simple poll due_count=%d limit=%d", len(due), limit)
-        touched = False
-        for chat in due:
-            if chat.chat_id in self._excluded:
-                touched = True
-                continue
+    async def _process_due_chat(self, chat: GuardChatState) -> None:
+        """Own one slot through the existing per-chat lock, commit and retry."""
+        if chat.chat_id in self._excluded:
+            return
+        async with self._analysis_slots:
             try:
                 await self._process(chat)
             except asyncio.CancelledError:
@@ -302,7 +305,28 @@ class GuardSimpleAnalysisWorker:
                     chat.chat_id,
                 )
                 await self._defer_failed_chat(chat)
-            touched = True
+
+    async def run_once(self, *, limit: int = 20) -> bool:
+        due = await self._state.list_due(datetime.now(timezone.utc), limit=limit)
+        if due:
+            _logger.info("guard simple poll due_count=%d limit=%d", len(due), limit)
+        touched = bool(due)
+        if self._analysis_concurrency == 1:
+            # Preserve the original serial operation and ordering by default.
+            for chat in due:
+                await self._process_due_chat(chat)
+        else:
+            tasks = [asyncio.create_task(self._process_due_chat(chat)) for chat in due]
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                # gather propagates a child's cancellation without necessarily
+                # cancelling its siblings. Do not leave work running after
+                # run_once exits (including shutdown while waiting for slots).
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
         if self._incident_evaluator is not None:
             # Incident Tracker is active — skip legacy reconciliation to avoid
             # duplicate alerts from the old evidence-diff delivery path.
