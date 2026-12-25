@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import logging
 import re
 from datetime import datetime
@@ -22,6 +24,7 @@ WATCH_REPOS = (
 )
 _REVISION = re.compile(r'["\']?client_revision["\']?\s*[:=]\s*["\']?(\d{6,15})\b')
 _VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
+_REGISTRY_VERSION = re.compile(r"2\.3000\.\d{6,15}(?:-(?:alpha|beta))?")
 
 
 def whatsapp_revision(body: str) -> str | None:
@@ -80,6 +83,37 @@ class WahaUpgradeProbe:
             }
         except (httpx.HTTPError, ValueError) as exc:
             return {"version": None, "error": type(exc).__name__}
+
+    async def wppconnect(self) -> dict[str, Any]:
+        """Independent third-party registry; never substitute for the live revision."""
+        try:
+            data = await self._github(
+                "/repos/wppconnect-team/wa-version/contents/versions.json",
+                {"ref": "main"},
+            )
+            if not isinstance(data, dict) or data.get("encoding") != "base64":
+                raise ValueError("invalid registry file")
+            registry = json.loads(base64.b64decode(data["content"]))
+            version = registry["currentVersion"]
+            if not isinstance(version, str) or not _REGISTRY_VERSION.fullmatch(version):
+                raise ValueError("invalid registry version")
+            entries = registry["versions"]
+            if not isinstance(entries, list):
+                raise TypeError("invalid registry history")
+            released_at = next(
+                (
+                    row.get("released")
+                    for row in entries
+                    if isinstance(row, dict) and row.get("version") == version
+                ),
+                None,
+            )
+            # The pointer can advance before its matching history entry appears.
+            if not isinstance(released_at, str):
+                released_at = None
+            return {"version": version, "released_at": released_at, "error": None}
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            return {"version": None, "released_at": None, "error": type(exc).__name__}
 
     async def release(self) -> dict[str, Any]:
         try:
@@ -165,8 +199,9 @@ class WahaUpgradeProbe:
     async def collect(
         self, since: datetime, repo_since: dict[str, datetime] | None = None
     ) -> dict[str, Any]:
-        whatsapp, release, branches, *repos = await asyncio.gather(
+        whatsapp, registry, release, branches, *repos = await asyncio.gather(
             self.whatsapp(),
+            self.wppconnect(),
             self.release(),
             self.fork_branches(),
             *(
@@ -176,6 +211,7 @@ class WahaUpgradeProbe:
         )
         return {
             "whatsapp": whatsapp,
+            "wppconnect": registry,
             "waha_release": release,
             "fork_branches": branches,
             "repositories": repos,
@@ -188,6 +224,7 @@ def annotate_observation(
     last_whatsapp: str | None,
     last_branches: dict[str, str] | None,
     last_release: str | None,
+    last_wppconnect: str | None = None,
 ) -> dict[str, Any]:
     current = observation["whatsapp"]["version"]
     observation["whatsapp"]["previous_version"] = last_whatsapp
@@ -196,6 +233,15 @@ def annotate_observation(
         if current is not None and last_whatsapp is not None
         else None
     )
+    registry = observation.get("wppconnect")
+    if registry is not None:
+        registry_version = registry.get("version")
+        registry["previous_version"] = last_wppconnect
+        registry["changed"] = (
+            registry_version != last_wppconnect
+            if registry_version is not None and last_wppconnect is not None
+            else None
+        )
     heads = observation["fork_branches"]["heads"]
     observation["fork_branches"]["changed"] = (
         sorted(name for name, sha in heads.items() if last_branches.get(name) != sha)
