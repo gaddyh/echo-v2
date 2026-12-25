@@ -2,7 +2,7 @@
 
 Echo owns evidence collection, orchestration, persistence and
 notifications; GuardMyTeen owns the AI runtime, prompts, contracts and
-semantic validation (frozen Newsletter V2 v0.3.1, architecture B:
+semantic validation (frozen Newsletter V2 v0.3.2, architecture B:
 one model, independent per-post decisions, owner-approved batch size
 10, consumed through the immutable ``guardmyteen_ai`` Git commit pin
 in ``pyproject.toml``). This module never reimplements the analyzer,
@@ -99,7 +99,7 @@ __all__ = [
 _logger = logging.getLogger("echo_v2.services.guard_newsletter_v2")
 
 #: The pinned ``guardmyteen_ai`` dependency revision (pyproject.toml
-#: direct reference) that carries the finalized Newsletter V2 v0.3.1
+#: direct reference) that carries the finalized Newsletter V2 v0.3.2
 #: runtime merged with the identity-pseudonymization line and the
 #: partial-pseudonymization policy. d386fa7 merges the
 #: immutable-context-anchor fix (0d345fa — previous messages are
@@ -108,13 +108,15 @@ _logger = logging.getLogger("echo_v2.services.guard_newsletter_v2")
 #: the batch; Newsletter V2 modules unchanged). Asserted against
 #: pyproject.toml in tests so the recorded revision can never drift
 #: from the installed pin.
-NEWSLETTER_V2_PACKAGE_REVISION = "d386fa74585064b5a1b565c3a14166c27e5954e8"
+#: f7b1019 layers the high-precision Newsletter V2 v0.3.2 prompt on
+#: d386fa7 without changing cognitive or identity runtime code.
+NEWSLETTER_V2_PACKAGE_REVISION = "f7b1019f69187c421f039b65abf32906684dcee4"
 
 #: The Echo adapter version — bumped when the adapter mapping changes.
 NEWSLETTER_V2_ANALYZER_VERSION = "2026-12-24.1"
 
 #: Prompt-version namespace: equals the pinned runtime's own frozen
-#: prompt version (``newsletter-v2-single-v0.3.1``).
+#: prompt version (``newsletter-v2-single-v0.3.2``).
 NEWSLETTER_V2_PROMPT_VERSION = str(VERSION_SINGLE)
 
 #: Owner-approved analyzer batch size (posts per model call).

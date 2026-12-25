@@ -67,7 +67,10 @@ prod = [
     # files, the merge keeps newsletter_v2 byte-identical to 99aad97
     # and the cognitive/identity modules byte-identical to 89e8a67,
     # and the package's offline suite (240 tests) passes on the merge.
-    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@d386fa74585064b5a1b565c3a14166c27e5954e8 ; python_version >= '3.12'",
+    # f7b1019 upgrades only Newsletter V2 to v0.3.2, layered on the
+    # exact previous production pin d386fa7 to preserve all cognitive
+    # and identity runtime fixes.
+    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@f7b1019f69187c421f039b65abf32906684dcee4 ; python_version >= '3.12'",
 ]
 dev = [
     "pytest>=7.0",
@@ -90,7 +93,7 @@ dev = [
     "langsmith==0.16.7",
     "google-genai>=1.0.0",
     "pyyaml>=6.0",
-    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@d386fa74585064b5a1b565c3a14166c27e5954e8 ; python_version >= '3.12'",
+    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@f7b1019f69187c421f039b65abf32906684dcee4 ; python_version >= '3.12'",
 ]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

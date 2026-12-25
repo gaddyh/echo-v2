@@ -121,8 +121,8 @@ Migrations: `src/echo_v2/persistence/alembic/versions/` (head
   not approved; nothing activates stable mode automatically). The
   Newsletter Guard V2 arm (`GUARD_NEWSLETTER_ANALYZER_V2_ENABLED`,
   default off; per-post decisions through the finalized GuardMyTeen
-  Newsletter V2 runtime pinned at `d386fa7` (the merged integration
-  pin incl. the immutable-context-anchor fix), safe link inspection via
+  Newsletter V2 runtime pinned at `f7b1019` (v0.3.2, layered on the
+  merged integration pin incl. the immutable-context-anchor fix), safe link inspection via
   the shared SSRF-safe fetcher with DNS-rebinding IP pinning, the
   privacy-safe cross-child shared link cache, per-post retry
   orchestration with the five operational states, and window-level
