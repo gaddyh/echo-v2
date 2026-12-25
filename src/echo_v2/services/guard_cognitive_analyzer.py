@@ -165,7 +165,9 @@ _logger = logging.getLogger("echo_v2.services.guard_cognitive_analyzer")
 #: deterministically; inputs frozen, v2 stage and cognitive policy
 #: untouched), so production cost/quality impact is confirmed by
 #: post-deploy monitoring, not by declaration.
-COGNITIVE_PACKAGE_REVISION = "d386fa74585064b5a1b565c3a14166c27e5954e8"
+#: f7b1019 upgrades the Newsletter V2 prompt only; the cognitive and
+#: identity runtime is byte-identical to d386fa7.
+COGNITIVE_PACKAGE_REVISION = "f7b1019f69187c421f039b65abf32906684dcee4"
 
 #: The Echo adapter version — bumped when the adapter mapping changes.
 COGNITIVE_GUARD_ANALYZER_VERSION = "2026-12-21.1"

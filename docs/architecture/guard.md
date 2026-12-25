@@ -781,14 +781,16 @@ the V2 pipeline INSTEAD of the v1 newsletter arm: every channel post is
 an independent broadcast item with its own decision, consumed from the
 finalized GuardMyTeen Newsletter V2 runtime (architecture B — one
 model, independent per-post decisions, prompt
-`newsletter-v2-single-v0.3.1`, owner-approved batch size 10) through
+`newsletter-v2-single-v0.3.2`, owner-approved batch size 10) through
 the immutable `guardmyteen_ai` Git commit pin in `pyproject.toml`
-(`d386fa7…` — the merge of the Newsletter V2 line, the
+(`f7b1019…` — the v0.3.2 newsletter-only prompt upgrade on top of
+`d386fa7…`, which merged the Newsletter V2 line, the
 identity-pseudonymization line, the partial-pseudonymization policy
 and the immutable-context-anchor fix 0d345fa: identity-plan mentions
 anchored to previous (immutable) context messages are refused locally
-under the partial policy instead of holding the batch — Newsletter V2
-modules unchanged; see `services/guard_newsletter_v2.py`
+under the partial policy instead of holding the batch. The v0.3.2
+upgrade leaves cognitive and identity runtime code unchanged; see
+`services/guard_newsletter_v2.py`
 `NEWSLETTER_V2_PACKAGE_REVISION`, asserted against pyproject in tests).
 GuardMyTeen owns the AI runtime, prompts, contracts and semantic
 validation; Echo owns evidence collection, orchestration, persistence
