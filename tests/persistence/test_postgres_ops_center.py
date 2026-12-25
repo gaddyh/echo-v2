@@ -2870,6 +2870,9 @@ async def test_newsletter_v2_semantic_counts(session_factory, clean_db) -> None:
 async def test_waha_upgrade_monitor_persists_and_attention_is_independent(
     session_factory, clean_db
 ) -> None:
+    import base64
+    import json
+
     import httpx
 
     from echo_v2.persistence.postgres_waha_upgrade_monitor import (
@@ -2892,6 +2895,20 @@ async def test_waha_upgrade_monitor_persists_and_attention_is_independent(
         if request.url.host == "web.whatsapp.com":
             version = 1056491763 if clock.moment == NOW else 1056491764
             return httpx.Response(200, text=f'"client_revision":{version}')
+        if request.url.path.endswith("/contents/versions.json"):
+            version = (
+                "2.3000.1060740457-alpha"
+                if clock.moment == NOW
+                else "2.3000.1060740458-alpha"
+            )
+            registry = {"currentVersion": version, "versions": []}
+            return httpx.Response(
+                200,
+                json={
+                    "encoding": "base64",
+                    "content": base64.b64encode(json.dumps(registry).encode()).decode(),
+                },
+            )
         if request.url.path.endswith("/releases/latest"):
             return httpx.Response(200, json={"tag_name": "2026.11.1"})
         return httpx.Response(200, json=[])
@@ -2908,6 +2925,8 @@ async def test_waha_upgrade_monitor_persists_and_attention_is_independent(
         section = await read_upgrade_checks(session, NOW - timedelta(days=1))
     assert len(section["history"]) == 2
     assert section["latest"]["observation"]["whatsapp"]["changed"] is True
+    assert section["latest"]["observation"]["wppconnect"]["changed"] is True
+    assert section["history"][1]["observation"]["wppconnect"]["changed"] is None
     assert section["history"][1]["observation"]["waha_update_available"] is True
     snapshot = await OpsCenterService(
         session_factory=session_factory,
@@ -2916,7 +2935,7 @@ async def test_waha_upgrade_monitor_persists_and_attention_is_independent(
     ).snapshot(period="24h")
     assert snapshot["sections"]["waha_upgrade_monitor"]["latest"] is not None
 
-    def categories(active, wa, release, candidate):
+    def categories(active, wa, release, candidate, registry=False):
         snapshot = {
             "sections": {
                 "waha_infrastructure": {
@@ -2930,6 +2949,7 @@ async def test_waha_upgrade_monitor_persists_and_attention_is_independent(
                     "latest": {
                         "observation": {
                             "whatsapp": {"changed": wa},
+                            "wppconnect": {"changed": registry},
                             "waha_release": {"changed": release},
                             "waha_update_available": candidate,
                         }
@@ -2946,6 +2966,7 @@ async def test_waha_upgrade_monitor_persists_and_attention_is_independent(
     assert categories(0, False, True, False) == {"waha_release_available"}
     assert categories(0, False, False, True) == {"waha_release_available"}
     assert categories(0, False, False, False) == set()
+    assert categories(0, False, False, False, True) == {"whatsapp_registry_changed"}
     assert categories(1, True, True, True) == {
         "waha_upgrade_required",
         "whatsapp_version_changed",

@@ -958,6 +958,23 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
         !elements.get('issues').innerHTML.includes('WAHA release available')) {
       throw new Error('WAHA release warning did not render independently of user failures');
     }
+    renderIssues({issues:[{category:'whatsapp_registry_changed',severity:'warning',
+      subsystem:'waha_upgrade_monitor',message:'Registry changed'}]}, {});
+    if (!elements.get('issues').innerHTML.includes('data-upgrade-monitor="true"') ||
+        !elements.get('issues').innerHTML.includes('WhatsApp registry version changed')) {
+      throw new Error('registry warning did not independently render');
+    }
+    renderWahaUpgrade({available:true, latest:{checked_at:'2026-12-25T02:32:56Z',
+      observation:{whatsapp:{version:null,error:'HTTPStatusError'},
+        wppconnect:{version:'2.3000.1060740457-alpha',changed:true},waha_release:{version:'2026.11.1'}}},
+      history:[{checked_at:'2026-12-25T02:32:56Z',active_failures:0,new_failures:0,
+        observation:{whatsapp:{},waha_release:{}}}]});
+    const monitor = elements.get('waha-upgrade-body').innerHTML;
+    if (!monitor.includes('WhatsApp Web: Unknown') ||
+        !monitor.includes('2.3000.1060740457-alpha (changed)') ||
+        !monitor.includes('WPPConnect registry')) {
+      throw new Error('registry and live version must render separately including old history');
+    }
     activateTab('pane-errors-incidents');
     let monitorScrolled = false;
     document.getElementById('waha-upgrade-monitor').scrollIntoView = () => {monitorScrolled = true};
