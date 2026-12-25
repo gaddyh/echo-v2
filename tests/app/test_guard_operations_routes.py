@@ -752,14 +752,21 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
     """
     render = """
     renderLiveQueue({available: true, generated_at: '2026-12-25T12:00:00Z',
-      channels: {private: {waiting: 11, processing: 13, locked: 2, retry: 14},
-                 group: {waiting: 21, processing: 23, locked: 3, retry: 24},
-                 newsletter: {waiting: 31, processing: 33, locked: 4, retry: 34}},
-      total: {waiting: 63, processing: 69, locked: 9, retry: 72}});
+      channels: {private: {pending: 40, waiting: 11, processing: 13, locked: 2, retry: 14},
+                 group: {pending: 71, waiting: 21, processing: 23, locked: 3, retry: 24},
+                 newsletter: {pending: 102, waiting: 31, processing: 33, locked: 4, retry: 34}},
+      total: {pending: 213, waiting: 63, processing: 69, locked: 9, retry: 72}});
     const live = elements.get('live-queue-body').innerHTML;
     if (!live.includes('Newsletter') || !live.includes('<td>33</td>') ||
         !live.includes('<td>69</td>') || !live.includes('Processing')) {
       throw new Error('live queue channel/status totals did not render');
+    }
+    if (!live.includes('<th>Channel</th><th>Waiting</th><th>Processing</th><th>Locked</th><th>Retry</th>') ||
+        live.includes('<th>Pending</th>') || live.includes('<td>213</td>') ||
+        (live.match(/<td>/g) || []).length !== 16 ||
+        !live.includes('<td>63</td>') || !live.includes('<td>9</td>') ||
+        !live.includes('<td>72</td>')) {
+      throw new Error('live queue must show exactly four mutually exclusive status columns');
     }
     renderLiveQueue(null);
     if (elements.get('live-queue-body').innerHTML.includes('<td>33</td>')) {
