@@ -738,6 +738,9 @@ The worker's excluded chat IDs are excluded.
 - Retry: scheduled technical failure or incomplete evidence retry (due
   retries are a subset).
 
+The UI displays only the four mutually exclusive states. The endpoint retains
+the aggregate `pending` count for compatibility.
+
 Completed checkpoints are not pending. These are chat counts, not message
 counts or model invocation counts. WFM, judges, notifications and historical
 failures are not part of this queue. The endpoint is a single read-only

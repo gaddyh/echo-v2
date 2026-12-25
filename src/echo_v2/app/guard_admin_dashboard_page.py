@@ -201,7 +201,7 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 
 <section class="panel" id="attention-panel"><h2>Attention required <span class="muted" id="issue-count"></span></h2><div id="issues"></div></section>
 
-<section class="panel" id="live-analyzer-queue"><h2>Live analyzer queue <span id="live-queue-time" class="muted"></span></h2><div id="live-queue-body" aria-live="polite">Loading…</div><details><summary>What the states mean</summary><p class="muted">Pending: at least one activity version beyond the last checkpoint. Waiting: pending and unclaimed, including collection interval and ready backlog (due shown in parentheses). Processing: worker holds the chat analysis lock. Locked: a worker skipped the chat because its current lock is occupied; the original worker may still be processing it. Retry: scheduled technical or evidence retry (due shown in parentheses). A chat appears in exactly one state. All children, independent of dashboard filters; excludes WFM and judges.</p></details></section>
+<section class="panel" id="live-analyzer-queue"><h2>Live analyzer queue <span id="live-queue-time" class="muted"></span></h2><div id="live-queue-body" aria-live="polite">Loading…</div><details><summary>What the states mean</summary><p class="muted">Waiting: unclaimed chats with activity beyond the last checkpoint, including collection interval, ready backlog and missing schedule (subsets shown in parentheses). Processing: worker holds the chat analysis lock. Locked: a worker skipped the chat because its current lock is occupied; the original worker may still be processing it. Retry: scheduled technical or evidence retry (due shown in parentheses). A chat appears in exactly one state. All children, independent of dashboard filters; excludes WFM and judges.</p></details></section>
 
 <nav class="tabs" role="tablist" aria-label="Dashboard sections"><button type="button" role="tab" id="tab-system-health" class="tab active" aria-controls="pane-system-health" aria-selected="true">System Health</button><button type="button" role="tab" id="tab-ai-quality" class="tab" aria-controls="pane-ai-quality" aria-selected="false" tabindex="-1">AI Quality</button><button type="button" role="tab" id="tab-costs-performance" class="tab" aria-controls="pane-costs-performance" aria-selected="false" tabindex="-1">Costs & Performance</button><button type="button" role="tab" id="tab-errors-incidents" class="tab" aria-controls="pane-errors-incidents" aria-selected="false" tabindex="-1">Errors & Incidents</button></nav>
 <section class="tab-pane" id="pane-system-health" role="tabpanel" aria-labelledby="tab-system-health">
@@ -321,7 +321,7 @@ const RANK={worker_offline:0,worker_degraded:1,worker_unassigned:2,worker_starti
 
 function renderLiveQueue(d){
   if(!d?.available){$('live-queue-time').textContent='Unavailable';$('live-queue-body').innerHTML=unavailable('Live analyzer queue');return}
-  const keys=['pending','waiting','processing','locked','retry'];
+  const keys=['waiting','processing','locked','retry'];
   const value=(counts,k)=>{
     if(k==='waiting'&&counts){
       const parts=[];
@@ -334,7 +334,7 @@ function renderLiveQueue(d){
     return num(counts?.[k]);
   };
   const row=(label,counts)=>'<tr><th scope="row">'+esc(label)+'</th>'+keys.map(k=>'<td>'+value(counts,k)+'</td>').join('')+'</tr>';
-  $('live-queue-body').innerHTML='<div class="table-wrap"><table class="table"><thead><tr><th>Channel</th><th>Pending</th><th>Waiting</th><th>Processing</th><th>Locked</th><th>Retry</th></tr></thead><tbody>'+row('Private',d.channels?.private)+row('Group',d.channels?.group)+row('Newsletter',d.channels?.newsletter)+row('Total',d.total)+'</tbody></table></div>';
+  $('live-queue-body').innerHTML='<div class="table-wrap"><table class="table"><thead><tr><th>Channel</th><th>Waiting</th><th>Processing</th><th>Locked</th><th>Retry</th></tr></thead><tbody>'+row('Private',d.channels?.private)+row('Group',d.channels?.group)+row('Newsletter',d.channels?.newsletter)+row('Total',d.total)+'</tbody></table></div>';
   $('live-queue-time').textContent='Updated '+fmt(d.generated_at);
 }
 let liveQueueLoading=false;
