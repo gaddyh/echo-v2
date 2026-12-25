@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import text
 
+from echo_v2.persistence.guard_chat_lock import PostgresGuardChatLock
 from echo_v2.persistence.postgres_ops_metrics import PostgresOpsMetricsRepository
 from echo_v2.persistence.postgres_waha_event_inbox import (
     PostgresWahaEventInboxRepository,
@@ -214,6 +215,150 @@ def _service(session_factory, **overrides) -> OpsCenterService:
         settings=settings,
         clock=_FixedClock(NOW),
     )
+
+
+async def test_live_analyzer_queue_counts_actual_locks_and_retry_states(
+    session_factory, clean_db
+) -> None:
+    child = await insert_user(session_factory, "+972500009001")
+    other = await insert_user(session_factory, "+972500009002")
+    later = NOW + timedelta(minutes=20)
+    due = NOW - timedelta(seconds=5)
+    # Same JID for different children is two independent Guard chats.
+    rows = [
+        (child, "same@lid", False, later, "fixed_parent_attention_quiet_period", 0),
+        (other, "same@lid", False, due, "bounded_batch_backlog", 0),
+        (child, "ready@g.us", True, due, None, 0),
+        (child, "failure@g.us", True, due, "analysis_failure_backoff", 0),
+        (child, "media@newsletter", True, later, "incomplete_media_evidence", 0),
+        (child, "evidence@newsletter", False, due, "awaiting_evidence_retry", 0),
+        (child, "completed@lid", False, due, "analysis_failure_backoff", 1),
+        (child, "unscheduled@lid", False, None, None, 0),
+        (child, "idle@lid", False, None, None, 1),
+        (child, "excluded@lid", False, due, None, 0),
+    ]
+    for owner, jid, group, at, reason, checkpoint in rows:
+        await _exec(
+            session_factory,
+            """
+            INSERT INTO guard_chat_state
+                (child_user_id, chat_id, is_group, activity_version,
+                 last_analyzed_version, last_message_at, next_analysis_at,
+                 next_analysis_reason)
+            VALUES (:owner, :jid, :group, 1, :checkpoint, :now, :at, :reason)
+            """,
+            {
+                "owner": owner,
+                "jid": jid,
+                "group": group,
+                "checkpoint": checkpoint,
+                "now": NOW,
+                "at": at,
+                "reason": reason,
+            },
+        )
+    service = OpsCenterService(
+        session_factory=session_factory,
+        clock=_FixedClock(NOW),
+        excluded_chat_ids=frozenset({"excluded@lid"}),
+    )
+    lock = PostgresGuardChatLock(session_factory)
+    async with lock.try_acquire(child_user_id=child, chat_id="failure@g.us") as held:
+        assert held
+        snapshot = await service.live_analyzer_queue()
+        assert snapshot["available"]
+        assert snapshot["generated_at"] == NOW.isoformat()
+        assert snapshot["channels"] == {
+            "private": {
+                "waiting": 3,
+                "processing": 0,
+                "locked": 0,
+                "retry": 0,
+                "ready": 1,
+                "backlog": 1,
+                "unscheduled": 1,
+                "retry_due": 0,
+                "pending": 3,
+            },
+            "group": {
+                "waiting": 1,
+                "processing": 1,
+                "locked": 0,
+                "retry": 0,
+                "ready": 1,
+                "backlog": 0,
+                "unscheduled": 0,
+                "retry_due": 0,
+                "pending": 2,
+            },
+            "newsletter": {
+                "waiting": 0,
+                "processing": 0,
+                "locked": 0,
+                "retry": 2,
+                "ready": 0,
+                "backlog": 0,
+                "unscheduled": 0,
+                "retry_due": 1,
+                "pending": 2,
+            },
+        }
+        assert snapshot["total"] == {
+            "waiting": 4,
+            "processing": 1,
+            "locked": 0,
+            "retry": 2,
+            "ready": 2,
+            "backlog": 1,
+            "unscheduled": 1,
+            "retry_due": 1,
+            "pending": 7,
+        }
+        # Real contention produces the worker's metadata-only event. The
+        # chat moves to Locked, not both Locked and Processing.
+        await _exec(
+            session_factory,
+            """
+            INSERT INTO pipeline_events (event_name, pipeline, status,
+                                         user_id_hash, chat_id_hash)
+            VALUES ('guard.analysis.lock_busy', 'guard_analysis', 'skipped',
+                    :child, 'failure@g.us')
+            """,
+            {"child": child},
+        )
+        contested = await service.live_analyzer_queue()
+        assert contested["channels"]["group"]["processing"] == 0
+        assert contested["channels"]["group"]["locked"] == 1
+        assert contested["total"]["pending"] == 7
+    # A historic lock-busy event cannot keep a released/reacquired chat locked.
+    released = await service.live_analyzer_queue()
+    assert released["channels"]["group"]["locked"] == 0
+    assert released["channels"]["group"]["retry"] == 1
+    async with lock.try_acquire(child_user_id=child, chat_id="failure@g.us") as held:
+        assert held
+        reacquired = await service.live_analyzer_queue()
+        assert reacquired["channels"]["group"]["locked"] == 0
+        assert reacquired["channels"]["group"]["processing"] == 1
+
+
+async def test_live_analyzer_queue_empty_database(session_factory, clean_db) -> None:
+    snapshot = await _service(session_factory).live_analyzer_queue()
+    assert snapshot["available"]
+    assert snapshot["total"] == dict.fromkeys(
+        (
+            "waiting",
+            "processing",
+            "locked",
+            "retry",
+            "ready",
+            "backlog",
+            "unscheduled",
+            "retry_due",
+            "pending",
+        ),
+        0,
+    )
+    assert set(snapshot["channels"]) == {"private", "group", "newsletter"}
 
 
 async def test_snapshot_with_mixed_provider_fleet(session_factory, clean_db) -> None:
@@ -2664,13 +2809,21 @@ async def test_newsletter_v2_semantic_counts(session_factory, clean_db) -> None:
     for index, (state, decision, categories, severity, evidence, updated) in enumerate(
         [
             (
-                "fully_assessed", True, ["violence", "violence", "sexual"],
-                "high", "sufficient", NOW,
+                "fully_assessed",
+                True,
+                ["violence", "violence", "sexual"],
+                "high",
+                "sufficient",
+                NOW,
             ),
             ("partially_assessed", False, [], "none", "unavailable", NOW),
             ("awaiting_evidence", None, ["violence"], None, "pending", NOW),
             (
-                "fully_assessed", True, ["violence"], "high", "sufficient",
+                "fully_assessed",
+                True,
+                ["violence"],
+                "high",
+                "sufficient",
                 NOW - timedelta(days=2),
             ),
         ]

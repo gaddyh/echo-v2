@@ -713,3 +713,33 @@ flow stops), follow `BAILEYS_INCIDENT_COOKBOOK.md` — it documents the
 separate `echo-whatsapp-connector` service, its Render deployment, and
 the incident decision tree. There is no WAHA equivalent cookbook yet
 (known documentation gap).
+
+
+### Live analyzer queue
+
+The Operations Center global live queue polls the admin-only, no-store
+`/api/debug/guard/admin/live-analyzer-queue` endpoint every five seconds
+while the page is visible and auto-refresh is enabled. It is independent of
+historical filters. Each pending `guard_chat_state` child/chat pair (activity
+version exceeds checkpoint) appears exactly once, grouped by private,
+group or newsletter (newsletter JID suffix takes precedence over group flag).
+The worker's excluded chat IDs are excluded.
+
+- Waiting: unclaimed pending activity (collection interval, ready work, or
+  missing schedule). The ready, bounded-batch backlog and unscheduled
+  counts are descriptive subsets, not additional chats.
+- Processing: a granted per-chat Guard advisory lock, without observed
+  contention.
+- Locked: a worker actually skipped a chat on its try-lock and that same
+  lock is still held. This is observed contention, not proof that the
+  original owner is stalled. Old contention events are excluded after
+  release/reacquisition. The worker emits a metadata-only
+  `guard.analysis.lock_busy` event on a failed acquisition.
+- Retry: scheduled technical failure or incomplete evidence retry (due
+  retries are a subset).
+
+Completed checkpoints are not pending. These are chat counts, not message
+counts or model invocation counts. WFM, judges, notifications and historical
+failures are not part of this queue. The endpoint is a single read-only
+grouped query; it never acquires locks or changes scheduling. Failure is
+shown as unavailable, not zero or a stale snapshot.

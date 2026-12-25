@@ -24,6 +24,13 @@ def _service() -> OpsCenterService:
     )
 
 
+async def test_live_analyzer_queue_unavailable_on_query_failure() -> None:
+    result = await _service().live_analyzer_queue()
+    assert result["available"] is False
+    assert "generated_at" in result
+    assert "channels" not in result
+
+
 def test_user_health_worker_states_are_distinct() -> None:
     """A missing assignment, a stale heartbeat, a degraded-but-alive
     worker and a starting worker are DISTINCT operational states —

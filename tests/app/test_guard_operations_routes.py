@@ -103,6 +103,16 @@ class FakeOpsSnapshot:
         self.calls.append(kwargs)
         return {**self.payload, "period": kwargs.get("period", "24h")}
 
+    async def live_analyzer_queue(self):
+        self.calls.append({"live_analyzer_queue": True})
+        return {
+            "available": True,
+            "generated_at": "2026-11-27T12:00:00+00:00",
+            "channels": {
+                "private": {"scheduled": 3, "ready": 2, "processing": 1, "retry": 0}
+            },
+        }
+
     async def ai_execution_history(self, **kwargs):
         self.calls.append(kwargs)
         return {
@@ -741,6 +751,20 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
     globalThis.clearTimeout = () => 0;
     """
     render = """
+    renderLiveQueue({available: true, generated_at: '2026-12-25T12:00:00Z',
+      channels: {private: {waiting: 11, processing: 13, locked: 2, retry: 14},
+                 group: {waiting: 21, processing: 23, locked: 3, retry: 24},
+                 newsletter: {waiting: 31, processing: 33, locked: 4, retry: 34}},
+      total: {waiting: 63, processing: 69, locked: 9, retry: 72}});
+    const live = elements.get('live-queue-body').innerHTML;
+    if (!live.includes('Newsletter') || !live.includes('<td>33</td>') ||
+        !live.includes('<td>69</td>') || !live.includes('Processing')) {
+      throw new Error('live queue channel/status totals did not render');
+    }
+    renderLiveQueue(null);
+    if (elements.get('live-queue-body').innerHTML.includes('<td>33</td>')) {
+      throw new Error('live queue displayed stale counts after failure');
+    }
     renderGuard({
       available: true,
       security: {committed: 1, parent_should_know_true: 1, parent_should_know_false: 0, parent_should_know_null: 0},
@@ -1439,6 +1463,23 @@ async def test_admin_route_requires_admin_session_and_returns_snapshot() -> None
     assert ops.calls == [
         {"period": "1h", "provider": "waha", "worker_id": "w1", "user_id": None}
     ]
+
+
+async def test_live_analyzer_queue_is_admin_only_and_uncached() -> None:
+    sessions = InMemoryWaitingListSessionRepository()
+    tokens = WaitingListTokenService(sessions)
+    admin, _ = await tokens.issue(user_id="admin")
+    guardian, _ = await tokens.issue(user_id="guardian")
+    ops = FakeOpsSnapshot()
+    async with _client(FakeOperationsService(), tokens, {"admin"}, ops) as client:
+        path = "/api/debug/guard/admin/live-analyzer-queue"
+        assert (await client.get(path)).status_code == 401
+        assert (await client.get(path, cookies={"wls": guardian})).status_code == 401
+        response = await client.get(path, cookies={"wls": admin})
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["channels"]["private"]["processing"] == 1
+    assert ops.calls == [{"live_analyzer_queue": True}]
 
 
 async def test_ai_execution_history_is_admin_only_and_bounded() -> None:

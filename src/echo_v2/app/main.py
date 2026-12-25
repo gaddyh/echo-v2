@@ -2231,6 +2231,7 @@ def create_app() -> FastAPI:
         cognitive_prompt_sha256 = ""
     ops_center_service = OpsCenterService(
         session_factory=repos.session_factory,
+        excluded_chat_ids=excluded_chat_ids,
         settings=ops_center_settings,
         pricing=pricing_service,
         ai_runtime_config={

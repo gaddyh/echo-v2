@@ -383,6 +383,15 @@ class GuardSimpleAnalysisWorker:
                     chat.child_user_id,
                     chat.chat_id,
                 )
+                await self._record_event(
+                    PipelineEvent(
+                        event_name="guard.analysis.lock_busy",
+                        pipeline="guard_analysis",
+                        status="skipped",
+                        user_id_hash=chat.child_user_id,
+                        chat_id_hash=chat.chat_id,
+                    )
+                )
                 return "locked"
             return await self._process_locked(chat, child_name, started)
 

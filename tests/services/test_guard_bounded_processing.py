@@ -388,10 +388,21 @@ async def test_concurrent_workers_on_same_chat_skip_while_lock_held() -> None:
         analyzer=analyzer,
         chat_lock=lock,
     )
+    events = []
+
+    class RecordingEvents:
+        async def record(self, event):
+            events.append(event)
+
+    worker._pipeline_events = RecordingEvents()
     first = asyncio.create_task(worker._process(await make_due(states)))
     await inside_analysis.wait()
     second = await worker._process(await make_due(states))
     assert second == "locked"
+    busy_events = [e for e in events if e.event_name == "guard.analysis.lock_busy"]
+    assert len(busy_events) == 1
+    assert busy_events[0].status == "skipped"
+    assert busy_events[0].chat_id_hash == CHAT
     assert await first == "committed"
     assert len(analyzer.conversations) == 1
     assert len(assessments.assessments) == 1
