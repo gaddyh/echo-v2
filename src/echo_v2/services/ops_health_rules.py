@@ -191,6 +191,13 @@ class OpsHealthRules:
                 "waha_upgrade_monitor",
                 "A new WhatsApp Web version was observed. Check compatibility.",
             )
+        if (observation.get("wppconnect") or {}).get("changed") is True:
+            issues.add(
+                _WARNING,
+                "whatsapp_registry_changed",
+                "waha_upgrade_monitor",
+                "WPPConnect reports a new WhatsApp Web registry version (may be alpha/beta); live rollout is not confirmed.",
+            )
         if (observation.get("waha_release") or {}).get(
             "changed"
         ) is True or observation.get("waha_update_available") is True:
