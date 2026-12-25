@@ -306,8 +306,10 @@ class OpsCenterService:
         clock: Callable[[], datetime] | None = None,
         ai_runtime_config: dict[str, Any] | None = None,
         pricing: PricingService | None = None,
+        excluded_chat_ids: frozenset[str] = frozenset(),
     ) -> None:
         self._session_factory = session_factory
+        self._excluded_chat_ids = excluded_chat_ids
         self._settings = settings or OpsCenterSettings()
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._ai_runtime_config = ai_runtime_config or {}
@@ -358,6 +360,100 @@ class OpsCenterService:
             self._cache[key] = result
             self._cache_at[key] = self._clock()
         return result
+
+    async def live_analyzer_queue(self) -> dict[str, Any]:
+        """Current Guard chat backlog, independent of historical filters.
+
+        The SQL reproduces guard_chat_lock._lock_key (first 15 SHA-256 hex
+        digits, UTF-8). A failed lock attempt is current contention only
+        while the same lock is still held, not a historic failure. The
+        worker uses try-lock, so "locked" means it was skipped due to an
+        occupied lock, not that a DB transaction is blocked.
+        """
+        now = self._clock()
+        channels = ("private", "group", "newsletter")
+        states = ("waiting", "processing", "locked", "retry")
+        keys = (*states, "ready", "backlog", "unscheduled", "retry_due", "pending")
+        counts = {channel: dict.fromkeys(keys, 0) for channel in channels}
+        try:
+            async with self._session_factory() as session:
+                rows = await self._rows(
+                    session,
+                    """
+                    WITH active_locks AS (
+                        SELECT DISTINCT
+                               (l.classid::bigint << 32) | l.objid::bigint AS lock_key,
+                               a.xact_start AS acquired_since
+                          FROM pg_locks l
+                          LEFT JOIN pg_stat_activity a ON a.pid = l.pid
+                         WHERE l.locktype = 'advisory'
+                           AND l.granted AND l.mode = 'ExclusiveLock' AND l.objsubid = 1
+                           AND l.database = (SELECT oid FROM pg_database
+                                            WHERE datname = current_database())
+                    ), classified AS (
+                        SELECT CASE WHEN c.chat_id LIKE '%@newsletter' THEN 'newsletter'
+                                    WHEN c.is_group THEN 'group'
+                                    ELSE 'private' END AS channel,
+                               CASE
+                                 WHEN l.lock_key IS NOT NULL AND EXISTS (
+                                     SELECT 1 FROM pipeline_events e
+                                      WHERE e.pipeline = 'guard_analysis'
+                                        AND e.event_name = 'guard.analysis.lock_busy'
+                                        AND e.status = 'skipped'
+                                        AND e.user_id_hash = c.child_user_id::text
+                                        AND e.chat_id_hash = c.chat_id
+                                        AND e.created_at >= l.acquired_since
+                                 ) THEN 'locked'
+                                 WHEN l.lock_key IS NOT NULL THEN 'processing'
+                                 WHEN c.next_analysis_at IS NOT NULL
+                                      AND c.next_analysis_reason IN (
+                                     'analysis_failure_backoff',
+                                     'incomplete_media_evidence',
+                                     'awaiting_evidence_retry'
+                                 ) THEN 'retry'
+                                 ELSE 'waiting'
+                               END AS state,
+                               c.next_analysis_at, c.next_analysis_reason
+                          FROM guard_chat_state c
+                          LEFT JOIN active_locks l ON l.lock_key =
+                              CAST(('x' || left(encode(sha256(convert_to(
+                                  'guard-analysis:' || c.child_user_id::text ||
+                                  ':' || c.chat_id, 'UTF8')), 'hex'), 15))
+                                  AS bit(60))::bigint
+                         WHERE c.activity_version > c.last_analyzed_version
+                           AND c.chat_id <> ALL(CAST(:excluded AS text[]))
+                    )
+                    SELECT channel, state, count(*) AS count,
+                           count(*) FILTER (WHERE state = 'waiting'
+                               AND next_analysis_at <= :now) AS ready,
+                           count(*) FILTER (WHERE state = 'waiting'
+                               AND next_analysis_reason = 'bounded_batch_backlog'
+                               AND next_analysis_at <= :now) AS backlog,
+                           count(*) FILTER (WHERE state = 'waiting'
+                               AND next_analysis_at IS NULL) AS unscheduled,
+                           count(*) FILTER (WHERE state = 'retry'
+                               AND next_analysis_at <= :now) AS retry_due
+                      FROM classified GROUP BY channel, state
+                    """,
+                    {"now": now, "excluded": sorted(self._excluded_chat_ids)},
+                )
+        except Exception:
+            _logger.exception("live analyzer queue query failed")
+            return {"available": False, "generated_at": now.isoformat()}
+        for row in rows:
+            channel_counts = counts[row["channel"]]
+            channel_counts[row["state"]] = row["count"]
+            channel_counts["pending"] += row["count"]
+            for key in ("ready", "backlog", "unscheduled", "retry_due"):
+                channel_counts[key] += row[key]
+        return {
+            "available": True,
+            "generated_at": now.isoformat(),
+            "channels": counts,
+            "total": {
+                key: sum(counts[channel][key] for channel in channels) for key in keys
+            },
+        }
 
     async def user_detail(self, user_id: str) -> dict[str, Any]:
         """Per-user drill-down (operational detail, no raw message content)."""

@@ -532,6 +532,18 @@ def build_guard_operations_router(
             headers=_headers(),
         )
 
+    @router.get("/api/debug/guard/admin/live-analyzer-queue")
+    async def admin_live_analyzer_queue(
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+    ) -> JSONResponse:
+        await _require_admin(wls)
+        if ops_center_service is None:
+            raise HTTPException(status_code=503, detail="ops center unavailable")
+        return JSONResponse(
+            content=jsonable_encoder(await ops_center_service.live_analyzer_queue()),
+            headers=_headers(),
+        )
+
     @router.get("/api/debug/guard/admin/judges")
     async def admin_guard_judges(
         wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),

@@ -201,6 +201,8 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;color:#2a78d0}
 
 <section class="panel" id="attention-panel"><h2>Attention required <span class="muted" id="issue-count"></span></h2><div id="issues"></div></section>
 
+<section class="panel" id="live-analyzer-queue"><h2>Live analyzer queue <span id="live-queue-time" class="muted"></span></h2><div id="live-queue-body" aria-live="polite">Loading…</div><details><summary>What the states mean</summary><p class="muted">Pending: at least one activity version beyond the last checkpoint. Waiting: pending and unclaimed, including collection interval and ready backlog (due shown in parentheses). Processing: worker holds the chat analysis lock. Locked: a worker skipped the chat because its current lock is occupied; the original worker may still be processing it. Retry: scheduled technical or evidence retry (due shown in parentheses). A chat appears in exactly one state. All children, independent of dashboard filters; excludes WFM and judges.</p></details></section>
+
 <nav class="tabs" role="tablist" aria-label="Dashboard sections"><button type="button" role="tab" id="tab-system-health" class="tab active" aria-controls="pane-system-health" aria-selected="true">System Health</button><button type="button" role="tab" id="tab-ai-quality" class="tab" aria-controls="pane-ai-quality" aria-selected="false" tabindex="-1">AI Quality</button><button type="button" role="tab" id="tab-costs-performance" class="tab" aria-controls="pane-costs-performance" aria-selected="false" tabindex="-1">Costs & Performance</button><button type="button" role="tab" id="tab-errors-incidents" class="tab" aria-controls="pane-errors-incidents" aria-selected="false" tabindex="-1">Errors & Incidents</button></nav>
 <section class="tab-pane" id="pane-system-health" role="tabpanel" aria-labelledby="tab-system-health">
 
@@ -316,6 +318,33 @@ const ISSUE_LABELS={worker_offline:'Worker unavailable',worker_degraded:'Worker 
 const ATTENTION=new Set(['worker_offline','worker_degraded','worker_unassigned','worker_starting','processing_failures','disconnected','status_stale','ingestion_backlog','awaiting_pairing','provisioning']);
 const RANK={worker_offline:0,worker_degraded:1,worker_unassigned:2,worker_starting:3,processing_failures:4,disconnected:5,status_stale:6,ingestion_backlog:7,awaiting_pairing:8,provisioning:9,connected_processing:10,unknown:11};
 
+function renderLiveQueue(d){
+  if(!d?.available){$('live-queue-time').textContent='Unavailable';$('live-queue-body').innerHTML=unavailable('Live analyzer queue');return}
+  const keys=['pending','waiting','processing','locked','retry'];
+  const value=(counts,k)=>{
+    if(k==='waiting'&&counts){
+      const parts=[];
+      if(counts.ready)parts.push(num(counts.ready)+' ready');
+      if(counts.backlog)parts.push(num(counts.backlog)+' backlog');
+      if(counts.unscheduled)parts.push(num(counts.unscheduled)+' unscheduled');
+      return num(counts.waiting)+(parts.length?' <span class="muted">('+parts.join(', ')+')</span>':'');
+    }
+    if(k==='retry'&&counts?.retry_due)return num(counts.retry)+' <span class="muted">('+num(counts.retry_due)+' due)</span>';
+    return num(counts?.[k]);
+  };
+  const row=(label,counts)=>'<tr><th scope="row">'+esc(label)+'</th>'+keys.map(k=>'<td>'+value(counts,k)+'</td>').join('')+'</tr>';
+  $('live-queue-body').innerHTML='<div class="table-wrap"><table class="table"><thead><tr><th>Channel</th><th>Pending</th><th>Waiting</th><th>Processing</th><th>Locked</th><th>Retry</th></tr></thead><tbody>'+row('Private',d.channels?.private)+row('Group',d.channels?.group)+row('Newsletter',d.channels?.newsletter)+row('Total',d.total)+'</tbody></table></div>';
+  $('live-queue-time').textContent='Updated '+fmt(d.generated_at);
+}
+let liveQueueLoading=false;
+async function loadLiveQueue(){
+  if(liveQueueLoading)return;
+  liveQueueLoading=true;
+  try{
+    const r=await fetch('/api/debug/guard/admin/live-analyzer-queue',{cache:'no-store'});
+    renderLiveQueue(r.ok?await r.json():null);
+  }catch{renderLiveQueue(null)}finally{liveQueueLoading=false}
+}
 async function loadSnapshot(){
   const q=new URLSearchParams({period:$('period').value,provider:$('provider').value});
   if($('worker').value)q.set('worker_id',$('worker').value);
@@ -1044,7 +1073,7 @@ document.addEventListener('keydown',e=>{
   activateTab(TABS[next][1]);const btn=$(TABS[next][0]);if(btn.focus)btn.focus();
 });
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeDrawer()});
-$('refresh').onclick=()=>{loadSnapshot();loadErrors(false);loadJudges();loadAIHistory()};
+$('refresh').onclick=()=>{loadSnapshot();loadErrors(false);loadJudges();loadAIHistory();loadLiveQueue()};
 $('judge-refresh').onclick=loadJudges;
 $('review-refresh').onclick=()=>loadReviewSamples();
 guardReviewBindClose(()=>{$('review-sample-detail').hidden=true});
@@ -1067,6 +1096,8 @@ $('err-sub').onchange=()=>loadErrors(false);$('err-sev').onchange=()=>loadErrors
 $('err-more').onclick=()=>loadErrors(true);
 globalThis.addEventListener&&globalThis.addEventListener('hashchange',syncTabsFromHash);
 loadSnapshot();loadErrors(false);loadJudges();loadAIHistory();syncTabsFromHash();
+if(typeof window!=='undefined')loadLiveQueue();
+setInterval(()=>{if(!state.paused&&!document.hidden){loadLiveQueue()}},5000);
 setInterval(()=>{if(!state.paused){loadSnapshot();loadJudges();loadAIHistory()}},30000);
 setInterval(()=>{if(!state.paused){loadErrors(false)}},120000);
 </script></body></html>"""
