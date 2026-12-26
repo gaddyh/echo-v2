@@ -597,6 +597,79 @@ class WahaStableIngestionService:
             except (ValueError, TypeError):
                 held.append(WahaHeldMessage(message, "envelope_invalid", True))
 
+        # -- edit no-downgrade guard -------------------------------------
+        # A NON-APPLICABLE redelivery of an edit event whose stored
+        # row already carries an APPLICABLE decrypted revision (the
+        # engine's webhook payload, re-delivered by the agent) must
+        # never overwrite it — whatever the failure shape: ciphertext
+        # (edit_encrypted), unextractable content (edit_unresolved),
+        # a malformed payload, an unsupported format, or an
+        # unresolvable target. The same (session, message_id) with a
+        # new sha256 would otherwise replace the decrypted content
+        # with the suppression marker — a downgrade BEFORE the
+        # consumer ever sees the row, DURING an active consumer lease,
+        # or AFTER successful application (the sanitized applicable
+        # row re-parses as applicable, so the guard holds across the
+        # whole lifecycle). Applicable incoming edits are legitimate
+        # upgrades and always pass; ordinary (non-edit) messages are
+        # untouched. The transport's own no-downgrade rule (the
+        # agent's delivery registry) normally prevents the redelivery;
+        # this is the receiver-side complement, so the invariant holds
+        # even against a regressed or foreign producer. The redelivery
+        # is acknowledged as received (the agent stops re-sending)
+        # without touching the stored revision, content or lease.
+        def _nonapplicable(fields: WahaEnvelopeFields) -> bool:
+            reason = fields.suppress_reason
+            return fields.edit_recovery is not None or (
+                isinstance(reason, str) and reason.startswith("edit_")
+            )
+
+        nonapplicable_edit_keys = [
+            (m.session, m.message_id) for m, f in parsed if _nonapplicable(f)
+        ]
+        if nonapplicable_edit_keys:
+            stored_forms = await self._inbox.stored_data(nonapplicable_edit_keys)
+            # Within one batch an APPLICABLE edit for an event always
+            # outranks a non-applicable form of the same event,
+            # whatever their order (the route collapses same-key
+            # messages to the last occurrence; this keeps the service
+            # contract standalone-safe).
+            applicable_keys = {
+                (m.session, m.message_id)
+                for m, f in parsed
+                if not _nonapplicable(f) and f.edit_target_id is not None
+            }
+            kept: list[tuple[WahaInboxMessage, WahaEnvelopeFields]] = []
+            for message, fields in parsed:
+                key = (message.session, message.message_id)
+                stored_json = stored_forms.get(key)
+                if _nonapplicable(fields) and key in applicable_keys:
+                    duplicates.append(message)
+                    continue
+                if not _nonapplicable(fields) or stored_json is None:
+                    kept.append((message, fields))
+                    continue
+                try:
+                    stored_fields = parse_envelope_fields(stored_json)
+                except (ValueError, TypeError):
+                    kept.append((message, fields))
+                    continue
+                if stored_fields.edit_target_id is None:
+                    # the stored revision is not an applicable edit:
+                    # ordinary revision flow (an unresolved/malformed
+                    # redelivery over an unresolved/malformed row is a
+                    # normal update, never a downgrade)
+                    kept.append((message, fields))
+                    continue
+                recovery_target = (fields.edit_recovery or {}).get("target")
+                if recovery_target is not None and (
+                    stored_fields.edit_target_id != recovery_target
+                ):
+                    kept.append((message, fields))
+                    continue
+                duplicates.append(message)
+            parsed = kept
+
         # -- session → monitored child resolution -----------------------
         sessions = sorted({m.session for m, _ in parsed})
         connections = {

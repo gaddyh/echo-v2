@@ -59,6 +59,17 @@ class WahaEventInboxRepository(Protocol):
         """
         ...
 
+    async def stored_data(
+        self, keys: Sequence[tuple[str, str]]
+    ) -> dict[tuple[str, str], str]:
+        """The stored sanitized ``data`` JSON per existing transport key.
+
+        Read-only lookup for ingestion-level decisions that must compare
+        against the CURRENT stored revision (the edit no-downgrade
+        guard). Missing keys are absent from the result.
+        """
+        ...
+
     async def get(self, session: str, message_id: str) -> WahaInboxMessage | None:
         """Return the stored message for ``(session, message_id)``, if any."""
         ...

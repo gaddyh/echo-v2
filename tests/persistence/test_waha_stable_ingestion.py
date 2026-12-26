@@ -655,6 +655,29 @@ async def _consume(
     assert processed == expected
 
 
+async def _route_claimed_edit(
+    session_factory: async_sessionmaker[AsyncSession], claimed: Any
+) -> str:
+    """Route one claimed inbox row through the consumer's exact edit
+    path (claim → route → complete), stalled before the completion —
+    used to hold a genuinely in-flight worker on an edit revision."""
+    from echo_v2.domain.waha import ClaimedWahaMessage  # noqa: F401
+    from echo_v2.persistence.credential_cipher import IdentityCredentialCipher
+
+    event = parse_envelope(claimed.message)
+    connections = PostgresWhatsAppConnectionRepository(
+        session_factory, IdentityCredentialCipher()
+    )
+    connection = await connections.get_by_provider_id("waha", SESSION)
+    assert connection is not None and connection.id is not None
+    ingestion = ChatIngestionService(
+        PostgresIngestionRepository(session_factory), private_only=False
+    )
+    return await ingestion.apply_message_edit(
+        event, user_id=connection.user_id, connection_id=connection.id
+    )
+
+
 async def test_stable_consumer_routes_sanitized_rows(session_factory, clean_db) -> None:
     child_id = await _insert_child(session_factory, CHILD_NAME)
     await _insert_waha_connection(session_factory, child_id, SESSION)
@@ -4009,10 +4032,10 @@ def _bot_edit(target: str, text: str, ms: int) -> dict[str, Any]:
     own ordering timestamp."""
     return {
         "protocolMessage": {
-            "key": {"remoteJid": BOT_CHAT, "fromMe": False, "id": target},
+            "key": {"remoteJID": BOT_CHAT, "fromMe": False, "ID": target},
             "type": "MESSAGE_EDIT",
             "editedMessage": {"conversation": text},
-            "timestampMs": ms,
+            "timestampMS": ms,
         }
     }
 
@@ -4035,10 +4058,10 @@ def _bot_empty_edit(target: str, ms: int) -> dict[str, Any]:
     reply). The explicit empty marker must survive pseudonymization."""
     return {
         "protocolMessage": {
-            "key": {"remoteJid": BOT_CHAT, "fromMe": False, "id": target},
+            "key": {"remoteJID": BOT_CHAT, "fromMe": False, "ID": target},
             "type": "MESSAGE_EDIT",
             "editedMessage": {"conversation": ""},
-            "timestampMs": ms,
+            "timestampMS": ms,
         }
     }
 
@@ -4190,7 +4213,7 @@ async def test_bot_chat_full_flow_replies_edits_and_consumer(
             edit["Message"]["protocolMessage"]["editedMessage"]["conversation"]
             == edited_text
         )
-        assert "remoteJid" not in edit["Message"]["protocolMessage"]["key"]
+        assert "remoteJID" not in edit["Message"]["protocolMessage"]["key"]
 
     # An unresolvable bot edit: durably received, never routed — the
     # content-free suppression marker (the explicit edit outcome code).
@@ -4546,10 +4569,10 @@ async def test_group_chat_edit_pseudonymized_and_applied(
                     },
                     "Message": {
                         "protocolMessage": {
-                            "key": {"remoteJid": CHAT_GROUP, "id": "wG1"},
+                            "key": {"remoteJID": CHAT_GROUP, "ID": "wG1"},
                             "type": "MESSAGE_EDIT",
                             "editedMessage": {"conversation": edited_text},
-                            "timestampMs": edit_ts_ms,
+                            "timestampMS": edit_ts_ms,
                         }
                     },
                     "IsReal": False,
@@ -4648,12 +4671,12 @@ async def test_identical_edit_redelivery_never_reanalyzes(
                     },
                     "Message": {
                         "protocolMessage": {
-                            "key": {"remoteJid": CHAT_GROUP, "id": "wG1"},
+                            "key": {"remoteJID": CHAT_GROUP, "ID": "wG1"},
                             "type": "MESSAGE_EDIT",
                             "editedMessage": {
                                 "conversation": "נראה מחר בפארק, דנה מגיעה איתנו"
                             },
-                            "timestampMs": 1795718199000,
+                            "timestampMS": 1795718199000,
                         }
                     },
                     "IsReal": False,
@@ -4693,12 +4716,12 @@ async def test_identical_edit_redelivery_never_reanalyzes(
                     },
                     "Message": {
                         "protocolMessage": {
-                            "key": {"remoteJid": CHAT_GROUP, "id": "wG1"},
+                            "key": {"remoteJID": CHAT_GROUP, "ID": "wG1"},
                             "type": "MESSAGE_EDIT",
                             "editedMessage": {
                                 "conversation": "נראה מחר בפארק, דנה מגיעה איתנו"
                             },
-                            "timestampMs": 1795718199000,
+                            "timestampMS": 1795718199000,
                         }
                     },
                     "IsReal": False,
@@ -4818,3 +4841,707 @@ async def test_encrypted_edit_stable_row_retains_privacy_safe_recovery(
             )
         ).scalar_one()
     assert routed == 0, "an unresolved-evidence edit never persists a message"
+
+
+# ---------------------------------------------------------------------------
+# Decrypted-edit delivery lifecycle (design v2.1 acceptance, agent 1.3):
+# the upgrade of an already-processed ciphertext edit to the engine's
+# decrypted form, the no-downgrade guarantee, and the concurrent-lease
+# interplay — all through the REAL stable stack (real Postgres inbox
+# with its lease machinery, real sanitizer, real consumer), using the
+# sanitized REAL wire shapes captured live on 2026-12-26
+# (upcloud-waha-lab exp/ENCRYPTED_EDIT_INVESTIGATION.md).
+# ---------------------------------------------------------------------------
+
+UPGRADE_GROUP_CHAT = "120363430286107515@g.us"
+
+
+def _upgrade_original_wire(seq: int) -> Any:
+    return _wire(
+        "wU1",
+        _envelope(
+            jid=UPGRADE_GROUP_CHAT,
+            sender=S1_JID,
+            push_name=S1_PUSH,
+            body="original group text",
+        ),
+        jid=UPGRADE_GROUP_CHAT,
+        timestamp=DAY1,
+        seq=seq,
+    )
+
+
+def _ciphertext_edit_wire(seq: int) -> Any:
+    """The A-envelope ciphertext edit row in real GOWS casing."""
+    return _wire(
+        "wU2",
+        json.dumps(
+            {
+                "Info": {
+                    "Chat": UPGRADE_GROUP_CHAT,
+                    "IsFromMe": False,
+                    "IsGroup": True,
+                    "Type": "text",
+                    "Edit": "1",
+                    "Sender": S1_JID,
+                },
+                "Message": {
+                    "messageContextInfo": {},
+                    "secretEncryptedMessage": {
+                        "secretEncType": "MESSAGE_EDIT",
+                        "encPayload": "Y2lwaGVydGV4dC1iYXNlNjQ=",
+                        "encIV": "AAECAwQFBgcI",
+                        "targetMessageKey": {
+                            "remoteJID": UPGRADE_GROUP_CHAT,
+                            "fromMe": False,
+                            "ID": "wU1",
+                        },
+                    },
+                },
+                "IsReal": False,
+            },
+            ensure_ascii=False,
+        ),
+        jid=UPGRADE_GROUP_CHAT,
+        timestamp=DAY1 + timedelta(seconds=30),
+        seq=seq,
+    )
+
+
+def _decrypted_edit_wire(
+    seq: int, text: str = "edited group text", ts: int = 1795718199000
+) -> Any:
+    """The engine-decrypted B-shape row in real GOWS casing: GOWS's
+    synthetic outer protocolMessage wrapping the sender's original
+    edit envelope (key.ID / timestampMS / editedMessage.conversation),
+    with the original ciphertext preserved in RawMessage."""
+    return _wire(
+        "wU2",
+        json.dumps(
+            {
+                "Info": {
+                    "Chat": UPGRADE_GROUP_CHAT,
+                    "IsFromMe": False,
+                    "IsGroup": True,
+                    "Type": "text",
+                    "Edit": "1",
+                    "Sender": S1_JID,
+                },
+                "Message": {
+                    "protocolMessage": {
+                        "key": {
+                            "remoteJID": UPGRADE_GROUP_CHAT,
+                            "fromMe": False,
+                            "ID": "wU1",
+                        },
+                        "type": "MESSAGE_EDIT",
+                        "editedMessage": {
+                            "messageContextInfo": {"messageSecret": "c2VjcmV0"},
+                            "protocolMessage": {
+                                "key": {
+                                    "remoteJID": UPGRADE_GROUP_CHAT,
+                                    "fromMe": False,
+                                    "ID": "wU1",
+                                },
+                                "type": "MESSAGE_EDIT",
+                                "timestampMS": ts,
+                                "editedMessage": {"conversation": text},
+                            },
+                        },
+                    }
+                },
+                "RawMessage": {
+                    "messageContextInfo": {},
+                    "secretEncryptedMessage": {
+                        "secretEncType": "MESSAGE_EDIT",
+                        "encPayload": "Y2lwaGVydGV4dC1iYXNlNjQ=",
+                        "encIV": "AAECAwQFBgcI",
+                        "targetMessageKey": {
+                            "remoteJID": UPGRADE_GROUP_CHAT,
+                            "fromMe": False,
+                            "ID": "wU1",
+                        },
+                    },
+                },
+                "IsReal": False,
+            },
+            ensure_ascii=False,
+        ),
+        jid=UPGRADE_GROUP_CHAT,
+        timestamp=DAY1 + timedelta(seconds=30),
+        seq=seq,
+    )
+
+
+def _nonapplicable_edit_wire(seq: int, inner_content: dict) -> Any:
+    """A redelivery of the SAME edit event (message id wU2) in a
+    non-applicable decrypted shape: the B-envelope with a replacement
+    content the parser can never apply."""
+    return _wire(
+        "wU2",
+        json.dumps(
+            {
+                "Info": {
+                    "Chat": UPGRADE_GROUP_CHAT,
+                    "IsFromMe": False,
+                    "IsGroup": True,
+                    "Type": "text",
+                    "Edit": "1",
+                    "Sender": S1_JID,
+                },
+                "Message": {
+                    "protocolMessage": {
+                        "key": {
+                            "remoteJID": UPGRADE_GROUP_CHAT,
+                            "fromMe": False,
+                            "ID": "wU1",
+                        },
+                        "type": "MESSAGE_EDIT",
+                        "editedMessage": {
+                            "messageContextInfo": {},
+                            "protocolMessage": {
+                                "key": {
+                                    "remoteJID": UPGRADE_GROUP_CHAT,
+                                    "fromMe": False,
+                                    "ID": "wU1",
+                                },
+                                "type": "MESSAGE_EDIT",
+                                "timestampMS": 1795718199000,
+                                "editedMessage": inner_content,
+                            },
+                        },
+                    }
+                },
+                "IsReal": False,
+            },
+            ensure_ascii=False,
+        ),
+        jid=UPGRADE_GROUP_CHAT,
+        timestamp=DAY1 + timedelta(seconds=30),
+        seq=seq,
+    )
+
+
+def _missing_target_edit_wire(seq: int) -> Any:
+    """A redelivery whose protocol edit carries NO resolvable target
+    (no key, no MsgBotInfo fallback) — edit_missing_target."""
+    return _wire(
+        "wU2",
+        json.dumps(
+            {
+                "Info": {
+                    "Chat": UPGRADE_GROUP_CHAT,
+                    "IsFromMe": False,
+                    "IsGroup": True,
+                    "Type": "text",
+                    "Edit": "1",
+                    "Sender": S1_JID,
+                },
+                "Message": {
+                    "protocolMessage": {
+                        "type": "MESSAGE_EDIT",
+                        "editedMessage": {"conversation": "never applies"},
+                    }
+                },
+                "IsReal": False,
+            },
+            ensure_ascii=False,
+        ),
+        jid=UPGRADE_GROUP_CHAT,
+        timestamp=DAY1 + timedelta(seconds=30),
+        seq=seq,
+    )
+
+
+NONAPPLICABLE_REDELIVERIES: dict[str, Any] = {
+    "ciphertext": lambda seq: _ciphertext_edit_wire(seq),
+    "malformed": lambda seq: _nonapplicable_edit_wire(seq, {"conversation": 5}),
+    "unresolved": lambda seq: _nonapplicable_edit_wire(seq, {"conversation": None}),
+    "unsupported": lambda seq: _nonapplicable_edit_wire(
+        seq, {"unknownFutureFormat": {"x": 1}}
+    ),
+    "missing-target": lambda seq: _missing_target_edit_wire(seq),
+}
+
+
+def _upgrade_provider() -> ReferencePlansProvider:
+    return ReferencePlansProvider(
+        {
+            ("P1", "original group text"): [],
+            ("P1", "edited group text"): [],
+            ("P1", "newer edited text"): [],
+        }
+    )
+
+
+async def _message_row(
+    session_factory: async_sessionmaker[AsyncSession], provider_message_id: str
+) -> Any:
+    async with session_factory() as session:
+        return (
+            (
+                await session.execute(
+                    text(
+                        "SELECT provider_message_id, text, edited_at FROM messages"
+                        " WHERE provider_message_id = :m"
+                    ),
+                    {"m": provider_message_id},
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+
+
+async def test_stable_ciphertext_edit_upgrades_to_decrypted_and_applies(
+    session_factory, clean_db
+) -> None:
+    """T-E2 (design v2.1): an edit delivered first as CIPHERTEXT
+    (classified edit_encrypted, recovery fields retained) is UPGRADED
+    when the engine's decrypted form arrives for the same event id
+    (the agent 1.3 enrichment/upgrade path): the inbox row updates
+    (new sha256, new revision), the consumer applies the edit to the
+    original message — final text, edited_at set, reanalysis armed —
+    and nothing is applied twice."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    service = _build_service(
+        session_factory,
+        _upgrade_provider(),
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+
+    # Phase 1: the original message + the ciphertext edit (no webhook
+    # arrived before the agent's hold expired) — the ciphertext edit
+    # completes as unresolved evidence with the recovery fields.
+    outcome = await service.ingest_batch(
+        "upg-1", [_upgrade_original_wire(1), _ciphertext_edit_wire(2)]
+    )
+    assert not outcome.held
+    assert len(outcome.persisted) == 2
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    assert json.loads(rows["wU2"]["data"])["EchoStable"]["suppress"] == "edit_encrypted"
+    await _consume(session_factory, expected=2)
+    original = await _message_row(session_factory, "wU1")
+    assert original is not None
+    assert original["text"] == "original group text"
+    assert original["edited_at"] is None
+
+    # Phase 2: the late webhook — the agent re-delivers the SAME event
+    # id with the engine's decrypted form (a different sha256): the
+    # inbox row updates and re-processes; the edit now APPLIES.
+    outcome = await service.ingest_batch("upg-2", [_decrypted_edit_wire(3)])
+    assert not outcome.held
+    assert len(outcome.persisted) == 1
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    assert len(rows) == 2, "the upgrade updates the existing row, no duplicate"
+    sanitized = json.loads(rows["wU2"]["data"])
+    assert sanitized.get("EchoStable", {}).get("suppress") is None
+    await _consume(session_factory, expected=1)
+    upgraded = await _message_row(session_factory, "wU1")
+    assert upgraded is not None
+    assert upgraded["text"] == "edited group text"
+    assert upgraded["edited_at"] is not None
+
+
+async def test_stable_ciphertext_redelivery_after_upgrade_cannot_undo(
+    session_factory, clean_db
+) -> None:
+    """T-E3 (design v2.1): after a decrypted edit was applied, a
+    ciphertext redelivery of the same event (a stanza redelivery the
+    agent's no-downgrade guard would normally block) can NEVER undo
+    the upgrade on the Echo side either: the re-delivered ciphertext
+    classifies edit_encrypted again — suppressed, never routed — and
+    the applied message text and edited_at are untouched."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    service = _build_service(
+        session_factory,
+        _upgrade_provider(),
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    await service.ingest_batch(
+        "nd-1", [_upgrade_original_wire(1), _ciphertext_edit_wire(2)]
+    )
+    await _consume(session_factory, expected=2)
+    await service.ingest_batch("nd-2", [_decrypted_edit_wire(3)])
+    await _consume(session_factory, expected=1)
+    upgraded = await _message_row(session_factory, "wU1")
+    assert upgraded is not None
+    assert upgraded["text"] == "edited group text"
+    assert upgraded["edited_at"] is not None
+
+    # The ciphertext re-appears (the downgrade attempt): the receiver-
+    # side no-downgrade guard drops it as a DUPLICATE (ACKed so a
+    # well-behaved producer stops re-sending — zero model calls, zero
+    # new consumer work) and the stored inbox revision KEEPS the
+    # decrypted applicable form instead of regressing to the
+    # edit_encrypted marker.
+    outcome = await service.ingest_batch("nd-3", [_ciphertext_edit_wire(4)])
+    assert not outcome.held
+    assert [m.message_id for m in outcome.duplicates] == ["wU2"]
+    assert not outcome.persisted
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    stored = json.loads(rows["wU2"]["data"])
+    assert "EchoStable" not in stored, (
+        "the stored revision must keep the decrypted applicable form"
+    )
+    stored_edit = stored["Message"]["protocolMessage"]
+    assert stored_edit["key"]["id"] == "wU1"
+    assert stored_edit["editedMessage"]["conversation"] == "edited group text"
+    await _consume(session_factory, expected=0)
+    after = await _message_row(session_factory, "wU1")
+    assert after is not None
+    assert after["text"] == "edited group text", "the applied edit survives"
+    assert after["edited_at"] == upgraded["edited_at"]
+    async with session_factory() as session:
+        count = (
+            await session.execute(
+                text("SELECT count(*) FROM messages WHERE provider_message_id = 'wU1'")
+            )
+        ).scalar_one()
+    assert count == 1, "no duplicate message row"
+
+
+async def test_stable_upgrade_during_active_consumer_lease(
+    session_factory, clean_db
+) -> None:
+    """T-E12 (design v2.1): the decrypted upgrade lands while a
+    consumer worker HOLDS an active lease on the ciphertext revision.
+    The content update bumps the revision and requeues the row; the
+    in-flight worker's completion is REJECTED by the revision fence
+    (never completing a stale outcome), and after the lease expires
+    the next consumer pass processes the DECRYPTED content — the edit
+    applies exactly once, no duplicate analysis, no lost update."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    service = _build_service(
+        session_factory,
+        _upgrade_provider(),
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    await service.ingest_batch(
+        "lease-1", [_upgrade_original_wire(1), _ciphertext_edit_wire(2)]
+    )
+    await _consume(session_factory, expected=2)
+    await service.ingest_batch("lease-2", [_decrypted_edit_wire(3)])
+
+    # A worker claims the upgraded (pending) row and stalls mid-flight
+    # with an ACTIVE lease — the claim returns the current (decrypted)
+    # revision.
+    repo = PostgresWahaEventInboxRepository(session_factory)
+    claimed = await repo.claim_pending(
+        "stalled-worker", batch_size=10, lease_seconds=3600
+    )
+    assert [c.message.message_id for c in claimed] == ["wU2"]
+    stalled = claimed[0]
+
+    # A SECOND content update arrives while the lease is active (a
+    # further edit revision): the row requeues with a newer revision —
+    # the stalled worker's completion is fenced off.
+    newer = _decrypted_edit_wire(4, text="newer edited text")
+    outcome = await service.ingest_batch("lease-3", [newer])
+    assert not outcome.held
+    completed = await repo.complete_claimed(stalled)
+    assert completed is False, "the stale-revision completion is fenced off"
+
+    # The lease expires (simulated by directly re-claiming after the
+    # repository's expired-lease rule; force-expire it) — the next
+    # consumer pass processes the CURRENT content and applies it.
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "UPDATE waha_event_inbox SET lease_expires_at = :past"
+                " WHERE session = :s AND message_id = :m"
+            ),
+            {
+                "past": datetime.now(timezone.utc) - timedelta(seconds=1),
+                "s": SESSION,
+                "m": "wU2",
+            },
+        )
+        await session.commit()
+    await _consume(session_factory, expected=1)
+    final = await _message_row(session_factory, "wU1")
+    assert final is not None
+    assert final["text"] == "newer edited text"
+    assert final["edited_at"] is not None
+    async with session_factory() as session:
+        count = (
+            await session.execute(
+                text("SELECT count(*) FROM messages WHERE provider_message_id = 'wU1'")
+            )
+        ).scalar_one()
+    assert count == 1, "exactly one message row after the lease interplay"
+
+
+# ---------------------------------------------------------------------------
+# Receiver-side no-downgrade across the whole lifecycle (PR #260 review
+# round 2): ANY non-applicable redelivery of an edit event whose stored
+# revision is an APPLICABLE decrypted edit is dropped as a duplicate
+# (ACKed, zero model calls, zero new consumer work) — before the
+# consumer claims the row, DURING an active consumer lease, and after
+# failure/crash with lease expiration. The stored revision, the lease
+# and the revision fence are untouched; legitimate upgrades and
+# ordinary ingestion are unaffected.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("redelivery", sorted(NONAPPLICABLE_REDELIVERIES))
+async def test_stable_nonapplicable_redelivery_before_consumer_claim(
+    session_factory, clean_db, redelivery
+) -> None:
+    """The non-applicable redelivery arrives while the decrypted
+    revision is still PENDING (not yet claimed): dropped as a
+    duplicate; the pending row keeps the decrypted form; the consumer
+    then applies it exactly once."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = _upgrade_provider()
+    service = _build_service(
+        session_factory,
+        provider,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    await service.ingest_batch(
+        "ndpre-1", [_upgrade_original_wire(1), _ciphertext_edit_wire(2)]
+    )
+    await _consume(session_factory, expected=2)
+    await service.ingest_batch("ndpre-2", [_decrypted_edit_wire(3)])
+
+    calls = provider.calls
+    outcome = await service.ingest_batch(
+        "ndpre-3", [NONAPPLICABLE_REDELIVERIES[redelivery](4)]
+    )
+    assert not outcome.held
+    assert [m.message_id for m in outcome.duplicates] == ["wU2"]
+    assert not outcome.persisted
+    assert provider.calls == calls, "zero model calls for the drop"
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    stored = json.loads(rows["wU2"]["data"])
+    assert "EchoStable" not in stored, "the decrypted revision survives"
+    assert stored["Message"]["protocolMessage"]["key"]["id"] == "wU1"
+
+    await _consume(session_factory, expected=1)
+    upgraded = await _message_row(session_factory, "wU1")
+    assert upgraded is not None
+    assert upgraded["text"] == "edited group text"
+    assert upgraded["edited_at"] is not None
+
+
+@pytest.mark.parametrize("redelivery", sorted(NONAPPLICABLE_REDELIVERIES))
+async def test_stable_nonapplicable_redelivery_during_active_lease(
+    session_factory, clean_db, redelivery
+) -> None:
+    """The non-applicable redelivery arrives while a consumer worker
+    HOLDS an active lease on the decrypted revision: dropped as a
+    duplicate; the lease, the revision and the fenced completion are
+    untouched — the in-flight worker's completion still succeeds."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = _upgrade_provider()
+    service = _build_service(
+        session_factory,
+        provider,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    await service.ingest_batch(
+        "ndlease-1", [_upgrade_original_wire(1), _ciphertext_edit_wire(2)]
+    )
+    await _consume(session_factory, expected=2)
+    await service.ingest_batch("ndlease-2", [_decrypted_edit_wire(3)])
+
+    repo = PostgresWahaEventInboxRepository(session_factory)
+    claimed = await repo.claim_pending(
+        "stalled-worker", batch_size=10, lease_seconds=3600
+    )
+    assert [c.message.message_id for c in claimed] == ["wU2"]
+    stalled = claimed[0]
+    calls = provider.calls
+
+    # The in-flight worker routes the decrypted edit (the consumer's
+    # exact claim → route → complete flow, stalled before completing).
+    status = await _route_claimed_edit(session_factory, stalled)
+    assert status == "applied"
+
+    outcome = await service.ingest_batch(
+        "ndlease-3", [NONAPPLICABLE_REDELIVERIES[redelivery](4)]
+    )
+    assert not outcome.held
+    assert [m.message_id for m in outcome.duplicates] == ["wU2"]
+    assert not outcome.persisted
+    assert provider.calls == calls
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    assert rows["wU2"]["revision"] == stalled.revision, (
+        "the leased revision is untouched by the drop"
+    )
+    assert await repo.complete_claimed(stalled) is True, (
+        "the in-flight completion is not fenced off by a drop"
+    )
+    await _consume(session_factory, expected=0)
+    upgraded = await _message_row(session_factory, "wU1")
+    assert upgraded is not None
+    assert upgraded["text"] == "edited group text"
+    assert upgraded["edited_at"] is not None
+
+
+@pytest.mark.parametrize("redelivery", sorted(NONAPPLICABLE_REDELIVERIES))
+async def test_stable_nonapplicable_redelivery_after_crash_and_lease_expiry(
+    session_factory, clean_db, redelivery
+) -> None:
+    """A worker crashes mid-claim (the lease never completes) and the
+    non-applicable redelivery arrives while the lease is still active,
+    then again after expiry: dropped BOTH times; the expired lease is
+    reclaimed and the DECRYPTED content is applied exactly once."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = _upgrade_provider()
+    service = _build_service(
+        session_factory,
+        provider,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    await service.ingest_batch(
+        "ndcrash-1", [_upgrade_original_wire(1), _ciphertext_edit_wire(2)]
+    )
+    await _consume(session_factory, expected=2)
+    await service.ingest_batch("ndcrash-2", [_decrypted_edit_wire(3)])
+
+    repo = PostgresWahaEventInboxRepository(session_factory)
+    claimed = await repo.claim_pending(
+        "crashed-worker", batch_size=10, lease_seconds=3600
+    )
+    assert [c.message.message_id for c in claimed] == ["wU2"]
+
+    outcome = await service.ingest_batch(
+        "ndcrash-3", [NONAPPLICABLE_REDELIVERIES[redelivery](4)]
+    )
+    assert [m.message_id for m in outcome.duplicates] == ["wU2"]
+
+    # the lease expires (the crashed worker never renews): force it
+    # and confirm the redelivery is STILL dropped, then reclaim.
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "UPDATE waha_event_inbox SET lease_expires_at = :past"
+                " WHERE session = :s AND message_id = :m"
+            ),
+            {
+                "past": datetime.now(timezone.utc) - timedelta(seconds=1),
+                "s": SESSION,
+                "m": "wU2",
+            },
+        )
+        await session.commit()
+    outcome = await service.ingest_batch(
+        "ndcrash-4", [NONAPPLICABLE_REDELIVERIES[redelivery](5)]
+    )
+    assert [m.message_id for m in outcome.duplicates] == ["wU2"]
+    assert not outcome.persisted
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    stored = json.loads(rows["wU2"]["data"])
+    assert "EchoStable" not in stored
+
+    await _consume(session_factory, expected=1)
+    upgraded = await _message_row(session_factory, "wU1")
+    assert upgraded is not None
+    assert upgraded["text"] == "edited group text"
+    assert upgraded["edited_at"] is not None
+    async with session_factory() as session:
+        count = (
+            await session.execute(
+                text("SELECT count(*) FROM messages WHERE provider_message_id = 'wU1'")
+            )
+        ).scalar_one()
+    assert count == 1, "exactly one message row"
+
+
+@pytest.mark.parametrize("order", ["applicable-first", "applicable-last"])
+async def test_stable_same_batch_ordering_keeps_applicable(
+    session_factory, clean_db, order
+) -> None:
+    """Within ONE batch, an applicable decrypted edit for an event
+    outranks a non-applicable form of the same event in EITHER order:
+    the non-applicable form is dropped and the applicable edit
+    persists (the upsert's last-write-wins can never leave the
+    non-applicable form stored)."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    service = _build_service(
+        session_factory,
+        _upgrade_provider(),
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    await service.ingest_batch(
+        "ndbatch-1", [_upgrade_original_wire(1), _ciphertext_edit_wire(2)]
+    )
+    await _consume(session_factory, expected=2)
+
+    batch = [_decrypted_edit_wire(3), NONAPPLICABLE_REDELIVERIES["malformed"](4)]
+    if order == "applicable-first":
+        pass
+    else:
+        batch.reverse()
+    outcome = await service.ingest_batch("ndbatch-2", batch)
+    assert not outcome.held
+    assert [m.message_id for m in outcome.duplicates] == ["wU2"]
+    assert [m.message_id for m in outcome.persisted] == ["wU2"]
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    stored = json.loads(rows["wU2"]["data"])
+    assert "EchoStable" not in stored, "the applicable form is stored"
+    await _consume(session_factory, expected=1)
+    upgraded = await _message_row(session_factory, "wU1")
+    assert upgraded is not None
+    assert upgraded["text"] == "edited group text"
+
+
+async def test_stable_applicable_redelivery_after_lost_ack(
+    session_factory, clean_db
+) -> None:
+    """A LOST acknowledgement makes the producer re-send: the SAME
+    decrypted payload (same sha256) is a pure duplicate (zero model
+    calls, no new consumer work), and a re-serialized applicable form
+    (different sha256) is a legitimate revision update that applies
+    once — ordinary ingestion and real upgrades stay unaffected by the
+    no-downgrade guard."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = _upgrade_provider()
+    service = _build_service(
+        session_factory,
+        provider,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    await service.ingest_batch(
+        "ndlost-1", [_upgrade_original_wire(1), _ciphertext_edit_wire(2)]
+    )
+    await _consume(session_factory, expected=2)
+    await service.ingest_batch("ndlost-2", [_decrypted_edit_wire(3)])
+    await _consume(session_factory, expected=1)
+
+    calls = provider.calls
+    outcome = await service.ingest_batch("ndlost-3", [_decrypted_edit_wire(3)])
+    assert [m.message_id for m in outcome.duplicates] == ["wU2"]
+    assert not outcome.persisted
+    assert provider.calls == calls
+
+    outcome = await service.ingest_batch(
+        "ndlost-4",
+        [_decrypted_edit_wire(5, text="newer edited text", ts=1795718299000)],
+    )
+    assert [m.message_id for m in outcome.persisted] == ["wU2"]
+    await _consume(session_factory, expected=1)
+    upgraded = await _message_row(session_factory, "wU1")
+    assert upgraded is not None
+    assert upgraded["text"] == "newer edited text", (
+        "a genuine newer edit revision still applies after the guard"
+    )
+    assert upgraded["edited_at"] is not None
