@@ -625,6 +625,357 @@ def test_disconnected_user_has_no_verification_warning() -> None:
     )
 
 
+# --- connection health rules -------------------------------------------------
+
+
+def _failure_record(**overrides):
+    record = {
+        "session": "echo-a",
+        "worker_id": "w-1",
+        "agent_version": "1.1.0",
+        "event": "LoggedOut",
+        "error_code": 401,
+        "expire_seconds": None,
+        "reason": "device removed",
+        "category": "repair_required",
+        "occurred_at": "2026-12-26T00:00:00+00:00",
+        "age_seconds": 1800.0,
+        "required_action": "parent must re-pair (credentials deleted)",
+        "user_id": "u-1",
+        "display_name": "child",
+    }
+    record.update(overrides)
+    return record
+
+
+def test_connection_unverified_is_a_warning_not_a_failure() -> None:
+    """connection_unverified surfaces as a yellow WARNING naming the user,
+    provider and connection status — unknown freshness is explicitly NOT
+    a confirmed failure, so it never renders red."""
+    rules = OpsHealthRules(_settings())
+    snapshot = _snapshot(
+        {
+            "users": {
+                "available": True,
+                "users": [
+                    _user_row(
+                        user_id="u-unv",
+                        display_name="Dana",
+                        provider="waha",
+                        monitoring_health="connection_unverified",
+                        persisted_status="connected",
+                    )
+                ],
+            }
+        }
+    )
+    result = rules.evaluate(snapshot)
+    assert result["status"] == "warning"
+    issue = result["issues"][0]
+    assert issue["severity"] == "warning"
+    assert issue["category"] == "connection_unverified"
+    assert issue["user_id"] == "u-unv"
+    assert "Dana" in issue["message"]
+    assert "connected" in issue["message"]
+    assert "NOT a confirmed failure" in issue["message"]
+
+
+def test_connection_unverified_warning_covers_baileys_and_waha() -> None:
+    rules = OpsHealthRules(_settings())
+    snapshot = _snapshot(
+        {
+            "users": {
+                "available": True,
+                "users": [
+                    _user_row(
+                        user_id="u-b",
+                        display_name="Baileys child",
+                        provider="baileys",
+                        monitoring_health="connection_unverified",
+                        persisted_status="connected",
+                    ),
+                    _user_row(
+                        user_id="u-w",
+                        display_name="WAHA child",
+                        provider="waha",
+                        monitoring_health="connection_unverified",
+                        persisted_status="connected",
+                    ),
+                ],
+            }
+        }
+    )
+    result = rules.evaluate(snapshot)
+    matches = [i for i in result["issues"] if i["category"] == "connection_unverified"]
+    assert {i["user_id"] for i in matches} == {"u-b", "u-w"}
+    assert all(i["severity"] == "warning" for i in matches)
+
+
+def test_connection_unverified_clears_once_verified() -> None:
+    """The warning is derived from the live snapshot on every read
+    (nothing persisted): once a liveness signal verifies the connection
+    it clears automatically."""
+    rules = OpsHealthRules(_settings())
+    snapshot = _snapshot(
+        {
+            "users": {
+                "available": True,
+                "users": [
+                    _user_row(monitoring_health="connected_processing"),
+                ],
+            }
+        }
+    )
+    result = rules.evaluate(snapshot)
+    assert result["status"] == "healthy"
+    assert result["issues"] == []
+
+
+def test_disconnected_baileys_user_is_critical_error_with_details() -> None:
+    """A confirmed socket failure raises a red (critical) error showing
+    the affected user, provider, failure reason, downtime and required
+    action — Baileys has no failure records, so the classification data
+    carries it alone."""
+    rules = OpsHealthRules(_settings())
+    snapshot = _snapshot(
+        {
+            "users": {
+                "available": True,
+                "users": [
+                    _user_row(
+                        user_id="u-b",
+                        display_name="Alex",
+                        provider="baileys",
+                        monitoring_health="disconnected",
+                        persisted_status="blocked",
+                        monitoring_health_reason="Connection status: blocked",
+                        status_age_seconds=7200.0,
+                    )
+                ],
+            }
+        }
+    )
+    result = rules.evaluate(snapshot)
+    assert result["status"] == "critical"
+    issue = result["issues"][0]
+    assert issue["severity"] == "critical"
+    assert issue["category"] == "disconnected"
+    assert issue["user_id"] == "u-b"
+    assert "Alex" in issue["message"]
+    assert "baileys" in issue["message"]
+    assert "Connection status: blocked" in issue["message"]
+    assert "Downtime 2h" in issue["message"]
+    assert "required action: investigate" in issue["message"]
+
+
+def test_awaiting_pairing_is_critical_repair_required() -> None:
+    """Re-pairing required is a red error: the classification carries the
+    user, provider, reason and downtime; the action asks the parent to
+    re-pair."""
+    rules = OpsHealthRules(_settings())
+    snapshot = _snapshot(
+        {
+            "users": {
+                "available": True,
+                "users": [
+                    _user_row(
+                        user_id="u-p",
+                        display_name="Maya",
+                        provider="baileys",
+                        monitoring_health="awaiting_pairing",
+                        persisted_status="pairing_required",
+                        monitoring_health_reason="Device pairing required",
+                        status_age_seconds=1800.0,
+                    )
+                ],
+            }
+        }
+    )
+    result = rules.evaluate(snapshot)
+    issue = result["issues"][0]
+    assert issue["severity"] == "critical"
+    assert issue["category"] == "awaiting_pairing"
+    assert "Maya" in issue["message"]
+    assert "required action: parent must re-pair" in issue["message"]
+
+
+def test_waha_record_enriches_the_error_without_duplicating_it() -> None:
+    """A WAHA user with an active failure record raises exactly ONE red
+    error — enriched with the record's failure reason, downtime since
+    occurrence and category-based required action — never a second
+    record-scoped issue for the same failure."""
+    rules = OpsHealthRules(_settings())
+    snapshot = _snapshot(
+        {
+            "users": {
+                "available": True,
+                "users": [
+                    _user_row(
+                        monitoring_health="awaiting_pairing",
+                        persisted_status="pairing_required",
+                        monitoring_health_reason="Device pairing required",
+                        status_age_seconds=99999.0,
+                    )
+                ],
+            },
+            "waha_infrastructure": {
+                "available": True,
+                "session_failures": {"active": [_failure_record()]},
+                "connecting_sessions": {
+                    "sessions": [],
+                    "stale_threshold_seconds": 600.0,
+                },
+            },
+        }
+    )
+    result = rules.evaluate(snapshot)
+    issues = [
+        i
+        for i in result["issues"]
+        if i["category"] in ("disconnected", "awaiting_pairing")
+    ]
+    assert len(issues) == 1
+    issue = issues[0]
+    assert issue["severity"] == "critical"
+    assert issue["user_id"] == "u-1"
+    assert "LoggedOut: device removed" in issue["message"]
+    assert "Downtime 30m" in issue["message"]
+    assert (
+        "required action: parent must re-pair (credentials deleted)"
+        in (issue["message"])
+    )
+
+
+def test_active_record_without_classified_user_row_still_raises() -> None:
+    """An active failure record whose user row is not classified as a
+    connection failure (the worker dimension can mask it, and an
+    unassigned session has no user row at all) still raises a red error
+    — all active failures are surfaced, never only the classified
+    ones."""
+    rules = OpsHealthRules(_settings())
+    snapshot = _snapshot(
+        {
+            "waha_infrastructure": {
+                "available": True,
+                "session_failures": {
+                    "active": [
+                        _failure_record(
+                            category="upgrade_required",
+                            event="ClientOutdated",
+                            reason=None,
+                            required_action="upgrade the WAHA/GOWS deployment",
+                            user_id=None,
+                            display_name=None,
+                        )
+                    ]
+                },
+                "connecting_sessions": {
+                    "sessions": [],
+                    "stale_threshold_seconds": 600.0,
+                },
+            }
+        }
+    )
+    result = rules.evaluate(snapshot)
+    assert result["status"] == "critical"
+    issue = result["issues"][0]
+    assert issue["category"] == "disconnected"
+    assert issue["worker_id"] == "w-1"
+    assert "echo-a" in issue["message"]
+    assert "ClientOutdated" in issue["message"]
+    assert "upgrade the WAHA/GOWS deployment" in issue["message"]
+
+
+def test_recovered_records_never_raise() -> None:
+    """Verified recovery (a WORKING observation) clears the error
+    automatically: only ACTIVE records exist in the snapshot's active
+    list, but the rule must also stay silent when the section is empty."""
+    rules = OpsHealthRules(_settings())
+    snapshot = _snapshot(
+        {
+            "waha_infrastructure": {
+                "available": True,
+                "session_failures": {"active": []},
+                "connecting_sessions": {
+                    "sessions": [],
+                    "stale_threshold_seconds": 600.0,
+                },
+            }
+        }
+    )
+    result = rules.evaluate(snapshot)
+    assert result["status"] == "healthy"
+    assert result["issues"] == []
+
+
+def test_stale_connecting_session_is_critical_beyond_threshold() -> None:
+    """Self-recoverable reconnects escalate only when they exceed the
+    existing staleness threshold (stale connecting sessions) — a red
+    error with the affected user, downtime and required action. Within
+    the threshold the auto-reconnect stays silent."""
+    rules = OpsHealthRules(_settings())
+    stale = {
+        "session": "echo-a",
+        "worker_id": "w-1",
+        "connecting_seconds": 1200.0,
+        "since": "2026-12-26T00:00:00+00:00",
+        "stale": True,
+        "user_id": "u-1",
+        "display_name": "child",
+    }
+    fresh = dict(stale, session="echo-b", connecting_seconds=30.0, stale=False)
+    snapshot = _snapshot(
+        {
+            "waha_infrastructure": {
+                "available": True,
+                "session_failures": {"active": []},
+                "connecting_sessions": {
+                    "sessions": [stale, fresh],
+                    "stale_threshold_seconds": 600.0,
+                },
+            }
+        }
+    )
+    result = rules.evaluate(snapshot)
+    matches = [i for i in result["issues"] if i["category"] == "connecting_stale"]
+    assert len(matches) == 1
+    issue = matches[0]
+    assert issue["severity"] == "critical"
+    assert issue["user_id"] == "u-1"
+    assert "child" in issue["message"]
+    assert "20m" in issue["message"]
+    assert "10m" in issue["message"]  # the threshold itself
+    assert "Required action: investigate" in issue["message"]
+
+
+def test_other_monitoring_states_raise_no_connection_error() -> None:
+    rules = OpsHealthRules(_settings())
+    snapshot = _snapshot(
+        {
+            "users": {
+                "available": True,
+                "users": [
+                    _user_row(
+                        monitoring_health="worker_offline",
+                        persisted_status="connected",
+                    )
+                ],
+            }
+        }
+    )
+    result = rules.evaluate(snapshot)
+    assert not any(
+        i["category"]
+        in (
+            "connection_unverified",
+            "disconnected",
+            "awaiting_pairing",
+            "connecting_stale",
+        )
+        for i in result["issues"]
+    )
+
+
 # --- Cognitive runtime rules -------------------------------------------------
 
 

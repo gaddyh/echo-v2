@@ -969,20 +969,20 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
     document.getElementById('workers').closest = selector =>
       selector === '.panel' ? {scrollIntoView: () => {workersScrolled = true}} : null;
     listeners.click({target: {closest(selector) {
-      return selector === '.issue[data-user],.issue[data-worker],#pairing-issue'
+      return selector === '.issue[data-user],.issue[data-worker]'
         ? {dataset: {worker: 'waha-1'}} : null;
     }}});
     if (elements.get('pane-system-health').hidden !== false || !workersScrolled) {
       throw new Error('attention issue did not reveal the System Health tab and workers panel');
     }
     renderIssues({issues:[{category:'waha_release_available',severity:'warning',
-      subsystem:'waha_upgrade_monitor',message:'New WAHA release available'}]}, {});
+      subsystem:'waha_upgrade_monitor',message:'New WAHA release available'}]});
     if (!elements.get('issues').innerHTML.includes('data-upgrade-monitor="true"') ||
         !elements.get('issues').innerHTML.includes('WAHA release available')) {
       throw new Error('WAHA release warning did not render independently of user failures');
     }
     renderIssues({issues:[{category:'whatsapp_registry_changed',severity:'warning',
-      subsystem:'waha_upgrade_monitor',message:'Registry changed'}]}, {});
+      subsystem:'waha_upgrade_monitor',message:'Registry changed'}]});
     if (!elements.get('issues').innerHTML.includes('data-upgrade-monitor="true"') ||
         !elements.get('issues').innerHTML.includes('WhatsApp registry version changed')) {
       throw new Error('registry warning did not independently render');
@@ -1132,6 +1132,29 @@ def test_admin_page_desktop_refactor_structure() -> None:
     assert "agent_delivery_parked" in lowered
     assert "agent_delivery_retrying" in lowered
     assert "agent_delivery_scan_error" in lowered
+
+
+def test_admin_page_labels_connection_attention_issues() -> None:
+    """Confirmed connection failures render as red (critical) Attention
+    Required issues and connection_unverified as a yellow warning: the
+    categories carry human labels (the users-table classification
+    vocabulary plus the connecting-stale escalation), and the removed
+    duplicate alerts (client-side pairing row, fleet upgrade count)
+    stay gone — one alert per failure."""
+    page = ADMIN_DASHBOARD_PAGE
+    assert "disconnected:'Disconnected'" in page
+    assert "awaiting_pairing:'Re-pairing required'" in page
+    assert "connecting_stale:'Reconnect stalled'" in page
+    assert "connection_unverified:'Unverified socket'" in page
+    # Critical severity is the red error styling in the existing issue
+    # infrastructure (issue + pill classes), reused as-is.
+    assert ".issue.critical{" in page
+    assert ".pill.critical," in page
+    # The former client-side pairing-count row and the fleet-level
+    # upgrade-required count were replaced by the per-user errors.
+    assert "users_awaiting_pairing" not in page
+    assert "pairing-issue" not in page
+    assert "waha_upgrade_required" not in page
 
 
 def test_admin_page_four_section_structure() -> None:

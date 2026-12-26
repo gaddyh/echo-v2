@@ -299,17 +299,46 @@ surfaces. For AI-cost metric semantics, see
   The socket status is EVENT-DRIVEN, not periodically verified: with
   no corroborating signal the freshness is UNKNOWN — the distinct
   `connection_unverified` state ("Unverified socket"), never marked
-  unhealthy and never conflated with a confirmed failure. Absence of
-  status changes or messages is never evidence of a failure (the
-  2026-12-26 incident: all four production connections were flagged
-  "Stale status" while healthy and delivering; one silently-dead
-  Baileys connection surfaced as `connection_unverified` instead).
+  unhealthy and never conflated with a confirmed failure. In the
+  Attention Required panel that state raises a separate yellow
+  WARNING (user, provider and connection status in the message,
+  clickable to the user drawer, both providers) — never a red error.
+  Absence of status changes or messages is never evidence of a
+  failure (the 2026-12-26 incident: all four production connections
+  were flagged "Stale status" while healthy and delivering; one
+  silently-dead Baileys connection surfaced as
+  `connection_unverified` instead).
   Worker health, session health, delivery health and ingestion health
   remain separate dimensions (separate columns and sections, never
   merged into the connection classification). The user detail panel
   distinguishes the last status CHANGE from the last VERIFIED
   connection state (socket status, verified-working stamp, recent
   activity).
+- **Attention Required — confirmed connection failures** (the
+  `OpsHealthRules` connection-health rule): every ACTIVE, confirmed
+  socket failure raises a red (critical) issue per affected user,
+  reusing the existing classifications and durable records — no new
+  monitoring mechanism. `disconnected` (blocked/suspended/degraded
+  or a WAHA session/socket mismatch) and `awaiting_pairing`
+  (re-pairing required) cover both providers; WAHA rows are enriched
+  with their active `waha_session_failures` record (failure reason,
+  downtime since occurrence, category-based required action:
+  upgrade required / re-pairing required / investigate), and an
+  active record whose user row is not classified as a connection
+  failure still raises on its own (the worker dimension can mask
+  the connection dimension; unassigned sessions have no user row).
+  Self-recoverable reconnects escalate only when they exceed the
+  existing staleness threshold — stale `connecting_sessions` raise
+  `connecting_stale` (downtime = connecting duration). Every message
+  shows the affected user, provider, failure reason, downtime and
+  required action. All of it is derived from the live snapshot on
+  every read — nothing is persisted — so errors clear automatically
+  upon verified recovery (a WORKING observation for WAHA records, a
+  status transition for classifications); connection lifecycle and
+  notification logic are unchanged. One alert per failure, never
+  two: the former fleet-level `waha_upgrade_required` count rule and
+  the client-side users-awaiting-pairing row were removed in favor
+  of these per-user errors.
 - **WAHA worker health** (System Health — "WAHA infrastructure"
   panel): workers are presented with distinct states — `healthy`
   (fresh heartbeat + worker-dimension health ok), `degraded` (fresh
@@ -366,7 +395,11 @@ surfaces. For AI-cost metric semantics, see
   worker + its agent version, downtime so far, and the required action
   per canonical category (repair_required → parent must re-pair;
   upgrade_required → upgrade the deployment; other_failure →
-  investigate). Recovered failures inside the reporting window show the
+  investigate). Active records are user-attributed through the durable
+  `waha_sessions` assignment (`user_id` + `display_name`; an unassigned
+  session stays unattributed — never guessed), which is what lets the
+  Attention Required connection-health rule name the affected user.
+  Recovered failures inside the reporting window show the
   full downtime duration (`recovered_at` − `occurred_at`) and are
   strictly `resolution='recovered'` — a WORKING observation, the only
   thing that establishes actual recovery. Superseded records (a newer
@@ -378,7 +411,10 @@ surfaces. For AI-cost metric semantics, see
   status); they surface in the same panel's **connecting sessions**
   list, where a session connecting longer than
   `WAHA_CONNECTING_STALE_SECONDS` (default 600) is flagged stale — the
-  escalation path for self-recovery that exceeds the threshold. The
+  escalation path for self-recovery that exceeds the threshold (a
+  stale connecting session also raises the red `connecting_stale`
+  Attention Required error; connecting entries carry the same user
+  attribution). The
   unified Errors & Incidents view also carries session failures as
   `waha_session` rows (`failure_<category>` categories, `active` /
   `recovered` states).
@@ -813,9 +849,11 @@ observes the dated whatsmeow fork branch heads. External source failures are
 explicitly unknown, never no changes. A read-only GitHub token is optional;
 private repository access requires a suitably scoped token.
 
-Attention Required independently raises active Upgrade Required failures,
-a changed live WhatsApp Web version, a changed WPPConnect registry version, or
-a changed/newer WAHA stable release. Registry and live versions have separate
+Attention Required independently raises a changed live WhatsApp Web version, a
+changed WPPConnect registry version, or a changed/newer WAHA stable release;
+active Upgrade Required session failures raise through the per-user
+connection-health rule instead of a separate fleet count. Registry and live
+versions have separate
 baselines and source errors; neither overwrites the other.
 A newer release is a candidate, not evidence that compatibility is fixed.
 The first valid observation is a baseline; a newer stable release than the

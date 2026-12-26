@@ -84,6 +84,7 @@ class OpsHealthRules:
         self._infrastructure(sections, issues)
         self._waha_upgrade(sections, issues)
         self._verification(sections, issues)
+        self._connection_health(sections, issues)
         self._message_delivery(sections, issues)
         self._agent_delivery(sections, issues)
         self._analysis(sections, issues)
@@ -168,19 +169,11 @@ class OpsHealthRules:
                 )
 
     def _waha_upgrade(self, sections: dict[str, Any], issues: _Issues) -> None:
+        # Active upgrade-required session failures raise per-user errors
+        # through _connection_health (with user, reason, downtime and
+        # required action); this fleet-level count is not repeated here.
         if "waha_upgrade_monitor" not in sections:
             return
-        infrastructure = sections.get("waha_infrastructure") or {}
-        active = (infrastructure.get("session_failures") or {}).get(
-            "active_by_category"
-        ) or {}
-        if active.get("upgrade_required", 0) > 0:
-            issues.add(
-                _CRITICAL,
-                "waha_upgrade_required",
-                "waha_upgrade_monitor",
-                f"{active['upgrade_required']} active WhatsApp sessions require an infrastructure upgrade.",
-            )
         monitor = sections.get("waha_upgrade_monitor") or {}
         latest = monitor.get("latest") or {}
         observation = latest.get("observation") or {}
@@ -261,6 +254,100 @@ class OpsHealthRules:
                     "was linked, unlink it from the phone and re-pair.",
                     user_id=user["user_id"],
                 )
+
+    def _connection_health(self, sections: dict[str, Any], issues: _Issues) -> None:
+        """Connection health: CONFIRMED socket failures are red errors;
+        an unverified connection is a separate yellow warning, never a
+        failure.
+
+        Confirmed failures come from the existing cross-provider
+        classifications — ``disconnected`` (blocked/suspended/degraded
+        or a WAHA session/socket mismatch) and ``awaiting_pairing``
+        (re-pairing required) — enriched, for WAHA, with the durable
+        ``waha_session_failures`` records (failure reason, downtime
+        since occurrence, category-based required action). Active
+        records whose user row is not classified as a connection failure
+        still raise (the worker dimension can mask the connection
+        dimension, and unassigned sessions have no user row at all).
+        Self-recoverable reconnects escalate only when they exceed the
+        existing staleness threshold (stale connecting sessions) —
+        never while auto-reconnect is still within budget.
+
+        Everything is derived from the live snapshot on every read, so
+        issues clear automatically upon verified recovery (a WORKING
+        observation for WAHA records, a status transition for the
+        classifications); no state is persisted and connection
+        lifecycle / notification logic is unchanged. The per-user errors
+        replace the former fleet-level upgrade-required count and the
+        client-side pairing-count row (one alert per failure, never
+        two).
+        """
+        waha = sections.get("waha_infrastructure") or {}
+        records_by_user: dict[str, dict[str, Any]] = {}
+        unattributed: list[dict[str, Any]] = []
+        if waha.get("available"):
+            for record in (waha.get("session_failures") or {}).get("active") or []:
+                if record.get("user_id"):
+                    records_by_user[record["user_id"]] = record
+                else:
+                    unattributed.append(record)
+        users = sections.get("users") or {}
+        if users.get("available"):
+            for user in users.get("users", []):
+                health = user.get("monitoring_health")
+                if health == "connection_unverified":
+                    name = user.get("display_name") or user["user_id"][:8]
+                    status = user.get("persisted_status") or "unknown"
+                    issues.add(
+                        _WARNING,
+                        "connection_unverified",
+                        "users",
+                        f"{name} ({user.get('provider') or 'unknown'}): WhatsApp "
+                        f"connection status is {status} but unverified — no "
+                        "message activity, status change or verified-working "
+                        "stamp within the freshness window "
+                        f"({_fmt(self._settings.connection_activity_freshness_seconds)}); "
+                        "unknown freshness, NOT a confirmed failure. Clears "
+                        "automatically once the connection is verified.",
+                        user_id=user["user_id"],
+                    )
+                elif health in ("disconnected", "awaiting_pairing"):
+                    record = records_by_user.pop(user["user_id"], None)
+                    issues.add(
+                        _CRITICAL,
+                        health,
+                        "users",
+                        _connection_failure_message(user, record),
+                        user_id=user["user_id"],
+                    )
+        for record in (*records_by_user.values(), *unattributed):
+            issues.add(
+                _CRITICAL,
+                "awaiting_pairing"
+                if record.get("category") == "repair_required"
+                else "disconnected",
+                "waha_infrastructure",
+                _session_failure_message(record),
+                user_id=record.get("user_id"),
+                worker_id=record.get("worker_id"),
+            )
+        connecting = waha.get("connecting_sessions") or {}
+        for item in connecting.get("sessions") or []:
+            if not item.get("stale"):
+                continue
+            name = item.get("display_name") or item.get("session") or "session"
+            issues.add(
+                _CRITICAL,
+                "connecting_stale",
+                "waha_infrastructure",
+                f"{name} (WAHA): session reconnecting for "
+                f"{_fmt(item.get('connecting_seconds'))} — self-recovery "
+                f"exceeded the {_fmt(connecting.get('stale_threshold_seconds'))} "
+                "threshold. Required action: investigate the worker/session "
+                "reconnect.",
+                user_id=item.get("user_id"),
+                worker_id=item.get("worker_id"),
+            )
 
     def _message_delivery(self, sections: dict[str, Any], issues: _Issues) -> None:
         ingestion = sections.get("ingestion") or {}
@@ -530,3 +617,45 @@ def _fmt(seconds: float | None) -> str:
     if seconds < 86400:
         return f"{seconds // 3600}h"
     return f"{seconds // 86400}d"
+
+
+def _connection_failure_message(
+    user: dict[str, Any], record: dict[str, Any] | None
+) -> str:
+    """Affected user, provider, failure reason, downtime, required action."""
+    name = user.get("display_name") or str(user["user_id"])[:8]
+    provider = user.get("provider") or "unknown"
+    reason = user.get("monitoring_health_reason") or (
+        f"Connection status: {user.get('persisted_status')}"
+    )
+    if record is not None:
+        detail = str(record.get("event") or record.get("category") or "failure")
+        if record.get("reason"):
+            detail = f"{detail}: {record['reason']}"
+        reason = f"{reason} ({detail})"
+        downtime = record.get("age_seconds")
+        action = record.get("required_action") or "investigate"
+    else:
+        downtime = user.get("status_age_seconds")
+        action = (
+            "parent must re-pair"
+            if user.get("monitoring_health") == "awaiting_pairing"
+            else "investigate"
+        )
+    return (
+        f"{name} ({provider}): {reason}. Downtime {_fmt(downtime)}; "
+        f"required action: {action}."
+    )
+
+
+def _session_failure_message(record: dict[str, Any]) -> str:
+    """Active WAHA failure record without a classified user row."""
+    name = record.get("display_name") or record.get("session") or "session"
+    detail = str(record.get("event") or record.get("category") or "failure")
+    if record.get("reason"):
+        detail = f"{detail}: {record['reason']}"
+    return (
+        f"{name} (WAHA): active session failure — {detail}. "
+        f"Downtime {_fmt(record.get('age_seconds'))}; required action: "
+        f"{record.get('required_action') or 'investigate'}."
+    )

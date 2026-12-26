@@ -496,6 +496,10 @@ async def test_snapshot_waha_session_failures_and_connecting(
     assert active["reason"] == "device removed"
     assert active["age_seconds"] is not None and active["age_seconds"] > 0
     assert active["required_action"] == ("parent must re-pair (credentials deleted)")
+    # User attribution through the durable session assignment — the
+    # Attention Required connection-health errors name the affected user.
+    assert active["user_id"] == child
+    assert active["display_name"] and "****" in active["display_name"]
     assert failures["active_by_category"] == {"repair_required": 1}
     assert len(failures["recovered"]) == 1
     recovered = failures["recovered"][0]
@@ -517,6 +521,8 @@ async def test_snapshot_waha_session_failures_and_connecting(
     assert entry["connecting_seconds"] > 600
     assert entry["stale"] is True
     assert connecting["stale_count"] == 1
+    assert entry["user_id"] == pairing_child
+    assert entry["display_name"] and "****" in entry["display_name"]
 
 
 async def test_snapshot_waha_delivery_health_dimensions(
@@ -2974,13 +2980,32 @@ async def test_waha_upgrade_monitor_persists_and_attention_is_independent(
     ).snapshot(period="24h")
     assert snapshot["sections"]["waha_upgrade_monitor"]["latest"] is not None
 
-    def categories(active, wa, release, candidate, registry=False):
+    def categories(wa, release, candidate, registry=False):
         snapshot = {
             "sections": {
                 "waha_infrastructure": {
                     "available": True,
                     "session_failures": {
-                        "active_by_category": {"upgrade_required": active}
+                        "active_by_category": {"upgrade_required": 1},
+                        "active": [
+                            {
+                                "session": "echo-x",
+                                "worker_id": "w-1",
+                                "event": "ClientOutdated",
+                                "error_code": 405,
+                                "reason": None,
+                                "category": "upgrade_required",
+                                "occurred_at": "2026-12-26T00:00:00+00:00",
+                                "age_seconds": 3600.0,
+                                "required_action": ("upgrade the WAHA/GOWS deployment"),
+                                "user_id": None,
+                                "display_name": None,
+                            }
+                        ],
+                    },
+                    "connecting_sessions": {
+                        "sessions": [],
+                        "stale_threshold_seconds": 600.0,
                     },
                 },
                 "waha_upgrade_monitor": {
@@ -3000,16 +3025,20 @@ async def test_waha_upgrade_monitor_persists_and_attention_is_independent(
             issue["category"] for issue in OpsHealthRules().evaluate(snapshot)["issues"]
         }
 
-    assert categories(1, False, False, False) == {"waha_upgrade_required"}
-    assert categories(0, True, False, False) == {"whatsapp_version_changed"}
-    assert categories(0, False, True, False) == {"waha_release_available"}
-    assert categories(0, False, False, True) == {"waha_release_available"}
-    assert categories(0, False, False, False) == set()
-    assert categories(0, False, False, False, True) == {"whatsapp_registry_changed"}
-    assert categories(1, True, True, True) == {
-        "waha_upgrade_required",
+    # Active upgrade-required failures raise through the per-user
+    # connection-health rule (the session_failures block here carries
+    # no users section, so its active record raises on its own); the
+    # monitor observations stay distinct warnings.
+    assert categories(False, False, False) == {"disconnected"}
+    assert categories(True, False, False) == {
+        "disconnected",
         "whatsapp_version_changed",
-        "waha_release_available",
+    }
+    assert categories(False, True, False) == {"disconnected", "waha_release_available"}
+    assert categories(False, False, True) == {"disconnected", "waha_release_available"}
+    assert categories(False, False, False, True) == {
+        "disconnected",
+        "whatsapp_registry_changed",
     }
     await _exec(session_factory, "DELETE FROM waha_upgrade_checks")
 
@@ -3148,6 +3177,192 @@ async def test_users_connection_health_liveness_semantics(
     assert users[dual_alive]["recent_activity"] is True
     # The users section exposes the configured threshold.
     assert snapshot["sections"]["users"]["activity_freshness_seconds"] == (86400.0)
+
+
+async def test_confirmed_connection_failures_raise_attention_errors_and_clear(
+    session_factory, clean_db
+) -> None:
+    """Active, confirmed socket failures raise red (critical) Attention
+    Required errors for both providers — reusing the connection-health
+    classifications and the durable WAHA failure records (re-pairing
+    required here; upgrade required and other failures raise through
+    the same record path) plus the self-recoverable staleness
+    escalation — each showing the affected user, provider, failure
+    reason, downtime and required action. connection_unverified stays a
+    separate yellow warning, never a failure. Everything is derived on
+    read, so verified recovery clears the errors automatically."""
+    dana = await insert_user(session_factory, "+972500000110")
+    alex = await insert_user(session_factory, "+972500000111")
+    roni = await insert_user(session_factory, "+972500000112")
+    maya = await insert_user(session_factory, "+972500000113")
+    for user_id, name in (
+        (dana, "Dana"),
+        (alex, "Alex"),
+        (roni, "Roni"),
+        (maya, "Maya"),
+    ):
+        await _exec(
+            session_factory,
+            "UPDATE users SET first_name = :name WHERE id = CAST(:id AS uuid)",
+            {"id": user_id, "name": name},
+        )
+    await insert_worker(session_factory, "worker-c", active_sessions=2)
+    # Dana (WAHA): classified failure + durable repair_required record —
+    # one enriched error, never two.
+    dana_conn = await insert_connection(
+        session_factory, dana, "waha", "pairing_required", "echo-dana"
+    )
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO waha_sessions (session_name, user_id, worker_id, status,
+            raw_status, last_status_at, event_seq, created_at)
+        VALUES ('echo-dana', :user, 'worker-c', 'pairing_required', 'FAILED',
+                :at, 3, :at)
+        """,
+        {"user": dana, "at": NOW - timedelta(minutes=30)},
+    )
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO waha_session_failures (session_name, occurred_at,
+            event_type, worker_id, error_code, reason, category,
+            notify_disconnected, created_at, updated_at)
+        VALUES ('echo-dana', :at, 'LoggedOut', 'worker-c', 401,
+                'device removed', 'repair_required', TRUE, :at, :at)
+        """,
+        {"at": NOW - timedelta(minutes=30)},
+    )
+    await _age_connection_status(session_factory, dana_conn, timedelta(minutes=30))
+    # Alex (Baileys): confirmed failure without any record — the
+    # classification carries the error alone.
+    alex_conn = await insert_connection(
+        session_factory, alex, "baileys", "blocked", "unv-b"
+    )
+    await _age_connection_status(session_factory, alex_conn, timedelta(hours=2))
+    # Roni (WAHA): self-recoverable reconnect exceeding the threshold.
+    roni_conn = await insert_connection(
+        session_factory, roni, "waha", "connecting", "echo-roni"
+    )
+    await _age_connection_status(session_factory, roni_conn, timedelta(minutes=20))
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO waha_sessions (session_name, user_id, worker_id, status,
+            raw_status, last_status_at, event_seq, created_at)
+        VALUES ('echo-roni', :user, 'worker-c', 'connecting', 'STARTING',
+                :at, 2, :at)
+        """,
+        {"user": roni, "at": NOW - timedelta(minutes=20)},
+    )
+    # Maya (Baileys): unverified connection — a WARNING, never red.
+    maya_conn = await insert_connection(
+        session_factory, maya, "baileys", "connected", "unv-m"
+    )
+    await _age_connection_status(session_factory, maya_conn, timedelta(hours=48))
+
+    service = _service(session_factory)
+    snapshot = await service.snapshot(period="24h")
+    health = OpsHealthRules(service._settings).evaluate(snapshot)
+    assert health["status"] == "critical"
+    by_category: dict[str, list] = {}
+    for issue in health["issues"]:
+        by_category.setdefault(issue["category"], []).append(issue)
+    # Dana: ONE enriched error (record + classification, no duplicate).
+    dana_issues = by_category.get("awaiting_pairing", [])
+    assert len(dana_issues) == 1
+    dana_issue = dana_issues[0]
+    assert dana_issue["severity"] == "critical"
+    assert dana_issue["user_id"] == dana
+    for expected in (
+        "Dana",
+        "waha",
+        "Device pairing required",
+        "LoggedOut: device removed",
+        "Downtime 30m",
+        "parent must re-pair (credentials deleted)",
+    ):
+        assert expected in dana_issue["message"]
+    # Alex: classification-carried error with reason, downtime, action.
+    alex_issue = by_category["disconnected"][0]
+    assert alex_issue["severity"] == "critical"
+    assert alex_issue["user_id"] == alex
+    for expected in (
+        "Alex",
+        "baileys",
+        "Connection status: blocked",
+        "Downtime 2h",
+        "required action: investigate",
+    ):
+        assert expected in alex_issue["message"]
+    # Roni: self-recovery exceeded the existing threshold.
+    roni_issue = by_category["connecting_stale"][0]
+    assert roni_issue["severity"] == "critical"
+    assert roni_issue["user_id"] == roni
+    for expected in ("Roni", "20m", "10m", "Required action: investigate"):
+        assert expected in roni_issue["message"]
+    # Maya: yellow warning, explicitly not a confirmed failure.
+    maya_issue = by_category["connection_unverified"][0]
+    assert maya_issue["severity"] == "warning"
+    assert "NOT a confirmed failure" in maya_issue["message"]
+
+    # Verified recovery clears every error automatically (nothing is
+    # persisted by the rules; recovery is a WORKING observation for the
+    # WAHA record, a status transition for the classifications).
+    await _exec(
+        session_factory,
+        """
+        UPDATE waha_session_failures
+           SET recovered_at = :at, resolution = 'recovered', updated_at = :at
+         WHERE session_name = 'echo-dana' AND recovered_at IS NULL
+        """,
+        {"at": NOW - timedelta(minutes=1)},
+    )
+    await _exec(
+        session_factory,
+        """
+        UPDATE whatsapp_connections
+           SET connection_status = 'connected', updated_at = :at
+         WHERE id IN (CAST(:dana AS uuid), CAST(:alex AS uuid),
+                      CAST(:roni AS uuid))
+        """,
+        {
+            "at": NOW - timedelta(minutes=1),
+            "dana": dana_conn,
+            "alex": alex_conn,
+            "roni": roni_conn,
+        },
+    )
+    await _exec(
+        session_factory,
+        """
+        UPDATE waha_sessions
+           SET status = 'connected', last_status_at = :at,
+               last_working_at = :at
+         WHERE session_name IN ('echo-dana', 'echo-roni')
+        """,
+        {"at": NOW - timedelta(minutes=1)},
+    )
+    await _insert_message_full(
+        session_factory,
+        user_id=maya,
+        connection_id=maya_conn,
+        timestamp=NOW - timedelta(hours=2),
+    )
+    fresh = await _service(session_factory).snapshot(period="24h")
+    cleared = OpsHealthRules(service._settings).evaluate(fresh)
+    remaining = [
+        i
+        for i in cleared["issues"]
+        if i["category"]
+        in (
+            "disconnected",
+            "awaiting_pairing",
+            "connecting_stale",
+            "connection_unverified",
+        )
+    ]
+    assert remaining == []
 
 
 async def test_users_connection_health_session_mismatch_and_freshness(

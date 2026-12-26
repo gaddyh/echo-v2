@@ -1330,9 +1330,13 @@ class OpsCenterService:
                    f.expire_seconds, f.reason, f.category, f.occurred_at,
                    EXTRACT(EPOCH FROM (:now - f.occurred_at))
                        AS age_seconds,
-                   w.agent_version
+                   w.agent_version,
+                   s.user_id::text AS user_id,
+                   u.first_name, u.phone_number
               FROM waha_session_failures f
               LEFT JOIN waha_workers w ON w.worker_id = f.worker_id
+              LEFT JOIN waha_sessions s ON s.session_name = f.session_name
+              LEFT JOIN users u ON u.id = s.user_id
              WHERE f.recovered_at IS NULL
              ORDER BY f.occurred_at
             """,
@@ -1380,6 +1384,15 @@ class OpsCenterService:
                 "age_seconds": row["age_seconds"],
                 "required_action": _WAHA_FAILURE_ACTIONS.get(
                     row["category"], "investigate"
+                ),
+                # User attribution through the durable session assignment
+                # (a session on a worker without an assignment row stays
+                # unattributed — never guessed).
+                "user_id": row["user_id"],
+                "display_name": (
+                    row["first_name"] or _mask_phone(row["phone_number"])
+                    if row["user_id"]
+                    else None
                 ),
             }
             for row in active_rows
@@ -1432,12 +1445,15 @@ class OpsCenterService:
         rows = await self._rows(
             session,
             """
-            SELECT session_name, worker_id, last_status_at,
-                   EXTRACT(EPOCH FROM (:now - last_status_at))
-                       AS connecting_seconds
-              FROM waha_sessions
-             WHERE status = 'connecting' AND last_status_at IS NOT NULL
-             ORDER BY last_status_at
+            SELECT s.session_name, s.worker_id, s.last_status_at,
+                   EXTRACT(EPOCH FROM (:now - s.last_status_at))
+                       AS connecting_seconds,
+                   s.user_id::text AS user_id,
+                   u.first_name, u.phone_number
+              FROM waha_sessions s
+              LEFT JOIN users u ON u.id = s.user_id
+             WHERE s.status = 'connecting' AND s.last_status_at IS NOT NULL
+             ORDER BY s.last_status_at
             """,
             {"now": now},
         )
@@ -1450,6 +1466,12 @@ class OpsCenterService:
                 "stale": (
                     row["connecting_seconds"] is not None
                     and row["connecting_seconds"] > stale_seconds
+                ),
+                "user_id": row["user_id"],
+                "display_name": (
+                    row["first_name"] or _mask_phone(row["phone_number"])
+                    if row["user_id"]
+                    else None
                 ),
             }
             for row in rows
