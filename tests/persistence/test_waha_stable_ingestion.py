@@ -1137,29 +1137,53 @@ async def test_stable_output_contract_codes_recover_terminal_records_via_fallbac
 async def test_stable_non_eligible_terminal_records_stay_fail_closed(
     session_factory, clean_db
 ) -> None:
-    """Genuine registry-integrity failures and invalid envelopes never
-    fall back: TERMINAL records with non-eligible codes keep fast-
-    failing every redelivery (no model call, nothing persisted) — the
-    fail-closed boundary is untouched by the output-contract codes'
-    fallback eligibility."""
+    """Genuine registry-integrity failures and STILL-invalid structural
+    conditions never fall back: TERMINAL records with non-eligible codes
+    keep fast-failing every redelivery (no model call, nothing
+    persisted) and surface ``terminal=True`` on their holds (the
+    per-message rejected contract) — the fail-closed boundary is
+    untouched by the output-contract codes' fallback eligibility.
+
+    Structural codes (envelope/chat identity) are seeded with payloads
+    whose condition STILL holds; a record whose condition no longer
+    holds self-heals instead (see
+    ``test_terminal_record_self_heals_after_canonicalizer_fix``)."""
     child_id = await _insert_child(session_factory, CHILD_NAME)
     await _insert_waha_connection(session_factory, child_id, SESSION)
     provider = ReferencePlansProvider({("P1", "שלומי בא?"): []})
     service = _build_service(
         session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
     )
-    codes = ["registry_conflict", "envelope_invalid", "chat_identity_invalid"]
+    # registry_conflict is not structural (no payload condition to
+    # re-validate); envelope_invalid and chat_identity_invalid carry
+    # payloads whose condition still holds.
     batch = [
+        # valid envelope, registry-integrity code
         _wire(
-            f"wFC{i}",
+            "wFC0",
             _envelope(
                 jid=CHAT_GROUP, sender=S1_JID, push_name=S1_PUSH, body="שלומי בא?"
             ),
             timestamp=DAY1,
-            seq=i + 1,
-        )
-        for i in range(len(codes))
+            seq=1,
+        ),
+        # unparseable envelope (missing IsFromMe)
+        _wire(
+            "wFC1",
+            json.dumps({"Info": {"ID": "wFC1", "Chat": CHAT_GROUP}}),
+            timestamp=DAY1,
+            seq=2,
+        ),
+        # unsupported chat namespace
+        _wire(
+            "wFC2",
+            _envelope(jid="status@broadcast", body="שלומי בא?", is_group=False),
+            jid="status@broadcast",
+            timestamp=DAY1,
+            seq=3,
+        ),
     ]
+    codes = ["registry_conflict", "envelope_invalid", "chat_identity_invalid"]
     failures = PostgresWahaIngestionFailureRepository(session_factory)
     for message, code in zip(batch, codes, strict=True):
         for _ in range(2):
@@ -1177,6 +1201,9 @@ async def test_stable_non_eligible_terminal_records_stay_fail_closed(
     assert not outcome.persisted
     assert len(outcome.held) == len(codes)
     assert {h.failure_code for h in outcome.held} == set(codes)
+    assert all(h.terminal for h in outcome.held), (
+        "non-eligible terminal holds must surface the per-message rejected contract"
+    )
     assert provider.calls == calls
     assert outcome.model_unavailable_fallback == 0
     # A second redelivery changes nothing — terminal non-eligible
@@ -3715,3 +3742,219 @@ async def test_stable_newsletter_survives_private_chat_model_failure(
     assert json.loads(rows["wM-ch"]["data"])["Message"]["conversation"] == "עדכון הערוץ"
     failure_rows = await _failure_rows(session_factory)
     assert [row["message_id"] for row in failure_rows] == ["wM-priv"]
+
+
+# ---------------------------------------------------------------------------
+# Legacy group chat ids + the per-message terminal-reject contract
+# (production incident 2026-12-25: chat_identity_invalid terminal rows)
+# ---------------------------------------------------------------------------
+
+#: A synthetic legacy-format group chat (creator phone + "-" + creation
+#: timestamp) — the exact id SHAPE of the production incident (a
+#: legacy group on a deployed worker, 2026-12-25), with synthetic
+#: digits: same structure, no production identifier.
+LEGACY_CHAT = "972509876543-1357924680@g.us"
+
+
+async def test_stable_legacy_group_chat_ingests(session_factory, clean_db) -> None:
+    """The monitored-children case: a message in a legacy-format group
+    chat ingests through the NORMAL pseudonymization pipeline — the
+    chat canonicalizes, scopes, allocates and ACKs exactly like a
+    new-format group."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(_plans())
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    batch = [
+        _wire(
+            "wL1",
+            _envelope(
+                jid=LEGACY_CHAT,
+                sender=S1_JID,
+                push_name=S1_PUSH,
+                body="כן, אני מגיע עם דני",
+            ),
+            jid=LEGACY_CHAT,
+            timestamp=DAY1,
+            seq=1,
+        ),
+    ]
+    outcome = await service.ingest_batch("legacy-1", batch)
+    assert not outcome.held
+    assert [m.message_id for m in outcome.persisted] == ["wL1"]
+    rows = await _inbox_rows(session_factory)
+    expected_chat = pseudonymized_chat_id(_scope(child_id, LEGACY_CHAT), "g.us")
+    assert rows[0]["chat_jid"] == expected_chat
+    payload = json.loads(rows[0]["data"])
+    assert payload["Info"]["Chat"] == expected_chat
+    # the raw legacy chat id never survives into the sanitized payload
+    assert LEGACY_CHAT not in rows[0]["data"]
+    # a second batch in the same legacy chat maps to the SAME scope
+    outcome2 = await service.ingest_batch(
+        "legacy-2",
+        [
+            _wire(
+                "wL2",
+                _envelope(
+                    jid=LEGACY_CHAT,
+                    sender=S1_JID,
+                    push_name=S1_PUSH,
+                    body="כן, אני מגיע עם דני",
+                ),
+                jid=LEGACY_CHAT,
+                timestamp=DAY1 + timedelta(minutes=1),
+                seq=2,
+            )
+        ],
+    )
+    assert not outcome2.held
+    rows = await _inbox_rows(session_factory)
+    assert {row["chat_jid"] for row in rows} == {expected_chat}
+
+
+async def _seed_terminal_failure(
+    session_factory: async_sessionmaker[AsyncSession],
+    message: Any,
+    *,
+    code: str,
+    attempts: int,
+) -> None:
+    """Write a failure record exactly as the PREVIOUS canonicalizer
+    would have (the production state on 2026-12-25)."""
+    repo = PostgresWahaIngestionFailureRepository(session_factory)
+    for _ in range(attempts):
+        await repo.record_failure(
+            session=message.session,
+            message_id=message.message_id,
+            sha256=message.sha256,
+            failure_code=code,
+            batch_id="seeded",
+            max_attempts=attempts,
+            backoff_base_seconds=60,
+        )
+
+
+async def test_terminal_record_self_heals_after_canonicalizer_fix(
+    session_factory, clean_db
+) -> None:
+    """Production state: terminal chat_identity_invalid records written
+    by the previous canonicalizer for legacy-group messages. The gate
+    re-validates structural codes on every redelivery: the record is
+    CLEARED and the message ingests through the normal path — no
+    operator database surgery, the agent's next redelivery recovers."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(_plans())
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    message = _wire(
+        "wH1",
+        _envelope(
+            jid=LEGACY_CHAT,
+            sender=S1_JID,
+            push_name=S1_PUSH,
+            body="כן, אני מגיע עם דני",
+        ),
+        jid=LEGACY_CHAT,
+        timestamp=DAY1,
+        seq=1,
+    )
+    await _seed_terminal_failure(
+        session_factory, message, code="chat_identity_invalid", attempts=3
+    )
+    outcome = await service.ingest_batch("healed-1", [message])
+    assert not outcome.held
+    assert [m.message_id for m in outcome.persisted] == ["wH1"]
+    assert await _failure_rows(session_factory) == [], (
+        "the stale terminal record must be cleared on self-heal"
+    )
+
+
+async def test_genuinely_invalid_chat_stays_terminal(session_factory, clean_db) -> None:
+    """A chat identity that is STILL unsupported keeps its terminal
+    rejection: the hold carries ``terminal=True`` (the per-message
+    rejected contract — the agent parks it instead of retrying
+    forever) and the record survives for the operator procedure."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(_plans())
+    service = _build_service(
+        session_factory,
+        provider,
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+        settings=WahaStableIngestionSettings(
+            max_attempts=1, backoff_base_seconds=60, stale_retries=3
+        ),
+    )
+    message = _wire(
+        "wT1",
+        _envelope(jid="status@broadcast", body="status update", is_group=False),
+        jid="status@broadcast",
+        timestamp=DAY1,
+        seq=1,
+    )
+    outcome = await service.ingest_batch("terminal-1", [message])
+    assert not outcome.persisted
+    assert len(outcome.held) == 1
+    held = outcome.held[0]
+    assert held.failure_code == "chat_identity_invalid"
+    assert held.terminal is True
+    # redelivery: the gate fast-fails (still invalid), stays terminal
+    outcome2 = await service.ingest_batch("terminal-2", [message])
+    assert not outcome2.persisted
+    assert outcome2.held[0].terminal is True
+    rows = await _failure_rows(session_factory)
+    assert [row["message_id"] for row in rows] == ["wT1"]
+    assert rows[0]["terminal"] is True
+
+
+async def test_terminal_sender_identity_record_self_heals_or_stays(
+    session_factory, clean_db
+) -> None:
+    """sender_identity_invalid is a structural code: a terminal record
+    for a payload whose sender NOW resolves self-heals (cleared,
+    ingested), one whose sender is still invalid stays terminal."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(_plans())
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    healed = _wire(
+        "wS1",
+        _envelope(
+            jid=CHAT_GROUP, sender=S1_JID, push_name=S1_PUSH, body="כן, אני מגיע עם דני"
+        ),
+        timestamp=DAY1,
+        seq=1,
+    )
+    stuck = _wire(
+        "wS2",
+        _envelope(
+            jid=CHAT_GROUP,
+            sender="not a jid",
+            push_name=S1_PUSH,
+            body="כן, אני מגיע עם דני",
+        ),
+        timestamp=DAY1 + timedelta(minutes=1),
+        seq=2,
+    )
+    await _seed_terminal_failure(
+        session_factory, healed, code="sender_identity_invalid", attempts=3
+    )
+    await _seed_terminal_failure(
+        session_factory, stuck, code="sender_identity_invalid", attempts=3
+    )
+    outcome = await service.ingest_batch("sender-heal", [healed, stuck])
+    assert [m.message_id for m in outcome.persisted] == ["wS1"]
+    assert not any(h.message.message_id == "wS1" for h in outcome.held)
+    stuck_held = [h for h in outcome.held if h.message.message_id == "wS2"]
+    assert len(stuck_held) == 1
+    assert stuck_held[0].terminal is True
+    assert stuck_held[0].failure_code == "sender_identity_invalid"
+    rows = {row["message_id"]: row for row in await _failure_rows(session_factory)}
+    assert set(rows) == {"wS2"}, "only the still-invalid sender keeps its record"

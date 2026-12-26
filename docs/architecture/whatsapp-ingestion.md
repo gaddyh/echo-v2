@@ -488,6 +488,17 @@ WAHA batch → auth + SHA-256 verification (unchanged)
   terminal code (invalid envelope, registry integrity) fast-fails on
   every later redelivery (no model call), with recovery = the documented
   operator procedure of deleting the row (or resetting attempts).
+  STRUCTURAL terminal codes (`chat_identity_invalid`,
+  `sender_identity_invalid`, `envelope_invalid`) are additionally
+  re-validated by the gate on every redelivery: when the rejection
+  condition no longer holds (a canonicalizer/parser fix deployed after
+  the record was written), the record is CLEARED and the message
+  re-enters the normal path — self-healing without operator database
+  surgery. Terminal rejections are also surfaced per message in the
+  batch response's `rejected` list (exact
+  `(session, message_id, sha256)` triples with the sanitized code,
+  never overlapping `acked`): the agent 1.2 delivery contract parks
+  those rows locally instead of retrying them forever.
   Environmental failures (unknown session, missing child
   name, secret mismatch, DB errors) hold WITHOUT a record — the agent's
   redelivery re-checks cheaply and fixing the environment recovers

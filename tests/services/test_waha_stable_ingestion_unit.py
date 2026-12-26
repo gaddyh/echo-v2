@@ -634,3 +634,78 @@ async def test_derived_text_fallback_redacts_identifiers_only() -> None:
     assert "972501234567" not in out
     assert "@g.us" not in out
     assert "שלומי" in out
+
+
+def test_redact_legacy_group_jid_as_one_opaque_token() -> None:
+    """Legacy group ids (``<creator-phone>-<creation-timestamp>@g.us``,
+    groups created before WhatsApp's ~Nov-2021 format change) are ONE
+    opaque identifier: the whole JID redacts to a single token — no
+    creator digits, no hyphen, no server suffix survives. The JID pass
+    must catch the composite BEFORE the phone pass, so short components
+    (below the phone-digit threshold) can never leak the creator part
+    (regression: ``12345-678@g.us`` used to leave ``12345-``)."""
+    long_form = "join 972508765432-1580000000@g.us please"
+    redacted = redact_text_identifiers(long_form, SECRET)
+    assert redacted == "join #ff84790c please"
+    assert "972508765432" not in redacted
+    assert "1580000000" not in redacted
+    assert "@g.us" not in redacted
+    assert "-" not in redacted, "one token, never a split redaction"
+
+
+def test_redact_legacy_group_jid_short_components() -> None:
+    """Short numeric components (a short creator phone and/or a short
+    timestamp) stay fully redacted — the server suffix proves the run
+    is an identifier, so the phone-digit threshold never applies."""
+    redacted = redact_text_identifiers("short 12345-678@g.us now", SECRET)
+    assert redacted == "short #5d433932 now"
+    assert "12345" not in redacted
+    assert "678" not in redacted
+
+
+def test_redact_legacy_group_jid_deterministic_and_distinct() -> None:
+    """The same legacy JID maps to the same token forever (context
+    consistency); distinct JIDs map to distinct tokens."""
+    twice = redact_text_identifiers(
+        "972508765432-1580000000@g.us twice 972508765432-1580000000@g.us",
+        SECRET,
+    )
+    tokens = twice.split()
+    assert tokens[0] == tokens[2], "the same JID maps to the same token"
+    other = redact_text_identifiers("972508765433-1580000000@g.us", SECRET)
+    assert other != twice.split()[0], "distinct JIDs map to distinct tokens"
+
+
+def test_redact_existing_jid_formats_unchanged_by_legacy_support() -> None:
+    """Extending the JID shape for legacy group ids must not change the
+    redaction of every pre-existing format (same tokens as before)."""
+    assert (
+        redact_text_identifiers("plain 169776148148341@g.us ok", SECRET)
+        == "plain #51b0c64a ok"
+    )
+    assert (
+        redact_text_identifiers("person 972501234567@s.whatsapp.net x", SECRET)
+        == "person #5aadefd5 x"
+    )
+    assert (
+        redact_text_identifiers("lid 1234567890:5@lid y", SECRET) == "lid #9b12bc91 y"
+    )
+    assert (
+        redact_text_identifiers("channel 120363402083931628@newsletter z", SECRET)
+        == "channel #dcf37748 z"
+    )
+
+
+def test_redact_legacy_group_jid_structure_preserved_no_collision() -> None:
+    """The composite user part keeps its STRUCTURE in the hashed input:
+    ``12345-678`` and ``123456-78`` contain the same digits but are
+    DIFFERENT groups and must never share a token (regression: the
+    digit-stripping hash mapped both to one token)."""
+    a = redact_text_identifiers("12345-678@g.us", SECRET)
+    b = redact_text_identifiers("123456-78@g.us", SECRET)
+    assert a != b
+    assert TOKEN.fullmatch(a) and TOKEN.fullmatch(b)
+    # the token is over the structured user part, so it also differs
+    # from the token of the digits-only form of the same run
+    c = redact_text_identifiers("12345678@g.us", SECRET)
+    assert a != c and b != c

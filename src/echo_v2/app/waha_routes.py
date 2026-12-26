@@ -13,8 +13,15 @@ Two endpoints, both authenticated with a shared bearer token
   ``stable_ingestion``) the raw envelope is pseudonymized BEFORE the
   first durable write, per (child, chat) groups with independent
   commits; only durably persisted (or duplicate) triples are ACKed and
-  a non-empty batch with nothing committed returns 503 so the agent's
-  bounded redelivery retries it.
+  a non-empty batch with nothing committed AND something still
+  retryable returns 503 so the agent's bounded redelivery retries it.
+  Terminal rejections (held messages whose failure record exhausted
+  the bounded attempts and is not fallback-eligible) are reported
+  per-message as ``rejected: [{session, id, sha256, code}]`` in BOTH
+  the 200 and 503 bodies (agent 1.2 delivery contract): the agent
+  parks those exact triples instead of retrying them forever. A
+  batch where every hold is terminal answers 200 (nothing left to
+  retry); a triple never appears in both ``acked`` and ``rejected``.
 * ``POST /internal/waha/register`` — idempotent worker registration /
   heartbeat. Availability is derived later from Echo-side
   ``last_seen_at`` + reported health, never from the worker's clock.
@@ -103,6 +110,10 @@ _DELIVERY_FAILURE_CLASSES = (
     "validation",
     "oversized",
     "unacked_200",
+    # agent 1.2: messages Echo terminally rejected (the `rejected` list)
+    # and the agent parked locally. Additive — pre-1.2 agents never
+    # send it and the parser ignores unknown keys it does not read.
+    "terminal",
 )
 _DELIVERY_SESSION_INT_FIELDS = (
     "pending",
@@ -614,6 +625,23 @@ def build_waha_router(
                 {"session": m.session, "id": m.message_id, "sha256": m.sha256}
                 for m in (*outcome.persisted, *outcome.duplicates)
             ]
+            # Per-message terminal rejections (agent 1.2 delivery
+            # contract): held messages whose failure record exhausted
+            # the bounded attempts and is not fallback-eligible. Exact
+            # transported triples only — the agent parks these rows
+            # (kept in gows_messages, never ACKed) instead of retrying
+            # forever. Never overlapping with `acked` by construction.
+            terminal_rejected = [
+                {
+                    "session": h.message.session,
+                    "id": h.message.message_id,
+                    "sha256": h.message.sha256,
+                    "code": h.failure_code,
+                }
+                for h in outcome.held
+                if h.terminal
+            ]
+            retryable_held = any(not h.terminal for h in outcome.held)
             held_codes: dict[str, int] = {}
             for item in outcome.held:
                 held_codes[item.failure_code] = held_codes.get(item.failure_code, 0) + 1
@@ -656,6 +684,7 @@ def build_waha_router(
                         metadata={
                             "held": len(outcome.held),
                             "held_codes": held_codes,
+                            "terminal_rejected": len(terminal_rejected),
                             "model_calls": outcome.model_calls,
                             "pseudonymize_ms": round(outcome.pseudonymize_ms, 1),
                             "stale_retries": outcome.stale_retries,
@@ -683,6 +712,7 @@ def build_waha_router(
                             "discarded_revisions": discarded_revisions,
                             "held": len(outcome.held),
                             "held_codes": held_codes,
+                            "terminal_rejected": len(terminal_rejected),
                             "model_calls": outcome.model_calls,
                             "input_tokens": outcome.input_tokens,
                             "output_tokens": outcome.output_tokens,
@@ -703,9 +733,29 @@ def build_waha_router(
                         },
                     )
                 )
-            if not acked and messages:
-                # Nothing was durably committed for a non-empty batch: the
-                # agent's bounded redelivery must retry the whole batch.
+            if terminal_rejected:
+                # Counted BEFORE the response-status decision, exactly
+                # once per batch on BOTH paths — the 503 raise below
+                # must never skip the counter.
+                _count(
+                    "waha.stable.terminal_rejected",
+                    provider="waha",
+                    count=len(terminal_rejected),
+                )
+            if not acked and messages and (retryable_held or not terminal_rejected):
+                # Nothing was durably committed for a non-empty batch AND
+                # something is still retryable: the agent's bounded
+                # redelivery must retry the whole batch (unchanged
+                # pre-1.2 semantics). The terminal rejections ride the
+                # 503 body too, so a mixed batch parks them immediately.
+                if terminal_rejected:
+                    raise HTTPException(
+                        status_code=503,
+                        detail={
+                            "message": "ingestion temporarily unavailable",
+                            "rejected": terminal_rejected,
+                        },
+                    )
                 raise HTTPException(
                     status_code=503, detail="ingestion temporarily unavailable"
                 )
@@ -713,6 +763,7 @@ def build_waha_router(
                 content={
                     "batch_id": batch_id,
                     "acked": acked,
+                    "rejected": terminal_rejected,
                     "dup": len(outcome.duplicates) + in_batch_dup,
                     "updated": outcome.updated,
                 },

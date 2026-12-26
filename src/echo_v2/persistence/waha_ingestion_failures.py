@@ -69,3 +69,17 @@ class WahaIngestionFailureRepository(Protocol):
         redelivery until an operator clears them.
         """
         ...
+
+    async def clear_failure(
+        self, *, session: str, message_id: str, sha256: str
+    ) -> bool:
+        """Delete one held message's failure record; ``True`` if it existed.
+
+        The documented recovery point: clearing a record re-enables
+        delivery attempts for that exact triple on the next redelivery.
+        The stable-ingestion gate uses it to self-heal terminal records
+        whose structural rejection condition no longer holds (a
+        canonicalizer/parser fix deployed after the record was
+        written); the operator procedure is the same call.
+        """
+        ...
