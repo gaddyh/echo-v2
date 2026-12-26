@@ -49,11 +49,18 @@ jobs:
       # a skipped parity test FAILS the gate (COMPAT_STRICT=1): the
       # parser AND the lab agent's applicability validator must agree
       # on every fixture.
+      # Cross-repository authentication: upcloud-waha-lab is PRIVATE,
+      # so the checkout authenticates with a dedicated READ-ONLY SSH
+      # deploy key (COMPAT_DEPLOY_KEY - scoped to this one repository,
+      # no account access, no write; the least-privilege credential
+      # possible). Without it the default GITHUB_TOKEN cannot read a
+      # sibling private repo and the gate fails closed.
       - name: Check out upcloud-waha-lab (the shared contract)
         uses: actions/checkout@v6
         with:
           repository: gaddyh/upcloud-waha-lab
           path: upcloud-waha-lab
+          ssh-key: ${{ secrets.COMPAT_DEPLOY_KEY }}
 
       - name: Set up Python 3.13
         uses: actions/setup-python@v6
