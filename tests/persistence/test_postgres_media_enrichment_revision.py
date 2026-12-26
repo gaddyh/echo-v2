@@ -347,3 +347,74 @@ async def test_stale_terminal_row_is_reclaimed(session_factory, clean_db) -> Non
         now=edit_time,
         source_edited_at=edit_time,
     )
+
+
+async def test_older_revision_claim_never_supersedes_a_newer_claim(
+    session_factory, clean_db
+) -> None:
+    """Directional fence regression (review finding): only a STRICTLY
+    NEWER revision supersedes — a worker holding an older (or
+    never-edited) message snapshot cannot reclaim a lease belonging to
+    a newer revision, reset its retry counter or overwrite its
+    enrichment."""
+    message_id, _ = await _seed_message(session_factory)
+    repo = PostgresMessageEnrichmentRepository(session_factory)
+    edit_time = NOW + timedelta(minutes=5)
+    mid_time = NOW + timedelta(seconds=30)
+
+    # The NEWER worker (post-edit snapshot) claims first.
+    newer = await repo.claim(
+        message_id=message_id,
+        enrichment_version=VERSION,
+        owner="worker-new",
+        lease_seconds=300,
+        now=edit_time,
+        current_edited_at=edit_time,
+    )
+    assert newer is not None and newer.lease_owner == "worker-new"
+    assert newer.source_edited_at == edit_time
+
+    # The OLDER worker (pre-edit, never-edited snapshot) attempts to
+    # claim: refused — the newer lease, revision and counter survive.
+    await repo.claim(
+        message_id=message_id,
+        enrichment_version=VERSION,
+        owner="worker-old",
+        lease_seconds=300,
+        now=edit_time,
+        current_edited_at=None,
+    )
+    row = await repo.get(message_id=message_id, enrichment_version=VERSION)
+    assert row is not None
+    assert row.lease_owner == "worker-new", "the newer claim is not superseded"
+    assert row.source_edited_at == edit_time
+    assert row.attempts == 1, "the newer worker's retry counter is not reset"
+
+    # The newer worker completes; its enrichment survives.
+    assert await repo.complete(
+        message_id=message_id,
+        enrichment_version=VERSION,
+        owner="worker-new",
+        kind=EnrichmentKind.MEDIA_SUMMARY,
+        text="edited caption | summary",
+        model="test",
+        now=edit_time,
+        source_edited_at=edit_time,
+    )
+
+    # An INTERMEDIATE revision (older than the row's) cannot overwrite
+    # the newer revision's completed enrichment.
+    await repo.claim(
+        message_id=message_id,
+        enrichment_version=VERSION,
+        owner="worker-mid",
+        lease_seconds=300,
+        now=edit_time,
+        current_edited_at=mid_time,
+    )
+    survived = await repo.get(message_id=message_id, enrichment_version=VERSION)
+    assert survived is not None
+    assert survived.status is EnrichmentStatus.COMPLETED
+    assert survived.text == "edited caption | summary", (
+        "the older claim cannot overwrite the newer revision's enrichment"
+    )

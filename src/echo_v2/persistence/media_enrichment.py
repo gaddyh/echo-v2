@@ -7,7 +7,17 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any, Protocol, cast, runtime_checkable
 
-from sqlalchemy import CursorResult, and_, case, null, or_, select, update
+from sqlalchemy import (
+    ColumnElement,
+    CursorResult,
+    and_,
+    case,
+    false,
+    null,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -103,12 +113,24 @@ class InMemoryMessageEnrichmentRepository:
         async with self._lock:
             key = (message_id, enrichment_version)
             current = self.records.get(key)
-            # Revision fence: a row produced from a different message
-            # revision is not state at all — it is re-claimable fresh
-            # (attempts reset, previous content artifacts cleared),
-            # whatever its status, backoff or lease.
-            stale = (
-                current is not None and current.source_edited_at != current_edited_at
+            # Revision fence (DIRECTIONAL — only a strictly NEWER
+            # revision supersedes): a row produced from an older
+            # revision of the message is not state at all — it is
+            # re-claimable fresh (attempts reset, previous content
+            # artifacts cleared), whatever its status, backoff or
+            # lease. The reverse ordering never supersedes: a worker
+            # holding a STALE message snapshot (an older revision, or a
+            # never-edited one against an edited row) cannot clobber a
+            # newer revision's claim, retry counter or enrichment —
+            # its claim falls through to the normal lease/ladder checks
+            # and is refused while the newer lease is active.
+            stale = current is not None and (
+                (current.source_edited_at is None and current_edited_at is not None)
+                or (
+                    current.source_edited_at is not None
+                    and current_edited_at is not None
+                    and current_edited_at > current.source_edited_at
+                )
             )
             if stale:
                 current = None
@@ -292,15 +314,25 @@ class PostgresMessageEnrichmentRepository:  # pragma: no cover - exercised by Po
         current_edited_at: datetime | None = None,
     ) -> MessageEnrichment | None:
         expires = now + timedelta(seconds=lease_seconds)
-        # Revision fence: a row whose recorded source revision differs
-        # from the message's CURRENT edited_at was produced from
-        # different content — it is re-claimable fresh (attempts reset,
-        # previous text/kind cleared), whatever its status, backoff or
-        # lease. IS DISTINCT FROM treats NULL/NULL as matching (a
-        # never-edited message against a never-edited production).
-        stale = MessageEnrichmentRow.source_edited_at.is_distinct_from(
-            current_edited_at
-        )
+        # Revision fence (DIRECTIONAL — only a strictly NEWER revision
+        # supersedes): a row whose recorded source revision is OLDER
+        # than the claimer's was produced from different content — it
+        # is re-claimable fresh (attempts reset, previous text/kind
+        # cleared), whatever its status, backoff or lease. The reverse
+        # ordering never supersedes: a worker holding a stale message
+        # snapshot (an older revision, or a never-edited one against an
+        # edited row) cannot clobber a newer revision's claim — NULL is
+        # the oldest revision (never-edited), so a NULL claimer never
+        # supersedes a non-NULL row, and a non-NULL claimer supersedes
+        # only rows recorded strictly before it.
+        stale: ColumnElement[bool]
+        if current_edited_at is None:
+            stale = false()
+        else:
+            stale = or_(
+                MessageEnrichmentRow.source_edited_at.is_(None),
+                MessageEnrichmentRow.source_edited_at < current_edited_at,
+            )
         async with self._session_factory() as session:
             insert = (
                 pg_insert(MessageEnrichmentRow)

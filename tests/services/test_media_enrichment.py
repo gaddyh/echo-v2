@@ -2264,3 +2264,79 @@ async def test_failed_row_keeps_the_revision_it_failed_for() -> None:
     assert fresh is not None
     assert fresh.attempts == 1
     assert fresh.source_edited_at == edit_time
+
+
+async def test_older_revision_claim_never_supersedes_a_newer_claim() -> None:
+    """Directional fence regression (review finding): a worker holding
+    a STALE message snapshot must never reclaim a lease belonging to a
+    NEWER revision — the newer worker's retry counter, lease and
+    enrichment survive; the older claim is refused."""
+    repo = InMemoryMessageEnrichmentRepository()
+    message = edited_message(text="edited caption")
+    now = datetime.now(timezone.utc)
+    edit_time = now + timedelta(minutes=1)
+
+    # The NEWER worker (post-edit snapshot) claims first.
+    newer = await repo.claim(
+        message_id=message.id,
+        enrichment_version="media-summary-test",
+        owner="worker-new",
+        lease_seconds=300,
+        now=edit_time,
+        current_edited_at=edit_time,
+    )
+    assert newer is not None and newer.lease_owner == "worker-new"
+
+    # The OLDER worker (pre-edit snapshot, never-edited revision)
+    # attempts to claim: refused — no clobbering.
+    older = await repo.claim(
+        message_id=message.id,
+        enrichment_version="media-summary-test",
+        owner="worker-old",
+        lease_seconds=300,
+        now=edit_time,
+        current_edited_at=None,
+    )
+    row = await repo.get(message_id=message.id, enrichment_version="media-summary-test")
+    assert row is not None
+    assert row.lease_owner == "worker-new", "the newer claim is not superseded"
+    assert row.source_edited_at == edit_time
+    assert row.attempts == 1, "the newer worker's retry counter is not reset"
+    assert older is None or older.lease_owner == "worker-new"
+
+    # The newer worker completes normally — its enrichment survives.
+    assert await repo.complete(
+        message_id=message.id,
+        enrichment_version="media-summary-test",
+        owner="worker-new",
+        kind=EnrichmentKind.MEDIA_SUMMARY,
+        text="edited caption | summary",
+        model="test",
+        now=edit_time,
+        source_edited_at=edit_time,
+    )
+    completed = await repo.get(
+        message_id=message.id, enrichment_version="media-summary-test"
+    )
+    assert completed is not None
+    assert completed.status is EnrichmentStatus.COMPLETED
+    assert completed.text == "edited caption | summary"
+
+    # An INTERMEDIATE revision (older than the row's, newer than none)
+    # is equally refused against the newer row.
+    mid_time = now + timedelta(seconds=30)
+    mid = await repo.claim(
+        message_id=message.id,
+        enrichment_version="media-summary-test",
+        owner="worker-mid",
+        lease_seconds=300,
+        now=edit_time,
+        current_edited_at=mid_time,
+    )
+    row = await repo.get(message_id=message.id, enrichment_version="media-summary-test")
+    assert row is not None
+    assert row.status is EnrichmentStatus.COMPLETED
+    assert row.text == "edited caption | summary", (
+        "the older claim cannot overwrite the newer revision's enrichment"
+    )
+    assert mid is None or mid.status is EnrichmentStatus.COMPLETED

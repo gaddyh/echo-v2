@@ -12,16 +12,19 @@ Enrichment is **revision-aware across its whole lifecycle**: every
 a never-edited message), and the recorded revision governs every state
 transition:
 
-- **Claim**: the claim RECORDS the revision it is producing for. A row
-  from a different revision (any status, backoff or lease) is stale —
-  reclaimed fresh (attempt budget reset, previous text/kind cleared).
-  A row for the SAME revision follows the normal ladder: the attempt
-  counter advances across failures (retries are **bounded**, never
-  reset to 1 by the fence), the retry backoff is respected, and a
-  concurrent claim for the same revision **cannot steal an active
-  lease**. A claim for a newer revision legitimately supersedes an
-  in-flight production (the superseded worker's completion is
-  refused — its revision can never satisfy the post-edit comparison).
+- **Claim**: the claim RECORDS the revision it is producing for, and
+  supersession is **DIRECTIONAL — only a strictly NEWER revision may
+  reclaim an existing row** (fresh: attempt budget reset, previous
+  text/kind cleared), whatever its status, backoff or lease. The
+  reverse ordering never supersedes: a worker holding a STALE message
+  snapshot (an older revision, or a never-edited one against an edited
+  row — NULL is the oldest revision) cannot clobber a newer revision's
+  claim, retry counter or enrichment; its claim falls through to the
+  normal lease/ladder checks and is refused. A row for the SAME
+  revision follows the normal ladder: the attempt counter advances
+  across failures (retries are **bounded**, never reset to 1 by the
+  fence), the retry backoff is respected, and a concurrent claim for
+  the same revision **cannot steal an active lease**.
 - **Fail/defer**: preserve the claimed revision — the retry ladder and
   backoff stay bound to the revision they were earned for.
 - **Cache hit / terminal / backoff gate (service)**: the revision is
