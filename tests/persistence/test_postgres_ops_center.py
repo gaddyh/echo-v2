@@ -844,6 +844,34 @@ async def test_snapshot_inbox_semantics_and_latency(session_factory, clean_db) -
         },
     )
 
+    # Edit diagnostic outcomes: applied + every never-applicable class,
+    # plus one retry exhaustion — the Ops Center surfaces the windowed
+    # per-outcome totals (encrypted edits are UNRESOLVED EVIDENCE, never
+    # successfully processed messages).
+    for event_name, status in (
+        ("waha.edit.outcome", "applied"),
+        ("waha.edit.outcome", "applied"),
+        ("waha.edit.outcome", "edit_encrypted"),
+        ("waha.edit.outcome", "edit_unresolved"),
+        ("waha.edit.outcome", "edit_missing_target"),
+        ("waha.edit.retry_exhausted", "failed"),
+    ):
+        await _exec(
+            session_factory,
+            """
+            INSERT INTO pipeline_events (event_name, pipeline, status,
+                metadata, created_at)
+            VALUES (:event_name, 'waha_ingestion', :status,
+                    CAST(:meta AS jsonb), :at)
+            """,
+            {
+                "event_name": event_name,
+                "status": status,
+                "meta": '{"chat_namespace": "group"}',
+                "at": NOW - timedelta(hours=1),
+            },
+        )
+
     snapshot = await _service(session_factory).snapshot(period="24h")
     ingestion = snapshot["sections"]["ingestion"]
     assert ingestion["available"] is True
@@ -875,6 +903,17 @@ async def test_snapshot_inbox_semantics_and_latency(session_factory, clean_db) -
     assert latency["receipt_to_claim"]["samples"] >= 1
     assert latency["claim_to_completion"]["samples"] >= 1
     assert latency["whatsapp_to_receipt"]["samples"] >= 1
+
+    # Edit outcomes: windowed per-outcome totals and the exhaustion
+    # count — the encrypted/unresolved edits surface as unresolved
+    # evidence, never as successfully processed messages.
+    assert waha["edit_outcomes"] == [
+        {"outcome": "applied", "count": 2},
+        {"outcome": "edit_encrypted", "count": 1},
+        {"outcome": "edit_missing_target", "count": 1},
+        {"outcome": "edit_unresolved", "count": 1},
+    ]
+    assert waha["edit_retry_exhausted"] == 1
     assert latency["receipt_to_canonical_ingestion"]["samples"] == 1
     assert latency["whatsapp_to_receipt"]["p50_seconds"] is not None
 

@@ -984,6 +984,7 @@ def create_app() -> FastAPI:
             backlog_alert_seconds=float(
                 os.environ.get("WAHA_BACKLOG_ALERT_SECONDS", "3600")
             ),
+            pipeline_events=repos.pipeline_events,
         )
         _logger.info("WAHA message consumer enabled")
 

@@ -158,6 +158,30 @@ bounded, day-scoped batches:
   messages drains silently: the schedule is cleared under the state-row
   lock (a concurrently ingested message cannot lose its schedule), with
   no analyzer call, assessment row or judge job.
+- **Context revision fence** (the concurrent-edit race, extended from
+  the PR #256 pending-only fence): the worker passes the per-message
+  `edited_at` values the analysis READ for EVERY message the analyzer
+  consumed — the pending selection AND the previously-processed context
+  window — and the commit validates them all inside the state-locked
+  transaction BEFORE any persistence path (including the media-deferral
+  branch). Any observed message whose current `edited_at` changed (or
+  whose row vanished) raises the DISTINCT
+  `GuardAnalysisContextConflictError` — an EXPECTED concurrency
+  conflict, never a technical failure: the whole outcome rolls back (no
+  assessment rows, judge jobs or notifications escape), the worker
+  records a `guard.analysis.stale_context` event (status `conflict`)
+  WITHOUT the failure backoff, and the retry re-analyzes with the
+  updated context on the schedule the edit itself re-armed (the
+  contentless-skip commit is fenced identically). The next successful
+  commit of a conflicted chat carries
+  `reanalysis_after_edit_conflict` on its completion event
+  (successful-reanalysis observability). Normal ingestion never touches
+  `edited_at`, so concurrent ingestion is unaffected. Unaffected paths
+  (verified): the newsletter arms (edits are structurally excluded —
+  a newsletter `MESSAGE_EDIT` keeps the historical passthrough, so no
+  newsletter message can ever be an edit target) and the legacy
+  shadow/WFM workers (their commits are fenced by the chat-level
+  `activity_version`, which every applied edit increments).
 - Version drift during analysis is expected and benign: the legacy exact
   `activity_version` commit checks are removed — duplicate protection comes
   from the per-chat lock plus the idempotent marking validation.

@@ -15,9 +15,17 @@ whose text submessages are joined into the message body. The
 regenerating a reply parse as EDIT events (target message id + the
 edited content — replace semantics): the consumer applies them to the
 earlier message instead of persisting new rows, so the reply keeps its
-complete final text without duplicate conversational messages. Edit
-handling is scoped to the bot namespace; a MESSAGE_EDIT of a regular
-conversation keeps the historical passthrough.
+complete final text without duplicate conversational messages.
+
+Edit outcome classification: an edit that can never be applied to its
+target (an unresolvable target identifier, end-to-end-encrypted
+replacement content — ``secretEncryptedMessage`` wrapping, an
+unsupported content format, a malformed payload) is suppressed with an
+explicit machine-readable ``edit_*`` outcome code the consumer
+completes distinctly with diagnostics. A verified empty-content edit
+(a removed caption, a cleared text) extracts as ``""`` and is APPLIED,
+never classified contentless; content is never silently discarded
+based on extraction failure alone.
 """
 
 from __future__ import annotations
@@ -38,6 +46,7 @@ from echo_v2.ports.whatsapp import (
 )
 
 __all__ = [
+    "EDIT_OUTCOME_CODES",
     "WahaEnvelopeFields",
     "extract_media",
     "parse_envelope",
@@ -133,6 +142,43 @@ def _rich_response_text(message: dict[str, Any]) -> str | None:
 _PROTOCOL_MESSAGE_EDIT = "MESSAGE_EDIT"
 _PROTOCOL_MESSAGE_EDIT_VALUE = 14
 
+#: ``SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT`` (whatsmeow
+#: wire proto): the encrypted-edit variant. GOWS renders the enum as
+#: its name string; the numeric form (2, pinned by the wire proto) is
+#: accepted too.
+_SECRET_ENC_MESSAGE_EDIT_VALUE = 2
+
+#: Machine-readable outcome codes for edit-shaped envelopes that can
+#: never be applied to their target. Carried through ``suppress_reason``
+#: (the stable-mode sanitizer propagates the marker verbatim), so the
+#: consumer completes each claim with an explicit, distinguishable
+#: outcome and a diagnostic pipeline event instead of counting the row
+#: as contentless protocol traffic. Production evidence (read-only,
+#: 2026-12-26): 536 all-time contentless ``other`` message rows carry a
+#: ``secretEncryptedMessage`` envelope — 156 of the 2026-12-20..27
+#: window are edits (137 ``secretEncType="MESSAGE_EDIT"``, 19 more with
+#: ``Info.Edit="1"`` + ``MsgBotInfo.EditTargetID``), all with a
+#: resolvable target and end-to-end-ENCRYPTED content: UNRESOLVED
+#: EVIDENCE (whether the provider can ever supply the decrypted
+#: replacement content is under investigation in the WAHA/GOWS lab) —
+#: never successfully processed messages.
+_EDIT_OUTCOME_MISSING_TARGET = "edit_missing_target"
+_EDIT_OUTCOME_ENCRYPTED = "edit_encrypted"
+_EDIT_OUTCOME_UNSUPPORTED = "edit_unsupported"
+_EDIT_OUTCOME_UNRESOLVED = "edit_unresolved"
+_EDIT_OUTCOME_MALFORMED = "edit_malformed"
+
+#: All edit outcome codes (the ``suppress_reason`` prefix contract the
+#: consumer branches on — never route these rows, but never count them
+#: as history-sync or contentless traffic either).
+EDIT_OUTCOME_CODES = (
+    _EDIT_OUTCOME_MISSING_TARGET,
+    _EDIT_OUTCOME_ENCRYPTED,
+    _EDIT_OUTCOME_UNSUPPORTED,
+    _EDIT_OUTCOME_UNRESOLVED,
+    _EDIT_OUTCOME_MALFORMED,
+)
+
 
 def _is_protocol_edit(message: dict[str, Any] | None) -> bool:
     """Whether the envelope is a MESSAGE_EDIT protocol event."""
@@ -180,24 +226,232 @@ def _edited_message(message: dict[str, Any]) -> dict[str, Any] | None:
     return edited if isinstance(edited, dict) else None
 
 
-def _protocol_edit_timestamp(message: dict[str, Any]) -> datetime | None:
-    """The WhatsApp edit timestamp of a MESSAGE_EDIT (``timestampMs``,
-    epoch milliseconds — GOWS serializes int64 fields as digit strings,
-    coerced exactly like ``fileLength``). The authoritative ordering key
-    for edit application; ``None`` when absent (the caller falls back
-    to the row's own timestamp)."""
+def _protocol_edit_timestamp_ms(message: dict[str, Any]) -> int | None:
+    """The raw WhatsApp edit timestamp of a MESSAGE_EDIT
+    (``protocolMessage.timestampMs``, epoch milliseconds — GOWS
+    serializes int64 fields as digit strings, coerced exactly like
+    ``fileLength``); ``None`` when absent or invalid."""
     protocol = message.get("protocolMessage")
     if not isinstance(protocol, dict):
         return None
     raw = protocol.get("timestampMs")
     if isinstance(raw, str) and raw.isdigit():
         raw = int(raw)
-    if not isinstance(raw, int) or raw <= 0:
+    return raw if isinstance(raw, int) and raw > 0 else None
+
+
+def _protocol_edit_timestamp(message: dict[str, Any]) -> datetime | None:
+    """The WhatsApp edit timestamp of a MESSAGE_EDIT (``timestampMs``,
+    epoch milliseconds — GOWS serializes int64 fields as digit strings,
+    coerced exactly like ``fileLength``). The authoritative ordering key
+    for edit application; ``None`` when absent (the caller falls back
+    to the row's own timestamp)."""
+    raw = _protocol_edit_timestamp_ms(message)
+    if raw is None:
         return None
     try:
         return datetime.fromtimestamp(raw / 1000, tz=timezone.utc)
     except (OSError, OverflowError, ValueError):
         return None
+
+
+def _is_encrypted_edit(info: dict[str, Any], message: dict[str, Any]) -> bool:
+    """Whether the envelope is an edit whose replacement content is
+    end-to-end ENCRYPTED (``Message.secretEncryptedMessage``).
+
+    WhatsApp delivers some edits (verified on production rows:
+    ``secretEncType="MESSAGE_EDIT"``; the marker-less form carries
+    ``Info.Edit="1"`` plus ``Info.MsgBotInfo.EditTargetID``) inside a
+    ``secretEncryptedMessage`` wrapper Echo cannot decrypt — a
+    permanently unsupported format, never applicable and never proof
+    of a contentless event. Other secret-encrypted protocol traffic
+    (e.g. ``POLL_ADD_OPTION``, which carries ``Info.Edit=""``) is not
+    an edit and keeps its existing handling. Proto JSON renders the
+    enum as its name string; the numeric form (2, pinned by the wire
+    proto: UNKNOWN=0, EVENT_EDIT=1, MESSAGE_EDIT=2, MESSAGE_SCHEDULE=3,
+    POLL_EDIT=4, POLL_ADD_OPTION=5) is accepted too.
+    """
+    secret = message.get("secretEncryptedMessage")
+    if not isinstance(secret, dict):
+        return False
+    enc_type = secret.get("secretEncType")
+    if enc_type in (_PROTOCOL_MESSAGE_EDIT, _SECRET_ENC_MESSAGE_EDIT_VALUE):
+        return True
+    if enc_type is not None:
+        return False
+    edit = info.get("Edit")
+    if not isinstance(edit, str) or not edit:
+        return False
+    bot_info = info.get("MsgBotInfo")
+    return (
+        isinstance(bot_info, dict)
+        and isinstance(bot_info.get("EditTargetID"), str)
+        and bool(bot_info.get("EditTargetID"))
+    )
+
+
+#: The text-bearing fields of an edit's replacement message (replace
+#: semantics): an EXPLICIT string value on one of these fields — even
+#: the empty string — is the strongest proof the payload can give of
+#: the edit's text content (an intentional removal when empty).
+_EDIT_TEXT_KEYS = ("conversation", "extendedTextMessage", "richResponseMessage")
+
+#: The caption-bearing media fields of an edit's replacement message.
+_EDIT_MEDIA_KEYS = ("imageMessage", "videoMessage", "documentMessage")
+
+
+def _digit_ms(raw: Any) -> int | None:
+    """Coerce a GOWS int64-as-digit-string epoch-milliseconds value."""
+    if isinstance(raw, str) and raw.isdigit():
+        raw = int(raw)
+    return raw if isinstance(raw, int) and raw > 0 else None
+
+
+def _encrypted_edit_recovery(
+    info: dict[str, Any], message: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Privacy-safe recovery fields for an end-to-end-encrypted edit.
+
+    Retains exactly what a future authorized re-processing (a
+    decryption capability — whatsmeow implements it given the receiving
+    session's stored per-message secret) needs: the opaque target
+    message id, the edit's protocol timestamp and the CIPHERTEXT
+    envelope (``secretEncType``/``encPayload``/``encIV`` — encrypted by
+    construction, never readable content). No JIDs, no content, no
+    names; ``None`` when the payload carries nothing usable.
+    """
+    secret = message.get("secretEncryptedMessage")
+    if not isinstance(secret, dict):
+        return None
+    recovery: dict[str, Any] = {}
+    key = secret.get("targetMessageKey")
+    if isinstance(key, dict):
+        key_id = key.get("ID")
+        if isinstance(key_id, str) and key_id:
+            recovery["target"] = key_id
+    bot_info = info.get("MsgBotInfo")
+    if not isinstance(bot_info, dict):
+        bot_info = {}
+    if "target" not in recovery:
+        target = bot_info.get("EditTargetID")
+        if isinstance(target, str) and target:
+            recovery["target"] = target
+    timestamp_ms = _digit_ms(bot_info.get("EditSenderTimestampMS"))
+    if timestamp_ms is not None:
+        recovery["edited_at_ms"] = timestamp_ms
+    enc_type = secret.get("secretEncType")
+    if enc_type is not None:
+        recovery["secret_enc_type"] = enc_type
+    enc_payload = secret.get("encPayload")
+    if isinstance(enc_payload, str) and enc_payload:
+        recovery["enc_payload"] = enc_payload
+    enc_iv = secret.get("encIV")
+    if isinstance(enc_iv, str) and enc_iv:
+        recovery["enc_iv"] = enc_iv
+    return recovery or None
+
+
+def _protocol_edit_recovery(
+    info: dict[str, Any], message: dict[str, Any], target: str
+) -> dict[str, Any]:
+    """Privacy-safe recovery fields for a protocol edit that can never
+    be applied (unresolved/unsupported/malformed content).
+
+    Only the opaque target message id and the edit's protocol
+    timestamp — the replacement CONTENT is deliberately not retained
+    (its shape is unvalidated/unknown, so retaining it verbatim would
+    violate the privacy contract). This identifies WHICH message had an
+    unresolved edit; recovering its content would require a future
+    privacy-reviewed envelope-retention decision, documented as a
+    known limitation.
+    """
+    recovery: dict[str, Any] = {"target": target}
+    timestamp_ms = _protocol_edit_timestamp_ms(message)
+    if timestamp_ms is not None:
+        recovery["edited_at_ms"] = timestamp_ms
+    return recovery
+
+
+def _edit_content(
+    edited: dict[str, Any] | None,
+) -> tuple[str | None, str | None]:
+    """Classify the replacement content a MESSAGE_EDIT carries.
+
+    Returns ``(outcome, text)``: a ``None`` outcome with the extracted
+    ``text`` — possibly ``""`` ONLY when a text-bearing field carries
+    an explicit empty string value (a VERIFIED intentional removal,
+    applied to the target as the new empty text) — for extractable
+    content; or an outcome code with ``None`` text, which the caller
+    surfaces as an explicit diagnostic outcome instead of classifying
+    the edit contentless or stale:
+
+    - ``edit_malformed`` — the payload is structurally invalid (the
+      replacement missing, not an object, or a recognized field with a
+      non-string value).
+    - ``edit_unresolved`` — no text-bearing field carries ANY value: an
+      ABSENT caption or an empty replacement object is NOT proof of an
+      intentional removal (protobuf default omission and trimmed
+      payloads are indistinguishable from removal), so the content is
+      unresolved evidence — never applied as empty.
+    - ``edit_unsupported`` — the replacement carries only recognized
+      non-text formats (sticker, audio, poll, …) or unrecognized keys:
+      content exists in a shape no text can be extracted from.
+    """
+    if not isinstance(edited, dict):
+        return _EDIT_OUTCOME_MALFORMED, None
+    conversation = edited.get("conversation")
+    if conversation is not None:
+        return (
+            (None, conversation)
+            if isinstance(conversation, str)
+            else (_EDIT_OUTCOME_MALFORMED, None)
+        )
+    extended = edited.get("extendedTextMessage")
+    if extended is not None:
+        if not isinstance(extended, dict):
+            return _EDIT_OUTCOME_MALFORMED, None
+        text = extended.get("text")
+        if text is not None:
+            return (
+                (None, text)
+                if isinstance(text, str)
+                else (_EDIT_OUTCOME_MALFORMED, None)
+            )
+    rich = edited.get("richResponseMessage")
+    if rich is not None:
+        if not isinstance(rich, dict):
+            return _EDIT_OUTCOME_MALFORMED, None
+        submessages = rich.get("submessages")
+        if isinstance(submessages, list):
+            explicit = [
+                sub
+                for sub in submessages
+                if isinstance(sub, dict) and "messageText" in sub
+            ]
+            if explicit:
+                if any(not isinstance(sub["messageText"], str) for sub in explicit):
+                    return _EDIT_OUTCOME_MALFORMED, None
+                return None, "\n".join(sub["messageText"] for sub in explicit)
+    for key in _EDIT_MEDIA_KEYS:
+        media = edited.get(key)
+        if media is not None:
+            if not isinstance(media, dict):
+                return _EDIT_OUTCOME_MALFORMED, None
+            caption = media.get("caption")
+            if caption is not None:
+                return (
+                    (None, caption)
+                    if isinstance(caption, str)
+                    else (_EDIT_OUTCOME_MALFORMED, None)
+                )
+            # An ABSENT caption is not proof it was removed.
+            return _EDIT_OUTCOME_UNRESOLVED, None
+    if not edited or any(key in _EDIT_TEXT_KEYS for key in edited):
+        # No replacement fields at all, or a text-bearing container
+        # whose text field is absent (e.g. an empty ``editedMessage``
+        # object): absence is not proof of intentional removal.
+        return _EDIT_OUTCOME_UNRESOLVED, None
+    return _EDIT_OUTCOME_UNSUPPORTED, None
 
 
 def _kind_of(message: dict[str, Any] | None) -> MessageKind:
@@ -297,10 +551,13 @@ class WahaEnvelopeFields:
     pseudonymizes or drops every identifying field before persistence.
     ``suppress_reason`` marks envelopes that must never route into the
     conversation pipeline: the stable-mode sanitized suppression
-    marker, and bot MESSAGE_EDIT events whose target cannot be resolved
-    (protocol traffic with nothing to route). ``edit_target_id`` marks
-    a bot MESSAGE_EDIT that resolves: the consumer applies ``text`` to
-    that earlier message instead of persisting a new row.
+    marker, and edit-shaped events that can never be applied — an
+    unresolvable target identifier, end-to-end-encrypted replacement
+    content, an unsupported content format or a malformed payload (the
+    ``edit_*`` outcome codes). ``edit_target_id`` marks a MESSAGE_EDIT
+    that resolves: the consumer applies ``text`` (the replacement
+    content, possibly ``""`` for a verified empty-content edit) to that
+    earlier message instead of persisting a new row.
     """
 
     chat_id: str
@@ -313,15 +570,26 @@ class WahaEnvelopeFields:
     media: WahaMediaPayload | None
     is_history_sync: bool
     suppress_reason: str | None = None
-    # A MESSAGE_EDIT of an ``@bot`` conversation: the WhatsApp message
-    # id of the earlier message this edit replaces. ``text`` carries the
-    # edited content (replace semantics — last edit wins), and the
-    # consumer applies it to the target instead of persisting a new
-    # message, so a streaming bot reply keeps its complete final text.
-    # ``edit_timestamp`` (``protocolMessage.timestampMs``) is the
-    # ordering key: an edit only overwrites a same-or-newer edit.
+    # A MESSAGE_EDIT of any conversational namespace (private, group,
+    # bot): the WhatsApp message id of the earlier message this edit
+    # replaces. ``text`` carries the edited content (replace semantics
+    # — last edit wins, possibly ``""`` for a verified empty-content
+    # edit), and the consumer applies it to the target instead of
+    # persisting a new message, so a streaming bot reply keeps its
+    # complete final text. ``edit_timestamp``
+    # (``protocolMessage.timestampMs``) is the ordering key: an edit
+    # only overwrites a same-or-newer edit.
     edit_target_id: str | None = None
     edit_timestamp: datetime | None = None
+    # Privacy-safe recovery fields for an edit that can never be
+    # applied (the ``edit_*`` outcome codes): the opaque target message
+    # id, the edit's protocol timestamp and — for encrypted edits — the
+    # ciphertext envelope. Never content, never raw identifiers; the
+    # stable path persists exactly these under
+    # ``EchoStable.edit_recovery`` so a future authorized re-processing
+    # has its source (the agent deletes its GOWS-side rows after ACK —
+    # Echo's inbox row is the only copy).
+    edit_recovery: dict[str, Any] | None = None
 
 
 def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
@@ -370,25 +638,42 @@ def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
     # no duplicate conversational message is created. Supported for
     # every conversational namespace (private, group, bot); newsletter
     # channels are one-way and keep the historical passthrough. An edit
-    # whose target cannot be resolved is suppressed (protocol traffic
-    # with nothing to route).
+    # that can never be applied is suppressed with an EXPLICIT
+    # machine-readable outcome code (missing target identifier,
+    # encrypted replacement content, unsupported content format,
+    # malformed payload) — never silently discarded and never counted
+    # as contentless protocol traffic (the consumer records a distinct
+    # diagnostic outcome for each).
     edit_target_id: str | None = None
     edit_timestamp: datetime | None = None
+    edit_recovery: dict[str, Any] | None = None
     text = _text_of(content)
     if (
         content is not None
-        and _is_protocol_edit(content)
         and not chat_id.endswith("@newsletter")
         and suppress_reason is None
     ):
-        target = _protocol_edit_target(info, content)
-        if target is None:
-            if suppress_reason is None:
-                suppress_reason = "protocol_edit"
-        else:
-            edit_target_id = target
-            edit_timestamp = _protocol_edit_timestamp(content)
-            text = _text_of(_edited_message(content))
+        if _is_protocol_edit(content):
+            target = _protocol_edit_target(info, content)
+            if target is None:
+                suppress_reason = _EDIT_OUTCOME_MISSING_TARGET
+            else:
+                outcome, edited_text = _edit_content(_edited_message(content))
+                if outcome is not None:
+                    suppress_reason = outcome
+                    # Privacy-safe recovery fields: WHICH message had the
+                    # edit and when (never the unvalidated content).
+                    edit_recovery = _protocol_edit_recovery(info, content, target)
+                else:
+                    assert edited_text is not None
+                    edit_target_id = target
+                    edit_timestamp = _protocol_edit_timestamp(content)
+                    text = edited_text
+        elif _is_encrypted_edit(info, content):
+            suppress_reason = _EDIT_OUTCOME_ENCRYPTED
+            # The ciphertext envelope is privacy-safe by construction —
+            # retaining it keeps a future decryption capability possible.
+            edit_recovery = _encrypted_edit_recovery(info, content)
 
     return WahaEnvelopeFields(
         chat_id=chat_id,
@@ -407,6 +692,7 @@ def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
         suppress_reason=suppress_reason,
         edit_target_id=edit_target_id,
         edit_timestamp=edit_timestamp,
+        edit_recovery=edit_recovery,
     )
 
 

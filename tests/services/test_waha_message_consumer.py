@@ -107,6 +107,7 @@ def _history_row(message_id: str = "H-1") -> WahaInboxMessage:
 class FakeRepository:
     def __init__(self, rows: list[WahaInboxMessage] | None = None) -> None:
         self.rows = list(rows or [])
+        self.preclaimed: list[ClaimedWahaMessage] = []
         self.claimed: list[ClaimedWahaMessage] = []
         self.completed: list[ClaimedWahaMessage] = []
         self.failures: list[tuple[ClaimedWahaMessage, str]] = []
@@ -116,11 +117,15 @@ class FakeRepository:
     async def claim_pending(
         self, worker_id: str, *, batch_size: int, lease_seconds: int, max_attempts: int
     ) -> list[ClaimedWahaMessage]:
-        claimed = [
-            ClaimedWahaMessage(message=row, revision=1, worker_id=worker_id)
-            for row in self.rows[:batch_size]
-        ]
-        self.rows = self.rows[len(claimed) :]
+        if self.preclaimed:
+            claimed = self.preclaimed[:batch_size]
+            self.preclaimed = self.preclaimed[len(claimed) :]
+        else:
+            claimed = [
+                ClaimedWahaMessage(message=row, revision=1, worker_id=worker_id)
+                for row in self.rows[:batch_size]
+            ]
+            self.rows = self.rows[len(claimed) :]
         self.claimed.extend(claimed)
         return claimed
 
@@ -161,6 +166,7 @@ class FakeIngestion:
         self.edit_calls: list[tuple[Any, str, str]] = []
         self.result = result
         self.edit_status = "applied"
+        self.edit_statuses: list[str] | None = None
 
     async def ingest_message(
         self, event: Any, *, user_id: str, connection_id: str
@@ -172,6 +178,8 @@ class FakeIngestion:
         self, event: Any, *, user_id: str, connection_id: str
     ) -> str:
         self.edit_calls.append((event, user_id, connection_id))
+        if self.edit_statuses is not None:
+            return self.edit_statuses.pop(0)
         return self.edit_status
 
 
@@ -598,3 +606,299 @@ async def test_newsletter_protocol_edit_keeps_historical_ingestion() -> None:
     assert ingestion.edit_calls == []
     assert ingestion.calls[0][0].text is None
     assert ingestion.calls[0][0].kind.value == "other"
+
+
+# --- Edit outcome classification, diagnostics and retry exhaustion ------------
+
+
+class FakePipelineEvents:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.events: list[Any] = []
+        self.fail = fail
+
+    async def record(self, event: Any) -> None:
+        if self.fail:
+            raise RuntimeError("telemetry unavailable")
+        self.events.append(event)
+
+
+def _outcome_row(
+    suppress_reason: str, *, message_id: str = "X-1", chat: str = "972502024942@g.us"
+) -> WahaInboxMessage:
+    """A sanitized stable-mode row carrying an explicit edit outcome."""
+    return _inbox_message(
+        {
+            "Info": {"Chat": chat, "IsFromMe": False, "IsGroup": True},
+            "EchoStable": {"suppress": suppress_reason},
+        },
+        message_id=message_id,
+    )
+
+
+async def test_edit_outcome_rows_complete_with_distinct_diagnostics() -> None:
+    """An edit that can never be applied (missing target, encrypted,
+    unresolved, unsupported or malformed) completes its claim with an
+    explicit machine-readable outcome and a diagnostic pipeline event —
+    durably received, never routed, and never counted in the history-sync
+    suppression bucket."""
+    events = FakePipelineEvents()
+    rows = [
+        _outcome_row("edit_missing_target", message_id="X-1"),
+        _outcome_row("edit_encrypted", message_id="X-2"),
+        _outcome_row("edit_unresolved", message_id="X-3"),
+        _outcome_row("edit_unsupported", message_id="X-4"),
+        _outcome_row("edit_malformed", message_id="X-5"),
+    ]
+    repo = FakeRepository(rows)
+    consumer = WahaMessageConsumer(
+        repo,  # type: ignore[arg-type]
+        FakeConnections(_stored_connection()),  # type: ignore[arg-type]
+        FakeIngestion(),  # type: ignore[arg-type]
+        pipeline_events=events,  # type: ignore[arg-type]
+    )
+    processed = await consumer.run_once()
+
+    assert processed == 5
+    assert {c.message.message_id for c in repo.completed} == {
+        "X-1",
+        "X-2",
+        "X-3",
+        "X-4",
+        "X-5",
+    }
+    assert repo.failures == []
+    statuses = sorted(event.status for event in events.events)
+    assert statuses == [
+        "edit_encrypted",
+        "edit_malformed",
+        "edit_missing_target",
+        "edit_unresolved",
+        "edit_unsupported",
+    ]
+    for event in events.events:
+        assert event.event_name == "waha.edit.outcome"
+        assert event.pipeline == "waha_ingestion"
+        # Dimensions only: no message/user/chat identifiers, never content.
+        assert set(event.metadata) == {"chat_namespace"}
+        assert event.metadata["chat_namespace"] == "group"
+
+
+async def test_edit_outcome_rows_need_no_connection() -> None:
+    """Edit-outcome rows complete without any session-connection
+    resolution — nothing is routed, scheduled or enriched."""
+    repo = FakeRepository([_outcome_row("edit_encrypted")])
+    ingestion = FakeIngestion()
+    processed = await _consumer(repo, FakeConnections(None), ingestion).run_once()
+
+    assert processed == 1
+    assert len(repo.completed) == 1
+    assert ingestion.calls == []
+    assert ingestion.edit_calls == []
+
+
+async def test_stable_excluded_chat_suppression_stays_suppressed() -> None:
+    """The stable-mode chat-level exclusion marker (never an edit
+    outcome) keeps the historical suppression path — the
+    ``edit_``-prefix branch never swallows it."""
+    repo = FakeRepository([_outcome_row("excluded_chat")])
+    processed = await _consumer(repo, FakeConnections(None), FakeIngestion()).run_once()
+
+    assert processed == 1
+    assert len(repo.completed) == 1
+
+
+async def test_missing_edit_target_retries_with_exhaustion_event() -> None:
+    """A missing original message keeps the durable retry; the FINAL
+    allowed attempt surfaces a retry-exhausted diagnostic event so an
+    edit whose original never arrives is visible in operations (never
+    invisibly dropped)."""
+    events = FakePipelineEvents()
+    repo = FakeRepository()
+    repo.preclaimed.append(
+        ClaimedWahaMessage(
+            message=_bot_edit_row(), revision=1, worker_id="w", attempt_count=10
+        )
+    )
+    ingestion = FakeIngestion()
+    ingestion.edit_status = "missing"
+    consumer = WahaMessageConsumer(
+        repo,  # type: ignore[arg-type]
+        FakeConnections(_stored_connection()),  # type: ignore[arg-type]
+        ingestion,  # type: ignore[arg-type]
+        max_attempts=10,
+        pipeline_events=events,  # type: ignore[arg-type]
+    )
+
+    processed = await consumer.run_once()
+
+    assert processed == 0
+    assert repo.completed == []
+    assert len(repo.failures) == 1
+    assert "not yet ingested" in repo.failures[0][1]
+    exhausted = [
+        e for e in events.events if e.event_name == "waha.edit.retry_exhausted"
+    ]
+    assert len(exhausted) == 1
+    assert exhausted[0].status == "failed"
+    assert exhausted[0].metadata["outcome"] == "edit_missing_original"
+    assert exhausted[0].metadata["attempt_count"] == 10
+    assert exhausted[0].metadata["chat_namespace"] == "bot"
+
+
+async def test_missing_edit_target_intermediate_retry_records_no_event() -> None:
+    """Intermediate retries stay quiet (the failed row plus the backlog
+    stats already surface them) — only exhaustion emits an event."""
+    events = FakePipelineEvents()
+    repo = FakeRepository()
+    repo.preclaimed.append(
+        ClaimedWahaMessage(
+            message=_bot_edit_row(), revision=1, worker_id="w", attempt_count=3
+        )
+    )
+    ingestion = FakeIngestion()
+    ingestion.edit_status = "missing"
+    consumer = WahaMessageConsumer(
+        repo,  # type: ignore[arg-type]
+        FakeConnections(_stored_connection()),  # type: ignore[arg-type]
+        ingestion,  # type: ignore[arg-type]
+        max_attempts=10,
+        pipeline_events=events,  # type: ignore[arg-type]
+    )
+
+    await consumer.run_once()
+
+    assert events.events == []
+    assert len(repo.failures) == 1
+
+
+async def test_edit_targeting_history_suppressed_original_exhausts_visibly() -> None:
+    """An edit whose target original was history-sync-suppressed (never
+    persisted — the suppression happens before any message row) keeps
+    retrying durably and surfaces the retry-exhausted diagnostic: the
+    target will never arrive, so the exhaustion event is the visible
+    record that potentially meaningful edit content was not applied
+    (never silently dropped, never classified contentless)."""
+    events = FakePipelineEvents()
+    repo = FakeRepository()
+    repo.preclaimed.append(
+        ClaimedWahaMessage(
+            message=_bot_edit_row(), revision=1, worker_id="w", attempt_count=10
+        )
+    )
+    ingestion = FakeIngestion()
+    ingestion.edit_status = "missing"
+    consumer = WahaMessageConsumer(
+        repo,  # type: ignore[arg-type]
+        FakeConnections(_stored_connection()),  # type: ignore[arg-type]
+        ingestion,  # type: ignore[arg-type]
+        max_attempts=10,
+        pipeline_events=events,  # type: ignore[arg-type]
+    )
+
+    await consumer.run_once()
+
+    assert repo.completed == []
+    exhausted = [
+        e for e in events.events if e.event_name == "waha.edit.retry_exhausted"
+    ]
+    assert len(exhausted) == 1
+    assert exhausted[0].metadata["outcome"] == "edit_missing_original"
+
+
+async def test_applied_and_stale_edits_emit_outcome_events_before_completion() -> None:
+    """Successful and stale edits emit the same structured
+    ``waha.edit.outcome`` event as the diagnostic classes — recorded
+    BEFORE the claim completes, so a crash between the two can only
+    replay the event (at-least-once), never lose it."""
+    events = FakePipelineEvents()
+    repo = FakeRepository([_bot_edit_row("E-1"), _bot_edit_row("E-2")])
+    ingestion = FakeIngestion()
+    ingestion.edit_statuses = ["applied", "stale"]
+    consumer = WahaMessageConsumer(
+        repo,  # type: ignore[arg-type]
+        FakeConnections(_stored_connection()),  # type: ignore[arg-type]
+        ingestion,  # type: ignore[arg-type]
+        pipeline_events=events,  # type: ignore[arg-type]
+    )
+
+    processed = await consumer.run_once()
+
+    assert processed == 2
+    assert len(repo.completed) == 2
+    statuses = [event.status for event in events.events]
+    assert statuses == ["applied", "stale"]
+    for event in events.events:
+        assert event.event_name == "waha.edit.outcome"
+        assert event.pipeline == "waha_ingestion"
+        assert set(event.metadata) == {"chat_namespace", "empty_content"}
+        assert event.metadata["chat_namespace"] == "bot"
+    assert events.events[0].metadata["empty_content"] is False
+
+
+async def test_edit_outcome_event_precedes_completion_crash_window() -> None:
+    """Durable-by-ordering: if the claim completion is lost after the
+    outcome event was recorded (the crash window), the event is already
+    durable and the row stays retryable — the diagnostic can never
+    silently disappear."""
+    events = FakePipelineEvents()
+    repo = FakeRepository()
+    repo.preclaimed.append(
+        ClaimedWahaMessage(
+            message=_bot_edit_row(), revision=1, worker_id="w", attempt_count=1
+        )
+    )
+    repo.complete_result = False  # the completion is lost (crash window)
+    ingestion = FakeIngestion()
+    consumer = WahaMessageConsumer(
+        repo,  # type: ignore[arg-type]
+        FakeConnections(_stored_connection()),  # type: ignore[arg-type]
+        ingestion,  # type: ignore[arg-type]
+        pipeline_events=events,  # type: ignore[arg-type]
+    )
+
+    processed = await consumer.run_once()
+
+    assert processed == 0
+    # The completion was lost, so the row stays retryable...
+    assert repo.completed == []
+    assert len(repo.failures) == 1
+    # ...but the outcome event was already recorded BEFORE the
+    # completion attempt — the diagnostic survives the crash window.
+    assert len(events.events) == 1
+    assert events.events[0].event_name == "waha.edit.outcome"
+    assert events.events[0].status == "applied"
+
+
+async def test_edit_outcome_telemetry_failure_keeps_row_retryable() -> None:
+    """A telemetry failure on an edit outcome never silently drops the
+    diagnostic: the claim is NOT completed, the row is marked failed
+    (immediately re-claimable) so the retry re-records the event when
+    telemetry recovers — the unresolved edit cannot disappear from the
+    operational counters."""
+    events = FakePipelineEvents(fail=True)
+    repo = FakeRepository([_outcome_row("edit_encrypted", message_id="X-9")])
+    consumer = WahaMessageConsumer(
+        repo,  # type: ignore[arg-type]
+        FakeConnections(_stored_connection()),  # type: ignore[arg-type]
+        FakeIngestion(),  # type: ignore[arg-type]
+        pipeline_events=events,  # type: ignore[arg-type]
+    )
+
+    processed = await consumer.run_once()
+
+    assert processed == 0
+    assert repo.completed == []
+    assert len(repo.failures) == 1
+    assert "telemetry unavailable" in repo.failures[0][1]
+    assert events.events == []
+
+
+async def test_consumer_without_telemetry_sink_still_completes() -> None:
+    """No configured telemetry sink: nothing to make durable — the
+    outcome completes normally (the diagnostic-ordering guarantee
+    applies only when a sink exists)."""
+    repo = FakeRepository([_outcome_row("edit_unresolved", message_id="X-8")])
+    processed = await _consumer(repo, FakeConnections(None), FakeIngestion()).run_once()
+
+    assert processed == 1
+    assert len(repo.completed) == 1

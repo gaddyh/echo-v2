@@ -284,6 +284,7 @@ class PostgresWahaEventInboxRepository:
                     ),
                     revision=int(row["revision"]),
                     worker_id=worker_id,
+                    attempt_count=int(row["attempt_count"]),
                 )
                 for row in rows
             ]

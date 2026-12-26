@@ -433,24 +433,91 @@ WhatsApp chat ID stays the identity:
     and the chat's analysis queue is re-armed (`activity_version`
     incremented, the quiet period scheduled from the edit's timestamp)
     — harmful content introduced by an edit is re-analyzed, never just
-    stored.
+    stored. A VERIFIED empty-content edit (an explicit empty
+    replacement value — an intentional removal such as a cleared text
+    or removed caption) applies the empty text through the same path.
   - **Handles a missing target durably**: an edit whose original is
     not yet persisted is marked failed and retried through the
     claim/lease machinery (attempt-capped, visibly failed if the
-    original never arrives) — an edit arriving before its original is
+    original never arrives, with a `waha.edit.retry_exhausted` event
+    on the final attempt) — an edit arriving before its original is
     never silently lost. A stale edit (a newer one already won) is a
     completed no-op.
+  - **Edit outcome classification** (never silently discard
+    potentially meaningful content, never count an edit as contentless
+    protocol traffic): an edit that can never be applied completes its
+    claim with an EXPLICIT machine-readable `edit_*` outcome code on
+    `suppress_reason` — `edit_missing_target` (no target identifier
+    resolvable in the payload), `edit_encrypted` (the replacement
+    content is end-to-end encrypted inside
+    `Message.secretEncryptedMessage` — see below), `edit_unresolved`
+    (no text-bearing field carries ANY value: an absent caption or an
+    empty replacement object is NOT proof of an intentional removal —
+    protobuf default omission and trimmed payloads are
+    indistinguishable from removal, so the content is unresolved
+    evidence, never applied as empty), `edit_unsupported` (the
+    replacement carries only recognized non-text formats — sticker,
+    audio, poll — or unrecognized keys) or `edit_malformed`
+    (structurally invalid payload). Each outcome records one
+    `waha.edit.outcome` pipeline event (dimensions only: outcome code
+    and chat namespace) and a structured log line, recorded BEFORE the
+    claim completes (durable-by-ordering: a crash or telemetry failure
+    between the two leaves the row retryable — the diagnostic is
+    replayed at-least-once, never lost); retrying is pointless (the
+    classification is deterministic for the stored payload). Recovery
+    sources differ BY MODE — the agent deletes its GOWS-side rows after
+    ACK, so Echo's inbox row is the only copy: legacy mode retains the
+    complete raw envelope in the inbox row (full re-processing
+    possible); stable mode retains only the privacy-safe
+    `EchoStable.edit_recovery` fields (opaque target id, protocol edit
+    timestamp and — for encrypted edits — the CIPHERTEXT envelope,
+    which is what a future decryption capability would need), so
+    encrypted edits are genuinely recoverable while the other
+    non-applicable classes are NOT (their unvalidated replacement
+    content is never retained — recovery would require a future
+    privacy-reviewed envelope-retention decision; documented
+    limitation). A `None` text reaching the
+    application layer with a resolved target is a parser-contract
+    violation that fails loudly (retried, visibly failed), never a
+    silent `stale` no-op. Verified identical for private, group and
+    AI-assistant conversations.
+  - **Encrypted edits are UNRESOLVED EVIDENCE** (production
+    investigation, read-only, 2026-12-26): WhatsApp delivers some edits
+    as `secretEncryptedMessage` envelopes (160 rows in the
+    2026-12-20..27 window; 139 of their target originals are persisted
+    and monitored). whatsmeow (the GOWS engine) implements
+    `DecryptSecretEncryptedMessage`, but decryption requires the
+    receiving session's STORED per-message secret for the original
+    message — whether the WAHA 2026.10.1 GOWS build can supply the
+    decrypted replacement content is UNRESOLVED and under
+    investigation in the WAHA/GOWS lab (cross-repository follow-up).
+    Until then these edits complete with the `edit_encrypted`
+    diagnostic outcome — never successfully processed messages,
+    never contentless classification — and the Ops Center's WAHA
+    ingestion section reports the windowed per-outcome totals
+    (`edit_outcomes`, `edit_retry_exhausted`).
   - **Edit fence at the analysis checkpoint** (the concurrent-analysis
     race): the worker passes the per-message `edited_at` values it
-    READ with the batch to `commit_batch_outcome`, and the checkpoint
-    marks a message processed only if its CURRENT `edited_at` still
-    equals the observed value — an edit applied while the analysis was
-    in flight fails the rowcount validation, the whole outcome rolls
-    back and the retry re-analyzes the edited content. Normal message
-    ingestion never touches `edited_at`, so concurrent ingestion stays
-    unaffected. Lock ordering: `apply_edit` takes the chat-state row
-    lock BEFORE the message row — the same order the checkpoint takes
-    (`_advance_checkpoint_in_session`), so the two cannot deadlock.
+    READ with the batch — for EVERY message the analyzer consumed, the
+    pending selection AND the previously-processed context window — to
+    `commit_batch_outcome`, and the commit validates them all: any
+    observed message whose CURRENT `edited_at` changed (or whose row
+    vanished) raises the DISTINCT `GuardAnalysisContextConflictError`
+    (an expected concurrency conflict, never a generic integrity
+    failure) BEFORE anything persists — the transaction rolls back, so
+    no stale assessment row, judge job or notification escapes — and
+    the retry re-analyzes with the updated context on the schedule the
+    edit itself re-armed (the worker records a
+    `guard.analysis.stale_context` event, applies NO failure backoff,
+    and marks the next successful commit of that chat with
+    `reanalysis_after_edit_conflict`). The fence also guards the
+    media-deferral commit branch. Normal message ingestion never
+    touches `edited_at`, so concurrent ingestion stays unaffected.
+    Lock ordering: `apply_edit` takes the chat-state row lock BEFORE
+    the message row — the same order the checkpoint takes
+    (`_advance_checkpoint_in_session`), and the validation runs while
+    the chat-state row lock is held (no edit can land between
+    validation and commit), so the two cannot deadlock.
 
   A streaming bot reply therefore keeps its complete FINAL text with no
   duplicate conversational message. In stable mode the edited text is

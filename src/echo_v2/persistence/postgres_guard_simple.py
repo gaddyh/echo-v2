@@ -19,6 +19,7 @@ from echo_v2.domain.newsletter_v2 import NewsletterPostAssessment
 from echo_v2.persistence.guard_judge_evaluations import enqueue_guard_judge_job
 from echo_v2.persistence.guard_simple_repositories import (
     BatchCommitOutcome,
+    GuardAnalysisContextConflictError,
     GuardProcessingIntegrityError,
     NewsletterCommitOutcome,
     NewsletterV2CommitOutcome,
@@ -274,7 +275,7 @@ class PostgresGuardSimpleAssessmentRepository:
         exposure_judge_job: GuardJudgeJobPayload | None = None,
         parent_should_know: bool | None = None,
         cognitive_judge_jobs: list[GuardJudgeJobPayload] | None = None,
-        processed_edited_at: Mapping[str, datetime | None] | None = None,
+        observed_edited_at: Mapping[str, datetime | None] | None = None,
     ) -> BatchCommitOutcome:
         """Atomically persist one analysis-batch outcome in one transaction.
 
@@ -339,6 +340,19 @@ class PostgresGuardSimpleAssessmentRepository:
                 if state is None:
                     await session.rollback()
                     return BatchCommitOutcome("missing", None, None, "missing", 0)
+                # Context revision fence BEFORE any persistence path
+                # (including the media-deferral branch below): a message
+                # edited while the analysis was in flight makes the whole
+                # outcome obsolete — nothing is persisted, no judge jobs
+                # are enqueued, and the distinct conflict error lets the
+                # worker retry with the updated context. Airtight without
+                # new locks: this transaction holds the chat-state row
+                # lock, and apply_edit takes the same lock before
+                # touching any message.
+                if observed_edited_at is not None:
+                    await _validate_observed_revisions_in_session(
+                        session, observed_edited_at, set(processed_message_ids)
+                    )
                 retry_at_value = assessment.diagnostics.get("next_media_retry_at")
                 if isinstance(retry_at_value, str):
                     retry_at_value = datetime.fromisoformat(retry_at_value)
@@ -449,7 +463,7 @@ class PostgresGuardSimpleAssessmentRepository:
                     processed_message_ids=processed_message_ids,
                     analyzed_at=analyzed_at,
                     parent_should_know=parent_should_know,
-                    processed_edited_at=processed_edited_at,
+                    observed_edited_at=observed_edited_at,
                 )
                 await session.commit()
                 return BatchCommitOutcome(
@@ -603,7 +617,7 @@ class PostgresGuardSimpleAssessmentRepository:
         chat_id: str,
         processed_message_ids: list[str],
         analyzed_at: datetime,
-        processed_edited_at: Mapping[str, datetime | None] | None = None,
+        observed_edited_at: Mapping[str, datetime | None] | None = None,
     ) -> BatchCommitOutcome:
         """Atomically mark a contentless batch as handled — no analysis.
 
@@ -643,7 +657,7 @@ class PostgresGuardSimpleAssessmentRepository:
                     processed_message_ids=processed_message_ids,
                     analyzed_at=analyzed_at,
                     parent_should_know=state.last_parent_should_know,
-                    processed_edited_at=processed_edited_at,
+                    observed_edited_at=observed_edited_at,
                 )
                 await session.commit()
                 return BatchCommitOutcome(
@@ -894,6 +908,57 @@ class PostgresGuardSimpleAssessmentRepository:
                 raise
 
 
+async def _validate_observed_revisions_in_session(
+    session: AsyncSession,
+    observed_edited_at: Mapping[str, datetime | None],
+    processed_message_ids: set[str],
+) -> None:
+    """Context revision fence: every message the analysis consumed —
+    the pending batch AND the previously-processed context window —
+    must still carry the ``edited_at`` value the analysis read.
+
+    Runs INSIDE the caller's transaction while the chat-state row lock
+    is held: ``apply_edit`` takes the same state row lock before
+    touching any message, so no edit can land between this validation
+    and the commit — the fence is airtight without locking message rows
+    (no new lock ordering, no new deadlocks). A message edited while
+    the analysis was in flight makes the outcome obsolete and raises
+    the distinct :class:`GuardAnalysisContextConflictError` (an
+    EXPECTED concurrency conflict, never a technical failure): the
+    transaction rolls back — no assessment rows, no judge jobs, no
+    notifications — and the retry re-analyzes with the updated context
+    on the schedule the edit itself re-armed. A vanished observed row
+    is also a conflict (conservative: the retry re-reads the window).
+    ``processed_message_ids`` is accepted for signature parity with the
+    in-memory mirror; the validation covers pendings and context alike
+    so an edited PENDING is attributed to the conflict error here
+    (the conditional marking below remains as defense in depth).
+    """
+    del processed_message_ids
+    if not observed_edited_at:
+        return
+    observed_ids = list(observed_edited_at)
+    rows = (
+        await session.execute(
+            select(MessageRow.id, MessageRow.edited_at).where(
+                MessageRow.id.in_(observed_ids)
+            )
+        )
+    ).all()
+    current_edited_at = {str(row.id): row.edited_at for row in rows}
+    if len(rows) != len(observed_ids):
+        raise GuardAnalysisContextConflictError(
+            "a message of the analysis context no longer exists while "
+            "the analysis batch was in flight"
+        )
+    for message_id in observed_ids:
+        if current_edited_at.get(message_id) != observed_edited_at.get(message_id):
+            raise GuardAnalysisContextConflictError(
+                f"message {message_id} of the analysis context was edited "
+                "while the analysis batch was in flight"
+            )
+
+
 async def _advance_checkpoint_in_session(
     session: AsyncSession,
     *,
@@ -902,19 +967,22 @@ async def _advance_checkpoint_in_session(
     processed_message_ids: list[str],
     analyzed_at: datetime,
     parent_should_know: bool | None = None,
-    processed_edited_at: Mapping[str, datetime | None] | None = None,
+    observed_edited_at: Mapping[str, datetime | None] | None = None,
 ) -> tuple[str, int]:
     """Mark the selected pendings processed and reschedule or drain, inside
     the caller's transaction (no commit — the caller owns the transaction).
 
-    Edit fence: when ``processed_edited_at`` carries the per-message
-    ``edited_at`` values the analysis READ with the batch, a message is
+    Edit fence: when ``observed_edited_at`` carries the per-message
+    ``edited_at`` values the analysis READ with the batch (the pending
+    selection AND the previously-processed context window), a message is
     marked processed only if its CURRENT ``edited_at`` still equals the
     observed value — a message edited after the analysis read it fails
-    the rowcount validation (GuardProcessingIntegrityError), rolling the
-    whole outcome back so the retry re-analyzes the edited content. An
-    edit is never incorrectly checkpointed as analyzed; normal message
-    ingestion never touches ``edited_at`` and stays unaffected."""
+    the validation (GuardAnalysisContextConflictError for an edited or
+    vanished message, GuardProcessingIntegrityError for any other
+    marking shortfall), rolling the whole outcome back so the retry
+    re-analyzes the edited content. An edit is never incorrectly
+    checkpointed as analyzed; normal message ingestion never touches
+    ``edited_at`` and stays unaffected."""
     state = (
         await session.execute(
             select(GuardChatStateRow)
@@ -927,7 +995,11 @@ async def _advance_checkpoint_in_session(
     ).scalar_one_or_none()
     if state is None:
         return "missing", 0
-    if processed_edited_at is None:
+    if observed_edited_at is not None:
+        await _validate_observed_revisions_in_session(
+            session, observed_edited_at, set(processed_message_ids)
+        )
+    if observed_edited_at is None:
         marked = cast(
             CursorResult[Any],
             await session.execute(
@@ -953,7 +1025,7 @@ async def _advance_checkpoint_in_session(
                         MessageRow.id == message_id,
                         MessageRow.guard_processed_at.is_(None),
                         MessageRow.edited_at.is_not_distinct_from(
-                            processed_edited_at.get(message_id)
+                            observed_edited_at.get(message_id)
                         ),
                     )
                     .values(guard_processed_at=analyzed_at)

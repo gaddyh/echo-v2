@@ -1404,11 +1404,22 @@ class WahaStableIngestionService:
             info["IsGroup"] = fields.is_group
         if suppress_reason is not None:
             # Excluded chat (the Echo bot's own service chat) or a
-            # structurally suppressed envelope (a bot MESSAGE_EDIT
-            # whose target cannot be resolved): durably received,
-            # never routed — the consumer suppresses on this explicit
-            # marker (no third-party fields at all).
-            return {"Info": info, "EchoStable": {"suppress": suppress_reason}}
+            # structurally suppressed envelope (an edit that can never
+            # be applied): durably received, never routed — the
+            # consumer suppresses on this explicit marker (no
+            # third-party fields at all). For edit outcomes the
+            # privacy-safe RECOVERY fields ride along under
+            # ``EchoStable.edit_recovery`` (opaque target id, protocol
+            # timestamp and — for encrypted edits — the CIPHERTEXT
+            # envelope): the agent deletes its GOWS-side rows after
+            # ACK, so this sanitized row is the only recovery source in
+            # stable mode, and a future authorized re-processing (e.g.
+            # decryption once the provider supports it) needs exactly
+            # these fields. Never content, never raw identifiers.
+            marker: dict[str, Any] = {"suppress": suppress_reason}
+            if fields.edit_recovery is not None:
+                marker["edit_recovery"] = fields.edit_recovery
+            return {"Info": info, "EchoStable": marker}
         if item.history_sync:
             # History-sync replay: the consumer suppresses before any
             # routing — only a truthy marker survives (the parser treats
@@ -1444,6 +1455,16 @@ class WahaStableIngestionService:
             edited: dict[str, Any] = {}
             if pseudonymized_text:
                 edited["conversation"] = pseudonymized_text
+            elif fields.text == "":
+                # A VERIFIED empty-content edit (the parser emits "" only
+                # for an explicit empty replacement value — an
+                # intentional removal): the explicit empty marker must
+                # survive the pseudonymized round trip (including the
+                # pass-through path, where no model call produced a
+                # pseudonymization). An ABSENT conversation field would
+                # re-classify the edit as unresolved content — an absent
+                # field is never proof of intentional removal.
+                edited["conversation"] = ""
             protocol["editedMessage"] = edited
             return {
                 "Info": info,

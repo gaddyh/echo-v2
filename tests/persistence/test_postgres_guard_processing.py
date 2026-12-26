@@ -983,7 +983,7 @@ async def test_edit_during_active_analysis_is_never_checkpointed(
             target_version=1,
             assessment=_assessment(user, conn_id),
             processed_message_ids=list(conversation.pending_message_ids),
-            processed_edited_at=observed,
+            observed_edited_at=observed,
             analyzed_at=NOW,
         )
     pending_after_reject = await messages.list_pending_for_guard(
@@ -1008,7 +1008,7 @@ async def test_edit_during_active_analysis_is_never_checkpointed(
         target_version=2,
         assessment=_assessment(user, conn_id),
         processed_message_ids=list(retry_conversation.pending_message_ids),
-        processed_edited_at=retry_observed,
+        observed_edited_at=retry_observed,
         analyzed_at=NOW,
     )
     assert outcome.status == "committed"
@@ -1043,7 +1043,7 @@ async def test_normal_ingestion_during_active_analysis_is_unaffected(
         target_version=1,
         assessment=_assessment(user, conn_id),
         processed_message_ids=list(conversation.pending_message_ids),
-        processed_edited_at=observed,
+        observed_edited_at=observed,
         analyzed_at=NOW,
     )
     assert outcome.status == "committed"
@@ -1051,3 +1051,295 @@ async def test_normal_ingestion_during_active_analysis_is_unaffected(
         user_id=user, chat_id=CHAT, limit=10
     )
     assert [item.text for item in remaining] == ["new message"]
+
+
+async def _seed_context_and_pending(
+    session_factory,
+) -> tuple[str, str, PostgresMessageRepository, Message]:
+    """One already-processed CONTEXT message plus one pending message."""
+    user, conn_id, _ = await _seed_pending(
+        session_factory, "pending message", NOW - timedelta(minutes=5)
+    )
+    messages = PostgresMessageRepository(session_factory)
+    context = _message("benign context", user, conn_id, NOW - timedelta(minutes=10))
+    await messages.save(context)
+    await messages.mark_guard_processed([context.id], processed_at=NOW)
+    return user, conn_id, messages, context
+
+
+async def _count_simple_assessments(session_factory, user: str) -> int:
+    from sqlalchemy import text
+
+    async with session_factory() as session:
+        return int(
+            (
+                await session.execute(
+                    text(
+                        "SELECT count(*) FROM guard_simple_assessments "
+                        "WHERE child_user_id = CAST(:user AS uuid)"
+                    ),
+                    {"user": user},
+                )
+            ).scalar_one()
+        )
+
+
+async def test_context_edit_during_active_analysis_rejects_outcome_atomically(
+    session_factory, clean_db
+):
+    """The context fence (the gap PR #256 left): a PREVIOUSLY-PROCESSED
+    message of the analyzer's window edited mid-flight makes the whole
+    outcome obsolete. The commit raises the DISTINCT context-conflict
+    error (an expected concurrency conflict, never a generic integrity
+    failure) BEFORE anything persists — the transaction rolls back, no
+    assessment row survives, the edited context message is pending again
+    (never checkpointed by the stale analysis) — and the retry with the
+    updated observed map commits cleanly."""
+    from echo_v2.persistence.guard_simple_repositories import (
+        GuardAnalysisContextConflictError,
+    )
+    from echo_v2.persistence.postgres_chat import PostgresIngestionRepository
+
+    user, conn_id, messages, context = await _seed_context_and_pending(session_factory)
+    conversation = await _build_conversation(user, conn_id, messages, NOW)
+    observed = {message.id: message.edited_at for message in conversation.messages}
+    assert context.id in observed, "the context message is part of the window"
+
+    # The edit lands mid-analysis on the CONTEXT message.
+    edited_at = NOW + timedelta(seconds=5)
+    ingestion = PostgresIngestionRepository(session_factory)
+    status = await ingestion.apply_edit(
+        connection_id=conn_id,
+        provider_message_id=context.provider_message_id,
+        text="edited into distressing context",
+        edited_at=edited_at,
+        next_analysis_at=edited_at + timedelta(minutes=5),
+        analysis_target=AnalysisTarget.GUARD,
+        guard_schedule_reason="message_edit_reanalysis",
+        user_id=user,
+        chat_id=CHAT,
+    )
+    assert status == "applied"
+
+    repo = PostgresGuardSimpleAssessmentRepository(session_factory)
+    with pytest.raises(GuardAnalysisContextConflictError):
+        await repo.commit_batch_outcome(
+            child_user_id=user,
+            chat_id=CHAT,
+            target_version=1,
+            assessment=_assessment(user, conn_id),
+            processed_message_ids=list(conversation.pending_message_ids),
+            observed_edited_at=observed,
+            analyzed_at=NOW,
+        )
+
+    # Atomic rejection: NO assessment row survived the rollback.
+    assert await _count_simple_assessments(session_factory, user) == 0
+    # The edited context message was never checkpointed: it is pending again.
+    pending_ids = {
+        message.id
+        for message in await messages.list_pending_for_guard(
+            user_id=user, chat_id=CHAT, limit=10
+        )
+    }
+    assert context.id in pending_ids
+
+    # The retry re-reads the EDITED window (context now pending too) and
+    # commits cleanly with the updated observed map.
+    retry_conversation = await _build_conversation(user, conn_id, messages, NOW)
+    retry_observed = {
+        message.id: message.edited_at for message in retry_conversation.messages
+    }
+    assert retry_observed[context.id] == edited_at
+    outcome = await repo.commit_batch_outcome(
+        child_user_id=user,
+        chat_id=CHAT,
+        target_version=2,
+        assessment=_assessment(user, conn_id),
+        processed_message_ids=list(retry_conversation.pending_message_ids),
+        observed_edited_at=retry_observed,
+        analyzed_at=NOW,
+    )
+    assert outcome.status == "committed"
+    assert (
+        await messages.list_pending_for_guard(user_id=user, chat_id=CHAT, limit=10)
+        == []
+    )
+    assert await _count_simple_assessments(session_factory, user) == 1
+
+
+async def test_multiple_concurrent_edits_during_analysis_last_edit_wins(
+    session_factory, clean_db
+):
+    """Two edits land while the analysis is in flight (a burst, e.g. a
+    streaming bot): the fence trips on the FIRST commit attempt, and the
+    retry observes the FINAL text and the newest revision — the
+    ordering guard keeps the last edit the winner."""
+    from echo_v2.persistence.guard_simple_repositories import (
+        GuardAnalysisContextConflictError,
+    )
+    from echo_v2.persistence.postgres_chat import PostgresIngestionRepository
+
+    user, conn_id, messages, context = await _seed_context_and_pending(session_factory)
+    conversation = await _build_conversation(user, conn_id, messages, NOW)
+    observed = {message.id: message.edited_at for message in conversation.messages}
+
+    ingestion = PostgresIngestionRepository(session_factory)
+    first_at = NOW + timedelta(seconds=5)
+    second_at = NOW + timedelta(seconds=10)
+    assert (
+        await ingestion.apply_edit(
+            connection_id=conn_id,
+            provider_message_id=context.provider_message_id,
+            text="first edit",
+            edited_at=first_at,
+            next_analysis_at=first_at,
+            analysis_target=AnalysisTarget.GUARD,
+            user_id=user,
+            chat_id=CHAT,
+        )
+        == "applied"
+    )
+    assert (
+        await ingestion.apply_edit(
+            connection_id=conn_id,
+            provider_message_id=context.provider_message_id,
+            text="second and final edit",
+            edited_at=second_at,
+            next_analysis_at=second_at,
+            analysis_target=AnalysisTarget.GUARD,
+            user_id=user,
+            chat_id=CHAT,
+        )
+        == "applied"
+    )
+
+    repo = PostgresGuardSimpleAssessmentRepository(session_factory)
+    with pytest.raises(GuardAnalysisContextConflictError):
+        await repo.commit_batch_outcome(
+            child_user_id=user,
+            chat_id=CHAT,
+            target_version=1,
+            assessment=_assessment(user, conn_id),
+            processed_message_ids=list(conversation.pending_message_ids),
+            observed_edited_at=observed,
+            analyzed_at=NOW,
+        )
+    assert await _count_simple_assessments(session_factory, user) == 0
+
+    retry_conversation = await _build_conversation(user, conn_id, messages, NOW)
+    texts = {message.id: message.text for message in retry_conversation.messages}
+    assert texts[context.id] == "second and final edit", "the last edit wins"
+    retry_observed = {
+        message.id: message.edited_at for message in retry_conversation.messages
+    }
+    assert retry_observed[context.id] == second_at
+    outcome = await repo.commit_batch_outcome(
+        child_user_id=user,
+        chat_id=CHAT,
+        target_version=3,
+        assessment=_assessment(user, conn_id),
+        processed_message_ids=list(retry_conversation.pending_message_ids),
+        observed_edited_at=retry_observed,
+        analyzed_at=NOW,
+    )
+    assert outcome.status == "committed"
+
+
+async def test_media_deferral_outcome_also_fenced_against_context_edits(
+    session_factory, clean_db
+):
+    """The fence guards EVERY persistence path, the media-deferral
+    branch included: a deferrable (incomplete media evidence) outcome
+    computed on pre-edit context is rejected atomically too — no
+    deferred assessment row, no judge job, nothing."""
+    from echo_v2.persistence.guard_simple_repositories import (
+        GuardAnalysisContextConflictError,
+    )
+    from echo_v2.persistence.postgres_chat import PostgresIngestionRepository
+
+    user, conn_id, messages, context = await _seed_context_and_pending(session_factory)
+    conversation = await _build_conversation(user, conn_id, messages, NOW)
+    observed = {message.id: message.edited_at for message in conversation.messages}
+
+    edited_at = NOW + timedelta(seconds=5)
+    ingestion = PostgresIngestionRepository(session_factory)
+    assert (
+        await ingestion.apply_edit(
+            connection_id=conn_id,
+            provider_message_id=context.provider_message_id,
+            text="edited context",
+            edited_at=edited_at,
+            next_analysis_at=edited_at,
+            analysis_target=AnalysisTarget.GUARD,
+            user_id=user,
+            chat_id=CHAT,
+        )
+        == "applied"
+    )
+
+    deferred_assessment = _assessment(user, conn_id)
+    deferred_assessment.diagnostics.update(
+        {
+            "retryable_media_evidence": True,
+            "next_media_retry_at": (NOW + timedelta(minutes=10)).isoformat(),
+        }
+    )
+    repo = PostgresGuardSimpleAssessmentRepository(session_factory)
+    with pytest.raises(GuardAnalysisContextConflictError):
+        await repo.commit_batch_outcome(
+            child_user_id=user,
+            chat_id=CHAT,
+            target_version=1,
+            assessment=deferred_assessment,
+            processed_message_ids=list(conversation.pending_message_ids),
+            observed_edited_at=observed,
+            analyzed_at=NOW,
+        )
+    assert await _count_simple_assessments(session_factory, user) == 0
+
+
+async def test_edit_before_original_arrival_retries_durably_then_applies(
+    session_factory, clean_db
+):
+    """An edit arriving BEFORE its original message is never dropped:
+    the application reports ``missing`` (the durable retry path), and
+    once the original lands the retry applies — on the real schema."""
+    from echo_v2.persistence.postgres_chat import PostgresIngestionRepository
+
+    user, conn_id, _ = await _seed_pending(
+        session_factory, "unrelated pending", NOW - timedelta(minutes=5)
+    )
+    ingestion = PostgresIngestionRepository(session_factory)
+    edit_at = NOW + timedelta(seconds=5)
+    assert (
+        await ingestion.apply_edit(
+            connection_id=conn_id,
+            provider_message_id="provider-late-original",
+            text="edited late original",
+            edited_at=edit_at,
+            next_analysis_at=edit_at,
+            analysis_target=AnalysisTarget.GUARD,
+            user_id=user,
+            chat_id=CHAT,
+        )
+        == "missing"
+    )
+
+    # The original arrives later; the retry applies the edit.
+    late = _message("late original", user, conn_id, NOW - timedelta(minutes=1))
+    late.provider_message_id = "provider-late-original"
+    await PostgresMessageRepository(session_factory).save(late)
+    assert (
+        await ingestion.apply_edit(
+            connection_id=conn_id,
+            provider_message_id="provider-late-original",
+            text="edited late original",
+            edited_at=edit_at,
+            next_analysis_at=edit_at,
+            analysis_target=AnalysisTarget.GUARD,
+            user_id=user,
+            chat_id=CHAT,
+        )
+        == "applied"
+    )

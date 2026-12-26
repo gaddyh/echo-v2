@@ -4029,6 +4029,20 @@ def _bot_unresolvable_edit(text: str) -> dict[str, Any]:
     }
 
 
+def _bot_empty_edit(target: str, ms: int) -> dict[str, Any]:
+    """A VERIFIED empty-content edit: the replacement carries an
+    explicit empty string — an intentional content removal (a cleared
+    reply). The explicit empty marker must survive pseudonymization."""
+    return {
+        "protocolMessage": {
+            "key": {"remoteJid": BOT_CHAT, "fromMe": False, "id": target},
+            "type": "MESSAGE_EDIT",
+            "editedMessage": {"conversation": ""},
+            "timestampMs": ms,
+        }
+    }
+
+
 REPLY_INITIAL = "למה התרנגול חצה את הכביש"
 REPLY_STREAMED = "למה התרנגול חצה את הכביש? כי"
 REPLY_FINAL = "למה התרנגול חצה את הכביש? כי היה לו תרנגולת בצד השני"
@@ -4179,11 +4193,11 @@ async def test_bot_chat_full_flow_replies_edits_and_consumer(
         assert "remoteJid" not in edit["Message"]["protocolMessage"]["key"]
 
     # An unresolvable bot edit: durably received, never routed — the
-    # content-free suppression marker.
+    # content-free suppression marker (the explicit edit outcome code).
     orphan = json.loads(rows["wB5"]["data"])
     assert orphan == {
         "Info": {"Chat": expected_chat, "IsFromMe": False, "IsGroup": False},
-        "EchoStable": {"suppress": "protocol_edit"},
+        "EchoStable": {"suppress": "edit_missing_target"},
     }
 
     # The consumer drains every row (claims complete) but routes only
@@ -4255,6 +4269,82 @@ async def test_bot_chat_full_flow_replies_edits_and_consumer(
     assert chat_states[0]["activity_version"] == 6, (
         "each applied edit re-arms the analysis queue"
     )
+
+
+async def test_bot_chat_verified_empty_edit_round_trips_explicit_marker(
+    session_factory, clean_db
+) -> None:
+    """A VERIFIED empty-content edit (an explicit empty replacement
+    value — an intentional removal) survives the stable-pseudonymized
+    round trip with its EXPLICIT empty marker: the sanitized row keeps
+    ``conversation: ""`` (an ABSENT field would re-classify the edit as
+    unresolved content — absence is never proof of intentional removal),
+    and the consumer APPLIES the empty text to the target reply."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(
+        {
+            (CHILD_MARKER, "ספר לי בדיחה"): [],
+            ("P1", REPLY_INITIAL): [],
+        }
+    )
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+
+    batch = [
+        _bot_wire(
+            "wB1", {"conversation": "ספר לי בדיחה"}, from_me=1, timestamp=DAY1, seq=1
+        ),
+        _bot_wire(
+            "wB2",
+            _bot_reply(REPLY_INITIAL),
+            from_me=0,
+            timestamp=DAY1 + timedelta(seconds=5),
+            seq=2,
+            sender=BOT_CHAT,
+            push_name=BOT_PUSH,
+        ),
+        _bot_wire(
+            "wB3",
+            _bot_empty_edit("wB2", 1795718133000),
+            from_me=0,
+            timestamp=DAY1 + timedelta(seconds=6),
+            seq=3,
+            sender=BOT_CHAT,
+            push_name=BOT_PUSH,
+        ),
+    ]
+    outcome = await service.ingest_batch("bot-empty-1", batch)
+    assert not outcome.held
+    assert len(outcome.persisted) == 3
+    # The empty edit is a pass-through (no model call for empty text)
+    # and never a suppressed outcome: it is an APPLICABLE edit.
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    edit = json.loads(rows["wB3"]["data"])
+    assert "EchoStable" not in edit, "a verified-empty edit is never suppressed"
+    assert edit["Message"]["protocolMessage"]["editedMessage"] == {
+        "conversation": ""
+    }, "the explicit empty marker survives pseudonymization"
+
+    await _consume(session_factory, expected=3)
+    async with session_factory() as session:
+        stored = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT provider_message_id, text, edited_at,"
+                        " guard_processed_at FROM messages"
+                        " WHERE provider_message_id = 'wB2'"
+                    )
+                )
+            )
+            .mappings()
+            .one()
+        )
+    assert stored["text"] == "", "the intentional removal applies as empty text"
+    assert stored["edited_at"] is not None
+    assert stored["guard_processed_at"] is None, "re-analysis is scheduled"
 
 
 async def test_bot_chat_out_of_order_older_edit_never_regresses_final_text(
@@ -4638,3 +4728,93 @@ async def test_identical_edit_redelivery_never_reanalyzes(
     assert version_two == version_one, (
         "an identical edit redelivery never triggers reanalysis"
     )
+
+
+async def test_encrypted_edit_stable_row_retains_privacy_safe_recovery(
+    session_factory, clean_db
+) -> None:
+    """An end-to-end-encrypted edit through the real stable stack keeps
+    ONLY the privacy-safe recovery fields (opaque target id, protocol
+    timestamp, CIPHERTEXT envelope) under ``EchoStable.edit_recovery``:
+    the agent deletes its GOWS-side rows after ACK, so this sanitized
+    row is the only recovery source in stable mode for a future
+    authorized re-processing (a decryption capability). Never content,
+    never raw identifiers — and the consumer still completes the claim
+    with the explicit ``edit_encrypted`` unresolved-evidence outcome."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    group_chat = "120363430286107515@g.us"
+    wire = json.dumps(
+        {
+            "Info": {
+                "Chat": group_chat,
+                "IsFromMe": False,
+                "IsGroup": True,
+                "Type": "text",
+                "Edit": "1",
+                "MsgBotInfo": {
+                    "EditTargetID": "TARGET-1",
+                    "EditSenderTimestampMS": "1795718134000",
+                },
+            },
+            "Message": {
+                "secretEncryptedMessage": {
+                    "secretEncType": "MESSAGE_EDIT",
+                    "encPayload": "Y2lwaGVydGV4dC1iYXNlNjQ=",
+                    "encIV": "AAECAwQFBgcI",
+                    "targetMessageKey": {
+                        "remoteJID": group_chat,
+                        "fromMe": False,
+                        "ID": "TARGET-1",
+                    },
+                }
+            },
+            "IsReal": False,
+        },
+        ensure_ascii=False,
+    )
+    batch = [
+        _wire(
+            "wE1",
+            wire,
+            jid=group_chat,
+            timestamp=DAY1,
+            seq=1,
+        )
+    ]
+    service = _build_service(
+        session_factory,
+        ReferencePlansProvider({}),
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    outcome = await service.ingest_batch("enc-1", batch)
+    assert not outcome.held
+    assert len(outcome.persisted) == 1
+    assert outcome.model_calls == 0, "an encrypted edit never reaches the model"
+
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    sanitized = json.loads(rows["wE1"]["data"])
+    assert sanitized["EchoStable"]["suppress"] == "edit_encrypted"
+    assert sanitized["EchoStable"]["edit_recovery"] == {
+        "target": "TARGET-1",
+        "edited_at_ms": 1795718134000,
+        "secret_enc_type": "MESSAGE_EDIT",
+        "enc_payload": "Y2lwaGVydGV4dC1iYXNlNjQ=",
+        "enc_iv": "AAECAwQFBgcI",
+    }
+    # No readable content, no raw participant identifiers beyond the
+    # already-pseudonymized chat, and no source envelope survives.
+    assert "secretEncryptedMessage" not in sanitized.get("Message", {})
+    assert group_chat not in sanitized["Info"]["Chat"]
+
+    # The consumer completes the claim with the explicit outcome and
+    # never routes the edit.
+    await _consume(session_factory, expected=1)
+    async with session_factory() as session:
+        routed = (
+            await session.execute(
+                text("SELECT count(*) FROM messages WHERE provider_message_id = 'wE1'")
+            )
+        ).scalar_one()
+    assert routed == 0, "an unresolved-evidence edit never persists a message"

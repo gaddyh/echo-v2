@@ -650,21 +650,56 @@ async def test_apply_message_edit_missing_target_returns_missing():
     )
 
 
-async def test_apply_message_edit_without_text_is_a_completed_noop():
+async def test_apply_message_edit_verified_empty_text_clears_the_target():
+    """A VERIFIED empty-content edit (the parser emits ``""`` only for an
+    explicit empty replacement value — an intentional removal such as a
+    removed caption) is APPLIED as the new empty text and re-arms the
+    analysis queue, never classified stale/contentless."""
+    service = _make_service()
+    await service.ingest_message(
+        _bot_event("3AF0", text="captioned media text"),
+        user_id="user-1",
+        connection_id="conn-uuid-1",
+    )
+    messages = service._message_repo._messages  # type: ignore[attr-defined]
+    states = service._chat_state_repo._chats  # type: ignore[attr-defined]
+    version_before = states[("user-1", "867051314767696@bot")].activity_version
+
+    edit_at = datetime(2026, 9, 10, 12, 0, 5, tzinfo=timezone.utc)
+    assert (
+        await service.apply_message_edit(
+            _bot_event("EDIT-1", text="", target="3AF0", at=edit_at),
+            user_id="user-1",
+            connection_id="conn-uuid-1",
+        )
+        == "applied"
+    )
+
+    stored = next(iter(messages.values()))
+    assert stored.text == ""
+    state = states[("user-1", "867051314767696@bot")]
+    assert state.activity_version == version_before + 1, "reanalysis scheduled"
+    assert state.next_analysis_at == edit_at + timedelta(seconds=300)
+
+
+async def test_apply_message_edit_without_text_is_a_contract_violation():
+    """A ``None`` text with a resolved target is a parser-contract
+    violation (the parser classifies non-extractable edits before
+    application): it raises loudly — retried and visibly failed —
+    instead of silently classifying potentially meaningful content as
+    a stale no-op (the pre-fix behavior)."""
     service = _make_service()
     await service.ingest_message(
         _bot_event("3AF0", text="original"),
         user_id="user-1",
         connection_id="conn-uuid-1",
     )
-    assert (
+    with pytest.raises(ValueError, match="no extractable text"):
         await service.apply_message_edit(
             _bot_event("EDIT-1", text=None, target="3AF0"),
             user_id="user-1",
             connection_id="conn-uuid-1",
         )
-        == "stale"
-    )
     messages = service._message_repo._messages  # type: ignore[attr-defined]
     assert next(iter(messages.values())).text == "original"
 
