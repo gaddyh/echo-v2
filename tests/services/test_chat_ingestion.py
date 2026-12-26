@@ -446,3 +446,99 @@ async def test_excluded_chat_skip_takes_precedence_over_private_only():
         event, user_id="user-1", connection_id="conn-uuid-1"
     )
     assert inserted is False
+
+
+# --- AI-assistant (@bot) chats route as private conversations -------------
+
+
+async def test_bot_chat_routes_as_private_conversation():
+    """An @bot chat (WhatsApp's AI-assistant namespace) is monitored
+    like any private 1:1 chat: never filtered as a group (the suffix
+    fallback only treats ``@g.us`` as a group), the quiet-period
+    scheduling applies and the bot's push name becomes the chat
+    display name."""
+    service = _make_service()
+    event = _make_event(
+        chat_id="867051314767696@bot",
+        sender_name="Meta AI",
+        text="תשובת הבוט",
+    )
+
+    assert await service.ingest_message(
+        event, user_id="user-1", connection_id="conn-uuid-1"
+    )
+
+    states = service._chat_state_repo._chats  # type: ignore[attr-defined]
+    state = states[("user-1", "867051314767696@bot")]
+    assert state.chat_name == "Meta AI"
+    assert state.next_analysis_at is not None
+    messages = service._message_repo._messages  # type: ignore[attr-defined]
+    assert len(messages) == 1
+    stored = next(iter(messages.values()))
+    assert stored.chat_id == "867051314767696@bot"
+    assert stored.text == "תשובת הבוט"
+
+
+async def test_bot_chat_outbound_message_ingests_with_scheduling():
+    """The monitored child's outgoing messages to the bot are ingested
+    with the same private-chat scheduling (direction alone does not
+    gate monitoring)."""
+    service = _make_service()
+    event = _make_event(
+        chat_id="867051314767696@bot",
+        provider_message_id="bot-out-1",
+        direction=MessageDirection.OUTBOUND,
+        text="ספר לי בדיחה",
+    )
+
+    assert await service.ingest_message(
+        event, user_id="user-1", connection_id="conn-uuid-1"
+    )
+    states = service._chat_state_repo._chats  # type: ignore[attr-defined]
+    state = states[("user-1", "867051314767696@bot")]
+    assert state.last_direction == MessageDirection.OUTBOUND
+    assert state.next_analysis_at is not None
+
+
+async def test_bot_chat_arms_guard_analysis_as_private_chat():
+    """Guard scheduling: an @bot chat arms on the standard private-chat
+    quiet period (never the newsletter interval, never a group), and
+    the persisted guard state is not a group."""
+    from echo_v2.persistence.guard_repositories import (
+        InMemoryGuardChatStateRepository,
+        InMemoryGuardianChildLinkRepository,
+    )
+
+    messages = InMemoryMessageRepository()
+    wfm_state = InMemoryChatStateRepository()
+    guard_state = InMemoryGuardChatStateRepository()
+    links = InMemoryGuardianChildLinkRepository()
+    await links.upsert_active(
+        guardian_user_id="guardian",
+        child_user_id="user-1",
+        now=datetime(2026, 9, 10, 12, 0, 0, tzinfo=timezone.utc),
+    )
+    service = ChatIngestionService(
+        InMemoryIngestionRepository(messages, wfm_state, guard_state),
+        child_link_repo=links,
+        guard_chat_state_repo=guard_state,
+        guard_simple_enabled=True,
+        guard_simple_quiet_period_seconds=300.0,
+        newsletter_routing_enabled=True,
+        newsletter_quiet_period_seconds=3600.0,
+    )
+    event = _make_event(
+        chat_id="867051314767696@bot",
+        provider_message_id="bot-guard-1",
+        sender_name="Meta AI",
+        text="תשובת הבוט",
+    )
+
+    assert await service.ingest_message(
+        event, user_id="user-1", connection_id="conn-uuid-1"
+    )
+    state = await guard_state.get("user-1", "867051314767696@bot")
+    assert state is not None
+    assert state.is_group is False
+    assert state.next_analysis_at == event.timestamp + timedelta(seconds=300)
+    assert state.chat_name == "Meta AI"

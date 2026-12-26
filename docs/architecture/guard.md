@@ -198,6 +198,21 @@ identifier:
   sender-label resolution is shared between the production builder and the
   review-payload reconstruction (`services/guard_conversation.py::
   resolve_sender_labels`) so the two can never drift.
+- **AI-assistant counterpart** (`@bot` chats, Dec 2026): a chat with
+  WhatsApp's AI-assistant namespace (e.g. Meta AI) is monitored like any
+  private conversation, and both payload builders
+  (`guard_conversation_payload.py` for the legacy Security/Exposure
+  analyzers, `guard_universal_payload.py` for the Universal/Cognitive
+  arms) serialize `context.chat_counterpart: "ai_assistant"` for `@bot`
+  chats ONLY — the structural distinction between an AI assistant and a
+  human contact, so an AI assistant is never classified as a suspicious
+  unknown adult merely because it is not a saved contact (the
+  `is_saved_contact` axis stays explicitly `null` — unknown — for
+  private chats). The key is absent for every other chat, so all
+  existing serialized inputs are byte-identical; the pinned cognitive
+  runtime's input validation tolerates the additional context key, and
+  the pseudonymization envelope (Phase 2B) is unaffected (its contract
+  allows no extra context keys).
 
 ### Participant identity mode (`GUARD_IDENTITY_MODE`, pseudonymization Phase 1)
 

@@ -3958,3 +3958,277 @@ async def test_terminal_sender_identity_record_self_heals_or_stays(
     assert stuck_held[0].failure_code == "sender_identity_invalid"
     rows = {row["message_id"]: row for row in await _failure_rows(session_factory)}
     assert set(rows) == {"wS2"}, "only the still-invalid sender keeps its record"
+
+
+# ---------------------------------------------------------------------------
+# The @bot namespace: AI-assistant conversations (waha-01 incident, 2026-12-26)
+# ---------------------------------------------------------------------------
+
+BOT_CHAT = "867051314767696@bot"
+BOT_PUSH = "Meta AI"
+
+
+def _bot_wire(
+    wire_id: str,
+    message: dict[str, Any],
+    *,
+    from_me: int,
+    timestamp: datetime,
+    seq: int,
+    sender: str | None = None,
+    push_name: str | None = None,
+) -> Any:
+    info: dict[str, Any] = {
+        "Chat": BOT_CHAT,
+        "IsFromMe": bool(from_me),
+        "IsGroup": False,
+    }
+    if sender is not None:
+        info["Sender"] = sender
+    if push_name is not None:
+        info["PushName"] = push_name
+    data = json.dumps({"Info": info, "Message": message}, ensure_ascii=False)
+    return _wire(
+        wire_id, data, jid=BOT_CHAT, timestamp=timestamp, seq=seq, from_me=from_me
+    )
+
+
+def _bot_reply(message_text: str) -> dict[str, Any]:
+    return {
+        "richResponseMessage": {
+            "messageType": "AI_RICH_RESPONSE_TYPE_STANDARD",
+            "submessages": [{"messageText": message_text}],
+        }
+    }
+
+
+def _bot_edit(target: str) -> dict[str, Any]:
+    return {
+        "protocolMessage": {
+            "key": {"remoteJid": BOT_CHAT, "fromMe": False, "id": target},
+            "type": "MESSAGE_EDIT",
+            "editedMessage": {"conversation": "streamed partial edit"},
+            "timestampMs": 1795718131000,
+        }
+    }
+
+
+def _bot_plans() -> dict[tuple[str, str], list[dict[str, Any]]]:
+    return {
+        (CHILD_MARKER, "ספר לי בדיחה"): [],
+        (CHILD_MARKER, "עוד אחת בבקשה"): [],
+        ("P1", "למה התרנגול חצה את הכביש"): [],
+        ("P1", "כי היה לו תרנגולת בצד השני"): [],
+    }
+
+
+def _bot_batch() -> list[Any]:
+    """The three observed message types of the parked Meta AI rows:
+    outgoing texts, incoming richResponseMessage replies and non-real
+    MESSAGE_EDIT protocol events (25 edits streamed around 6 replies
+    in production; scaled to 3 around 2 here)."""
+    return [
+        _bot_wire(
+            "wB1", {"conversation": "ספר לי בדיחה"}, from_me=1, timestamp=DAY1, seq=1
+        ),
+        _bot_wire(
+            "wB2",
+            _bot_reply("למה התרנגול חצה את הכביש"),
+            from_me=0,
+            timestamp=DAY1 + timedelta(seconds=5),
+            seq=2,
+            sender=BOT_CHAT,
+            push_name=BOT_PUSH,
+        ),
+        _bot_wire(
+            "wB3",
+            _bot_edit("wB2"),
+            from_me=0,
+            timestamp=DAY1 + timedelta(seconds=6),
+            seq=3,
+            sender=BOT_CHAT,
+            push_name=BOT_PUSH,
+        ),
+        _bot_wire(
+            "wB4",
+            _bot_edit("wB2"),
+            from_me=0,
+            timestamp=DAY1 + timedelta(seconds=7),
+            seq=4,
+            sender=BOT_CHAT,
+            push_name=BOT_PUSH,
+        ),
+        _bot_wire(
+            "wB5",
+            _bot_edit("wB2"),
+            from_me=0,
+            timestamp=DAY1 + timedelta(seconds=8),
+            seq=5,
+            sender=BOT_CHAT,
+            push_name=BOT_PUSH,
+        ),
+        _bot_wire(
+            "wB6",
+            {"conversation": "עוד אחת בבקשה"},
+            from_me=1,
+            timestamp=DAY1 + timedelta(minutes=1),
+            seq=6,
+        ),
+        _bot_wire(
+            "wB7",
+            _bot_reply("כי היה לו תרנגולת בצד השני"),
+            from_me=0,
+            timestamp=DAY1 + timedelta(minutes=1, seconds=5),
+            seq=7,
+            sender=BOT_CHAT,
+            push_name=BOT_PUSH,
+        ),
+    ]
+
+
+async def test_bot_chat_full_flow_replies_edits_and_consumer(
+    session_factory, clean_db
+) -> None:
+    """A complete @bot conversation (the parked-message composition)
+    through the REAL stable stack: canonical chat identity, stable
+    pseudonymization with the namespace preserved, protocol edits
+    suppressed without duplicate conversational messages, and the
+    consumer routing the real messages into ``messages`` as a private
+    chat."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(_bot_plans())
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+
+    outcome = await service.ingest_batch("bot-1", _bot_batch())
+    assert not outcome.held
+    assert len(outcome.persisted) == 7
+    assert outcome.inserted == 7
+    # Only the 4 real messages (2 outgoing + 2 replies) reached the
+    # model; the 3 protocol edits never did. The raw bot JID never
+    # reached the model either.
+    assert outcome.model_calls == 1
+    assert "867051314767696" not in json.dumps(provider.payloads, ensure_ascii=False)
+
+    expected_chat = pseudonymized_chat_id(_scope(child_id, BOT_CHAT), "bot")
+    assert expected_chat.endswith("@bot")
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    assert set(rows) == {f"wB{i}" for i in range(1, 8)}
+    for row in rows.values():
+        assert row["chat_jid"] == expected_chat
+        assert "867051314767696" not in row["data"]
+        assert BOT_PUSH not in row["data"]
+
+    # Outgoing rows: the monitored child's identity preserved, text
+    # pseudonymized into the sanitized conversation body.
+    outgoing = json.loads(rows["wB1"]["data"])
+    assert outgoing["Info"]["IsFromMe"] is True
+    assert "Sender" not in outgoing["Info"]
+    assert outgoing["Message"]["conversation"] == "ספר לי בדיחה"
+
+    # Bot replies: P-label sender, pseudonymized body.
+    reply = json.loads(rows["wB2"]["data"])
+    assert reply["Info"]["Sender"] == "P1"
+    assert reply["Info"]["PushName"] == "P1"
+    assert reply["Message"]["conversation"] == "למה התרנגול חצה את הכביש"
+
+    # Protocol edits: durably received, never routed — the explicit
+    # suppression marker with no content at all.
+    for edit_id in ("wB3", "wB4", "wB5"):
+        edit = json.loads(rows[edit_id]["data"])
+        assert edit == {
+            "Info": {"Chat": expected_chat, "IsFromMe": False, "IsGroup": False},
+            "EchoStable": {"suppress": "protocol_edit"},
+        }
+
+    # The consumer drains every row (claims complete) but routes only
+    # the real messages — no duplicate conversational messages.
+    await _consume(session_factory, expected=7)
+    async with session_factory() as session:
+        message_rows = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT provider_message_id, chat_id, direction, sender_name,"
+                        " text, message_type FROM messages ORDER BY provider_message_id"
+                    )
+                )
+            )
+            .mappings()
+            .all()
+        )
+    assert [row["provider_message_id"] for row in message_rows] == [
+        "wB1",
+        "wB2",
+        "wB6",
+        "wB7",
+    ]
+    for row in message_rows:
+        assert row["chat_id"] == expected_chat
+        assert row["message_type"] == "text"
+        assert "867051314767696" not in (row["text"] or "")
+    by_id = {row["provider_message_id"]: row for row in message_rows}
+    assert by_id["wB1"]["direction"] == "outbound"
+    assert by_id["wB1"]["text"] == "ספר לי בדיחה"
+    assert by_id["wB2"]["direction"] == "inbound"
+    assert by_id["wB2"]["sender_name"] == "P1"
+    assert by_id["wB2"]["text"] == "למה התרנגול חצה את הכביש"
+    assert by_id["wB7"]["sender_name"] == "P1"
+
+    # The chat state routes the bot chat as a PRIVATE conversation
+    # (the guard-side is_group column is covered by the in-memory
+    # ingestion tests; here the WFM queue proves private scheduling).
+    async with session_factory() as session:
+        chat_states = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT chat_id, next_analysis_at, chat_name"
+                        " FROM chats WHERE user_id::text = :u"
+                    ),
+                    {"u": child_id},
+                )
+            )
+            .mappings()
+            .all()
+        )
+    assert len(chat_states) == 1
+    assert chat_states[0]["chat_id"] == expected_chat
+    assert chat_states[0]["next_analysis_at"] is not None
+
+
+async def test_terminal_bot_chat_records_self_heal_on_redelivery(
+    session_factory, clean_db
+) -> None:
+    """The production state on waha-01 (2026-12-26): terminal
+    ``chat_identity_invalid`` records written by the pre-``@bot``
+    canonicalizer for a legitimate Meta AI conversation. The gate
+    re-validates structural codes on every redelivery: every record is
+    CLEARED and the whole batch — outgoing texts, bot replies and
+    protocol edits — ingests through the normal path. No operator
+    database surgery; the agent's parked-message replay recovers."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(_bot_plans())
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    batch = _bot_batch()
+    for message in batch:
+        await _seed_terminal_failure(
+            session_factory, message, code="chat_identity_invalid", attempts=3
+        )
+
+    outcome = await service.ingest_batch("bot-heal", batch)
+    assert not outcome.held
+    assert len(outcome.persisted) == 7
+    assert await _failure_rows(session_factory) == [], (
+        "every stale terminal bot-chat record must be cleared on self-heal"
+    )
+    # The messages are durably stored and a redelivery ACKs as pure
+    # duplicates (the parked-replay loop terminates).
+    outcome = await service.ingest_batch("bot-heal-2", batch)
+    assert len(outcome.duplicates) == 7
+    assert not outcome.held

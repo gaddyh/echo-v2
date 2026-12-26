@@ -387,3 +387,92 @@ async def test_backlog_warning_is_throttled() -> None:
         await consumer._warn_on_stale_backlog(time.monotonic())
         await consumer._warn_on_stale_backlog(time.monotonic())
     assert sum("backlog aging" in m for m in messages) == 1
+
+
+# --- MESSAGE_EDIT protocol events (AI-assistant edit streams) ------------
+
+
+def _bot_edit_row(message_id: str = "E-1") -> WahaInboxMessage:
+    """A non-real MESSAGE_EDIT protocol event of a bot reply (the
+    parked waha-01 shape: bot chat JID, protocolMessage MESSAGE_EDIT,
+    IsReal=false)."""
+    return _inbox_message(
+        {
+            "Info": {
+                "Chat": "867051314767696@bot",
+                "IsFromMe": False,
+                "IsGroup": False,
+                "Type": "text",
+            },
+            "Message": {
+                "protocolMessage": {
+                    "key": {"remoteJid": "867051314767696@bot", "id": "3AF0"},
+                    "type": "MESSAGE_EDIT",
+                    "editedMessage": {"conversation": "streamed edit"},
+                }
+            },
+            "IsReal": False,
+        },
+        message_id=message_id,
+    )
+
+
+def _bot_reply_row(message_id: str = "R-1") -> WahaInboxMessage:
+    return _inbox_message(
+        {
+            "Info": {
+                "Chat": "867051314767696@bot",
+                "Sender": "867051314767696@bot",
+                "IsFromMe": False,
+                "IsGroup": False,
+                "Type": "text",
+                "PushName": "Meta AI",
+            },
+            "Message": {
+                "richResponseMessage": {"submessages": [{"messageText": "תשובת הבוט"}]}
+            },
+        },
+        message_id=message_id,
+    )
+
+
+async def test_protocol_edit_rows_are_suppressed_not_ingested() -> None:
+    """MESSAGE_EDIT protocol events complete their claims (durably
+    received, ACKed) but never reach ingestion — an edit targets an
+    EARLIER message, so persisting it would duplicate the bot reply."""
+    repo = FakeRepository(
+        [
+            _bot_reply_row("R-1"),
+            _bot_edit_row("E-1"),
+            _bot_edit_row("E-2"),
+            _bot_edit_row("E-3"),
+        ]
+    )
+    ingestion = FakeIngestion()
+    processed = await _consumer(
+        repo, FakeConnections(_stored_connection()), ingestion
+    ).run_once()
+
+    assert processed == 4
+    assert {c.message.message_id for c in repo.completed} == {
+        "R-1",
+        "E-1",
+        "E-2",
+        "E-3",
+    }
+    assert repo.failures == []
+    # Only the real reply was ingested; the three edit events were not.
+    assert [call[0].provider_message_id for call in ingestion.calls] == ["R-1"]
+    assert ingestion.calls[0][0].text == "תשובת הבוט"
+
+
+async def test_protocol_edit_suppression_needs_no_connection() -> None:
+    """Suppressed edit rows complete even without a mapped session —
+    nothing resolves, schedules or enriches them (same contract as
+    history-sync suppression)."""
+    repo = FakeRepository([_bot_edit_row()])
+    processed = await _consumer(repo, FakeConnections(None), FakeIngestion()).run_once()
+
+    assert processed == 1
+    assert len(repo.completed) == 1
+    assert repo.failures == []

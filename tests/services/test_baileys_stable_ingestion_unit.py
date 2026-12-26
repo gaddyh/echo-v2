@@ -372,3 +372,24 @@ async def test_excluded_chat_completes_without_any_work() -> None:
     assert result.completed == (item,)
     assert pseudonymization.requests == []
     assert not messages._messages
+
+
+async def test_bot_chat_identity_resolves_and_pseudonymizes() -> None:
+    """The shared canonicalization covers the Baileys path too: an
+    @bot chat (WhatsApp's AI-assistant namespace) resolves instead of
+    failing with ``chat_identity_invalid``, the missing sender falls
+    back to the chat JID (the exact counterpart equivalence), and the
+    message pseudonymizes and stores normally."""
+    stable, messages = _service(
+        registry=_Registry(labels={"867051314767696@bot": "P1"})
+    )
+    item = _item(chat_id="867051314767696@bot", sender_id=None)
+    result = await stable.process_batch([item])
+    assert not result.failed
+    assert result.completed == (item,)
+    stored = await messages.list_recent_for_chat(
+        user_id="child-1", chat_id=_stored_chat(messages)
+    )
+    assert len(stored) == 1
+    assert stored[0].chat_id.endswith("@bot")
+    assert stored[0].sender_name == "P1"

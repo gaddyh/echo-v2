@@ -244,6 +244,153 @@ def test_invalid_json_raises() -> None:
         parse_envelope(row)
 
 
+# --- AI-assistant (@bot) conversations -------------------------------------
+# Shapes verified against the parked waha-01 Meta AI rows (2026-12-26):
+# a digits-only ``@bot`` chat JID, ``richResponseMessage`` bot replies
+# and non-real MESSAGE_EDIT protocol events streaming the reply edits.
+
+BOT_CHAT = "867051314767696@bot"
+
+
+def _bot_info(**overrides: Any) -> dict[str, Any]:
+    return _info(Chat=BOT_CHAT, Sender=BOT_CHAT, IsGroup=False, **overrides)
+
+
+def test_parses_bot_rich_response_reply() -> None:
+    row = _row(
+        {
+            "Info": _bot_info(PushName="Meta AI"),
+            "Message": {
+                "richResponseMessage": {
+                    "messageType": "AI_RICH_RESPONSE_TYPE_STANDARD",
+                    "submessages": [
+                        {"messageType": "AI_RICH_RESPONSE_TEXT", "messageText": "היי!"},
+                        {
+                            "messageType": "AI_RICH_RESPONSE_CODE",
+                            "codeMetadata": {"codeContent": "print(1)"},
+                        },
+                        {"messageType": "AI_RICH_RESPONSE_TEXT", "messageText": "ביי"},
+                    ],
+                }
+            },
+        }
+    )
+    event = parse_envelope(row)
+    assert event.chat_id == BOT_CHAT
+    assert event.sender_id == BOT_CHAT
+    assert event.kind is MessageKind.TEXT
+    assert event.text == "היי!\nביי"
+    assert event.suppress_reason is None
+
+
+def test_bot_rich_response_without_text_submessages_has_no_text() -> None:
+    row = _row(
+        {
+            "Info": _bot_info(),
+            "Message": {
+                "richResponseMessage": {
+                    "submessages": [
+                        {"gridImageMetadata": {"imageUrls": []}},
+                    ]
+                }
+            },
+        }
+    )
+    event = parse_envelope(row)
+    assert event.kind is MessageKind.TEXT
+    assert event.text is None
+
+
+def test_malformed_rich_response_is_not_text() -> None:
+    row = _row(
+        {
+            "Info": _bot_info(),
+            "Message": {"richResponseMessage": {"submessages": "not-a-list"}},
+        }
+    )
+    event = parse_envelope(row)
+    assert event.kind is MessageKind.TEXT
+    assert event.text is None
+
+
+def _edit_row(*, type_value: Any = "MESSAGE_EDIT") -> WahaInboxMessage:
+    return _row(
+        {
+            "Info": _bot_info(MsgBotInfo={"EditTargetID": "3AF0"}),
+            "Message": {
+                "protocolMessage": {
+                    "key": {"remoteJid": BOT_CHAT, "fromMe": False, "id": "3AF0"},
+                    "type": type_value,
+                    "editedMessage": {"conversation": "edited reply text"},
+                    "timestampMs": 1795718131000,
+                }
+            },
+            "IsReal": False,
+        }
+    )
+
+
+def test_protocol_edit_event_is_suppressed() -> None:
+    """A MESSAGE_EDIT protocol event is a protocol-level edit of an
+    EARLIER message (a bot streaming/regenerating its reply), never a
+    conversational message: durably received, never routed, and its
+    edited content is never extracted as text."""
+    event = parse_envelope(_edit_row())
+    assert event.suppress_reason == "protocol_edit"
+    assert event.text is None
+    assert event.kind is MessageKind.OTHER
+
+
+def test_protocol_edit_numeric_enum_form_is_suppressed() -> None:
+    """The wire proto pins MESSAGE_EDIT = 14; proto JSON normally
+    renders the enum name, but the numeric form is the same protocol
+    value and is recognized identically."""
+    event = parse_envelope(_edit_row(type_value=14))
+    assert event.suppress_reason == "protocol_edit"
+
+
+def test_other_protocol_messages_are_not_suppressed() -> None:
+    """Strict scope: only MESSAGE_EDIT is suppressed — other protocol
+    types (e.g. EPHEMERAL_SETTING) keep the existing ingestion
+    behavior."""
+    event = parse_envelope(_edit_row(type_value="EPHEMERAL_SETTING"))
+    assert event.suppress_reason is None
+    assert event.text is None
+
+
+def test_bot_outgoing_text_parses_like_private_chat() -> None:
+    row = _row(
+        {
+            "Info": _bot_info(IsFromMe=True, PushName="גדי"),
+            "Message": {"conversation": "ספר לי בדיחה"},
+            "DeviceSentMeta": {"destination": BOT_CHAT},
+        }
+    )
+    event = parse_envelope(row)
+    assert event.chat_id == BOT_CHAT
+    assert event.direction is MessageDirection.OUTBOUND
+    assert event.source is MessageSource.USER
+    assert event.kind is MessageKind.TEXT
+    assert event.text == "ספר לי בדיחה"
+    assert event.suppress_reason is None
+
+
+def test_stable_suppress_marker_wins_over_protocol_edit() -> None:
+    """A re-parsed sanitized suppressed row keeps its original marker —
+    the EchoStable artifact is authoritative on that payload."""
+    row = _row(
+        {
+            "Info": _bot_info(),
+            "Message": {
+                "protocolMessage": {"type": "MESSAGE_EDIT", "key": {"id": "x"}}
+            },
+            "EchoStable": {"suppress": "excluded_chat"},
+        }
+    )
+    event = parse_envelope(row)
+    assert event.suppress_reason == "excluded_chat"
+
+
 def test_non_object_envelope_raises() -> None:
     row = _row({"Info": _info()})
     object.__setattr__(row, "data", "[1, 2]")

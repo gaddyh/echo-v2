@@ -31,9 +31,16 @@ rejected explicitly — identifiers are never inferred from display
 names. Group (``@g.us``) and newsletter (``@newsletter``)
 identifiers are CHAT namespaces only: they are accepted for chat
 scope identities and refused for third-party participant identities
-(a group/channel is never a person). The known LID-vs-phone-namespace
-limitation (no authoritative third-party roster) is documented in the
-architecture documentation.
+(a group/channel is never a person). The bot namespace (``@bot``) is
+accepted for BOTH chats and participants — an AI-assistant JID is a
+legitimate 1:1 counterpart (whatsmeow ``types.ServerBot``; the Meta
+AI conversation verified live on waha-01, 2026-12-26) — and is never
+merged with the phone namespaces: the namespace distinction is real
+(WhatsApp's derived REST layer rewrites ``@bot`` to ``@c.us``, but
+the envelope truth is ``@bot``, so collapsing them would fuse two
+address spaces). The known LID-vs-phone-namespace limitation (no
+authoritative third-party roster) is documented in the architecture
+documentation.
 
 Monitored-child contract: the registry allocates third-party
 identities ONLY. The monitored child is identified explicitly and
@@ -101,16 +108,19 @@ _DIGITS_ONLY = re.compile(r"[0-9]+")
 
 # JID server namespaces with authoritative normalization rules (see
 # canonicalize_participant_identity). WhatsApp addresses PEOPLE over
-# two namespaces only: phone-number JIDs and LIDs. Group (``@g.us``)
-# and newsletter (``@newsletter``) identifiers are CHAT identities —
-# a value in those namespaces is never a third-party participant, so
-# participant allocation refuses it loudly (never a silent label for
-# the group/channel itself). STRICT validation in both directions:
-# any other namespace is rejected; extending a set requires live
-# verification of the real identifier shape.
+# three namespaces: phone-number JIDs, LIDs and bots (``@bot`` — the
+# AI-assistant namespace; whatsmeow ``types.ServerBot``, verified
+# live against the waha-01 Meta AI conversation, 2026-12-26: a
+# digits-only user part, e.g. whatsmeow's published ``NewMetaAIJID``).
+# Group (``@g.us``) and newsletter (``@newsletter``) identifiers are
+# CHAT identities — a value in those namespaces is never a third-party
+# participant, so participant allocation refuses it loudly (never a
+# silent label for the group/channel itself). STRICT validation in
+# both directions: any other namespace is rejected; extending a set
+# requires live verification of the real identifier shape.
 _PHONE_SERVERS = frozenset({"s.whatsapp.net", "c.us"})
-_PARTICIPANT_SERVERS = _PHONE_SERVERS | {"lid"}
-_CHAT_SERVERS = _PHONE_SERVERS | {"lid", "g.us", "newsletter"}
+_PARTICIPANT_SERVERS = _PHONE_SERVERS | {"lid", "bot"}
+_CHAT_SERVERS = _PHONE_SERVERS | {"lid", "bot", "g.us", "newsletter"}
 
 #: WhatsApp's legacy group-JID user part: groups created before the
 #: ~November 2021 id-format change carry the CREATOR'S PHONE NUMBER, a
@@ -339,6 +349,13 @@ def canonicalize_participant_identity(raw: str | None) -> CanonicalParticipantId
     - a bare ASCII-digit token (providers that emit senders without
       a server part) equals its ``@s.whatsapp.net`` phone JID.
 
+    The bot namespace (``…@bot``) is a FIRST-CLASS participant
+    namespace, preserved verbatim and never converted to the phone
+    namespaces: an AI-assistant counterpart (whatsmeow
+    ``types.ServerBot`` — e.g. Meta AI) is a legitimate 1:1 sender,
+    and the namespace distinction from phone JIDs is real (verified
+    live on waha-01, 2026-12-26).
+
     STRICT validation — anything else resolves to ``invalid`` and
     allocation is refused (never allocated, never silently coerced):
 
@@ -381,9 +398,10 @@ def canonicalize_chat_identity(raw: str | None) -> CanonicalParticipantIdentity:
     """Canonicalize one chat identity.
 
     Chat JIDs live in the same person namespaces as senders
-    (``@lid`` private chats, phone-JID private chats) PLUS the
-    chat-only namespaces ``@g.us`` (groups) and ``@newsletter``
-    (channels), so the authoritative equivalences of
+    (``@lid`` private chats, phone-JID private chats, ``@bot``
+    AI-assistant chats — preserved verbatim, never converted to
+    ``@c.us``) PLUS the chat-only namespaces ``@g.us`` (groups) and
+    ``@newsletter`` (channels), so the authoritative equivalences of
     :func:`canonicalize_participant_identity` apply unchanged and the
     two chat-only namespaces are additionally accepted here (they are
     rejected for participants — a group/channel identifier is never a

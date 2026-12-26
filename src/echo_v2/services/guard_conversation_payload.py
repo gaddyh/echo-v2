@@ -19,17 +19,25 @@ def build_conversation_payload(
     the chronological ``messages``: participant display names (or
     pseudonymous fallback labels) as senders, with ``is_monitored_child``
     present only on the monitored child's messages. Internal user IDs and
-    chat JIDs are never serialized. The volatile ``window`` block is
-    appended by each analyzer after the messages so the reusable prompt
-    prefix (context + messages) stays stable for incremental prompt
-    caching; the Exposure analyzer additionally sets
-    ``include_enrichment_status`` for its per-message media field.
+    chat JIDs are never serialized. ``@bot`` chats (WhatsApp's
+    AI-assistant namespace, e.g. Meta AI) additionally carry
+    ``chat_counterpart: "ai_assistant"`` — the structural distinction an
+    analyzer needs so an AI assistant is never treated as an unknown human
+    adult merely because it is not a saved contact; every other chat type
+    serializes byte-identically to before (the key is absent). The
+    volatile ``window`` block is appended by each analyzer after the
+    messages so the reusable prompt prefix (context + messages) stays
+    stable for incremental prompt caching; the Exposure analyzer
+    additionally sets ``include_enrichment_status`` for its per-message
+    media field.
     """
     context: dict[str, Any] = {}
     if conversation.child_name.strip():
         context["monitored_child"] = conversation.child_name
     context["chat_type"] = conversation.chat_type
     context["timezone"] = conversation.timezone
+    if conversation.chat_id.endswith("@bot"):
+        context["chat_counterpart"] = "ai_assistant"
     messages: list[dict[str, Any]] = []
     for message in conversation.messages:
         entry: dict[str, Any] = {"id": message.id, "sender": message.sender}

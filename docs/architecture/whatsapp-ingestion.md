@@ -408,6 +408,60 @@ WhatsApp chat ID stays the identity:
   mutable display name — is the identity used for deduplication and
   recurrence matching.
 
+## The `@bot` namespace — AI-assistant conversations (Dec 2026)
+
+WhatsApp addresses AI assistants (Meta AI and the bots platform) over
+the `bot` JID server — whatsmeow's `types.ServerBot` (`NewMetaAIJID`
+etc.): a digits-only user part, e.g. `867051314767696@bot`. Verified
+live on waha-01 (2026-12-26): 37 messages of one legitimate Meta AI
+conversation — 6 outgoing texts, 6 incoming `richResponseMessage`
+replies, 25 non-real `MESSAGE_EDIT` protocol events (the bot streaming
+its replies) — were parked by the agent with terminal
+`chat_identity_invalid` because the canonicalizer rejected the
+namespace. `@bot` is now a first-class namespace in BOTH identity
+canonicalizers (`guard_identity_registry.py`): accepted for chats and
+for participants (a bot is the 1:1 counterpart of the conversation and
+sends the replies), with the namespace preserved verbatim — never
+converted to `@c.us` (WhatsApp's derived REST layer rewrites `@bot` to
+`@c.us`, but the envelope truth — and the batch wire — is `@bot`;
+collapsing them would fuse two address spaces). Bot JIDs inside
+message text are redacted by the stable-mode identifier transform like
+every other JID/LID shape.
+
+- **Bot replies** (`richResponseMessage`, the AI rich-response protocol
+  message) parse as TEXT messages: the text submessages'
+  `messageText` blocks are joined with newlines in protocol order
+  (`waha_messages.py`; `unifiedResponse` is opaque bytes and never
+  extracted). Outgoing prompts are ordinary text messages.
+- **`MESSAGE_EDIT` protocol events** are suppressed before routing in
+  BOTH ingestion modes (the consumer completes the claim — durably
+  received, ACKed — but never persists a message row): an edit targets
+  an EARLIER message (`EditTargetID`), so persisting it would duplicate
+  the reply it edits. Only `MESSAGE_EDIT` is suppressed; other
+  protocol types keep the existing ingestion behavior. The stable-mode
+  sanitized row for an edit is the content-free suppression marker
+  (`EchoStable.suppress = "protocol_edit"`); the legacy consumer
+  suppresses on the parsed envelope. A suppressed edit needs no
+  participant identity (exactly like history-sync replays).
+- **Stable pseudonymization** works unchanged for bot chats: they
+  pseudonymize like private chats (`chat_type="private"` — the pinned
+  Phase 2B contract), the bot counterpart receives a P label like any
+  sender, and the opaque chat id preserves the `@bot` suffix so every
+  downstream suffix-based branch (private routing, bot-chat detection)
+  keeps working.
+- **Downstream routing**: bot chats are private conversations —
+  `is_group` is false (only `@g.us` is a group), the standard quiet
+  period arms Guard analysis, and the analyzer payloads carry
+  `chat_counterpart: "ai_assistant"` (see
+  `docs/architecture/guard.md` → Participant representation) so an AI
+  assistant is never classified as a suspicious unknown adult merely
+  for not being a saved contact.
+- **Terminal-rejection self-heal**: `chat_identity_invalid` is a
+  structural code, so the failure gate re-validates parked bot-chat
+  records on every redelivery — after the namespace fix, the agent's
+  parked-message replay (`lab.py parked-replay`) clears the stale
+  records and re-ingests the rows without operator database surgery.
+
 ## WAHA stable-pseudonymized ingestion (Phase 2C)
 
 Active only when `GUARD_IDENTITY_MODE=stable_pseudonymized` (default
