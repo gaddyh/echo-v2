@@ -186,6 +186,72 @@ async def test_different_hash_updates_payload_resets_status(
     assert row.last_updated_at >= row.first_received_at
 
 
+async def test_content_change_resets_retry_budget(
+    repo: PostgresWahaEventInboxRepository,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A new CONTENT revision gets a fresh retry budget (design v2.1):
+    the sha256-changing upsert resets attempt_count, the last error and
+    any lease, so an edit whose previous revision exhausted its
+    attempts (or is mid-lease) is processable again once the UPGRADED
+    content arrives. Without the reset an upgraded revision would
+    inherit the exhausted counter and never be claimed."""
+    message = _message()
+    await repo.ingest_batch("b-1", [message])
+    # Exhaust the retry budget: each claim bumps attempt_count and a
+    # failure requeues the row as failed (claimable again) until the
+    # counter reaches max_attempts.
+    for _ in range(2):
+        claimed = await repo.claim_pending(
+            "w1", batch_size=10, lease_seconds=60, max_attempts=2
+        )
+        assert len(claimed) == 1
+        await repo.mark_failed(claimed[0], "boom")
+    row = await _fetch_row(session_factory, message.session, message.message_id)
+    assert row.status == "failed"
+    assert row.attempt_count == 2
+    assert row.last_error == "boom"
+
+    # No further claims: the budget is exhausted (attempt_count is not
+    # below max_attempts).
+    assert (
+        await repo.claim_pending("w3", batch_size=10, lease_seconds=60, max_attempts=2)
+        == []
+    )
+
+    # The UPGRADED content revision arrives (a different sha256): the
+    # retry budget resets and the row is claimable again.
+    upgraded = _updated(
+        message, data='{"edit": "decrypted"}', batch_id="b-2", seq=8
+    )
+    result = await repo.ingest_batch("b-2", [upgraded])
+    assert result.updated == 1
+    row = await _fetch_row(session_factory, message.session, message.message_id)
+    assert row.status == "pending"
+    assert row.attempt_count == 0
+    assert row.last_error is None
+    assert row.lease_owner is None
+    assert row.lease_expires_at is None
+    claimed = await repo.claim_pending(
+        "w4", batch_size=10, lease_seconds=60, max_attempts=3
+    )
+    assert len(claimed) == 1
+    assert claimed[0].message.sha256 == upgraded.sha256
+
+
+async def test_stored_data_returns_current_sanitized_forms(
+    repo: PostgresWahaEventInboxRepository,
+) -> None:
+    """stored_data exposes the CURRENT stored JSON per transport key
+    (the edit no-downgrade guard's read), missing keys absent."""
+    message = _message()
+    await repo.ingest_batch("b-1", [message])
+    stored = await repo.stored_data([(message.session, message.message_id), ("s", "x")])
+    assert set(stored) == {(message.session, message.message_id)}
+    assert stored[(message.session, message.message_id)] == message.data
+    assert await repo.stored_data([]) == {}
+
+
 async def test_same_message_id_in_different_sessions(
     repo: PostgresWahaEventInboxRepository,
     session_factory: async_sessionmaker[AsyncSession],
