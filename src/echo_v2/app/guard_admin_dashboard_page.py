@@ -315,7 +315,7 @@ const HEALTH_LABELS={connected_processing:'Monitoring',worker_offline:'Worker of
 const STATUS_LABELS={connected:'Connected',pairing_required:'Pairing required',provisioning:'Provisioning',disconnected:'Disconnected',blocked:'Blocked',suspended:'Suspended',degraded:'Degraded',init:'Init'};
 const DELIVERY_LABELS={healthy:'Healthy',recovered:'Recovered',retrying:'Retrying',terminal:'Terminal',degraded:'Scan error',unknown:'Unknown'};
 const DELIVERY_RANK={terminal:0,degraded:1,retrying:2,unknown:3,recovered:4,healthy:5};
-const ISSUE_LABELS={waha_upgrade_required:"WhatsApp upgrade required",whatsapp_version_changed:"WhatsApp version changed",whatsapp_registry_changed:"WhatsApp registry version changed",waha_release_available:"WAHA release available",worker_offline:'Worker unavailable',worker_degraded:'Worker degraded',session_count_mismatch:'Session count mismatch',capacity_exhausted:'Capacity exhausted',disk_utilization:'Disk utilization',awaiting_account_identity:'Account identity missing',awaiting_account_verification:'Awaiting verification',inbox_retries_exhausted:'Inbox retries exhausted',inbox_backlog_aging:'Inbox backlog aging',expired_leases:'Expired leases',agent_backlog:'Agent delivery backlog',agent_delivery_parked:'Messages parked (terminal)',agent_delivery_retrying:'Delivery retrying',agent_delivery_scan_error:'Session storage unreadable',media_backlog_url_expiry:'Media URLs expiring',analysis_overdue:'Analysis overdue',analysis_backlog_growing:'Analysis backlog growing',analyzer_failures:'Analyzer failures',notification_failure:'Notification failed',notification_overdue:'Notification overdue',section_unavailable:'Section unavailable',users_awaiting_pairing:'Users awaiting pairing'};
+const ISSUE_LABELS={whatsapp_version_changed:"WhatsApp version changed",whatsapp_registry_changed:"WhatsApp registry version changed",waha_release_available:"WAHA release available",worker_offline:'Worker unavailable',worker_degraded:'Worker degraded',session_count_mismatch:'Session count mismatch',capacity_exhausted:'Capacity exhausted',disk_utilization:'Disk utilization',awaiting_account_identity:'Account identity missing',awaiting_account_verification:'Awaiting verification',disconnected:'Disconnected',awaiting_pairing:'Re-pairing required',initial_pairing:'Initial pairing',connecting_stale:'Reconnect stalled',connection_unverified:'Unverified socket',inbox_retries_exhausted:'Inbox retries exhausted',inbox_backlog_aging:'Inbox backlog aging',expired_leases:'Expired leases',agent_backlog:'Agent delivery backlog',agent_delivery_parked:'Messages parked (terminal)',agent_delivery_retrying:'Delivery retrying',agent_delivery_scan_error:'Session storage unreadable',media_backlog_url_expiry:'Media URLs expiring',analysis_overdue:'Analysis overdue',analysis_backlog_growing:'Analysis backlog growing',analyzer_failures:'Analyzer failures',notification_failure:'Notification failed',notification_overdue:'Notification overdue',section_unavailable:'Section unavailable'};
 const ATTENTION=new Set(['worker_offline','worker_degraded','worker_unassigned','worker_starting','processing_failures','disconnected','connection_unverified','ingestion_backlog','awaiting_pairing','provisioning']);
 const RANK={worker_offline:0,worker_degraded:1,worker_unassigned:2,worker_starting:3,processing_failures:4,disconnected:5,connection_unverified:6,ingestion_backlog:7,awaiting_pairing:8,provisioning:9,connected_processing:10,unknown:11};
 
@@ -448,7 +448,7 @@ function render(d){
   hb.textContent=(h.status||'unknown').toUpperCase();
   $('band-sub').textContent=h.unavailable_sections&&h.unavailable_sections.length?`${h.unavailable_sections.length} section(s) unavailable`:'overall status';
   renderSummary(s.overview||{},s.waha_infrastructure||{},s.users||{});
-  renderIssues(h,s.overview||{});
+  renderIssues(h);
   renderWaha(s.waha_infrastructure||{});
   renderWahaUpgrade(s.waha_upgrade_monitor);
   renderWahaDelivery(s.waha_delivery||{});
@@ -510,16 +510,14 @@ function renderSummary(o,w,u){
   ];
   $('overview').innerHTML=cards.map(([label,v,cls])=>`<span class="chip">${esc(label)}<b class="${v>0&&cls==='bad'?'bad':v>0&&cls==='warn'?'warn':''}">${v===null||v===undefined?'N/A':num(v)}</b></span>`).join('');
 }
-function renderIssues(h,o){
+function renderIssues(h){
   const rows=(h.issues||[]).map(i=>{
     const label=ISSUE_LABELS[i.category]||i.category;
     const click=i.subsystem==='waha_upgrade_monitor'?'data-upgrade-monitor="true"':i.user_id?`data-user="${esc(i.user_id)}"`:i.worker_id?`data-worker="${esc(i.worker_id)}"`:'';
     return `<div class="issue clickable ${esc(i.severity)}" ${click} title="subsystem: ${esc(i.subsystem)}"><span>${pill(i.severity,i.severity.toUpperCase())}</span><b>${esc(label)}</b><span class="imsg">${esc(i.message)}</span>${i.user_id?`<span class="scope">${esc(String(i.user_id).slice(0,8))}…</span>`:i.worker_id?`<span class="scope">${esc(i.worker_id)}</span>`:''}</div>`;
   });
-  const pairing=o.pairing_required_users||0;
-  if(pairing>0)rows.push(`<div class="issue clickable warning" id="pairing-issue"><span>${pill('warning','WARNING')}</span><b>${esc(ISSUE_LABELS.users_awaiting_pairing)}</b><span class="imsg">${num(pairing)} user(s) need device pairing before monitoring can start.</span><span class="scope">${num(pairing)} users</span></div>`);
   (h.unavailable_sections||[]).forEach(name=>rows.push(`<div class="issue info"><span>${pill('unknown','UNKNOWN')}</span><b>${esc(ISSUE_LABELS.section_unavailable)}</b><span class="imsg">Section "${esc(name)}" could not be loaded — its metrics are not reflected here.</span></div>`));
-  const total=(h.issues||[]).length+(pairing>0?1:0)+(h.unavailable_sections||[]).length;
+  const total=(h.issues||[]).length+(h.unavailable_sections||[]).length;
   $('issue-count').textContent=total>0?`${total} item(s)`:'';
   $('issues').innerHTML=rows.length?rows.join(''):'<p class="empty ok">No open issues — all monitored systems operational.</p>';
 }
@@ -1072,11 +1070,10 @@ document.addEventListener('click',e=>{
   if(th){const key=th.dataset.k;state.sortUsers={key,dir:state.sortUsers.key===key?-state.sortUsers.dir:1};renderUsers({available:true,users:state.users,notes:''});return}
   const upgradeIssue=e.target.closest('.issue[data-upgrade-monitor]');
   if(upgradeIssue){activateTab('pane-system-health');$('waha-upgrade-monitor').scrollIntoView({behavior:'smooth',block:'start'});return}
-  const issue=e.target.closest('.issue[data-user],.issue[data-worker],#pairing-issue');
+  const issue=e.target.closest('.issue[data-user],.issue[data-worker]');
   if(issue){
     if(issue.dataset.user){openDrawer(issue.dataset.user);return}
     if(issue.dataset.worker){activateTab('pane-system-health');toggleWorker(issue.dataset.worker);$('workers').closest('.panel').scrollIntoView({behavior:'smooth',block:'start'});return}
-    if(issue.id==='pairing-issue'){activateTab('pane-system-health');$('view').value='attention';renderUsers({available:true,users:state.users,notes:''});$('users').closest('.panel').scrollIntoView({behavior:'smooth',block:'start'});return}
   }
   const ur=e.target.closest('#users tbody tr[data-uid],#waha-delivery-sessions tbody tr[data-uid]');
   if(ur){openDrawer(ur.dataset.uid);return}
