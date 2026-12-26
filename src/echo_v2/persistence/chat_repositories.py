@@ -240,6 +240,18 @@ class MessageRepository(Protocol):
         """
         ...
 
+    async def update_text_by_provider_id(
+        self, *, connection_id: str, provider_message_id: str, text: str
+    ) -> bool:
+        """Update the ``text`` of the message a provider id identifies.
+
+        The edit-application path for bot ``MESSAGE_EDIT`` protocol
+        events: the target is addressed by its WhatsApp message id (the
+        dedup key ``(connection_id, provider_message_id)``), never the
+        internal UUID. Returns ``True`` if a row was updated.
+        """
+        ...
+
 
 class InMemoryMessageRepository:
     """Process-local message repository backed by a dict.
@@ -480,6 +492,18 @@ class InMemoryMessageRepository:
                 return True
         return False
 
+    async def update_text_by_provider_id(
+        self, *, connection_id: str, provider_message_id: str, text: str
+    ) -> bool:
+        import dataclasses as _dataclasses
+
+        key = (connection_id, provider_message_id)
+        msg = self._messages.get(key)
+        if msg is None:
+            return False
+        self._messages[key] = _dataclasses.replace(msg, text=text)
+        return True
+
 
 # --- ChatStateRepository ---------------------------------------------------
 
@@ -594,6 +618,17 @@ class IngestionRepository(Protocol):
         """
         ...
 
+    async def update_text_by_provider_id(
+        self, *, connection_id: str, provider_message_id: str, text: str
+    ) -> bool:
+        """Apply an edited text to the message a provider id identifies.
+
+        The bot ``MESSAGE_EDIT`` application path — no new row, no queue
+        bump: the already-persisted target message's text is replaced
+        (last edit wins). Returns ``True`` if a row was updated.
+        """
+        ...
+
 
 class InMemoryIngestionRepository:
     """In-memory :class:`IngestionRepository` backed by sub-repositories.
@@ -653,6 +688,15 @@ class InMemoryIngestionRepository:
                 is_group=message.chat_id.endswith("@g.us"),
             )
         return True
+
+    async def update_text_by_provider_id(
+        self, *, connection_id: str, provider_message_id: str, text: str
+    ) -> bool:
+        return await self._message_repo.update_text_by_provider_id(
+            connection_id=connection_id,
+            provider_message_id=provider_message_id,
+            text=text,
+        )
 
 
 class InMemoryChatStateRepository:

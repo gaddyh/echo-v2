@@ -542,3 +542,83 @@ async def test_bot_chat_arms_guard_analysis_as_private_chat():
     assert state.is_group is False
     assert state.next_analysis_at == event.timestamp + timedelta(seconds=300)
     assert state.chat_name == "Meta AI"
+
+
+# --- Bot MESSAGE_EDIT application -------------------------------------------
+
+
+async def test_apply_message_edit_updates_target_text():
+    """A bot edit replaces the target message's text in place — no new
+    row, no queue bump (last edit wins: the streaming reply keeps its
+    complete final text)."""
+    service = _make_service()
+    await service.ingest_message(
+        _make_event(
+            chat_id="867051314767696@bot",
+            provider_message_id="3AF0",
+            sender_name="Meta AI",
+            text="partial str",
+        ),
+        user_id="user-1",
+        connection_id="conn-uuid-1",
+    )
+    edit = _make_event(
+        chat_id="867051314767696@bot",
+        provider_message_id="EDIT-1",
+        sender_name="Meta AI",
+        text="partial streamed answer, now complete",
+    )
+    object.__setattr__(edit, "edit_target_id", "3AF0")
+
+    assert await service.apply_message_edit(
+        edit, user_id="user-1", connection_id="conn-uuid-1"
+    )
+
+    messages = service._message_repo._messages  # type: ignore[attr-defined]
+    assert len(messages) == 1  # no new conversational message
+    stored = next(iter(messages.values()))
+    assert stored.text == "partial streamed answer, now complete"
+    states = service._chat_state_repo._chats  # type: ignore[attr-defined]
+    assert len(states) == 1  # no second queue arm
+
+
+async def test_apply_message_edit_missing_target_returns_false():
+    service = _make_service()
+    edit = _make_event(
+        chat_id="867051314767696@bot",
+        provider_message_id="EDIT-1",
+        sender_name="Meta AI",
+        text="edited",
+    )
+    object.__setattr__(edit, "edit_target_id", "UNKNOWN")
+
+    assert not await service.apply_message_edit(
+        edit, user_id="user-1", connection_id="conn-uuid-1"
+    )
+
+
+async def test_apply_message_edit_without_text_returns_false():
+    service = _make_service()
+    await service.ingest_message(
+        _make_event(
+            chat_id="867051314767696@bot",
+            provider_message_id="3AF0",
+            sender_name="Meta AI",
+            text="original",
+        ),
+        user_id="user-1",
+        connection_id="conn-uuid-1",
+    )
+    edit = _make_event(
+        chat_id="867051314767696@bot",
+        provider_message_id="EDIT-1",
+        sender_name="Meta AI",
+        text=None,
+    )
+    object.__setattr__(edit, "edit_target_id", "3AF0")
+
+    assert not await service.apply_message_edit(
+        edit, user_id="user-1", connection_id="conn-uuid-1"
+    )
+    messages = service._message_repo._messages  # type: ignore[attr-defined]
+    assert next(iter(messages.values())).text == "original"

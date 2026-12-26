@@ -4002,23 +4002,46 @@ def _bot_reply(message_text: str) -> dict[str, Any]:
     }
 
 
-def _bot_edit(target: str) -> dict[str, Any]:
+def _bot_edit(target: str, text: str) -> dict[str, Any]:
+    """A non-real MESSAGE_EDIT protocol event of a bot reply (the
+    parked waha-01 shape): replace semantics — ``editedMessage`` is the
+    full new content of the TARGET message."""
     return {
         "protocolMessage": {
             "key": {"remoteJid": BOT_CHAT, "fromMe": False, "id": target},
             "type": "MESSAGE_EDIT",
-            "editedMessage": {"conversation": "streamed partial edit"},
+            "editedMessage": {"conversation": text},
             "timestampMs": 1795718131000,
         }
     }
+
+
+def _bot_unresolvable_edit(text: str) -> dict[str, Any]:
+    """A bot MESSAGE_EDIT with no resolvable target (neither the
+    protocol key nor MsgBotInfo) — protocol traffic with nothing to
+    route."""
+    return {
+        "protocolMessage": {
+            "type": "MESSAGE_EDIT",
+            "editedMessage": {"conversation": text},
+        }
+    }
+
+
+REPLY_INITIAL = "למה התרנגול חצה את הכביש"
+REPLY_STREAMED = "למה התרנגול חצה את הכביש? כי"
+REPLY_FINAL = "למה התרנגול חצה את הכביש? כי היה לו תרנגולת בצד השני"
+REPLY2 = "מה עושה תרנגול במסיבה? רוקד צ'יקן"
 
 
 def _bot_plans() -> dict[tuple[str, str], list[dict[str, Any]]]:
     return {
         (CHILD_MARKER, "ספר לי בדיחה"): [],
         (CHILD_MARKER, "עוד אחת בבקשה"): [],
-        ("P1", "למה התרנגול חצה את הכביש"): [],
-        ("P1", "כי היה לו תרנגולת בצד השני"): [],
+        ("P1", REPLY_INITIAL): [],
+        ("P1", REPLY_STREAMED): [],
+        ("P1", REPLY_FINAL): [],
+        ("P1", REPLY2): [],
     }
 
 
@@ -4026,14 +4049,15 @@ def _bot_batch() -> list[Any]:
     """The three observed message types of the parked Meta AI rows:
     outgoing texts, incoming richResponseMessage replies and non-real
     MESSAGE_EDIT protocol events (25 edits streamed around 6 replies
-    in production; scaled to 3 around 2 here)."""
+    in production; scaled here to a streaming pair, a final edit and
+    one unresolvable edit around 2 replies)."""
     return [
         _bot_wire(
             "wB1", {"conversation": "ספר לי בדיחה"}, from_me=1, timestamp=DAY1, seq=1
         ),
         _bot_wire(
             "wB2",
-            _bot_reply("למה התרנגול חצה את הכביש"),
+            _bot_reply(REPLY_INITIAL),
             from_me=0,
             timestamp=DAY1 + timedelta(seconds=5),
             seq=2,
@@ -4042,7 +4066,7 @@ def _bot_batch() -> list[Any]:
         ),
         _bot_wire(
             "wB3",
-            _bot_edit("wB2"),
+            _bot_edit("wB2", REPLY_STREAMED),
             from_me=0,
             timestamp=DAY1 + timedelta(seconds=6),
             seq=3,
@@ -4051,7 +4075,7 @@ def _bot_batch() -> list[Any]:
         ),
         _bot_wire(
             "wB4",
-            _bot_edit("wB2"),
+            _bot_edit("wB2", REPLY_FINAL),
             from_me=0,
             timestamp=DAY1 + timedelta(seconds=7),
             seq=4,
@@ -4060,7 +4084,7 @@ def _bot_batch() -> list[Any]:
         ),
         _bot_wire(
             "wB5",
-            _bot_edit("wB2"),
+            _bot_unresolvable_edit("orphaned edit"),
             from_me=0,
             timestamp=DAY1 + timedelta(seconds=8),
             seq=5,
@@ -4076,7 +4100,7 @@ def _bot_batch() -> list[Any]:
         ),
         _bot_wire(
             "wB7",
-            _bot_reply("כי היה לו תרנגולת בצד השני"),
+            _bot_reply(REPLY2),
             from_me=0,
             timestamp=DAY1 + timedelta(minutes=1, seconds=5),
             seq=7,
@@ -4091,10 +4115,11 @@ async def test_bot_chat_full_flow_replies_edits_and_consumer(
 ) -> None:
     """A complete @bot conversation (the parked-message composition)
     through the REAL stable stack: canonical chat identity, stable
-    pseudonymization with the namespace preserved, protocol edits
-    suppressed without duplicate conversational messages, and the
-    consumer routing the real messages into ``messages`` as a private
-    chat."""
+    pseudonymization with the namespace preserved, the streaming
+    MESSAGE_EDIT events APPLIED to the original reply (the persisted
+    reply keeps its complete FINAL text — no duplicate conversational
+    messages), and the consumer routing the real messages into
+    ``messages`` as a private chat."""
     child_id = await _insert_child(session_factory, CHILD_NAME)
     await _insert_waha_connection(session_factory, child_id, SESSION)
     provider = ReferencePlansProvider(_bot_plans())
@@ -4106,9 +4131,8 @@ async def test_bot_chat_full_flow_replies_edits_and_consumer(
     assert not outcome.held
     assert len(outcome.persisted) == 7
     assert outcome.inserted == 7
-    # Only the 4 real messages (2 outgoing + 2 replies) reached the
-    # model; the 3 protocol edits never did. The raw bot JID never
-    # reached the model either.
+    # The 6 content-bearing messages (2 outgoing + 2 replies + 2 applied
+    # edits) reached the model; the unresolvable edit never did.
     assert outcome.model_calls == 1
     assert "867051314767696" not in json.dumps(provider.payloads, ensure_ascii=False)
 
@@ -4132,19 +4156,32 @@ async def test_bot_chat_full_flow_replies_edits_and_consumer(
     reply = json.loads(rows["wB2"]["data"])
     assert reply["Info"]["Sender"] == "P1"
     assert reply["Info"]["PushName"] == "P1"
-    assert reply["Message"]["conversation"] == "למה התרנגול חצה את הכביש"
+    assert reply["Message"]["conversation"] == REPLY_INITIAL
 
-    # Protocol edits: durably received, never routed — the explicit
-    # suppression marker with no content at all.
-    for edit_id in ("wB3", "wB4", "wB5"):
+    # Streaming edits: sanitized rows keep the protocol shape with the
+    # TARGET message id and the pseudonymized edited content — the
+    # consumer applies them to the original, never inserting rows.
+    for edit_id, edited_text in (("wB3", REPLY_STREAMED), ("wB4", REPLY_FINAL)):
         edit = json.loads(rows[edit_id]["data"])
-        assert edit == {
-            "Info": {"Chat": expected_chat, "IsFromMe": False, "IsGroup": False},
-            "EchoStable": {"suppress": "protocol_edit"},
-        }
+        assert edit["Info"]["Sender"] == "P1"
+        assert edit["Message"]["protocolMessage"]["type"] == "MESSAGE_EDIT"
+        assert edit["Message"]["protocolMessage"]["key"]["id"] == "wB2"
+        assert (
+            edit["Message"]["protocolMessage"]["editedMessage"]["conversation"]
+            == edited_text
+        )
+        assert "remoteJid" not in edit["Message"]["protocolMessage"]["key"]
+
+    # An unresolvable bot edit: durably received, never routed — the
+    # content-free suppression marker.
+    orphan = json.loads(rows["wB5"]["data"])
+    assert orphan == {
+        "Info": {"Chat": expected_chat, "IsFromMe": False, "IsGroup": False},
+        "EchoStable": {"suppress": "protocol_edit"},
+    }
 
     # The consumer drains every row (claims complete) but routes only
-    # the real messages — no duplicate conversational messages.
+    # the real messages and APPLIES the edits to the original reply.
     await _consume(session_factory, expected=7)
     async with session_factory() as session:
         message_rows = (
@@ -4174,8 +4211,12 @@ async def test_bot_chat_full_flow_replies_edits_and_consumer(
     assert by_id["wB1"]["text"] == "ספר לי בדיחה"
     assert by_id["wB2"]["direction"] == "inbound"
     assert by_id["wB2"]["sender_name"] == "P1"
-    assert by_id["wB2"]["text"] == "למה התרנגול חצה את הכביש"
+    # The HIGH-priority regression: the persisted reply carries the
+    # complete FINAL text (last edit wins) — content introduced by a
+    # later streaming edit is never missed.
+    assert by_id["wB2"]["text"] == REPLY_FINAL
     assert by_id["wB7"]["sender_name"] == "P1"
+    assert by_id["wB7"]["text"] == REPLY2
 
     # The chat state routes the bot chat as a PRIVATE conversation
     # (the guard-side is_group column is covered by the in-memory
@@ -4232,3 +4273,39 @@ async def test_terminal_bot_chat_records_self_heal_on_redelivery(
     outcome = await service.ingest_batch("bot-heal-2", batch)
     assert len(outcome.duplicates) == 7
     assert not outcome.held
+
+
+async def test_terminal_suppressed_edit_record_self_heals_on_sender_code(
+    session_factory, clean_db
+) -> None:
+    """Recovery parity: a structurally suppressed envelope (an
+    unresolvable bot edit) never holds on sender attribution, and a
+    terminal ``sender_identity_invalid`` record for one SELF-HEALS on
+    redelivery — the gate revalidates with the same condition the
+    fresh path gates sender resolution on, so the record cannot stay
+    terminal for a payload the fresh path would ingest."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(_bot_plans())
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    orphan = _bot_wire(
+        "wBX",
+        _bot_unresolvable_edit("orphaned edit"),
+        from_me=0,
+        timestamp=DAY1,
+        seq=9,
+        sender=BOT_CHAT,
+        push_name=BOT_PUSH,
+    )
+    await _seed_terminal_failure(
+        session_factory, orphan, code="sender_identity_invalid", attempts=3
+    )
+    outcome = await service.ingest_batch("bot-suppressed-heal", [orphan])
+    assert not outcome.held
+    assert [m.message_id for m in outcome.persisted] == ["wBX"]
+    assert await _failure_rows(session_factory) == [], (
+        "the stale sender record must clear — the fresh path ingests the"
+        " suppressed envelope without any sender identity"
+    )

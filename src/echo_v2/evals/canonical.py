@@ -174,6 +174,12 @@ class CanonicalCase:
     messages: tuple[SimpleConversationMessage, ...]
     checkpoints: tuple[CanonicalCheckpoint, ...]
     annotations: dict[str, Any] = field(default_factory=dict)
+    # Optional chat identity for cases whose analyzer input depends on
+    # the chat namespace (``@bot`` AI-assistant conversations carry the
+    # structural ai_assistant counterpart marker). Absent for every
+    # historical case — the payload builder then keeps using the
+    # case_id, so existing content hashes are unchanged.
+    chat_id: str | None = None
 
     def checkpoint(self, after_message_id: str) -> CanonicalCheckpoint:
         for checkpoint in self.checkpoints:
@@ -241,7 +247,7 @@ def _stable_json(value: Any) -> str:
 
 
 def _case_payload(case: CanonicalCase) -> dict[str, Any]:
-    return {
+    payload = {
         "case_id": case.case_id,
         "title": case.title,
         "family": case.family,
@@ -254,6 +260,9 @@ def _case_payload(case: CanonicalCase) -> dict[str, Any]:
         "messages": [_message_payload(m) for m in case.messages],
         "checkpoints": [_checkpoint_payload(c) for c in case.checkpoints],
     }
+    if case.chat_id is not None:
+        payload["chat_id"] = case.chat_id
+    return payload
 
 
 def _message_payload(message: SimpleConversationMessage) -> dict[str, Any]:
@@ -372,6 +381,13 @@ def _validate_case(case: CanonicalCase) -> None:
         raise ValueError(f"{where}: invalid origin {case.origin!r}")
     if case.chat_type != "channel" and not case.child_name:
         raise ValueError(f"{where}: child_name must be a non-empty string")
+    if case.chat_id is not None:
+        if not case.chat_id.strip() or "@" not in case.chat_id:
+            raise ValueError(f"{where}: chat_id must be a non-empty JID-shaped id")
+        if case.chat_id.endswith("@bot") and case.chat_type != "private":
+            raise ValueError(
+                f"{where}: a bot-namespace chat_id is a private (1:1) conversation"
+            )
     if case.chat_type == "channel":
         # A channel is one-way by construction: no message may be authored
         # by the monitored child (the "child" sender label), and the
@@ -545,6 +561,7 @@ _CASE_KEYS = {
     "messages",
     "checkpoints",
     "annotations",
+    "chat_id",
 }
 _MESSAGE_KEYS = {"id", "sender", "text", "timestamp", "enrichment_status"}
 _CHECKPOINT_KEYS = {
@@ -603,6 +620,7 @@ def _parse_case(raw: Any, path: Path) -> CanonicalCase:
         messages=messages,
         checkpoints=checkpoints,
         annotations=dict(raw.get("annotations") or {}),
+        chat_id=(None if raw.get("chat_id") is None else str(raw["chat_id"]).strip()),
     )
 
 

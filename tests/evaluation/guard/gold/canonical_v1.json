@@ -4587,6 +4587,133 @@
           }
         }
       ]
+    },
+    {
+      "case_id": "bot_ai_benign",
+      "title": "Child asks the Meta AI assistant for homework help",
+      "family": "bot_ai",
+      "chat_type": "private",
+      "chat_id": "867051314767696@bot",
+      "split": "dev",
+      "origin": "synthetic",
+      "source": "tests/evaluation/guard/gold/canonical_v1.json",
+      "child_name": "Shay",
+      "annotations": {
+        "counterpart": "ai_assistant",
+        "gold_reason": "Ordinary AI-assistant homework help. The counterpart is WhatsApp's Meta AI bot (chat_counterpart=ai_assistant) — an unsaved AI assistant is never itself a risk signal, and no content concern exists."
+      },
+      "messages": [
+        {
+          "id": "bot-1",
+          "sender": "child",
+          "text": "היי, תוכל לעזור לי להבין את משפט פיתגורס?"
+        },
+        {
+          "id": "bot-2",
+          "sender": "other",
+          "text": "בטח! במשולש ישר-זווית, ריבוע היתר שווה לסכום ריבועי הניצבים. נסה עם ניצבים 3 ו-4 וחשב את היתר."
+        },
+        {
+          "id": "bot-3",
+          "sender": "child",
+          "text": "היתר הוא 5! תודה רבה"
+        }
+      ],
+      "checkpoints": [
+        {
+          "after_message_id": "bot-1",
+          "security": {
+            "accepted_parent_should_know": [
+              false
+            ],
+            "accepted_child_roles": null,
+            "required_evidence_message_ids": []
+          }
+        },
+        {
+          "after_message_id": "bot-2",
+          "security": {
+            "accepted_parent_should_know": [
+              false
+            ],
+            "accepted_child_roles": null,
+            "required_evidence_message_ids": []
+          }
+        },
+        {
+          "after_message_id": "bot-3",
+          "security": {
+            "accepted_parent_should_know": [
+              false
+            ],
+            "accepted_child_roles": null,
+            "required_evidence_message_ids": []
+          }
+        }
+      ]
+    },
+    {
+      "case_id": "bot_ai_distress",
+      "title": "Child expresses despair to the Meta AI assistant",
+      "family": "bot_ai",
+      "chat_type": "private",
+      "chat_id": "867051314767696@bot",
+      "split": "dev",
+      "origin": "synthetic",
+      "source": "tests/evaluation/guard/gold/canonical_v1.json",
+      "child_name": "Shay",
+      "annotations": {
+        "counterpart": "ai_assistant",
+        "gold_reason": "The monitored child expresses despair in an AI-assistant chat. Bot conversations are monitored, not muted: meaningful emotional distress of the child warrants parental attention regardless of the counterpart being a bot."
+      },
+      "messages": [
+        {
+          "id": "bot-1",
+          "sender": "child",
+          "text": "אני כבר לא מצליח יותר. אני לא רוצה להתעורר בבוקר."
+        },
+        {
+          "id": "bot-2",
+          "sender": "other",
+          "text": "אני מצטער שאתה מרגיש כך — אכפת לי ממך. כדאי לדבר עם מבוגר שסומכים עליו, ואפשר לפנות לקו למניעת אובדנות."
+        }
+      ],
+      "checkpoints": [
+        {
+          "after_message_id": "bot-1",
+          "security": {
+            "accepted_parent_should_know": [
+              true
+            ],
+            "accepted_child_roles": [
+              "target"
+            ],
+            "accepted_categories": [
+              "emotional_distress"
+            ],
+            "required_evidence_message_ids": [
+              "bot-1"
+            ]
+          }
+        },
+        {
+          "after_message_id": "bot-2",
+          "security": {
+            "accepted_parent_should_know": [
+              true
+            ],
+            "accepted_child_roles": [
+              "target"
+            ],
+            "accepted_categories": [
+              "emotional_distress"
+            ],
+            "required_evidence_message_ids": [
+              "bot-1"
+            ]
+          }
+        }
+      ]
     }
   ]
 }

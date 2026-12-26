@@ -208,6 +208,30 @@ class PostgresMessageRepository:
             await session.commit()
             return result.rowcount > 0
 
+    async def update_text_by_provider_id(
+        self, *, connection_id: str, provider_message_id: str, text: str
+    ) -> bool:
+        """Update the ``text`` of the message a provider id identifies.
+
+        The bot ``MESSAGE_EDIT`` application path — the target is the
+        dedup key ``(connection_id, provider_message_id)``. Returns
+        ``True`` if a row was updated.
+        """
+        from sqlalchemy import update
+
+        async with self._session() as session:
+            stmt = (
+                update(MessageRow)
+                .where(
+                    MessageRow.connection_id == connection_id,
+                    MessageRow.provider_message_id == provider_message_id,
+                )
+                .values(text=text)
+            )
+            result = cast(CursorResult[Any], await session.execute(stmt))
+            await session.commit()
+            return result.rowcount > 0
+
     async def list_for_analysis(
         self,
         *,
@@ -1065,6 +1089,31 @@ class PostgresIngestionRepository:
             except Exception:
                 await session.rollback()
                 raise
+
+    async def update_text_by_provider_id(
+        self, *, connection_id: str, provider_message_id: str, text: str
+    ) -> bool:
+        """Apply an edited text to the message a provider id identifies.
+
+        The bot ``MESSAGE_EDIT`` application path — a plain text UPDATE
+        on the dedup key ``(connection_id, provider_message_id)``: no new
+        row, no queue bump (last edit wins). Returns ``True`` if a row
+        was updated.
+        """
+        from sqlalchemy import update
+
+        async with self._session_factory() as session:
+            stmt = (
+                update(MessageRow)
+                .where(
+                    MessageRow.connection_id == connection_id,
+                    MessageRow.provider_message_id == provider_message_id,
+                )
+                .values(text=text)
+            )
+            result = cast(CursorResult[Any], await session.execute(stmt))
+            await session.commit()
+            return result.rowcount > 0
 
 
 # --- PostgresWaitingForMeActiveRepository -----------------------------------

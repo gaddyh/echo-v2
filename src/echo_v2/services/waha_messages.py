@@ -10,11 +10,14 @@ adapters.
 
 AI-assistant (``@bot`` namespace) conversations parse like any private
 chat: bot replies arrive as ``richResponseMessage`` protocol messages
-whose text submessages are joined into the message body, and the
+whose text submessages are joined into the message body. The
 ``MESSAGE_EDIT`` protocol events a bot emits while streaming/
-regenerating a reply are suppressed before routing (durably received,
-never persisted as conversational messages — an edit targets an
-EARLIER message, so persisting it would duplicate the reply).
+regenerating a reply parse as EDIT events (target message id + the
+edited content — replace semantics): the consumer applies them to the
+earlier message instead of persisting new rows, so the reply keeps its
+complete final text without duplicate conversational messages. Edit
+handling is scoped to the bot namespace; a MESSAGE_EDIT of a regular
+conversation keeps the historical passthrough.
 """
 
 from __future__ import annotations
@@ -143,6 +146,39 @@ def _is_protocol_edit(message: dict[str, Any] | None) -> bool:
     )
 
 
+def _protocol_edit_target(info: dict[str, Any], message: dict[str, Any]) -> str | None:
+    """The WhatsApp message id a MESSAGE_EDIT event replaces.
+
+    ``protocolMessage.key.id`` is the authoritative protocol location;
+    ``Info.MsgBotInfo.EditTargetID`` (the bot-edit metadata every row of
+    the waha-01 incident carried) is the fallback. ``None`` when neither
+    carries a usable id.
+    """
+    protocol = message.get("protocolMessage")
+    if isinstance(protocol, dict):
+        key = protocol.get("key")
+        if isinstance(key, dict):
+            key_id = key.get("id")
+            if isinstance(key_id, str) and key_id:
+                return key_id
+    bot_info = info.get("MsgBotInfo")
+    if isinstance(bot_info, dict):
+        target = bot_info.get("EditTargetID")
+        if isinstance(target, str) and target:
+            return target
+    return None
+
+
+def _edited_message(message: dict[str, Any]) -> dict[str, Any] | None:
+    """The replacement content a MESSAGE_EDIT carries (replace
+    semantics — the full new message, not a diff)."""
+    protocol = message.get("protocolMessage")
+    if not isinstance(protocol, dict):
+        return None
+    edited: dict[str, Any] | None = protocol.get("editedMessage")
+    return edited if isinstance(edited, dict) else None
+
+
 def _kind_of(message: dict[str, Any] | None) -> MessageKind:
     if message is None:
         return MessageKind.OTHER
@@ -240,8 +276,10 @@ class WahaEnvelopeFields:
     pseudonymizes or drops every identifying field before persistence.
     ``suppress_reason`` marks envelopes that must never route into the
     conversation pipeline: the stable-mode sanitized suppression
-    marker, and MESSAGE_EDIT protocol events (a structural property
-    of the raw payload — protocol-level edits of earlier messages).
+    marker, and bot MESSAGE_EDIT events whose target cannot be resolved
+    (protocol traffic with nothing to route). ``edit_target_id`` marks
+    a bot MESSAGE_EDIT that resolves: the consumer applies ``text`` to
+    that earlier message instead of persisting a new row.
     """
 
     chat_id: str
@@ -254,6 +292,12 @@ class WahaEnvelopeFields:
     media: WahaMediaPayload | None
     is_history_sync: bool
     suppress_reason: str | None = None
+    # A MESSAGE_EDIT of an ``@bot`` conversation: the WhatsApp message
+    # id of the earlier message this edit replaces. ``text`` carries the
+    # edited content (replace semantics — last edit wins), and the
+    # consumer applies it to the target instead of persisting a new
+    # message, so a streaming bot reply keeps its complete final text.
+    edit_target_id: str | None = None
 
 
 def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
@@ -285,20 +329,39 @@ def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
 
     # Stable-mode sanitized payloads carry an explicit suppression
     # marker (Echo's own artifact — never a GOWS field): durably
-    # received, never routed. A raw envelope never sets it. A
-    # MESSAGE_EDIT protocol event is suppressed from the RAW payload
-    # structure as well: it is a protocol-level edit of an earlier
-    # message (a bot streaming/regenerating its reply), not a
-    # conversational message — persisting it would duplicate the
-    # reply it edits.
+    # received, never routed. A raw envelope never sets it.
     suppress_reason: str | None = None
     echo_stable = envelope.get("EchoStable")
     if isinstance(echo_stable, dict):
         reason = echo_stable.get("suppress")
         if isinstance(reason, str) and reason:
             suppress_reason = reason
-    if suppress_reason is None and _is_protocol_edit(content):
-        suppress_reason = "protocol_edit"
+
+    # A MESSAGE_EDIT protocol event of an ``@bot`` conversation carries
+    # the edit of an EARLIER message (a bot streaming/regenerating its
+    # reply): the event resolves to (target message id, edited
+    # content) and the consumer APPLIES it to the target — the
+    # persisted reply keeps its complete final text and no duplicate
+    # conversational message is created. Scoped to the bot namespace
+    # (the waha-01 incident): a MESSAGE_EDIT of a regular conversation
+    # keeps the historical passthrough (ingested as a content-free
+    # OTHER row), and a bot edit whose target cannot be resolved is
+    # suppressed (protocol traffic with nothing to route).
+    edit_target_id: str | None = None
+    text = _text_of(content)
+    if (
+        content is not None
+        and _is_protocol_edit(content)
+        and chat_id.endswith("@bot")
+        and suppress_reason is None
+    ):
+        target = _protocol_edit_target(info, content)
+        if target is None:
+            if suppress_reason is None:
+                suppress_reason = "protocol_edit"
+        else:
+            edit_target_id = target
+            text = _text_of(_edited_message(content))
 
     return WahaEnvelopeFields(
         chat_id=chat_id,
@@ -306,7 +369,7 @@ def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
         sender_id=sender_id,
         push_name=push_name,
         is_group=_bool_field(info, "IsGroup"),
-        text=_text_of(content),
+        text=text,
         kind=_kind_of(content),
         media=_media_payload_from_data(data),
         # ``SourceWebMsg`` is the WebMessageInfo whatsmeow reconstructs
@@ -315,6 +378,7 @@ def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
         # values default to live — never suppress on ambiguity.
         is_history_sync=bool(envelope.get("SourceWebMsg")),
         suppress_reason=suppress_reason,
+        edit_target_id=edit_target_id,
     )
 
 
@@ -359,6 +423,7 @@ def parse_envelope(message: WahaInboxMessage) -> ProviderMessageEvent:
         chat_name=None,
         is_group=fields.is_group,
         media_reference=media_reference,
+        edit_target_id=fields.edit_target_id,
         media_download_url=None,
         is_history_sync=fields.is_history_sync,
         media_mime_type=media.mimetype if media else None,

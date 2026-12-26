@@ -108,6 +108,38 @@ class WahaMessageConsumer:
                     # statements instead of a round-trip per row.
                     suppressed_items.append(item)
                     continue
+                if event.edit_target_id is not None:
+                    # A bot MESSAGE_EDIT: applied to its target message in
+                    # place (replace semantics, last edit wins) — never a
+                    # new conversational message. A missing target or an
+                    # edit without text still completes the claim (nothing
+                    # to apply); an actual failure takes the normal retry
+                    # path below through mark_failed.
+                    connection = await self._connections.get_by_provider_id(
+                        _PROVIDER, item.message.session
+                    )
+                    if connection is None or connection.id is None:
+                        raise ValueError(
+                            "unknown Echo WAHA connection — link the session with "
+                            "scripts/link_waha_session.py"
+                        )
+                    await self._ingestion.apply_message_edit(
+                        event,
+                        user_id=connection.user_id,
+                        connection_id=connection.id,
+                    )
+                    if not await self._repository.complete_claimed(item):
+                        raise RuntimeError(
+                            "WAHA message claim was lost or the revision advanced "
+                            "before completion"
+                        )
+                    processed += 1
+                    _logger.info(
+                        "waha message edit applied session=%s message_id=%s",
+                        item.message.session,
+                        item.message.message_id,
+                    )
+                    continue
                 connection = await self._connections.get_by_provider_id(
                     _PROVIDER, item.message.session
                 )

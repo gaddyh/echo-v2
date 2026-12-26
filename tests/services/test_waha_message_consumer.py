@@ -158,13 +158,21 @@ class FakeConnections:
 class FakeIngestion:
     def __init__(self, result: bool = True) -> None:
         self.calls: list[tuple[Any, str, str]] = []
+        self.edit_calls: list[tuple[Any, str, str]] = []
         self.result = result
+        self.edit_result = True
 
     async def ingest_message(
         self, event: Any, *, user_id: str, connection_id: str
     ) -> bool:
         self.calls.append((event, user_id, connection_id))
         return self.result
+
+    async def apply_message_edit(
+        self, event: Any, *, user_id: str, connection_id: str
+    ) -> bool:
+        self.edit_calls.append((event, user_id, connection_id))
+        return self.edit_result
 
 
 def _stored_connection() -> StoredConnection:
@@ -436,10 +444,12 @@ def _bot_reply_row(message_id: str = "R-1") -> WahaInboxMessage:
     )
 
 
-async def test_protocol_edit_rows_are_suppressed_not_ingested() -> None:
-    """MESSAGE_EDIT protocol events complete their claims (durably
-    received, ACKed) but never reach ingestion — an edit targets an
-    EARLIER message, so persisting it would duplicate the bot reply."""
+async def test_protocol_edit_rows_are_applied_not_ingested() -> None:
+    """MESSAGE_EDIT protocol events of a bot chat complete their
+    claims (durably received, ACKed) and are APPLIED to their target
+    message — never ingested as new conversational messages (an edit
+    targets an EARLIER message, so persisting it would duplicate the
+    reply; the target keeps the final edited text)."""
     repo = FakeRepository(
         [
             _bot_reply_row("R-1"),
@@ -461,18 +471,68 @@ async def test_protocol_edit_rows_are_suppressed_not_ingested() -> None:
         "E-3",
     }
     assert repo.failures == []
-    # Only the real reply was ingested; the three edit events were not.
+    # Only the real reply was ingested; the three edit events were
+    # applied to the target instead.
     assert [call[0].provider_message_id for call in ingestion.calls] == ["R-1"]
     assert ingestion.calls[0][0].text == "תשובת הבוט"
+    assert [call[0].edit_target_id for call in ingestion.edit_calls] == [
+        "3AF0",
+        "3AF0",
+        "3AF0",
+    ]
+    assert all(call[0].text == "streamed edit" for call in ingestion.edit_calls)
+    assert {call[1] for call in ingestion.edit_calls} == {"user-1"}
 
 
-async def test_protocol_edit_suppression_needs_no_connection() -> None:
-    """Suppressed edit rows complete even without a mapped session —
-    nothing resolves, schedules or enriches them (same contract as
-    history-sync suppression)."""
+async def test_protocol_edit_missing_target_still_completes_claim() -> None:
+    """An edit whose target message is not (yet) persisted is applied
+    best-effort: the claim still completes — a missing original never
+    parks the edit or blocks the queue (nothing to retry)."""
     repo = FakeRepository([_bot_edit_row()])
-    processed = await _consumer(repo, FakeConnections(None), FakeIngestion()).run_once()
+    ingestion = FakeIngestion()
+    ingestion.edit_result = False
+    processed = await _consumer(
+        repo, FakeConnections(_stored_connection()), ingestion
+    ).run_once()
 
     assert processed == 1
     assert len(repo.completed) == 1
     assert repo.failures == []
+    assert len(ingestion.edit_calls) == 1
+
+
+async def test_non_bot_protocol_edit_keeps_historical_ingestion() -> None:
+    """Scope: a MESSAGE_EDIT of a regular (non-bot) conversation keeps
+    the historical behavior — ingested as a content-free OTHER event,
+    never applied as an edit."""
+    row = _inbox_message(
+        {
+            "Info": {
+                "Chat": "61280626974807@lid",
+                "IsFromMe": False,
+                "IsGroup": False,
+                "Type": "text",
+            },
+            "Message": {
+                "protocolMessage": {
+                    "key": {"remoteJid": "61280626974807@lid", "id": "3AF0"},
+                    "type": "MESSAGE_EDIT",
+                    "editedMessage": {"conversation": "edited human text"},
+                }
+            },
+            "IsReal": False,
+        },
+        message_id="HE-1",
+    )
+    repo = FakeRepository([row])
+    ingestion = FakeIngestion()
+    processed = await _consumer(
+        repo, FakeConnections(_stored_connection()), ingestion
+    ).run_once()
+
+    assert processed == 1
+    assert len(repo.completed) == 1
+    assert len(ingestion.calls) == 1
+    assert ingestion.edit_calls == []
+    assert ingestion.calls[0][0].text is None
+    assert ingestion.calls[0][0].kind.value == "other"

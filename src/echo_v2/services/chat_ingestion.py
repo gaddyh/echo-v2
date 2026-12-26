@@ -291,3 +291,44 @@ class ChatIngestionService:
             "message ingestion complete message_id=%s inserted=%s", message.id, inserted
         )
         return inserted
+
+    async def apply_message_edit(
+        self,
+        event: ProviderMessageEvent,
+        *,
+        user_id: str,
+        connection_id: str,
+    ) -> bool:
+        """Apply a bot ``MESSAGE_EDIT`` protocol event to its target.
+
+        The event carries the WhatsApp message id of the earlier message
+        it replaces (``edit_target_id``) and the edited content
+        (``text`` — replace semantics, so the LAST edit wins). The
+        already-persisted target message's text is updated in place: no
+        new conversational message, no queue bump — a streaming bot
+        reply keeps its complete final text. Returns ``True`` when a
+        row was updated; ``False`` when there is no text to apply or
+        the target is not (yet) persisted (the edit is still completed
+        — its claim never blocks on a missing original).
+        """
+        assert event.edit_target_id is not None
+        text = event.text
+        if text is None or not text.strip():
+            _logger.info(
+                "message edit has no extractable text provider_message_id=%s target=%s",
+                event.provider_message_id,
+                event.edit_target_id,
+            )
+            return False
+        updated = await self._ingestion_repo.update_text_by_provider_id(
+            connection_id=connection_id,
+            provider_message_id=event.edit_target_id,
+            text=text,
+        )
+        _logger.info(
+            "message edit applied provider_message_id=%s target=%s updated=%s",
+            event.provider_message_id,
+            event.edit_target_id,
+            updated,
+        )
+        return updated

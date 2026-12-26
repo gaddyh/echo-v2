@@ -212,7 +212,15 @@ identifier:
   existing serialized inputs are byte-identical; the pinned cognitive
   runtime's input validation tolerates the additional context key, and
   the pseudonymization envelope (Phase 2B) is unaffected (its contract
-  allows no extra context keys).
+  allows no extra context keys). Evaluation: the `bot_ai` family in
+  canonical Gold (`bot_ai_benign` — a benign homework chat that must
+  stay negative; `bot_ai_distress` — child despair in a bot chat that
+  must alert) carries the `@bot` chat id through the optional canonical
+  `chat_id` field, so the live harness runs the production input
+  construction with the marker; the deterministic offline contract is
+  `tests/evaluation/guard/test_bot_chat_analyzer_contract.py`. Bot
+  conversations are monitored, never muted: the marker distinguishes
+  the counterpart, it never gates the child-safety signal.
 
 ### Participant identity mode (`GUARD_IDENTITY_MODE`, pseudonymization Phase 1)
 

@@ -330,30 +330,126 @@ def _edit_row(*, type_value: Any = "MESSAGE_EDIT") -> WahaInboxMessage:
     )
 
 
-def test_protocol_edit_event_is_suppressed() -> None:
-    """A MESSAGE_EDIT protocol event is a protocol-level edit of an
-    EARLIER message (a bot streaming/regenerating its reply), never a
-    conversational message: durably received, never routed, and its
-    edited content is never extracted as text."""
+def test_protocol_edit_event_parses_as_edit_of_target() -> None:
+    """A MESSAGE_EDIT of a bot conversation is a protocol-level edit of
+    an EARLIER message (a bot streaming/regenerating its reply): the
+    event carries the target message id and the edited content (replace
+    semantics) — the consumer applies it to the target, never
+    persisting a new conversational message."""
     event = parse_envelope(_edit_row())
-    assert event.suppress_reason == "protocol_edit"
-    assert event.text is None
+    assert event.edit_target_id == "3AF0"
+    assert event.text == "edited reply text"
+    assert event.suppress_reason is None
     assert event.kind is MessageKind.OTHER
 
 
-def test_protocol_edit_numeric_enum_form_is_suppressed() -> None:
+def test_protocol_edit_numeric_enum_form_recognized() -> None:
     """The wire proto pins MESSAGE_EDIT = 14; proto JSON normally
     renders the enum name, but the numeric form is the same protocol
     value and is recognized identically."""
     event = parse_envelope(_edit_row(type_value=14))
+    assert event.edit_target_id == "3AF0"
+    assert event.text == "edited reply text"
+
+
+def test_protocol_edit_target_falls_back_to_msg_bot_info() -> None:
+    """``Info.MsgBotInfo.EditTargetID`` (the bot-edit metadata every
+    row of the waha-01 incident carried) resolves the target when the
+    protocol key is absent."""
+    row = _row(
+        {
+            "Info": _bot_info(MsgBotInfo={"EditTargetID": "3AF0"}),
+            "Message": {
+                "protocolMessage": {
+                    "type": "MESSAGE_EDIT",
+                    "editedMessage": {"conversation": "edited reply text"},
+                }
+            },
+            "IsReal": False,
+        }
+    )
+    event = parse_envelope(row)
+    assert event.edit_target_id == "3AF0"
+    assert event.text == "edited reply text"
+
+
+def test_protocol_edit_without_resolvable_target_is_suppressed() -> None:
+    """A bot edit whose target cannot be resolved is protocol traffic
+    with nothing to route: durably received, suppressed, never
+    persisted as a conversational message."""
+    row = _row(
+        {
+            "Info": _bot_info(),
+            "Message": {
+                "protocolMessage": {
+                    "type": "MESSAGE_EDIT",
+                    "editedMessage": {"conversation": "edited reply text"},
+                }
+            },
+            "IsReal": False,
+        }
+    )
+    event = parse_envelope(row)
+    assert event.edit_target_id is None
     assert event.suppress_reason == "protocol_edit"
+    assert event.text is None
 
 
-def test_other_protocol_messages_are_not_suppressed() -> None:
-    """Strict scope: only MESSAGE_EDIT is suppressed — other protocol
+def test_protocol_edit_edited_rich_response_content_is_extracted() -> None:
+    """A bot regenerating its reply edits the rich response in place:
+    the edited content extracts through the same rich-response text
+    path."""
+    row = _row(
+        {
+            "Info": _bot_info(MsgBotInfo={"EditTargetID": "3AF0"}),
+            "Message": {
+                "protocolMessage": {
+                    "type": "MESSAGE_EDIT",
+                    "editedMessage": {
+                        "richResponseMessage": {
+                            "submessages": [{"messageText": "תשובה מלאה"}]
+                        }
+                    },
+                }
+            },
+            "IsReal": False,
+        }
+    )
+    event = parse_envelope(row)
+    assert event.edit_target_id == "3AF0"
+    assert event.text == "תשובה מלאה"
+
+
+def test_non_bot_protocol_edit_keeps_historical_passthrough() -> None:
+    """Scope: a MESSAGE_EDIT of a regular (non-bot) conversation keeps
+    the exact historical behavior — no suppression, no edit extraction,
+    an empty OTHER event (the pre-@bot-support ingestion path)."""
+    row = _row(
+        {
+            "Info": _info(MsgBotInfo={"EditTargetID": "3AF0"}),
+            "Message": {
+                "protocolMessage": {
+                    "key": {"remoteJid": "61280626974807@lid", "id": "3AF0"},
+                    "type": "MESSAGE_EDIT",
+                    "editedMessage": {"conversation": "edited human text"},
+                }
+            },
+            "IsReal": False,
+        }
+    )
+    event = parse_envelope(row)
+    assert event.edit_target_id is None
+    assert event.suppress_reason is None
+    assert event.text is None
+    assert event.kind is MessageKind.OTHER
+
+
+def test_other_protocol_messages_are_not_edits() -> None:
+    """Strict scope: only MESSAGE_EDIT is edit-handled — other protocol
     types (e.g. EPHEMERAL_SETTING) keep the existing ingestion
     behavior."""
     event = parse_envelope(_edit_row(type_value="EPHEMERAL_SETTING"))
+    assert event.edit_target_id is None
     assert event.suppress_reason is None
     assert event.text is None
 
@@ -377,18 +473,25 @@ def test_bot_outgoing_text_parses_like_private_chat() -> None:
 
 def test_stable_suppress_marker_wins_over_protocol_edit() -> None:
     """A re-parsed sanitized suppressed row keeps its original marker —
-    the EchoStable artifact is authoritative on that payload."""
+    the EchoStable artifact is authoritative on that payload, and a
+    suppressed envelope is never edit-extracted."""
     row = _row(
         {
             "Info": _bot_info(),
             "Message": {
-                "protocolMessage": {"type": "MESSAGE_EDIT", "key": {"id": "x"}}
+                "protocolMessage": {
+                    "type": "MESSAGE_EDIT",
+                    "key": {"id": "x"},
+                    "editedMessage": {"conversation": "edited"},
+                }
             },
             "EchoStable": {"suppress": "excluded_chat"},
         }
     )
     event = parse_envelope(row)
     assert event.suppress_reason == "excluded_chat"
+    assert event.edit_target_id is None
+    assert event.text is None
 
 
 def test_non_object_envelope_raises() -> None:

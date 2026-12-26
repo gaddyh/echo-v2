@@ -301,6 +301,13 @@ class ProviderMessageEvent:
     # received, never routed to analysis or enrichment. Never set by a
     # legacy envelope.
     suppress_reason: str | None = None
+    # A MESSAGE_EDIT protocol event of an ``@bot`` conversation (WAHA):
+    # the WhatsApp message id of the EARLIER message this edit replaces
+    # (``protocolMessage.key.id``). The consumer applies ``text`` (the
+    # edited content — replace semantics, last edit wins) to that
+    # message instead of persisting a new one, so a streaming bot reply
+    # keeps its complete final text without duplicate rows.
+    edit_target_id: str | None = None
 
 
 @dataclass(frozen=True)

@@ -433,16 +433,24 @@ every other JID/LID shape.
   `messageText` blocks are joined with newlines in protocol order
   (`waha_messages.py`; `unifiedResponse` is opaque bytes and never
   extracted). Outgoing prompts are ordinary text messages.
-- **`MESSAGE_EDIT` protocol events** are suppressed before routing in
-  BOTH ingestion modes (the consumer completes the claim — durably
-  received, ACKed — but never persists a message row): an edit targets
-  an EARLIER message (`EditTargetID`), so persisting it would duplicate
-  the reply it edits. Only `MESSAGE_EDIT` is suppressed; other
-  protocol types keep the existing ingestion behavior. The stable-mode
-  sanitized row for an edit is the content-free suppression marker
-  (`EchoStable.suppress = "protocol_edit"`); the legacy consumer
-  suppresses on the parsed envelope. A suppressed edit needs no
-  participant identity (exactly like history-sync replays).
+- **`MESSAGE_EDIT` protocol events** of a bot chat are EDIT events,
+  not conversational messages: the parser resolves the target message
+  id (`protocolMessage.key.id`, falling back to
+  `Info.MsgBotInfo.EditTargetID`) and the edited content (replace
+  semantics — `editedMessage` is the full new message, so the LAST edit
+  wins), and the consumer APPLIES the edited text to the already
+  persisted target row (`update_text_by_provider_id` — no new message,
+  no queue bump). A streaming bot reply therefore keeps its complete
+  FINAL text: content introduced by a later edit is never missed, and
+  no duplicate conversational message is created. In stable mode the
+  edited text is pseudonymized like any message content and the
+  sanitized row keeps the protocol shape with the target id. A bot
+  edit whose target cannot be resolved is suppressed (durably
+  received, never routed); a MISSING target row still completes the
+  claim — nothing to retry. Scoped to the bot namespace: a
+  `MESSAGE_EDIT` of a regular conversation keeps the historical
+  passthrough (a content-free OTHER row), and other protocol types are
+  untouched everywhere.
 - **Stable pseudonymization** works unchanged for bot chats: they
   pseudonymize like private chats (`chat_type="private"` — the pinned
   Phase 2B contract), the bot counterpart receives a P label like any

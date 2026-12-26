@@ -645,10 +645,11 @@ class WahaStableIngestionService:
             )
             history_sync = fields.is_history_sync
             sender_identity: str | None = None
-            # A structurally suppressed envelope (a MESSAGE_EDIT protocol
-            # event) needs no participant identity — it is durably
-            # received and never routed, so it must never hold on
-            # sender attribution (exactly like history-sync replays).
+            # A structurally suppressed envelope (a bot MESSAGE_EDIT
+            # whose target cannot be resolved) needs no participant
+            # identity — it is durably received and never routed, so it
+            # must never hold on sender attribution (exactly like
+            # history-sync replays).
             if (
                 not fields.is_from_me
                 and not history_sync
@@ -774,8 +775,17 @@ class WahaStableIngestionService:
         if code == "chat_identity_invalid":
             return canonicalize_chat_identity(fields.chat_id).status == "resolved"
         if code == "sender_identity_invalid":
-            if fields.is_from_me or fields.is_history_sync:
-                return True  # no sender identity is required
+            if (
+                fields.is_from_me
+                or fields.is_history_sync
+                or fields.suppress_reason is not None
+            ):
+                # No sender identity is required — the exact condition
+                # the fresh path gates sender resolution on (a
+                # structurally suppressed envelope never holds on
+                # attribution), so a revalidated record can never stay
+                # terminal for a payload the fresh path would ingest.
+                return True
             chat = canonicalize_chat_identity(fields.chat_id)
             if chat.status != "resolved" or chat.value is None:
                 return True  # re-derive: the fresh path re-holds it as chat
@@ -1394,10 +1404,10 @@ class WahaStableIngestionService:
             info["IsGroup"] = fields.is_group
         if suppress_reason is not None:
             # Excluded chat (the Echo bot's own service chat) or a
-            # structurally suppressed envelope (a MESSAGE_EDIT
-            # protocol event): durably received, never routed — the
-            # consumer suppresses on this explicit marker (no
-            # third-party fields at all).
+            # structurally suppressed envelope (a bot MESSAGE_EDIT
+            # whose target cannot be resolved): durably received,
+            # never routed — the consumer suppresses on this explicit
+            # marker (no third-party fields at all).
             return {"Info": info, "EchoStable": {"suppress": suppress_reason}}
         if item.history_sync:
             # History-sync replay: the consumer suppresses before any
@@ -1414,6 +1424,27 @@ class WahaStableIngestionService:
         else:
             info["Sender"] = item.label
             info["PushName"] = item.label
+        if fields.edit_target_id is not None:
+            # A bot MESSAGE_EDIT: the sanitized row keeps the protocol
+            # shape with the (pseudonymized) edited content and the
+            # TARGET message id — the consumer applies it to that
+            # earlier message in place (last edit wins), never
+            # persisting a new conversational message. The target id is
+            # an opaque transport identifier, already persisted as the
+            # original row's provider_message_id.
+            edited: dict[str, Any] = {}
+            if pseudonymized_text:
+                edited["conversation"] = pseudonymized_text
+            return {
+                "Info": info,
+                "Message": {
+                    "protocolMessage": {
+                        "type": "MESSAGE_EDIT",
+                        "key": {"id": fields.edit_target_id},
+                        "editedMessage": edited,
+                    }
+                },
+            }
         content: dict[str, Any] = {}
         media = fields.media
         if media is not None:

@@ -61,6 +61,15 @@ split (`dev`/`holdout`/`candidate`), origin (privacy class:
 provenance, stable message IDs, chronological checkpoints, and
 optional Security and/or Exposure expectations per checkpoint. A case
 that is unlabeled for one analyzer is simply never scored for it.
+Cases whose analyzer input depends on the chat namespace carry an
+optional `chat_id` (absent on every historical case — the payload
+builder then uses the `case_id`, so content hashes are unchanged):
+`bot_ai` cases (`bot_ai_benign`, `bot_ai_distress`) carry an `@bot`
+id, so the production payload serializes the structural
+`chat_counterpart: "ai_assistant"` marker (private 1:1 AI-assistant
+conversations — the benign case must stay negative, the distress case
+must alert; the deterministic offline contract is
+`test_bot_chat_analyzer_contract.py`).
 
 Newsletter cases (`family: newsletter_content`, `chat_type: "channel"`)
 carry `newsletter` checkpoint expectations (a single accepted binary
