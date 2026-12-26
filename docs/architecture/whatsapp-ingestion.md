@@ -411,11 +411,20 @@ WhatsApp chat ID stays the identity:
 - **`MESSAGE_EDIT` protocol events** are EDIT events, not
   conversational messages, in EVERY conversational namespace (private,
   group and `@bot` chats): the parser resolves the target message id
-  (`protocolMessage.key.id`, falling back to
-  `Info.MsgBotInfo.EditTargetID`), the edited content (replace
-  semantics — `editedMessage` is the full new message) and the edit's
-  own protocol timestamp (`timestampMs`, falling back to the row
-  timestamp). The consumer APPLIES the edit to the already-persisted
+  (`protocolMessage.key.ID` — GOWS serializes the field capitalized;
+  the lowercase Baileys-style `key.id` form is accepted for
+  compatibility — falling back to `Info.MsgBotInfo.EditTargetID`), the
+  edited content (replace semantics — `editedMessage` is the full new
+  message) and the edit's own protocol timestamp (`timestampMS`, GOWS's
+  capitalized form, with lowercase `timestampMs` accepted; falling
+  back to the row timestamp). Engine-decrypted edit rows (the GOWS
+  B-shape: the engine's synthetic outer `protocolMessage` wrapping the
+  SENDER'S original edit envelope inside `editedMessage.protocolMessage`)
+  are unwrapped one level — the inner envelope is authoritative (its
+  `key`, `timestampMS` and `editedMessage` carry the edit; verified
+  live 2026-12-26, `upcloud-waha-lab`'s
+  `exp/ENCRYPTED_EDIT_INVESTIGATION.md`). The consumer APPLIES the
+  edit to the already-persisted
   target row — no new message, identity/sender/timestamp preserved —
   through a single atomic repository operation (`apply_edit`) that:
   - **Orders edits monotonically**: the update only wins when it is

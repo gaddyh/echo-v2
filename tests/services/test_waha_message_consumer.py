@@ -422,7 +422,7 @@ def _bot_edit_row(message_id: str = "E-1") -> WahaInboxMessage:
             },
             "Message": {
                 "protocolMessage": {
-                    "key": {"remoteJid": "867051314767696@bot", "id": "3AF0"},
+                    "key": {"remoteJID": "867051314767696@bot", "ID": "3AF0"},
                     "type": "MESSAGE_EDIT",
                     "editedMessage": {"conversation": "streamed edit"},
                 }

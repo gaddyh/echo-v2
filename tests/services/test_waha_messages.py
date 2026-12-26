@@ -316,16 +316,90 @@ def test_malformed_rich_response_is_not_text() -> None:
 def _edit_row(
     *, type_value: Any = "MESSAGE_EDIT", timestamp_ms: Any = 1795718131000
 ) -> WahaInboxMessage:
+    """A protocolMessage MESSAGE_EDIT row in REAL GOWS casing.
+
+    GOWS serializes the message key as ``ID``/``fromMe``/``remoteJID``
+    and int64 fields as digit strings under ``timestampMS`` (capital MS)
+    — verified against live waha rows (2026-12-26 edit-delivery
+    investigation). The former lowercase ``id``/``timestampMs`` shape
+    (Baileys-style, used by the original PR #256 fixtures) never
+    matched a real GOWS row and is kept only as a compat case below.
+    """
     return _row(
         {
             "Info": _bot_info(MsgBotInfo={"EditTargetID": "3AF0"}),
             "Message": {
                 "protocolMessage": {
-                    "key": {"remoteJid": BOT_CHAT, "fromMe": False, "id": "3AF0"},
+                    "key": {
+                        "remoteJID": BOT_CHAT,
+                        "fromMe": False,
+                        "ID": "3AF0",
+                    },
                     "type": type_value,
                     "editedMessage": {"conversation": "edited reply text"},
-                    "timestampMs": timestamp_ms,
+                    "timestampMS": timestamp_ms,
                 }
+            },
+            "IsReal": False,
+        }
+    )
+
+
+def _gows_decrypted_edit_row(
+    *,
+    type_value: Any = "MESSAGE_EDIT",
+    inner_type: Any = "MESSAGE_EDIT",
+    timestamp_ms: Any = 1798310586000,
+) -> WahaInboxMessage:
+    """The engine-decrypted edit row (B-shape) in REAL GOWS casing.
+
+    GOWS re-wraps the engine's decryption output in a synthetic outer
+    protocolMessage: ``Message.protocolMessage.editedMessage`` carries
+    the SENDER'S original edit envelope (a protocolMessage with its own
+    key/timestampMS/editedMessage = the replacement content), and
+    ``RawMessage`` preserves the original ciphertext envelope. Shape
+    verified live on 2026-12-26 (exp/ENCRYPTED_EDIT_INVESTIGATION.md):
+    every non-bot protocolMessage edit row reaching Echo from GOWS
+    looks like this.
+    """
+    return _row(
+        {
+            "Info": _bot_info(MsgBotInfo={"EditTargetID": "", "EditType": ""}),
+            "Message": {
+                "protocolMessage": {
+                    "key": {
+                        "remoteJID": BOT_CHAT,
+                        "fromMe": True,
+                        "ID": "3AF0",
+                    },
+                    "type": type_value,
+                    "editedMessage": {
+                        "messageContextInfo": {"messageSecret": "c2VjcmV0"},
+                        "protocolMessage": {
+                            "key": {
+                                "remoteJID": BOT_CHAT,
+                                "fromMe": True,
+                                "ID": "3AF0",
+                            },
+                            "type": inner_type,
+                            "timestampMS": timestamp_ms,
+                            "editedMessage": {"conversation": "edited reply text"},
+                        },
+                    },
+                }
+            },
+            "RawMessage": {
+                "messageContextInfo": {},
+                "secretEncryptedMessage": {
+                    "secretEncType": "MESSAGE_EDIT",
+                    "encPayload": "ZGF0YQ==",
+                    "encIV": "aXY=",
+                    "targetMessageKey": {
+                        "ID": "3AF0",
+                        "fromMe": True,
+                        "remoteJID": BOT_CHAT,
+                    },
+                },
             },
             "IsReal": False,
         }
@@ -373,6 +447,77 @@ def test_protocol_edit_numeric_enum_form_recognized() -> None:
     event = parse_envelope(_edit_row(type_value=14))
     assert event.edit_target_id == "3AF0"
     assert event.text == "edited reply text"
+
+
+def test_protocol_edit_accepts_baileys_style_lowercase_compat() -> None:
+    """Lowercase ``key.id``/``timestampMs`` (the pre-fix fixture shape,
+    also produced by Baileys-normalized payloads) keeps parsing — the
+    fix ADDS the real GOWS casing, it does not replace it."""
+    row = _row(
+        {
+            "Info": _bot_info(),
+            "Message": {
+                "protocolMessage": {
+                    "key": {"remoteJid": BOT_CHAT, "fromMe": False, "id": "3AF0"},
+                    "type": "MESSAGE_EDIT",
+                    "editedMessage": {"conversation": "edited reply text"},
+                    "timestampMs": "1795718131000",
+                }
+            },
+            "IsReal": False,
+        }
+    )
+    event = parse_envelope(row)
+    assert event.edit_target_id == "3AF0"
+    assert event.text == "edited reply text"
+    assert event.edit_timestamp == datetime(
+        2026, 11, 26, 18, 35, 31, tzinfo=timezone.utc
+    )
+
+
+def test_gows_decrypted_edit_row_unwraps_nested_envelope() -> None:
+    """The engine-decrypted edit row (B-shape, verified live
+    2026-12-26): GOWS wraps the sender's original edit envelope in a
+    synthetic outer protocolMessage. The INNER envelope is the
+    authoritative one — its key.ID resolves the target, its
+    timestampMS orders the edit, and its editedMessage carries the
+    replacement content. Without the unwrap every such row
+    misclassified ``edit_missing_target`` (live-verified: the original
+    parser read the outer key with Baileys-style lowercase ``id``)."""
+    event = parse_envelope(_gows_decrypted_edit_row())
+    assert event.edit_target_id == "3AF0"
+    assert event.text == "edited reply text"
+    assert event.suppress_reason is None
+    assert event.edit_timestamp == datetime(
+        2026, 12, 26, 18, 43, 6, tzinfo=timezone.utc
+    )
+
+
+def test_gows_decrypted_edit_row_numeric_enum_forms() -> None:
+    """Both envelope levels may render the enum numerically (14) —
+    the live capture showed numeric forms on both levels."""
+    event = parse_envelope(_gows_decrypted_edit_row(type_value=14, inner_type=14))
+    assert event.edit_target_id == "3AF0"
+    assert event.text == "edited reply text"
+
+
+def test_gows_decrypted_edit_row_inner_key_wins() -> None:
+    """When the outer and inner keys disagree, the inner (sender's
+    original) envelope wins — the outer is GOWS's synthetic wrapper."""
+    row = _gows_decrypted_edit_row()
+    outer = row.data  # type: ignore[assignment]
+    data = json.loads(outer)
+    data["Message"]["protocolMessage"]["key"]["ID"] = "WRONG"
+    row = _row(data)
+    event = parse_envelope(row)
+    assert event.edit_target_id == "3AF0"
+
+
+def test_gows_decrypted_edit_row_missing_inner_timestamp_falls_back() -> None:
+    """Without the inner ``timestampMS`` the edit falls back to the
+    row's own WhatsApp timestamp (the ordering key is never absent)."""
+    event = parse_envelope(_gows_decrypted_edit_row(timestamp_ms=None))
+    assert event.edit_timestamp == NOW
 
 
 def test_protocol_edit_target_falls_back_to_msg_bot_info() -> None:
