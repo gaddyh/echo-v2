@@ -75,3 +75,20 @@ jobs:
           WAHA_COMPAT_DIR: ${{ github.workspace }}/upcloud-waha-lab
           COMPAT_STRICT: "1"
         run: pytest tests/services/test_waha_compat_contract.py -v
+
+      # The COMPLETE edit lifecycle through the REAL agent x THIS
+      # repository's real ingestion pipeline x a real PostgreSQL
+      # testcontainer: final message content, revision, analysis
+      # scheduling, dedup, diagnostics, no loss — for every scenario
+      # in the shared corpus (compat/edit_lifecycle.py). The canonical
+      # executor lives in the lab checkout; the local
+      # tests/persistence/test_waha_edit_lifecycle.py shim imports it,
+      # so a lab-side contract/agent change that breaks Echo FAILS
+      # this gate (and vice versa: the lab gate runs the parser
+      # parity). MANDATORY for any change to the agent, the parser,
+      # the ingestion pipeline or the shared contract.
+      - name: Edit lifecycle (real agent x real ingestion x PostgreSQL)
+        env:
+          WAHA_COMPAT_DIR: ${{ github.workspace }}/upcloud-waha-lab
+          COMPAT_STRICT: "1"
+        run: pytest tests/persistence/test_waha_edit_lifecycle.py -v
