@@ -193,19 +193,51 @@ def _is_protocol_edit(message: dict[str, Any] | None) -> bool:
     )
 
 
+def _effective_protocol_edit(message: dict[str, Any]) -> dict[str, Any] | None:
+    """The authoritative MESSAGE_EDIT protocol dict of an envelope.
+
+    GOWS re-wraps engine-decrypted edits in a synthetic outer
+    protocolMessage (verified live 2026-12-26,
+    ``exp/ENCRYPTED_EDIT_INVESTIGATION.md``): the outer envelope's
+    ``editedMessage`` carries the SENDER'S original edit envelope — a
+    nested ``protocolMessage`` with its own ``key``/``timestampMS`` and
+    the replacement content in ITS ``editedMessage``. The inner
+    envelope is authoritative (the outer is transport wrapping, without
+    a timestamp). Plain (non-wrapped) MESSAGE_EDIT envelopes — bot
+    streaming rows and plaintext-format edits — return their own
+    protocol dict unchanged.
+    """
+    protocol = message.get("protocolMessage")
+    if not isinstance(protocol, dict):
+        return None
+    edited = protocol.get("editedMessage")
+    if isinstance(edited, dict):
+        inner = edited.get("protocolMessage")
+        if isinstance(inner, dict) and inner.get("type") in (
+            _PROTOCOL_MESSAGE_EDIT,
+            _PROTOCOL_MESSAGE_EDIT_VALUE,
+        ):
+            return inner
+    return protocol
+
+
 def _protocol_edit_target(info: dict[str, Any], message: dict[str, Any]) -> str | None:
     """The WhatsApp message id a MESSAGE_EDIT event replaces.
 
-    ``protocolMessage.key.id`` is the authoritative protocol location;
+    ``protocolMessage.key.ID`` (GOWS serializes the field capitalized;
+    the lowercase ``id`` form — Baileys-normalized payloads — is
+    accepted too) is the authoritative protocol location;
     ``Info.MsgBotInfo.EditTargetID`` (the bot-edit metadata every row of
     the waha-01 incident carried) is the fallback. ``None`` when neither
     carries a usable id.
     """
-    protocol = message.get("protocolMessage")
+    protocol = _effective_protocol_edit(message)
     if isinstance(protocol, dict):
         key = protocol.get("key")
         if isinstance(key, dict):
-            key_id = key.get("id")
+            key_id = key.get("ID")
+            if not (isinstance(key_id, str) and key_id):
+                key_id = key.get("id")
             if isinstance(key_id, str) and key_id:
                 return key_id
     bot_info = info.get("MsgBotInfo")
@@ -219,7 +251,7 @@ def _protocol_edit_target(info: dict[str, Any], message: dict[str, Any]) -> str 
 def _edited_message(message: dict[str, Any]) -> dict[str, Any] | None:
     """The replacement content a MESSAGE_EDIT carries (replace
     semantics — the full new message, not a diff)."""
-    protocol = message.get("protocolMessage")
+    protocol = _effective_protocol_edit(message)
     if not isinstance(protocol, dict):
         return None
     edited: dict[str, Any] | None = protocol.get("editedMessage")
@@ -228,13 +260,16 @@ def _edited_message(message: dict[str, Any]) -> dict[str, Any] | None:
 
 def _protocol_edit_timestamp_ms(message: dict[str, Any]) -> int | None:
     """The raw WhatsApp edit timestamp of a MESSAGE_EDIT
-    (``protocolMessage.timestampMs``, epoch milliseconds — GOWS
-    serializes int64 fields as digit strings, coerced exactly like
+    (``protocolMessage.timestampMS`` — GOWS serializes the field with
+    capitalized MS; the lowercase ``timestampMs`` form is accepted too —
+    epoch milliseconds as digit strings, coerced exactly like
     ``fileLength``); ``None`` when absent or invalid."""
-    protocol = message.get("protocolMessage")
+    protocol = _effective_protocol_edit(message)
     if not isinstance(protocol, dict):
         return None
-    raw = protocol.get("timestampMs")
+    raw = protocol.get("timestampMS")
+    if not (isinstance(raw, str) and raw.isdigit()) and not isinstance(raw, int):
+        raw = protocol.get("timestampMs")
     if isinstance(raw, str) and raw.isdigit():
         raw = int(raw)
     return raw if isinstance(raw, int) and raw > 0 else None
