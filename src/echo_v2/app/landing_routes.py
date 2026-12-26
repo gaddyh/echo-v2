@@ -282,6 +282,23 @@ def build_landing_router(
             headers={"Cache-Control": "public, max-age=86400"},
         )
 
+    @router.get("/guard-emotional-hero.webp")
+    @router.get("/guard-emotional-logo.webp")
+    async def guard_emotional_image(request: Request) -> FileResponse:
+        name = (
+            "guard-emotional-hero.webp"
+            if request.url.path.endswith("/guard-emotional-hero.webp")
+            else "guard-emotional-logo.webp"
+        )
+        path = Path(__file__).parent / "static" / name
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="not found")
+        return FileResponse(
+            path,
+            media_type="image/webp",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
     @router.get("/guard-story-boy.png")
     async def guard_story_boy_image() -> FileResponse:
         path = Path(__file__).parent / "static" / "guard-story-boy.png"

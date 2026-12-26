@@ -318,45 +318,47 @@ async def test_guard_v2_landing_page_serves_marketing_page():
     assert resp.status_code == 200
     assert "text/html" in resp.headers.get("content-type", "")
     html = resp.text
-    # Marketing copy: new headline and pricing.
-    assert "לדעת כשהילד שלך צריך אותך" in html
-    assert "גם כשהוא לא מספר" in html
+    # Emotional-first positioning, pricing, and supported media.
+    assert "להיות שם ברגע שהם צריכים אותך" in html
+    assert "גם כשהם לא מספרים" in html
     assert "חודש ראשון חינם" in html
-    assert "לאחר מכן, רק 39 ₪ לחודש" in html
-    assert "חודש ראשון במתנה" in html
+    assert "39 ₪ לחודש" in html
     assert 'id="media"' in html
     assert "הודעות קוליות" in html
     assert "סרטוני וידאו" in html
     assert "מה קורה לילד, ומה קורה סביבו" in html
     assert "כשהילד עצמו מעורב" in html
     assert "כשמשהו חמור קורה בקבוצה" in html
-    # Parent stories precede the product details.
+    # Four fictional, keyboard-operable CSS-only examples.
     assert html.index('id="stories"') < html.index('id="signals"')
-    assert "״איך היה היום?״" in html
-    assert "״בסדר, אמא.״" in html
-    assert "נו די תמחקו כבר" in html
+    assert html.count('name="story"') == 4
+    for index in range(4):
+        assert f'id="story-{index}"' in html
+        assert f'id="panel-{index}"' in html
+        assert f'for="story-{index}"' in html
     assert "אבל אמרתן לי שאתן לא יכולות היום" in html
     assert "זוהו סימנים אפשריים לדחייה חברתית" in html
+    assert "סימנים אפשריים למצוקה רגשית" in html
     assert "התרחישים וההתרעות הם דוגמאות פיקטיביות" in html
-    assert "היעדר התרעה אינו מעיד בהכרח על היעדר סכנה." in html
-    assert 'src="/guard-story-boy.png"' in html
-    assert 'src="/guard-story-girl.png"' in html
-    # WhatsApp onboarding steps.
+    assert "היעדר התרעה אינו בהכרח מעיד על היעדר סכנה." in html
+    assert 'src="/guard-emotional-hero.webp"' in html
+    assert 'src="/guard-emotional-logo.webp"' in html
+    # Consent and WhatsApp onboarding steps.
     assert "שולחים הודעה לאקו" in html
     assert "מקשרים את הוואטסאפ של הילד" in html
-    assert "מקבלים התראות" in html
+    assert "מקבלים התרעות" in html
+    assert "בהסכמה מתאימה" in html
     # Transparency copy.
     assert "חיבור WhatsApp לא רשמי" in html
     assert "שירותי AI בענן" in html
     assert "המחשה בלבד" in html
-    # No waitlist form — signup happens directly in WhatsApp.
+    # No waitlist form or JavaScript — signup happens directly in WhatsApp.
     assert 'id="signup"' not in html
     assert "wl-preference" not in html
     assert "/api/waitlist" not in html
     assert "<script" not in html
     # OG image and privacy route preserved.
     assert 'content="/og-guard-v3.png"' in html
-    assert 'src="/og-guard-v3.png"' in html
     assert 'href="/guard/privacy"' in html
     # Security headers.
     assert resp.headers.get("x-content-type-options") == "nosniff"
@@ -801,6 +803,18 @@ async def test_guard_story_image_endpoint_serves_png(name):
     assert resp.status_code == 200
     assert resp.headers["content-type"] == "image/png"
     assert resp.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+@pytest.mark.parametrize("name", ["hero", "logo"])
+async def test_guard_emotional_image_endpoint_serves_webp(name):
+    app, _ = _make_app()
+    async with _client(app) as client:
+        resp = await client.get(f"/guard-emotional-{name}.webp")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/webp"
+    assert resp.headers["cache-control"] == "public, max-age=86400"
+    assert resp.content[:4] == b"RIFF"
+    assert resp.content[8:12] == b"WEBP"
 
 
 async def test_waitlist_rate_limits_apply():
