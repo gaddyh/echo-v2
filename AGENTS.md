@@ -15,6 +15,29 @@ development workspace, not guaranteed local paths.
 | `echo-whatsapp-connector` | https://github.com/gaddyh/echo-whatsapp-connector | Baileys transport, linked-device auth, connection lifecycle and provider event normalization. Read `AGENTS.md` and `README.md`. |
 | `echo-guard-lab-v2` | https://github.com/gaddyh/echo-guard-lab-v2 | Independent synthetic EDD scenario generation, reviewed labels, distribution and provenance; not production orchestration. Read `AGENTS.md` and `README.md`. |
 
+### Mandatory systemic-gap review (EDD)
+
+Whenever a bug, missing capability, or new mechanism is discovered,
+investigate whether it represents a broader systemic gap **before
+implementing a fix, and again during code review**.
+
+- Trace the underlying behavior end to end across relevant chat types,
+  providers, event types, processing paths, analyzers, and related
+  repositories. Check actual code, contracts, and tests; do not assume
+  unaffected paths are safe merely because the original incident did not
+  involve them.
+- Identify existing shared mechanisms and prefer a common architectural
+  solution over an incident-specific patch when the semantics are shared.
+  Preserve intentional differences, repository ownership, and product
+  policy; do not generalize blindly or expand scope without evidence.
+- Check downstream consequences for privacy, identity, persistence,
+  ordering, idempotency, concurrency, retries, analysis scheduling, and
+  deployment compatibility wherever relevant.
+- Document which paths are affected, unaffected (with evidence), or still
+  unverified, and why any narrower scope is intentional. Add regression
+  tests and, for AI behavior changes, EDD evaluations covering the
+  relevant variants. Flag remaining cross-repository work explicitly.
+
 ### Working across repositories
 
 - First look for sibling checkouts (for example, `../echo-v2`); verify the
