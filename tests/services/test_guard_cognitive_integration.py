@@ -1381,7 +1381,9 @@ async def test_shadow_mode_cognitive_failure_does_not_break_the_batch() -> None:
     assert len(harness.notifications()) == 1
     shadow = harness.assessments.assessments[0].diagnostics["cognitive_shadow"]
     assert shadow["status"] == "unresolved"
-    assert shadow["failure_code"] == "unresolved"
+    # Structured taxonomy (pinned runtime >= 81be936): the provider
+    # failure at situation discovery is named specifically.
+    assert shadow["failure_code"] == "discovery_or_mapping_error:ProviderError"
 
 
 async def test_shadow_mode_keeps_judges_enrolled_on_universal_assessments() -> None:

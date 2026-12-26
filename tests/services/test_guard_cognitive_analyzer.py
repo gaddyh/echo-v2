@@ -132,11 +132,13 @@ class FakeProvider:
         likelihood: str = "evident",
         fail: str | None = None,
         draft: str = VALID_DRAFT,
+        drop_mapping_rows: int = 0,
     ) -> None:
         self.severity = severity
         self.likelihood = likelihood
         self.fail = fail
         self.draft = draft
+        self.drop_mapping_rows = drop_mapping_rows
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     async def complete_structured(
@@ -156,11 +158,8 @@ class FakeProvider:
                 "situations": [{"id": "S1", "description": "Synthetic focal event"}]
             }
         elif schema_name == "message_mapping":
-            result = {
-                "mappings": [
-                    {"message_id": mid, "situation_ids": ["S1"]} for mid in latest_ids
-                ]
-            }
+            rows = [{"message_id": mid, "situation_ids": ["S1"]} for mid in latest_ids]
+            result = {"mappings": rows[: len(rows) - self.drop_mapping_rows]}
         elif schema_name == "previous_mapping":
             situation_ids = [s["id"] for s in parsed["situations"]]
             result = {
@@ -632,6 +631,7 @@ async def test_shadow_analyze_ready_records_dimensions_only() -> None:
         "status",
         "policy_decision",
         "failure_code",
+        "failure_codes",
         "analyzer_version",
         "package_revision",
         "model",
@@ -661,7 +661,10 @@ async def test_shadow_analyze_non_ready_never_raises() -> None:
     analyzer = make_analyzer(FakeProvider(fail="dual_identity"))
     summary = await analyzer.shadow_analyze(make_cognitive_input())
     assert summary["status"] == "unresolved"
-    assert summary["failure_code"] == "unresolved"
+    # Structured taxonomy (pinned runtime >= 81be936): the failed
+    # validation rule is named specifically instead of the generic code.
+    assert summary["failure_code"] == "understanding_invalid:identity"
+    assert "understanding_invalid:identity" in summary["failure_codes"]
 
 
 async def test_shadow_analyze_unexpected_failure_returns_failure_summary() -> None:
@@ -741,7 +744,7 @@ async def test_shadow_composite_survives_cognitive_failure() -> None:
     assert run.output is output
     shadow = (run.batch_diagnostics or {})["cognitive_shadow"]
     assert shadow["status"] == "unresolved"
-    assert shadow["failure_code"] == "unresolved"
+    assert shadow["failure_code"] == "discovery_or_mapping_error:ProviderError"
 
 
 # --- Per-stage telemetry (instrumented provider) -----------------------------
@@ -1266,14 +1269,52 @@ async def test_stubbed_structured_failure_codes_reach_the_marker() -> None:
     )
 
 
-async def test_current_pin_runs_carry_no_structured_taxonomy_keys() -> None:
-    """With the current pin the runtime reports none of the structured
-    fields: the marker keeps exactly the historical keys and never
-    fabricates taxonomy values."""
+async def test_structured_failure_codes_persist_on_real_package_failures() -> None:
+    """Pinned runtime >= 81be936: a real package failure persists the
+    structured taxonomy — the failed validation rules and the mapping
+    diagnostics — on the batch marker. Dimensions only: message ids are
+    request-local (M1..Mn) and no message text, reason or situation
+    description ever reaches the telemetry."""
+    recorder = RecordingRecorder()
+    # An invalid latest mapping (a message row missing) fails validation
+    # with structured counts.
+    analyzer = make_analyzer(FakeProvider(drop_mapping_rows=1), recorder=recorder)
+    with pytest.raises(CognitiveAnalysisError, match="latest_mapping_invalid"):
+        await analyzer.analyze_with_raw(make_cognitive_input())
+    _context, payload = recorder.records[-1]
+    assert payload.status == "error"
+    assert payload.error_type == "latest_mapping_invalid"
+    assert payload.usage_details["cognitive_failure_code"] == ("latest_mapping_invalid")
+    assert payload.usage_details["cognitive_failure_codes"] == [
+        "latest_mapping_invalid"
+    ]
+    details = payload.usage_details["cognitive_failure_details"]
+    assert details["latest_mapping"] == {
+        "expected_messages": 2,
+        "rows": 1,
+        "missing_messages": 1,
+        "duplicated_messages": 0,
+        "invalid_situation_refs": 0,
+    }
+    assert details["window"] == {"previous_messages": 1, "latest_messages": 2}
+    # Dimensions only — no message text, reasons or descriptions.
+    serialized = json.dumps(payload.usage_details, ensure_ascii=False)
+    assert "אני מפוחדת" not in serialized
+    assert "Latest message" not in serialized
+
+
+async def test_ready_runs_carry_window_dimensions_only() -> None:
+    """A successful run persists no failure-rule taxonomy: the details
+    carry only the window dimensions (batch/context sizes), never
+    failure codes or mapping diagnostics."""
     recorder = RecordingRecorder()
     analyzer = make_analyzer(FakeProvider(), recorder=recorder)
     await analyzer.analyze_with_raw(make_cognitive_input())
     _context, payload = recorder.records[-1]
+    assert payload.status == "success"
     assert "cognitive_failure_codes" not in payload.usage_details
-    assert "cognitive_failure_details" not in payload.usage_details
-    assert "cognitive_unmapped_situation_count" not in payload.usage_details
+    details = payload.usage_details["cognitive_failure_details"]
+    assert details == {
+        "unmapped_situation_count": 0,
+        "window": {"previous_messages": 1, "latest_messages": 2},
+    }

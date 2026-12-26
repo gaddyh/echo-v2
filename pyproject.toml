@@ -70,7 +70,14 @@ prod = [
     # f7b1019 upgrades only Newsletter V2 to v0.3.2, layered on the
     # exact previous production pin d386fa7 to preserve all cognitive
     # and identity runtime fixes.
-    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@f7b1019f69187c421f039b65abf32906684dcee4 ; python_version >= '3.12'",
+    # 81be936 (lab PR #4, merged) adds STRUCTURED COGNITIVE FAILURE
+    # DIAGNOSTICS only: machine-readable failure_codes per failed
+    # validation rule, mapping diagnostics (expected/missing/
+    # duplicated message counts, invalid refs) and window sizes —
+    # dimensions only, never content. Remapping and automatic
+    # no_alert conversion were removed before the merge; prompts,
+    # schemas and the deterministic policy are unchanged.
+    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@81be93666c5fd15ddd35f679b9a70b21d7e5071d ; python_version >= '3.12'",
 ]
 dev = [
     "pytest>=7.0",
@@ -93,7 +100,7 @@ dev = [
     "langsmith==0.16.7",
     "google-genai>=1.0.0",
     "pyyaml>=6.0",
-    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@f7b1019f69187c421f039b65abf32906684dcee4 ; python_version >= '3.12'",
+    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@81be93666c5fd15ddd35f679b9a70b21d7e5071d ; python_version >= '3.12'",
 ]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
