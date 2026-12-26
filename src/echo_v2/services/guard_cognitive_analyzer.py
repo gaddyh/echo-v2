@@ -1143,6 +1143,10 @@ class GuardCognitiveAnalyzer:
                 calls_by_stage=dict(run.calls_by_stage),
                 effective_models=list(run.effective_models),
                 analyzer_version=run.analyzer_version,
+                failure_codes=getattr(run, "failure_codes", None) or None,
+                failure_details=getattr(run, "failure_details", None) or None,
+                unmapped_situation_ids=getattr(run, "unmapped_situation_ids", None)
+                or None,
                 extra={
                     **dimensions,
                     "cognitive_input_tokens": run.input_tokens,
@@ -1347,9 +1351,12 @@ class GuardCognitiveAnalyzer:
         calls_by_stage: dict[str, int],
         effective_models: list[str],
         analyzer_version: str,
+        failure_codes: tuple[str, ...] | list[str] | None = None,
+        failure_details: dict[str, Any] | None = None,
+        unmapped_situation_ids: tuple[str, ...] | list[str] | None = None,
         extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return {
+        details: dict[str, Any] = {
             "cognitive_status": status,
             "cognitive_policy_decision": policy_decision,
             "cognitive_failure_code": failure_code,
@@ -1358,8 +1365,19 @@ class GuardCognitiveAnalyzer:
             "cognitive_effective_models": effective_models,
             "cognitive_analyzer_version": analyzer_version,
             "cognitive_package_revision": COGNITIVE_PACKAGE_REVISION,
-            **(extra or {}),
         }
+        # Structured failure taxonomy — prepared for the revised AI
+        # package (every failed validation rule plus mapping diagnostics,
+        # dimensions only, never content). Inert with the current pin:
+        # the runtime reports none of these fields, so no key is
+        # fabricated and the generic failure_code stays the surface.
+        if failure_codes:
+            details["cognitive_failure_codes"] = list(failure_codes)
+        if failure_details:
+            details["cognitive_failure_details"] = dict(failure_details)
+        if unmapped_situation_ids:
+            details["cognitive_unmapped_situation_count"] = len(unmapped_situation_ids)
+        return {**details, **(extra or {})}
 
     async def _record_usage(
         self,

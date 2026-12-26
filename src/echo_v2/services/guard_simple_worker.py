@@ -58,6 +58,7 @@ from echo_v2.services.guard_universal_analyzer import UNIVERSAL_GUARD_PROMPT
 from echo_v2.services.guard_universal_processor import (
     GuardUniversalPreparedAnalysis,
     GuardUniversalProcessor,
+    GuardUniversalSkippedAnalysis,
 )
 
 _logger = logging.getLogger("echo_v2.services.guard_simple_worker")
@@ -675,7 +676,9 @@ class GuardSimpleAnalysisWorker:
         assert self._universal_processor is not None
         if not chat.connection_id:
             raise ValueError("Baseline B chat has no monitored connection")
-        prepared: GuardUniversalPreparedAnalysis | None = None
+        prepared: (
+            GuardUniversalPreparedAnalysis | GuardUniversalSkippedAnalysis | None
+        ) = None
         try:
             prepared = await self._universal_processor.process_with_context(
                 child_user_id=chat.child_user_id,
@@ -712,6 +715,52 @@ class GuardSimpleAnalysisWorker:
                 )
             )
             raise
+        if isinstance(prepared, GuardUniversalSkippedAnalysis):
+            # Contentless batch: handled without any analyzer call, never
+            # recorded as a successful AI assessment or a no_alert
+            # decision — a distinct operational outcome. The commit marks
+            # the messages processed through the same validated
+            # checkpoint (reschedule the backlog or drain), and the
+            # event records aggregate dimensions only (counts, never
+            # content).
+            outcome = await self._commit.commit_skipped_no_analyzable_content(
+                child_user_id=chat.child_user_id,
+                chat_id=chat.chat_id,
+                processed_message_ids=list(prepared.skipped_message_ids),
+                analyzed_at=datetime.now(timezone.utc),
+            )
+            if outcome.status == "missing":
+                _logger.info(
+                    "universal contentless skip missing state for %s/%s",
+                    chat.child_user_id,
+                    chat.chat_id,
+                )
+                return outcome.status
+            await self._record_event(
+                PipelineEvent(
+                    event_name="guard.analysis.skipped",
+                    pipeline="guard_analysis",
+                    status="skipped_no_analyzable_content",
+                    user_id_hash=chat.child_user_id,
+                    chat_id_hash=chat.chat_id,
+                    metadata={
+                        "reason": prepared.reason,
+                        "skipped_message_count": len(prepared.skipped_message_ids),
+                        "checkpoint": outcome.checkpoint_status,
+                        "remaining_pending": outcome.remaining_pending,
+                    },
+                )
+            )
+            _logger.info(
+                "universal contentless batch handled child_user_id=%s chat_id=%s "
+                "skipped=%d checkpoint=%s remaining=%d",
+                chat.child_user_id,
+                chat.chat_id,
+                len(prepared.skipped_message_ids),
+                outcome.checkpoint_status,
+                outcome.remaining_pending,
+            )
+            return "skipped_no_analyzable_content"
         assert prepared is not None
         assessment = replace(
             prepared.security_assessment,

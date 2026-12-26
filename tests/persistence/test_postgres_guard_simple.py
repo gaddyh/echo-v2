@@ -801,3 +801,185 @@ async def test_analyzer_category_columns_migration_downgrade_and_upgrade(
             os.environ["DATABASE_URL"] = saved_url
         else:
             os.environ.pop("DATABASE_URL", None)
+
+
+async def _seed_pending_messages(session_factory, child: str, count: int) -> list[str]:
+    from sqlalchemy import text
+
+    ids: list[str] = []
+    async with session_factory() as session:
+        for i in range(count):
+            message_id = str(uuid.uuid4())
+            ids.append(message_id)
+            await session.execute(
+                text(
+                    "INSERT INTO messages "
+                    "(id, user_id, connection_id, chat_id, provider_message_id, "
+                    "direction, timestamp, message_type, text) "
+                    "VALUES (:id, :uid, "
+                    "(SELECT connection_id FROM guard_chat_state "
+                    " WHERE child_user_id = :uid AND chat_id = 'group@g.us'), "
+                    "'group@g.us', :pid, 'inbound', :at, 'other', NULL)"
+                ),
+                {"id": message_id, "uid": child, "pid": f"p-{message_id}", "at": NOW},
+            )
+        await session.commit()
+    return ids
+
+
+async def test_commit_skipped_no_analyzable_content_marks_without_assessments(
+    session_factory, clean_db
+) -> None:
+    """The contentless-skip commit: the messages are marked processed
+    through the validated checkpoint, the schedule drains, and NO
+    assessment rows are persisted (never a successful AI assessment,
+    never a no_alert decision)."""
+    child = await insert_user(session_factory, "+972546610699")
+    connection_id = await connection(session_factory, child)
+    from sqlalchemy import text
+
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO guard_chat_state "
+                "(child_user_id, chat_id, activity_version, last_message_at, "
+                "connection_id, pending_since, next_analysis_at, is_group) "
+                "VALUES (:child, 'group@g.us', 1, :at, :connection, :at, :at, true)"
+            ),
+            {"child": child, "connection": connection_id, "at": NOW},
+        )
+        await session.commit()
+    ids = await _seed_pending_messages(session_factory, child, 2)
+    repository = PostgresGuardSimpleAssessmentRepository(session_factory)
+
+    outcome = await repository.commit_skipped_no_analyzable_content(
+        child_user_id=child,
+        chat_id="group@g.us",
+        processed_message_ids=ids,
+        analyzed_at=NOW,
+    )
+
+    assert outcome.status == "skipped_no_analyzable_content"
+    assert outcome.security_assessment_id is None
+    assert outcome.exposure_assessment_id is None
+    assert outcome.checkpoint_status == "drained"
+    assert outcome.remaining_pending == 0
+
+    async with session_factory() as session:
+        marked = await session.execute(
+            text(
+                "SELECT count(*) FROM messages WHERE id = ANY(:ids) "
+                "AND guard_processed_at IS NOT NULL"
+            ),
+            {"ids": ids},
+        )
+        assert marked.scalar_one() == 2
+        assessments = await session.execute(
+            text(
+                "SELECT count(*) FROM guard_simple_assessments "
+                "WHERE child_user_id = :child"
+            ),
+            {"child": child},
+        )
+        assert assessments.scalar_one() == 0
+        state = await session.execute(
+            text(
+                "SELECT next_analysis_at FROM guard_chat_state "
+                "WHERE child_user_id = :child AND chat_id = 'group@g.us'"
+            ),
+            {"child": child},
+        )
+        assert state.scalar_one() is None
+
+
+async def test_skip_preserves_previous_positive_decision(
+    session_factory, clean_db
+) -> None:
+    """A contentless skip never resets the last semantic decision: after
+    a committed positive assessment (last_parent_should_know=true),
+    handling a contentless batch preserves the value on the chat
+    state — the Ops Center keeps seeing the chat's last decision."""
+    child = await insert_user(session_factory, "+972546610697")
+    connection_id = await connection(session_factory, child)
+    from sqlalchemy import text
+
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO guard_chat_state "
+                "(child_user_id, chat_id, activity_version, last_message_at, "
+                "connection_id, pending_since, next_analysis_at, is_group, "
+                "last_parent_should_know) "
+                "VALUES (:child, 'group@g.us', 1, :at, :connection, :at, :at, "
+                "true, true)"
+            ),
+            {"child": child, "connection": connection_id, "at": NOW},
+        )
+        await session.commit()
+    ids = await _seed_pending_messages(session_factory, child, 1)
+    repository = PostgresGuardSimpleAssessmentRepository(session_factory)
+
+    outcome = await repository.commit_skipped_no_analyzable_content(
+        child_user_id=child,
+        chat_id="group@g.us",
+        processed_message_ids=ids,
+        analyzed_at=NOW,
+    )
+
+    assert outcome.status == "skipped_no_analyzable_content"
+    async with session_factory() as session:
+        preserved = await session.execute(
+            text(
+                "SELECT last_parent_should_know FROM guard_chat_state "
+                "WHERE child_user_id = :child AND chat_id = 'group@g.us'"
+            ),
+            {"child": child},
+        )
+        # PRESERVED — not reset to null by the contentless skip.
+        assert preserved.scalar_one() is True
+
+
+async def test_commit_skipped_no_analyzable_content_integrity_error(
+    session_factory, clean_db
+) -> None:
+    """A marking mismatch (an id that is not a pending message) rolls
+    the whole transaction back — the checkpoint never advances after an
+    incomplete handling."""
+    child = await insert_user(session_factory, "+972546610698")
+    connection_id = await connection(session_factory, child)
+    from sqlalchemy import text
+
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO guard_chat_state "
+                "(child_user_id, chat_id, activity_version, last_message_at, "
+                "connection_id, pending_since, next_analysis_at, is_group) "
+                "VALUES (:child, 'group@g.us', 1, :at, :connection, :at, :at, true)"
+            ),
+            {"child": child, "connection": connection_id, "at": NOW},
+        )
+        await session.commit()
+    real = await _seed_pending_messages(session_factory, child, 1)
+    repository = PostgresGuardSimpleAssessmentRepository(session_factory)
+
+    from echo_v2.persistence.guard_simple_repositories import (
+        GuardProcessingIntegrityError,
+    )
+
+    with pytest.raises(GuardProcessingIntegrityError):
+        await repository.commit_skipped_no_analyzable_content(
+            child_user_id=child,
+            chat_id="group@g.us",
+            processed_message_ids=[real[0], str(uuid.uuid4())],
+            analyzed_at=NOW,
+        )
+    async with session_factory() as session:
+        unmarked = await session.execute(
+            text(
+                "SELECT count(*) FROM messages WHERE id = :id "
+                "AND guard_processed_at IS NULL"
+            ),
+            {"id": real[0]},
+        )
+        assert unmarked.scalar_one() == 1

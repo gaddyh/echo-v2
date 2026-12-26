@@ -1549,3 +1549,75 @@ async def test_concurrent_cognitive_runs_isolate_evidence_and_telemetry():
         )
         state = await harness.states.get("child", chat_id)
         assert state.last_analyzed_version == state.activity_version
+
+
+async def test_production_contentless_other_event_never_reaches_the_analyzer() -> None:
+    """The original 46-failure case (production 2026-12-25/26): six
+    ordinary, already-processed context messages of the same day and ONE
+    pending inbound ``other`` event with no text. The deterministic
+    content-eligibility gate handles the batch without invoking the
+    REAL pinned Cognitive Analyzer — zero provider calls, no assessment
+    rows, the message marked processed through the validated
+    checkpoint, and the schedule drained (no retry loop)."""
+    harness = CognitiveHarness(chat=GROUP)
+    for index in range(6):
+        await harness.messages.save(
+            Message(
+                id=f"c{index}",
+                user_id="child",
+                connection_id="connection",
+                chat_id=GROUP["chat_id"],
+                provider_message_id=f"provider-c{index}",
+                direction=MessageDirection.INBOUND,
+                sender_id=f"member{index}",
+                sender_name=f"חבר {index}",
+                timestamp=NOW - timedelta(minutes=59 - index),
+                message_type="text",
+                text=f"הודעה רגילה {index}",
+            )
+        )
+    await harness.messages.mark_guard_processed(
+        [f"c{index}" for index in range(6)],
+        processed_at=NOW - timedelta(minutes=30),
+    )
+    await harness.messages.save(
+        Message(
+            id="e0",
+            user_id="child",
+            connection_id="connection",
+            chat_id=GROUP["chat_id"],
+            provider_message_id="provider-e0",
+            direction=MessageDirection.INBOUND,
+            sender_id="member3",
+            sender_name="חבר 3",
+            timestamp=NOW - timedelta(minutes=1),
+            message_type="other",
+            text=None,
+        )
+    )
+    await harness.states.upsert_on_message(
+        child_user_id="child",
+        chat_id=GROUP["chat_id"],
+        observed_at=NOW,
+        next_analysis_at=NOW,
+        pending_since=NOW,
+        connection_id="connection",
+        chat_name=GROUP["chat_name"],
+        is_group=True,
+    )
+    assert await harness.worker.run_once() is True
+    # ZERO cognitive model calls — the analyzer was never invoked.
+    assert harness.provider.calls == []
+    # No assessment rows: never a successful AI assessment, never a
+    # no_alert decision — the distinct skip outcome.
+    assert harness.assessments.assessments == []
+    assert harness.exposure_assessments.assessments == []
+    # The contentless event is marked handled and the schedule drains.
+    assert (
+        await harness.messages.count_pending_for_guard(
+            user_id="child", chat_id=GROUP["chat_id"]
+        )
+        == 0
+    )
+    assert not await harness.worker.run_once()
+    assert harness.provider.calls == []

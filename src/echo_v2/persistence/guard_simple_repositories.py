@@ -99,6 +99,25 @@ class GuardSimpleAssessmentCommitRepository(Protocol):
         """
         ...
 
+    async def commit_skipped_no_analyzable_content(
+        self,
+        *,
+        child_user_id: str,
+        chat_id: str,
+        processed_message_ids: list[str],
+        analyzed_at: datetime,
+    ) -> BatchCommitOutcome:
+        """Atomically mark a contentless batch as handled — no analysis.
+
+        A batch whose entire pending selection has no analyzable content
+        (empty/whitespace text, unsupported events with no text) is
+        handled without invoking any analyzer: NO assessment rows, NO
+        judge jobs and NO decision are persisted — only the processing
+        checkpoint (mark the selected pendings with the rowcount
+        validation, reschedule or drain) advances, in one transaction.
+        """
+        ...
+
     async def commit_newsletter_outcome(
         self,
         *,
@@ -529,6 +548,66 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
             ):
                 return row.id
         return None
+
+    async def commit_skipped_no_analyzable_content(
+        self,
+        *,
+        child_user_id: str,
+        chat_id: str,
+        processed_message_ids: list[str],
+        analyzed_at: datetime,
+    ) -> BatchCommitOutcome:
+        """Mark the contentless selection handled; no analysis, no rows.
+
+        Mirrors the Postgres single-transaction semantics: the marking
+        count must equal the selection (integrity error otherwise) and
+        the checkpoint reschedules a remaining backlog or drains.
+        """
+        state: GuardChatState | None = await self._state.get(child_user_id, chat_id)
+        if state is None:
+            return BatchCommitOutcome("missing", None, None, "missing", 0)
+        if self._messages is None:
+            raise RuntimeError(
+                "contentless skip commit requires the message repository"
+            )
+        marked = await self._messages.mark_guard_processed(
+            processed_message_ids, processed_at=analyzed_at
+        )
+        if marked != len(processed_message_ids):
+            raise GuardProcessingIntegrityError(
+                f"expected to mark {len(processed_message_ids)} messages for "
+                f"{child_user_id}/{chat_id} but marked {marked}"
+            )
+        remaining = await self._messages.count_pending_for_guard(
+            user_id=child_user_id, chat_id=chat_id
+        )
+        if remaining > 0:
+            deferred = await self._state.defer_analysis(
+                child_user_id,
+                chat_id,
+                state.activity_version,
+                retry_at=analyzed_at,
+                reason="bounded_batch_backlog",
+                analyzed_at=analyzed_at,
+            )
+            checkpoint = "rescheduled" if deferred else "stale"
+        else:
+            # A contentless skip is not a semantic decision: the last
+            # recorded parent_should_know and decision are PRESERVED
+            # exactly (never reset to null/NONE by handling contentless
+            # events).
+            drained = await self._state.mark_processed(
+                child_user_id,
+                chat_id,
+                state.activity_version,
+                decision=state.last_decision,
+                analyzed_at=analyzed_at,
+                parent_should_know=state.last_parent_should_know,
+            )
+            checkpoint = "drained" if drained else "stale"
+        return BatchCommitOutcome(
+            "skipped_no_analyzable_content", None, None, checkpoint, remaining
+        )
 
     async def commit_newsletter_outcome(
         self,

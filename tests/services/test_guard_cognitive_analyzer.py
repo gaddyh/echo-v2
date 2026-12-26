@@ -254,6 +254,9 @@ def package_run(
     output: EchoDecision | None = None,
     failure: str | None = None,
     calls: dict[str, int] | None = None,
+    failure_codes: tuple[str, ...] = (),
+    failure_details: dict[str, Any] | None = None,
+    unmapped_situation_ids: tuple[str, ...] = (),
 ) -> SimpleNamespace:
     return SimpleNamespace(
         status=status,
@@ -267,6 +270,9 @@ def package_run(
         calls_by_stage=calls or {"situation_discovery": 1},
         effective_models=("mock",),
         failure_code=failure,
+        failure_codes=failure_codes,
+        failure_details=failure_details or {},
+        unmapped_situation_ids=unmapped_situation_ids,
         trace=None,
     )
 
@@ -1219,3 +1225,55 @@ def test_stable_mode_gating_in_the_app_wiring() -> None:
     # pseudonymization calls and zero identity-registry allocations.
     assert "build_guard_pseudonymization_service(" in source
     assert "PostgresGuardParticipantIdentityRepository(repos.session_factory)" in source
+
+
+async def test_stubbed_structured_failure_codes_reach_the_marker() -> None:
+    """Prepared for the revised AI package: when the pinned runtime
+    reports the structured failure taxonomy (failure_codes — the failed
+    validation rules; failure_details — mapping diagnostics), the batch
+    marker carries it through. Inert with the current pin: runs without
+    the fields keep the generic failure_code and no fabricated keys."""
+    recorder = RecordingRecorder()
+    analyzer = make_analyzer(FakeProvider(), recorder=recorder)
+    analyzer._analyzer = StubPackageAnalyzer(
+        package_run(
+            status="unresolved",
+            decision="unresolved",
+            failure="latest_mapping_invalid",
+            failure_codes=("latest_mapping_invalid",),
+            failure_details={
+                "latest_mapping": {
+                    "expected_messages": 3,
+                    "rows": 3,
+                    "missing_messages": 0,
+                    "duplicated_messages": 0,
+                    "invalid_situation_refs": 1,
+                }
+            },
+        )
+    )
+    with pytest.raises(CognitiveAnalysisError, match="latest_mapping_invalid"):
+        await analyzer.analyze_with_raw(make_cognitive_input())
+    _context, payload = recorder.records[-1]
+    assert payload.usage_details["cognitive_failure_codes"] == [
+        "latest_mapping_invalid"
+    ]
+    assert (
+        payload.usage_details["cognitive_failure_details"]["latest_mapping"][
+            "invalid_situation_refs"
+        ]
+        == 1
+    )
+
+
+async def test_current_pin_runs_carry_no_structured_taxonomy_keys() -> None:
+    """With the current pin the runtime reports none of the structured
+    fields: the marker keeps exactly the historical keys and never
+    fabricates taxonomy values."""
+    recorder = RecordingRecorder()
+    analyzer = make_analyzer(FakeProvider(), recorder=recorder)
+    await analyzer.analyze_with_raw(make_cognitive_input())
+    _context, payload = recorder.records[-1]
+    assert "cognitive_failure_codes" not in payload.usage_details
+    assert "cognitive_failure_details" not in payload.usage_details
+    assert "cognitive_unmapped_situation_count" not in payload.usage_details

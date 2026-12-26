@@ -113,6 +113,37 @@ bounded, day-scoped batches:
   rate limits, memory and decision/notification correctness before increasing
   production concurrency. It does not change batch sizes or the judge
   outbox concurrency.
+- **Content eligibility** (the 2026-12-25/26 production incident fix:
+  54 of 56 cognitive failures were repeated attempts to analyze a
+  single contentless ``other`` event — one chat retried 46 times on
+  the fixed 300 s backoff before a stochastic recovery): before any
+  analyzer runs, the processor deterministically partitions the pending
+  selection by analyzable content. A pending message with empty or
+  whitespace-only text, an unsupported event with no text, or media
+  whose enrichment completed without usable text is contentless.
+  Media whose enrichment may still arrive (pending/processing/failed)
+  is never skipped — it keeps the existing enrichment and retry
+  workflow, and whenever incomplete media evidence exists anywhere in
+  the window the gate is disabled entirely. When the entire pending
+  selection is contentless, the worker commits the batch as the
+  distinct ``skipped_no_analyzable_content`` operational outcome: the
+  messages are marked Guard-processed through the same validated
+  checkpoint (``commit_skipped_no_analyzable_content`` — one
+  transaction, rowcount validation, backlog reschedule or drain), a
+  ``guard.analysis.skipped`` pipeline event records the aggregate
+  counts, and NO assessment rows, judge jobs or decisions are
+  persisted — never a successful AI assessment, never a no_alert
+  decision, zero analyzer/model calls. A mixed batch analyzes the
+  eligible messages only (the analyzer input carries exactly the
+  eligible pendings; the builder re-validates them) and the
+  contentless pendings are marked processed in the same atomic commit
+  as the analysis — no eligible message or evidence is lost, original
+  messages all stay in the database, and the persisted assessments
+  carry the skipped count as an operational dimension
+  (``skipped_no_analyzable_content_messages``). The Ops Center's Guard
+  section reports windowed skip totals (batches and messages) from the
+  pipeline events. Genuine technical failures (analyzer exceptions)
+  remain visible and retried exactly as before.
 - **Checkpoint**: messages are marked processed only after ALL required
   analyzer results (Security, and Exposure when required) are durably
   persisted — the atomic batch commit below persists both assessments,
@@ -1067,6 +1098,21 @@ explicit approval.
   (`2026-12-21.1`) and the package analyzer version
   (`cognitive-v1-hebrew-draft`, also the `prompt_version` namespace)
   keep analyzer populations distinguishable.
+- **Content eligibility upstream of the analyzer** (Echo-side, the
+  2026-12-25/26 production incident fix): contentless pending messages
+  (empty/whitespace text, unsupported events with no text, terminal
+  enrichments with no usable text) never reach the Cognitive Analyzer —
+  see the content-eligibility bullet under Baseline B. The incident's
+  56 failures were 54 contentless-batch attempts (the analyzer received
+  an empty latest message and the mapping stages produced degenerate,
+  validation-failing output) plus 2 genuine technical failures on real
+  text, which remain visible and retried. Echo's adapter is prepared to
+  consume the structured failure-code taxonomy
+  (``cognitive_failure_codes`` — every failed validation rule;
+  ``cognitive_failure_details`` — mapping diagnostics) from the revised
+  AI package when its new pin lands; with the current pin those marker
+  keys stay absent and the generic ``cognitive_failure_code`` remains
+  the surface.
 - **Non-ready statuses are never negatives — split by semantics**:
   `requires_review` is a VALID but unresolved policy outcome (the
   pipeline completed; the frozen policy could not reach a sufficiently
