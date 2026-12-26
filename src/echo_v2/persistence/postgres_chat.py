@@ -1078,33 +1078,76 @@ class PostgresIngestionRepository:
         next_analysis_at: datetime | None,
         analysis_target: AnalysisTarget = AnalysisTarget.WFM,
         guard_schedule_reason: str | None = None,
+        user_id: str | None = None,
+        chat_id: str | None = None,
     ) -> EditApplyStatus:
-        """Apply a bot ``MESSAGE_EDIT`` to its target, atomically.
+        """Apply a ``MESSAGE_EDIT`` to its target, atomically.
 
         One transaction mirrors :meth:`ingest_if_new` minus the insert:
-        the GUARDED text update (the edit only wins when it is the
-        same-or-newer edit of the target — ``edited_at`` is the
-        monotonic ordering key, so an out-of-order or duplicate older
-        edit can never regress a newer edit's final text), the target's
-        guard-processed marker is cleared (the edited message re-enters
-        the pending analysis batch) and the selected analysis queue is
-        re-armed (``activity_version`` incremented, ``next_analysis_at``
-        scheduled). Returns ``"applied"``, ``"stale"`` (a same-or-newer
-        edit already won — a completed no-op) or ``"missing"`` (the
-        target is not persisted yet — the caller retries durably).
+        the GUARDED text update, the target's guard-processed marker is
+        cleared (the edited message re-enters the pending analysis
+        batch) and the selected analysis queue is re-armed
+        (``activity_version`` incremented, ``next_analysis_at``
+        scheduled). Ordering, idempotency and scoping:
+
+        - ``edited_at`` is the monotonic ordering key: an edit wins
+          only when it is STRICTLY newer (``edited_at < :ts``) — an
+          older OR equal-timestamp edit is a ``stale`` no-op, so an
+          out-of-order edit never regresses a newer edit's final text
+          and an identical redelivery never triggers reanalysis.
+        - The target is scoped to (user, chat, connection,
+          provider_message_id) — an edit can never modify a message of
+          another chat.
+        - Lock ordering (deadlock safety): the chat-state row is
+          locked FIRST, then the message row — the same order the
+          analysis checkpoint takes (``_advance_checkpoint_in_session``
+          locks the state row before updating messages).
+
+        Returns ``"applied"``, ``"stale"`` (an equal-or-newer edit
+        already won, or an identical redelivery — a completed no-op)
+        or ``"missing"`` (the target is not persisted in this chat yet
+        — the caller retries durably).
         """
         from sqlalchemy import func, or_, select, update
 
         async with self._session_factory() as session:
             try:
+                # Deadlock-safe ordering: take the chat-state row lock
+                # before touching the message row (the checkpoint takes
+                # the same order). A missing state row cannot contend.
+                if analysis_target == AnalysisTarget.GUARD and user_id and chat_id:
+                    await session.execute(
+                        select(GuardChatStateRow)
+                        .where(
+                            GuardChatStateRow.child_user_id == user_id,
+                            GuardChatStateRow.chat_id == chat_id,
+                        )
+                        .with_for_update()
+                    )
+                elif analysis_target == AnalysisTarget.WFM and user_id and chat_id:
+                    await session.execute(
+                        select(ChatRow)
+                        .where(
+                            ChatRow.user_id == user_id,
+                            ChatRow.chat_id == chat_id,
+                        )
+                        .with_for_update()
+                    )
+                target_scope = [
+                    MessageRow.connection_id == connection_id,
+                    MessageRow.provider_message_id == provider_message_id,
+                ]
+                if chat_id is not None:
+                    target_scope.append(MessageRow.chat_id == chat_id)
+                if user_id is not None:
+                    target_scope.append(MessageRow.user_id == user_id)
                 guarded = (
                     update(MessageRow)
                     .where(
-                        MessageRow.connection_id == connection_id,
-                        MessageRow.provider_message_id == provider_message_id,
+                        *target_scope,
                         or_(
                             MessageRow.edited_at.is_(None),
-                            MessageRow.edited_at <= edited_at,
+                            MessageRow.edited_at < edited_at,
                         ),
                     )
                     .values(
@@ -1121,17 +1164,15 @@ class PostgresIngestionRepository:
                 )
                 row = (await session.execute(guarded)).mappings().first()
                 if row is None:
-                    # Distinguish a stale edit (the target exists but a
-                    # same-or-newer edit already applied) from a missing
-                    # target — the caller retries only the latter.
+                    # Distinguish a stale edit (the target exists in this
+                    # chat but an equal-or-newer edit already applied)
+                    # from a missing target — the caller retries only the
+                    # latter.
                     exists = (
                         await session.execute(
                             select(func.count())
                             .select_from(MessageRow)
-                            .where(
-                                MessageRow.connection_id == connection_id,
-                                MessageRow.provider_message_id == provider_message_id,
-                            )
+                            .where(*target_scope)
                         )
                     ).scalar_one()
                     await session.rollback()

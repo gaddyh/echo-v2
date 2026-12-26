@@ -361,23 +361,24 @@ def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
         if isinstance(reason, str) and reason:
             suppress_reason = reason
 
-    # A MESSAGE_EDIT protocol event of an ``@bot`` conversation carries
-    # the edit of an EARLIER message (a bot streaming/regenerating its
-    # reply): the event resolves to (target message id, edited
-    # content) and the consumer APPLIES it to the target — the
-    # persisted reply keeps its complete final text and no duplicate
-    # conversational message is created. Scoped to the bot namespace
-    # (the waha-01 incident): a MESSAGE_EDIT of a regular conversation
-    # keeps the historical passthrough (ingested as a content-free
-    # OTHER row), and a bot edit whose target cannot be resolved is
-    # suppressed (protocol traffic with nothing to route).
+    # A MESSAGE_EDIT protocol event carries the edit of an EARLIER
+    # message (a participant editing their message, a bot streaming/
+    # regenerating its reply): the event resolves to (target message
+    # id, edited content, edit timestamp) and the consumer APPLIES it
+    # to the target — the persisted message keeps its complete final
+    # text, identity, sender attribution and original timestamp, and
+    # no duplicate conversational message is created. Supported for
+    # every conversational namespace (private, group, bot); newsletter
+    # channels are one-way and keep the historical passthrough. An edit
+    # whose target cannot be resolved is suppressed (protocol traffic
+    # with nothing to route).
     edit_target_id: str | None = None
     edit_timestamp: datetime | None = None
     text = _text_of(content)
     if (
         content is not None
         and _is_protocol_edit(content)
-        and chat_id.endswith("@bot")
+        and not chat_id.endswith("@newsletter")
         and suppress_reason is None
     ):
         target = _protocol_edit_target(info, content)

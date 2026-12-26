@@ -348,9 +348,9 @@ class ChatIngestionService:
             analysis_target=AnalysisTarget.GUARD
             if guard_enabled
             else AnalysisTarget.WFM,
-            guard_schedule_reason="bot_message_edit_reanalysis"
-            if guard_enabled
-            else None,
+            guard_schedule_reason="message_edit_reanalysis" if guard_enabled else None,
+            user_id=user_id,
+            chat_id=event.chat_id,
         )
         _logger.info(
             "message edit applied provider_message_id=%s target=%s status=%s",

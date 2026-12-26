@@ -614,20 +614,23 @@ class IngestionRepository(Protocol):
         next_analysis_at: datetime | None,
         analysis_target: AnalysisTarget = AnalysisTarget.WFM,
         guard_schedule_reason: str | None = None,
+        user_id: str | None = None,
+        chat_id: str | None = None,
     ) -> EditApplyStatus:
-        """Apply a bot ``MESSAGE_EDIT`` to its target, atomically.
+        """Apply a ``MESSAGE_EDIT`` to its target, atomically.
 
-        One transaction: the guarded text update (the edit only wins
-        when it is the same-or-newer edit of the target — ``edited_at``
-        is the monotonic ordering key, so an out-of-order or duplicate
-        older edit can never regress a newer edit's final text), the
+        One transaction: the guarded text update (the edit wins only
+        when it is STRICTLY newer — ``edited_at`` is the monotonic
+        ordering key, so an out-of-order, duplicate or equal-timestamp
+        edit is a ``stale`` no-op that never regresses a newer edit's
+        final text and never triggers reanalysis on redelivery), the
         target's guard-processed marker is cleared (the edited message
         re-enters the pending analysis batch) and the selected analysis
         queue is re-armed (``activity_version`` incremented,
-        ``next_analysis_at`` scheduled). Returns ``"applied"``,
-        ``"stale"`` (a same-or-newer edit already won — a completed
-        no-op) or ``"missing"`` (the target is not persisted yet — the
-        caller retries durably).
+        ``next_analysis_at`` scheduled). The target is scoped to
+        (user, chat, connection, provider_message_id) — an edit can
+        never modify a message of another chat. Returns ``"applied"``,
+        ``"stale"`` or ``"missing"`` (the caller retries durably).
         """
         ...
 
@@ -701,14 +704,20 @@ class InMemoryIngestionRepository:
         next_analysis_at: datetime | None,
         analysis_target: AnalysisTarget = AnalysisTarget.WFM,
         guard_schedule_reason: str | None = None,
+        user_id: str | None = None,
+        chat_id: str | None = None,
     ) -> EditApplyStatus:
         import dataclasses as _dataclasses
 
         key = (connection_id, provider_message_id)
         target = self._message_repo._messages.get(key)
-        if target is None:
+        if (
+            target is None
+            or (chat_id is not None and target.chat_id != chat_id)
+            or (user_id is not None and target.user_id != user_id)
+        ):
             return "missing"
-        if target.edited_at is not None and target.edited_at > edited_at:
+        if target.edited_at is not None and target.edited_at >= edited_at:
             return "stale"
         updated = _dataclasses.replace(target, text=text, edited_at=edited_at)
         self._message_repo._messages[key] = updated

@@ -522,10 +522,10 @@ async def test_protocol_edit_stale_target_completes_claim() -> None:
     assert len(ingestion.edit_calls) == 1
 
 
-async def test_non_bot_protocol_edit_keeps_historical_ingestion() -> None:
-    """Scope: a MESSAGE_EDIT of a regular (non-bot) conversation keeps
-    the historical behavior — ingested as a content-free OTHER event,
-    never applied as an edit."""
+async def test_private_chat_protocol_edit_is_applied() -> None:
+    """Generic edit support: a MESSAGE_EDIT of a private (non-bot)
+    conversation is applied to its target — never ingested as a new
+    conversational message."""
     row = _inbox_message(
         {
             "Info": {
@@ -544,6 +544,47 @@ async def test_non_bot_protocol_edit_keeps_historical_ingestion() -> None:
             "IsReal": False,
         },
         message_id="HE-1",
+    )
+    repo = FakeRepository([row])
+    ingestion = FakeIngestion()
+    processed = await _consumer(
+        repo, FakeConnections(_stored_connection()), ingestion
+    ).run_once()
+
+    assert processed == 1
+    assert len(repo.completed) == 1
+    assert ingestion.calls == []
+    assert len(ingestion.edit_calls) == 1
+    event = ingestion.edit_calls[0][0]
+    assert event.edit_target_id == "3AF0"
+    assert event.text == "edited human text"
+
+
+async def test_newsletter_protocol_edit_keeps_historical_ingestion() -> None:
+    """Scope: newsletter channels are one-way — a MESSAGE_EDIT of a
+    channel keeps the historical behavior (ingested as a content-free
+    OTHER event, never applied)."""
+    row = _inbox_message(
+        {
+            "Info": {
+                "Chat": "120363402083931628@newsletter",
+                "IsFromMe": False,
+                "IsGroup": False,
+                "Type": "text",
+            },
+            "Message": {
+                "protocolMessage": {
+                    "key": {
+                        "remoteJid": "120363402083931628@newsletter",
+                        "id": "N-1",
+                    },
+                    "type": "MESSAGE_EDIT",
+                    "editedMessage": {"conversation": "edited post"},
+                }
+            },
+            "IsReal": False,
+        },
+        message_id="NE-1",
     )
     repo = FakeRepository([row])
     ingestion = FakeIngestion()

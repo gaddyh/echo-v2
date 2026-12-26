@@ -443,10 +443,10 @@ def test_protocol_edit_edited_rich_response_content_is_extracted() -> None:
     assert event.text == "תשובה מלאה"
 
 
-def test_non_bot_protocol_edit_keeps_historical_passthrough() -> None:
-    """Scope: a MESSAGE_EDIT of a regular (non-bot) conversation keeps
-    the exact historical behavior — no suppression, no edit extraction,
-    an empty OTHER event (the pre-@bot-support ingestion path)."""
+def test_private_chat_protocol_edit_parses_as_edit() -> None:
+    """Generic edit support: a MESSAGE_EDIT of a private (non-bot)
+    conversation parses as an edit of the target — same contract as a
+    bot edit (the consumer applies it in place)."""
     row = _row(
         {
             "Info": _info(MsgBotInfo={"EditTargetID": "3AF0"}),
@@ -455,6 +455,58 @@ def test_non_bot_protocol_edit_keeps_historical_passthrough() -> None:
                     "key": {"remoteJid": "61280626974807@lid", "id": "3AF0"},
                     "type": "MESSAGE_EDIT",
                     "editedMessage": {"conversation": "edited human text"},
+                    "timestampMs": 1795718131000,
+                }
+            },
+            "IsReal": False,
+        }
+    )
+    event = parse_envelope(row)
+    assert event.edit_target_id == "3AF0"
+    assert event.text == "edited human text"
+    assert event.edit_timestamp is not None
+    assert event.suppress_reason is None
+
+
+def test_group_protocol_edit_parses_as_edit() -> None:
+    row = _row(
+        {
+            "Info": _info(
+                Chat="169776148148341@g.us",
+                Sender="21758421798914@lid",
+                IsGroup=True,
+            ),
+            "Message": {
+                "protocolMessage": {
+                    "key": {"remoteJid": "169776148148341@g.us", "id": "G-7"},
+                    "type": "MESSAGE_EDIT",
+                    "editedMessage": {"conversation": "edited group text"},
+                }
+            },
+            "IsReal": False,
+        }
+    )
+    event = parse_envelope(row)
+    assert event.chat_id == "169776148148341@g.us"
+    assert event.edit_target_id == "G-7"
+    assert event.text == "edited group text"
+
+
+def test_newsletter_protocol_edit_keeps_historical_passthrough() -> None:
+    """Scope: newsletter channels are one-way — a MESSAGE_EDIT of a
+    channel keeps the historical behavior (no suppression, no edit
+    extraction, an empty OTHER event)."""
+    row = _row(
+        {
+            "Info": _info(Chat="120363402083931628@newsletter", IsGroup=False),
+            "Message": {
+                "protocolMessage": {
+                    "key": {
+                        "remoteJid": "120363402083931628@newsletter",
+                        "id": "N-1",
+                    },
+                    "type": "MESSAGE_EDIT",
+                    "editedMessage": {"conversation": "edited post"},
                 }
             },
             "IsReal": False,

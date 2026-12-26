@@ -54,7 +54,7 @@ def _cases() -> list[Any]:
     return [
         case
         for case in dataset.cases
-        if case.family == "bot_ai" and case.chat_id is not None
+        if case.family in ("bot_ai", "edit_bot") and case.chat_id is not None
     ]
 
 

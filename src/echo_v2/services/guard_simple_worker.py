@@ -92,6 +92,28 @@ async def _always_acquired() -> AsyncIterator[bool]:
     yield True
 
 
+def _observed_edit_revisions(
+    conversation: SimpleConversation,
+) -> dict[str, datetime | None]:
+    """The per-message ``edited_at`` values the analysis READ with the
+    batch — the checkpoint's edit fence.
+
+    The analysis commit marks the pending messages processed only when
+    each message's current ``edited_at`` still equals the observed
+    value: a message edited after the analysis read it (a concurrent
+    edit application cleared ``guard_processed_at`` and rewrote the
+    text) fails the fence, the whole outcome rolls back and the retry
+    re-analyzes the edited content — an edit is never incorrectly
+    checkpointed as analyzed. Normal message ingestion never touches
+    ``edited_at``, so concurrent ingestion stays unaffected.
+    """
+    return {
+        message.id: message.edited_at
+        for message in conversation.messages
+        if message.id in conversation.pending_message_ids
+    }
+
+
 class ChildNameResolver(Protocol):
     async def get_user_info_by_id(
         self, user_id: str
@@ -521,6 +543,9 @@ class GuardSimpleAnalysisWorker:
             processed_message_ids=list(
                 prepared.security_conversation.pending_message_ids
             ),
+            processed_edited_at=_observed_edit_revisions(
+                prepared.security_conversation
+            ),
             analyzed_at=datetime.now(timezone.utc),
             judge_job=security_judge_job,
             exposure_assessment=exposure,
@@ -727,6 +752,7 @@ class GuardSimpleAnalysisWorker:
                 child_user_id=chat.child_user_id,
                 chat_id=chat.chat_id,
                 processed_message_ids=list(prepared.skipped_message_ids),
+                processed_edited_at=_observed_edit_revisions(prepared.conversation),
                 analyzed_at=datetime.now(timezone.utc),
             )
             if outcome.status == "missing":
@@ -870,6 +896,7 @@ class GuardSimpleAnalysisWorker:
             target_version=chat.activity_version,
             assessment=assessment,
             processed_message_ids=list(prepared.conversation.pending_message_ids),
+            processed_edited_at=_observed_edit_revisions(prepared.conversation),
             analyzed_at=datetime.now(timezone.utc),
             judge_job=security_judge_job,
             exposure_assessment=exposure,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
@@ -84,6 +85,7 @@ class GuardSimpleAssessmentCommitRepository(Protocol):
         exposure_judge_job: GuardJudgeJobPayload | None = None,
         parent_should_know: bool | None = None,
         cognitive_judge_jobs: list[GuardJudgeJobPayload] | None = None,
+        processed_edited_at: Mapping[str, datetime | None] | None = None,
     ) -> BatchCommitOutcome:
         """Atomically persist one analysis-batch outcome.
 
@@ -106,6 +108,7 @@ class GuardSimpleAssessmentCommitRepository(Protocol):
         chat_id: str,
         processed_message_ids: list[str],
         analyzed_at: datetime,
+        processed_edited_at: Mapping[str, datetime | None] | None = None,
     ) -> BatchCommitOutcome:
         """Atomically mark a contentless batch as handled — no analysis.
 
@@ -425,6 +428,7 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
         exposure_judge_job: GuardJudgeJobPayload | None = None,
         parent_should_know: bool | None = None,
         cognitive_judge_jobs: list[GuardJudgeJobPayload] | None = None,
+        processed_edited_at: Mapping[str, datetime | None] | None = None,
     ) -> BatchCommitOutcome:
         state: GuardChatState | None = await self._state.get(child_user_id, chat_id)
         if state is None:
@@ -525,6 +529,7 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
                 processed_message_ids=processed_message_ids,
                 analyzed_at=analyzed_at,
                 parent_should_know=parent_should_know,
+                processed_edited_at=processed_edited_at,
             )
         except Exception:
             self._assessments.assessments[:] = assessments_before
@@ -556,6 +561,7 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
         chat_id: str,
         processed_message_ids: list[str],
         analyzed_at: datetime,
+        processed_edited_at: Mapping[str, datetime | None] | None = None,
     ) -> BatchCommitOutcome:
         """Mark the contentless selection handled; no analysis, no rows.
 
@@ -570,8 +576,23 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
             raise RuntimeError(
                 "contentless skip commit requires the message repository"
             )
+        if processed_edited_at is not None:
+            # Edit fence (see advance_processing_checkpoint): a message
+            # edited after the selection was read is not marked.
+            current_edited_at = {
+                message.id: message.edited_at
+                for message in self._messages._messages.values()
+            }
+            fenced = [
+                message_id
+                for message_id in processed_message_ids
+                if current_edited_at.get(message_id)
+                == processed_edited_at.get(message_id)
+            ]
+        else:
+            fenced = list(processed_message_ids)
         marked = await self._messages.mark_guard_processed(
-            processed_message_ids, processed_at=analyzed_at
+            fenced, processed_at=analyzed_at
         )
         if marked != len(processed_message_ids):
             raise GuardProcessingIntegrityError(
@@ -792,6 +813,7 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
         processed_message_ids: list[str],
         analyzed_at: datetime,
         parent_should_know: bool | None = None,
+        processed_edited_at: Mapping[str, datetime | None] | None = None,
     ) -> tuple[str, int]:
         state: GuardChatState | None = await self._state.get(child_user_id, chat_id)
         if state is None:
@@ -811,8 +833,26 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
         # Test double: snapshot the processing markers so an integrity failure
         # can emulate the Postgres transactional rollback.
         markers_before = dict(self._messages._guard_processed)
+        if processed_edited_at is not None:
+            # Edit fence: a message whose CURRENT edited_at no longer
+            # equals the observed value was edited after the analysis
+            # read it — it must NOT be marked processed (the rowcount
+            # validation fails and the batch is retried with the
+            # edited content).
+            current_edited_at = {
+                message.id: message.edited_at
+                for message in self._messages._messages.values()
+            }
+            fenced = [
+                message_id
+                for message_id in processed_message_ids
+                if current_edited_at.get(message_id)
+                == processed_edited_at.get(message_id)
+            ]
+        else:
+            fenced = list(processed_message_ids)
         marked = await self._messages.mark_guard_processed(
-            list(processed_message_ids), processed_at=analyzed_at
+            fenced, processed_at=analyzed_at
         )
         if marked != len(processed_message_ids):
             self._messages._guard_processed = markers_before

@@ -739,3 +739,144 @@ async def test_apply_message_edit_repends_guard_analysis():
     assert state_after.next_analysis_at is not None
     assert state_after.next_analysis_at <= edit_at + timedelta(seconds=300)
     assert state_after.pending_since is not None
+
+
+async def test_apply_message_edit_identical_redelivery_is_idempotent():
+    """Idempotency: an identical edit redelivered (same timestamp) is a
+    stale no-op — the text stays correct and NO reanalysis is
+    scheduled (the analysis queue is not bumped)."""
+    service = _make_service()
+    await service.ingest_message(
+        _bot_event("3AF0", text="original"),
+        user_id="user-1",
+        connection_id="conn-uuid-1",
+    )
+    at = datetime(2026, 9, 10, 12, 0, 5, tzinfo=timezone.utc)
+    assert (
+        await service.apply_message_edit(
+            _bot_event("EDIT-1", text="final text", target="3AF0", at=at),
+            user_id="user-1",
+            connection_id="conn-uuid-1",
+        )
+        == "applied"
+    )
+    states = service._chat_state_repo._chats  # type: ignore[attr-defined]
+    version_after_apply = states[("user-1", "867051314767696@bot")].activity_version
+
+    assert (
+        await service.apply_message_edit(
+            _bot_event("EDIT-1", text="final text", target="3AF0", at=at),
+            user_id="user-1",
+            connection_id="conn-uuid-1",
+        )
+        == "stale"
+    )
+    assert (
+        states[("user-1", "867051314767696@bot")].activity_version
+        == version_after_apply
+    ), "an identical redelivery never triggers reanalysis"
+    messages = service._message_repo._messages  # type: ignore[attr-defined]
+    assert next(iter(messages.values())).text == "final text"
+
+
+async def test_apply_message_edit_equal_timestamps_are_deterministic():
+    """Equal edit timestamps resolve deterministically: the first
+    processed edit wins; a different edit with the SAME timestamp is a
+    stale no-op (never flip-flops on redelivery order)."""
+    service = _make_service()
+    await service.ingest_message(
+        _bot_event("3AF0", text="original"),
+        user_id="user-1",
+        connection_id="conn-uuid-1",
+    )
+    at = datetime(2026, 9, 10, 12, 0, 5, tzinfo=timezone.utc)
+    assert (
+        await service.apply_message_edit(
+            _bot_event("EDIT-1", text="first edit", target="3AF0", at=at),
+            user_id="user-1",
+            connection_id="conn-uuid-1",
+        )
+        == "applied"
+    )
+    assert (
+        await service.apply_message_edit(
+            _bot_event("EDIT-2", text="same-ms different edit", target="3AF0", at=at),
+            user_id="user-1",
+            connection_id="conn-uuid-1",
+        )
+        == "stale"
+    )
+    messages = service._message_repo._messages  # type: ignore[attr-defined]
+    assert next(iter(messages.values())).text == "first edit"
+
+
+async def test_apply_message_edit_cannot_cross_chats():
+    """Chat scoping: an edit arriving in one chat never modifies a
+    message of another chat (same connection, colliding message id) —
+    the cross-chat edit is reported missing and retried, the other
+    chat's message and queue untouched."""
+    service = _make_service()
+    other_chat_event = _make_event(
+        chat_id="972508765432@s.whatsapp.net",
+        provider_message_id="3AF0",
+        sender_name="דנה",
+        text="message in another chat",
+    )
+    await service.ingest_message(
+        other_chat_event, user_id="user-1", connection_id="conn-uuid-1"
+    )
+    # The edit claims the bot chat but the target lives in another chat.
+    edit = _make_event(
+        chat_id="867051314767696@bot",
+        provider_message_id="EDIT-1",
+        sender_name="Meta AI",
+        text="cross-chat attempt",
+        timestamp=datetime(2026, 9, 10, 12, 0, 5, tzinfo=timezone.utc),
+    )
+    object.__setattr__(edit, "edit_target_id", "3AF0")
+    object.__setattr__(
+        edit, "edit_timestamp", datetime(2026, 9, 10, 12, 0, 5, tzinfo=timezone.utc)
+    )
+
+    assert (
+        await service.apply_message_edit(
+            edit, user_id="user-1", connection_id="conn-uuid-1"
+        )
+        == "missing"
+    )
+    messages = service._message_repo._messages  # type: ignore[attr-defined]
+    assert next(iter(messages.values())).text == "message in another chat"
+    assert next(iter(messages.values())).edited_at is None
+
+
+async def test_apply_message_edit_preserves_identity_and_timestamp():
+    """A winning edit replaces ONLY the text (and edit bookkeeping):
+    the message's identity, direction, sender attribution, original
+    timestamp and type are preserved."""
+    service = _make_service()
+    await service.ingest_message(
+        _bot_event("3AF0", text="original"),
+        user_id="user-1",
+        connection_id="conn-uuid-1",
+    )
+    messages = service._message_repo._messages  # type: ignore[attr-defined]
+    before = next(iter(messages.values()))
+
+    at = datetime(2026, 9, 10, 12, 0, 5, tzinfo=timezone.utc)
+    assert (
+        await service.apply_message_edit(
+            _bot_event("EDIT-1", text="edited", target="3AF0", at=at),
+            user_id="user-1",
+            connection_id="conn-uuid-1",
+        )
+        == "applied"
+    )
+    after = next(iter(messages.values()))
+    assert after.id == before.id
+    assert after.timestamp == before.timestamp
+    assert after.direction == before.direction
+    assert after.sender_id == before.sender_id
+    assert after.sender_name == before.sender_name
+    assert after.message_type == before.message_type
+    assert after.text == "edited"
+    assert after.edited_at == at

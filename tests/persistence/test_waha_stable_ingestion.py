@@ -4402,3 +4402,239 @@ async def test_terminal_suppressed_edit_record_self_heals_on_sender_code(
         "the stale sender record must clear — the fresh path ingests the"
         " suppressed envelope without any sender identity"
     )
+
+
+async def test_group_chat_edit_pseudonymized_and_applied(
+    session_factory, clean_db
+) -> None:
+    """Generic edit support (group): a participant editing their group
+    message flows through the SAME pseudonymization pipeline — the
+    edited content is model-pseudonymized, the sanitized edit row keeps
+    the protocol shape with the P-labeled editor, and the consumer
+    applies it to the original in place (identity, sender attribution
+    and original timestamp preserved; no duplicate message)."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    edited_text = "נראה מחר בפארק, דני בא איתנו"
+    provider = ReferencePlansProvider(
+        {
+            ("P1", "נראה מחר בפארק"): [],
+            ("P1", edited_text): [
+                {
+                    "surface": "דני",
+                    "occurrence": 1,
+                    "role": "other_person",
+                    "entity_id": "E1",
+                    "evidence_message_id": None,
+                }
+            ],
+        }
+    )
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    original_ts = DAY1
+    edit_ts_ms = 1795718199000
+    batch = [
+        _wire(
+            "wG1",
+            _envelope(
+                jid=CHAT_GROUP, sender=S1_JID, push_name=S1_PUSH, body="נראה מחר בפארק"
+            ),
+            timestamp=original_ts,
+            seq=1,
+        ),
+        _wire(
+            "wG2",
+            json.dumps(
+                {
+                    "Info": {
+                        "Chat": CHAT_GROUP,
+                        "IsFromMe": False,
+                        "IsGroup": True,
+                        "Sender": S1_JID,
+                    },
+                    "Message": {
+                        "protocolMessage": {
+                            "key": {"remoteJid": CHAT_GROUP, "id": "wG1"},
+                            "type": "MESSAGE_EDIT",
+                            "editedMessage": {"conversation": edited_text},
+                            "timestampMs": edit_ts_ms,
+                        }
+                    },
+                    "IsReal": False,
+                },
+                ensure_ascii=False,
+            ),
+            jid=CHAT_GROUP,
+            timestamp=DAY1 + timedelta(seconds=30),
+            seq=2,
+        ),
+    ]
+    outcome = await service.ingest_batch("group-edit-1", batch)
+    assert not outcome.held
+    assert len(outcome.persisted) == 2
+    assert outcome.model_calls >= 1, "the edited content reached the model"
+    assert any(
+        edited_text in json.dumps(payload, ensure_ascii=False)
+        for payload in provider.payloads
+    ), "the edited content was pseudonymized through the model"
+
+    expected_chat = pseudonymized_chat_id(_scope(child_id), "g.us")
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    edit = json.loads(rows["wG2"]["data"])
+    assert edit["Info"]["Sender"] == "P1"
+    assert edit["Message"]["protocolMessage"]["type"] == "MESSAGE_EDIT"
+    assert edit["Message"]["protocolMessage"]["key"]["id"] == "wG1"
+    assert edit["Message"]["protocolMessage"]["timestampMs"] == str(edit_ts_ms)
+    # The edited content is PSEUDONYMIZED in the sanitized row (the
+    # unified namespace renders the E1 entity as its allocated label).
+    assert (
+        edit["Message"]["protocolMessage"]["editedMessage"]["conversation"]
+        == "נראה מחר בפארק, P2 בא איתנו"
+    )
+
+    await _consume(session_factory, expected=2)
+    async with session_factory() as session:
+        message_rows = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT provider_message_id, text, sender_name,"
+                        " timestamp, edited_at FROM messages"
+                        " WHERE chat_id = :c ORDER BY provider_message_id"
+                    ),
+                    {"c": expected_chat},
+                )
+            )
+            .mappings()
+            .all()
+        )
+    assert [row["provider_message_id"] for row in message_rows] == ["wG1"], (
+        "no duplicate conversational message"
+    )
+    row = message_rows[0]
+    assert row["text"] == "נראה מחר בפארק, P2 בא איתנו"
+    assert row["sender_name"] == "P1", "sender attribution preserved"
+    assert row["timestamp"] == original_ts, "original timestamp preserved"
+    assert row["edited_at"] is not None
+
+
+async def test_identical_edit_redelivery_never_reanalyzes(
+    session_factory, clean_db
+) -> None:
+    """Idempotency end-to-end: redelivering the IDENTICAL edit (same
+    transport digest → duplicate ACK; a same-timestamp edit under a new
+    digest → stale no-op) never bumps the analysis queue twice."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(
+        {
+            ("P1", "נראה מחר בפארק"): [],
+            ("P1", "נראה מחר בפארק, דנה מגיעה איתנו"): [],
+        }
+    )
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    batch = [
+        _wire(
+            "wG1",
+            _envelope(
+                jid=CHAT_GROUP, sender=S1_JID, push_name=S1_PUSH, body="נראה מחר בפארק"
+            ),
+            timestamp=DAY1,
+            seq=1,
+        ),
+        _wire(
+            "wG2",
+            json.dumps(
+                {
+                    "Info": {
+                        "Chat": CHAT_GROUP,
+                        "IsFromMe": False,
+                        "IsGroup": True,
+                        "Sender": S1_JID,
+                    },
+                    "Message": {
+                        "protocolMessage": {
+                            "key": {"remoteJid": CHAT_GROUP, "id": "wG1"},
+                            "type": "MESSAGE_EDIT",
+                            "editedMessage": {
+                                "conversation": "נראה מחר בפארק, דנה מגיעה איתנו"
+                            },
+                            "timestampMs": 1795718199000,
+                        }
+                    },
+                    "IsReal": False,
+                },
+                ensure_ascii=False,
+            ),
+            jid=CHAT_GROUP,
+            timestamp=DAY1 + timedelta(seconds=30),
+            seq=2,
+        ),
+    ]
+    await service.ingest_batch("idem-1", batch)
+    await _consume(session_factory, expected=2)
+    async with session_factory() as session:
+        version_one = (
+            await session.execute(
+                text(
+                    "SELECT activity_version FROM chats"
+                    " WHERE chat_id LIKE '%@g.us' AND user_id::text = :u"
+                ),
+                {"u": child_id},
+            )
+        ).scalar_one()
+
+    # Same edit, same timestamp, NEW digest (a revision of the edit row
+    # itself): stale no-op — no re-bump.
+    duplicate = [
+        _wire(
+            "wG2",
+            json.dumps(
+                {
+                    "Info": {
+                        "Chat": CHAT_GROUP,
+                        "IsFromMe": False,
+                        "IsGroup": True,
+                        "Sender": S1_JID,
+                    },
+                    "Message": {
+                        "protocolMessage": {
+                            "key": {"remoteJid": CHAT_GROUP, "id": "wG1"},
+                            "type": "MESSAGE_EDIT",
+                            "editedMessage": {
+                                "conversation": "נראה מחר בפארק, דנה מגיעה איתנו"
+                            },
+                            "timestampMs": 1795718199000,
+                        }
+                    },
+                    "IsReal": False,
+                    "RevisionMarker": 2,
+                },
+                ensure_ascii=False,
+            ),
+            jid=CHAT_GROUP,
+            timestamp=DAY1 + timedelta(seconds=31),
+            seq=3,
+        )
+    ]
+    outcome = await service.ingest_batch("idem-2", duplicate)
+    assert not outcome.held
+    assert len(outcome.persisted) == 1
+    await _consume(session_factory, expected=1)
+    async with session_factory() as session:
+        version_two = (
+            await session.execute(
+                text(
+                    "SELECT activity_version FROM chats"
+                    " WHERE chat_id LIKE '%@g.us' AND user_id::text = :u"
+                ),
+                {"u": child_id},
+            )
+        ).scalar_one()
+    assert version_two == version_one, (
+        "an identical edit redelivery never triggers reanalysis"
+    )
