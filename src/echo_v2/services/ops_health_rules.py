@@ -260,64 +260,164 @@ class OpsHealthRules:
         an unverified connection is a separate yellow warning, never a
         failure.
 
-        Confirmed failures come from the existing cross-provider
-        classifications — ``disconnected`` (blocked/suspended/degraded
-        or a WAHA session/socket mismatch) and ``awaiting_pairing``
-        (re-pairing required) — enriched, for WAHA, with the durable
-        ``waha_session_failures`` records (failure reason, downtime
-        since occurrence, category-based required action). Active
-        records whose user row is not classified as a connection failure
-        still raise (the worker dimension can mask the connection
-        dimension, and unassigned sessions have no user row at all).
+        Confirmed failures are evaluated from the connection's own
+        lifecycle evidence — the persisted status and (WAHA) the session
+        socket status — INDEPENDENTLY of worker and ingestion health,
+        which classify ahead of the connection dimension in the
+        users-table ``monitoring_health`` and would otherwise mask a
+        confirmed failure: ``blocked``/``suspended``/``degraded`` and a
+        non-connected session state while the connection says connected
+        are confirmed failures; ``pairing_required`` on a connection
+        that was established before (WAHA: a durable verified-working
+        stamp; Baileys: the last-authenticated evidence the auth-loss
+        notification uses) is a re-pairing failure, while a connection
+        that never authenticated is INITIAL pairing — an onboarding
+        warning, never a confirmed failure. WAHA rows are enriched with
+        their durable ``waha_session_failures`` record (failure reason,
+        downtime since occurrence, category-based required action), and
+        an active record whose user row did not raise a confirmed
+        failure still raises on its own (unassigned sessions have no
+        user row at all).
+
         Self-recoverable reconnects escalate only when they exceed the
-        existing staleness threshold (stale connecting sessions) —
-        never while auto-reconnect is still within budget.
+        existing recovery threshold AND the connection was established
+        (a reconnection, not initial onboarding): WAHA through the
+        stale connecting-sessions mechanism, Baileys through the
+        connector's reconnect status age. A stalled reconnect never
+        double-alerts with an active failure record for the same
+        session — the record's error already carries that failure and
+        its downtime.
 
         Everything is derived from the live snapshot on every read, so
         issues clear automatically upon verified recovery (a WORKING
         observation for WAHA records, a status transition for the
-        classifications); no state is persisted and connection
-        lifecycle / notification logic is unchanged. The per-user errors
-        replace the former fleet-level upgrade-required count and the
-        client-side pairing-count row (one alert per failure, never
-        two).
+        statuses); no state is persisted and connection lifecycle /
+        notification logic is unchanged. The per-user errors replace the
+        former fleet-level upgrade-required count and the client-side
+        pairing-count row (one alert per failure, never two).
         """
         waha = sections.get("waha_infrastructure") or {}
-        records_by_user: dict[str, dict[str, Any]] = {}
-        unattributed: list[dict[str, Any]] = []
+        records: list[dict[str, Any]] = []
         if waha.get("available"):
-            for record in (waha.get("session_failures") or {}).get("active") or []:
-                if record.get("user_id"):
-                    records_by_user[record["user_id"]] = record
-                else:
-                    unattributed.append(record)
+            records = (waha.get("session_failures") or {}).get("active") or []
+        records_by_user: dict[str, dict[str, Any]] = {}
+        records_by_session: dict[str, dict[str, Any]] = {}
+        unattributed: list[dict[str, Any]] = []
+        for record in records:
+            if record.get("user_id"):
+                records_by_user[record["user_id"]] = record
+            else:
+                unattributed.append(record)
+            if record.get("session"):
+                records_by_session[record["session"]] = record
+        stale_threshold = self._settings.waha_connecting_stale_seconds
+        raised_users: set[str] = set()
         users = sections.get("users") or {}
         if users.get("available"):
             for user in users.get("users", []):
-                health = user.get("monitoring_health")
-                if health == "connection_unverified":
-                    name = user.get("display_name") or user["user_id"][:8]
-                    status = user.get("persisted_status") or "unknown"
+                name = user.get("display_name") or str(user["user_id"])[:8]
+                provider = user.get("provider") or "unknown"
+                status = user.get("persisted_status")
+                socket_status = user.get("socket_status")
+                age = user.get("status_age_seconds")
+                established = (
+                    user.get("last_verified_working_at") is not None
+                    if provider == "waha"
+                    else user.get("last_authenticated_at") is not None
+                )
+                if user.get("monitoring_health") == "connection_unverified":
                     issues.add(
                         _WARNING,
                         "connection_unverified",
                         "users",
-                        f"{name} ({user.get('provider') or 'unknown'}): WhatsApp "
-                        f"connection status is {status} but unverified — no "
-                        "message activity, status change or verified-working "
-                        "stamp within the freshness window "
+                        f"{name} ({provider}): WhatsApp connection status is "
+                        f"{status} but unverified — no message activity, "
+                        "status change or verified-working stamp within the "
+                        "freshness window "
                         f"({_fmt(self._settings.connection_activity_freshness_seconds)}); "
                         "unknown freshness, NOT a confirmed failure. Clears "
                         "automatically once the connection is verified.",
                         user_id=user["user_id"],
                     )
-                elif health in ("disconnected", "awaiting_pairing"):
-                    record = records_by_user.pop(user["user_id"], None)
+                if status in ("blocked", "suspended", "degraded"):
+                    raised_users.add(user["user_id"])
                     issues.add(
                         _CRITICAL,
-                        health,
+                        "disconnected",
                         "users",
-                        _connection_failure_message(user, record),
+                        _connection_failure_message(
+                            name,
+                            provider,
+                            f"Connection status: {status}",
+                            records_by_user.pop(user["user_id"], None),
+                            age,
+                            "investigate",
+                        ),
+                        user_id=user["user_id"],
+                    )
+                elif status == "pairing_required":
+                    if established:
+                        raised_users.add(user["user_id"])
+                        issues.add(
+                            _CRITICAL,
+                            "awaiting_pairing",
+                            "users",
+                            _connection_failure_message(
+                                name,
+                                provider,
+                                "Device pairing required",
+                                records_by_user.pop(user["user_id"], None),
+                                age,
+                                "parent must re-pair",
+                            ),
+                            user_id=user["user_id"],
+                        )
+                    else:
+                        issues.add(
+                            _WARNING,
+                            "initial_pairing",
+                            "users",
+                            f"{name} ({provider}): initial device pairing "
+                            f"pending for {_fmt(age)} — onboarding, not a "
+                            "confirmed connection failure.",
+                            user_id=user["user_id"],
+                        )
+                elif (
+                    status == "connected"
+                    and socket_status is not None
+                    and socket_status != "connected"
+                ):
+                    raised_users.add(user["user_id"])
+                    issues.add(
+                        _CRITICAL,
+                        "disconnected",
+                        "users",
+                        _connection_failure_message(
+                            name,
+                            provider,
+                            f"Session status: {socket_status}",
+                            records_by_user.pop(user["user_id"], None),
+                            age,
+                            "investigate",
+                        ),
+                        user_id=user["user_id"],
+                    )
+                elif (
+                    provider == "baileys"
+                    and status in ("provisioning", "connecting")
+                    and established
+                    and age is not None
+                    and age > stale_threshold
+                ):
+                    raised_users.add(user["user_id"])
+                    issues.add(
+                        _CRITICAL,
+                        "connecting_stale",
+                        "users",
+                        f"{name} ({provider}): reconnect stalled — connection "
+                        f"status {status} for {_fmt(age)}, beyond the "
+                        f"{_fmt(stale_threshold)} recovery threshold. Required "
+                        "action: investigate the connector reconnect.",
                         user_id=user["user_id"],
                     )
         for record in (*records_by_user.values(), *unattributed):
@@ -333,7 +433,15 @@ class OpsHealthRules:
             )
         connecting = waha.get("connecting_sessions") or {}
         for item in connecting.get("sessions") or []:
-            if not item.get("stale"):
+            if not item.get("stale") or not item.get("established"):
+                continue
+            # One alert per session: an active failure record already
+            # carries this session's failure and its downtime, and a
+            # user row that raised a confirmed failure covers the same
+            # connection.
+            if item.get("session") in records_by_session:
+                continue
+            if item.get("user_id") in raised_users:
                 continue
             name = item.get("display_name") or item.get("session") or "session"
             issues.add(
@@ -620,14 +728,14 @@ def _fmt(seconds: float | None) -> str:
 
 
 def _connection_failure_message(
-    user: dict[str, Any], record: dict[str, Any] | None
+    name: str,
+    provider: str,
+    reason: str,
+    record: dict[str, Any] | None,
+    status_age: Any,
+    fallback_action: str,
 ) -> str:
     """Affected user, provider, failure reason, downtime, required action."""
-    name = user.get("display_name") or str(user["user_id"])[:8]
-    provider = user.get("provider") or "unknown"
-    reason = user.get("monitoring_health_reason") or (
-        f"Connection status: {user.get('persisted_status')}"
-    )
     if record is not None:
         detail = str(record.get("event") or record.get("category") or "failure")
         if record.get("reason"):
@@ -636,12 +744,8 @@ def _connection_failure_message(
         downtime = record.get("age_seconds")
         action = record.get("required_action") or "investigate"
     else:
-        downtime = user.get("status_age_seconds")
-        action = (
-            "parent must re-pair"
-            if user.get("monitoring_health") == "awaiting_pairing"
-            else "investigate"
-        )
+        downtime = status_age
+        action = fallback_action
     return (
         f"{name} ({provider}): {reason}. Downtime {_fmt(downtime)}; "
         f"required action: {action}."

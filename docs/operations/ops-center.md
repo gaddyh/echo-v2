@@ -317,24 +317,41 @@ surfaces. For AI-cost metric semantics, see
 - **Attention Required — confirmed connection failures** (the
   `OpsHealthRules` connection-health rule): every ACTIVE, confirmed
   socket failure raises a red (critical) issue per affected user,
-  reusing the existing classifications and durable records — no new
-  monitoring mechanism. `disconnected` (blocked/suspended/degraded
-  or a WAHA session/socket mismatch) and `awaiting_pairing`
-  (re-pairing required) cover both providers; WAHA rows are enriched
-  with their active `waha_session_failures` record (failure reason,
-  downtime since occurrence, category-based required action:
-  upgrade required / re-pairing required / investigate), and an
-  active record whose user row is not classified as a connection
-  failure still raises on its own (the worker dimension can mask
-  the connection dimension; unassigned sessions have no user row).
-  Self-recoverable reconnects escalate only when they exceed the
-  existing staleness threshold — stale `connecting_sessions` raise
-  `connecting_stale` (downtime = connecting duration). Every message
-  shows the affected user, provider, failure reason, downtime and
-  required action. All of it is derived from the live snapshot on
-  every read — nothing is persisted — so errors clear automatically
-  upon verified recovery (a WORKING observation for WAHA records, a
-  status transition for classifications); connection lifecycle and
+  reusing the existing lifecycle evidence and durable records — no
+  new monitoring mechanism. The evaluation reads the connection's
+  own persisted status and (WAHA) session socket status, INDEPENDENT
+  of worker and ingestion health — dimensions that classify ahead of
+  the connection in the users-table `monitoring_health` and would
+  otherwise mask a confirmed failure (a blocked connection on a
+  worker-offline user still raises). `blocked`/`suspended`/`degraded`
+  and a non-connected session state while the connection says
+  connected are confirmed failures; `pairing_required` is a
+  RE-PAIRING failure only on a connection that was established
+  before (WAHA: the session's durable `last_working_at` stamp — the
+  same `ever_connected` evidence the lifecycle classification uses;
+  Baileys: `last_authenticated_at`, the evidence the auth-loss
+  notification uses) — initial pairing on a never-authenticated
+  connection is onboarding, a separate yellow `initial_pairing`
+  warning, never a failure. WAHA rows are enriched with their active
+  `waha_session_failures` record (failure reason, downtime since
+  occurrence, category-based required action: upgrade required /
+  re-pairing required / investigate), and an active record whose user
+  row did not raise a confirmed failure still raises on its own
+  (unassigned sessions have no user row). Self-recoverable
+  RECONNECTIONS of established connections escalate only when they
+  exceed the existing recovery threshold
+  (`WAHA_CONNECTING_STALE_SECONDS`, shared by both providers): WAHA
+  through the stale connecting-sessions mechanism, Baileys through
+  the connector's reconnect status age — within budget, or during
+  initial onboarding, a connecting/provisioning connection never
+  alerts. A stalled reconnect never double-alerts with an active
+  failure record for the same session (the record's error already
+  carries that failure and its downtime). Every message shows the
+  affected user, provider, failure reason, downtime and required
+  action. All of it is derived from the live snapshot on every read
+  — nothing is persisted — so errors clear automatically upon
+  verified recovery (a WORKING observation for WAHA records, a
+  status transition for the rest); connection lifecycle and
   notification logic are unchanged. One alert per failure, never
   two: the former fleet-level `waha_upgrade_required` count rule and
   the client-side users-awaiting-pairing row were removed in favor
@@ -412,9 +429,10 @@ surfaces. For AI-cost metric semantics, see
   list, where a session connecting longer than
   `WAHA_CONNECTING_STALE_SECONDS` (default 600) is flagged stale — the
   escalation path for self-recovery that exceeds the threshold (a
-  stale connecting session also raises the red `connecting_stale`
-  Attention Required error; connecting entries carry the same user
-  attribution). The
+  stale connecting session of an ESTABLISHED connection also raises
+  the red `connecting_stale` Attention Required error — a
+  reconnection, never initial onboarding; connecting entries carry
+  the same user attribution plus the `established` flag). The
   unified Errors & Incidents view also carries session failures as
   `waha_session` rows (`failure_<category>` categories, `active` /
   `recovered` states).

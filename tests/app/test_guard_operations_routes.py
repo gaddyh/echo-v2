@@ -1136,14 +1136,15 @@ def test_admin_page_desktop_refactor_structure() -> None:
 
 def test_admin_page_labels_connection_attention_issues() -> None:
     """Confirmed connection failures render as red (critical) Attention
-    Required issues and connection_unverified as a yellow warning: the
-    categories carry human labels (the users-table classification
-    vocabulary plus the connecting-stale escalation), and the removed
-    duplicate alerts (client-side pairing row, fleet upgrade count)
-    stay gone — one alert per failure."""
+    Required issues and connection_unverified / initial pairing as
+    yellow warnings: the categories carry human labels (the
+    users-table classification vocabulary plus the connecting-stale
+    escalation), and the removed duplicate alerts (client-side pairing
+    row, fleet upgrade count) stay gone — one alert per failure."""
     page = ADMIN_DASHBOARD_PAGE
     assert "disconnected:'Disconnected'" in page
     assert "awaiting_pairing:'Re-pairing required'" in page
+    assert "initial_pairing:'Initial pairing'" in page
     assert "connecting_stale:'Reconnect stalled'" in page
     assert "connection_unverified:'Unverified socket'" in page
     # Critical severity is the red error styling in the existing issue

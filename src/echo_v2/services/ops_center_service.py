@@ -277,6 +277,9 @@ class OpsCenterSettings:
     waha_message_lease_seconds: int = 60
     waha_command_max_attempts: int = 5
     waha_command_lease_seconds: int = 120
+    #: Reconnect recovery budget for stalled RECONNECTIONS of established
+    #: connections — shared by both providers (WAHA: whatsmeow
+    #: auto-reconnect sessions; Baileys: connector reconnect status age).
     waha_connecting_stale_seconds: float = 600.0
     #: How recent a positive liveness signal (message activity, a status
     #: change, or a verified-working stamp) must be for an event-driven
@@ -1449,6 +1452,7 @@ class OpsCenterService:
                    EXTRACT(EPOCH FROM (:now - s.last_status_at))
                        AS connecting_seconds,
                    s.user_id::text AS user_id,
+                   s.last_working_at,
                    u.first_name, u.phone_number
               FROM waha_sessions s
               LEFT JOIN users u ON u.id = s.user_id
@@ -1467,6 +1471,11 @@ class OpsCenterService:
                     row["connecting_seconds"] is not None
                     and row["connecting_seconds"] > stale_seconds
                 ),
+                # The same ever_connected evidence the lifecycle
+                # classification uses: a session that has verifiably
+                # WORKED before is reconnecting; one that never did is
+                # still onboarding.
+                "established": row["last_working_at"] is not None,
                 "user_id": row["user_id"],
                 "display_name": (
                     row["first_name"] or _mask_phone(row["phone_number"])

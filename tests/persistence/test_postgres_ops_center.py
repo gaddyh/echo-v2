@@ -3179,36 +3179,362 @@ async def test_users_connection_health_liveness_semantics(
     assert snapshot["sections"]["users"]["activity_freshness_seconds"] == (86400.0)
 
 
+async def _seed_connection_lifecycle(
+    session_factory,
+    *,
+    provider: str,
+    status: str,
+    established: bool,
+    status_age: timedelta,
+    recent_message: bool = False,
+) -> tuple[str, str]:
+    """Seed one user connection in the given lifecycle shape and return
+    (user_id, connection_id). ``established`` marks a connection that
+    verifiably worked before (WAHA: the session's durable
+    last_working_at stamp; Baileys: last_authenticated_at — the same
+    evidence the lifecycle classification and auth-loss notification
+    use)."""
+    user = await insert_user(session_factory, "+972500000120")
+    await _exec(
+        session_factory,
+        "UPDATE users SET first_name = 'Casey' WHERE id = CAST(:id AS uuid)",
+        {"id": user},
+    )
+    conn = await insert_connection(session_factory, user, provider, status, "case-1")
+    await _age_connection_status(session_factory, conn, status_age)
+    if provider == "waha":
+        await insert_worker(session_factory, "worker-case", active_sessions=1)
+        session_status = {
+            "connected": "connected",
+            "connecting": "connecting",
+            "provisioning": "connecting",
+            "unknown": "connected",
+        }.get(status, status)
+        await _exec(
+            session_factory,
+            """
+            INSERT INTO waha_sessions (session_name, user_id, worker_id, status,
+                raw_status, last_status_at, last_working_at, event_seq, created_at)
+            VALUES ('case-1', :user, 'worker-case', :status, 'WORKING',
+                    :at, :worked, 2, :at)
+            """,
+            {
+                "user": user,
+                "status": session_status,
+                "at": NOW - status_age,
+                "worked": (
+                    NOW - status_age - timedelta(hours=1) if established else None
+                ),
+            },
+        )
+    elif established:
+        await _exec(
+            session_factory,
+            """
+            UPDATE whatsapp_connections SET last_authenticated_at = :at
+             WHERE id = CAST(:id AS uuid)
+            """,
+            {"at": NOW - status_age - timedelta(hours=1), "id": conn},
+        )
+    if recent_message:
+        await _insert_message_full(
+            session_factory,
+            user_id=user,
+            connection_id=conn,
+            timestamp=NOW - timedelta(hours=1),
+        )
+    return user, conn
+
+
+# (id, status, established, recent message, status age, expected category,
+#  expected severity) — the expectation is provider-independent: WAHA and
+# Baileys reach the same classification through their own lifecycle
+# evidence (WAHA: the session-scoped connecting list; Baileys: the
+# connector's reconnect status age).
+_LIFECYCLE_CASES = [
+    ("connected-verified", "connected", True, True, timedelta(hours=1), None, None),
+    (
+        "connected-unverified",
+        "connected",
+        True,
+        False,
+        timedelta(hours=48),
+        "connection_unverified",
+        "warning",
+    ),
+    (
+        "connecting-stalled-reconnect",
+        "connecting",
+        True,
+        False,
+        timedelta(minutes=20),
+        "connecting_stale",
+        "critical",
+    ),
+    (
+        "connecting-within-budget",
+        "connecting",
+        True,
+        False,
+        timedelta(minutes=2),
+        None,
+        None,
+    ),
+    (
+        "connecting-initial-onboarding",
+        "connecting",
+        False,
+        False,
+        timedelta(minutes=20),
+        None,
+        None,
+    ),
+    (
+        "provisioning-stalled-reconnect",
+        "provisioning",
+        True,
+        False,
+        timedelta(minutes=20),
+        "connecting_stale",
+        "critical",
+    ),
+    (
+        "pairing-re-established",
+        "pairing_required",
+        True,
+        False,
+        timedelta(minutes=30),
+        "awaiting_pairing",
+        "critical",
+    ),
+    (
+        "pairing-initial",
+        "pairing_required",
+        False,
+        False,
+        timedelta(minutes=30),
+        "initial_pairing",
+        "warning",
+    ),
+    ("blocked", "blocked", True, False, timedelta(hours=2), "disconnected", "critical"),
+    (
+        "suspended",
+        "suspended",
+        True,
+        False,
+        timedelta(hours=2),
+        "disconnected",
+        "critical",
+    ),
+    (
+        "degraded",
+        "degraded",
+        True,
+        False,
+        timedelta(hours=2),
+        "disconnected",
+        "critical",
+    ),
+    ("unknown-status", "unknown", True, False, timedelta(hours=2), None, None),
+]
+
+
+@pytest.mark.parametrize("provider", ["waha", "baileys"])
+@pytest.mark.parametrize(
+    "case_id,status,established,recent_message,status_age,category,severity",
+    _LIFECYCLE_CASES,
+    ids=[case[0] for case in _LIFECYCLE_CASES],
+)
+async def test_connection_attention_classifications_from_real_rows(
+    session_factory,
+    clean_db,
+    provider: str,
+    case_id: str,
+    status: str,
+    established: bool,
+    recent_message: bool,
+    status_age: timedelta,
+    category: str | None,
+    severity: str | None,
+) -> None:
+    """The connection-health classifications are verified against real
+    persisted rows for BOTH providers and every connection state:
+    confirmed failures (blocked/suspended/degraded, re-pairing of an
+    established connection, session/socket mismatch) raise red errors;
+    initial pairing and an unverified connection raise yellow warnings;
+    stalled reconnections of established connections escalate beyond
+    the recovery threshold while in-budget reconnects and initial
+    onboarding never alert."""
+    user, _ = await _seed_connection_lifecycle(
+        session_factory,
+        provider=provider,
+        status=status,
+        established=established,
+        status_age=status_age,
+        recent_message=recent_message,
+    )
+    service = _service(session_factory)
+    snapshot = await service.snapshot(period="24h")
+    health = OpsHealthRules(service._settings).evaluate(snapshot)
+    connection_categories = {
+        "disconnected",
+        "awaiting_pairing",
+        "initial_pairing",
+        "connecting_stale",
+        "connection_unverified",
+    }
+    matches = [
+        (i["category"], i["severity"])
+        for i in health["issues"]
+        if i["category"] in connection_categories
+    ]
+    if category is None:
+        assert matches == []
+        return
+    assert matches == [(category, severity)]
+    issue = next(i for i in health["issues"] if i["category"] == category)
+    assert issue["user_id"] == user
+
+
+async def test_confirmed_failure_independent_of_worker_health(
+    session_factory, clean_db
+) -> None:
+    """A WAHA user whose worker is OFFLINE while the connection is
+    blocked raises BOTH the worker alert and the confirmed connection
+    failure — the connection evaluation reads the connection's own
+    lifecycle evidence, never the collapsed users-table classification
+    (which classifies the worker dimension first and would mask the
+    failure)."""
+    child = await insert_user(session_factory, "+972500000121")
+    conn = await insert_connection(
+        session_factory, child, "waha", "blocked", "masked-1"
+    )
+    await insert_worker(
+        session_factory, "worker-masked", last_seen_at=NOW - timedelta(hours=1)
+    )
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO waha_sessions (session_name, user_id, worker_id, status,
+            raw_status, last_status_at, last_working_at, event_seq, created_at)
+        VALUES ('masked-1', :user, 'worker-masked', 'blocked', 'FAILED',
+                :at, :worked, 2, :at)
+        """,
+        {
+            "user": child,
+            "at": NOW - timedelta(hours=2),
+            "worked": NOW - timedelta(hours=3),
+        },
+    )
+    await _age_connection_status(session_factory, conn, timedelta(hours=2))
+
+    service = _service(session_factory)
+    snapshot = await service.snapshot(period="24h")
+    # The users-table classification is masked by the worker dimension…
+    row = next(
+        u for u in snapshot["sections"]["users"]["users"] if u["user_id"] == child
+    )
+    assert row["monitoring_health"] == "worker_offline"
+    # …but the health rules raise BOTH dimensions independently.
+    health = OpsHealthRules(service._settings).evaluate(snapshot)
+    categories = {(i["category"], i.get("user_id")) for i in health["issues"]}
+    assert ("worker_offline", None) in categories
+    assert ("disconnected", child) in categories
+    blocked = next(i for i in health["issues"] if i["category"] == "disconnected")
+    assert blocked["severity"] == "critical"
+    assert "Connection status: blocked" in blocked["message"]
+
+
+async def test_record_and_stalled_reconnect_deduplicated_for_same_session(
+    session_factory, clean_db
+) -> None:
+    """A session with an active failure record that is ALSO stale
+    connecting raises exactly ONE red error — the record's (it carries
+    the failure reason, downtime since occurrence and required action);
+    the stalled-reconnect alert never double-alerts the same session."""
+    child = await insert_user(session_factory, "+972500000122")
+    await insert_connection(session_factory, child, "waha", "connecting", "both-1")
+    await insert_worker(session_factory, "worker-both", active_sessions=1)
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO waha_sessions (session_name, user_id, worker_id, status,
+            raw_status, last_status_at, last_working_at, event_seq, created_at)
+        VALUES ('both-1', :user, 'worker-both', 'connecting', 'STARTING',
+                :at, :worked, 2, :at)
+        """,
+        {
+            "user": child,
+            "at": NOW - timedelta(minutes=20),
+            "worked": NOW - timedelta(hours=2),
+        },
+    )
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO waha_session_failures (session_name, occurred_at,
+            event_type, worker_id, error_code, reason, category,
+            notify_disconnected, created_at, updated_at)
+        VALUES ('both-1', :at, 'LoggedOut', 'worker-both', 401,
+                'device removed', 'repair_required', TRUE, :at, :at)
+        """,
+        {"at": NOW - timedelta(minutes=25)},
+    )
+
+    service = _service(session_factory)
+    snapshot = await service.snapshot(period="24h")
+    health = OpsHealthRules(service._settings).evaluate(snapshot)
+    connection_issues = [
+        i
+        for i in health["issues"]
+        if i["category"]
+        in (
+            "disconnected",
+            "awaiting_pairing",
+            "connecting_stale",
+            "connection_unverified",
+        )
+    ]
+    # Exactly one alert for the session: the record-based one.
+    assert len(connection_issues) == 1
+    issue = connection_issues[0]
+    assert issue["category"] == "awaiting_pairing"
+    assert issue["user_id"] == child
+    assert "LoggedOut: device removed" in issue["message"]
+    assert "parent must re-pair (credentials deleted)" in issue["message"]
+
+
 async def test_confirmed_connection_failures_raise_attention_errors_and_clear(
     session_factory, clean_db
 ) -> None:
     """Active, confirmed socket failures raise red (critical) Attention
     Required errors for both providers — reusing the connection-health
-    classifications and the durable WAHA failure records (re-pairing
-    required here; upgrade required and other failures raise through
-    the same record path) plus the self-recoverable staleness
-    escalation — each showing the affected user, provider, failure
-    reason, downtime and required action. connection_unverified stays a
-    separate yellow warning, never a failure. Everything is derived on
-    read, so verified recovery clears the errors automatically."""
+    lifecycle evidence and the durable WAHA failure records — while
+    initial pairing and an unverified connection stay yellow warnings.
+    Everything is derived on read, so verified recovery clears the
+    errors automatically."""
     dana = await insert_user(session_factory, "+972500000110")
     alex = await insert_user(session_factory, "+972500000111")
     roni = await insert_user(session_factory, "+972500000112")
     maya = await insert_user(session_factory, "+972500000113")
+    noa = await insert_user(session_factory, "+972500000114")
+    ben = await insert_user(session_factory, "+972500000115")
     for user_id, name in (
         (dana, "Dana"),
         (alex, "Alex"),
         (roni, "Roni"),
         (maya, "Maya"),
+        (noa, "Noa"),
+        (ben, "Ben"),
     ):
         await _exec(
             session_factory,
             "UPDATE users SET first_name = :name WHERE id = CAST(:id AS uuid)",
             {"id": user_id, "name": name},
         )
-    await insert_worker(session_factory, "worker-c", active_sessions=2)
-    # Dana (WAHA): classified failure + durable repair_required record —
-    # one enriched error, never two.
+    await insert_worker(session_factory, "worker-c", active_sessions=3)
+    # Dana (WAHA): established connection that lost its pairing + a
+    # durable repair_required record — one enriched error, never two.
     dana_conn = await insert_connection(
         session_factory, dana, "waha", "pairing_required", "echo-dana"
     )
@@ -3216,11 +3542,15 @@ async def test_confirmed_connection_failures_raise_attention_errors_and_clear(
         session_factory,
         """
         INSERT INTO waha_sessions (session_name, user_id, worker_id, status,
-            raw_status, last_status_at, event_seq, created_at)
+            raw_status, last_status_at, last_working_at, event_seq, created_at)
         VALUES ('echo-dana', :user, 'worker-c', 'pairing_required', 'FAILED',
-                :at, 3, :at)
+                :at, :worked, 3, :at)
         """,
-        {"user": dana, "at": NOW - timedelta(minutes=30)},
+        {
+            "user": dana,
+            "at": NOW - timedelta(minutes=30),
+            "worked": NOW - timedelta(hours=3),
+        },
     )
     await _exec(
         session_factory,
@@ -3235,12 +3565,21 @@ async def test_confirmed_connection_failures_raise_attention_errors_and_clear(
     )
     await _age_connection_status(session_factory, dana_conn, timedelta(minutes=30))
     # Alex (Baileys): confirmed failure without any record — the
-    # classification carries the error alone.
+    # lifecycle status carries the error alone.
     alex_conn = await insert_connection(
         session_factory, alex, "baileys", "blocked", "unv-b"
     )
+    await _exec(
+        session_factory,
+        """
+        UPDATE whatsapp_connections SET last_authenticated_at = :at
+         WHERE id = CAST(:id AS uuid)
+        """,
+        {"at": NOW - timedelta(hours=3), "id": alex_conn},
+    )
     await _age_connection_status(session_factory, alex_conn, timedelta(hours=2))
-    # Roni (WAHA): self-recoverable reconnect exceeding the threshold.
+    # Roni (WAHA): established session whose self-recovery exceeded the
+    # reconnect threshold.
     roni_conn = await insert_connection(
         session_factory, roni, "waha", "connecting", "echo-roni"
     )
@@ -3249,17 +3588,40 @@ async def test_confirmed_connection_failures_raise_attention_errors_and_clear(
         session_factory,
         """
         INSERT INTO waha_sessions (session_name, user_id, worker_id, status,
-            raw_status, last_status_at, event_seq, created_at)
+            raw_status, last_status_at, last_working_at, event_seq, created_at)
         VALUES ('echo-roni', :user, 'worker-c', 'connecting', 'STARTING',
-                :at, 2, :at)
+                :at, :worked, 2, :at)
         """,
-        {"user": roni, "at": NOW - timedelta(minutes=20)},
+        {
+            "user": roni,
+            "at": NOW - timedelta(minutes=20),
+            "worked": NOW - timedelta(hours=2),
+        },
     )
+    # Ben (Baileys): established connection whose connector reconnect
+    # stalled beyond the recovery threshold.
+    ben_conn = await insert_connection(
+        session_factory, ben, "baileys", "connecting", "unv-ben"
+    )
+    await _exec(
+        session_factory,
+        """
+        UPDATE whatsapp_connections SET last_authenticated_at = :at
+         WHERE id = CAST(:id AS uuid)
+        """,
+        {"at": NOW - timedelta(hours=3), "id": ben_conn},
+    )
+    await _age_connection_status(session_factory, ben_conn, timedelta(minutes=20))
     # Maya (Baileys): unverified connection — a WARNING, never red.
     maya_conn = await insert_connection(
         session_factory, maya, "baileys", "connected", "unv-m"
     )
     await _age_connection_status(session_factory, maya_conn, timedelta(hours=48))
+    # Noa (Baileys): initial pairing — onboarding, never a failure.
+    noa_conn = await insert_connection(
+        session_factory, noa, "baileys", "pairing_required", "unv-n"
+    )
+    await _age_connection_status(session_factory, noa_conn, timedelta(minutes=10))
 
     service = _service(session_factory)
     snapshot = await service.snapshot(period="24h")
@@ -3268,7 +3630,7 @@ async def test_confirmed_connection_failures_raise_attention_errors_and_clear(
     by_category: dict[str, list] = {}
     for issue in health["issues"]:
         by_category.setdefault(issue["category"], []).append(issue)
-    # Dana: ONE enriched error (record + classification, no duplicate).
+    # Dana: ONE enriched error (record + lifecycle status, no duplicate).
     dana_issues = by_category.get("awaiting_pairing", [])
     assert len(dana_issues) == 1
     dana_issue = dana_issues[0]
@@ -3283,7 +3645,7 @@ async def test_confirmed_connection_failures_raise_attention_errors_and_clear(
         "parent must re-pair (credentials deleted)",
     ):
         assert expected in dana_issue["message"]
-    # Alex: classification-carried error with reason, downtime, action.
+    # Alex: lifecycle-carried error with reason, downtime, action.
     alex_issue = by_category["disconnected"][0]
     assert alex_issue["severity"] == "critical"
     assert alex_issue["user_id"] == alex
@@ -3295,20 +3657,29 @@ async def test_confirmed_connection_failures_raise_attention_errors_and_clear(
         "required action: investigate",
     ):
         assert expected in alex_issue["message"]
-    # Roni: self-recovery exceeded the existing threshold.
-    roni_issue = by_category["connecting_stale"][0]
-    assert roni_issue["severity"] == "critical"
-    assert roni_issue["user_id"] == roni
+    # Roni and Ben: stalled reconnections (WAHA session mechanism and
+    # Baileys connector status age) beyond the recovery threshold.
+    stalled = {i["user_id"]: i for i in by_category["connecting_stale"]}
+    assert set(stalled) == {roni, ben}
+    roni_issue = stalled[roni]
     for expected in ("Roni", "20m", "10m", "Required action: investigate"):
         assert expected in roni_issue["message"]
-    # Maya: yellow warning, explicitly not a confirmed failure.
+    ben_issue = stalled[ben]
+    for expected in ("Ben", "baileys", "20m", "10m", "connector reconnect"):
+        assert expected in ben_issue["message"]
+    # Maya and Noa: yellow warnings, explicitly not confirmed failures.
     maya_issue = by_category["connection_unverified"][0]
     assert maya_issue["severity"] == "warning"
+    assert maya_issue["user_id"] == maya
     assert "NOT a confirmed failure" in maya_issue["message"]
+    noa_issue = by_category["initial_pairing"][0]
+    assert noa_issue["severity"] == "warning"
+    assert noa_issue["user_id"] == noa
+    assert "not a confirmed connection failure" in noa_issue["message"]
 
-    # Verified recovery clears every error automatically (nothing is
-    # persisted by the rules; recovery is a WORKING observation for the
-    # WAHA record, a status transition for the classifications).
+    # Verified recovery clears every error and warning automatically
+    # (nothing is persisted by the rules; recovery is a WORKING
+    # observation for the WAHA record, a status transition for the rest).
     await _exec(
         session_factory,
         """
@@ -3324,13 +3695,16 @@ async def test_confirmed_connection_failures_raise_attention_errors_and_clear(
         UPDATE whatsapp_connections
            SET connection_status = 'connected', updated_at = :at
          WHERE id IN (CAST(:dana AS uuid), CAST(:alex AS uuid),
-                      CAST(:roni AS uuid))
+                      CAST(:roni AS uuid), CAST(:ben AS uuid),
+                      CAST(:noa AS uuid))
         """,
         {
             "at": NOW - timedelta(minutes=1),
             "dana": dana_conn,
             "alex": alex_conn,
             "roni": roni_conn,
+            "ben": ben_conn,
+            "noa": noa_conn,
         },
     )
     await _exec(
@@ -3358,6 +3732,7 @@ async def test_confirmed_connection_failures_raise_attention_errors_and_clear(
         in (
             "disconnected",
             "awaiting_pairing",
+            "initial_pairing",
             "connecting_stale",
             "connection_unverified",
         )
