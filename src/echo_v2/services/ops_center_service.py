@@ -2243,6 +2243,29 @@ class OpsCenterService:
             }
         baileys = await self._baileys_ingestion(session, since)
         trends = await self._ingestion_trends(session, since, now)
+        edit_outcomes = await self._rows(
+            session,
+            """
+            SELECT status AS outcome, count(*) AS count
+              FROM pipeline_events
+             WHERE pipeline = 'waha_ingestion'
+               AND event_name = 'waha.edit.outcome'
+               AND created_at >= :since
+             GROUP BY status ORDER BY count DESC, status
+            """,
+            {"since": since},
+        )
+        edit_retry_exhausted = await self._one(
+            session,
+            """
+            SELECT count(*) AS exhausted
+              FROM pipeline_events
+             WHERE pipeline = 'waha_ingestion'
+               AND event_name = 'waha.edit.retry_exhausted'
+               AND created_at >= :since
+            """,
+            {"since": since},
+        )
         return {
             "available": True,
             "waha_inbox": {
@@ -2251,6 +2274,8 @@ class OpsCenterService:
                 "batch_delivery": batch_stats,
                 "rejected": rejected,
                 "latency": latency,
+                "edit_outcomes": edit_outcomes,
+                "edit_retry_exhausted": edit_retry_exhausted["exhausted"],
                 "notes": (
                     "Windowed counters cover the selected period; 'current' "
                     "keys are live state. whatsapp_to_receipt and "
@@ -2259,7 +2284,14 @@ class OpsCenterService:
                     "10 min device lag) — do not read it as live-delivery "
                     "latency. claim_to_completion needs rows processed "
                     "after the claimed_at/processed_at columns were added; "
-                    "older rows have no sample."
+                    "older rows have no sample. edit_outcomes are the "
+                    "diagnostic edit results: edit_encrypted rows are "
+                    "UNRESOLVED EVIDENCE (end-to-end-encrypted replacement "
+                    "content the provider cannot currently supply — under "
+                    "investigation in the WAHA/GOWS lab), never successfully "
+                    "processed messages; edit_unresolved/edit_unsupported/"
+                    "edit_malformed/edit_missing_target are edits that can "
+                    "never be applied to a target."
                 ),
             },
             "baileys_inbox": baileys,

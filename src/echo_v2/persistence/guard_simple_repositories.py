@@ -32,6 +32,19 @@ class GuardProcessingIntegrityError(RuntimeError):
     """Fewer messages were marked processed than were selected for the batch."""
 
 
+class GuardAnalysisContextConflictError(GuardProcessingIntegrityError):
+    """A message revision changed while its analysis batch was in flight.
+
+    An EXPECTED concurrency conflict (a concurrent edit application
+    rewrote a message the analysis had already consumed — pending or
+    previously-processed context alike), not a technical failure: the
+    commit rejects the obsolete outcome atomically (nothing persisted,
+    no notifications, no judge jobs) and the retry re-analyzes with the
+    updated context on the schedule the edit itself re-armed. The worker
+    records it as a distinct operational event, never as a failure.
+    """
+
+
 @dataclass(frozen=True)
 class BatchCommitOutcome:
     """The result of atomically persisting one analysis-batch outcome."""
@@ -85,7 +98,7 @@ class GuardSimpleAssessmentCommitRepository(Protocol):
         exposure_judge_job: GuardJudgeJobPayload | None = None,
         parent_should_know: bool | None = None,
         cognitive_judge_jobs: list[GuardJudgeJobPayload] | None = None,
-        processed_edited_at: Mapping[str, datetime | None] | None = None,
+        observed_edited_at: Mapping[str, datetime | None] | None = None,
     ) -> BatchCommitOutcome:
         """Atomically persist one analysis-batch outcome.
 
@@ -108,7 +121,7 @@ class GuardSimpleAssessmentCommitRepository(Protocol):
         chat_id: str,
         processed_message_ids: list[str],
         analyzed_at: datetime,
-        processed_edited_at: Mapping[str, datetime | None] | None = None,
+        observed_edited_at: Mapping[str, datetime | None] | None = None,
     ) -> BatchCommitOutcome:
         """Atomically mark a contentless batch as handled — no analysis.
 
@@ -428,11 +441,19 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
         exposure_judge_job: GuardJudgeJobPayload | None = None,
         parent_should_know: bool | None = None,
         cognitive_judge_jobs: list[GuardJudgeJobPayload] | None = None,
-        processed_edited_at: Mapping[str, datetime | None] | None = None,
+        observed_edited_at: Mapping[str, datetime | None] | None = None,
     ) -> BatchCommitOutcome:
         state: GuardChatState | None = await self._state.get(child_user_id, chat_id)
         if state is None:
             return BatchCommitOutcome("missing", None, None, "missing", 0)
+        # Context revision fence BEFORE any persistence path (including
+        # the media-deferral branch): a message edited while the analysis
+        # was in flight makes the whole outcome obsolete — nothing is
+        # persisted, no judge jobs are enqueued, and the distinct
+        # conflict error lets the worker retry with the updated context.
+        self._validate_observed_revisions(
+            observed_edited_at, set(processed_message_ids)
+        )
         exposure_id: str | None = None
         retry_at_value = assessment.diagnostics.get("next_media_retry_at")
         if isinstance(retry_at_value, str):
@@ -529,7 +550,7 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
                 processed_message_ids=processed_message_ids,
                 analyzed_at=analyzed_at,
                 parent_should_know=parent_should_know,
-                processed_edited_at=processed_edited_at,
+                observed_edited_at=observed_edited_at,
             )
         except Exception:
             self._assessments.assessments[:] = assessments_before
@@ -561,7 +582,7 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
         chat_id: str,
         processed_message_ids: list[str],
         analyzed_at: datetime,
-        processed_edited_at: Mapping[str, datetime | None] | None = None,
+        observed_edited_at: Mapping[str, datetime | None] | None = None,
     ) -> BatchCommitOutcome:
         """Mark the contentless selection handled; no analysis, no rows.
 
@@ -576,7 +597,10 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
             raise RuntimeError(
                 "contentless skip commit requires the message repository"
             )
-        if processed_edited_at is not None:
+        self._validate_observed_revisions(
+            observed_edited_at, set(processed_message_ids)
+        )
+        if observed_edited_at is not None:
             # Edit fence (see advance_processing_checkpoint): a message
             # edited after the selection was read is not marked.
             current_edited_at = {
@@ -587,7 +611,7 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
                 message_id
                 for message_id in processed_message_ids
                 if current_edited_at.get(message_id)
-                == processed_edited_at.get(message_id)
+                == observed_edited_at.get(message_id)
             ]
         else:
             fenced = list(processed_message_ids)
@@ -805,6 +829,39 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
         )
         return newsletter_id
 
+    def _validate_observed_revisions(
+        self,
+        observed_edited_at: Mapping[str, datetime | None] | None,
+        processed_message_ids: set[str],
+    ) -> None:
+        """Context revision fence (in-memory mirror of the Postgres check).
+
+        Every message the analysis consumed — the pending batch AND the
+        previously-processed context window — must still carry the
+        ``edited_at`` value the analysis read: a message edited while the
+        analysis was in flight makes the outcome obsolete and raises the
+        distinct context-conflict error (the caller's rollback discards
+        the whole outcome; nothing is persisted and the retry re-analyzes
+        the edited content). The validation covers pendings and context
+        alike so an edited PENDING is attributed to the conflict error
+        (an expected concurrency conflict, never a technical failure); a
+        missing row is also a conflict (conservative: the retry re-reads
+        the window).
+        """
+        del processed_message_ids
+        if observed_edited_at is None or self._messages is None:
+            return
+        current_edited_at = {
+            message.id: message.edited_at
+            for message in self._messages._messages.values()
+        }
+        for message_id, observed in observed_edited_at.items():
+            if current_edited_at.get(message_id) != observed:
+                raise GuardAnalysisContextConflictError(
+                    f"message {message_id} of the analysis context was edited "
+                    "or no longer matches while the analysis batch was in flight"
+                )
+
     async def advance_processing_checkpoint(
         self,
         *,
@@ -813,7 +870,7 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
         processed_message_ids: list[str],
         analyzed_at: datetime,
         parent_should_know: bool | None = None,
-        processed_edited_at: Mapping[str, datetime | None] | None = None,
+        observed_edited_at: Mapping[str, datetime | None] | None = None,
     ) -> tuple[str, int]:
         state: GuardChatState | None = await self._state.get(child_user_id, chat_id)
         if state is None:
@@ -833,7 +890,10 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
         # Test double: snapshot the processing markers so an integrity failure
         # can emulate the Postgres transactional rollback.
         markers_before = dict(self._messages._guard_processed)
-        if processed_edited_at is not None:
+        self._validate_observed_revisions(
+            observed_edited_at, set(processed_message_ids)
+        )
+        if observed_edited_at is not None:
             # Edit fence: a message whose CURRENT edited_at no longer
             # equals the observed value was edited after the analysis
             # read it — it must NOT be marked processed (the rowcount
@@ -847,7 +907,7 @@ class InMemoryGuardSimpleAssessmentCommitRepository:
                 message_id
                 for message_id in processed_message_ids
                 if current_edited_at.get(message_id)
-                == processed_edited_at.get(message_id)
+                == observed_edited_at.get(message_id)
             ]
         else:
             fenced = list(processed_message_ids)

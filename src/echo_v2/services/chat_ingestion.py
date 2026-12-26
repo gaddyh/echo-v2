@@ -299,36 +299,41 @@ class ChatIngestionService:
         user_id: str,
         connection_id: str,
     ) -> str:
-        """Apply a bot ``MESSAGE_EDIT`` protocol event to its target.
+        """Apply a ``MESSAGE_EDIT`` protocol event to its target.
 
         The event carries the WhatsApp message id of the earlier message
         it replaces (``edit_target_id``), the edited content (``text`` —
-        replace semantics) and the edit's own timestamp (the ordering
-        key). The already-persisted target message's text is updated in
-        place — no new conversational message — and the edit is
-        ORDERED: it only wins when it is the same-or-newer edit of the
-        target, so an out-of-order or duplicate older edit can never
-        regress a newer edit's final text. A winning edit also clears
-        the target's guard-processed marker (the edited message re-enters
-        the pending analysis batch) and re-arms the chat's analysis
-        queue (``activity_version`` incremented, the quiet period
-        scheduled from the edit's timestamp) — harmful content
-        introduced by an edit is re-analyzed, never just stored.
+        replace semantics; ``""`` is a VERIFIED empty-content edit such
+        as a removed caption, applied as the new empty text) and the
+        edit's own timestamp (the ordering key). The already-persisted
+        target message's text is updated in place — no new
+        conversational message — and the edit is ORDERED: it only wins
+        when it is the same-or-newer edit of the target, so an
+        out-of-order or duplicate older edit can never regress a newer
+        edit's final text. A winning edit also clears the target's
+        guard-processed marker (the edited message re-enters the
+        pending analysis batch) and re-arms the chat's analysis queue
+        (``activity_version`` incremented, the quiet period scheduled
+        from the edit's timestamp) — harmful content introduced by an
+        edit is re-analyzed, never just stored.
 
         Returns ``"applied"``, ``"stale"`` (a same-or-newer edit already
         won — a completed no-op) or ``"missing"`` (the target message is
         not persisted yet — the caller retries durably, never silently
-        drops the edit).
+        drops the edit). A ``None`` text with a resolved target is a
+        parser-contract violation (the parser classifies non-extractable
+        edits before this point) and raises rather than classifying
+        potentially meaningful content as stale.
         """
         assert event.edit_target_id is not None
         text = event.text
-        if text is None or not text.strip():
-            _logger.info(
-                "message edit has no extractable text provider_message_id=%s target=%s",
-                event.provider_message_id,
-                event.edit_target_id,
+        if text is None:
+            raise ValueError(
+                "message edit carries no extractable text for target "
+                f"{event.edit_target_id} — the parser must classify the edit "
+                "before application (unsupported/encrypted/malformed), never "
+                "route an unextractable edit here"
             )
-            return "stale"
         edited_at = event.edit_timestamp or event.timestamp
         guard_enabled = False
         if (

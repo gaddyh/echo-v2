@@ -88,11 +88,16 @@ class ClaimedWahaMessage:
     ``revision`` fences the completion: if the payload is updated while the
     row is being processed (revision bumped, status reset to pending), the
     processor's completion is rejected and the new revision is re-processed.
+    ``attempt_count`` is the row's attempt counter AFTER this claim bumped
+    it (1 for a first claim): the consumer uses it to detect the FINAL
+    allowed attempt, so an edit whose target never arrives surfaces a
+    retry-exhausted diagnostic event instead of failing invisibly.
     """
 
     message: WahaInboxMessage
     revision: int
     worker_id: str
+    attempt_count: int = 1
 
 
 @dataclass(frozen=True)

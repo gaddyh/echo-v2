@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import pytest
 
+from echo_v2.domain.chat import Message
 from echo_v2.domain.guard_exposure import ExposureAssessment, ExposureCategory
 from echo_v2.domain.guard_simple import (
     ChildRole,
     SafetyAssessment,
     SimpleConversation,
+    SimpleConversationMessage,
 )
+from echo_v2.persistence.chat_repositories import InMemoryMessageRepository
 from echo_v2.persistence.guard_chat_lock import InMemoryGuardChatLock
 from echo_v2.persistence.guard_exposure_repositories import (
     InMemoryGuardExposureAssessmentRepository,
@@ -25,6 +30,7 @@ from echo_v2.persistence.guard_simple_repositories import (
 from echo_v2.persistence.parent_attention_delivery import (
     InMemoryParentAttentionDeliveryOutcomeRepository,
 )
+from echo_v2.ports.whatsapp import MessageDirection
 from echo_v2.services.guard_simple_processor import GuardSimplePreparedAnalysis
 from echo_v2.services.guard_simple_worker import GuardSimpleAnalysisWorker
 
@@ -155,6 +161,233 @@ class FakeExposureDelivery(FakeDelivery):
         self.assessments.append((assessment, assessment_id))
         self.security_assessments.append(security_assessment)
         return "scheduled"
+
+
+# --- Context revision fence (an edit during active analysis) -----------------
+
+
+class FakePipelineEvents:
+    def __init__(self) -> None:
+        self.events: list[Any] = []
+
+    async def record(self, event: Any) -> None:
+        self.events.append(event)
+
+
+def _fence_message(
+    label: str,
+    *,
+    text: str,
+    edited_at: datetime | None = None,
+    chat_id: str = "chat@c.us",
+) -> Message:
+    return Message(
+        id=f"msg-{label}",
+        user_id="child",
+        connection_id="connection",
+        chat_id=chat_id,
+        provider_message_id=f"provider-{label}",
+        direction=MessageDirection.INBOUND,
+        sender_id="peer",
+        timestamp=NOW - timedelta(minutes=5),
+        message_type="text",
+        text=text,
+        edited_at=edited_at,
+    )
+
+
+class ContextEditProcessor:
+    """Simulates the analysis race: reads the window (the observed
+    revisions the analyzer consumed), then a CONTEXT message — already
+    processed, part of the analyzer's input — is edited mid-flight
+    BEFORE the commit, exactly like a concurrent WAHA edit application."""
+
+    def __init__(self, messages: InMemoryMessageRepository, target_key: Any) -> None:
+        self.messages = messages
+        self.target_key = target_key
+        self.edited_at = NOW + timedelta(seconds=5)
+
+    def _conversation(self, kwargs: dict) -> SimpleConversation:
+        context, pending = (
+            self.messages._messages[self.target_key],
+            self.messages._messages[("connection", "provider-pending")],
+        )
+        return SimpleConversation(
+            child_user_id=kwargs["child_user_id"],
+            child_name=kwargs["child_name"],
+            chat_id=kwargs["chat_id"],
+            chat_type="private",
+            connection_id=kwargs["connection_id"],
+            timezone="UTC",
+            window_start=NOW,
+            window_end=NOW,
+            monitored_child_role="child",
+            pending_message_ids=(pending.id,),
+            messages=(
+                SimpleConversationMessage(
+                    id=context.id,
+                    sender="peer",
+                    text=context.text or "",
+                    timestamp=context.timestamp,
+                    edited_at=context.edited_at,
+                ),
+                SimpleConversationMessage(
+                    id=pending.id,
+                    sender="peer",
+                    text=pending.text or "",
+                    timestamp=pending.timestamp,
+                    edited_at=pending.edited_at,
+                ),
+            ),
+        )
+
+    async def process_with_context(self, **kwargs):
+        conversation = self._conversation(kwargs)
+        # The edit lands mid-analysis (after the read, before the commit).
+        target = self.messages._messages[self.target_key]
+        self.messages._messages[self.target_key] = replace(
+            target, text="edited into distressing content", edited_at=self.edited_at
+        )
+        self.messages._guard_processed.pop(target.id, None)
+        assessment = SafetyAssessment(
+            parent_should_know=True,
+            child_role=ChildRole.TARGET,
+            summary="Concern",
+            evidence_message_ids=("msg-pending",),
+            reason="Reason",
+            child_user_id=kwargs["child_user_id"],
+            connection_id=kwargs["connection_id"],
+            chat_id=kwargs["chat_id"],
+            created_at=NOW,
+        )
+        return GuardSimplePreparedAnalysis(
+            security_assessment=assessment,
+            exposure_assessment=None,
+            security_conversation=conversation,
+            exposure_conversation=None,
+        )
+
+
+async def _fence_worker(messages: InMemoryMessageRepository, processor, events):
+    states = InMemoryGuardChatStateRepository()
+    await states.upsert_on_message(
+        child_user_id="child",
+        chat_id="chat@c.us",
+        observed_at=NOW,
+        next_analysis_at=NOW,
+        pending_since=NOW,
+        connection_id="connection",
+    )
+    assessments = InMemoryGuardSimpleAssessmentRepository()
+    delivery = FakeDelivery()
+    worker = GuardSimpleAnalysisWorker(
+        state_repo=states,
+        processor=processor,
+        commit_repo=InMemoryGuardSimpleAssessmentCommitRepository(
+            states,
+            assessments,
+            InMemoryParentAttentionDeliveryOutcomeRepository(),
+            messages=messages,
+        ),
+        users=FakeUsers(),
+        delivery=delivery,
+        pipeline_events=events,
+    )
+    return worker, states, assessments, delivery
+
+
+async def test_context_edit_during_analysis_rejects_outcome_atomically() -> None:
+    """A CONTEXT message (previously processed, part of the analyzer's
+    input window) edited while the analysis was in flight makes the
+    whole outcome obsolete: the commit raises the distinct
+    context-conflict error BEFORE anything persists — no assessment
+    row, no delivery, no judge job — and the worker records it as an
+    expected conflict (a stale-context event), never as a failure (no
+    failure backoff, no error-level handling)."""
+    messages = InMemoryMessageRepository()
+    context = _fence_message("context", text="benign context")
+    pending = _fence_message("pending", text="pending message")
+    for message in (context, pending):
+        await messages.save(message)
+    await messages.mark_guard_processed([context.id], processed_at=NOW)
+    events = FakePipelineEvents()
+    processor = ContextEditProcessor(messages, ("connection", "provider-context"))
+    worker, states, assessments, delivery = await _fence_worker(
+        messages, processor, events
+    )
+
+    processed = await worker.run_once()
+    assert processed is True  # the conflict is a handled (touched) outcome
+    assert assessments.assessments == [], "no stale assessment persisted"
+    assert delivery.assessments == [], "no notification delivered"
+    stale = [e for e in events.events if e.event_name == "guard.analysis.stale_context"]
+    assert len(stale) == 1
+    assert stale[0].status == "conflict"
+    assert stale[0].metadata["retry_owner"] == "edit_rearm"
+    state = await states.get("child", "chat@c.us")
+    assert state is not None
+    assert state.next_analysis_reason != "analysis_failure_backoff", (
+        "an expected concurrency conflict is never a technical failure"
+    )
+    # The follow-up flag marks the chat for reanalysis observability.
+    assert ("child", "chat@c.us") in worker._reanalysis_followup
+
+
+async def test_retry_after_context_edit_conflict_commits_updated_content() -> None:
+    """The retry after a context-edit conflict re-reads the EDITED
+    window and commits cleanly; the completion event carries the
+    successful-reanalysis marker."""
+    messages = InMemoryMessageRepository()
+    context = _fence_message("context", text="benign context")
+    pending = _fence_message("pending", text="pending message")
+    for message in (context, pending):
+        await messages.save(message)
+    await messages.mark_guard_processed([context.id], processed_at=NOW)
+    events = FakePipelineEvents()
+    processor = ContextEditProcessor(messages, ("connection", "provider-context"))
+    worker, states, assessments, delivery = await _fence_worker(
+        messages, processor, events
+    )
+    assert states is not None  # the retry test keeps the state handle
+
+    await worker.run_once()  # conflict — nothing persisted
+    edited_at = processor.edited_at
+
+    class RetryProcessor(ContextEditProcessor):
+        """The re-read: builds the analysis from the CURRENT (edited)
+        window — the conflict already applied the edit, so the retry's
+        observed map matches and the commit succeeds."""
+
+        async def process_with_context(self, **kwargs):
+            return GuardSimplePreparedAnalysis(
+                security_assessment=SafetyAssessment(
+                    parent_should_know=True,
+                    child_role=ChildRole.TARGET,
+                    summary="Concern",
+                    evidence_message_ids=("msg-pending",),
+                    reason="Reason",
+                    child_user_id=kwargs["child_user_id"],
+                    connection_id=kwargs["connection_id"],
+                    chat_id=kwargs["chat_id"],
+                    created_at=NOW,
+                ),
+                exposure_assessment=None,
+                security_conversation=self._conversation(kwargs),
+                exposure_conversation=None,
+            )
+
+    worker._processor = RetryProcessor(messages, ("connection", "provider-context"))
+    await worker.run_once()  # retry with the updated context
+
+    assert len(assessments.assessments) == 1, "the retry commits"
+    assert len(delivery.assessments) == 1, "the retry delivers"
+    completed = [e for e in events.events if e.event_name == "guard.analysis.completed"]
+    assert len(completed) == 1
+    assert completed[0].metadata["reanalysis_after_edit_conflict"] is True
+    assert ("child", "chat@c.us") not in worker._reanalysis_followup
+    stored = messages._messages[("connection", "provider-context")]
+    assert stored.edited_at == edited_at
+    assert stored.text == "edited into distressing content"
 
 
 async def test_failing_chat_is_deferred_and_cannot_starve_healthy_chat() -> None:

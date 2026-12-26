@@ -397,9 +397,11 @@ def test_protocol_edit_target_falls_back_to_msg_bot_info() -> None:
 
 
 def test_protocol_edit_without_resolvable_target_is_suppressed() -> None:
-    """A bot edit whose target cannot be resolved is protocol traffic
-    with nothing to route: durably received, suppressed, never
-    persisted as a conversational message."""
+    """A bot edit whose target cannot be resolved carries the explicit
+    ``edit_missing_target`` outcome code: durably received, suppressed,
+    never persisted as a conversational message — and never counted as
+    history-sync or contentless protocol traffic (the consumer
+    completes the claim with a distinct diagnostic outcome)."""
     row = _row(
         {
             "Info": _bot_info(),
@@ -414,7 +416,7 @@ def test_protocol_edit_without_resolvable_target_is_suppressed() -> None:
     )
     event = parse_envelope(row)
     assert event.edit_target_id is None
-    assert event.suppress_reason == "protocol_edit"
+    assert event.suppress_reason == "edit_missing_target"
     assert event.text is None
 
 
@@ -574,6 +576,268 @@ def test_non_object_envelope_raises() -> None:
     object.__setattr__(row, "data", "[1, 2]")
     with pytest.raises(TypeError, match="JSON object"):
         parse_envelope(row)
+
+
+# --- Edit outcome classification --------------------------------------------
+# Distinguish legitimate empty-content edits, unsupported formats,
+# unresolved (absent — never provably empty) content, malformed edits,
+# missing target identifiers and end-to-end-encrypted replacement
+# content (production evidence 2026-12-26: 156 encrypted edits in the
+# 2026-12-20..27 window, 139 with persisted target originals).
+
+
+def _edit_envelope(
+    edited_message: Any,
+    *,
+    info: dict[str, Any] | None = None,
+    chat: str = BOT_CHAT,
+) -> WahaInboxMessage:
+    return _row(
+        {
+            "Info": info or _bot_info(MsgBotInfo={"EditTargetID": "3AF0"}),
+            "Message": {
+                "protocolMessage": {
+                    "key": {"remoteJid": chat, "fromMe": False, "id": "3AF0"},
+                    "type": "MESSAGE_EDIT",
+                    "editedMessage": edited_message,
+                    "timestampMs": 1795718131000,
+                }
+            },
+            "IsReal": False,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("edited", "expected_text"),
+    [
+        ({"conversation": ""}, ""),
+        ({"extendedTextMessage": {"text": ""}}, ""),
+        ({"imageMessage": {"caption": ""}}, ""),
+        ({"videoMessage": {"caption": ""}}, ""),
+        ({"documentMessage": {"caption": ""}}, ""),
+        (
+            {"richResponseMessage": {"submessages": [{"messageText": ""}]}},
+            "",
+        ),
+    ],
+)
+def test_verified_empty_content_edits_apply_empty_text(
+    edited: Any, expected_text: str
+) -> None:
+    """An EXPLICIT empty replacement value is an intentional removal
+    (a cleared text, a removed caption): the edit is applicable and its
+    text is the empty string — never classified stale or contentless."""
+    event = parse_envelope(_edit_envelope(edited))
+    assert event.edit_target_id == "3AF0"
+    assert event.suppress_reason is None
+    assert event.text == expected_text
+
+
+@pytest.mark.parametrize(
+    "edited",
+    [
+        {},
+        {"imageMessage": {}},
+        {"videoMessage": {}},
+        {"extendedTextMessage": {}},
+        {"richResponseMessage": {"submessages": []}},
+        {"richResponseMessage": {"submessages": [{"grid": {}}]}},
+    ],
+)
+def test_absent_content_is_unresolved_never_empty(edited: Any) -> None:
+    """An ABSENT text field is NOT proof of an intentional removal
+    (protobuf default omission and trimmed payloads are
+    indistinguishable from removal): the edit is classified
+    ``edit_unresolved`` — unresolved evidence, never applied as empty and
+    never silently discarded."""
+    event = parse_envelope(_edit_envelope(edited))
+    assert event.edit_target_id is None
+    assert event.suppress_reason == "edit_unresolved"
+    assert event.text is None
+
+
+@pytest.mark.parametrize(
+    "edited",
+    [
+        {"stickerMessage": {"stickerSentMe": True}},
+        {"audioMessage": {"seconds": 3}},
+        {"pollCreationMessage": {"name": "vote"}},
+        {"locationMessage": {"degreesLatitude": 1}},
+        {"unknownFutureFormat": {"payload": True}},
+    ],
+)
+def test_known_non_text_formats_are_unsupported(edited: Any) -> None:
+    """Replacement content in a shape no text can be extracted from is
+    ``edit_unsupported`` — a diagnostic outcome, never a contentless
+    classification and never a stale no-op."""
+    event = parse_envelope(_edit_envelope(edited))
+    assert event.edit_target_id is None
+    assert event.suppress_reason == "edit_unsupported"
+    assert event.text is None
+
+
+@pytest.mark.parametrize("edited", [None, "not-a-dict", 42])
+def test_structurally_invalid_edits_are_malformed(edited: Any) -> None:
+    """A structurally invalid replacement payload is ``edit_malformed``
+    — a diagnostic outcome, never silently classified contentless."""
+    event = parse_envelope(_edit_envelope(edited))
+    assert event.edit_target_id is None
+    assert event.suppress_reason == "edit_malformed"
+    assert event.text is None
+
+
+@pytest.mark.parametrize(
+    "edited",
+    [
+        {"conversation": 12},
+        {"extendedTextMessage": {"text": 7}},
+        {"imageMessage": {"caption": []}},
+        {"extendedTextMessage": "not-a-dict"},
+        {"imageMessage": "not-a-dict"},
+        {"richResponseMessage": "not-a-dict"},
+    ],
+)
+def test_wrongly_typed_text_fields_are_malformed(edited: Any) -> None:
+    event = parse_envelope(_edit_envelope(edited))
+    assert event.edit_target_id is None
+    assert event.suppress_reason == "edit_malformed"
+    assert event.text is None
+
+
+def test_edit_missing_edited_message_is_malformed() -> None:
+    """A MESSAGE_EDIT without any replacement payload is malformed —
+    never an applicable edit and never proof of empty content."""
+    row = _row(
+        {
+            "Info": _bot_info(MsgBotInfo={"EditTargetID": "3AF0"}),
+            "Message": {
+                "protocolMessage": {
+                    "key": {"id": "3AF0"},
+                    "type": "MESSAGE_EDIT",
+                    "timestampMs": 1795718131000,
+                }
+            },
+            "IsReal": False,
+        }
+    )
+    event = parse_envelope(row)
+    assert event.edit_target_id is None
+    assert event.suppress_reason == "edit_malformed"
+    assert event.text is None
+
+
+def _encrypted_edit_row(
+    *,
+    secret_enc_type: Any = "MESSAGE_EDIT",
+    chat: str = "120363430286107515@g.us",
+    info_edit: Any = "1",
+) -> WahaInboxMessage:
+    return _row(
+        {
+            "Info": _info(
+                Chat=chat,
+                Type="text",
+                Edit=info_edit,
+                MsgBotInfo={
+                    "EditTargetID": "3AF0",
+                    "EditType": "1",
+                    "EditSenderTimestampMS": "1795718131000",
+                    "ClientThreadID": "t-1",
+                },
+            ),
+            "Message": {
+                "secretEncryptedMessage": {
+                    "secretEncType": secret_enc_type,
+                    "encPayload": "aGVsbG8=",
+                    "encIV": "AAAAAAAAAAAAAAAA",
+                    "targetMessageKey": {
+                        "remoteJID": chat,
+                        "fromMe": False,
+                        "ID": "3AF0",
+                    },
+                }
+            },
+            "IsReal": False,
+        }
+    )
+
+
+def test_encrypted_edit_is_unresolved_evidence() -> None:
+    """An edit whose replacement content is end-to-end encrypted
+    (``secretEncryptedMessage`` — production-verified shape: 160 rows in
+    the 2026-12-20..27 window, 139 with persisted target originals) is
+    ``edit_encrypted`` — UNRESOLVED EVIDENCE, never an applicable edit
+    and never a successfully processed message. Whether the provider
+    can ever supply the decrypted content is under investigation in the
+    WAHA/GOWS lab (whatsmeow implements decryption, but it requires the
+    receiving session's stored per-message secret)."""
+    event = parse_envelope(_encrypted_edit_row())
+    assert event.edit_target_id is None
+    assert event.suppress_reason == "edit_encrypted"
+    assert event.text is None
+
+
+def test_encrypted_edit_markerless_form_is_recognized() -> None:
+    """The marker-less encrypted edit (no ``secretEncType``, but the
+    edit markers ``Info.Edit="1"`` + ``MsgBotInfo.EditTargetID`` — the
+    second production-verified shape) is edit-classified too."""
+    row = _encrypted_edit_row(secret_enc_type=None)
+    event = parse_envelope(row)
+    assert event.suppress_reason == "edit_encrypted"
+    assert event.edit_target_id is None
+
+
+def test_encrypted_edit_numeric_enum_form_recognized() -> None:
+    """The wire proto pins ``SecretEncType.MESSAGE_EDIT = 2``; the
+    numeric form is the same protocol value and is recognized
+    identically (GOWS normally renders the enum name string)."""
+    row = _encrypted_edit_row(secret_enc_type=2)
+    event = parse_envelope(row)
+    assert event.suppress_reason == "edit_encrypted"
+    assert event.edit_target_id is None
+
+
+def test_encrypted_non_edit_protocol_traffic_is_not_an_edit() -> None:
+    """Other secret-encrypted protocol traffic (e.g. a poll-option add —
+    production shape: ``secretEncType="POLL_ADD_OPTION"`` with
+    ``Info.Edit=""``) is NOT an edit: it keeps the historical
+    contentless OTHER handling, untouched by edit classification."""
+    row = _encrypted_edit_row(secret_enc_type="POLL_ADD_OPTION", info_edit="")
+    object.__setattr__(
+        row, "data", row.data.replace('"Type": "text"', '"Type": "poll"')
+    )
+    event = parse_envelope(row)
+    assert event.suppress_reason is None
+    assert event.edit_target_id is None
+    assert event.kind is MessageKind.OTHER
+    assert event.text is None
+
+
+def test_newsletter_encrypted_edit_keeps_historical_passthrough() -> None:
+    """Newsletter channels keep the historical passthrough for every
+    edit form, encrypted included — never edit-classified."""
+    row = _encrypted_edit_row(chat="120363402083931628@newsletter")
+    event = parse_envelope(row)
+    assert event.suppress_reason is None
+    assert event.edit_target_id is None
+    assert event.kind is MessageKind.OTHER
+
+
+@pytest.mark.parametrize(
+    "chat",
+    ["867051314767696@bot", "61280626974807@lid", "120363430286107515@g.us"],
+)
+def test_unresolved_and_encrypted_outcomes_are_namespace_generic(
+    chat: str,
+) -> None:
+    """The edit outcome classification is identical for private, group
+    and AI-assistant conversations (verified for all three
+    conversational namespaces)."""
+    unresolved = parse_envelope(_edit_envelope({}, chat=chat))
+    assert unresolved.suppress_reason == "edit_unresolved"
+    encrypted = parse_envelope(_encrypted_edit_row(chat=chat))
+    assert encrypted.suppress_reason == "edit_encrypted"
 
 
 def test_missing_info_raises() -> None:

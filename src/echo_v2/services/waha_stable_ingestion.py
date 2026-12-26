@@ -1444,6 +1444,16 @@ class WahaStableIngestionService:
             edited: dict[str, Any] = {}
             if pseudonymized_text:
                 edited["conversation"] = pseudonymized_text
+            elif fields.text == "":
+                # A VERIFIED empty-content edit (the parser emits "" only
+                # for an explicit empty replacement value — an
+                # intentional removal): the explicit empty marker must
+                # survive the pseudonymized round trip (including the
+                # pass-through path, where no model call produced a
+                # pseudonymization). An ABSENT conversation field would
+                # re-classify the edit as unresolved content — an absent
+                # field is never proof of intentional removal.
+                edited["conversation"] = ""
             protocol["editedMessage"] = edited
             return {
                 "Info": info,

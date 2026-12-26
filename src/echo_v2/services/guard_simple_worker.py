@@ -33,6 +33,7 @@ from echo_v2.persistence.guard_exposure_repositories import (
 from echo_v2.persistence.guard_judge_evaluations import GuardJudgeEvaluationRepository
 from echo_v2.persistence.guard_repositories import GuardChatStateRepository
 from echo_v2.persistence.guard_simple_repositories import (
+    GuardAnalysisContextConflictError,
     GuardSimpleAssessmentCommitRepository,
 )
 from echo_v2.persistence.pipeline_events import PipelineEventRepository
@@ -96,22 +97,22 @@ def _observed_edit_revisions(
     conversation: SimpleConversation,
 ) -> dict[str, datetime | None]:
     """The per-message ``edited_at`` values the analysis READ with the
-    batch — the checkpoint's edit fence.
+    batch — the checkpoint's edit fence, over EVERY message the
+    analysis consumed.
 
-    The analysis commit marks the pending messages processed only when
-    each message's current ``edited_at`` still equals the observed
-    value: a message edited after the analysis read it (a concurrent
-    edit application cleared ``guard_processed_at`` and rewrote the
-    text) fails the fence, the whole outcome rolls back and the retry
+    The fence covers the pending selection AND the previously-processed
+    context window (the analyzer consumed both): the analysis commit
+    marks the pending messages processed only when every observed
+    message's current ``edited_at`` still equals the observed value — a
+    message edited after the analysis read it (a concurrent edit
+    application cleared ``guard_processed_at`` and rewrote the text)
+    fails the fence, the whole outcome rolls back and the retry
     re-analyzes the edited content — an edit is never incorrectly
-    checkpointed as analyzed. Normal message ingestion never touches
+    checkpointed as analyzed, and no assessment built on stale context
+    is ever persisted. Normal message ingestion never touches
     ``edited_at``, so concurrent ingestion stays unaffected.
     """
-    return {
-        message.id: message.edited_at
-        for message in conversation.messages
-        if message.id in conversation.pending_message_ids
-    }
+    return {message.id: message.edited_at for message in conversation.messages}
 
 
 class ChildNameResolver(Protocol):
@@ -291,6 +292,13 @@ class GuardSimpleAnalysisWorker:
         )
         self._judge_call_semaphore = asyncio.Semaphore(1)
         self._judge_tasks: set[asyncio.Task[None]] = set()
+        # Chats whose latest analysis hit the context revision fence and
+        # were rejected atomically (in-process telemetry state only): the
+        # edit's own re-arm owns the retry schedule, and the next
+        # successful commit for one of these chats is recorded as a
+        # reanalysis-after-conflict (successful reanalysis observability).
+        # Best-effort enrichment — lost on restart, never a guarantee.
+        self._reanalysis_followup: set[tuple[str, str]] = set()
 
     async def _record_event(self, event: PipelineEvent) -> None:
         """Best-effort analysis telemetry; never breaks the worker loop."""
@@ -302,6 +310,21 @@ class GuardSimpleAnalysisWorker:
             _logger.exception(
                 "guard analysis telemetry failed event_name=%s", event.event_name
             )
+
+    def _pop_reanalysis_followup(self, child_user_id: str, chat_id: str) -> bool:
+        """Whether this chat's previous analysis hit the revision fence.
+
+        Check-and-discard: the flag set by the context-conflict handler
+        marks that the chat's last analysis was rejected atomically, so
+        this successful commit IS the reanalysis with the updated
+        context — recorded as ``reanalysis_after_edit_conflict`` on the
+        completion event (successful-reanalysis observability).
+        """
+        key = (child_user_id, chat_id)
+        if key not in self._reanalysis_followup:
+            return False
+        self._reanalysis_followup.discard(key)
+        return True
 
     def set_delivery(self, delivery: ParentAttentionDelivery) -> None:
         self._delivery = delivery
@@ -321,6 +344,38 @@ class GuardSimpleAnalysisWorker:
                 await self._process(chat)
             except asyncio.CancelledError:
                 raise
+            except GuardAnalysisContextConflictError:
+                # An EXPECTED concurrency conflict (a message the
+                # analysis consumed — pending or context — was edited
+                # while the batch was in flight), not a technical
+                # failure: the commit already rejected the obsolete
+                # outcome atomically (no assessment rows, no judge
+                # jobs, no notifications), so nothing here needs the
+                # failure backoff. The edit's own re-arm owns the
+                # retry schedule; the next successful analysis of this
+                # chat is recorded as a reanalysis-after-conflict.
+                self._reanalysis_followup.add((chat.child_user_id, chat.chat_id))
+                await self._record_event(
+                    PipelineEvent(
+                        event_name="guard.analysis.stale_context",
+                        pipeline="guard_analysis",
+                        status="conflict",
+                        user_id_hash=chat.child_user_id,
+                        chat_id_hash=chat.chat_id,
+                        metadata={
+                            "retry_owner": "edit_rearm",
+                            "activity_version_at_conflict": chat.activity_version,
+                        },
+                    )
+                )
+                _logger.info(
+                    "guard analysis rejected on context revision conflict "
+                    "child_user_id=%s chat_id=%s version=%d — will re-analyze "
+                    "with the updated context",
+                    chat.child_user_id,
+                    chat.chat_id,
+                    chat.activity_version,
+                )
             except Exception:
                 _logger.exception(
                     "error processing Baseline B chat %s/%s",
@@ -543,9 +598,7 @@ class GuardSimpleAnalysisWorker:
             processed_message_ids=list(
                 prepared.security_conversation.pending_message_ids
             ),
-            processed_edited_at=_observed_edit_revisions(
-                prepared.security_conversation
-            ),
+            observed_edited_at=_observed_edit_revisions(prepared.security_conversation),
             analyzed_at=datetime.now(timezone.utc),
             judge_job=security_judge_job,
             exposure_assessment=exposure,
@@ -658,6 +711,9 @@ class GuardSimpleAnalysisWorker:
                     "llm_skipped": bool(
                         (assessment.diagnostics or {}).get("llm_skipped")
                     ),
+                    "reanalysis_after_edit_conflict": (
+                        self._pop_reanalysis_followup(chat.child_user_id, chat.chat_id)
+                    ),
                 },
             )
         )
@@ -752,7 +808,7 @@ class GuardSimpleAnalysisWorker:
                 child_user_id=chat.child_user_id,
                 chat_id=chat.chat_id,
                 processed_message_ids=list(prepared.skipped_message_ids),
-                processed_edited_at=_observed_edit_revisions(prepared.conversation),
+                observed_edited_at=_observed_edit_revisions(prepared.conversation),
                 analyzed_at=datetime.now(timezone.utc),
             )
             if outcome.status == "missing":
@@ -896,7 +952,7 @@ class GuardSimpleAnalysisWorker:
             target_version=chat.activity_version,
             assessment=assessment,
             processed_message_ids=list(prepared.conversation.pending_message_ids),
-            processed_edited_at=_observed_edit_revisions(prepared.conversation),
+            observed_edited_at=_observed_edit_revisions(prepared.conversation),
             analyzed_at=datetime.now(timezone.utc),
             judge_job=security_judge_job,
             exposure_assessment=exposure,
@@ -1019,6 +1075,9 @@ class GuardSimpleAnalysisWorker:
                     ),
                     "cognitive_failure_code": diagnostics.get("cognitive_failure_code"),
                     "cognitive_call_count": diagnostics.get("cognitive_call_count"),
+                    "reanalysis_after_edit_conflict": (
+                        self._pop_reanalysis_followup(chat.child_user_id, chat.chat_id)
+                    ),
                     **_cognitive_shadow_event_metadata(diagnostics),
                 },
             )

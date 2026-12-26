@@ -75,7 +75,9 @@ class WahaEventInboxRepository(Protocol):
 
         Claims pending/failed rows and expired ``processing`` leases,
         skipping rows whose ``attempt_count`` reached ``max_attempts``.
-        Each claim bumps ``attempt_count`` and holds a lease.
+        Each claim bumps ``attempt_count`` and holds a lease; the claim
+        carries the post-bump counter so the consumer can detect the
+        final allowed attempt (retry exhaustion).
         """
         ...
 

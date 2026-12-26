@@ -4029,6 +4029,20 @@ def _bot_unresolvable_edit(text: str) -> dict[str, Any]:
     }
 
 
+def _bot_empty_edit(target: str, ms: int) -> dict[str, Any]:
+    """A VERIFIED empty-content edit: the replacement carries an
+    explicit empty string — an intentional content removal (a cleared
+    reply). The explicit empty marker must survive pseudonymization."""
+    return {
+        "protocolMessage": {
+            "key": {"remoteJid": BOT_CHAT, "fromMe": False, "id": target},
+            "type": "MESSAGE_EDIT",
+            "editedMessage": {"conversation": ""},
+            "timestampMs": ms,
+        }
+    }
+
+
 REPLY_INITIAL = "למה התרנגול חצה את הכביש"
 REPLY_STREAMED = "למה התרנגול חצה את הכביש? כי"
 REPLY_FINAL = "למה התרנגול חצה את הכביש? כי היה לו תרנגולת בצד השני"
@@ -4179,11 +4193,11 @@ async def test_bot_chat_full_flow_replies_edits_and_consumer(
         assert "remoteJid" not in edit["Message"]["protocolMessage"]["key"]
 
     # An unresolvable bot edit: durably received, never routed — the
-    # content-free suppression marker.
+    # content-free suppression marker (the explicit edit outcome code).
     orphan = json.loads(rows["wB5"]["data"])
     assert orphan == {
         "Info": {"Chat": expected_chat, "IsFromMe": False, "IsGroup": False},
-        "EchoStable": {"suppress": "protocol_edit"},
+        "EchoStable": {"suppress": "edit_missing_target"},
     }
 
     # The consumer drains every row (claims complete) but routes only
@@ -4255,6 +4269,82 @@ async def test_bot_chat_full_flow_replies_edits_and_consumer(
     assert chat_states[0]["activity_version"] == 6, (
         "each applied edit re-arms the analysis queue"
     )
+
+
+async def test_bot_chat_verified_empty_edit_round_trips_explicit_marker(
+    session_factory, clean_db
+) -> None:
+    """A VERIFIED empty-content edit (an explicit empty replacement
+    value — an intentional removal) survives the stable-pseudonymized
+    round trip with its EXPLICIT empty marker: the sanitized row keeps
+    ``conversation: ""`` (an ABSENT field would re-classify the edit as
+    unresolved content — absence is never proof of intentional removal),
+    and the consumer APPLIES the empty text to the target reply."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(
+        {
+            (CHILD_MARKER, "ספר לי בדיחה"): [],
+            ("P1", REPLY_INITIAL): [],
+        }
+    )
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+
+    batch = [
+        _bot_wire(
+            "wB1", {"conversation": "ספר לי בדיחה"}, from_me=1, timestamp=DAY1, seq=1
+        ),
+        _bot_wire(
+            "wB2",
+            _bot_reply(REPLY_INITIAL),
+            from_me=0,
+            timestamp=DAY1 + timedelta(seconds=5),
+            seq=2,
+            sender=BOT_CHAT,
+            push_name=BOT_PUSH,
+        ),
+        _bot_wire(
+            "wB3",
+            _bot_empty_edit("wB2", 1795718133000),
+            from_me=0,
+            timestamp=DAY1 + timedelta(seconds=6),
+            seq=3,
+            sender=BOT_CHAT,
+            push_name=BOT_PUSH,
+        ),
+    ]
+    outcome = await service.ingest_batch("bot-empty-1", batch)
+    assert not outcome.held
+    assert len(outcome.persisted) == 3
+    # The empty edit is a pass-through (no model call for empty text)
+    # and never a suppressed outcome: it is an APPLICABLE edit.
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    edit = json.loads(rows["wB3"]["data"])
+    assert "EchoStable" not in edit, "a verified-empty edit is never suppressed"
+    assert edit["Message"]["protocolMessage"]["editedMessage"] == {
+        "conversation": ""
+    }, "the explicit empty marker survives pseudonymization"
+
+    await _consume(session_factory, expected=3)
+    async with session_factory() as session:
+        stored = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT provider_message_id, text, edited_at,"
+                        " guard_processed_at FROM messages"
+                        " WHERE provider_message_id = 'wB2'"
+                    )
+                )
+            )
+            .mappings()
+            .one()
+        )
+    assert stored["text"] == "", "the intentional removal applies as empty text"
+    assert stored["edited_at"] is not None
+    assert stored["guard_processed_at"] is None, "re-analysis is scheduled"
 
 
 async def test_bot_chat_out_of_order_older_edit_never_regresses_final_text(
