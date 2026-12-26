@@ -135,7 +135,7 @@ show_missing = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-echo_v2 = ["py.typed", "app/*.html", "app/static/*.json", "reporting/*.yaml"]
+echo_v2 = ["py.typed", "app/*.html", "app/static/*.json", "app/static/*.webp", "reporting/*.yaml"]
 
 [tool.mypy]
 python_version = "3.13"
