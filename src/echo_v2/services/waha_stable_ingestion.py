@@ -307,6 +307,15 @@ def redact_text_identifiers(text_value: str, secret: bytes) -> str:
     def _jid_token(match: re.Match[str]) -> str:
         # A JID/LID shape is an identifier by construction — the server
         # suffix is the proof, so the phone-digit threshold never applies.
+        # The hyphenated composite user part of a legacy group id keeps
+        # its STRUCTURE in the hashed input: ``12345-678`` and
+        # ``123456-78`` are different groups and must never collide
+        # (the server and any device suffix are dropped exactly like
+        # every previously supported format, whose token generation is
+        # byte-identical to before).
+        user = match.group(0).partition("@")[0].partition(":")[0]
+        if "-" in user:
+            return _token(user)
         return _token(re.sub(r"\D", "", match.group(0)))
 
     def _phone_token(match: re.Match[str]) -> str:

@@ -646,7 +646,7 @@ def test_redact_legacy_group_jid_as_one_opaque_token() -> None:
     (regression: ``12345-678@g.us`` used to leave ``12345-``)."""
     long_form = "join 972508765432-1580000000@g.us please"
     redacted = redact_text_identifiers(long_form, SECRET)
-    assert redacted == "join #4415bd23 please"
+    assert redacted == "join #ff84790c please"
     assert "972508765432" not in redacted
     assert "1580000000" not in redacted
     assert "@g.us" not in redacted
@@ -658,7 +658,7 @@ def test_redact_legacy_group_jid_short_components() -> None:
     timestamp) stay fully redacted — the server suffix proves the run
     is an identifier, so the phone-digit threshold never applies."""
     redacted = redact_text_identifiers("short 12345-678@g.us now", SECRET)
-    assert redacted == "short #c4cffd11 now"
+    assert redacted == "short #5d433932 now"
     assert "12345" not in redacted
     assert "678" not in redacted
 
@@ -694,3 +694,18 @@ def test_redact_existing_jid_formats_unchanged_by_legacy_support() -> None:
         redact_text_identifiers("channel 120363402083931628@newsletter z", SECRET)
         == "channel #dcf37748 z"
     )
+
+
+def test_redact_legacy_group_jid_structure_preserved_no_collision() -> None:
+    """The composite user part keeps its STRUCTURE in the hashed input:
+    ``12345-678`` and ``123456-78`` contain the same digits but are
+    DIFFERENT groups and must never share a token (regression: the
+    digit-stripping hash mapped both to one token)."""
+    a = redact_text_identifiers("12345-678@g.us", SECRET)
+    b = redact_text_identifiers("123456-78@g.us", SECRET)
+    assert a != b
+    assert TOKEN.fullmatch(a) and TOKEN.fullmatch(b)
+    # the token is over the structured user part, so it also differs
+    # from the token of the digits-only form of the same run
+    c = redact_text_identifiers("12345678@g.us", SECRET)
+    assert a != c and b != c

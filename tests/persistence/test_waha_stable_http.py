@@ -199,6 +199,7 @@ def _http_app(
     model_timeout: float = 30.0,
     events: Any = None,
     settings: WahaStableIngestionSettings | None = None,
+    metrics: Any = None,
 ) -> FastAPI:
     service = WahaStableIngestionService(
         session_factory=session_factory,
@@ -233,6 +234,7 @@ def _http_app(
             token=TOKEN,
             stable_ingestion=service,  # type: ignore[arg-type]
             pipeline_events=events,
+            metrics=metrics,  # type: ignore[arg-type]
         )
     )
     return app
@@ -690,3 +692,65 @@ async def test_http_stable_retryable_hold_still_503_with_rejected(
         }
     ]
     assert await _inbox_count(session_factory) == 0
+
+
+class _RecordingMetrics:
+    """A duck-typed OpsMetricsRecorder capturing increment calls."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def increment(self, metric: str, **kwargs: Any) -> None:
+        self.calls.append((metric, kwargs))
+
+    def terminal_rejected_counts(self) -> list[int]:
+        return [
+            kwargs["count"]
+            for metric, kwargs in self.calls
+            if metric == "waha.stable.terminal_rejected"
+        ]
+
+
+async def test_http_stable_terminal_rejection_counted_on_both_paths(
+    session_factory, clean_db
+) -> None:
+    """`waha.stable.terminal_rejected` is incremented BEFORE the
+    response-status decision: exactly once per batch on BOTH the 200
+    path (partial ACK carrying rejections) and the 503 path (rejections
+    riding the retryable-hold body) — regression: the counter sat
+    after the 503 raise, so terminal rejections in 503 batches were
+    never counted."""
+    _child_id, users = await _seed_child(session_factory)
+    provider = InjectedProvider()
+    metrics = _RecordingMetrics()
+    app = _http_app(
+        session_factory,
+        users,
+        provider,
+        metrics=metrics,
+        settings=WahaStableIngestionSettings(
+            max_attempts=1, backoff_base_seconds=60, stale_retries=3
+        ),
+    )
+    good = _http_message("t-count-good", "שלום")
+    bad = _http_message("t-count-bad", "שלום", seq=2, chat="status@broadcast")
+    retryable = _http_message("t-count-retry", FAIL_MARKER, seq=3)
+
+    # 200 path: good acked, bad terminally rejected -> counted once
+    async with _client(app) as client:
+        response = await _post_batch(client, "count-1", [good, bad])
+    assert response.status_code == 200
+    assert metrics.terminal_rejected_counts() == [1]
+
+    # 503 path: nothing acked, bad terminal, retryable held -> the
+    # counter fires BEFORE the raise, still exactly once
+    async with _client(app) as client:
+        response = await _post_batch(client, "count-2", [bad, retryable])
+    assert response.status_code == 503
+    assert metrics.terminal_rejected_counts() == [1, 1]
+
+    # a batch with no terminal rejections never increments the counter
+    async with _client(app) as client:
+        response = await _post_batch(client, "count-3", [good])
+    assert response.status_code == 200
+    assert metrics.terminal_rejected_counts() == [1, 1]

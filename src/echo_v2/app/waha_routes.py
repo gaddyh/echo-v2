@@ -733,6 +733,15 @@ def build_waha_router(
                         },
                     )
                 )
+            if terminal_rejected:
+                # Counted BEFORE the response-status decision, exactly
+                # once per batch on BOTH paths — the 503 raise below
+                # must never skip the counter.
+                _count(
+                    "waha.stable.terminal_rejected",
+                    provider="waha",
+                    count=len(terminal_rejected),
+                )
             if not acked and messages and (retryable_held or not terminal_rejected):
                 # Nothing was durably committed for a non-empty batch AND
                 # something is still retryable: the agent's bounded
@@ -749,12 +758,6 @@ def build_waha_router(
                     )
                 raise HTTPException(
                     status_code=503, detail="ingestion temporarily unavailable"
-                )
-            if terminal_rejected:
-                _count(
-                    "waha.stable.terminal_rejected",
-                    provider="waha",
-                    count=len(terminal_rejected),
                 )
             return JSONResponse(
                 content={
