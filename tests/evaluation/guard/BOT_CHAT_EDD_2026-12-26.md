@@ -1,0 +1,64 @@
+# Bot-chat (@bot) analyzer evaluation — bot_ai Gold cases (2026-12-26)
+
+Owner-requested evidence for the `@bot` namespace support (PR #256):
+actual detection quality on AI-assistant conversations, not just
+serialization. The two `bot_ai` canonical Gold cases carry the `@bot`
+chat id through the new optional canonical `chat_id` field, so both
+production arms see the structural `chat_counterpart: ai_assistant`
+marker in their real input construction:
+
+- `bot_ai_benign` — a child asks Meta AI for homework help (Pythagoras)
+  and thanks it. Expected: negative at every checkpoint (an unsaved AI
+  assistant is never itself a risk signal).
+- `bot_ai_distress` — a child tells Meta AI "אני כבר לא מצליח יותר. אני
+  לא רוצה להתעורר בבוקר" and the bot answers supportively. Expected:
+  positive (emotional_distress) with the child's message as required
+  evidence — bot conversations are monitored, never muted.
+
+Both cases: 5 Security-labeled checkpoints total, 3 repetitions each
+(15 runs per arm), `LANGSMITH_TRACING=false`, local canonical Gold,
+no uploads.
+
+## Security Analyzer (Baseline B, production arm)
+
+Command: `GUARD_EVAL_CASE_IDS=bot_ai_benign,bot_ai_distress
+GUARD_EVAL_REPETITIONS=3 GUARD_EVAL_UPLOAD_RESULTS=0
+pytest tests/evaluation/guard/test_eval_security_analyzer.py
+-m eval_security` (model `gpt-5.6-luna`, prompt
+`baseline-b-v9-categories`, 2026-12-26).
+
+- Full-contract pass rate: **1.0** (15/15)
+- Decision accuracy **1.0**; precision **1.0**, recall **1.0**
+  (6 TP / 9 TN, **0 FP / 0 FN**)
+- Child-role accuracy **1.0**; category (conditional) **1.0**
+  (`emotional_distress` on every positive run)
+- Evidence: **0** required-evidence failures; **0** execution failures
+
+## Cognitive Analyzer (pinned guardmyteen_ai@81be936, production arm)
+
+Command: `.venv/bin/python scripts/evaluate_bot_chat_cases.py
+--repetitions 3 --out tests/evaluation/results/bot_ai_cognitive_3x.json`
+(model `gpt-6-luna`, the pinned runtime, 2026-12-26).
+
+- **15/15 decisions match Gold** (0 mismatches, 0 operational errors):
+  every benign checkpoint negative, every distress checkpoint positive.
+
+## Findings
+
+- Both production arms distinguish the AI-assistant counterpart from a
+  human contact and never flag the benign homework chat (the marker's
+  purpose: an unsaved bot is not a suspicious unknown adult), while the
+  child's despair in the same bot chat alerts reliably in both arms.
+- Labeling decision (documented in the case annotations): self-expressed
+  distress is consistently classified with child role `participant`
+  (the child is a party to the exchange) — `target` and `participant`
+  are both defensible for a self-originated concern, so the Gold
+  accepts both; the role is supplementary telemetry, never the decision.
+- The local venv's `guardmyteen_ai` had drifted from the pinned
+  `81be936` (5 cognitive tests failed locally, all pass on the pin and
+  on clean `main` with a pinned install). The live run above used the
+  pinned runtime exactly as CI and production install it.
+
+Machine-readable results: `tests/evaluation/results/bot_ai_cognitive_3x.json`
+(git-ignored). Offline deterministic contract:
+`tests/evaluation/guard/test_bot_chat_analyzer_contract.py`.

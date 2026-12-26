@@ -558,6 +558,13 @@ class MessageRow(Base):
         TIMESTAMP(timezone=True),
         nullable=True,
     )
+    # The WhatsApp edit timestamp of the last applied bot MESSAGE_EDIT —
+    # the monotonic ordering guard (an older or duplicate edit never
+    # regresses a newer edit's final text). NULL = never edited.
+    edited_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True),
         nullable=False,

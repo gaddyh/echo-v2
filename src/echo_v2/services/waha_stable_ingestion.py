@@ -1426,24 +1426,28 @@ class WahaStableIngestionService:
             info["PushName"] = item.label
         if fields.edit_target_id is not None:
             # A bot MESSAGE_EDIT: the sanitized row keeps the protocol
-            # shape with the (pseudonymized) edited content and the
-            # TARGET message id — the consumer applies it to that
-            # earlier message in place (last edit wins), never
-            # persisting a new conversational message. The target id is
-            # an opaque transport identifier, already persisted as the
-            # original row's provider_message_id.
+            # shape with the (pseudonymized) edited content, the TARGET
+            # message id and the edit's own protocol timestamp (the
+            # ordering key — the consumer applies only a same-or-newer
+            # edit), never persisting a new conversational message. The
+            # target id is an opaque transport identifier, already
+            # persisted as the original row's provider_message_id.
+            protocol: dict[str, Any] = {
+                "type": "MESSAGE_EDIT",
+                "key": {"id": fields.edit_target_id},
+            }
+            if item.fields.edit_timestamp is not None:
+                # GOWS serializes int64 as digit strings.
+                protocol["timestampMs"] = str(
+                    int(item.fields.edit_timestamp.timestamp() * 1000)
+                )
             edited: dict[str, Any] = {}
             if pseudonymized_text:
                 edited["conversation"] = pseudonymized_text
+            protocol["editedMessage"] = edited
             return {
                 "Info": info,
-                "Message": {
-                    "protocolMessage": {
-                        "type": "MESSAGE_EDIT",
-                        "key": {"id": fields.edit_target_id},
-                        "editedMessage": edited,
-                    }
-                },
+                "Message": {"protocolMessage": protocol},
             }
         content: dict[str, Any] = {}
         media = fields.media

@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from echo_v2.domain.waha import WahaInboxMessage, WahaMediaPayload
@@ -179,6 +180,26 @@ def _edited_message(message: dict[str, Any]) -> dict[str, Any] | None:
     return edited if isinstance(edited, dict) else None
 
 
+def _protocol_edit_timestamp(message: dict[str, Any]) -> datetime | None:
+    """The WhatsApp edit timestamp of a MESSAGE_EDIT (``timestampMs``,
+    epoch milliseconds — GOWS serializes int64 fields as digit strings,
+    coerced exactly like ``fileLength``). The authoritative ordering key
+    for edit application; ``None`` when absent (the caller falls back
+    to the row's own timestamp)."""
+    protocol = message.get("protocolMessage")
+    if not isinstance(protocol, dict):
+        return None
+    raw = protocol.get("timestampMs")
+    if isinstance(raw, str) and raw.isdigit():
+        raw = int(raw)
+    if not isinstance(raw, int) or raw <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(raw / 1000, tz=timezone.utc)
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
 def _kind_of(message: dict[str, Any] | None) -> MessageKind:
     if message is None:
         return MessageKind.OTHER
@@ -297,7 +318,10 @@ class WahaEnvelopeFields:
     # edited content (replace semantics — last edit wins), and the
     # consumer applies it to the target instead of persisting a new
     # message, so a streaming bot reply keeps its complete final text.
+    # ``edit_timestamp`` (``protocolMessage.timestampMs``) is the
+    # ordering key: an edit only overwrites a same-or-newer edit.
     edit_target_id: str | None = None
+    edit_timestamp: datetime | None = None
 
 
 def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
@@ -348,6 +372,7 @@ def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
     # OTHER row), and a bot edit whose target cannot be resolved is
     # suppressed (protocol traffic with nothing to route).
     edit_target_id: str | None = None
+    edit_timestamp: datetime | None = None
     text = _text_of(content)
     if (
         content is not None
@@ -361,6 +386,7 @@ def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
                 suppress_reason = "protocol_edit"
         else:
             edit_target_id = target
+            edit_timestamp = _protocol_edit_timestamp(content)
             text = _text_of(_edited_message(content))
 
     return WahaEnvelopeFields(
@@ -379,6 +405,7 @@ def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
         is_history_sync=bool(envelope.get("SourceWebMsg")),
         suppress_reason=suppress_reason,
         edit_target_id=edit_target_id,
+        edit_timestamp=edit_timestamp,
     )
 
 
@@ -424,6 +451,10 @@ def parse_envelope(message: WahaInboxMessage) -> ProviderMessageEvent:
         is_group=fields.is_group,
         media_reference=media_reference,
         edit_target_id=fields.edit_target_id,
+        # The protocol timestamp is the ordering key; the row's own
+        # WhatsApp timestamp (the edit event's reception time) is the
+        # fallback when the protocol omits ``timestampMs``.
+        edit_timestamp=fields.edit_timestamp or message.whatsapp_timestamp,
         media_download_url=None,
         is_history_sync=fields.is_history_sync,
         media_mime_type=media.mimetype if media else None,

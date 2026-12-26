@@ -436,21 +436,37 @@ every other JID/LID shape.
 - **`MESSAGE_EDIT` protocol events** of a bot chat are EDIT events,
   not conversational messages: the parser resolves the target message
   id (`protocolMessage.key.id`, falling back to
-  `Info.MsgBotInfo.EditTargetID`) and the edited content (replace
-  semantics — `editedMessage` is the full new message, so the LAST edit
-  wins), and the consumer APPLIES the edited text to the already
-  persisted target row (`update_text_by_provider_id` — no new message,
-  no queue bump). A streaming bot reply therefore keeps its complete
-  FINAL text: content introduced by a later edit is never missed, and
-  no duplicate conversational message is created. In stable mode the
-  edited text is pseudonymized like any message content and the
-  sanitized row keeps the protocol shape with the target id. A bot
-  edit whose target cannot be resolved is suppressed (durably
-  received, never routed); a MISSING target row still completes the
-  claim — nothing to retry. Scoped to the bot namespace: a
-  `MESSAGE_EDIT` of a regular conversation keeps the historical
-  passthrough (a content-free OTHER row), and other protocol types are
-  untouched everywhere.
+  `Info.MsgBotInfo.EditTargetID`), the edited content (replace
+  semantics — `editedMessage` is the full new message) and the edit's
+  own protocol timestamp (`timestampMs`, falling back to the row
+  timestamp). The consumer APPLIES the edit to the already-persisted
+  target row — no new message — through a single atomic repository
+  operation (`apply_edit`) that:
+  - **Orders edits monotonically**: the update only wins when it is the
+    same-or-newer edit of the target (`messages.edited_at` is the
+    ordering guard, migration `0099`) — the consumer processes rows by
+    reception order, not WhatsApp edit sequence, so an out-of-order or
+    duplicate older edit can never regress a newer edit's final text.
+  - **Schedules reanalysis**: the target's guard-processed marker is
+    cleared (the edited message re-enters the pending analysis batch)
+    and the chat's analysis queue is re-armed (`activity_version`
+    incremented, the quiet period scheduled from the edit's timestamp)
+    — harmful content introduced by an edit is re-analyzed, never just
+    stored.
+  - **Handles a missing target durably**: an edit whose original is
+    not yet persisted is marked failed and retried through the
+    claim/lease machinery (attempt-capped, visibly failed if the
+    original never arrives) — an edit arriving before its original is
+    never silently lost. A stale edit (a newer one already won) is a
+    completed no-op.
+
+  A streaming bot reply therefore keeps its complete FINAL text with no
+  duplicate conversational message. In stable mode the edited text is
+  pseudonymized like any message content and the sanitized row keeps
+  the protocol shape with the target id and the edit timestamp.
+  Scoped to the bot namespace: a `MESSAGE_EDIT` of a regular
+  conversation keeps the historical passthrough (a content-free OTHER
+  row), and other protocol types are untouched everywhere.
 - **Stable pseudonymization** works unchanged for bot chats: they
   pseudonymize like private chats (`chat_type="private"` — the pinned
   Phase 2B contract), the bot counterpart receives a P label like any

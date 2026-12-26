@@ -160,7 +160,7 @@ class FakeIngestion:
         self.calls: list[tuple[Any, str, str]] = []
         self.edit_calls: list[tuple[Any, str, str]] = []
         self.result = result
-        self.edit_result = True
+        self.edit_status = "applied"
 
     async def ingest_message(
         self, event: Any, *, user_id: str, connection_id: str
@@ -170,9 +170,9 @@ class FakeIngestion:
 
     async def apply_message_edit(
         self, event: Any, *, user_id: str, connection_id: str
-    ) -> bool:
+    ) -> str:
         self.edit_calls.append((event, user_id, connection_id))
-        return self.edit_result
+        return self.edit_status
 
 
 def _stored_connection() -> StoredConnection:
@@ -484,13 +484,34 @@ async def test_protocol_edit_rows_are_applied_not_ingested() -> None:
     assert {call[1] for call in ingestion.edit_calls} == {"user-1"}
 
 
-async def test_protocol_edit_missing_target_still_completes_claim() -> None:
-    """An edit whose target message is not (yet) persisted is applied
-    best-effort: the claim still completes — a missing original never
-    parks the edit or blocks the queue (nothing to retry)."""
+async def test_protocol_edit_missing_target_is_retried_not_dropped() -> None:
+    """An edit whose target message is not (yet) persisted is RETRIED
+    durably — the claim is marked failed (immediately re-claimable,
+    attempt-capped) instead of silently completed, so an edit arriving
+    before its original is never lost."""
     repo = FakeRepository([_bot_edit_row()])
     ingestion = FakeIngestion()
-    ingestion.edit_result = False
+    ingestion.edit_status = "missing"
+    processed = await _consumer(
+        repo, FakeConnections(_stored_connection()), ingestion
+    ).run_once()
+
+    assert processed == 0
+    assert repo.completed == []
+    assert len(repo.failures) == 1
+    assert "not yet ingested" in repo.failures[0][1]
+    assert len(ingestion.edit_calls) == 1
+    # The real inbox re-claims failed rows (attempt-capped): once the
+    # original message lands, the next cycle applies the edit and
+    # completes the claim — the edit is never silently lost.
+
+
+async def test_protocol_edit_stale_target_completes_claim() -> None:
+    """A stale edit (a same-or-newer edit already applied) is a
+    completed no-op — nothing to retry."""
+    repo = FakeRepository([_bot_edit_row()])
+    ingestion = FakeIngestion()
+    ingestion.edit_status = "stale"
     processed = await _consumer(
         repo, FakeConnections(_stored_connection()), ingestion
     ).run_once()

@@ -298,18 +298,27 @@ class ChatIngestionService:
         *,
         user_id: str,
         connection_id: str,
-    ) -> bool:
+    ) -> str:
         """Apply a bot ``MESSAGE_EDIT`` protocol event to its target.
 
         The event carries the WhatsApp message id of the earlier message
-        it replaces (``edit_target_id``) and the edited content
-        (``text`` — replace semantics, so the LAST edit wins). The
-        already-persisted target message's text is updated in place: no
-        new conversational message, no queue bump — a streaming bot
-        reply keeps its complete final text. Returns ``True`` when a
-        row was updated; ``False`` when there is no text to apply or
-        the target is not (yet) persisted (the edit is still completed
-        — its claim never blocks on a missing original).
+        it replaces (``edit_target_id``), the edited content (``text`` —
+        replace semantics) and the edit's own timestamp (the ordering
+        key). The already-persisted target message's text is updated in
+        place — no new conversational message — and the edit is
+        ORDERED: it only wins when it is the same-or-newer edit of the
+        target, so an out-of-order or duplicate older edit can never
+        regress a newer edit's final text. A winning edit also clears
+        the target's guard-processed marker (the edited message re-enters
+        the pending analysis batch) and re-arms the chat's analysis
+        queue (``activity_version`` incremented, the quiet period
+        scheduled from the edit's timestamp) — harmful content
+        introduced by an edit is re-analyzed, never just stored.
+
+        Returns ``"applied"``, ``"stale"`` (a same-or-newer edit already
+        won — a completed no-op) or ``"missing"`` (the target message is
+        not persisted yet — the caller retries durably, never silently
+        drops the edit).
         """
         assert event.edit_target_id is not None
         text = event.text
@@ -319,16 +328,34 @@ class ChatIngestionService:
                 event.provider_message_id,
                 event.edit_target_id,
             )
-            return False
-        updated = await self._ingestion_repo.update_text_by_provider_id(
+            return "stale"
+        edited_at = event.edit_timestamp or event.timestamp
+        guard_enabled = False
+        if (
+            self._guard_shadow_enabled or self._guard_simple_enabled
+        ) and self._child_links is not None:
+            links = await self._child_links.list_active_for_child(user_id)
+            guard_enabled = bool(links)
+        quiet_period = (
+            self._guard_simple_quiet_period if guard_enabled else self._quiet_period
+        )
+        status = await self._ingestion_repo.apply_edit(
             connection_id=connection_id,
             provider_message_id=event.edit_target_id,
             text=text,
+            edited_at=edited_at,
+            next_analysis_at=edited_at + timedelta(seconds=quiet_period),
+            analysis_target=AnalysisTarget.GUARD
+            if guard_enabled
+            else AnalysisTarget.WFM,
+            guard_schedule_reason="bot_message_edit_reanalysis"
+            if guard_enabled
+            else None,
         )
         _logger.info(
-            "message edit applied provider_message_id=%s target=%s updated=%s",
+            "message edit applied provider_message_id=%s target=%s status=%s",
             event.provider_message_id,
             event.edit_target_id,
-            updated,
+            status,
         )
-        return updated
+        return status

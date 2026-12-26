@@ -308,6 +308,12 @@ class ProviderMessageEvent:
     # message instead of persisting a new one, so a streaming bot reply
     # keeps its complete final text without duplicate rows.
     edit_target_id: str | None = None
+    # The edit's WhatsApp timestamp (``protocolMessage.timestampMs``,
+    # falling back to the row's own timestamp): the ordering key — the
+    # application only overwrites a same-or-newer edit of the target
+    # (an out-of-order older edit can never regress the final text),
+    # and it arms the reanalysis schedule.
+    edit_timestamp: datetime | None = None
 
 
 @dataclass(frozen=True)

@@ -165,6 +165,25 @@ synthetic WAHA identity batch replay.
   --dataset /path/to/identity_contrast_pairs_v1.json --repeat 3
 ```
 
+## Bot-chat (@bot) Cognitive Analyzer evaluation (COST)
+
+`scripts/evaluate_bot_chat_cases.py` runs the `bot_ai` canonical Gold
+cases (benign and child-distress Meta AI conversations, carrying the
+`@bot` chat id so the production input serializes the
+`chat_counterpart: ai_assistant` marker) through the REAL Cognitive
+Analyzer — the pinned `guardmyteen_ai` runtime — against the real
+model, comparing every checkpoint decision with Gold. Requires
+`OPENAI_API_KEY`; multiple model calls per checkpoint per repetition;
+writes results only under the git-ignored
+`tests/evaluation/results/` (or `--out`). The recorded run and both
+arms' results: `tests/evaluation/guard/BOT_CHAT_EDD_2026-12-26.md`.
+
+```bash
+set -a && . ./.env && set +a
+LANGSMITH_TRACING=false .venv/bin/python scripts/evaluate_bot_chat_cases.py \
+  --repetitions 3 --out tests/evaluation/results/bot_ai_cognitive_3x.json
+```
+
 ## Live WAHA identity-batch replay (Phase 2D; COST + local DB mutation)
 
 Replays the production-derived scrubbed

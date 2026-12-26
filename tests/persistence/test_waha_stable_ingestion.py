@@ -4002,16 +4002,17 @@ def _bot_reply(message_text: str) -> dict[str, Any]:
     }
 
 
-def _bot_edit(target: str, text: str) -> dict[str, Any]:
+def _bot_edit(target: str, text: str, ms: int) -> dict[str, Any]:
     """A non-real MESSAGE_EDIT protocol event of a bot reply (the
     parked waha-01 shape): replace semantics — ``editedMessage`` is the
-    full new content of the TARGET message."""
+    full new content of the TARGET message, ``timestampMs`` the edit's
+    own ordering timestamp."""
     return {
         "protocolMessage": {
             "key": {"remoteJid": BOT_CHAT, "fromMe": False, "id": target},
             "type": "MESSAGE_EDIT",
             "editedMessage": {"conversation": text},
-            "timestampMs": 1795718131000,
+            "timestampMs": ms,
         }
     }
 
@@ -4066,7 +4067,7 @@ def _bot_batch() -> list[Any]:
         ),
         _bot_wire(
             "wB3",
-            _bot_edit("wB2", REPLY_STREAMED),
+            _bot_edit("wB2", REPLY_STREAMED, 1795718131000),
             from_me=0,
             timestamp=DAY1 + timedelta(seconds=6),
             seq=3,
@@ -4075,7 +4076,7 @@ def _bot_batch() -> list[Any]:
         ),
         _bot_wire(
             "wB4",
-            _bot_edit("wB2", REPLY_FINAL),
+            _bot_edit("wB2", REPLY_FINAL, 1795718132000),
             from_me=0,
             timestamp=DAY1 + timedelta(seconds=7),
             seq=4,
@@ -4159,13 +4160,18 @@ async def test_bot_chat_full_flow_replies_edits_and_consumer(
     assert reply["Message"]["conversation"] == REPLY_INITIAL
 
     # Streaming edits: sanitized rows keep the protocol shape with the
-    # TARGET message id and the pseudonymized edited content — the
-    # consumer applies them to the original, never inserting rows.
-    for edit_id, edited_text in (("wB3", REPLY_STREAMED), ("wB4", REPLY_FINAL)):
+    # TARGET message id, the edit's own ordering timestamp and the
+    # pseudonymized edited content — the consumer applies them to the
+    # original, never inserting rows.
+    for edit_id, edited_text, edited_ms in (
+        ("wB3", REPLY_STREAMED, "1795718131000"),
+        ("wB4", REPLY_FINAL, "1795718132000"),
+    ):
         edit = json.loads(rows[edit_id]["data"])
         assert edit["Info"]["Sender"] == "P1"
         assert edit["Message"]["protocolMessage"]["type"] == "MESSAGE_EDIT"
         assert edit["Message"]["protocolMessage"]["key"]["id"] == "wB2"
+        assert edit["Message"]["protocolMessage"]["timestampMs"] == edited_ms
         assert (
             edit["Message"]["protocolMessage"]["editedMessage"]["conversation"]
             == edited_text
@@ -4189,7 +4195,8 @@ async def test_bot_chat_full_flow_replies_edits_and_consumer(
                 await session.execute(
                     text(
                         "SELECT provider_message_id, chat_id, direction, sender_name,"
-                        " text, message_type FROM messages ORDER BY provider_message_id"
+                        " text, message_type, edited_at, guard_processed_at"
+                        " FROM messages ORDER BY provider_message_id"
                     )
                 )
             )
@@ -4209,25 +4216,32 @@ async def test_bot_chat_full_flow_replies_edits_and_consumer(
     by_id = {row["provider_message_id"]: row for row in message_rows}
     assert by_id["wB1"]["direction"] == "outbound"
     assert by_id["wB1"]["text"] == "ספר לי בדיחה"
+    assert by_id["wB1"]["edited_at"] is None
     assert by_id["wB2"]["direction"] == "inbound"
     assert by_id["wB2"]["sender_name"] == "P1"
     # The HIGH-priority regression: the persisted reply carries the
     # complete FINAL text (last edit wins) — content introduced by a
     # later streaming edit is never missed.
     assert by_id["wB2"]["text"] == REPLY_FINAL
+    # The winning edit's ordering timestamp is recorded; the edited
+    # message is re-pended for analysis (guard-processed marker NULL).
+    assert by_id["wB2"]["edited_at"] is not None
+    assert by_id["wB2"]["guard_processed_at"] is None
     assert by_id["wB7"]["sender_name"] == "P1"
     assert by_id["wB7"]["text"] == REPLY2
 
     # The chat state routes the bot chat as a PRIVATE conversation
     # (the guard-side is_group column is covered by the in-memory
-    # ingestion tests; here the WFM queue proves private scheduling).
+    # ingestion tests; here the WFM queue proves private scheduling
+    # AND reanalysis scheduling: 4 ingested messages + the 2 applied
+    # edits each bump activity_version).
     async with session_factory() as session:
         chat_states = (
             (
                 await session.execute(
                     text(
-                        "SELECT chat_id, next_analysis_at, chat_name"
-                        " FROM chats WHERE user_id::text = :u"
+                        "SELECT chat_id, next_analysis_at, chat_name,"
+                        " activity_version FROM chats WHERE user_id::text = :u"
                     ),
                     {"u": child_id},
                 )
@@ -4238,6 +4252,85 @@ async def test_bot_chat_full_flow_replies_edits_and_consumer(
     assert len(chat_states) == 1
     assert chat_states[0]["chat_id"] == expected_chat
     assert chat_states[0]["next_analysis_at"] is not None
+    assert chat_states[0]["activity_version"] == 6, (
+        "each applied edit re-arms the analysis queue"
+    )
+
+
+async def test_bot_chat_out_of_order_older_edit_never_regresses_final_text(
+    session_factory, clean_db
+) -> None:
+    """Ordering guard (review finding): the consumer processes rows by
+    reception order, not WhatsApp edit sequence — an older edit arriving
+    AFTER a newer one must never regress the persisted final text. The
+    guard is the recorded ``edited_at`` of the last winning edit."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(
+        {
+            **_bot_plans(),
+            ("P1", "regressed older text"): [],
+        }
+    )
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    # First delivery: the reply plus the FINAL (newer) edit.
+    await service.ingest_batch(
+        "bot-order-1",
+        [
+            _bot_wire(
+                "wB2",
+                _bot_reply(REPLY_INITIAL),
+                from_me=0,
+                timestamp=DAY1,
+                seq=1,
+                sender=BOT_CHAT,
+                push_name=BOT_PUSH,
+            ),
+            _bot_wire(
+                "wB4",
+                _bot_edit("wB2", REPLY_FINAL, 1795718132000),
+                from_me=0,
+                timestamp=DAY1 + timedelta(seconds=5),
+                seq=2,
+                sender=BOT_CHAT,
+                push_name=BOT_PUSH,
+            ),
+        ],
+    )
+    await _consume(session_factory, expected=2)
+    # A late-arriving OLDER edit (redelivery race, out-of-order batch).
+    await service.ingest_batch(
+        "bot-order-2",
+        [
+            _bot_wire(
+                "wB3",
+                _bot_edit("wB2", "regressed older text", 1795718131000),
+                from_me=0,
+                timestamp=DAY1 + timedelta(seconds=6),
+                seq=3,
+                sender=BOT_CHAT,
+                push_name=BOT_PUSH,
+            )
+        ],
+    )
+    await _consume(session_factory, expected=1)
+    async with session_factory() as session:
+        row = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT text, edited_at FROM messages"
+                        " WHERE provider_message_id = 'wB2'"
+                    )
+                )
+            )
+            .mappings()
+            .one()
+        )
+    assert row["text"] == REPLY_FINAL, "an older edit never regresses the final text"
+    assert row["edited_at"] is not None
 
 
 async def test_terminal_bot_chat_records_self_heal_on_redelivery(

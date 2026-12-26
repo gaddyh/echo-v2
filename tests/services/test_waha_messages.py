@@ -313,7 +313,9 @@ def test_malformed_rich_response_is_not_text() -> None:
     assert event.text is None
 
 
-def _edit_row(*, type_value: Any = "MESSAGE_EDIT") -> WahaInboxMessage:
+def _edit_row(
+    *, type_value: Any = "MESSAGE_EDIT", timestamp_ms: Any = 1795718131000
+) -> WahaInboxMessage:
     return _row(
         {
             "Info": _bot_info(MsgBotInfo={"EditTargetID": "3AF0"}),
@@ -322,7 +324,7 @@ def _edit_row(*, type_value: Any = "MESSAGE_EDIT") -> WahaInboxMessage:
                     "key": {"remoteJid": BOT_CHAT, "fromMe": False, "id": "3AF0"},
                     "type": type_value,
                     "editedMessage": {"conversation": "edited reply text"},
-                    "timestampMs": 1795718131000,
+                    "timestampMs": timestamp_ms,
                 }
             },
             "IsReal": False,
@@ -341,6 +343,27 @@ def test_protocol_edit_event_parses_as_edit_of_target() -> None:
     assert event.text == "edited reply text"
     assert event.suppress_reason is None
     assert event.kind is MessageKind.OTHER
+
+
+def test_protocol_edit_timestamp_parses_from_digit_string() -> None:
+    """GOWS serializes int64 fields as digit strings (the documented
+    gotcha): ``timestampMs`` coerces to the edit's ordering timestamp."""
+    event = parse_envelope(_edit_row(timestamp_ms="1795718131000"))
+    assert event.edit_timestamp == datetime(
+        2026, 11, 26, 18, 35, 31, tzinfo=timezone.utc
+    )
+
+
+def test_protocol_edit_timestamp_falls_back_to_row_timestamp() -> None:
+    """Without ``timestampMs`` the edit event carries the row's own
+    WhatsApp timestamp — the ordering key is never absent."""
+    event = parse_envelope(_edit_row(timestamp_ms=None))
+    assert event.edit_timestamp == NOW
+
+
+def test_protocol_edit_garbage_timestamp_falls_back_to_row_timestamp() -> None:
+    event = parse_envelope(_edit_row(timestamp_ms="not-a-number"))
+    assert event.edit_timestamp == NOW
 
 
 def test_protocol_edit_numeric_enum_form_recognized() -> None:
