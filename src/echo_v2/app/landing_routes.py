@@ -67,6 +67,7 @@ _OG_IMAGE_PATH = Path(__file__).parent / "static" / "og.png"
 # versioned so future artwork can use og-guard-v3.png without cache ambiguity.
 _OG_GUARD_IMAGE_PATH = Path(__file__).parent / "static" / "og.guard.png"
 _OG_GUARD_V3_IMAGE_PATH = Path(__file__).parent / "static" / "og-guard-v3.png"
+_OG_GUARD_V4_IMAGE_PATH = Path(__file__).parent / "static" / "og-guard-v4.jpg"
 _PRIVACY_PAGE_PATH = Path(__file__).parent / "static" / "privacy.html"
 # Immutable snapshots of past privacy policies. When the current policy is
 # materially changed: bump PRIVACY_POLICY_VERSION (services/guard_consent.py),
@@ -279,6 +280,16 @@ def build_landing_router(
         return FileResponse(
             _OG_GUARD_V3_IMAGE_PATH,
             media_type="image/png",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    @router.get("/og-guard-v4.jpg")
+    async def og_guard_v4_image() -> FileResponse:
+        if not _OG_GUARD_V4_IMAGE_PATH.is_file():
+            raise HTTPException(status_code=404, detail="not found")
+        return FileResponse(
+            _OG_GUARD_V4_IMAGE_PATH,
+            media_type="image/jpeg",
             headers={"Cache-Control": "public, max-age=86400"},
         )
 
