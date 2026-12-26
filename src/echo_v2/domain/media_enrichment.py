@@ -43,6 +43,14 @@ class MessageEnrichment:
     next_retry_at: datetime | None = None
     enriched_at: datetime | None = None
     updated_at: datetime | None = None
+    # The message's edited_at at PRODUCTION time (None = produced from
+    # a never-edited message): the revision fence — a completed or
+    # terminal row is only used when its recorded revision matches the
+    # message's CURRENT edited_at, so an edited caption/URL never
+    # serves its stale enrichment (and an in-flight producer that read
+    # pre-edit content completes with the pre-edit revision, never
+    # satisfying the post-edit comparison).
+    source_edited_at: datetime | None = None
 
     @property
     def is_incomplete(self) -> bool:

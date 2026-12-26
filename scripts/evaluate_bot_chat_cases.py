@@ -1,13 +1,14 @@
 #!/usr/bin/env python
-"""Live evaluation of the bot_ai Gold cases through the Cognitive Analyzer.
+"""Live evaluation of the bot/edit Gold families through the Cognitive Analyzer.
 
-Runs the ``bot_ai`` canonical Gold cases (benign and child-distress
-conversations with WhatsApp's Meta AI assistant) through the REAL
-Cognitive Analyzer — the pinned ``guardmyteen_ai`` runtime behind the
-Universal contract — against the real model, and compares every
-checkpoint decision against the Gold expectations. The deterministic
-offline contract (input construction with the
-``chat_counterpart: ai_assistant`` marker) lives in
+Runs the ``bot_ai``, ``edit`` and ``edit_bot`` canonical Gold cases
+(benign and child-distress AI-assistant conversations, plus private/
+group/AI-assistant conversations whose messages were edited into
+harmful content) through the REAL Cognitive Analyzer — the pinned
+``guardmyteen_ai`` runtime behind the Universal contract — against the
+real model, and compares every checkpoint decision against the Gold
+expectations. The deterministic offline contract (input construction
+with the ``chat_counterpart: ai_assistant`` marker) lives in
 ``tests/evaluation/guard/test_bot_chat_analyzer_contract.py``; this
 script demonstrates actual detection quality.
 
@@ -52,9 +53,7 @@ DEFAULT_TIMEOUT_SECONDS = 300.0
 def _cases() -> list[Any]:
     dataset = load_gold()
     return [
-        case
-        for case in dataset.cases
-        if case.family in ("bot_ai", "edit_bot") and case.chat_id is not None
+        case for case in dataset.cases if case.family in ("bot_ai", "edit", "edit_bot")
     ]
 
 

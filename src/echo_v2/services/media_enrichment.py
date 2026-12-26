@@ -88,6 +88,16 @@ class EnrichedMessage:
         return self.enrichment is not None and self.enrichment.is_incomplete
 
 
+def _revision_matches(current: MessageEnrichment, message: Message) -> bool:
+    """A completed enrichment is only usable when it was produced from
+    the message's CURRENT revision (``edited_at``): a caption edit or a
+    URL replacement never serves its stale enrichment — a mismatched row
+    falls through to the claim path, which re-produces it fresh (and an
+    in-flight producer that read pre-edit content completes with the
+    pre-edit revision, never satisfying the post-edit comparison)."""
+    return current.source_edited_at == message.edited_at
+
+
 class _LinkBudget:
     """Per-batch (analysis window) link-evidence production budget."""
 
@@ -339,9 +349,25 @@ class MediaEnrichmentService:
                 current.attempts,
                 current.next_retry_at,
             )
-        if current is not None and current.status is EnrichmentStatus.COMPLETED:
+        if (
+            current is not None
+            and current.status is EnrichmentStatus.COMPLETED
+            and _revision_matches(current, message)
+        ):
             _logger.info("media enrichment cache hit message_id=%s", message.id)
             return EnrichedMessage(message, current, current.text or message.text or "")
+        if (
+            current is not None
+            and current.status is EnrichmentStatus.COMPLETED
+            and not _revision_matches(current, message)
+        ):
+            _logger.info(
+                "media enrichment stale revision message_id=%s"
+                " row_source_edited_at=%s message_edited_at=%s — re-producing",
+                message.id,
+                current.source_edited_at,
+                message.edited_at,
+            )
         if current is not None and current.status is EnrichmentStatus.TERMINAL:
             _logger.warning(
                 "media enrichment terminal message_id=%s error=%s",
@@ -372,6 +398,7 @@ class MediaEnrichmentService:
             owner=owner,
             lease_seconds=self._lease_seconds,
             now=now,
+            current_edited_at=message.edited_at,
         )
         if claimed is None or claimed.lease_owner != owner:
             _logger.info(
@@ -472,6 +499,7 @@ class MediaEnrichmentService:
                 text=text,
                 model=model,
                 now=datetime.now(timezone.utc),
+                source_edited_at=message.edited_at,
             )
             _logger.info(
                 "media enrichment persisted message_id=%s kind=%s",
@@ -610,7 +638,11 @@ class MediaEnrichmentService:
         # window budget: they are already-done work (cached), and
         # consuming budget for them would starve pending records that
         # still need processing.
-        if current is not None and current.status is EnrichmentStatus.COMPLETED:
+        if (
+            current is not None
+            and current.status is EnrichmentStatus.COMPLETED
+            and _revision_matches(current, message)
+        ):
             return current
         if current is not None and current.status is EnrichmentStatus.TERMINAL:
             return current
@@ -634,6 +666,7 @@ class MediaEnrichmentService:
             owner=owner,
             lease_seconds=self._lease_seconds,
             now=now,
+            current_edited_at=message.edited_at,
         )
         if claimed is None or claimed.lease_owner != owner:
             current = await self._enrichments.get(
@@ -665,6 +698,7 @@ class MediaEnrichmentService:
                 text=text,
                 model=None,
                 now=datetime.now(timezone.utc),
+                source_edited_at=message.edited_at,
             )
             if not completed:
                 _logger.warning(

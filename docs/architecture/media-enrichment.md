@@ -1,8 +1,36 @@
 # Media & Link Enrichment — Architecture
 
-Read this document when working on: media enrichment, media summarizers,
+Read this document when working with: media enrichment, media summarizers,
 Gemini video analysis, video link handling, YouTube analysis, enrichment
 versioning/caching, or the media download security boundaries (SSRF guard).
+
+## Revision-aware enrichment (edited messages, Dec 2026)
+
+Enrichment is **revision-aware**: every `message_enrichments` row records
+the message's `edited_at` at production time (`source_edited_at`,
+migration `0100` — NULL = produced from a never-edited message), and a
+COMPLETED row is only a cache hit when its recorded revision matches the
+message's CURRENT `edited_at`. Editing a video caption or replacing a URL
+therefore never serves the stale enrichment to the analyzer:
+
+- A completed row with a different revision is **stale — never a cache
+  hit**; the claim path reclaims it fresh (attempt budget reset, previous
+  text/kind cleared — they describe different content), the producer
+  re-runs from the edited content, and the new row records the new
+  revision. This also fences the in-flight race: a producer that read
+  pre-edit content completes with the pre-edit revision and can never
+  satisfy the post-edit comparison.
+- TERMINAL rows keep the historical behavior for the primary target (the
+  analyzer receives the message's CURRENT text on that path — an edited
+  caption is served directly); the newsletter link-evidence rows are
+  Newsletter V2 only.
+- Never-edited messages keep the exact historical cache-hit behavior (the
+  fence only ever rejects rows whose recorded revision differs).
+- Scope by target: media messages whose caption is served directly
+  (image/document with caption — the analyzer input is the message text)
+  are inherently fresh; the fence matters for the summaries that EMBED
+  the caption (video summaries always include the caption) and for
+  replaced-URL link summaries.
 
 ## Gemini Video Enrichment
 

@@ -624,6 +624,14 @@ class MessageEnrichmentRow(Base):
     enriched_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
     )
+    # The message's edited_at at PRODUCTION time (NULL = produced from
+    # a never-edited message): the revision fence — a completed or
+    # terminal row is only used when its recorded revision matches the
+    # message's CURRENT edited_at, so an edited caption/URL never
+    # serves its stale enrichment (migration 0100).
+    source_edited_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )

@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any, Protocol, cast, runtime_checkable
 
-from sqlalchemy import CursorResult, and_, or_, select, update
+from sqlalchemy import CursorResult, and_, case, null, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -33,6 +33,7 @@ class MessageEnrichmentRepository(Protocol):  # pragma: no cover - interface onl
         owner: str,
         lease_seconds: int,
         now: datetime,
+        current_edited_at: datetime | None = None,
     ) -> MessageEnrichment | None: ...
 
     async def complete(
@@ -45,6 +46,7 @@ class MessageEnrichmentRepository(Protocol):  # pragma: no cover - interface onl
         text: str,
         model: str | None,
         now: datetime,
+        source_edited_at: datetime | None = None,
     ) -> bool: ...
 
     async def fail(
@@ -96,10 +98,20 @@ class InMemoryMessageEnrichmentRepository:
         owner: str,
         lease_seconds: int,
         now: datetime,
+        current_edited_at: datetime | None = None,
     ) -> MessageEnrichment | None:
         async with self._lock:
             key = (message_id, enrichment_version)
             current = self.records.get(key)
+            # Revision fence: a row produced from a different message
+            # revision is not state at all — it is re-claimable fresh
+            # (attempts reset, previous content artifacts cleared),
+            # whatever its status, backoff or lease.
+            stale = (
+                current is not None and current.source_edited_at != current_edited_at
+            )
+            if stale:
+                current = None
             if current is not None:
                 if (
                     current.status is EnrichmentStatus.COMPLETED
@@ -143,6 +155,7 @@ class InMemoryMessageEnrichmentRepository:
         text: str,
         model: str | None,
         now: datetime,
+        source_edited_at: datetime | None = None,
     ) -> bool:
         async with self._lock:
             key = (message_id, enrichment_version)
@@ -163,6 +176,7 @@ class InMemoryMessageEnrichmentRepository:
                 attempts=current.attempts,
                 enriched_at=now,
                 updated_at=now,
+                source_edited_at=source_edited_at,
             )
             return True
 
@@ -266,8 +280,18 @@ class PostgresMessageEnrichmentRepository:  # pragma: no cover - exercised by Po
         owner: str,
         lease_seconds: int,
         now: datetime,
+        current_edited_at: datetime | None = None,
     ) -> MessageEnrichment | None:
         expires = now + timedelta(seconds=lease_seconds)
+        # Revision fence: a row whose recorded source revision differs
+        # from the message's CURRENT edited_at was produced from
+        # different content — it is re-claimable fresh (attempts reset,
+        # previous text/kind cleared), whatever its status, backoff or
+        # lease. IS DISTINCT FROM treats NULL/NULL as matching (a
+        # never-edited message against a never-edited production).
+        stale = MessageEnrichmentRow.source_edited_at.is_distinct_from(
+            current_edited_at
+        )
         async with self._session_factory() as session:
             insert = (
                 pg_insert(MessageEnrichmentRow)
@@ -286,36 +310,38 @@ class PostgresMessageEnrichmentRepository:  # pragma: no cover - exercised by Po
                 )
             )
             await session.execute(insert)
+            claimable = or_(
+                MessageEnrichmentRow.status.in_(
+                    [
+                        EnrichmentStatus.PENDING.value,
+                        EnrichmentStatus.FAILED.value,
+                    ]
+                ),
+                and_(
+                    MessageEnrichmentRow.status == EnrichmentStatus.PROCESSING.value,
+                    MessageEnrichmentRow.lease_expires_at <= now,
+                ),
+            )
+            retry_gate = or_(
+                MessageEnrichmentRow.next_retry_at.is_(None),
+                MessageEnrichmentRow.next_retry_at <= now,
+            )
             stmt = (
                 update(MessageEnrichmentRow)
                 .where(
                     MessageEnrichmentRow.message_id == message_id,
                     MessageEnrichmentRow.enrichment_version == enrichment_version,
-                    or_(
-                        MessageEnrichmentRow.status.in_(
-                            [
-                                EnrichmentStatus.PENDING.value,
-                                EnrichmentStatus.FAILED.value,
-                            ]
-                        ),
-                        and_(
-                            MessageEnrichmentRow.status
-                            == EnrichmentStatus.PROCESSING.value,
-                            MessageEnrichmentRow.lease_expires_at <= now,
-                        ),
-                    ),
-                    or_(
-                        MessageEnrichmentRow.next_retry_at.is_(None),
-                        MessageEnrichmentRow.next_retry_at <= now,
-                    ),
+                    or_(and_(claimable, retry_gate), stale),
                 )
                 .values(
                     status=EnrichmentStatus.PROCESSING.value,
                     lease_owner=owner,
                     lease_expires_at=expires,
-                    attempts=MessageEnrichmentRow.attempts + 1,
+                    attempts=case((stale, 1), else_=MessageEnrichmentRow.attempts + 1),
                     error=None,
                     next_retry_at=None,
+                    text=case((stale, null()), else_=MessageEnrichmentRow.text),
+                    kind=case((stale, null()), else_=MessageEnrichmentRow.kind),
                     updated_at=now,
                 )
             )
@@ -335,6 +361,7 @@ class PostgresMessageEnrichmentRepository:  # pragma: no cover - exercised by Po
         text: str,
         model: str | None,
         now: datetime,
+        source_edited_at: datetime | None = None,
     ) -> bool:
         async with self._session_factory() as session:
             result = cast(
@@ -357,6 +384,7 @@ class PostgresMessageEnrichmentRepository:  # pragma: no cover - exercised by Po
                         lease_owner=None,
                         lease_expires_at=None,
                         updated_at=now,
+                        source_edited_at=source_edited_at,
                     )
                 ),
             )
@@ -462,6 +490,7 @@ def _to_domain(
         next_retry_at=row.next_retry_at,
         enriched_at=row.enriched_at,
         updated_at=row.updated_at,
+        source_edited_at=row.source_edited_at,
     )
 
 

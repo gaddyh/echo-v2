@@ -410,8 +410,7 @@ WhatsApp chat ID stays the identity:
 
 - **`MESSAGE_EDIT` protocol events** are EDIT events, not
   conversational messages, in EVERY conversational namespace (private,
-  group and `@bot` chats; newsletter channels are one-way and keep the
-  historical passthrough): the parser resolves the target message id
+  group and `@bot` chats): the parser resolves the target message id
   (`protocolMessage.key.id`, falling back to
   `Info.MsgBotInfo.EditTargetID`), the edited content (replace
   semantics — `editedMessage` is the full new message) and the edit's
@@ -458,6 +457,24 @@ WhatsApp chat ID stays the identity:
   pseudonymized like any message content (the group/private editor's
   P label, the target id and the edit timestamp all preserved in the
   sanitized protocol row).
+
+- **Newsletter edits stay excluded (owner decision, with protocol
+  evidence)**: WhatsApp channels DO support admin post edits — but as a
+  PLAINTEXT newsletter operation with a different wire format (stanza
+  attribute `edit="3"` carrying the replacement in `<plaintext>`,
+  addressing the original client message id; verified against
+  whatsmeow `send.go`/`sendNewsletter` and Baileys PR #2999's
+  WhatsApp Web analysis) — NOT as the E2E-encrypted
+  ``Message.protocolMessage`` MESSAGE_EDIT envelope this parser
+  handles. Channel edits replace the whole published post (WhatsApp
+  refetches the post from the channel), and Echo's newsletter arms
+  treat posts as immutable published content by design (per-post
+  decisions on frozen posts). Should a `@newsletter` chat ever deliver
+  a `protocolMessage` envelope anyway, the parser keeps the historical
+  passthrough (a content-free OTHER row) — nothing breaks. The
+  Baileys connector is likewise out of scope for edit events: the
+  fleet is migrating to WAHA (owner decision), and the Baileys
+  receive path remains receive-only legacy without edit extraction.
 - **Stable pseudonymization** works unchanged for bot chats: they
   pseudonymize like private chats (`chat_type="private"` — the pinned
   Phase 2B contract), the bot counterpart receives a P label like any

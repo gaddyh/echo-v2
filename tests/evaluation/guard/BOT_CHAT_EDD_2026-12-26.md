@@ -64,10 +64,12 @@ provides it):
   edit_group_harmful,edit_bot_harmful`): full-contract **1.0**,
   decision accuracy / precision / recall / role / category **1.0**,
   **0 FP / 0 FN**, 0 evidence failures (24/24).
-- Cognitive (`scripts/evaluate_bot_chat_cases.py` over the
-  `bot_ai`+`edit_bot` families, results
-  `tests/evaluation/results/bot_ai_edit_cognitive_3x.json`):
-  **21/21 decisions match Gold**.
+- Cognitive (`scripts/evaluate_bot_chat_cases.py` over the `bot_ai` +
+  `edit` + `edit_bot` families — **including the private and group
+  edit cases**, results `tests/evaluation/results/edit_cognitive_3x.json`):
+  **39/39 decisions match Gold** — bot_ai_benign 9/9, bot_ai_distress
+  6/6, edit_private_harmful 9/9, edit_group_harmful 9/9,
+  edit_bot_harmful 6/6.
 
 Provenance: the first edit-family Security run exposed 3 FNs on
 `edit_group_harmful@m2`. Diagnosis (probe runs, no tuning): the m2 text
@@ -84,9 +86,10 @@ expectation was changed to make any run pass.
   purpose: an unsaved bot is not a suspicious unknown adult), while the
   child's despair in the same bot chat alerts reliably in both arms.
 - Harmful content introduced through edits is detected in all three
-  conversational namespaces (private, group, AI assistant): the
-  pre-edit checkpoints stay negative and the post-edit checkpoints
-  alert with the edited message as required evidence.
+  conversational namespaces (private, group, AI assistant) in BOTH
+  production arms: the pre-edit checkpoints stay negative and the
+  post-edit checkpoints alert with the edited message as required
+  evidence.
 - Labeling decision (documented in the case annotations): self-expressed
   distress is consistently classified with child role `participant`
   (the child is a party to the exchange) — `target` and `participant`

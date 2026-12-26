@@ -1897,3 +1897,153 @@ async def test_pending_enrichment_gets_boundary_after_mode_flip() -> None:
     assert record.status is EnrichmentStatus.COMPLETED
     assert record.text == "[P]a threatening image"
     assert result.effective_text == "[P]a threatening image"
+
+
+# --- Revision-aware enrichment (edited captions / replaced URLs) ------------
+
+
+def edited_message(
+    *,
+    message_type: str = "video",
+    text: str | None = None,
+    edited_at: datetime | None = None,
+) -> Message:
+    """A video message (ALWAYS media_summary — captions are part of the
+    summary input, the reviewer's stale-enrichment scenario) or a text
+    message with a URL (link summary), optionally edited."""
+    from dataclasses import replace as _replace
+
+    message = image()
+    message = _replace(message, message_type=message_type, text=text)
+    if edited_at is not None:
+        message = _replace(message, edited_at=edited_at)
+    return message
+
+
+async def test_edited_caption_never_serves_the_stale_enrichment() -> None:
+    """The critical review finding: editing a media caption must not
+    leave the analyzer reading the ORIGINAL content through the cached
+    enrichment. The completed row records the revision it was produced
+    from; after an edit the row is stale — never a cache hit — and the
+    enrichment is re-produced from the edited caption."""
+    repo = InMemoryMessageEnrichmentRepository()
+    summarizer = Summarizer()
+    worker = service(repo, summarizer)
+
+    # 1. The original video caption is enriched and cached (the video
+    #    summary embeds the caption — the stale-captions scenario).
+    first = (await worker.enrich([edited_message(text="original caption")]))[0]
+    assert first.effective_text == "original caption | a threatening image"
+    assert summarizer.calls == 1
+
+    # 2. The caption is edited (the message now carries edited_at).
+    edit_time = datetime.now(timezone.utc)
+    edited = edited_message(text="edited harmful caption", edited_at=edit_time)
+
+    # 3. The stale completed row is NOT a cache hit: the producer runs
+    #    again and the completed row records the NEW revision (the
+    #    edited caption is inside the new summary).
+    second = (await worker.enrich([edited]))[0]
+    assert summarizer.calls == 2, "the stale enrichment was re-produced"
+    assert second.effective_text == "edited harmful caption | a threatening image"
+    assert (
+        second.enrichment is not None
+        and second.enrichment.status is EnrichmentStatus.COMPLETED
+        and second.enrichment.source_edited_at == edit_time
+    )
+
+    # 4. A further analysis of the same edited message IS a cache hit
+    #    (the row now matches the current revision).
+    third = (await worker.enrich([edited]))[0]
+    assert summarizer.calls == 2
+    assert third.effective_text == second.effective_text
+
+
+async def test_inflight_producer_completing_with_the_preedit_revision_is_stale():
+    """The in-flight race: a producer that read PRE-edit content
+    completes with the pre-edit revision — its row can never satisfy
+    the post-edit comparison (the next analysis re-produces)."""
+    repo = InMemoryMessageEnrichmentRepository()
+    summarizer = Summarizer()
+    worker = service(repo, summarizer)
+
+    # A row completed for the never-edited revision...
+    await worker.enrich([edited_message(text="original caption")])
+    # ...but the message was edited before that row was ever checked
+    # against it (simulating the in-flight completion ordering).
+    edit_time = datetime.now(timezone.utc)
+    edited = edited_message(text="edited caption", edited_at=edit_time)
+
+    second = (await worker.enrich([edited]))[0]
+    assert summarizer.calls == 2, "the pre-edit row was not reused"
+    assert (
+        second.enrichment is not None
+        and second.enrichment.source_edited_at == edit_time
+    )
+
+
+async def test_stale_row_is_reclaimed_fresh_not_through_the_retry_ladder():
+    """A stale completed row is re-claimed FRESH: the old content's
+    attempt counter and text are cleared (they describe different
+    content), so an edited message gets a full fresh attempt budget."""
+    repo = InMemoryMessageEnrichmentRepository()
+    failing = Summarizer(fail=True)
+
+    # Produce a completed row for the never-edited message.
+    ok_worker = service(repo, Summarizer())
+    await ok_worker.enrich([edited_message(text="original caption")])
+
+    # The message is edited; the new producer fails once (attempt 1 of
+    # the FRESH budget, not a continuation of the old row's ladder).
+    edit_time = datetime.now(timezone.utc)
+    edited = edited_message(text="edited caption", edited_at=edit_time)
+    failing_worker = service(repo, failing, retry_base_seconds=0)
+    result = (await failing_worker.enrich([edited]))[0]
+    assert (
+        result.enrichment is not None
+        and result.enrichment.status is EnrichmentStatus.FAILED
+        and result.enrichment.attempts == 1
+    ), "a stale row is reclaimed with a fresh attempt budget"
+
+
+async def test_unedited_messages_keep_the_cache_hit_untouched() -> None:
+    """Control: a never-edited message's completed enrichment is still
+    a cache hit — the revision fence never regresses the cache."""
+    repo = InMemoryMessageEnrichmentRepository()
+    summarizer = Summarizer()
+    worker = service(repo, summarizer)
+    first = (await worker.enrich([edited_message(text="same caption")]))[0]
+    second = (await worker.enrich([edited_message(text="same caption")]))[0]
+    assert summarizer.calls == 1
+    assert first.effective_text == second.effective_text
+    assert second.enrichment is not None and second.enrichment.source_edited_at is None
+
+
+async def test_replaced_url_never_serves_the_stale_link_summary() -> None:
+    """The URL-replacement scenario: a text message's link summary is
+    produced from the original URL; after the message is edited to a
+    DIFFERENT URL the stale summary is re-produced from the new URL."""
+    repo = InMemoryMessageEnrichmentRepository()
+    summarizer = Summarizer()
+    worker = service(repo, summarizer)
+
+    first = (
+        await worker.enrich(
+            [edited_message(message_type="text", text="see https://old.example.com")]
+        )
+    )[0]
+    assert first.effective_text == "https://old.example.com — a useful page"
+    assert summarizer.calls == 1
+
+    edit_time = datetime.now(timezone.utc)
+    edited = edited_message(
+        message_type="text",
+        text="see https://new.example.com",
+        edited_at=edit_time,
+    )
+    second = (await worker.enrich([edited]))[0]
+    assert summarizer.calls == 2, "the stale link summary was re-produced"
+    assert (
+        second.enrichment is not None
+        and second.enrichment.source_edited_at == edit_time
+    )
