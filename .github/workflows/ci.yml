@@ -17,6 +17,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v6
@@ -24,7 +26,9 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: pip install -e ".[dev]"
+        env:
+          GUARDMYTEEN_REPO_TOKEN: ${{ secrets.GUARDMYTEEN_REPO_TOKEN }}
+        run: python scripts/install_dependencies.py dev
 
       - name: Lint
         run: ruff check src tests
