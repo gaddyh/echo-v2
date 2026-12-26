@@ -357,8 +357,12 @@ async def test_guard_v2_landing_page_serves_marketing_page():
     assert "wl-preference" not in html
     assert "/api/waitlist" not in html
     assert "<script" not in html
-    # OG image and privacy route preserved.
-    assert 'content="/og-guard-v3.png"' in html
+    # Versioned social preview and privacy route.
+    assert 'property="og:image" content="/og-guard-v4.jpg"' in html
+    assert 'name="twitter:image" content="/og-guard-v4.jpg"' in html
+    assert 'property="og:image:type" content="image/jpeg"' in html
+    assert 'property="og:image:width" content="1200"' in html
+    assert 'property="og:image:height" content="630"' in html
     assert 'href="/guard/privacy"' in html
     # Security headers.
     assert resp.headers.get("x-content-type-options") == "nosniff"
@@ -458,6 +462,28 @@ async def test_guard_v3_og_image_endpoint_serves_png():
     assert resp.status_code == 200
     assert resp.headers["content-type"] == "image/png"
     assert resp.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+async def test_guard_v4_og_image_endpoint_serves_jpeg():
+    app, _ = _make_app()
+    async with _client(app) as client:
+        resp = await client.get("/og-guard-v4.jpg")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/jpeg"
+    assert resp.headers["cache-control"] == "public, max-age=86400"
+    assert resp.content[:2] == b"\xff\xd8"
+    assert resp.content[-2:] == b"\xff\xd9"
+
+
+async def test_guard_v4_og_image_missing_returns_404(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "echo_v2.app.landing_routes._OG_GUARD_V4_IMAGE_PATH",
+        tmp_path / "missing.jpg",
+    )
+    app, _ = _make_app()
+    async with _client(app) as client:
+        resp = await client.get("/og-guard-v4.jpg")
+    assert resp.status_code == 404
 
 
 async def test_landing_page_has_og_tags_and_counter():
