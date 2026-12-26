@@ -278,6 +278,14 @@ class OpsCenterSettings:
     waha_command_max_attempts: int = 5
     waha_command_lease_seconds: int = 120
     waha_connecting_stale_seconds: float = 600.0
+    #: How recent a positive liveness signal (message activity, a status
+    #: change, or a verified-working stamp) must be for an event-driven
+    #: connected socket status to be considered corroborated. Older than
+    #: this with no corroborating signal, a connected connection is
+    #: UNVERIFIED (unknown freshness) — never unhealthy: the socket
+    #: status we already receive is event-driven, and absence of events
+    #: is not evidence of a failure.
+    connection_activity_freshness_seconds: float = 86400.0
     baileys_message_max_attempts: int = 10
     baileys_lease_seconds: int = 60
     inbox_backlog_warning_seconds: float = 3600.0
@@ -1528,11 +1536,36 @@ class OpsCenterService:
             """
             SELECT s.session_name, s.user_id::text AS user_id, s.worker_id,
                    s.status AS session_status, s.raw_status, s.last_status_at,
-                   s.account_phone, s.account_identity_at,
+                   s.last_working_at, s.account_phone, s.account_identity_at,
                    s.created_at AS allocated_at
               FROM waha_sessions s
             """,
         )
+        # Connection liveness, independent of the selected display window:
+        # a message with a DEVICE timestamp within the configured freshness
+        # threshold corroborates that CONNECTION's event-driven socket
+        # status. Keyed per connection and using the device timestamp —
+        # never the ingestion time — so historical syncs (old messages
+        # ingested recently), delayed ingestion and messages from ANOTHER
+        # connection of the same user can never falsely establish current
+        # socket liveness. Absence of activity is NOT evidence of a
+        # failure (never marked unhealthy).
+        activity_freshness = self._settings.connection_activity_freshness_seconds
+        activity_cutoff = now - timedelta(seconds=activity_freshness)
+        activity_stats = {
+            row["connection_id"]: row["last_activity_at"]
+            for row in await self._rows(
+                session,
+                """
+                SELECT m.connection_id::text AS connection_id,
+                       max(m.timestamp) AS last_activity_at
+                  FROM messages m
+                 WHERE m.timestamp >= :cutoff
+                 GROUP BY 1
+                """,
+                {"cutoff": activity_cutoff},
+            )
+        }
         session_by_user = {row["user_id"]: row for row in session_rows}
         worker_rows = await self._rows(
             session,
@@ -1724,6 +1757,36 @@ class OpsCenterService:
                 else None
             )
             last_ingest = msg.get("last_ingested_at")
+            # The socket/session status we already receive (event-driven,
+            # mirrored onto the connection): the PRIMARY source of
+            # connection health. For WAHA it is the agent-reported session
+            # state with its durable verified-working stamp; for Baileys
+            # the connector's connection-state events. A non-connected
+            # session/socket state is a CONFIRMED failure; an old unchanged
+            # state is unknown freshness, never a failure on its own.
+            socket_status = (
+                session_row["session_status"]
+                if conn["provider"] == "waha" and session_row is not None
+                else None
+            )
+            last_verified_working = (
+                session_row["last_working_at"]
+                if conn["provider"] == "waha" and session_row is not None
+                else None
+            )
+            freshness = self._settings.connection_activity_freshness_seconds
+            last_activity = activity_stats.get(str(conn["id"]))
+            recent_activity = (
+                last_activity is not None
+                and (now - last_activity).total_seconds() <= freshness
+            )
+            status_changed_recently = status_age is not None and status_age <= (
+                freshness
+            )
+            verified_working_recently = (
+                last_verified_working is not None
+                and (now - last_verified_working).total_seconds() <= freshness
+            )
             monitoring_health, health_reason = self._user_health(
                 provider=conn["provider"],
                 connection_status=conn["connection_status"],
@@ -1732,6 +1795,10 @@ class OpsCenterService:
                 pending=pending,
                 exhausted=exhausted,
                 expired_leases=expired,
+                socket_status=socket_status,
+                recent_activity=recent_activity,
+                status_changed_recently=status_changed_recently,
+                verified_working_recently=verified_working_recently,
             )
             inactive_hours = (
                 (now - last_ingest).total_seconds() / 3600 if last_ingest else None
@@ -1792,6 +1859,15 @@ class OpsCenterService:
                     "persisted_status": conn["connection_status"],
                     "provider_raw_status": conn["provider_raw_status"],
                     "status_age_seconds": status_age,
+                    # Last status CHANGE (event-driven) vs last VERIFIED
+                    # connection state: distinct concepts — the socket
+                    # status is not periodically verified, so an old
+                    # status change means unknown freshness, never a
+                    # failure on its own.
+                    "socket_status": socket_status,
+                    "last_status_change_at": conn["updated_at"],
+                    "last_verified_working_at": last_verified_working,
+                    "recent_activity": recent_activity,
                     "last_authenticated_at": conn["last_authenticated_at"],
                     "connection_created_at": (
                         session_row["allocated_at"]
@@ -1854,11 +1930,16 @@ class OpsCenterService:
         return {
             "available": True,
             "users": rows,
+            "activity_freshness_seconds": activity_freshness,
             "notes": (
                 "Message inactivity is reported separately from monitoring "
                 "health — a child not using WhatsApp is not an ingestion "
-                "failure. Drill into a user row for detail; no raw message "
-                "content is exposed here."
+                "failure. Connection health uses the event-driven "
+                "socket/session status: without a recent activity, status "
+                "change or verified-working stamp (within "
+                "activity_freshness_seconds) a connected connection is "
+                "UNVERIFIED, never unhealthy. Drill into a user row for "
+                "detail; no raw message content is exposed here."
             ),
         }
 
@@ -1872,6 +1953,10 @@ class OpsCenterService:
         pending: int,
         exhausted: int,
         expired_leases: int,
+        socket_status: str | None = None,
+        recent_activity: bool = False,
+        status_changed_recently: bool = False,
+        verified_working_recently: bool = False,
     ) -> tuple[str, str]:
         if provider == "waha" and worker_state != "healthy":
             # Distinct worker conditions — never one collapsed "down":
@@ -1910,14 +1995,34 @@ class OpsCenterService:
                 "ingestion_backlog",
                 f"{pending} pending, {expired_leases} expired leases",
             )
-        if (
-            connection_status == "connected"
-            and status_age is not None
-            and status_age > 86400
-        ):
-            return "status_stale", "Connection status not updated in over 24h"
         if connection_status == "connected":
-            return "connected_processing", "Connected"
+            # PRIMARY source: the socket/session status we already
+            # receive. A non-connected session state while the connection
+            # says connected is a CONFIRMED failure (never silently
+            # healthy).
+            if socket_status is not None and socket_status != "connected":
+                return (
+                    "disconnected",
+                    f"Session status: {socket_status}",
+                )
+            # The socket status is EVENT-DRIVEN, not periodically
+            # verified: absence of status changes or messages is not
+            # evidence of a failure. Positive liveness signals — recent
+            # message activity, a recent status change, or a recent
+            # verified-working stamp (WAHA) — corroborate the connected
+            # state; without any of them the freshness is UNKNOWN, a
+            # distinct state from both healthy and confirmed failure.
+            if recent_activity or status_changed_recently or verified_working_recently:
+                return "connected_processing", "Connected"
+            return (
+                "connection_unverified",
+                (
+                    "Socket status is event-driven and not recently "
+                    "re-confirmed (no messages, status changes or verified-"
+                    "working stamps in the freshness window) — unknown "
+                    "freshness, not a confirmed failure"
+                ),
+            )
         return "unknown", f"Connection status: {connection_status}"
 
     async def _waha_inbox_by_session(self, session: AsyncSession) -> dict[str, Any]:

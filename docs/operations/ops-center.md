@@ -280,6 +280,36 @@ surfaces. For AI-cost metric semantics, see
   `waha_infrastructure`, `waha_delivery`, `users`, `ingestion`,
   `media`, `guard_analysis`, `newsletter_v2`, `notifications`,
   `management`, `ai_costs`, plus a derived `overview`.
+- **Connection health / monitoring health** (System Health — Users
+  table, the `monitoring_health` column): the PRIMARY source is the
+  socket/session status Echo already receives (WAHA: the agent-reported
+  session lifecycle state mirrored onto `whatsapp_connections`, with
+  the durable `last_working_at` verified-working stamp; Baileys: the
+  connector's connection-state events) — no new monitoring mechanism.
+  A non-connected session/socket state (or a blocked/suspended/
+  degraded connection) is a CONFIRMED failure with the existing
+  classifications preserved: self-recoverable reconnect
+  (`provisioning`/`connecting`), re-pairing required
+  (`pairing_required`), upgrade required (the WAHA session-failure
+  categories, separate section) and other failures. A `connected`
+  status corroborated by ANY positive liveness signal — message
+  activity within the freshness window (`CONNECTION_ACTIVITY_
+  FRESHNESS_SECONDS`, default 24h), a recent status change, or a
+  recent verified-working stamp — is healthy (`Monitoring`).
+  The socket status is EVENT-DRIVEN, not periodically verified: with
+  no corroborating signal the freshness is UNKNOWN — the distinct
+  `connection_unverified` state ("Unverified socket"), never marked
+  unhealthy and never conflated with a confirmed failure. Absence of
+  status changes or messages is never evidence of a failure (the
+  2026-12-26 incident: all four production connections were flagged
+  "Stale status" while healthy and delivering; one silently-dead
+  Baileys connection surfaced as `connection_unverified` instead).
+  Worker health, session health, delivery health and ingestion health
+  remain separate dimensions (separate columns and sections, never
+  merged into the connection classification). The user detail panel
+  distinguishes the last status CHANGE from the last VERIFIED
+  connection state (socket status, verified-working stamp, recent
+  activity).
 - **WAHA worker health** (System Health — "WAHA infrastructure"
   panel): workers are presented with distinct states — `healthy`
   (fresh heartbeat + worker-dimension health ok), `degraded` (fresh

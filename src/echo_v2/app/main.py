@@ -255,6 +255,60 @@ class _SessionUserResolver:
             return await resolver.resolve(phone)
 
 
+def _ops_center_settings_from_env(waha_settings: Any) -> Any:
+    """Ops Center thresholds from the environment (testable wiring)."""
+    from echo_v2.services.ops_center_service import OpsCenterSettings
+
+    return OpsCenterSettings(
+        waha_heartbeat_timeout_seconds=waha_settings.heartbeat_timeout_seconds,
+        waha_message_max_attempts=int(
+            os.environ.get("WAHA_MESSAGE_MAX_ATTEMPTS", "10")
+        ),
+        waha_message_lease_seconds=int(
+            os.environ.get("WAHA_MESSAGE_LEASE_SECONDS", "60")
+        ),
+        waha_command_max_attempts=int(waha_settings.command_max_attempts),
+        waha_command_lease_seconds=int(waha_settings.command_lease_seconds),
+        baileys_message_max_attempts=int(
+            os.environ.get("BAILEYS_MESSAGE_MAX_ATTEMPTS", "10")
+        ),
+        baileys_lease_seconds=int(
+            os.environ.get("BAILEYS_MESSAGE_LEASE_SECONDS", "60")
+        ),
+        inbox_backlog_warning_seconds=float(
+            os.environ.get("WAHA_BACKLOG_ALERT_SECONDS", "3600")
+        ),
+        analysis_overdue_seconds=float(
+            os.environ.get("OPS_HEALTH_ANALYSIS_OVERDUE_SECONDS", "600")
+        ),
+        analyzer_failure_threshold=int(
+            os.environ.get("OPS_HEALTH_ANALYZER_FAILURES_THRESHOLD", "5")
+        ),
+        analysis_backlog_threshold=int(
+            os.environ.get("OPS_HEALTH_ANALYSIS_BACKLOG_THRESHOLD", "20")
+        ),
+        notification_overdue_seconds=float(
+            os.environ.get("OPS_HEALTH_NOTIFICATION_OVERDUE_SECONDS", "900")
+        ),
+        media_url_expiry_seconds=float(
+            os.environ.get("OPS_HEALTH_MEDIA_URL_EXPIRY_SECONDS", "86400")
+        ),
+        expired_lease_grace_seconds=float(
+            os.environ.get("OPS_HEALTH_EXPIRED_LEASE_GRACE_SECONDS", "300")
+        ),
+        connection_activity_freshness_seconds=float(
+            os.environ.get("CONNECTION_ACTIVITY_FRESHNESS_SECONDS", "86400")
+        ),
+        verification_exempt_user_ids=frozenset(
+            user_id.strip()
+            for user_id in os.environ.get(
+                "GUARD_VERIFICATION_EXEMPT_USER_IDS", ""
+            ).split(",")
+            if user_id.strip()
+        ),
+    )
+
+
 def create_app() -> FastAPI:
     """Build the fully wired FastAPI application."""
     load_dotenv()
@@ -2107,10 +2161,7 @@ def create_app() -> FastAPI:
     from echo_v2.services.guard_simple_telemetry_service import (
         GuardSimpleTelemetryService,
     )
-    from echo_v2.services.ops_center_service import (
-        OpsCenterService,
-        OpsCenterSettings,
-    )
+    from echo_v2.services.ops_center_service import OpsCenterService
     from echo_v2.services.ops_error_view import OpsErrorView, OpsErrorViewSettings
     from echo_v2.services.ops_health_rules import OpsHealthRules
     from echo_v2.services.reporting.cost_analytics_service import (
@@ -2182,51 +2233,7 @@ def create_app() -> FastAPI:
     # One snapshot for the whole platform: providers, WAHA workers, per-user
     # monitoring health, ingestion, media, Guard analysis, notifications,
     # costs, errors. Replaces the old Baileys-only GuardAdminDashboardService.
-    ops_center_settings = OpsCenterSettings(
-        waha_heartbeat_timeout_seconds=waha_settings.heartbeat_timeout_seconds,
-        waha_message_max_attempts=int(
-            os.environ.get("WAHA_MESSAGE_MAX_ATTEMPTS", "10")
-        ),
-        waha_message_lease_seconds=int(
-            os.environ.get("WAHA_MESSAGE_LEASE_SECONDS", "60")
-        ),
-        waha_command_max_attempts=int(waha_settings.command_max_attempts),
-        waha_command_lease_seconds=int(waha_settings.command_lease_seconds),
-        baileys_message_max_attempts=int(
-            os.environ.get("BAILEYS_MESSAGE_MAX_ATTEMPTS", "10")
-        ),
-        baileys_lease_seconds=int(
-            os.environ.get("BAILEYS_MESSAGE_LEASE_SECONDS", "60")
-        ),
-        inbox_backlog_warning_seconds=float(
-            os.environ.get("WAHA_BACKLOG_ALERT_SECONDS", "3600")
-        ),
-        analysis_overdue_seconds=float(
-            os.environ.get("OPS_HEALTH_ANALYSIS_OVERDUE_SECONDS", "600")
-        ),
-        analyzer_failure_threshold=int(
-            os.environ.get("OPS_HEALTH_ANALYZER_FAILURES_THRESHOLD", "5")
-        ),
-        analysis_backlog_threshold=int(
-            os.environ.get("OPS_HEALTH_ANALYSIS_BACKLOG_THRESHOLD", "20")
-        ),
-        notification_overdue_seconds=float(
-            os.environ.get("OPS_HEALTH_NOTIFICATION_OVERDUE_SECONDS", "900")
-        ),
-        media_url_expiry_seconds=float(
-            os.environ.get("OPS_HEALTH_MEDIA_URL_EXPIRY_SECONDS", "86400")
-        ),
-        expired_lease_grace_seconds=float(
-            os.environ.get("OPS_HEALTH_EXPIRED_LEASE_GRACE_SECONDS", "300")
-        ),
-        verification_exempt_user_ids=frozenset(
-            user_id.strip()
-            for user_id in os.environ.get(
-                "GUARD_VERIFICATION_EXEMPT_USER_IDS", ""
-            ).split(",")
-            if user_id.strip()
-        ),
-    )
+    ops_center_settings = _ops_center_settings_from_env(waha_settings)
     # Cognitive runtime panel metadata — the constants are imported only in
     # cognitive modes so legacy/universal startup never depends on the
     # guardmyteen_ai package (installed only on Python >= 3.12).

@@ -140,21 +140,149 @@ def test_user_health_backlog_and_failures_before_staleness() -> None:
     )
 
 
-def test_user_health_stale_then_unknown() -> None:
+def test_user_health_unchanged_status_is_unverified_not_stale() -> None:
+    """Production regression (2026-12-26): a continuously-connected
+    session never refreshes whatsapp_connections.updated_at, so the old
+    >24h rule marked HEALTHY, ACTIVE connections as "Stale status"
+    (all four production connections were flagged while messages were
+    arriving). The socket status is event-driven: with no recent
+    activity, status change or verified-working stamp the freshness is
+    UNKNOWN — a distinct state, never a failure."""
     service = _service()
-    assert (
-        service._user_health(
-            provider="baileys",
-            connection_status="connected",
-            status_age=90000.0,
-            worker_state=None,
-            pending=0,
-            exhausted=0,
-            expired_leases=0,
-        )[0]
-        == "status_stale"
-    )
     assert service._user_health(
+        provider="baileys",
+        connection_status="connected",
+        status_age=90000.0,
+        worker_state=None,
+        pending=0,
+        exhausted=0,
+        expired_leases=0,
+    ) == (
+        "connection_unverified",
+        (
+            "Socket status is event-driven and not recently "
+            "re-confirmed (no messages, status changes or verified-"
+            "working stamps in the freshness window) — unknown "
+            "freshness, not a confirmed failure"
+        ),
+    )
+
+
+def test_user_health_activity_corroborates_connected_status() -> None:
+    """Message activity is positive liveness evidence: an unchanged but
+    active connection (the production false-positive shape — 48h status
+    age, messages minutes ago) stays healthy."""
+    service = _service()
+    assert service._user_health(
+        provider="baileys",
+        connection_status="connected",
+        status_age=172800.0,
+        worker_state=None,
+        pending=0,
+        exhausted=0,
+        expired_leases=0,
+        recent_activity=True,
+    ) == ("connected_processing", "Connected")
+
+
+def test_user_health_recent_status_change_corroborates() -> None:
+    """A recent status CHANGE is fresh evidence the state machine spoke:
+    healthy without any message activity."""
+    service = _service()
+    assert service._user_health(
+        provider="baileys",
+        connection_status="connected",
+        status_age=3600.0,
+        worker_state=None,
+        pending=0,
+        exhausted=0,
+        expired_leases=0,
+        status_changed_recently=True,
+    ) == ("connected_processing", "Connected")
+
+
+def test_user_health_verified_working_stamp_corroborates() -> None:
+    """WAHA's durable verified-working stamp (last_working_at) is a
+    liveness signal independent of message activity."""
+    service = _service()
+    assert service._user_health(
+        provider="waha",
+        connection_status="connected",
+        status_age=172800.0,
+        worker_state="healthy",
+        pending=0,
+        exhausted=0,
+        expired_leases=0,
+        verified_working_recently=True,
+    ) == ("connected_processing", "Connected")
+
+
+def test_user_health_session_status_mismatch_is_confirmed_failure() -> None:
+    """The socket/session status is the PRIMARY source: a non-connected
+    session state while the connection says connected is a CONFIRMED
+    failure — never silently healthy."""
+    service = _service()
+    assert service._user_health(
+        provider="waha",
+        connection_status="connected",
+        status_age=60.0,
+        worker_state="healthy",
+        pending=0,
+        exhausted=0,
+        expired_leases=0,
+        socket_status="degraded",
+        recent_activity=True,
+    ) == ("disconnected", "Session status: degraded")
+
+
+def test_user_health_socket_corroborated_session_stays_healthy() -> None:
+    service = _service()
+    assert service._user_health(
+        provider="waha",
+        connection_status="connected",
+        status_age=172800.0,
+        worker_state="healthy",
+        pending=0,
+        exhausted=0,
+        expired_leases=0,
+        socket_status="connected",
+        recent_activity=True,
+    ) == ("connected_processing", "Connected")
+
+
+def test_user_health_failure_classifications_preserved() -> None:
+    """The existing failure classifications are unchanged: self-
+    recoverable reconnect (provisioning/connecting), re-pairing
+    required (pairing_required) and other failures (blocked/
+    suspended/degraded) — with liveness signals present, so only the
+    classification itself decides."""
+    service = _service()
+    for status, expected in (
+        ("pairing_required", "awaiting_pairing"),
+        ("provisioning", "provisioning"),
+        ("connecting", "provisioning"),
+        ("blocked", "disconnected"),
+        ("suspended", "disconnected"),
+        ("degraded", "disconnected"),
+    ):
+        assert (
+            service._user_health(
+                provider="baileys",
+                connection_status=status,
+                status_age=60.0,
+                worker_state=None,
+                pending=0,
+                exhausted=0,
+                expired_leases=0,
+                recent_activity=True,
+                status_changed_recently=True,
+            )[0]
+            == expected
+        )
+
+
+def test_user_health_unknown_then_unknown() -> None:
+    assert _service()._user_health(
         provider="baileys",
         connection_status="unknown",
         status_age=None,
