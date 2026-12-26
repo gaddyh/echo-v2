@@ -427,6 +427,45 @@ class WahaHeldMessage:
     terminal: bool = False
 
 
+def _sanitized_marker(payload: str) -> dict[str, Any] | None:
+    """The ``EchoStable`` marker of a sanitized row, if any (pure JSON
+    read; the sanitized payload is trusted-shape by construction)."""
+    try:
+        envelope = json.loads(payload)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(envelope, dict):
+        return None
+    marker = envelope.get("EchoStable")
+    return marker if isinstance(marker, dict) else None
+
+
+def _is_nonapplicable_edit_sanitized(data: str) -> bool:
+    """Whether a SANITIZED row is a non-applicable edit outcome (the
+    durable ``EchoStable.suppress`` marker: edit_encrypted,
+    edit_unresolved, edit_malformed, edit_unsupported,
+    edit_missing_target). Used by the atomic no-downgrade re-check at
+    commit time."""
+    marker = _sanitized_marker(data)
+    reason = marker.get("suppress") if marker else None
+    return isinstance(reason, str) and reason.startswith("edit_")
+
+
+def _sanitized_edit_recovery(data: str) -> str | None:
+    """The opaque target id of a sanitized non-applicable edit's
+    privacy-safe recovery fields (belt-and-braces identity matching
+    for the re-check; None when absent)."""
+    marker = _sanitized_marker(data)
+    if not marker:
+        return None
+    recovery = marker.get("edit_recovery")
+    if isinstance(recovery, dict):
+        target = recovery.get("target")
+        if isinstance(target, str) and target:
+            return target
+    return None
+
+
 @dataclass(frozen=True)
 class WahaStableBatchOutcome:
     """The stable-mode batch result the route ACKs from.
@@ -597,6 +636,84 @@ class WahaStableIngestionService:
             except (ValueError, TypeError):
                 held.append(WahaHeldMessage(message, "envelope_invalid", True))
 
+        # -- edit no-downgrade guard -------------------------------------
+        # A NON-APPLICABLE redelivery of an edit event whose stored
+        # row already carries an APPLICABLE decrypted revision (the
+        # engine's webhook payload, re-delivered by the agent) must
+        # never overwrite it — whatever the failure shape: ciphertext
+        # (edit_encrypted), unextractable content (edit_unresolved),
+        # a malformed payload, an unsupported format, or an
+        # unresolvable target. The same (session, message_id) with a
+        # new sha256 would otherwise replace the decrypted content
+        # with the suppression marker — a downgrade BEFORE the
+        # consumer ever sees the row, DURING an active consumer lease,
+        # or AFTER successful application (the sanitized applicable
+        # row re-parses as applicable, so the guard holds across the
+        # whole lifecycle). Applicable incoming edits are legitimate
+        # upgrades and always pass; ordinary (non-edit) messages are
+        # untouched. The transport's own no-downgrade rule (the
+        # agent's delivery registry) normally prevents the redelivery;
+        # this is the receiver-side complement, so the invariant holds
+        # even against a regressed or foreign producer. The redelivery
+        # is acknowledged as received (the agent stops re-sending)
+        # without touching the stored revision, content or lease.
+        # This parse-time guard is a fast read-then-drop; the ATOMIC
+        # completion lives in _commit_rows (SELECT ... FOR UPDATE
+        # inside the commit transaction), which closes the concurrent
+        # interleaving where an applicable revision lands between
+        # this read and the commit.
+        def _nonapplicable(fields: WahaEnvelopeFields) -> bool:
+            reason = fields.suppress_reason
+            return fields.edit_recovery is not None or (
+                isinstance(reason, str) and reason.startswith("edit_")
+            )
+
+        nonapplicable_edit_keys = [
+            (m.session, m.message_id) for m, f in parsed if _nonapplicable(f)
+        ]
+        if nonapplicable_edit_keys:
+            stored_forms = await self._inbox.stored_data(nonapplicable_edit_keys)
+            # Within one batch an APPLICABLE edit for an event always
+            # outranks a non-applicable form of the same event,
+            # whatever their order (the route collapses same-key
+            # messages to the last occurrence; this keeps the service
+            # contract standalone-safe).
+            applicable_keys = {
+                (m.session, m.message_id)
+                for m, f in parsed
+                if not _nonapplicable(f) and f.edit_target_id is not None
+            }
+            kept: list[tuple[WahaInboxMessage, WahaEnvelopeFields]] = []
+            for message, fields in parsed:
+                key = (message.session, message.message_id)
+                stored_json = stored_forms.get(key)
+                if _nonapplicable(fields) and key in applicable_keys:
+                    duplicates.append(message)
+                    continue
+                if not _nonapplicable(fields) or stored_json is None:
+                    kept.append((message, fields))
+                    continue
+                try:
+                    stored_fields = parse_envelope_fields(stored_json)
+                except (ValueError, TypeError):
+                    kept.append((message, fields))
+                    continue
+                if stored_fields.edit_target_id is None:
+                    # the stored revision is not an applicable edit:
+                    # ordinary revision flow (an unresolved/malformed
+                    # redelivery over an unresolved/malformed row is a
+                    # normal update, never a downgrade)
+                    kept.append((message, fields))
+                    continue
+                recovery_target = (fields.edit_recovery or {}).get("target")
+                if recovery_target is not None and (
+                    stored_fields.edit_target_id != recovery_target
+                ):
+                    kept.append((message, fields))
+                    continue
+                duplicates.append(message)
+            parsed = kept
+
         # -- session → monitored child resolution -----------------------
         sessions = sorted({m.session for m, _ in parsed})
         connections = {
@@ -700,9 +817,18 @@ class WahaStableIngestionService:
             groups.setdefault((item.child_id, item.canonical_chat), []).append(item)
 
         # -- process groups concurrently (independent commits) -----------
+        # the accumulator receives the ATOMIC no-downgrade re-check's
+        # late drops (raced upgrades) - they are ACKed as duplicates
         outcomes = await asyncio.gather(
             *(
-                self._process_group(batch_id, child_id, chat, items, stats)
+                self._process_group(
+                    batch_id,
+                    child_id,
+                    chat,
+                    items,
+                    stats,
+                    duplicates=duplicates,
+                )
                 for (child_id, chat), items in groups.items()
             )
         )
@@ -926,12 +1052,19 @@ class WahaStableIngestionService:
         canonical_chat: str,
         items: list[_Prepared],
         stats: _BatchStats,
+        *,
+        duplicates: list[WahaInboxMessage] | None = None,
     ) -> tuple[list[WahaInboxMessage], WahaBatchIngestResult, list[WahaHeldMessage]]:
         """Process one (monitored child, chat) group; commits per chunk."""
         stripe = self._stripes[int(items[0].scope[:16], 16) % len(self._stripes)]
         async with stripe:
             return await self._process_group_locked(
-                batch_id, child_id, canonical_chat, items, stats
+                batch_id,
+                child_id,
+                canonical_chat,
+                items,
+                stats,
+                duplicates=duplicates,
             )
 
     async def _process_group_locked(
@@ -941,6 +1074,8 @@ class WahaStableIngestionService:
         canonical_chat: str,
         items: list[_Prepared],
         stats: _BatchStats,
+        *,
+        duplicates: list[WahaInboxMessage] | None = None,
     ) -> tuple[list[WahaInboxMessage], WahaBatchIngestResult, list[WahaHeldMessage]]:
         chat_id = pseudonymized_chat_id(items[0].scope, items[0].server)
         excluded = canonical_chat in self._excluded
@@ -976,6 +1111,7 @@ class WahaStableIngestionService:
                 passthrough,
                 fallback_items,
                 stats,
+                duplicates=duplicates,
             )
         except GuardIdentityExhaustionError:
             held = [
@@ -1032,6 +1168,7 @@ class WahaStableIngestionService:
         passthrough: list[_Prepared],
         fallback_items: list[_Prepared],
         stats: _BatchStats,
+        duplicates: list[WahaInboxMessage] | None = None,
     ) -> tuple[list[WahaInboxMessage], WahaBatchIngestResult, list[WahaHeldMessage]]:
         suppress = _SUPPRESS_EXCLUDED_CHAT if excluded else None
 
@@ -1099,6 +1236,7 @@ class WahaStableIngestionService:
                 child_id=child_id,
                 canonical_chat=canonical_chat,
                 staging=None,
+                duplicates=duplicates,
             )
             persisted.extend(fallback_rows)
             inserted += fallback_result.inserted
@@ -1167,6 +1305,7 @@ class WahaStableIngestionService:
                 child_id=child_id,
                 canonical_chat=canonical_chat,
                 staging=None,
+                duplicates=duplicates,
             )
             persisted.extend(sanitized_rows)
             return persisted, result, []
@@ -1199,6 +1338,7 @@ class WahaStableIngestionService:
                 chunk=chunk,
                 passthrough=uncommitted_passthrough if index == 0 else [],
                 stats=stats,
+                duplicates=duplicates,
             )
             if isinstance(outcome, _ChunkHeld):
                 # The chunk's messages are content/model-stage failures
@@ -1236,6 +1376,7 @@ class WahaStableIngestionService:
         chunk: list[_Prepared],
         passthrough: list[_Prepared],
         stats: _BatchStats,
+        duplicates: list[WahaInboxMessage] | None = None,
     ) -> (
         tuple[
             list[WahaInboxMessage],
@@ -1306,6 +1447,7 @@ class WahaStableIngestionService:
                     child_id=child_id,
                     canonical_chat=canonical_chat,
                     staging=staging,
+                    duplicates=duplicates,
                 )
             except GuardIdentityConcurrentAllocationError:
                 stats.stale_retries += 1
@@ -1322,6 +1464,7 @@ class WahaStableIngestionService:
         child_id: str,
         canonical_chat: str,
         staging: Any | None,
+        duplicates: list[WahaInboxMessage] | None = None,
     ) -> WahaBatchIngestResult:
         """ONE caller-managed transaction: staged identity keys + inbox rows.
 
@@ -1332,11 +1475,69 @@ class WahaStableIngestionService:
         ``synchronous_commit = on`` is preserved explicitly for the
         caller-managed variant: the ACK may only be returned after the
         WAL flush.
+
+        THE ATOMIC NO-DOWNGRADE RE-CHECK (the race closure): the
+        parse-time guard is a read-then-drop — a concurrent producer
+        could commit an APPLICABLE decrypted revision for an event
+        between the parse-time read and this commit, and the upsert
+        would then overwrite it with the non-applicable form. This
+        re-check runs INSIDE the commit transaction with row locks
+        (SELECT ... FOR UPDATE on the affected keys): the stored
+        revision is re-read under the lock and any non-applicable
+        incoming edit whose stored form is NOW an applicable
+        decrypted edit is dropped (ACKed as a duplicate through the
+        caller's ``duplicates`` accumulator — the producer stops
+        re-sending) instead of upserted. The lock serializes any
+        concurrent upsert of the same keys until this transaction
+        commits, so the decision is authoritative at commit time in
+        every interleaving.
         """
         if not rows and staging is None:
             return WahaBatchIngestResult(0, 0, 0)
         async with self._session_factory() as session, session.begin():
             await session.execute(text("SET LOCAL synchronous_commit = on"))
+            kept_rows = rows
+            nonapplicable = [
+                r for r in rows if _is_nonapplicable_edit_sanitized(r.data)
+            ]
+            if nonapplicable:
+                stored_forms = await self._inbox.stored_data(
+                    [(r.session, r.message_id) for r in nonapplicable],
+                    session=session,
+                    for_update=True,
+                )
+                dropped: list[WahaInboxMessage] = []
+                kept_rows = []
+                for row in rows:
+                    stored_json = stored_forms.get((row.session, row.message_id))
+                    if stored_json is None or not _is_nonapplicable_edit_sanitized(
+                        row.data
+                    ):
+                        kept_rows.append(row)
+                        continue
+                    try:
+                        stored_fields = parse_envelope_fields(stored_json)
+                    except (ValueError, TypeError):
+                        kept_rows.append(row)
+                        continue
+                    if stored_fields.edit_target_id is None:
+                        kept_rows.append(row)
+                        continue
+                    recovery = _sanitized_edit_recovery(row.data)
+                    if recovery is not None and (
+                        stored_fields.edit_target_id != recovery
+                    ):
+                        kept_rows.append(row)
+                        continue
+                    dropped.append(row)
+                if dropped:
+                    if duplicates is None:
+                        raise RuntimeError(
+                            "no-downgrade re-check dropped rows with no"
+                            " duplicates accumulator wired"
+                        )
+                    duplicates.extend(dropped)
+                    rows = kept_rows
             if staging is not None:
                 await self._identity_registry.commit_staged(
                     child_id, canonical_chat, staging, session=session
