@@ -657,3 +657,20 @@ def test_guard_boot_refuses_incomplete_activation(monkeypatch, postgres_url):
     monkeypatch.setenv("GUARD_INCIDENT_TRACKER_ENABLED", "false")
     with pytest.raises(RuntimeError, match="requires GUARD_INCIDENT_TRACKER_ENABLED"):
         create_app()
+
+
+def test_ops_center_settings_from_env_wiring(monkeypatch, postgres_url):
+    """CONNECTION_ACTIVITY_FRESHNESS_SECONDS is wired into the runtime
+    Ops Center settings (the socket-liveness corroboration threshold),
+    with the documented default when unset."""
+    _set_required_env(monkeypatch, postgres_url)
+    from echo_v2.app.main import _ops_center_settings_from_env
+    from echo_v2.integrations.waha.settings import load_waha_settings
+
+    waha_settings = load_waha_settings()
+    monkeypatch.delenv("CONNECTION_ACTIVITY_FRESHNESS_SECONDS", raising=False)
+    default = _ops_center_settings_from_env(waha_settings)
+    assert default.connection_activity_freshness_seconds == 86400.0
+    monkeypatch.setenv("CONNECTION_ACTIVITY_FRESHNESS_SECONDS", "3600")
+    custom = _ops_center_settings_from_env(waha_settings)
+    assert custom.connection_activity_freshness_seconds == 3600.0

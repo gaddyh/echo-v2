@@ -2973,3 +2973,178 @@ async def test_waha_upgrade_monitor_persists_and_attention_is_independent(
         "waha_release_available",
     }
     await _exec(session_factory, "DELETE FROM waha_upgrade_checks")
+
+
+async def _insert_message_full(
+    session_factory,
+    *,
+    user_id: str,
+    connection_id: str,
+    timestamp: datetime,
+    created_at: datetime | None = None,
+) -> str:
+    message_id = uuid.uuid4()
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO messages (id, user_id, connection_id, chat_id,
+            provider_message_id, direction, timestamp, message_type,
+            created_at)
+        VALUES (:id, :user_id, :conn, 'chat@c.us', :pmid, 'inbound', :ts,
+                'text', COALESCE(:created, now()))
+        """,
+        {
+            "id": message_id,
+            "user_id": user_id,
+            "conn": connection_id,
+            "pmid": str(uuid.uuid4()),
+            "ts": timestamp,
+            "created": created_at,
+        },
+    )
+    return str(message_id)
+
+
+async def _age_connection_status(
+    session_factory, connection_id: str, age: timedelta
+) -> None:
+    await _exec(
+        session_factory,
+        """
+        UPDATE whatsapp_connections SET updated_at = :updated
+         WHERE id = :id
+        """,
+        {"id": connection_id, "updated": NOW - age},
+    )
+
+
+async def test_users_connection_health_liveness_semantics(
+    session_factory, clean_db
+) -> None:
+    """Connection health liveness (2026-12-26 review): the event-driven
+    socket status is corroborated only by a message with a recent DEVICE
+    timestamp on the SAME connection. An unchanged status with no
+    corroborating activity is connection_unverified (unknown freshness,
+    never unhealthy); a historical sync (old device timestamps ingested
+    recently), delayed ingestion and messages from ANOTHER connection of
+    the same user never falsely establish liveness."""
+    quiet = await insert_user(session_factory, "+972500000101")
+    active = await insert_user(session_factory, "+972500000102")
+    synced = await insert_user(session_factory, "+972500000103")
+    dual = await insert_user(session_factory, "+972500000104")
+
+    quiet_conn = await insert_connection(
+        session_factory, quiet, "baileys", "connected", "quiet-1"
+    )
+    active_conn = await insert_connection(
+        session_factory, active, "baileys", "connected", "active-1"
+    )
+    synced_conn = await insert_connection(
+        session_factory, synced, "baileys", "connected", "sync-1"
+    )
+    dual_dead = await insert_connection(
+        session_factory, dual, "baileys", "connected", "dual-dead"
+    )
+    dual_alive = await insert_connection(
+        session_factory, dual, "waha", "connected", "dual-alive"
+    )
+    await insert_worker(session_factory, "worker-dual", active_sessions=1)
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO waha_sessions (session_name, user_id, worker_id, status,
+            raw_status, last_status_at, event_seq, created_at)
+        VALUES ('dual-alive', :user, 'worker-dual', 'connected', 'WORKING',
+                :at, 1, :at)
+        """,
+        {"user": dual, "at": NOW - timedelta(hours=48)},
+    )
+
+    # All statuses unchanged for 48h (the production false-positive shape).
+    for connection_id in (quiet_conn, active_conn, synced_conn, dual_dead, dual_alive):
+        await _age_connection_status(
+            session_factory, connection_id, timedelta(hours=48)
+        )
+
+    # quiet: no messages at all -> unverified (unknown freshness).
+    # active: a message with a RECENT device timestamp -> corroborated.
+    await _insert_message_full(
+        session_factory,
+        user_id=active,
+        connection_id=active_conn,
+        timestamp=NOW - timedelta(hours=2),
+    )
+    # synced: HISTORICAL SYNC — old device timestamps, ingested just now.
+    await _insert_message_full(
+        session_factory,
+        user_id=synced,
+        connection_id=synced_conn,
+        timestamp=NOW - timedelta(days=30),
+        created_at=NOW,
+    )
+    # dual: recent messages only through the LIVE connection; the dead
+    # sibling connection of the same user gets nothing.
+    await _insert_message_full(
+        session_factory,
+        user_id=dual,
+        connection_id=dual_alive,
+        timestamp=NOW - timedelta(hours=1),
+    )
+
+    snapshot = await _service(session_factory).snapshot(period="24h")
+    users = {u["connection_id"]: u for u in snapshot["sections"]["users"]["users"]}
+    assert users[quiet_conn]["monitoring_health"] == "connection_unverified"
+    assert "not a confirmed failure" in (users[quiet_conn]["monitoring_health_reason"])
+    assert users[quiet_conn]["recent_activity"] is False
+    assert users[active_conn]["monitoring_health"] == "connected_processing"
+    assert users[active_conn]["recent_activity"] is True
+    # A historical sync never corroborates current socket liveness.
+    assert users[synced_conn]["monitoring_health"] == "connection_unverified"
+    assert users[synced_conn]["recent_activity"] is False
+    # Per-connection liveness: the dead sibling stays unverified even
+    # though the same user's other connection is demonstrably alive.
+    assert users[dual_dead]["monitoring_health"] == "connection_unverified"
+    assert users[dual_dead]["recent_activity"] is False
+    assert users[dual_alive]["monitoring_health"] == "connected_processing"
+    assert users[dual_alive]["recent_activity"] is True
+    # The users section exposes the configured threshold.
+    assert snapshot["sections"]["users"]["activity_freshness_seconds"] == (86400.0)
+
+
+async def test_users_connection_health_session_mismatch_and_freshness(
+    session_factory, clean_db
+) -> None:
+    """A non-connected WAHA session state while the connection says
+    connected is a CONFIRMED failure (never silently healthy); a recent
+    status change corroborates without any message activity."""
+    mismatch = await insert_user(session_factory, "+972500000105")
+    reconnected = await insert_user(session_factory, "+972500000106")
+    mismatch_conn = await insert_connection(
+        session_factory, mismatch, "waha", "connected", "waha-mismatch"
+    )
+    await insert_connection(
+        session_factory, reconnected, "baileys", "connected", "b-fresh"
+    )
+    await insert_worker(session_factory, "worker-m", active_sessions=1)
+    await _exec(
+        session_factory,
+        """
+        INSERT INTO waha_sessions (session_name, user_id, worker_id, status,
+            raw_status, last_status_at, event_seq, created_at)
+        VALUES ('waha-mismatch', :user, 'worker-m', 'degraded', 'FAILED',
+                :at, 1, :at)
+        """,
+        {"user": mismatch, "at": NOW - timedelta(minutes=10)},
+    )
+    # mismatch connection: status changed 10 minutes ago (fresh), session
+    # state says degraded -> CONFIRMED failure despite the fresh change.
+    await _age_connection_status(session_factory, mismatch_conn, timedelta(minutes=10))
+
+    snapshot = await _service(session_factory).snapshot(period="24h")
+    users = {u["user_id"]: u for u in snapshot["sections"]["users"]["users"]}
+    assert users[mismatch]["monitoring_health"] == "disconnected"
+    assert users[mismatch]["monitoring_health_reason"] == ("Session status: degraded")
+    # reconnected: no messages, but the status CHANGED recently — the
+    # state machine spoke, so the connected state is corroborated.
+    assert users[reconnected]["monitoring_health"] == "connected_processing"
+    assert users[reconnected]["status_age_seconds"] < 86400
