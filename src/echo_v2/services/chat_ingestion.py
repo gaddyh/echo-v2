@@ -291,3 +291,71 @@ class ChatIngestionService:
             "message ingestion complete message_id=%s inserted=%s", message.id, inserted
         )
         return inserted
+
+    async def apply_message_edit(
+        self,
+        event: ProviderMessageEvent,
+        *,
+        user_id: str,
+        connection_id: str,
+    ) -> str:
+        """Apply a bot ``MESSAGE_EDIT`` protocol event to its target.
+
+        The event carries the WhatsApp message id of the earlier message
+        it replaces (``edit_target_id``), the edited content (``text`` —
+        replace semantics) and the edit's own timestamp (the ordering
+        key). The already-persisted target message's text is updated in
+        place — no new conversational message — and the edit is
+        ORDERED: it only wins when it is the same-or-newer edit of the
+        target, so an out-of-order or duplicate older edit can never
+        regress a newer edit's final text. A winning edit also clears
+        the target's guard-processed marker (the edited message re-enters
+        the pending analysis batch) and re-arms the chat's analysis
+        queue (``activity_version`` incremented, the quiet period
+        scheduled from the edit's timestamp) — harmful content
+        introduced by an edit is re-analyzed, never just stored.
+
+        Returns ``"applied"``, ``"stale"`` (a same-or-newer edit already
+        won — a completed no-op) or ``"missing"`` (the target message is
+        not persisted yet — the caller retries durably, never silently
+        drops the edit).
+        """
+        assert event.edit_target_id is not None
+        text = event.text
+        if text is None or not text.strip():
+            _logger.info(
+                "message edit has no extractable text provider_message_id=%s target=%s",
+                event.provider_message_id,
+                event.edit_target_id,
+            )
+            return "stale"
+        edited_at = event.edit_timestamp or event.timestamp
+        guard_enabled = False
+        if (
+            self._guard_shadow_enabled or self._guard_simple_enabled
+        ) and self._child_links is not None:
+            links = await self._child_links.list_active_for_child(user_id)
+            guard_enabled = bool(links)
+        quiet_period = (
+            self._guard_simple_quiet_period if guard_enabled else self._quiet_period
+        )
+        status = await self._ingestion_repo.apply_edit(
+            connection_id=connection_id,
+            provider_message_id=event.edit_target_id,
+            text=text,
+            edited_at=edited_at,
+            next_analysis_at=edited_at + timedelta(seconds=quiet_period),
+            analysis_target=AnalysisTarget.GUARD
+            if guard_enabled
+            else AnalysisTarget.WFM,
+            guard_schedule_reason="message_edit_reanalysis" if guard_enabled else None,
+            user_id=user_id,
+            chat_id=event.chat_id,
+        )
+        _logger.info(
+            "message edit applied provider_message_id=%s target=%s status=%s",
+            event.provider_message_id,
+            event.edit_target_id,
+            status,
+        )
+        return status

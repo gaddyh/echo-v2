@@ -313,3 +313,48 @@ def test_pending_ids_are_persistent_uuids_not_short_ids() -> None:
     result = build_universal_input(conversation(messages=messages, pending=[real_id]))
     assert result.latest_message_ids == (real_id,)
     assert result.short_to_id["M1"] == real_id
+
+
+def test_bot_chat_carries_ai_assistant_counterpart_marker() -> None:
+    """An @bot chat (WhatsApp's AI-assistant namespace) carries the
+    explicit ``chat_counterpart: "ai_assistant"`` context — the
+    structural distinction between an AI assistant and a human contact
+    (the counterpart is never a suspicious unknown adult merely for
+    being unsaved). The pinned cognitive runtime's input validation
+    tolerates additional context keys."""
+    messages = [msg("m1", BASE, is_child=True)]
+    result = build_universal_input(
+        conversation(
+            messages=messages,
+            pending=["m1"],
+            chat_id="867051314767696@bot",
+        )
+    )
+    import json
+
+    context = json.loads(result.serialized)["context"]
+    assert context["chat_type"] == "private"
+    assert context["chat_counterpart"] == "ai_assistant"
+
+
+def test_non_bot_chats_keep_the_frozen_context_without_marker() -> None:
+    """Every non-@bot chat serializes byte-identically to the frozen
+    contract — the marker key is absent for private, group and
+    newsletter chats."""
+    messages = [msg("m1", BASE)]
+    import json
+
+    for chat_id, chat_type in (
+        ("972508765432@s.whatsapp.net", "private"),
+        ("61280626974807@lid", "private"),
+        ("group@g.us", "group"),
+    ):
+        result = build_universal_input(
+            conversation(
+                messages=messages,
+                pending=["m1"],
+                chat_id=chat_id,
+                chat_type=chat_type,
+            )
+        )
+        assert "chat_counterpart" not in json.loads(result.serialized)["context"]

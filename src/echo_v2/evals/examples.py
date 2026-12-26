@@ -143,7 +143,7 @@ def conversation_payload(
     return {
         "child_user_id": "gold-child",
         "child_name": case.child_name,
-        "chat_id": case.case_id,
+        "chat_id": case.chat_id or case.case_id,
         "chat_type": case.chat_type,
         "connection_id": "gold-connection",
         "timezone": "Asia/Jerusalem",

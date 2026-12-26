@@ -51,10 +51,20 @@ class AnalysisTarget(str, Enum):
     NONE = "none"
 
 
+#: The outcome of applying a bot ``MESSAGE_EDIT`` to its target
+#: message: ``applied`` (the edit won — text replaced, guard-processed
+#: marker cleared, the chat's analysis queue re-armed), ``stale`` (the
+#: target exists but a same-or-newer edit already applied — a no-op
+#: that still completes the claim) or ``missing`` (the target is not
+#: persisted yet — the caller retries durably, never silently drops).
+EditApplyStatus = str
+
+
 __all__ = [
     "AnalysisCommitRepository",
     "AnalysisTarget",
     "ChatStateRepository",
+    "EditApplyStatus",
     "InMemoryAnalysisCommitRepository",
     "InMemoryChatStateRepository",
     "InMemoryIngestionRepository",
@@ -594,6 +604,36 @@ class IngestionRepository(Protocol):
         """
         ...
 
+    async def apply_edit(
+        self,
+        *,
+        connection_id: str,
+        provider_message_id: str,
+        text: str,
+        edited_at: datetime,
+        next_analysis_at: datetime | None,
+        analysis_target: AnalysisTarget = AnalysisTarget.WFM,
+        guard_schedule_reason: str | None = None,
+        user_id: str | None = None,
+        chat_id: str | None = None,
+    ) -> EditApplyStatus:
+        """Apply a ``MESSAGE_EDIT`` to its target, atomically.
+
+        One transaction: the guarded text update (the edit wins only
+        when it is STRICTLY newer — ``edited_at`` is the monotonic
+        ordering key, so an out-of-order, duplicate or equal-timestamp
+        edit is a ``stale`` no-op that never regresses a newer edit's
+        final text and never triggers reanalysis on redelivery), the
+        target's guard-processed marker is cleared (the edited message
+        re-enters the pending analysis batch) and the selected analysis
+        queue is re-armed (``activity_version`` incremented,
+        ``next_analysis_at`` scheduled). The target is scoped to
+        (user, chat, connection, provider_message_id) — an edit can
+        never modify a message of another chat. Returns ``"applied"``,
+        ``"stale"`` or ``"missing"`` (the caller retries durably).
+        """
+        ...
+
 
 class InMemoryIngestionRepository:
     """In-memory :class:`IngestionRepository` backed by sub-repositories.
@@ -653,6 +693,61 @@ class InMemoryIngestionRepository:
                 is_group=message.chat_id.endswith("@g.us"),
             )
         return True
+
+    async def apply_edit(
+        self,
+        *,
+        connection_id: str,
+        provider_message_id: str,
+        text: str,
+        edited_at: datetime,
+        next_analysis_at: datetime | None,
+        analysis_target: AnalysisTarget = AnalysisTarget.WFM,
+        guard_schedule_reason: str | None = None,
+        user_id: str | None = None,
+        chat_id: str | None = None,
+    ) -> EditApplyStatus:
+        import dataclasses as _dataclasses
+
+        key = (connection_id, provider_message_id)
+        target = self._message_repo._messages.get(key)
+        if (
+            target is None
+            or (chat_id is not None and target.chat_id != chat_id)
+            or (user_id is not None and target.user_id != user_id)
+        ):
+            return "missing"
+        if target.edited_at is not None and target.edited_at >= edited_at:
+            return "stale"
+        updated = _dataclasses.replace(target, text=text, edited_at=edited_at)
+        self._message_repo._messages[key] = updated
+        # The edited message re-enters the pending analysis batch.
+        self._message_repo._guard_processed.pop(target.id, None)
+        edited_observed_at = edited_at
+        if analysis_target == AnalysisTarget.GUARD:
+            if self._guard_chat_state is None:
+                raise RuntimeError("Guard queue repository is not configured")
+            await self._guard_chat_state.upsert_on_message(
+                child_user_id=target.user_id,
+                chat_id=target.chat_id,
+                observed_at=edited_observed_at,
+                next_analysis_at=next_analysis_at or edited_observed_at,
+                pending_since=edited_observed_at,
+                next_analysis_reason=guard_schedule_reason,
+                chat_name=None,
+                connection_id=connection_id,
+                is_group=target.chat_id.endswith("@g.us"),
+            )
+        else:
+            await self._chat_state_repo.upsert_on_message(
+                user_id=target.user_id,
+                chat_id=target.chat_id,
+                direction=target.direction,
+                observed_at=edited_observed_at,
+                next_analysis_at=next_analysis_at,
+                chat_name=None,
+            )
+        return "applied"
 
 
 class InMemoryChatStateRepository:

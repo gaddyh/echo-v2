@@ -71,6 +71,10 @@ class Message:
     media_file_name: str | None = None
     media_size: int | None = None
     created_at: datetime | None = None
+    # The WhatsApp edit timestamp of the last applied bot MESSAGE_EDIT
+    # (ordering guard: an older or duplicate edit never regresses a
+    # newer edit's final text). None = never edited.
+    edited_at: datetime | None = None
 
 
 @dataclass

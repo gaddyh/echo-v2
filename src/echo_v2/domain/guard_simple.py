@@ -47,6 +47,12 @@ class SimpleConversationMessage:
     enrichment_status: str | None = None
     enrichment_error: str | None = None
     next_retry_at: datetime | None = None
+    # The WhatsApp edit timestamp of the last applied edit as READ with
+    # this message (None = never edited). The analysis checkpoint fences
+    # on it: a message edited after the analysis read it is never
+    # checkpointed as analyzed — the outcome is rejected and retried.
+    # Never serialized into LLM payloads.
+    edited_at: datetime | None = None
 
 
 @dataclass(frozen=True)

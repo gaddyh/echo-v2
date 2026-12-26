@@ -1,8 +1,49 @@
 # Media & Link Enrichment — Architecture
 
-Read this document when working on: media enrichment, media summarizers,
+Read this document when working with: media enrichment, media summarizers,
 Gemini video analysis, video link handling, YouTube analysis, enrichment
 versioning/caching, or the media download security boundaries (SSRF guard).
+
+## Revision-aware enrichment (edited messages, Dec 2026)
+
+Enrichment is **revision-aware across its whole lifecycle**: every
+`message_enrichments` row carries the message revision it belongs to
+(`source_edited_at` — the message's `edited_at`; migration `0100`; NULL =
+a never-edited message), and the recorded revision governs every state
+transition:
+
+- **Claim**: the claim RECORDS the revision it is producing for, and
+  supersession is **DIRECTIONAL — only a strictly NEWER revision may
+  reclaim an existing row** (fresh: attempt budget reset, previous
+  text/kind cleared), whatever its status, backoff or lease. The
+  reverse ordering never supersedes: a worker holding a STALE message
+  snapshot (an older revision, or a never-edited one against an edited
+  row — NULL is the oldest revision) is **rejected outright, regardless
+  of the newer row's status** (active or expired lease, failed with
+  elapsed or active backoff, pending, completed, terminal) — it can
+  never clobber a newer revision's claim, retry counter or enrichment.
+  A row for the SAME revision follows the normal ladder: the attempt
+  counter advances across failures (retries are **bounded**, never
+  reset to 1 by the fence), the retry backoff is respected, and a
+  concurrent claim for the same revision **cannot steal an active
+  lease**.
+- **Fail/defer**: preserve the claimed revision — the retry ladder and
+  backoff stay bound to the revision they were earned for.
+- **Cache hit / terminal / backoff gate (service)**: the revision is
+  checked FIRST. A COMPLETED row is a cache hit only for its own
+  revision; a TERMINAL row or a retry backoff belonging to an OLDER
+  revision never blocks the edited content (e.g. an unreachable URL
+  replaced by a working one is re-enriched, not permanently blocked);
+  a TERMINAL row for the CURRENT revision keeps the historical
+  behavior (the primary path serves the message's CURRENT text).
+- Never-edited messages keep the exact historical behavior (NULL
+  revisions match NULL — the fence only ever rejects rows whose
+  recorded revision differs).
+- Scope by target: media messages whose caption is served directly
+  (image/document with caption — the analyzer input is the message
+  text) are inherently fresh; the fence matters for the summaries that
+  EMBED the caption (video summaries always include the caption) and
+  for replaced-URL link summaries.
 
 ## Gemini Video Enrichment
 

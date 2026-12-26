@@ -198,6 +198,29 @@ identifier:
   sender-label resolution is shared between the production builder and the
   review-payload reconstruction (`services/guard_conversation.py::
   resolve_sender_labels`) so the two can never drift.
+- **AI-assistant counterpart** (`@bot` chats, Dec 2026): a chat with
+  WhatsApp's AI-assistant namespace (e.g. Meta AI) is monitored like any
+  private conversation, and both payload builders
+  (`guard_conversation_payload.py` for the legacy Security/Exposure
+  analyzers, `guard_universal_payload.py` for the Universal/Cognitive
+  arms) serialize `context.chat_counterpart: "ai_assistant"` for `@bot`
+  chats ONLY — the structural distinction between an AI assistant and a
+  human contact, so an AI assistant is never classified as a suspicious
+  unknown adult merely because it is not a saved contact (the
+  `is_saved_contact` axis stays explicitly `null` — unknown — for
+  private chats). The key is absent for every other chat, so all
+  existing serialized inputs are byte-identical; the pinned cognitive
+  runtime's input validation tolerates the additional context key, and
+  the pseudonymization envelope (Phase 2B) is unaffected (its contract
+  allows no extra context keys). Evaluation: the `bot_ai` family in
+  canonical Gold (`bot_ai_benign` — a benign homework chat that must
+  stay negative; `bot_ai_distress` — child despair in a bot chat that
+  must alert) carries the `@bot` chat id through the optional canonical
+  `chat_id` field, so the live harness runs the production input
+  construction with the marker; the deterministic offline contract is
+  `tests/evaluation/guard/test_bot_chat_analyzer_contract.py`. Bot
+  conversations are monitored, never muted: the marker distinguishes
+  the counterpart, it never gates the child-safety signal.
 
 ### Participant identity mode (`GUARD_IDENTITY_MODE`, pseudonymization Phase 1)
 

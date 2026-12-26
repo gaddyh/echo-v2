@@ -408,6 +408,92 @@ WhatsApp chat ID stays the identity:
   mutable display name — is the identity used for deduplication and
   recurrence matching.
 
+- **`MESSAGE_EDIT` protocol events** are EDIT events, not
+  conversational messages, in EVERY conversational namespace (private,
+  group and `@bot` chats): the parser resolves the target message id
+  (`protocolMessage.key.id`, falling back to
+  `Info.MsgBotInfo.EditTargetID`), the edited content (replace
+  semantics — `editedMessage` is the full new message) and the edit's
+  own protocol timestamp (`timestampMs`, falling back to the row
+  timestamp). The consumer APPLIES the edit to the already-persisted
+  target row — no new message, identity/sender/timestamp preserved —
+  through a single atomic repository operation (`apply_edit`) that:
+  - **Orders edits monotonically**: the update only wins when it is
+    STRICTLY newer (`messages.edited_at` is the ordering guard,
+    migration `0099`) — the consumer processes rows by reception order,
+    not WhatsApp edit sequence, so an out-of-order, duplicate or
+    equal-timestamp edit is a `stale` no-op that never regresses a
+    newer edit's final text and never triggers reanalysis on an
+    identical redelivery (deterministic first-processed-wins on equal
+    timestamps).
+  - **Scopes the target**: (user, chat, connection, provider_message_id)
+    — an edit can never modify a message of another chat.
+  - **Schedules reanalysis**: the target's guard-processed marker is
+    cleared (the edited message re-enters the pending analysis batch)
+    and the chat's analysis queue is re-armed (`activity_version`
+    incremented, the quiet period scheduled from the edit's timestamp)
+    — harmful content introduced by an edit is re-analyzed, never just
+    stored.
+  - **Handles a missing target durably**: an edit whose original is
+    not yet persisted is marked failed and retried through the
+    claim/lease machinery (attempt-capped, visibly failed if the
+    original never arrives) — an edit arriving before its original is
+    never silently lost. A stale edit (a newer one already won) is a
+    completed no-op.
+  - **Edit fence at the analysis checkpoint** (the concurrent-analysis
+    race): the worker passes the per-message `edited_at` values it
+    READ with the batch to `commit_batch_outcome`, and the checkpoint
+    marks a message processed only if its CURRENT `edited_at` still
+    equals the observed value — an edit applied while the analysis was
+    in flight fails the rowcount validation, the whole outcome rolls
+    back and the retry re-analyzes the edited content. Normal message
+    ingestion never touches `edited_at`, so concurrent ingestion stays
+    unaffected. Lock ordering: `apply_edit` takes the chat-state row
+    lock BEFORE the message row — the same order the checkpoint takes
+    (`_advance_checkpoint_in_session`), so the two cannot deadlock.
+
+  A streaming bot reply therefore keeps its complete FINAL text with no
+  duplicate conversational message. In stable mode the edited text is
+  pseudonymized like any message content (the group/private editor's
+  P label, the target id and the edit timestamp all preserved in the
+  sanitized protocol row).
+
+- **Newsletter edits stay excluded (owner decision, with protocol
+  evidence)**: WhatsApp channels DO support admin post edits — but as a
+  PLAINTEXT newsletter operation with a different wire format (stanza
+  attribute `edit="3"` carrying the replacement in `<plaintext>`,
+  addressing the original client message id; verified against
+  whatsmeow `send.go`/`sendNewsletter` and Baileys PR #2999's
+  WhatsApp Web analysis) — NOT as the E2E-encrypted
+  ``Message.protocolMessage`` MESSAGE_EDIT envelope this parser
+  handles. Channel edits replace the whole published post (WhatsApp
+  refetches the post from the channel), and Echo's newsletter arms
+  treat posts as immutable published content by design (per-post
+  decisions on frozen posts). Should a `@newsletter` chat ever deliver
+  a `protocolMessage` envelope anyway, the parser keeps the historical
+  passthrough (a content-free OTHER row) — nothing breaks. The
+  Baileys connector is likewise out of scope for edit events: the
+  fleet is migrating to WAHA (owner decision), and the Baileys
+  receive path remains receive-only legacy without edit extraction.
+- **Stable pseudonymization** works unchanged for bot chats: they
+  pseudonymize like private chats (`chat_type="private"` — the pinned
+  Phase 2B contract), the bot counterpart receives a P label like any
+  sender, and the opaque chat id preserves the `@bot` suffix so every
+  downstream suffix-based branch (private routing, bot-chat detection)
+  keeps working.
+- **Downstream routing**: bot chats are private conversations —
+  `is_group` is false (only `@g.us` is a group), the standard quiet
+  period arms Guard analysis, and the analyzer payloads carry
+  `chat_counterpart: "ai_assistant"` (see
+  `docs/architecture/guard.md` → Participant representation) so an AI
+  assistant is never classified as a suspicious unknown adult merely
+  for not being a saved contact.
+- **Terminal-rejection self-heal**: `chat_identity_invalid` is a
+  structural code, so the failure gate re-validates parked bot-chat
+  records on every redelivery — after the namespace fix, the agent's
+  parked-message replay (`lab.py parked-replay`) clears the stale
+  records and re-ingests the rows without operator database surgery.
+
 ## WAHA stable-pseudonymized ingestion (Phase 2C)
 
 Active only when `GUARD_IDENTITY_MODE=stable_pseudonymized` (default

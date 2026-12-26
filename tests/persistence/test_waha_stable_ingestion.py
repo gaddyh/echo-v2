@@ -3958,3 +3958,683 @@ async def test_terminal_sender_identity_record_self_heals_or_stays(
     assert stuck_held[0].failure_code == "sender_identity_invalid"
     rows = {row["message_id"]: row for row in await _failure_rows(session_factory)}
     assert set(rows) == {"wS2"}, "only the still-invalid sender keeps its record"
+
+
+# ---------------------------------------------------------------------------
+# The @bot namespace: AI-assistant conversations (waha-01 incident, 2026-12-26)
+# ---------------------------------------------------------------------------
+
+BOT_CHAT = "867051314767696@bot"
+BOT_PUSH = "Meta AI"
+
+
+def _bot_wire(
+    wire_id: str,
+    message: dict[str, Any],
+    *,
+    from_me: int,
+    timestamp: datetime,
+    seq: int,
+    sender: str | None = None,
+    push_name: str | None = None,
+) -> Any:
+    info: dict[str, Any] = {
+        "Chat": BOT_CHAT,
+        "IsFromMe": bool(from_me),
+        "IsGroup": False,
+    }
+    if sender is not None:
+        info["Sender"] = sender
+    if push_name is not None:
+        info["PushName"] = push_name
+    data = json.dumps({"Info": info, "Message": message}, ensure_ascii=False)
+    return _wire(
+        wire_id, data, jid=BOT_CHAT, timestamp=timestamp, seq=seq, from_me=from_me
+    )
+
+
+def _bot_reply(message_text: str) -> dict[str, Any]:
+    return {
+        "richResponseMessage": {
+            "messageType": "AI_RICH_RESPONSE_TYPE_STANDARD",
+            "submessages": [{"messageText": message_text}],
+        }
+    }
+
+
+def _bot_edit(target: str, text: str, ms: int) -> dict[str, Any]:
+    """A non-real MESSAGE_EDIT protocol event of a bot reply (the
+    parked waha-01 shape): replace semantics — ``editedMessage`` is the
+    full new content of the TARGET message, ``timestampMs`` the edit's
+    own ordering timestamp."""
+    return {
+        "protocolMessage": {
+            "key": {"remoteJid": BOT_CHAT, "fromMe": False, "id": target},
+            "type": "MESSAGE_EDIT",
+            "editedMessage": {"conversation": text},
+            "timestampMs": ms,
+        }
+    }
+
+
+def _bot_unresolvable_edit(text: str) -> dict[str, Any]:
+    """A bot MESSAGE_EDIT with no resolvable target (neither the
+    protocol key nor MsgBotInfo) — protocol traffic with nothing to
+    route."""
+    return {
+        "protocolMessage": {
+            "type": "MESSAGE_EDIT",
+            "editedMessage": {"conversation": text},
+        }
+    }
+
+
+REPLY_INITIAL = "למה התרנגול חצה את הכביש"
+REPLY_STREAMED = "למה התרנגול חצה את הכביש? כי"
+REPLY_FINAL = "למה התרנגול חצה את הכביש? כי היה לו תרנגולת בצד השני"
+REPLY2 = "מה עושה תרנגול במסיבה? רוקד צ'יקן"
+
+
+def _bot_plans() -> dict[tuple[str, str], list[dict[str, Any]]]:
+    return {
+        (CHILD_MARKER, "ספר לי בדיחה"): [],
+        (CHILD_MARKER, "עוד אחת בבקשה"): [],
+        ("P1", REPLY_INITIAL): [],
+        ("P1", REPLY_STREAMED): [],
+        ("P1", REPLY_FINAL): [],
+        ("P1", REPLY2): [],
+    }
+
+
+def _bot_batch() -> list[Any]:
+    """The three observed message types of the parked Meta AI rows:
+    outgoing texts, incoming richResponseMessage replies and non-real
+    MESSAGE_EDIT protocol events (25 edits streamed around 6 replies
+    in production; scaled here to a streaming pair, a final edit and
+    one unresolvable edit around 2 replies)."""
+    return [
+        _bot_wire(
+            "wB1", {"conversation": "ספר לי בדיחה"}, from_me=1, timestamp=DAY1, seq=1
+        ),
+        _bot_wire(
+            "wB2",
+            _bot_reply(REPLY_INITIAL),
+            from_me=0,
+            timestamp=DAY1 + timedelta(seconds=5),
+            seq=2,
+            sender=BOT_CHAT,
+            push_name=BOT_PUSH,
+        ),
+        _bot_wire(
+            "wB3",
+            _bot_edit("wB2", REPLY_STREAMED, 1795718131000),
+            from_me=0,
+            timestamp=DAY1 + timedelta(seconds=6),
+            seq=3,
+            sender=BOT_CHAT,
+            push_name=BOT_PUSH,
+        ),
+        _bot_wire(
+            "wB4",
+            _bot_edit("wB2", REPLY_FINAL, 1795718132000),
+            from_me=0,
+            timestamp=DAY1 + timedelta(seconds=7),
+            seq=4,
+            sender=BOT_CHAT,
+            push_name=BOT_PUSH,
+        ),
+        _bot_wire(
+            "wB5",
+            _bot_unresolvable_edit("orphaned edit"),
+            from_me=0,
+            timestamp=DAY1 + timedelta(seconds=8),
+            seq=5,
+            sender=BOT_CHAT,
+            push_name=BOT_PUSH,
+        ),
+        _bot_wire(
+            "wB6",
+            {"conversation": "עוד אחת בבקשה"},
+            from_me=1,
+            timestamp=DAY1 + timedelta(minutes=1),
+            seq=6,
+        ),
+        _bot_wire(
+            "wB7",
+            _bot_reply(REPLY2),
+            from_me=0,
+            timestamp=DAY1 + timedelta(minutes=1, seconds=5),
+            seq=7,
+            sender=BOT_CHAT,
+            push_name=BOT_PUSH,
+        ),
+    ]
+
+
+async def test_bot_chat_full_flow_replies_edits_and_consumer(
+    session_factory, clean_db
+) -> None:
+    """A complete @bot conversation (the parked-message composition)
+    through the REAL stable stack: canonical chat identity, stable
+    pseudonymization with the namespace preserved, the streaming
+    MESSAGE_EDIT events APPLIED to the original reply (the persisted
+    reply keeps its complete FINAL text — no duplicate conversational
+    messages), and the consumer routing the real messages into
+    ``messages`` as a private chat."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(_bot_plans())
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+
+    outcome = await service.ingest_batch("bot-1", _bot_batch())
+    assert not outcome.held
+    assert len(outcome.persisted) == 7
+    assert outcome.inserted == 7
+    # The 6 content-bearing messages (2 outgoing + 2 replies + 2 applied
+    # edits) reached the model; the unresolvable edit never did.
+    assert outcome.model_calls == 1
+    assert "867051314767696" not in json.dumps(provider.payloads, ensure_ascii=False)
+
+    expected_chat = pseudonymized_chat_id(_scope(child_id, BOT_CHAT), "bot")
+    assert expected_chat.endswith("@bot")
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    assert set(rows) == {f"wB{i}" for i in range(1, 8)}
+    for row in rows.values():
+        assert row["chat_jid"] == expected_chat
+        assert "867051314767696" not in row["data"]
+        assert BOT_PUSH not in row["data"]
+
+    # Outgoing rows: the monitored child's identity preserved, text
+    # pseudonymized into the sanitized conversation body.
+    outgoing = json.loads(rows["wB1"]["data"])
+    assert outgoing["Info"]["IsFromMe"] is True
+    assert "Sender" not in outgoing["Info"]
+    assert outgoing["Message"]["conversation"] == "ספר לי בדיחה"
+
+    # Bot replies: P-label sender, pseudonymized body.
+    reply = json.loads(rows["wB2"]["data"])
+    assert reply["Info"]["Sender"] == "P1"
+    assert reply["Info"]["PushName"] == "P1"
+    assert reply["Message"]["conversation"] == REPLY_INITIAL
+
+    # Streaming edits: sanitized rows keep the protocol shape with the
+    # TARGET message id, the edit's own ordering timestamp and the
+    # pseudonymized edited content — the consumer applies them to the
+    # original, never inserting rows.
+    for edit_id, edited_text, edited_ms in (
+        ("wB3", REPLY_STREAMED, "1795718131000"),
+        ("wB4", REPLY_FINAL, "1795718132000"),
+    ):
+        edit = json.loads(rows[edit_id]["data"])
+        assert edit["Info"]["Sender"] == "P1"
+        assert edit["Message"]["protocolMessage"]["type"] == "MESSAGE_EDIT"
+        assert edit["Message"]["protocolMessage"]["key"]["id"] == "wB2"
+        assert edit["Message"]["protocolMessage"]["timestampMs"] == edited_ms
+        assert (
+            edit["Message"]["protocolMessage"]["editedMessage"]["conversation"]
+            == edited_text
+        )
+        assert "remoteJid" not in edit["Message"]["protocolMessage"]["key"]
+
+    # An unresolvable bot edit: durably received, never routed — the
+    # content-free suppression marker.
+    orphan = json.loads(rows["wB5"]["data"])
+    assert orphan == {
+        "Info": {"Chat": expected_chat, "IsFromMe": False, "IsGroup": False},
+        "EchoStable": {"suppress": "protocol_edit"},
+    }
+
+    # The consumer drains every row (claims complete) but routes only
+    # the real messages and APPLIES the edits to the original reply.
+    await _consume(session_factory, expected=7)
+    async with session_factory() as session:
+        message_rows = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT provider_message_id, chat_id, direction, sender_name,"
+                        " text, message_type, edited_at, guard_processed_at"
+                        " FROM messages ORDER BY provider_message_id"
+                    )
+                )
+            )
+            .mappings()
+            .all()
+        )
+    assert [row["provider_message_id"] for row in message_rows] == [
+        "wB1",
+        "wB2",
+        "wB6",
+        "wB7",
+    ]
+    for row in message_rows:
+        assert row["chat_id"] == expected_chat
+        assert row["message_type"] == "text"
+        assert "867051314767696" not in (row["text"] or "")
+    by_id = {row["provider_message_id"]: row for row in message_rows}
+    assert by_id["wB1"]["direction"] == "outbound"
+    assert by_id["wB1"]["text"] == "ספר לי בדיחה"
+    assert by_id["wB1"]["edited_at"] is None
+    assert by_id["wB2"]["direction"] == "inbound"
+    assert by_id["wB2"]["sender_name"] == "P1"
+    # The HIGH-priority regression: the persisted reply carries the
+    # complete FINAL text (last edit wins) — content introduced by a
+    # later streaming edit is never missed.
+    assert by_id["wB2"]["text"] == REPLY_FINAL
+    # The winning edit's ordering timestamp is recorded; the edited
+    # message is re-pended for analysis (guard-processed marker NULL).
+    assert by_id["wB2"]["edited_at"] is not None
+    assert by_id["wB2"]["guard_processed_at"] is None
+    assert by_id["wB7"]["sender_name"] == "P1"
+    assert by_id["wB7"]["text"] == REPLY2
+
+    # The chat state routes the bot chat as a PRIVATE conversation
+    # (the guard-side is_group column is covered by the in-memory
+    # ingestion tests; here the WFM queue proves private scheduling
+    # AND reanalysis scheduling: 4 ingested messages + the 2 applied
+    # edits each bump activity_version).
+    async with session_factory() as session:
+        chat_states = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT chat_id, next_analysis_at, chat_name,"
+                        " activity_version FROM chats WHERE user_id::text = :u"
+                    ),
+                    {"u": child_id},
+                )
+            )
+            .mappings()
+            .all()
+        )
+    assert len(chat_states) == 1
+    assert chat_states[0]["chat_id"] == expected_chat
+    assert chat_states[0]["next_analysis_at"] is not None
+    assert chat_states[0]["activity_version"] == 6, (
+        "each applied edit re-arms the analysis queue"
+    )
+
+
+async def test_bot_chat_out_of_order_older_edit_never_regresses_final_text(
+    session_factory, clean_db
+) -> None:
+    """Ordering guard (review finding): the consumer processes rows by
+    reception order, not WhatsApp edit sequence — an older edit arriving
+    AFTER a newer one must never regress the persisted final text. The
+    guard is the recorded ``edited_at`` of the last winning edit."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(
+        {
+            **_bot_plans(),
+            ("P1", "regressed older text"): [],
+        }
+    )
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    # First delivery: the reply plus the FINAL (newer) edit.
+    await service.ingest_batch(
+        "bot-order-1",
+        [
+            _bot_wire(
+                "wB2",
+                _bot_reply(REPLY_INITIAL),
+                from_me=0,
+                timestamp=DAY1,
+                seq=1,
+                sender=BOT_CHAT,
+                push_name=BOT_PUSH,
+            ),
+            _bot_wire(
+                "wB4",
+                _bot_edit("wB2", REPLY_FINAL, 1795718132000),
+                from_me=0,
+                timestamp=DAY1 + timedelta(seconds=5),
+                seq=2,
+                sender=BOT_CHAT,
+                push_name=BOT_PUSH,
+            ),
+        ],
+    )
+    await _consume(session_factory, expected=2)
+    # A late-arriving OLDER edit (redelivery race, out-of-order batch).
+    await service.ingest_batch(
+        "bot-order-2",
+        [
+            _bot_wire(
+                "wB3",
+                _bot_edit("wB2", "regressed older text", 1795718131000),
+                from_me=0,
+                timestamp=DAY1 + timedelta(seconds=6),
+                seq=3,
+                sender=BOT_CHAT,
+                push_name=BOT_PUSH,
+            )
+        ],
+    )
+    await _consume(session_factory, expected=1)
+    async with session_factory() as session:
+        row = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT text, edited_at FROM messages"
+                        " WHERE provider_message_id = 'wB2'"
+                    )
+                )
+            )
+            .mappings()
+            .one()
+        )
+    assert row["text"] == REPLY_FINAL, "an older edit never regresses the final text"
+    assert row["edited_at"] is not None
+
+
+async def test_terminal_bot_chat_records_self_heal_on_redelivery(
+    session_factory, clean_db
+) -> None:
+    """The production state on waha-01 (2026-12-26): terminal
+    ``chat_identity_invalid`` records written by the pre-``@bot``
+    canonicalizer for a legitimate Meta AI conversation. The gate
+    re-validates structural codes on every redelivery: every record is
+    CLEARED and the whole batch — outgoing texts, bot replies and
+    protocol edits — ingests through the normal path. No operator
+    database surgery; the agent's parked-message replay recovers."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(_bot_plans())
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    batch = _bot_batch()
+    for message in batch:
+        await _seed_terminal_failure(
+            session_factory, message, code="chat_identity_invalid", attempts=3
+        )
+
+    outcome = await service.ingest_batch("bot-heal", batch)
+    assert not outcome.held
+    assert len(outcome.persisted) == 7
+    assert await _failure_rows(session_factory) == [], (
+        "every stale terminal bot-chat record must be cleared on self-heal"
+    )
+    # The messages are durably stored and a redelivery ACKs as pure
+    # duplicates (the parked-replay loop terminates).
+    outcome = await service.ingest_batch("bot-heal-2", batch)
+    assert len(outcome.duplicates) == 7
+    assert not outcome.held
+
+
+async def test_terminal_suppressed_edit_record_self_heals_on_sender_code(
+    session_factory, clean_db
+) -> None:
+    """Recovery parity: a structurally suppressed envelope (an
+    unresolvable bot edit) never holds on sender attribution, and a
+    terminal ``sender_identity_invalid`` record for one SELF-HEALS on
+    redelivery — the gate revalidates with the same condition the
+    fresh path gates sender resolution on, so the record cannot stay
+    terminal for a payload the fresh path would ingest."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(_bot_plans())
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    orphan = _bot_wire(
+        "wBX",
+        _bot_unresolvable_edit("orphaned edit"),
+        from_me=0,
+        timestamp=DAY1,
+        seq=9,
+        sender=BOT_CHAT,
+        push_name=BOT_PUSH,
+    )
+    await _seed_terminal_failure(
+        session_factory, orphan, code="sender_identity_invalid", attempts=3
+    )
+    outcome = await service.ingest_batch("bot-suppressed-heal", [orphan])
+    assert not outcome.held
+    assert [m.message_id for m in outcome.persisted] == ["wBX"]
+    assert await _failure_rows(session_factory) == [], (
+        "the stale sender record must clear — the fresh path ingests the"
+        " suppressed envelope without any sender identity"
+    )
+
+
+async def test_group_chat_edit_pseudonymized_and_applied(
+    session_factory, clean_db
+) -> None:
+    """Generic edit support (group): a participant editing their group
+    message flows through the SAME pseudonymization pipeline — the
+    edited content is model-pseudonymized, the sanitized edit row keeps
+    the protocol shape with the P-labeled editor, and the consumer
+    applies it to the original in place (identity, sender attribution
+    and original timestamp preserved; no duplicate message)."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    edited_text = "נראה מחר בפארק, דני בא איתנו"
+    provider = ReferencePlansProvider(
+        {
+            ("P1", "נראה מחר בפארק"): [],
+            ("P1", edited_text): [
+                {
+                    "surface": "דני",
+                    "occurrence": 1,
+                    "role": "other_person",
+                    "entity_id": "E1",
+                    "evidence_message_id": None,
+                }
+            ],
+        }
+    )
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    original_ts = DAY1
+    edit_ts_ms = 1795718199000
+    batch = [
+        _wire(
+            "wG1",
+            _envelope(
+                jid=CHAT_GROUP, sender=S1_JID, push_name=S1_PUSH, body="נראה מחר בפארק"
+            ),
+            timestamp=original_ts,
+            seq=1,
+        ),
+        _wire(
+            "wG2",
+            json.dumps(
+                {
+                    "Info": {
+                        "Chat": CHAT_GROUP,
+                        "IsFromMe": False,
+                        "IsGroup": True,
+                        "Sender": S1_JID,
+                    },
+                    "Message": {
+                        "protocolMessage": {
+                            "key": {"remoteJid": CHAT_GROUP, "id": "wG1"},
+                            "type": "MESSAGE_EDIT",
+                            "editedMessage": {"conversation": edited_text},
+                            "timestampMs": edit_ts_ms,
+                        }
+                    },
+                    "IsReal": False,
+                },
+                ensure_ascii=False,
+            ),
+            jid=CHAT_GROUP,
+            timestamp=DAY1 + timedelta(seconds=30),
+            seq=2,
+        ),
+    ]
+    outcome = await service.ingest_batch("group-edit-1", batch)
+    assert not outcome.held
+    assert len(outcome.persisted) == 2
+    assert outcome.model_calls >= 1, "the edited content reached the model"
+    assert any(
+        edited_text in json.dumps(payload, ensure_ascii=False)
+        for payload in provider.payloads
+    ), "the edited content was pseudonymized through the model"
+
+    expected_chat = pseudonymized_chat_id(_scope(child_id), "g.us")
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    edit = json.loads(rows["wG2"]["data"])
+    assert edit["Info"]["Sender"] == "P1"
+    assert edit["Message"]["protocolMessage"]["type"] == "MESSAGE_EDIT"
+    assert edit["Message"]["protocolMessage"]["key"]["id"] == "wG1"
+    assert edit["Message"]["protocolMessage"]["timestampMs"] == str(edit_ts_ms)
+    # The edited content is PSEUDONYMIZED in the sanitized row (the
+    # unified namespace renders the E1 entity as its allocated label).
+    assert (
+        edit["Message"]["protocolMessage"]["editedMessage"]["conversation"]
+        == "נראה מחר בפארק, P2 בא איתנו"
+    )
+
+    await _consume(session_factory, expected=2)
+    async with session_factory() as session:
+        message_rows = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT provider_message_id, text, sender_name,"
+                        " timestamp, edited_at FROM messages"
+                        " WHERE chat_id = :c ORDER BY provider_message_id"
+                    ),
+                    {"c": expected_chat},
+                )
+            )
+            .mappings()
+            .all()
+        )
+    assert [row["provider_message_id"] for row in message_rows] == ["wG1"], (
+        "no duplicate conversational message"
+    )
+    row = message_rows[0]
+    assert row["text"] == "נראה מחר בפארק, P2 בא איתנו"
+    assert row["sender_name"] == "P1", "sender attribution preserved"
+    assert row["timestamp"] == original_ts, "original timestamp preserved"
+    assert row["edited_at"] is not None
+
+
+async def test_identical_edit_redelivery_never_reanalyzes(
+    session_factory, clean_db
+) -> None:
+    """Idempotency end-to-end: redelivering the IDENTICAL edit (same
+    transport digest → duplicate ACK; a same-timestamp edit under a new
+    digest → stale no-op) never bumps the analysis queue twice."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(
+        {
+            ("P1", "נראה מחר בפארק"): [],
+            ("P1", "נראה מחר בפארק, דנה מגיעה איתנו"): [],
+        }
+    )
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    batch = [
+        _wire(
+            "wG1",
+            _envelope(
+                jid=CHAT_GROUP, sender=S1_JID, push_name=S1_PUSH, body="נראה מחר בפארק"
+            ),
+            timestamp=DAY1,
+            seq=1,
+        ),
+        _wire(
+            "wG2",
+            json.dumps(
+                {
+                    "Info": {
+                        "Chat": CHAT_GROUP,
+                        "IsFromMe": False,
+                        "IsGroup": True,
+                        "Sender": S1_JID,
+                    },
+                    "Message": {
+                        "protocolMessage": {
+                            "key": {"remoteJid": CHAT_GROUP, "id": "wG1"},
+                            "type": "MESSAGE_EDIT",
+                            "editedMessage": {
+                                "conversation": "נראה מחר בפארק, דנה מגיעה איתנו"
+                            },
+                            "timestampMs": 1795718199000,
+                        }
+                    },
+                    "IsReal": False,
+                },
+                ensure_ascii=False,
+            ),
+            jid=CHAT_GROUP,
+            timestamp=DAY1 + timedelta(seconds=30),
+            seq=2,
+        ),
+    ]
+    await service.ingest_batch("idem-1", batch)
+    await _consume(session_factory, expected=2)
+    async with session_factory() as session:
+        version_one = (
+            await session.execute(
+                text(
+                    "SELECT activity_version FROM chats"
+                    " WHERE chat_id LIKE '%@g.us' AND user_id::text = :u"
+                ),
+                {"u": child_id},
+            )
+        ).scalar_one()
+
+    # Same edit, same timestamp, NEW digest (a revision of the edit row
+    # itself): stale no-op — no re-bump.
+    duplicate = [
+        _wire(
+            "wG2",
+            json.dumps(
+                {
+                    "Info": {
+                        "Chat": CHAT_GROUP,
+                        "IsFromMe": False,
+                        "IsGroup": True,
+                        "Sender": S1_JID,
+                    },
+                    "Message": {
+                        "protocolMessage": {
+                            "key": {"remoteJid": CHAT_GROUP, "id": "wG1"},
+                            "type": "MESSAGE_EDIT",
+                            "editedMessage": {
+                                "conversation": "נראה מחר בפארק, דנה מגיעה איתנו"
+                            },
+                            "timestampMs": 1795718199000,
+                        }
+                    },
+                    "IsReal": False,
+                    "RevisionMarker": 2,
+                },
+                ensure_ascii=False,
+            ),
+            jid=CHAT_GROUP,
+            timestamp=DAY1 + timedelta(seconds=31),
+            seq=3,
+        )
+    ]
+    outcome = await service.ingest_batch("idem-2", duplicate)
+    assert not outcome.held
+    assert len(outcome.persisted) == 1
+    await _consume(session_factory, expected=1)
+    async with session_factory() as session:
+        version_two = (
+            await session.execute(
+                text(
+                    "SELECT activity_version FROM chats"
+                    " WHERE chat_id LIKE '%@g.us' AND user_id::text = :u"
+                ),
+                {"u": child_id},
+            )
+        ).scalar_one()
+    assert version_two == version_one, (
+        "an identical edit redelivery never triggers reanalysis"
+    )

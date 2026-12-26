@@ -201,10 +201,12 @@ _TEXT_IDENTIFIER_DOMAIN = "guard-text-identifier-v1"
 #: exposed for short components that fall below the phone-digit
 #: threshold). No digit floor: the known server namespace proves the
 #: run is an identifier, so even a short LID (``123456@lid``) or group
-#: id is always redacted.
+#: id is always redacted. The bot namespace (``@bot``) is included —
+#: an AI-assistant JID inside message text is a third-party
+#: identifier exactly like a phone JID.
 _JID_TOKEN = re.compile(
     r"[0-9]+(?:-[0-9]+)?(?::[0-9]+)?@"
-    r"(?:s\.whatsapp\.net|c\.us|lid|g\.us|newsletter)"
+    r"(?:s\.whatsapp\.net|c\.us|lid|bot|g\.us|newsletter)"
 )
 #: A phone-number-shaped run: a leading ``+`` optional, then ≥9 total
 #: digits with separators including parentheses and slashes (a shorter
@@ -330,8 +332,11 @@ def redact_text_identifiers(text_value: str, secret: bytes) -> str:
 
 #: The canonical chat server suffixes (WhatsApp namespaces — see the
 #: Phase 2A registry's supported server sets). All are valid opaque
-#: chat-id suffixes, including the dotless ``lid`` and ``newsletter``.
-_CHAT_SERVERS = frozenset({"s.whatsapp.net", "c.us", "lid", "g.us", "newsletter"})
+#: chat-id suffixes, including the dotless ``lid``, ``bot`` and
+#: ``newsletter`` (an ``@bot`` suffix marks an AI-assistant chat).
+_CHAT_SERVERS = frozenset(
+    {"s.whatsapp.net", "c.us", "lid", "bot", "g.us", "newsletter"}
+)
 
 
 def pseudonymized_chat_id(scope: str, server: str) -> str:
@@ -343,10 +348,10 @@ def pseudonymized_chat_id(scope: str, server: str) -> str:
     opaque, stable per (child, chat) and structurally re-derivable into
     the registry scope at any later point (the derived-text boundary
     needs it after ingestion). The server suffix is preserved verbatim
-    (``s.whatsapp.net`` / ``lid`` / ``g.us`` / ``newsletter`` — including
-    the dotless namespaces) so every downstream suffix-based branch
-    (newsletter routing, group detection, display precedence) keeps
-    working unchanged.
+    (``s.whatsapp.net`` / ``lid`` / ``bot`` / ``g.us`` / ``newsletter``
+    — including the dotless namespaces) so every downstream
+    suffix-based branch (newsletter routing, group detection, bot-chat
+    detection, display precedence) keeps working unchanged.
     """
     if not scope or "@" in scope:
         raise ValueError("a scope fingerprint is required for the chat id")
@@ -640,7 +645,16 @@ class WahaStableIngestionService:
             )
             history_sync = fields.is_history_sync
             sender_identity: str | None = None
-            if not fields.is_from_me and not history_sync:
+            # A structurally suppressed envelope (a bot MESSAGE_EDIT
+            # whose target cannot be resolved) needs no participant
+            # identity — it is durably received and never routed, so it
+            # must never hold on sender attribution (exactly like
+            # history-sync replays).
+            if (
+                not fields.is_from_me
+                and not history_sync
+                and not fields.suppress_reason
+            ):
                 identity = self._resolve_sender_identity(fields, chat.value)
                 if identity is None:
                     held.append(
@@ -761,8 +775,17 @@ class WahaStableIngestionService:
         if code == "chat_identity_invalid":
             return canonicalize_chat_identity(fields.chat_id).status == "resolved"
         if code == "sender_identity_invalid":
-            if fields.is_from_me or fields.is_history_sync:
-                return True  # no sender identity is required
+            if (
+                fields.is_from_me
+                or fields.is_history_sync
+                or fields.suppress_reason is not None
+            ):
+                # No sender identity is required — the exact condition
+                # the fresh path gates sender resolution on (a
+                # structurally suppressed envelope never holds on
+                # attribution), so a revalidated record can never stay
+                # terminal for a payload the fresh path would ingest.
+                return True
             chat = canonicalize_chat_identity(fields.chat_id)
             if chat.status != "resolved" or chat.value is None:
                 return True  # re-derive: the fresh path re-holds it as chat
@@ -934,6 +957,7 @@ class WahaStableIngestionService:
             p
             for p in items
             if not p.history_sync
+            and not p.fields.suppress_reason
             and not excluded
             and not p.fallback
             and (p.fields.text or "").strip()
@@ -1011,6 +1035,13 @@ class WahaStableIngestionService:
     ) -> tuple[list[WahaInboxMessage], WahaBatchIngestResult, list[WahaHeldMessage]]:
         suppress = _SUPPRESS_EXCLUDED_CHAT if excluded else None
 
+        def _item_suppress(item: _Prepared) -> str | None:
+            # The chat-level exclusion (the Echo bot's own service chat)
+            # or the item's own structural suppression (a MESSAGE_EDIT
+            # protocol event — an edit of an earlier message, never a
+            # conversational message): durably received, never routed.
+            return suppress or item.fields.suppress_reason
+
         # -- P allocation with name linkage (its own transaction, BEFORE
         # the model call; idempotent on retry). An unmapped sender whose
         # name-shaped push name matches a persisted name key reuses that
@@ -1057,7 +1088,7 @@ class WahaStableIngestionService:
                 p,
                 chat_id,
                 redact_text_identifiers(p.fields.text or "", self._secret),
-                None,
+                _item_suppress(p),
             )
             for p in fallback_items
         ]
@@ -1127,7 +1158,8 @@ class WahaStableIngestionService:
             # directly (the fallback rows already committed above; no
             # registry state touched).
             sanitized_rows = [
-                self._sanitized_row(p, chat_id, None, suppress) for p in passthrough
+                self._sanitized_row(p, chat_id, None, _item_suppress(p))
+                for p in passthrough
             ]
             result = await self._commit_rows(
                 batch_id,
@@ -1260,7 +1292,13 @@ class WahaStableIngestionService:
             rows = [
                 self._sanitized_row(p, chat_id, texts[p.message.message_id], None)
                 for p in chunk
-            ] + [self._sanitized_row(p, chat_id, None, None) for p in passthrough]
+            ] + [
+                # Chunked commits only run for non-excluded chats, so
+                # the item's own structural suppression (a MESSAGE_EDIT
+                # protocol event) is the only marker here.
+                self._sanitized_row(p, chat_id, None, p.fields.suppress_reason)
+                for p in passthrough
+            ]
             try:
                 result_counts = await self._commit_rows(
                     batch_id,
@@ -1365,9 +1403,11 @@ class WahaStableIngestionService:
         if fields.is_group is not None:
             info["IsGroup"] = fields.is_group
         if suppress_reason is not None:
-            # Excluded chat (the Echo bot's own service chat): durably
-            # received, never routed — the consumer suppresses on this
-            # explicit marker (no third-party fields at all).
+            # Excluded chat (the Echo bot's own service chat) or a
+            # structurally suppressed envelope (a bot MESSAGE_EDIT
+            # whose target cannot be resolved): durably received,
+            # never routed — the consumer suppresses on this explicit
+            # marker (no third-party fields at all).
             return {"Info": info, "EchoStable": {"suppress": suppress_reason}}
         if item.history_sync:
             # History-sync replay: the consumer suppresses before any
@@ -1384,6 +1424,31 @@ class WahaStableIngestionService:
         else:
             info["Sender"] = item.label
             info["PushName"] = item.label
+        if fields.edit_target_id is not None:
+            # A bot MESSAGE_EDIT: the sanitized row keeps the protocol
+            # shape with the (pseudonymized) edited content, the TARGET
+            # message id and the edit's own protocol timestamp (the
+            # ordering key — the consumer applies only a same-or-newer
+            # edit), never persisting a new conversational message. The
+            # target id is an opaque transport identifier, already
+            # persisted as the original row's provider_message_id.
+            protocol: dict[str, Any] = {
+                "type": "MESSAGE_EDIT",
+                "key": {"id": fields.edit_target_id},
+            }
+            if item.fields.edit_timestamp is not None:
+                # GOWS serializes int64 as digit strings.
+                protocol["timestampMs"] = str(
+                    int(item.fields.edit_timestamp.timestamp() * 1000)
+                )
+            edited: dict[str, Any] = {}
+            if pseudonymized_text:
+                edited["conversation"] = pseudonymized_text
+            protocol["editedMessage"] = edited
+            return {
+                "Info": info,
+                "Message": {"protocolMessage": protocol},
+            }
         content: dict[str, Any] = {}
         media = fields.media
         if media is not None:

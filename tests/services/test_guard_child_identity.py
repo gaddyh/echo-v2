@@ -490,3 +490,38 @@ async def test_connection_mismatch_hidden_by_cap_still_fails_closed() -> None:
 
     assert not conversation.identity_verified
     assert "connection" in (conversation.identity_reason or "")
+
+
+async def test_bot_chat_builds_as_private_conversation() -> None:
+    """An @bot chat (WhatsApp's AI-assistant namespace) builds through
+    the Baseline B builder as a PRIVATE conversation: the chat type is
+    private (never group/channel), the monitored child keeps the
+    direction-derived identity, and the bot counterpart is a regular
+    participant label (the analyzer payload carries the structural
+    ai-assistant marker — see the payload contract tests)."""
+    conversation = await build(
+        [
+            make_message(
+                "prompt",
+                direction=MessageDirection.OUTBOUND,
+                sender_id=None,
+                chat_id="867051314767696@bot",
+            ),
+            make_message(
+                "reply",
+                direction=MessageDirection.INBOUND,
+                sender_id="867051314767696@bot",
+                sender_name="Meta AI",
+                chat_id="867051314767696@bot",
+            ),
+        ],
+        chat_id="867051314767696@bot",
+    )
+    assert conversation.chat_type == "private"
+    senders = {message.id: message.sender for message in conversation.messages}
+    flags = {
+        message.id: message.is_monitored_child for message in conversation.messages
+    }
+    assert senders == {"prompt": "Shay", "reply": "Meta AI"}
+    assert flags == {"prompt": True, "reply": False}
+    assert conversation.identity_verified

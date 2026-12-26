@@ -1897,3 +1897,564 @@ async def test_pending_enrichment_gets_boundary_after_mode_flip() -> None:
     assert record.status is EnrichmentStatus.COMPLETED
     assert record.text == "[P]a threatening image"
     assert result.effective_text == "[P]a threatening image"
+
+
+# --- Revision-aware enrichment (edited captions / replaced URLs) ------------
+
+
+def edited_message(
+    *,
+    message_type: str = "video",
+    text: str | None = None,
+    edited_at: datetime | None = None,
+) -> Message:
+    """A video message (ALWAYS media_summary — captions are part of the
+    summary input, the reviewer's stale-enrichment scenario) or a text
+    message with a URL (link summary), optionally edited."""
+    from dataclasses import replace as _replace
+
+    message = image()
+    message = _replace(message, message_type=message_type, text=text)
+    if edited_at is not None:
+        message = _replace(message, edited_at=edited_at)
+    return message
+
+
+async def test_edited_caption_never_serves_the_stale_enrichment() -> None:
+    """The critical review finding: editing a media caption must not
+    leave the analyzer reading the ORIGINAL content through the cached
+    enrichment. The completed row records the revision it was produced
+    from; after an edit the row is stale — never a cache hit — and the
+    enrichment is re-produced from the edited caption."""
+    repo = InMemoryMessageEnrichmentRepository()
+    summarizer = Summarizer()
+    worker = service(repo, summarizer)
+
+    # 1. The original video caption is enriched and cached (the video
+    #    summary embeds the caption — the stale-captions scenario).
+    first = (await worker.enrich([edited_message(text="original caption")]))[0]
+    assert first.effective_text == "original caption | a threatening image"
+    assert summarizer.calls == 1
+
+    # 2. The caption is edited (the message now carries edited_at).
+    edit_time = datetime.now(timezone.utc)
+    edited = edited_message(text="edited harmful caption", edited_at=edit_time)
+
+    # 3. The stale completed row is NOT a cache hit: the producer runs
+    #    again and the completed row records the NEW revision (the
+    #    edited caption is inside the new summary).
+    second = (await worker.enrich([edited]))[0]
+    assert summarizer.calls == 2, "the stale enrichment was re-produced"
+    assert second.effective_text == "edited harmful caption | a threatening image"
+    assert (
+        second.enrichment is not None
+        and second.enrichment.status is EnrichmentStatus.COMPLETED
+        and second.enrichment.source_edited_at == edit_time
+    )
+
+    # 4. A further analysis of the same edited message IS a cache hit
+    #    (the row now matches the current revision).
+    third = (await worker.enrich([edited]))[0]
+    assert summarizer.calls == 2
+    assert third.effective_text == second.effective_text
+
+
+async def test_inflight_producer_completing_with_the_preedit_revision_is_stale():
+    """The in-flight race: a producer that read PRE-edit content
+    completes with the pre-edit revision — its row can never satisfy
+    the post-edit comparison (the next analysis re-produces)."""
+    repo = InMemoryMessageEnrichmentRepository()
+    summarizer = Summarizer()
+    worker = service(repo, summarizer)
+
+    # A row completed for the never-edited revision...
+    await worker.enrich([edited_message(text="original caption")])
+    # ...but the message was edited before that row was ever checked
+    # against it (simulating the in-flight completion ordering).
+    edit_time = datetime.now(timezone.utc)
+    edited = edited_message(text="edited caption", edited_at=edit_time)
+
+    second = (await worker.enrich([edited]))[0]
+    assert summarizer.calls == 2, "the pre-edit row was not reused"
+    assert (
+        second.enrichment is not None
+        and second.enrichment.source_edited_at == edit_time
+    )
+
+
+async def test_stale_row_is_reclaimed_fresh_not_through_the_retry_ladder():
+    """A stale completed row is re-claimed FRESH: the old content's
+    attempt counter and text are cleared (they describe different
+    content), so an edited message gets a full fresh attempt budget."""
+    repo = InMemoryMessageEnrichmentRepository()
+    failing = Summarizer(fail=True)
+
+    # Produce a completed row for the never-edited message.
+    ok_worker = service(repo, Summarizer())
+    await ok_worker.enrich([edited_message(text="original caption")])
+
+    # The message is edited; the new producer fails once (attempt 1 of
+    # the FRESH budget, not a continuation of the old row's ladder).
+    edit_time = datetime.now(timezone.utc)
+    edited = edited_message(text="edited caption", edited_at=edit_time)
+    failing_worker = service(repo, failing, retry_base_seconds=0)
+    result = (await failing_worker.enrich([edited]))[0]
+    assert (
+        result.enrichment is not None
+        and result.enrichment.status is EnrichmentStatus.FAILED
+        and result.enrichment.attempts == 1
+    ), "a stale row is reclaimed with a fresh attempt budget"
+
+
+async def test_unedited_messages_keep_the_cache_hit_untouched() -> None:
+    """Control: a never-edited message's completed enrichment is still
+    a cache hit — the revision fence never regresses the cache."""
+    repo = InMemoryMessageEnrichmentRepository()
+    summarizer = Summarizer()
+    worker = service(repo, summarizer)
+    first = (await worker.enrich([edited_message(text="same caption")]))[0]
+    second = (await worker.enrich([edited_message(text="same caption")]))[0]
+    assert summarizer.calls == 1
+    assert first.effective_text == second.effective_text
+    assert second.enrichment is not None and second.enrichment.source_edited_at is None
+
+
+async def test_replaced_url_never_serves_the_stale_link_summary() -> None:
+    """The URL-replacement scenario: a text message's link summary is
+    produced from the original URL; after the message is edited to a
+    DIFFERENT URL the stale summary is re-produced from the new URL."""
+    repo = InMemoryMessageEnrichmentRepository()
+    summarizer = Summarizer()
+    worker = service(repo, summarizer)
+
+    first = (
+        await worker.enrich(
+            [edited_message(message_type="text", text="see https://old.example.com")]
+        )
+    )[0]
+    assert first.effective_text == "https://old.example.com — a useful page"
+    assert summarizer.calls == 1
+
+    edit_time = datetime.now(timezone.utc)
+    edited = edited_message(
+        message_type="text",
+        text="see https://new.example.com",
+        edited_at=edit_time,
+    )
+    second = (await worker.enrich([edited]))[0]
+    assert summarizer.calls == 2, "the stale link summary was re-produced"
+    assert (
+        second.enrichment is not None
+        and second.enrichment.source_edited_at == edit_time
+    )
+
+
+# --- Revision-aware lifecycle: bounded retries, terminal recovery, leases --
+
+
+async def test_repeated_failures_after_an_edit_are_bounded() -> None:
+    """Bug 1 regression: after an edit, a repeatedly failing producer
+    must advance the SAME attempt ladder (not reset to 1 on every
+    claim) and terminate — the claim records the revision it is working,
+    so a failure for the current revision is not stale on the next
+    claim."""
+    repo = InMemoryMessageEnrichmentRepository()
+    edit_time = datetime.now(timezone.utc)
+    edited = edited_message(text="edited caption", edited_at=edit_time)
+    failing_worker = service(
+        repo, Summarizer(fail=True), max_attempts=2, retry_base_seconds=0
+    )
+
+    first = (await failing_worker.enrich([edited]))[0]
+    assert first.enrichment is not None
+    assert first.enrichment.status is EnrichmentStatus.FAILED
+    assert first.enrichment.attempts == 1
+
+    second = (await failing_worker.enrich([edited]))[0]
+    assert second.enrichment is not None
+    assert second.enrichment.attempts == 2, "the ladder advances for the same revision"
+    assert second.enrichment.status is EnrichmentStatus.TERMINAL, (
+        "the bounded ladder terminates — retries are never infinite"
+    )
+
+    # Terminal for the CURRENT revision: no further claims, and the
+    # analyzer receives the message's current text.
+    third = (await failing_worker.enrich([edited]))[0]
+    assert third.enrichment is not None
+    assert third.enrichment.attempts == 2
+    assert third.effective_text == "edited caption"
+
+
+async def test_stale_terminal_row_recovers_after_an_edit() -> None:
+    """Bug 2 regression: a TERMINAL row belonging to an OLDER revision
+    (e.g. an unreachable URL) never blocks the edited content — the
+    service checks the revision BEFORE the terminal status, so a
+    replaced working URL is enriched."""
+    repo = InMemoryMessageEnrichmentRepository()
+    # Enrich the ORIGINAL message to a terminal failure (unreachable).
+    failing_worker = service(
+        repo, Summarizer(fail=True), max_attempts=1, retry_base_seconds=0
+    )
+    original = edited_message(text="see https://old.example.com")
+    result = (await failing_worker.enrich([original]))[0]
+    assert (
+        result.enrichment is not None
+        and result.enrichment.status is EnrichmentStatus.TERMINAL
+    )
+
+    # The URL is replaced by a working one.
+    edit_time = datetime.now(timezone.utc)
+    edited = edited_message(
+        message_type="text",
+        text="see https://new.example.com",
+        edited_at=edit_time,
+    )
+    working_worker = service(repo, Summarizer())
+    recovered = (await working_worker.enrich([edited]))[0]
+    assert (
+        recovered.enrichment is not None
+        and recovered.enrichment.status is EnrichmentStatus.COMPLETED
+    ), "the stale terminal row did not block the edited content"
+    assert recovered.effective_text == "https://new.example.com — a useful page"
+
+
+async def test_stale_backoff_does_not_block_the_edited_content() -> None:
+    """Bug 2 regression: a backed-off FAILED row belonging to an older
+    revision never defers the edited content — the revision is checked
+    before the backoff."""
+    repo = InMemoryMessageEnrichmentRepository()
+    edit_time = datetime.now(timezone.utc)
+    edited = edited_message(text="edited caption", edited_at=edit_time)
+    failing_worker = service(
+        repo, Summarizer(fail=True), max_attempts=3, retry_base_seconds=3600
+    )
+    first = (await failing_worker.enrich([edited]))[0]
+    assert first.enrichment is not None
+    assert first.enrichment.status is EnrichmentStatus.FAILED
+    assert first.enrichment.next_retry_at is not None, "backed off for an hour"
+
+    # The message is edited AGAIN: the old revision's backoff must not
+    # defer the new revision's enrichment.
+    edit_time_2 = edit_time + timedelta(minutes=1)
+    edited_again = edited_message(text="edited again caption", edited_at=edit_time_2)
+    working_worker = service(repo, Summarizer())
+    recovered = (await working_worker.enrich([edited_again]))[0]
+    assert (
+        recovered.enrichment is not None
+        and recovered.enrichment.status is EnrichmentStatus.COMPLETED
+    ), "the stale backoff did not block the edited content"
+    assert recovered.effective_text == "edited again caption | a threatening image"
+
+
+async def test_concurrent_claim_same_revision_respects_the_active_lease() -> None:
+    """Bug 1 regression: a concurrent claim for the SAME revision must
+    not steal an active lease — the claimed row records the revision it
+    is producing for, so it is never stale to a same-revision claim."""
+    repo = InMemoryMessageEnrichmentRepository()
+    message = edited_message(text="original caption")
+    now = datetime.now(timezone.utc)
+
+    first = await repo.claim(
+        message_id=message.id,
+        enrichment_version="media-summary-test",
+        owner="worker-a",
+        lease_seconds=300,
+        now=now,
+        current_edited_at=None,
+    )
+    assert first is not None and first.lease_owner == "worker-a"
+    assert first.source_edited_at is None, "the claim records the revision"
+
+    stolen = await repo.claim(
+        message_id=message.id,
+        enrichment_version="media-summary-test",
+        owner="worker-b",
+        lease_seconds=300,
+        now=now,
+        current_edited_at=None,
+    )
+    row = await repo.get(message_id=message.id, enrichment_version="media-summary-test")
+    assert row is not None
+    assert row.lease_owner == "worker-a", "the active lease is not stolen"
+    assert row.status is EnrichmentStatus.PROCESSING
+    assert stolen is None or stolen.lease_owner == "worker-a"
+
+    # A claim for a NEWER revision legitimately supersedes the old
+    # production (its completion cannot satisfy the new revision).
+    edit_time = now + timedelta(minutes=1)
+    superseded = await repo.claim(
+        message_id=message.id,
+        enrichment_version="media-summary-test",
+        owner="worker-c",
+        lease_seconds=300,
+        now=edit_time,
+        current_edited_at=edit_time,
+    )
+    assert superseded is not None
+    assert superseded.lease_owner == "worker-c"
+    assert superseded.source_edited_at == edit_time
+    # The superseded worker's completion is refused (it no longer owns
+    # the lease).
+    assert not await repo.complete(
+        message_id=message.id,
+        enrichment_version="media-summary-test",
+        owner="worker-a",
+        kind=EnrichmentKind.MEDIA_SUMMARY,
+        text="obsolete production",
+        model="test",
+        now=edit_time,
+        source_edited_at=None,
+    )
+
+
+async def test_failed_row_keeps_the_revision_it_failed_for() -> None:
+    """The failure path preserves the claimed revision: a FAILED row for
+    revision X is not stale to a claim for X (the ladder advances) but
+    IS stale after a further edit (a fresh budget)."""
+    repo = InMemoryMessageEnrichmentRepository()
+    message = edited_message(text="caption")
+    now = datetime.now(timezone.utc)
+
+    claimed = await repo.claim(
+        message_id=message.id,
+        enrichment_version="media-summary-test",
+        owner="worker-a",
+        lease_seconds=300,
+        now=now,
+        current_edited_at=None,
+    )
+    assert claimed is not None
+    assert await repo.fail(
+        message_id=message.id,
+        enrichment_version="media-summary-test",
+        owner="worker-a",
+        error="provider unavailable",
+        next_retry_at=None,
+        terminal=False,
+        now=now,
+    )
+    failed = await repo.get(
+        message_id=message.id, enrichment_version="media-summary-test"
+    )
+    assert failed is not None
+    assert failed.source_edited_at is None, "the failure keeps the revision"
+
+    # Same revision: the ladder advances.
+    again = await repo.claim(
+        message_id=message.id,
+        enrichment_version="media-summary-test",
+        owner="worker-b",
+        lease_seconds=300,
+        now=now,
+        current_edited_at=None,
+    )
+    assert again is not None
+    assert again.attempts == 2
+
+    # A further edit: a fresh budget.
+    edit_time = now + timedelta(minutes=1)
+    fresh = await repo.claim(
+        message_id=message.id,
+        enrichment_version="media-summary-test",
+        owner="worker-c",
+        lease_seconds=300,
+        now=edit_time,
+        current_edited_at=edit_time,
+    )
+    assert fresh is not None
+    assert fresh.attempts == 1
+    assert fresh.source_edited_at == edit_time
+
+
+async def test_older_revision_claim_never_supersedes_a_newer_claim() -> None:
+    """Directional fence regression (review finding): a worker holding
+    a STALE message snapshot must never reclaim a lease belonging to a
+    NEWER revision — the newer worker's retry counter, lease and
+    enrichment survive; the older claim is refused."""
+    repo = InMemoryMessageEnrichmentRepository()
+    message = edited_message(text="edited caption")
+    now = datetime.now(timezone.utc)
+    edit_time = now + timedelta(minutes=1)
+
+    # The NEWER worker (post-edit snapshot) claims first.
+    newer = await repo.claim(
+        message_id=message.id,
+        enrichment_version="media-summary-test",
+        owner="worker-new",
+        lease_seconds=300,
+        now=edit_time,
+        current_edited_at=edit_time,
+    )
+    assert newer is not None and newer.lease_owner == "worker-new"
+
+    # The OLDER worker (pre-edit snapshot, never-edited revision)
+    # attempts to claim: refused — no clobbering.
+    older = await repo.claim(
+        message_id=message.id,
+        enrichment_version="media-summary-test",
+        owner="worker-old",
+        lease_seconds=300,
+        now=edit_time,
+        current_edited_at=None,
+    )
+    row = await repo.get(message_id=message.id, enrichment_version="media-summary-test")
+    assert row is not None
+    assert row.lease_owner == "worker-new", "the newer claim is not superseded"
+    assert row.source_edited_at == edit_time
+    assert row.attempts == 1, "the newer worker's retry counter is not reset"
+    assert older is None or older.lease_owner == "worker-new"
+
+    # The newer worker completes normally — its enrichment survives.
+    assert await repo.complete(
+        message_id=message.id,
+        enrichment_version="media-summary-test",
+        owner="worker-new",
+        kind=EnrichmentKind.MEDIA_SUMMARY,
+        text="edited caption | summary",
+        model="test",
+        now=edit_time,
+        source_edited_at=edit_time,
+    )
+    completed = await repo.get(
+        message_id=message.id, enrichment_version="media-summary-test"
+    )
+    assert completed is not None
+    assert completed.status is EnrichmentStatus.COMPLETED
+    assert completed.text == "edited caption | summary"
+
+    # An INTERMEDIATE revision (older than the row's, newer than none)
+    # is equally refused against the newer row.
+    mid_time = now + timedelta(seconds=30)
+    mid = await repo.claim(
+        message_id=message.id,
+        enrichment_version="media-summary-test",
+        owner="worker-mid",
+        lease_seconds=300,
+        now=edit_time,
+        current_edited_at=mid_time,
+    )
+    row = await repo.get(message_id=message.id, enrichment_version="media-summary-test")
+    assert row is not None
+    assert row.status is EnrichmentStatus.COMPLETED
+    assert row.text == "edited caption | summary", (
+        "the older claim cannot overwrite the newer revision's enrichment"
+    )
+    assert mid is None or mid.status is EnrichmentStatus.COMPLETED
+
+
+_STATUSES = [
+    "processing_active_lease",
+    "processing_expired_lease",
+    "failed_backoff_elapsed",
+    "failed_backoff_active",
+    "pending",
+    "completed",
+    "terminal",
+]
+
+
+async def _seed_row_in_status(
+    repo: InMemoryMessageEnrichmentRepository,
+    status: str,
+    *,
+    edit_time: datetime,
+    now: datetime,
+) -> None:
+    """Seed an enrichment row belonging to revision ``edit_time`` in the
+    given lifecycle status."""
+    claim_now = (
+        now - timedelta(seconds=400) if status == "processing_expired_lease" else now
+    )
+    claimed = await repo.claim(
+        message_id="message-1",
+        enrichment_version="media-summary-test",
+        owner="worker-new",
+        lease_seconds=300,
+        now=claim_now,
+        current_edited_at=edit_time,
+    )
+    assert claimed is not None and claimed.lease_owner == "worker-new"
+    if status in ("failed_backoff_elapsed", "failed_backoff_active"):
+        assert await repo.fail(
+            message_id="message-1",
+            enrichment_version="media-summary-test",
+            owner="worker-new",
+            error="provider unavailable",
+            next_retry_at=(
+                now - timedelta(seconds=10)
+                if status == "failed_backoff_elapsed"
+                else now + timedelta(hours=1)
+            ),
+            terminal=False,
+            now=now,
+        )
+    elif status == "pending":
+        assert await repo.defer(
+            message_id="message-1",
+            enrichment_version="media-summary-test",
+            owner="worker-new",
+            next_retry_at=now - timedelta(seconds=10),
+            now=now,
+        )
+    elif status == "completed":
+        assert await repo.complete(
+            message_id="message-1",
+            enrichment_version="media-summary-test",
+            owner="worker-new",
+            kind=EnrichmentKind.MEDIA_SUMMARY,
+            text="newer revision summary",
+            model="test",
+            now=now,
+            source_edited_at=edit_time,
+        )
+    elif status == "terminal":
+        assert await repo.fail(
+            message_id="message-1",
+            enrichment_version="media-summary-test",
+            owner="worker-new",
+            error="link unreachable",
+            next_retry_at=None,
+            terminal=True,
+            now=now,
+        )
+
+
+@pytest.mark.parametrize("status", _STATUSES)
+@pytest.mark.parametrize("claimer_revision", ["never_edited", "older_edit"])
+async def test_older_revision_claim_rejected_across_all_statuses(
+    status: str, claimer_revision: str
+) -> None:
+    """Directional fence, complete: an OLDER revision never reclaims a
+    newer revision's row, whatever its lifecycle status — active or
+    expired lease, failed with elapsed or active backoff, pending,
+    completed or terminal. The newer revision's row survives
+    untouched."""
+    now = datetime.now(timezone.utc)
+    edit_time = now + timedelta(minutes=5)
+    mid_time = now + timedelta(seconds=30)
+    claimer_edited_at = None if claimer_revision == "never_edited" else mid_time
+
+    repo = InMemoryMessageEnrichmentRepository()
+    await _seed_row_in_status(repo, status, edit_time=edit_time, now=now)
+    before = await repo.get(
+        message_id="message-1", enrichment_version="media-summary-test"
+    )
+    assert before is not None
+
+    result = await repo.claim(
+        message_id="message-1",
+        enrichment_version="media-summary-test",
+        owner="worker-old",
+        lease_seconds=300,
+        now=now,
+        current_edited_at=claimer_edited_at,
+    )
+    after = await repo.get(
+        message_id="message-1", enrichment_version="media-summary-test"
+    )
+    assert after is not None
+    assert after == before, (
+        f"status={status} claimer={claimer_revision}: the newer"
+        " revision's row is never reclaimed by an older revision"
+    )
+    assert result is None or result == before

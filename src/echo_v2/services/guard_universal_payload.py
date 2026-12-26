@@ -27,6 +27,10 @@ enrichment semantics:
 - ``is_saved_contact`` is serialized as explicit ``null`` for private
   chats: Echo has no saved-contact source and no WAHA call is introduced.
   ``null`` is one of the evaluated context axes (unknown/unavailable).
+- ``chat_counterpart`` is serialized as ``"ai_assistant"`` for ``@bot``
+  chats ONLY (WhatsApp's AI-assistant namespace — the counterpart is a
+  bot, never an unknown human adult); the key is absent for every other
+  chat, so all existing serialized inputs stay byte-identical.
 
 The serialized bytes mirror the evaluated ``guardmyteen_ai`` contract:
 ``json.dumps(payload, ensure_ascii=False)`` with default separators, the
@@ -235,6 +239,15 @@ def build_universal_input(
         # Echo has no saved-contact source; represent unavailable metadata
         # explicitly rather than inferring anything from it.
         context["is_saved_contact"] = None
+    if conversation.chat_id.endswith("@bot"):
+        # WhatsApp's AI-assistant namespace (e.g. Meta AI): the structural
+        # distinction between an AI assistant and a human contact, so the
+        # analyzer never treats the bot as a suspicious unknown adult
+        # merely because it is not a saved contact. Present ONLY for
+        # @bot chats — every other chat serializes byte-identically to
+        # the frozen contract (the pinned cognitive runtime's input
+        # validation tolerates additional context keys).
+        context["chat_counterpart"] = "ai_assistant"
 
     payload: dict[str, object] = {
         "context": context,

@@ -108,6 +108,47 @@ class WahaMessageConsumer:
                     # statements instead of a round-trip per row.
                     suppressed_items.append(item)
                     continue
+                if event.edit_target_id is not None:
+                    # A bot MESSAGE_EDIT: applied to its target message in
+                    # place (ordered — only a same-or-newer edit wins) and
+                    # the target re-enters the analysis batch. ``stale``
+                    # (a newer edit already won) completes the claim;
+                    # ``missing`` (the original is not persisted yet) is
+                    # RETRIED through the claim/lease machinery — an
+                    # edit is never silently dropped, and a permanently
+                    # missing target surfaces as a visible failed row.
+                    connection = await self._connections.get_by_provider_id(
+                        _PROVIDER, item.message.session
+                    )
+                    if connection is None or connection.id is None:
+                        raise ValueError(
+                            "unknown Echo WAHA connection — link the session with "
+                            "scripts/link_waha_session.py"
+                        )
+                    status = await self._ingestion.apply_message_edit(
+                        event,
+                        user_id=connection.user_id,
+                        connection_id=connection.id,
+                    )
+                    if status == "missing":
+                        await self._repository.mark_failed(
+                            item,
+                            "bot edit target not yet ingested — will retry",
+                        )
+                        continue
+                    if not await self._repository.complete_claimed(item):
+                        raise RuntimeError(
+                            "WAHA message claim was lost or the revision advanced "
+                            "before completion"
+                        )
+                    processed += 1
+                    _logger.info(
+                        "waha message edit applied session=%s message_id=%s status=%s",
+                        item.message.session,
+                        item.message.message_id,
+                        status,
+                    )
+                    continue
                 connection = await self._connections.get_by_provider_id(
                     _PROVIDER, item.message.session
                 )

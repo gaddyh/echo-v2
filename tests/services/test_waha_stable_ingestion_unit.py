@@ -709,3 +709,23 @@ def test_redact_legacy_group_jid_structure_preserved_no_collision() -> None:
     # from the token of the digits-only form of the same run
     c = redact_text_identifiers("12345678@g.us", SECRET)
     assert a != c and b != c
+
+
+def test_redact_bot_jids_in_text() -> None:
+    """A bot JID inside message text is a third-party identifier exactly
+    like a phone JID or LID — always redacted, no digit floor."""
+    redacted = redact_text_identifiers("ask 867051314767696@bot later", SECRET)
+    assert "@bot" not in redacted
+    assert "867051314767696" not in redacted
+    assert TOKEN.search(redacted)
+
+
+def test_pseudonymized_bot_chat_id_preserves_namespace() -> None:
+    """The opaque stable-mode chat id for an @bot chat keeps the bot
+    server suffix verbatim (never @c.us), so every suffix-based branch
+    keeps working; the suffix is also validated against the server set."""
+    scope = "b" * 64
+    chat_id = pseudonymized_chat_id(scope, "bot")
+    assert chat_id == f"{scope}@bot"
+    with pytest.raises(ValueError):
+        pseudonymized_chat_id(scope, "bots")

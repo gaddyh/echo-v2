@@ -146,3 +146,52 @@ def test_empty_caption_is_not_text() -> None:
         }
     )
     assert parse_envelope(row).text is None
+
+
+def test_rich_response_non_dict_payload_is_not_text() -> None:
+    row = _row({"Info": _info(), "Message": {"richResponseMessage": "not-a-dict"}})
+    event = parse_envelope(row)
+    assert event.kind is MessageKind.TEXT
+    assert event.text is None
+
+
+def test_rich_response_malformed_submessage_entries_are_skipped() -> None:
+    row = _row(
+        {
+            "Info": _info(),
+            "Message": {
+                "richResponseMessage": {
+                    "submessages": [
+                        "not-a-dict",
+                        {"messageText": 123},
+                        {"messageText": ""},
+                        {"messageText": "real text"},
+                    ]
+                }
+            },
+        }
+    )
+    event = parse_envelope(row)
+    assert event.text == "real text"
+
+
+def test_protocol_message_non_dict_payload_is_not_suppressed() -> None:
+    row = _row(
+        {
+            "Info": _info(),
+            "Message": {"protocolMessage": "not-a-dict"},
+        }
+    )
+    assert parse_envelope(row).suppress_reason is None
+
+
+def test_protocol_message_without_type_is_not_suppressed() -> None:
+    # proto JSON omits the zero-valued enum: an untyped protocol
+    # message is never mistaken for a MESSAGE_EDIT event.
+    row = _row(
+        {
+            "Info": _info(),
+            "Message": {"protocolMessage": {"key": {"id": "x"}}},
+        }
+    )
+    assert parse_envelope(row).suppress_reason is None

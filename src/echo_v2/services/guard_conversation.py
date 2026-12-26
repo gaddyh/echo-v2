@@ -502,6 +502,7 @@ class SimpleGuardConversationBuilder:
                         if enriched_message and enriched_message.enrichment
                         else None
                     ),
+                    edited_at=message.edited_at,
                 )
             )
 

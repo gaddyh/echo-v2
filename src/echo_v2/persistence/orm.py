@@ -558,6 +558,13 @@ class MessageRow(Base):
         TIMESTAMP(timezone=True),
         nullable=True,
     )
+    # The WhatsApp edit timestamp of the last applied bot MESSAGE_EDIT —
+    # the monotonic ordering guard (an older or duplicate edit never
+    # regresses a newer edit's final text). NULL = never edited.
+    edited_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True),
         nullable=False,
@@ -615,6 +622,14 @@ class MessageEnrichmentRow(Base):
         TIMESTAMP(timezone=True), nullable=True
     )
     enriched_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    # The message's edited_at at PRODUCTION time (NULL = produced from
+    # a never-edited message): the revision fence — a completed or
+    # terminal row is only used when its recorded revision matches the
+    # message's CURRENT edited_at, so an edited caption/URL never
+    # serves its stale enrichment (migration 0100).
+    source_edited_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(

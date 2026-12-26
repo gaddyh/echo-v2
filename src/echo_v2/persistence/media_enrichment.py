@@ -7,7 +7,17 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any, Protocol, cast, runtime_checkable
 
-from sqlalchemy import CursorResult, and_, or_, select, update
+from sqlalchemy import (
+    ColumnElement,
+    CursorResult,
+    and_,
+    case,
+    false,
+    null,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -33,6 +43,7 @@ class MessageEnrichmentRepository(Protocol):  # pragma: no cover - interface onl
         owner: str,
         lease_seconds: int,
         now: datetime,
+        current_edited_at: datetime | None = None,
     ) -> MessageEnrichment | None: ...
 
     async def complete(
@@ -45,6 +56,7 @@ class MessageEnrichmentRepository(Protocol):  # pragma: no cover - interface onl
         text: str,
         model: str | None,
         now: datetime,
+        source_edited_at: datetime | None = None,
     ) -> bool: ...
 
     async def fail(
@@ -96,10 +108,40 @@ class InMemoryMessageEnrichmentRepository:
         owner: str,
         lease_seconds: int,
         now: datetime,
+        current_edited_at: datetime | None = None,
     ) -> MessageEnrichment | None:
         async with self._lock:
             key = (message_id, enrichment_version)
             current = self.records.get(key)
+            # Revision fence (DIRECTIONAL — only a strictly NEWER
+            # revision supersedes): a row produced from an older
+            # revision of the message is not state at all — it is
+            # re-claimable fresh (attempts reset, previous content
+            # artifacts cleared), whatever its status, backoff or
+            # lease. The reverse ordering never supersedes: a worker
+            # holding a STALE message snapshot (an older revision, or a
+            # never-edited one against an edited row) cannot clobber a
+            # newer revision's claim, retry counter or enrichment —
+            # its claim falls through to the normal lease/ladder checks
+            # and is refused while the newer lease is active.
+            stale = current is not None and (
+                (current.source_edited_at is None and current_edited_at is not None)
+                or (
+                    current.source_edited_at is not None
+                    and current_edited_at is not None
+                    and current_edited_at > current.source_edited_at
+                )
+            )
+            if stale:
+                current = None
+            elif current is not None and current.source_edited_at != current_edited_at:
+                # The row belongs to a NEWER revision (not stale — the
+                # claimer's revision is not strictly newer, and not the
+                # same): an older revision NEVER reclaims, regardless
+                # of the row's status (failed, pending, expired lease,
+                # completed, terminal) — the claim is refused and the
+                # newer revision's state survives untouched.
+                return None
             if current is not None:
                 if (
                     current.status is EnrichmentStatus.COMPLETED
@@ -129,6 +171,13 @@ class InMemoryMessageEnrichmentRepository:
                 next_retry_at=None,
                 enriched_at=current.enriched_at if current else None,
                 updated_at=now,
+                # The claim records the revision it is producing for:
+                # a failure/deferral keeps the ladder bound to THIS
+                # revision (bounded retries — a later claim for the same
+                # revision advances the same attempt counter), and a
+                # concurrent claim for the SAME revision sees a matching
+                # row (never stale) so the active lease is respected.
+                source_edited_at=current_edited_at,
             )
             self.records[key] = claimed
             return claimed
@@ -143,6 +192,7 @@ class InMemoryMessageEnrichmentRepository:
         text: str,
         model: str | None,
         now: datetime,
+        source_edited_at: datetime | None = None,
     ) -> bool:
         async with self._lock:
             key = (message_id, enrichment_version)
@@ -163,6 +213,7 @@ class InMemoryMessageEnrichmentRepository:
                 attempts=current.attempts,
                 enriched_at=now,
                 updated_at=now,
+                source_edited_at=source_edited_at,
             )
             return True
 
@@ -196,6 +247,7 @@ class InMemoryMessageEnrichmentRepository:
                 attempts=current.attempts,
                 next_retry_at=next_retry_at,
                 updated_at=now,
+                source_edited_at=current.source_edited_at,
             )
             return True
 
@@ -236,6 +288,7 @@ class InMemoryMessageEnrichmentRepository:
                 lease_expires_at=None,
                 next_retry_at=next_retry_at,
                 updated_at=now,
+                source_edited_at=current.source_edited_at,
             )
             return True
 
@@ -266,8 +319,28 @@ class PostgresMessageEnrichmentRepository:  # pragma: no cover - exercised by Po
         owner: str,
         lease_seconds: int,
         now: datetime,
+        current_edited_at: datetime | None = None,
     ) -> MessageEnrichment | None:
         expires = now + timedelta(seconds=lease_seconds)
+        # Revision fence (DIRECTIONAL — only a strictly NEWER revision
+        # supersedes): a row whose recorded source revision is OLDER
+        # than the claimer's was produced from different content — it
+        # is re-claimable fresh (attempts reset, previous text/kind
+        # cleared), whatever its status, backoff or lease. The reverse
+        # ordering never supersedes: a worker holding a stale message
+        # snapshot (an older revision, or a never-edited one against an
+        # edited row) cannot clobber a newer revision's claim — NULL is
+        # the oldest revision (never-edited), so a NULL claimer never
+        # supersedes a non-NULL row, and a non-NULL claimer supersedes
+        # only rows recorded strictly before it.
+        stale: ColumnElement[bool]
+        if current_edited_at is None:
+            stale = false()
+        else:
+            stale = or_(
+                MessageEnrichmentRow.source_edited_at.is_(None),
+                MessageEnrichmentRow.source_edited_at < current_edited_at,
+            )
         async with self._session_factory() as session:
             insert = (
                 pg_insert(MessageEnrichmentRow)
@@ -280,43 +353,65 @@ class PostgresMessageEnrichmentRepository:  # pragma: no cover - exercised by Po
                     lease_expires_at=expires,
                     attempts=1,
                     updated_at=now,
+                    source_edited_at=current_edited_at,
                 )
                 .on_conflict_do_nothing(
                     index_elements=["message_id", "enrichment_version"]
                 )
             )
             await session.execute(insert)
+            # The normal retry/lease branch requires REVISION EQUALITY:
+            # only the same revision advances the ladder (bounded
+            # retries, backoff, lease rules), and only a STRICTLY NEWER
+            # revision supersedes. An OLDER revision matches neither
+            # branch — rejected regardless of the row's status (failed,
+            # pending, expired lease, completed, terminal).
+            revision_match = MessageEnrichmentRow.source_edited_at.is_not_distinct_from(
+                current_edited_at
+            )
+            claimable = or_(
+                MessageEnrichmentRow.status.in_(
+                    [
+                        EnrichmentStatus.PENDING.value,
+                        EnrichmentStatus.FAILED.value,
+                    ]
+                ),
+                and_(
+                    MessageEnrichmentRow.status == EnrichmentStatus.PROCESSING.value,
+                    MessageEnrichmentRow.lease_expires_at <= now,
+                ),
+            )
+            retry_gate = or_(
+                MessageEnrichmentRow.next_retry_at.is_(None),
+                MessageEnrichmentRow.next_retry_at <= now,
+            )
             stmt = (
                 update(MessageEnrichmentRow)
                 .where(
                     MessageEnrichmentRow.message_id == message_id,
                     MessageEnrichmentRow.enrichment_version == enrichment_version,
-                    or_(
-                        MessageEnrichmentRow.status.in_(
-                            [
-                                EnrichmentStatus.PENDING.value,
-                                EnrichmentStatus.FAILED.value,
-                            ]
-                        ),
-                        and_(
-                            MessageEnrichmentRow.status
-                            == EnrichmentStatus.PROCESSING.value,
-                            MessageEnrichmentRow.lease_expires_at <= now,
-                        ),
-                    ),
-                    or_(
-                        MessageEnrichmentRow.next_retry_at.is_(None),
-                        MessageEnrichmentRow.next_retry_at <= now,
-                    ),
+                    or_(and_(revision_match, claimable, retry_gate), stale),
                 )
                 .values(
                     status=EnrichmentStatus.PROCESSING.value,
                     lease_owner=owner,
                     lease_expires_at=expires,
-                    attempts=MessageEnrichmentRow.attempts + 1,
+                    attempts=case((stale, 1), else_=MessageEnrichmentRow.attempts + 1),
                     error=None,
                     next_retry_at=None,
+                    text=case((stale, null()), else_=MessageEnrichmentRow.text),
+                    kind=case((stale, null()), else_=MessageEnrichmentRow.kind),
                     updated_at=now,
+                    # The claim records the revision it is producing
+                    # for: failures keep the retry ladder bound to THIS
+                    # revision (bounded retries — a later claim for the
+                    # same revision advances the same counter), and a
+                    # concurrent claim for the SAME revision sees a
+                    # matching row (never stale) so the active lease is
+                    # respected. A claim for a DIFFERENT (newer)
+                    # revision legitimately supersedes the old
+                    # production.
+                    source_edited_at=current_edited_at,
                 )
             )
             await session.execute(stmt)
@@ -335,6 +430,7 @@ class PostgresMessageEnrichmentRepository:  # pragma: no cover - exercised by Po
         text: str,
         model: str | None,
         now: datetime,
+        source_edited_at: datetime | None = None,
     ) -> bool:
         async with self._session_factory() as session:
             result = cast(
@@ -357,6 +453,7 @@ class PostgresMessageEnrichmentRepository:  # pragma: no cover - exercised by Po
                         lease_owner=None,
                         lease_expires_at=None,
                         updated_at=now,
+                        source_edited_at=source_edited_at,
                     )
                 ),
             )
@@ -462,6 +559,7 @@ def _to_domain(
         next_retry_at=row.next_retry_at,
         enriched_at=row.enriched_at,
         updated_at=row.updated_at,
+        source_edited_at=row.source_edited_at,
     )
 
 

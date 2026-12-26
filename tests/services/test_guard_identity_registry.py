@@ -679,3 +679,98 @@ async def test_batch_refuses_unresolvable_chat_before_any_allocation() -> None:
     with pytest.raises(GuardIdentityResolutionError, match="chat identity"):
         await registry.resolve_or_allocate_batch(CHILD, "status@broadcast", ["111@lid"])
     assert repository.calls == []
+
+
+# --- The bot (@bot) namespace: AI-assistant chats and counterparts --------
+# whatsmeow types.ServerBot; verified live against the waha-01 Meta AI
+# conversation (2026-12-26): digits-only user part, no device suffix.
+
+BOT_JID = "867051314767696@bot"
+
+
+@pytest.mark.parametrize(
+    "raw,canonical",
+    [
+        (BOT_JID, BOT_JID),
+        ("867051314767696:0@bot", BOT_JID),  # device suffix stripped
+        ("867051314767696@BOT", BOT_JID),  # case folding
+        ("  867051314767696@bot ", BOT_JID),
+    ],
+)
+def test_bot_chat_identity_resolves_namespace_preserved(
+    raw: str, canonical: str
+) -> None:
+    """The bot namespace is a first-class CHAT namespace: canonicalized
+    like every other 1:1 chat, with the namespace preserved verbatim —
+    never converted to the phone namespaces (``@c.us`` /
+    ``@s.whatsapp.net``)."""
+    assert canonicalize_chat_identity(raw) == CanonicalParticipantIdentity(
+        "resolved", canonical
+    )
+
+
+@pytest.mark.parametrize(
+    "raw,canonical",
+    [
+        (BOT_JID, BOT_JID),
+        ("867051314767696:0@bot", BOT_JID),
+    ],
+)
+def test_bot_participant_identity_resolves_namespace_preserved(
+    raw: str, canonical: str
+) -> None:
+    """The bot is also a legitimate PARTICIPANT identity (the 1:1
+    counterpart of an AI-assistant conversation sends messages), unlike
+    the group/newsletter chat-only namespaces."""
+    assert canonicalize_participant_identity(raw) == CanonicalParticipantIdentity(
+        "resolved", canonical
+    )
+
+
+def test_bot_identity_never_merges_with_phone_namespaces() -> None:
+    """The namespace distinction is real: the same digits over ``@bot``,
+    the phone namespace and ``@lid`` stay three distinct identities
+    (WhatsApp's derived REST layer rewrites ``@bot`` to ``@c.us``, but
+    the envelope truth is ``@bot`` — collapsing them would fuse two
+    address spaces)."""
+    bot = canonicalize_participant_identity(BOT_JID)
+    phone = canonicalize_participant_identity("867051314767696@c.us")
+    lid = canonicalize_participant_identity("867051314767696@lid")
+    assert bot.value == BOT_JID
+    assert phone.value == "867051314767696@s.whatsapp.net"
+    assert lid.value == "867051314767696@lid"
+    assert len({bot.value, phone.value, lid.value}) == 3
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "user@bot",  # non-digit user part
+        "@bot",  # empty user part
+        "867051314767696:abc@bot",  # invalid device suffix
+        "867051314767696@bots",  # unknown server
+        "867051314767696@bot.example",
+    ],
+)
+def test_bot_identity_malformed_variants_stay_invalid(raw: str) -> None:
+    """Strict validation is preserved for the bot namespace exactly as
+    for every other: malformed shapes never resolve, never allocate."""
+    assert canonicalize_chat_identity(raw) == CanonicalParticipantIdentity(
+        "invalid", None
+    )
+    assert canonicalize_participant_identity(raw) == CanonicalParticipantIdentity(
+        "invalid", None
+    )
+
+
+def test_bot_chat_and_participant_scope_fingerprints_are_distinct() -> None:
+    """The bot JID flows through the fingerprint formulas unchanged: a
+    bot chat scope and a bot participant identity remain domain-
+    separated (never collide under the same secret)."""
+    chat_scope = scope_fingerprint(
+        SECRET, monitored_child_id=CHILD, canonical_chat_id=BOT_JID
+    )
+    participant = participant_fingerprint(
+        SECRET, scope_hash=chat_scope, canonical_participant_id=BOT_JID
+    )
+    assert chat_scope != participant

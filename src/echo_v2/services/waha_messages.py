@@ -7,6 +7,17 @@ inner ``Message`` in protobuf-JSON style (``conversation``,
 escapes it — everything downstream sees the provider-neutral
 :class:`ProviderMessageEvent` contract, exactly like the Green and Baileys
 adapters.
+
+AI-assistant (``@bot`` namespace) conversations parse like any private
+chat: bot replies arrive as ``richResponseMessage`` protocol messages
+whose text submessages are joined into the message body. The
+``MESSAGE_EDIT`` protocol events a bot emits while streaming/
+regenerating a reply parse as EDIT events (target message id + the
+edited content — replace semantics): the consumer applies them to the
+earlier message instead of persisting new rows, so the reply keeps its
+complete final text without duplicate conversational messages. Edit
+handling is scoped to the bot namespace; a MESSAGE_EDIT of a regular
+conversation keeps the historical passthrough.
 """
 
 from __future__ import annotations
@@ -14,6 +25,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from echo_v2.domain.waha import WahaInboxMessage, WahaMediaPayload
@@ -72,6 +84,9 @@ def _text_of(message: dict[str, Any] | None) -> str | None:
     extended = message.get("extendedTextMessage")
     if isinstance(extended, dict) and isinstance(extended.get("text"), str):
         return str(extended["text"])
+    rich = _rich_response_text(message)
+    if rich is not None:
+        return rich
     for key in ("imageMessage", "videoMessage", "documentMessage"):
         media = message.get(key)
         if isinstance(media, dict) and isinstance(media.get("caption"), str):
@@ -80,10 +95,119 @@ def _text_of(message: dict[str, Any] | None) -> str | None:
     return None
 
 
+def _rich_response_text(message: dict[str, Any]) -> str | None:
+    """Extract an AI-assistant (``richResponseMessage``) reply body.
+
+    Meta AI and other WhatsApp bots answer through the
+    ``richResponseMessage`` protocol message: an ordered list of
+    content submessages, each text block carrying its ``messageText``
+    (whatsmeow proto ``AIRichResponseSubMessage.messageText`` — the
+    only text-bearing field; ``unifiedResponse`` is opaque bytes).
+    Text blocks are joined with newlines in their protocol order.
+    """
+    rich = message.get("richResponseMessage")
+    if not isinstance(rich, dict):
+        return None
+    submessages = rich.get("submessages")
+    if not isinstance(submessages, list):
+        return None
+    parts = [
+        sub["messageText"]
+        for sub in submessages
+        if isinstance(sub, dict)
+        and isinstance(sub.get("messageText"), str)
+        and sub["messageText"]
+    ]
+    return "\n".join(parts) if parts else None
+
+
+#: ``ProtocolMessage.Type.MESSAGE_EDIT`` (whatsmeow/Baileys wire
+#: proto, field 2): the protocol event WhatsApp bots emit while
+#: streaming/regenerating a reply — it edits an EARLIER message
+#: (``protocolMessage.key`` / ``EditTargetID``), so persisting it as a
+#: conversational message would duplicate the reply (GOWS marks the
+#: rows ``is_real=0``; verified live on waha-01, 2026-12-26: 25 edit
+#: events around 6 ``richResponseMessage`` replies of one Meta AI
+#: conversation). Proto JSON renders the enum as its name string; the
+#: numeric form (14, pinned by the wire proto itself) is accepted too.
+_PROTOCOL_MESSAGE_EDIT = "MESSAGE_EDIT"
+_PROTOCOL_MESSAGE_EDIT_VALUE = 14
+
+
+def _is_protocol_edit(message: dict[str, Any] | None) -> bool:
+    """Whether the envelope is a MESSAGE_EDIT protocol event."""
+    if message is None:
+        return False
+    protocol = message.get("protocolMessage")
+    if not isinstance(protocol, dict):
+        return False
+    return protocol.get("type") in (
+        _PROTOCOL_MESSAGE_EDIT,
+        _PROTOCOL_MESSAGE_EDIT_VALUE,
+    )
+
+
+def _protocol_edit_target(info: dict[str, Any], message: dict[str, Any]) -> str | None:
+    """The WhatsApp message id a MESSAGE_EDIT event replaces.
+
+    ``protocolMessage.key.id`` is the authoritative protocol location;
+    ``Info.MsgBotInfo.EditTargetID`` (the bot-edit metadata every row of
+    the waha-01 incident carried) is the fallback. ``None`` when neither
+    carries a usable id.
+    """
+    protocol = message.get("protocolMessage")
+    if isinstance(protocol, dict):
+        key = protocol.get("key")
+        if isinstance(key, dict):
+            key_id = key.get("id")
+            if isinstance(key_id, str) and key_id:
+                return key_id
+    bot_info = info.get("MsgBotInfo")
+    if isinstance(bot_info, dict):
+        target = bot_info.get("EditTargetID")
+        if isinstance(target, str) and target:
+            return target
+    return None
+
+
+def _edited_message(message: dict[str, Any]) -> dict[str, Any] | None:
+    """The replacement content a MESSAGE_EDIT carries (replace
+    semantics — the full new message, not a diff)."""
+    protocol = message.get("protocolMessage")
+    if not isinstance(protocol, dict):
+        return None
+    edited: dict[str, Any] | None = protocol.get("editedMessage")
+    return edited if isinstance(edited, dict) else None
+
+
+def _protocol_edit_timestamp(message: dict[str, Any]) -> datetime | None:
+    """The WhatsApp edit timestamp of a MESSAGE_EDIT (``timestampMs``,
+    epoch milliseconds — GOWS serializes int64 fields as digit strings,
+    coerced exactly like ``fileLength``). The authoritative ordering key
+    for edit application; ``None`` when absent (the caller falls back
+    to the row's own timestamp)."""
+    protocol = message.get("protocolMessage")
+    if not isinstance(protocol, dict):
+        return None
+    raw = protocol.get("timestampMs")
+    if isinstance(raw, str) and raw.isdigit():
+        raw = int(raw)
+    if not isinstance(raw, int) or raw <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(raw / 1000, tz=timezone.utc)
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
 def _kind_of(message: dict[str, Any] | None) -> MessageKind:
     if message is None:
         return MessageKind.OTHER
-    if "conversation" in message or "extendedTextMessage" in message:
+    if (
+        "conversation" in message
+        or "extendedTextMessage" in message
+        or "richResponseMessage" in message
+    ):
         return MessageKind.TEXT
     for key, (kind, _media_type) in _MEDIA_KEYS.items():
         if key in message:
@@ -171,6 +295,12 @@ class WahaEnvelopeFields:
     the stable-pseudonymized ingestion path (which must never log raw
     identifiers). The raw values are transient: the stable path
     pseudonymizes or drops every identifying field before persistence.
+    ``suppress_reason`` marks envelopes that must never route into the
+    conversation pipeline: the stable-mode sanitized suppression
+    marker, and bot MESSAGE_EDIT events whose target cannot be resolved
+    (protocol traffic with nothing to route). ``edit_target_id`` marks
+    a bot MESSAGE_EDIT that resolves: the consumer applies ``text`` to
+    that earlier message instead of persisting a new row.
     """
 
     chat_id: str
@@ -183,6 +313,15 @@ class WahaEnvelopeFields:
     media: WahaMediaPayload | None
     is_history_sync: bool
     suppress_reason: str | None = None
+    # A MESSAGE_EDIT of an ``@bot`` conversation: the WhatsApp message
+    # id of the earlier message this edit replaces. ``text`` carries the
+    # edited content (replace semantics — last edit wins), and the
+    # consumer applies it to the target instead of persisting a new
+    # message, so a streaming bot reply keeps its complete final text.
+    # ``edit_timestamp`` (``protocolMessage.timestampMs``) is the
+    # ordering key: an edit only overwrites a same-or-newer edit.
+    edit_target_id: str | None = None
+    edit_timestamp: datetime | None = None
 
 
 def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
@@ -222,13 +361,42 @@ def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
         if isinstance(reason, str) and reason:
             suppress_reason = reason
 
+    # A MESSAGE_EDIT protocol event carries the edit of an EARLIER
+    # message (a participant editing their message, a bot streaming/
+    # regenerating its reply): the event resolves to (target message
+    # id, edited content, edit timestamp) and the consumer APPLIES it
+    # to the target — the persisted message keeps its complete final
+    # text, identity, sender attribution and original timestamp, and
+    # no duplicate conversational message is created. Supported for
+    # every conversational namespace (private, group, bot); newsletter
+    # channels are one-way and keep the historical passthrough. An edit
+    # whose target cannot be resolved is suppressed (protocol traffic
+    # with nothing to route).
+    edit_target_id: str | None = None
+    edit_timestamp: datetime | None = None
+    text = _text_of(content)
+    if (
+        content is not None
+        and _is_protocol_edit(content)
+        and not chat_id.endswith("@newsletter")
+        and suppress_reason is None
+    ):
+        target = _protocol_edit_target(info, content)
+        if target is None:
+            if suppress_reason is None:
+                suppress_reason = "protocol_edit"
+        else:
+            edit_target_id = target
+            edit_timestamp = _protocol_edit_timestamp(content)
+            text = _text_of(_edited_message(content))
+
     return WahaEnvelopeFields(
         chat_id=chat_id,
         is_from_me=is_from_me,
         sender_id=sender_id,
         push_name=push_name,
         is_group=_bool_field(info, "IsGroup"),
-        text=_text_of(content),
+        text=text,
         kind=_kind_of(content),
         media=_media_payload_from_data(data),
         # ``SourceWebMsg`` is the WebMessageInfo whatsmeow reconstructs
@@ -237,6 +405,8 @@ def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
         # values default to live — never suppress on ambiguity.
         is_history_sync=bool(envelope.get("SourceWebMsg")),
         suppress_reason=suppress_reason,
+        edit_target_id=edit_target_id,
+        edit_timestamp=edit_timestamp,
     )
 
 
@@ -281,6 +451,11 @@ def parse_envelope(message: WahaInboxMessage) -> ProviderMessageEvent:
         chat_name=None,
         is_group=fields.is_group,
         media_reference=media_reference,
+        edit_target_id=fields.edit_target_id,
+        # The protocol timestamp is the ordering key; the row's own
+        # WhatsApp timestamp (the edit event's reception time) is the
+        # fallback when the protocol omits ``timestampMs``.
+        edit_timestamp=fields.edit_timestamp or message.whatsapp_timestamp,
         media_download_url=None,
         is_history_sync=fields.is_history_sync,
         media_mime_type=media.mimetype if media else None,

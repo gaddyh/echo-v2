@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from echo_v2.domain.chat import Message
+from echo_v2.persistence.chat_repositories import AnalysisTarget
 from echo_v2.persistence.guard_chat_lock import PostgresGuardChatLock
 from echo_v2.persistence.guard_simple_repositories import (
     GuardProcessingIntegrityError,
@@ -902,3 +903,151 @@ async def test_concurrent_worker_holds_distinct_postgres_locks(
         assert state.last_analyzed_version == state.activity_version
         async with lock.try_acquire(child_user_id="child", chat_id=chat_id) as acquired:
             assert acquired
+
+
+# --- edit-during-analysis fence (generic MESSAGE_EDIT support) ---------------
+
+
+async def _seed_pending(
+    session_factory, label: str, at: datetime
+) -> tuple[str, str, str]:
+    user = await insert_user(session_factory)
+    conn_id = await _seed_connection(session_factory, user)
+    messages = PostgresMessageRepository(session_factory)
+    await messages.save(_message(label, user, conn_id, at))
+    await _seed_chat_state(session_factory, user, conn_id, activity_version=1)
+    return user, conn_id, label
+
+
+async def _build_conversation(user: str, conn_id: str, messages, at: datetime):
+    from echo_v2.services.guard_conversation import SimpleGuardConversationBuilder
+
+    return await SimpleGuardConversationBuilder(messages).build(
+        child_user_id=user,
+        child_name="Shay",
+        connection_id=conn_id,
+        chat_id=CHAT,
+        timezone_name="Asia/Jerusalem",
+        as_of=at,
+    )
+
+
+async def test_edit_during_active_analysis_is_never_checkpointed(
+    session_factory, clean_db
+):
+    """The concurrent-analysis race (review finding): an edit applied
+    while an analysis batch is in flight must NEVER be checkpointed as
+    analyzed by that (stale-content) analysis. The checkpoint's edit
+    fence compares each pending message's CURRENT edited_at against the
+    value the analysis read: a mid-flight edit fails the rowcount
+    validation, the whole outcome rolls back, and the retry re-analyzes
+    the EDITED content."""
+    from echo_v2.persistence.postgres_chat import PostgresIngestionRepository
+
+    user, conn_id, _ = await _seed_pending(
+        session_factory, "benign original", NOW - timedelta(minutes=5)
+    )
+    messages = PostgresMessageRepository(session_factory)
+
+    # 1. The analysis reads the window (old content, never edited).
+    conversation = await _build_conversation(user, conn_id, messages, NOW)
+    assert conversation.pending_message_ids
+    observed = {message.id: message.edited_at for message in conversation.messages}
+    assert all(value is None for value in observed.values())
+
+    # 2. The edit arrives mid-analysis (the consumer applies it).
+    edited_at = NOW + timedelta(seconds=5)
+    ingestion = PostgresIngestionRepository(session_factory)
+    target = await messages.list_pending_for_guard(user_id=user, chat_id=CHAT, limit=10)
+    assert len(target) == 1
+    status = await ingestion.apply_edit(
+        connection_id=conn_id,
+        provider_message_id=target[0].provider_message_id,
+        text="edited into distressing content",
+        edited_at=edited_at,
+        next_analysis_at=edited_at + timedelta(minutes=5),
+        analysis_target=AnalysisTarget.GUARD,
+        guard_schedule_reason="message_edit_reanalysis",
+        user_id=user,
+        chat_id=CHAT,
+    )
+    assert status == "applied"
+
+    # 3. The stale-content analysis commits with the OBSERVED (pre-edit)
+    #    map: the fence rejects — nothing is checkpointed or persisted.
+    repo = PostgresGuardSimpleAssessmentRepository(session_factory)
+    with pytest.raises(GuardProcessingIntegrityError):
+        await repo.commit_batch_outcome(
+            child_user_id=user,
+            chat_id=CHAT,
+            target_version=1,
+            assessment=_assessment(user, conn_id),
+            processed_message_ids=list(conversation.pending_message_ids),
+            processed_edited_at=observed,
+            analyzed_at=NOW,
+        )
+    pending_after_reject = await messages.list_pending_for_guard(
+        user_id=user, chat_id=CHAT, limit=10
+    )
+    assert len(pending_after_reject) == 1, "the edited message stays pending"
+
+    # 4. The retry re-reads the EDITED content and commits cleanly.
+    retry_conversation = await _build_conversation(user, conn_id, messages, NOW)
+    assert retry_conversation.pending_message_ids == conversation.pending_message_ids
+    retry_observed = {
+        message.id: message.edited_at for message in retry_conversation.messages
+    }
+    assert retry_observed[target[0].id] == edited_at
+    assert any(
+        message.text == "edited into distressing content"
+        for message in retry_conversation.messages
+    )
+    outcome = await repo.commit_batch_outcome(
+        child_user_id=user,
+        chat_id=CHAT,
+        target_version=2,
+        assessment=_assessment(user, conn_id),
+        processed_message_ids=list(retry_conversation.pending_message_ids),
+        processed_edited_at=retry_observed,
+        analyzed_at=NOW,
+    )
+    assert outcome.status == "committed"
+    assert (
+        await messages.list_pending_for_guard(user_id=user, chat_id=CHAT, limit=10)
+        == []
+    ), "the edited content is checkpointed as analyzed"
+
+
+async def test_normal_ingestion_during_active_analysis_is_unaffected(
+    session_factory, clean_db
+):
+    """Control: a NEW message ingested while an analysis is in flight
+    does not trip the edit fence (ingestion never touches edited_at) —
+    the outcome commits exactly as before the generic edit support."""
+    user, conn_id, _ = await _seed_pending(
+        session_factory, "analyzed message", NOW - timedelta(minutes=5)
+    )
+    messages = PostgresMessageRepository(session_factory)
+    conversation = await _build_conversation(user, conn_id, messages, NOW)
+    observed = {message.id: message.edited_at for message in conversation.messages}
+
+    # A new message lands mid-analysis (normal ingestion path).
+    await messages.save(
+        _message("new message", user, conn_id, NOW - timedelta(minutes=1))
+    )
+
+    repo = PostgresGuardSimpleAssessmentRepository(session_factory)
+    outcome = await repo.commit_batch_outcome(
+        child_user_id=user,
+        chat_id=CHAT,
+        target_version=1,
+        assessment=_assessment(user, conn_id),
+        processed_message_ids=list(conversation.pending_message_ids),
+        processed_edited_at=observed,
+        analyzed_at=NOW,
+    )
+    assert outcome.status == "committed"
+    remaining = await messages.list_pending_for_guard(
+        user_id=user, chat_id=CHAT, limit=10
+    )
+    assert [item.text for item in remaining] == ["new message"]

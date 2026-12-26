@@ -158,13 +158,21 @@ class FakeConnections:
 class FakeIngestion:
     def __init__(self, result: bool = True) -> None:
         self.calls: list[tuple[Any, str, str]] = []
+        self.edit_calls: list[tuple[Any, str, str]] = []
         self.result = result
+        self.edit_status = "applied"
 
     async def ingest_message(
         self, event: Any, *, user_id: str, connection_id: str
     ) -> bool:
         self.calls.append((event, user_id, connection_id))
         return self.result
+
+    async def apply_message_edit(
+        self, event: Any, *, user_id: str, connection_id: str
+    ) -> str:
+        self.edit_calls.append((event, user_id, connection_id))
+        return self.edit_status
 
 
 def _stored_connection() -> StoredConnection:
@@ -387,3 +395,206 @@ async def test_backlog_warning_is_throttled() -> None:
         await consumer._warn_on_stale_backlog(time.monotonic())
         await consumer._warn_on_stale_backlog(time.monotonic())
     assert sum("backlog aging" in m for m in messages) == 1
+
+
+# --- MESSAGE_EDIT protocol events (AI-assistant edit streams) ------------
+
+
+def _bot_edit_row(message_id: str = "E-1") -> WahaInboxMessage:
+    """A non-real MESSAGE_EDIT protocol event of a bot reply (the
+    parked waha-01 shape: bot chat JID, protocolMessage MESSAGE_EDIT,
+    IsReal=false)."""
+    return _inbox_message(
+        {
+            "Info": {
+                "Chat": "867051314767696@bot",
+                "IsFromMe": False,
+                "IsGroup": False,
+                "Type": "text",
+            },
+            "Message": {
+                "protocolMessage": {
+                    "key": {"remoteJid": "867051314767696@bot", "id": "3AF0"},
+                    "type": "MESSAGE_EDIT",
+                    "editedMessage": {"conversation": "streamed edit"},
+                }
+            },
+            "IsReal": False,
+        },
+        message_id=message_id,
+    )
+
+
+def _bot_reply_row(message_id: str = "R-1") -> WahaInboxMessage:
+    return _inbox_message(
+        {
+            "Info": {
+                "Chat": "867051314767696@bot",
+                "Sender": "867051314767696@bot",
+                "IsFromMe": False,
+                "IsGroup": False,
+                "Type": "text",
+                "PushName": "Meta AI",
+            },
+            "Message": {
+                "richResponseMessage": {"submessages": [{"messageText": "תשובת הבוט"}]}
+            },
+        },
+        message_id=message_id,
+    )
+
+
+async def test_protocol_edit_rows_are_applied_not_ingested() -> None:
+    """MESSAGE_EDIT protocol events of a bot chat complete their
+    claims (durably received, ACKed) and are APPLIED to their target
+    message — never ingested as new conversational messages (an edit
+    targets an EARLIER message, so persisting it would duplicate the
+    reply; the target keeps the final edited text)."""
+    repo = FakeRepository(
+        [
+            _bot_reply_row("R-1"),
+            _bot_edit_row("E-1"),
+            _bot_edit_row("E-2"),
+            _bot_edit_row("E-3"),
+        ]
+    )
+    ingestion = FakeIngestion()
+    processed = await _consumer(
+        repo, FakeConnections(_stored_connection()), ingestion
+    ).run_once()
+
+    assert processed == 4
+    assert {c.message.message_id for c in repo.completed} == {
+        "R-1",
+        "E-1",
+        "E-2",
+        "E-3",
+    }
+    assert repo.failures == []
+    # Only the real reply was ingested; the three edit events were
+    # applied to the target instead.
+    assert [call[0].provider_message_id for call in ingestion.calls] == ["R-1"]
+    assert ingestion.calls[0][0].text == "תשובת הבוט"
+    assert [call[0].edit_target_id for call in ingestion.edit_calls] == [
+        "3AF0",
+        "3AF0",
+        "3AF0",
+    ]
+    assert all(call[0].text == "streamed edit" for call in ingestion.edit_calls)
+    assert {call[1] for call in ingestion.edit_calls} == {"user-1"}
+
+
+async def test_protocol_edit_missing_target_is_retried_not_dropped() -> None:
+    """An edit whose target message is not (yet) persisted is RETRIED
+    durably — the claim is marked failed (immediately re-claimable,
+    attempt-capped) instead of silently completed, so an edit arriving
+    before its original is never lost."""
+    repo = FakeRepository([_bot_edit_row()])
+    ingestion = FakeIngestion()
+    ingestion.edit_status = "missing"
+    processed = await _consumer(
+        repo, FakeConnections(_stored_connection()), ingestion
+    ).run_once()
+
+    assert processed == 0
+    assert repo.completed == []
+    assert len(repo.failures) == 1
+    assert "not yet ingested" in repo.failures[0][1]
+    assert len(ingestion.edit_calls) == 1
+    # The real inbox re-claims failed rows (attempt-capped): once the
+    # original message lands, the next cycle applies the edit and
+    # completes the claim — the edit is never silently lost.
+
+
+async def test_protocol_edit_stale_target_completes_claim() -> None:
+    """A stale edit (a same-or-newer edit already applied) is a
+    completed no-op — nothing to retry."""
+    repo = FakeRepository([_bot_edit_row()])
+    ingestion = FakeIngestion()
+    ingestion.edit_status = "stale"
+    processed = await _consumer(
+        repo, FakeConnections(_stored_connection()), ingestion
+    ).run_once()
+
+    assert processed == 1
+    assert len(repo.completed) == 1
+    assert repo.failures == []
+    assert len(ingestion.edit_calls) == 1
+
+
+async def test_private_chat_protocol_edit_is_applied() -> None:
+    """Generic edit support: a MESSAGE_EDIT of a private (non-bot)
+    conversation is applied to its target — never ingested as a new
+    conversational message."""
+    row = _inbox_message(
+        {
+            "Info": {
+                "Chat": "61280626974807@lid",
+                "IsFromMe": False,
+                "IsGroup": False,
+                "Type": "text",
+            },
+            "Message": {
+                "protocolMessage": {
+                    "key": {"remoteJid": "61280626974807@lid", "id": "3AF0"},
+                    "type": "MESSAGE_EDIT",
+                    "editedMessage": {"conversation": "edited human text"},
+                }
+            },
+            "IsReal": False,
+        },
+        message_id="HE-1",
+    )
+    repo = FakeRepository([row])
+    ingestion = FakeIngestion()
+    processed = await _consumer(
+        repo, FakeConnections(_stored_connection()), ingestion
+    ).run_once()
+
+    assert processed == 1
+    assert len(repo.completed) == 1
+    assert ingestion.calls == []
+    assert len(ingestion.edit_calls) == 1
+    event = ingestion.edit_calls[0][0]
+    assert event.edit_target_id == "3AF0"
+    assert event.text == "edited human text"
+
+
+async def test_newsletter_protocol_edit_keeps_historical_ingestion() -> None:
+    """Scope: newsletter channels are one-way — a MESSAGE_EDIT of a
+    channel keeps the historical behavior (ingested as a content-free
+    OTHER event, never applied)."""
+    row = _inbox_message(
+        {
+            "Info": {
+                "Chat": "120363402083931628@newsletter",
+                "IsFromMe": False,
+                "IsGroup": False,
+                "Type": "text",
+            },
+            "Message": {
+                "protocolMessage": {
+                    "key": {
+                        "remoteJid": "120363402083931628@newsletter",
+                        "id": "N-1",
+                    },
+                    "type": "MESSAGE_EDIT",
+                    "editedMessage": {"conversation": "edited post"},
+                }
+            },
+            "IsReal": False,
+        },
+        message_id="NE-1",
+    )
+    repo = FakeRepository([row])
+    ingestion = FakeIngestion()
+    processed = await _consumer(
+        repo, FakeConnections(_stored_connection()), ingestion
+    ).run_once()
+
+    assert processed == 1
+    assert len(repo.completed) == 1
+    assert len(ingestion.calls) == 1
+    assert ingestion.edit_calls == []
+    assert ingestion.calls[0][0].text is None
+    assert ingestion.calls[0][0].kind.value == "other"

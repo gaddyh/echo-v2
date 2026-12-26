@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any, cast
 
@@ -273,6 +274,7 @@ class PostgresGuardSimpleAssessmentRepository:
         exposure_judge_job: GuardJudgeJobPayload | None = None,
         parent_should_know: bool | None = None,
         cognitive_judge_jobs: list[GuardJudgeJobPayload] | None = None,
+        processed_edited_at: Mapping[str, datetime | None] | None = None,
     ) -> BatchCommitOutcome:
         """Atomically persist one analysis-batch outcome in one transaction.
 
@@ -447,6 +449,7 @@ class PostgresGuardSimpleAssessmentRepository:
                     processed_message_ids=processed_message_ids,
                     analyzed_at=analyzed_at,
                     parent_should_know=parent_should_know,
+                    processed_edited_at=processed_edited_at,
                 )
                 await session.commit()
                 return BatchCommitOutcome(
@@ -600,6 +603,7 @@ class PostgresGuardSimpleAssessmentRepository:
         chat_id: str,
         processed_message_ids: list[str],
         analyzed_at: datetime,
+        processed_edited_at: Mapping[str, datetime | None] | None = None,
     ) -> BatchCommitOutcome:
         """Atomically mark a contentless batch as handled — no analysis.
 
@@ -639,6 +643,7 @@ class PostgresGuardSimpleAssessmentRepository:
                     processed_message_ids=processed_message_ids,
                     analyzed_at=analyzed_at,
                     parent_should_know=state.last_parent_should_know,
+                    processed_edited_at=processed_edited_at,
                 )
                 await session.commit()
                 return BatchCommitOutcome(
@@ -897,9 +902,19 @@ async def _advance_checkpoint_in_session(
     processed_message_ids: list[str],
     analyzed_at: datetime,
     parent_should_know: bool | None = None,
+    processed_edited_at: Mapping[str, datetime | None] | None = None,
 ) -> tuple[str, int]:
     """Mark the selected pendings processed and reschedule or drain, inside
-    the caller's transaction (no commit — the caller owns the transaction)."""
+    the caller's transaction (no commit — the caller owns the transaction).
+
+    Edit fence: when ``processed_edited_at`` carries the per-message
+    ``edited_at`` values the analysis READ with the batch, a message is
+    marked processed only if its CURRENT ``edited_at`` still equals the
+    observed value — a message edited after the analysis read it fails
+    the rowcount validation (GuardProcessingIntegrityError), rolling the
+    whole outcome back so the retry re-analyzes the edited content. An
+    edit is never incorrectly checkpointed as analyzed; normal message
+    ingestion never touches ``edited_at`` and stays unaffected."""
     state = (
         await session.execute(
             select(GuardChatStateRow)
@@ -912,17 +927,38 @@ async def _advance_checkpoint_in_session(
     ).scalar_one_or_none()
     if state is None:
         return "missing", 0
-    marked = cast(
-        CursorResult[Any],
-        await session.execute(
-            update(MessageRow)
-            .where(
-                MessageRow.id.in_(processed_message_ids),
-                MessageRow.guard_processed_at.is_(None),
-            )
-            .values(guard_processed_at=analyzed_at)
-        ),
-    ).rowcount
+    if processed_edited_at is None:
+        marked = cast(
+            CursorResult[Any],
+            await session.execute(
+                update(MessageRow)
+                .where(
+                    MessageRow.id.in_(processed_message_ids),
+                    MessageRow.guard_processed_at.is_(None),
+                )
+                .values(guard_processed_at=analyzed_at)
+            ),
+        ).rowcount
+    else:
+        # Edit fence: per-message conditional marking — the CURRENT
+        # edited_at must equal the observed value (IS NOT DISTINCT FROM
+        # covers the NULL/NULL case).
+        marked = 0
+        for message_id in processed_message_ids:
+            marked += cast(
+                CursorResult[Any],
+                await session.execute(
+                    update(MessageRow)
+                    .where(
+                        MessageRow.id == message_id,
+                        MessageRow.guard_processed_at.is_(None),
+                        MessageRow.edited_at.is_not_distinct_from(
+                            processed_edited_at.get(message_id)
+                        ),
+                    )
+                    .values(guard_processed_at=analyzed_at)
+                ),
+            ).rowcount
     if marked != len(processed_message_ids):
         raise GuardProcessingIntegrityError(
             f"expected to mark {len(processed_message_ids)} messages for "

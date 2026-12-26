@@ -112,3 +112,35 @@ def test_build_conversation_payload_never_serializes_identifiers() -> None:
     assert "child-1" not in encoded
     assert "group@g.us" not in encoded
     assert "connection-1" not in encoded
+
+
+def test_bot_chat_carries_ai_assistant_counterpart_marker() -> None:
+    """An @bot chat (WhatsApp's AI-assistant namespace, e.g. Meta AI)
+    carries the explicit ``chat_counterpart: "ai_assistant"`` context so
+    the analyzer distinguishes an AI assistant from a human contact —
+    never a suspicious unknown adult merely for being unsaved."""
+    conv = conversation(chat_id="867051314767696@bot", chat_type="private")
+    payload = build_conversation_payload(conv)
+    assert payload["context"]["chat_counterpart"] == "ai_assistant"
+    # Stable prefix keys keep their order; the marker appends last.
+    assert list(payload["context"]) == [
+        "monitored_child",
+        "chat_type",
+        "timezone",
+        "chat_counterpart",
+    ]
+
+
+def test_non_bot_chats_serialize_byte_identically_without_marker() -> None:
+    """Every non-@bot chat keeps the exact historical context — the
+    marker key is absent (no serialization change for existing chats)."""
+    group = build_conversation_payload(conversation())
+    private = build_conversation_payload(
+        conversation(chat_id="972508765432@s.whatsapp.net", chat_type="private")
+    )
+    lid = build_conversation_payload(
+        conversation(chat_id="61280626974807@lid", chat_type="private")
+    )
+    for payload in (group, private, lid):
+        assert "chat_counterpart" not in payload["context"]
+    assert list(group["context"]) == ["monitored_child", "chat_type", "timezone"]

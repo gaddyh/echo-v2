@@ -42,6 +42,7 @@ from echo_v2.domain.waiting_for_me import (
 )
 from echo_v2.persistence.chat_repositories import (
     AnalysisTarget,
+    EditApplyStatus,
     MessageWindow,
     WaitingForMeResultEntry,
 )
@@ -571,6 +572,7 @@ class PostgresMessageRepository:
             media_file_name=row.media_file_name,
             media_size=row.media_size,
             created_at=row.created_at,
+            edited_at=row.edited_at,
         )
 
 
@@ -1062,6 +1064,197 @@ class PostgresIngestionRepository:
 
                 await session.commit()
                 return True
+            except Exception:
+                await session.rollback()
+                raise
+
+    async def apply_edit(
+        self,
+        *,
+        connection_id: str,
+        provider_message_id: str,
+        text: str,
+        edited_at: datetime,
+        next_analysis_at: datetime | None,
+        analysis_target: AnalysisTarget = AnalysisTarget.WFM,
+        guard_schedule_reason: str | None = None,
+        user_id: str | None = None,
+        chat_id: str | None = None,
+    ) -> EditApplyStatus:
+        """Apply a ``MESSAGE_EDIT`` to its target, atomically.
+
+        One transaction mirrors :meth:`ingest_if_new` minus the insert:
+        the GUARDED text update, the target's guard-processed marker is
+        cleared (the edited message re-enters the pending analysis
+        batch) and the selected analysis queue is re-armed
+        (``activity_version`` incremented, ``next_analysis_at``
+        scheduled). Ordering, idempotency and scoping:
+
+        - ``edited_at`` is the monotonic ordering key: an edit wins
+          only when it is STRICTLY newer (``edited_at < :ts``) — an
+          older OR equal-timestamp edit is a ``stale`` no-op, so an
+          out-of-order edit never regresses a newer edit's final text
+          and an identical redelivery never triggers reanalysis.
+        - The target is scoped to (user, chat, connection,
+          provider_message_id) — an edit can never modify a message of
+          another chat.
+        - Lock ordering (deadlock safety): the chat-state row is
+          locked FIRST, then the message row — the same order the
+          analysis checkpoint takes (``_advance_checkpoint_in_session``
+          locks the state row before updating messages).
+
+        Returns ``"applied"``, ``"stale"`` (an equal-or-newer edit
+        already won, or an identical redelivery — a completed no-op)
+        or ``"missing"`` (the target is not persisted in this chat yet
+        — the caller retries durably).
+        """
+        from sqlalchemy import func, or_, select, update
+
+        async with self._session_factory() as session:
+            try:
+                # Deadlock-safe ordering: take the chat-state row lock
+                # before touching the message row (the checkpoint takes
+                # the same order). A missing state row cannot contend.
+                if analysis_target == AnalysisTarget.GUARD and user_id and chat_id:
+                    await session.execute(
+                        select(GuardChatStateRow)
+                        .where(
+                            GuardChatStateRow.child_user_id == user_id,
+                            GuardChatStateRow.chat_id == chat_id,
+                        )
+                        .with_for_update()
+                    )
+                elif analysis_target == AnalysisTarget.WFM and user_id and chat_id:
+                    await session.execute(
+                        select(ChatRow)
+                        .where(
+                            ChatRow.user_id == user_id,
+                            ChatRow.chat_id == chat_id,
+                        )
+                        .with_for_update()
+                    )
+                target_scope = [
+                    MessageRow.connection_id == connection_id,
+                    MessageRow.provider_message_id == provider_message_id,
+                ]
+                if chat_id is not None:
+                    target_scope.append(MessageRow.chat_id == chat_id)
+                if user_id is not None:
+                    target_scope.append(MessageRow.user_id == user_id)
+                guarded = (
+                    update(MessageRow)
+                    .where(
+                        *target_scope,
+                        or_(
+                            MessageRow.edited_at.is_(None),
+                            MessageRow.edited_at < edited_at,
+                        ),
+                    )
+                    .values(
+                        text=text,
+                        edited_at=edited_at,
+                        guard_processed_at=None,
+                    )
+                    .returning(
+                        MessageRow.id,
+                        MessageRow.user_id,
+                        MessageRow.chat_id,
+                        MessageRow.direction,
+                    )
+                )
+                row = (await session.execute(guarded)).mappings().first()
+                if row is None:
+                    # Distinguish a stale edit (the target exists in this
+                    # chat but an equal-or-newer edit already applied)
+                    # from a missing target — the caller retries only the
+                    # latter.
+                    exists = (
+                        await session.execute(
+                            select(func.count())
+                            .select_from(MessageRow)
+                            .where(*target_scope)
+                        )
+                    ).scalar_one()
+                    await session.rollback()
+                    return "stale" if exists else "missing"
+                user_id = row["user_id"]
+                chat_id = row["chat_id"]
+                if analysis_target == AnalysisTarget.GUARD:
+                    queue_stmt = (
+                        pg_insert(GuardChatStateRow)
+                        .values(
+                            child_user_id=user_id,
+                            chat_id=chat_id,
+                            activity_version=1,
+                            last_message_at=edited_at,
+                            last_analyzed_version=0,
+                            last_decision="none",
+                            pending_since=edited_at,
+                            next_analysis_at=next_analysis_at or edited_at,
+                            next_analysis_reason=guard_schedule_reason,
+                            connection_id=connection_id,
+                            is_group=chat_id.endswith("@g.us"),
+                        )
+                        .on_conflict_do_update(
+                            index_elements=["child_user_id", "chat_id"],
+                            set_={
+                                "activity_version": GuardChatStateRow.activity_version
+                                + 1,
+                                "last_message_at": case(
+                                    (
+                                        GuardChatStateRow.last_message_at <= edited_at,
+                                        edited_at,
+                                    ),
+                                    else_=GuardChatStateRow.last_message_at,
+                                ),
+                                "pending_since": func.coalesce(
+                                    GuardChatStateRow.pending_since, edited_at
+                                ),
+                                "next_analysis_at": func.coalesce(
+                                    GuardChatStateRow.next_analysis_at,
+                                    next_analysis_at or edited_at,
+                                ),
+                                "next_analysis_reason": func.coalesce(
+                                    GuardChatStateRow.next_analysis_reason,
+                                    guard_schedule_reason,
+                                ),
+                                "updated_at": datetime.now(timezone.utc),
+                                "connection_id": connection_id,
+                                "is_group": chat_id.endswith("@g.us"),
+                            },
+                        )
+                    )
+                else:
+                    queue_stmt = (
+                        pg_insert(ChatRow)
+                        .values(
+                            user_id=user_id,
+                            chat_id=chat_id,
+                            activity_version=1,
+                            last_message_at=edited_at,
+                            last_processed_version=0,
+                            last_direction=row["direction"],
+                            next_analysis_at=next_analysis_at,
+                        )
+                        .on_conflict_do_update(
+                            index_elements=["user_id", "chat_id"],
+                            set_={
+                                "activity_version": ChatRow.activity_version + 1,
+                                "last_message_at": case(
+                                    (ChatRow.last_message_at <= edited_at, edited_at),
+                                    else_=ChatRow.last_message_at,
+                                ),
+                                "last_direction": row["direction"],
+                                "next_analysis_at": func.coalesce(
+                                    ChatRow.next_analysis_at, next_analysis_at
+                                ),
+                                "updated_at": datetime.now(timezone.utc),
+                            },
+                        )
+                    )
+                await session.execute(queue_stmt)
+                await session.commit()
+                return "applied"
             except Exception:
                 await session.rollback()
                 raise
