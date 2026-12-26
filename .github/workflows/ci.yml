@@ -72,6 +72,6 @@ jobs:
 
       - name: Shared-contract parity (strict - no silent skips)
         env:
-          WAHA_COMPAT_DIR: ${{ github.workspace }}/upcloud-waha-lab/compat
+          WAHA_COMPAT_DIR: ${{ github.workspace }}/upcloud-waha-lab
           COMPAT_STRICT: "1"
         run: pytest tests/services/test_waha_compat_contract.py -v
