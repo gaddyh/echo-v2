@@ -277,6 +277,9 @@ class OpsCenterSettings:
     waha_message_lease_seconds: int = 60
     waha_command_max_attempts: int = 5
     waha_command_lease_seconds: int = 120
+    #: Reconnect recovery budget for stalled RECONNECTIONS of established
+    #: connections — shared by both providers (WAHA: whatsmeow
+    #: auto-reconnect sessions; Baileys: connector reconnect status age).
     waha_connecting_stale_seconds: float = 600.0
     #: How recent a positive liveness signal (message activity, a status
     #: change, or a verified-working stamp) must be for an event-driven
@@ -1330,9 +1333,13 @@ class OpsCenterService:
                    f.expire_seconds, f.reason, f.category, f.occurred_at,
                    EXTRACT(EPOCH FROM (:now - f.occurred_at))
                        AS age_seconds,
-                   w.agent_version
+                   w.agent_version,
+                   s.user_id::text AS user_id,
+                   u.first_name, u.phone_number
               FROM waha_session_failures f
               LEFT JOIN waha_workers w ON w.worker_id = f.worker_id
+              LEFT JOIN waha_sessions s ON s.session_name = f.session_name
+              LEFT JOIN users u ON u.id = s.user_id
              WHERE f.recovered_at IS NULL
              ORDER BY f.occurred_at
             """,
@@ -1380,6 +1387,15 @@ class OpsCenterService:
                 "age_seconds": row["age_seconds"],
                 "required_action": _WAHA_FAILURE_ACTIONS.get(
                     row["category"], "investigate"
+                ),
+                # User attribution through the durable session assignment
+                # (a session on a worker without an assignment row stays
+                # unattributed — never guessed).
+                "user_id": row["user_id"],
+                "display_name": (
+                    row["first_name"] or _mask_phone(row["phone_number"])
+                    if row["user_id"]
+                    else None
                 ),
             }
             for row in active_rows
@@ -1432,12 +1448,16 @@ class OpsCenterService:
         rows = await self._rows(
             session,
             """
-            SELECT session_name, worker_id, last_status_at,
-                   EXTRACT(EPOCH FROM (:now - last_status_at))
-                       AS connecting_seconds
-              FROM waha_sessions
-             WHERE status = 'connecting' AND last_status_at IS NOT NULL
-             ORDER BY last_status_at
+            SELECT s.session_name, s.worker_id, s.last_status_at,
+                   EXTRACT(EPOCH FROM (:now - s.last_status_at))
+                       AS connecting_seconds,
+                   s.user_id::text AS user_id,
+                   s.last_working_at,
+                   u.first_name, u.phone_number
+              FROM waha_sessions s
+              LEFT JOIN users u ON u.id = s.user_id
+             WHERE s.status = 'connecting' AND s.last_status_at IS NOT NULL
+             ORDER BY s.last_status_at
             """,
             {"now": now},
         )
@@ -1450,6 +1470,17 @@ class OpsCenterService:
                 "stale": (
                     row["connecting_seconds"] is not None
                     and row["connecting_seconds"] > stale_seconds
+                ),
+                # The same ever_connected evidence the lifecycle
+                # classification uses: a session that has verifiably
+                # WORKED before is reconnecting; one that never did is
+                # still onboarding.
+                "established": row["last_working_at"] is not None,
+                "user_id": row["user_id"],
+                "display_name": (
+                    row["first_name"] or _mask_phone(row["phone_number"])
+                    if row["user_id"]
+                    else None
                 ),
             }
             for row in rows
