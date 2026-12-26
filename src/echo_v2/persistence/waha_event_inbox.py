@@ -60,7 +60,11 @@ class WahaEventInboxRepository(Protocol):
         ...
 
     async def stored_data(
-        self, keys: Sequence[tuple[str, str]]
+        self,
+        keys: Sequence[tuple[str, str]],
+        *,
+        session: AsyncSession | None = None,
+        for_update: bool = False,
     ) -> dict[tuple[str, str], str]:
         """The stored sanitized ``data`` JSON per existing transport key.
 
