@@ -167,7 +167,21 @@ _logger = logging.getLogger("echo_v2.services.guard_cognitive_analyzer")
 #: post-deploy monitoring, not by declaration.
 #: f7b1019 upgrades the Newsletter V2 prompt only; the cognitive and
 #: identity runtime is byte-identical to d386fa7.
-COGNITIVE_PACKAGE_REVISION = "f7b1019f69187c421f039b65abf32906684dcee4"
+#: 81be936 (lab PR #4, merged) adds STRUCTURED COGNITIVE FAILURE
+#: DIAGNOSTICS only: ``CognitiveRun.failure_codes`` (every failed
+#: validation rule, e.g. ``latest_mapping_invalid``,
+#: ``understanding_invalid:<stage>``) and ``failure_details`` (mapping
+#: diagnostics — expected/missing/duplicated message counts, invalid
+#: refs, window sizes), dimensions only, never content;
+#: ``failure_code`` carries the first failed rule for generic
+#: unresolved outcomes while established statuses (partial_alert,
+#: invalid_draft, deadline_exceeded, invalid_input,
+#: invalid_echo_output, pipeline_failure) keep their values. Remapping
+#: and automatic no_alert conversion were removed before the merge;
+#: prompts, schemas and the deterministic policy are unchanged, and
+#: the Echo adapter's marker keys (cognitive_failure_codes /
+#: cognitive_failure_details) are now live.
+COGNITIVE_PACKAGE_REVISION = "81be93666c5fd15ddd35f679b9a70b21d7e5071d"
 
 #: The Echo adapter version — bumped when the adapter mapping changes.
 COGNITIVE_GUARD_ANALYZER_VERSION = "2026-12-21.1"
@@ -1302,6 +1316,7 @@ class GuardCognitiveAnalyzer:
             "status": run.status,
             "policy_decision": run.policy_decision,
             "failure_code": run.failure_code,
+            "failure_codes": list(getattr(run, "failure_codes", ()) or ()),
             "analyzer_version": run.analyzer_version,
             "package_revision": COGNITIVE_PACKAGE_REVISION,
             "model": run.model or self._model,
