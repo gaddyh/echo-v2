@@ -418,3 +418,116 @@ async def test_older_revision_claim_never_supersedes_a_newer_claim(
     assert survived.text == "edited caption | summary", (
         "the older claim cannot overwrite the newer revision's enrichment"
     )
+
+
+_PG_STATUSES = [
+    "processing_active_lease",
+    "processing_expired_lease",
+    "failed_backoff_elapsed",
+    "failed_backoff_active",
+    "pending",
+    "completed",
+    "terminal",
+]
+
+
+async def _pg_seed_row_in_status(
+    repo: PostgresMessageEnrichmentRepository,
+    message_id: str,
+    status: str,
+    *,
+    edit_time: datetime,
+    now: datetime,
+) -> None:
+    claim_now = (
+        now - timedelta(seconds=400) if status == "processing_expired_lease" else now
+    )
+    claimed = await repo.claim(
+        message_id=message_id,
+        enrichment_version=VERSION,
+        owner="worker-new",
+        lease_seconds=300,
+        now=claim_now,
+        current_edited_at=edit_time,
+    )
+    assert claimed is not None and claimed.lease_owner == "worker-new"
+    if status in ("failed_backoff_elapsed", "failed_backoff_active"):
+        assert await repo.fail(
+            message_id=message_id,
+            enrichment_version=VERSION,
+            owner="worker-new",
+            error="provider unavailable",
+            next_retry_at=(
+                now - timedelta(seconds=10)
+                if status == "failed_backoff_elapsed"
+                else now + timedelta(hours=1)
+            ),
+            terminal=False,
+            now=now,
+        )
+    elif status == "pending":
+        assert await repo.defer(
+            message_id=message_id,
+            enrichment_version=VERSION,
+            owner="worker-new",
+            next_retry_at=now - timedelta(seconds=10),
+            now=now,
+        )
+    elif status == "completed":
+        assert await repo.complete(
+            message_id=message_id,
+            enrichment_version=VERSION,
+            owner="worker-new",
+            kind=EnrichmentKind.MEDIA_SUMMARY,
+            text="newer revision summary",
+            model="test",
+            now=now,
+            source_edited_at=edit_time,
+        )
+    elif status == "terminal":
+        assert await repo.fail(
+            message_id=message_id,
+            enrichment_version=VERSION,
+            owner="worker-new",
+            error="link unreachable",
+            next_retry_at=None,
+            terminal=True,
+            now=now,
+        )
+
+
+@pytest.mark.parametrize("status", _PG_STATUSES)
+@pytest.mark.parametrize("claimer_revision", ["never_edited", "older_edit"])
+async def test_older_revision_claim_rejected_across_all_statuses(
+    session_factory, clean_db, status: str, claimer_revision: str
+) -> None:
+    """Directional fence, complete (real Postgres): an OLDER revision
+    never reclaims a newer revision's row, whatever its lifecycle
+    status — active or expired lease, failed with elapsed or active
+    backoff, pending, completed or terminal. The newer revision's row
+    survives untouched."""
+    message_id, _ = await _seed_message(session_factory)
+    repo = PostgresMessageEnrichmentRepository(session_factory)
+    now = datetime.now(timezone.utc)
+    edit_time = now + timedelta(minutes=5)
+    mid_time = now + timedelta(seconds=30)
+    claimer_edited_at = None if claimer_revision == "never_edited" else mid_time
+
+    await _pg_seed_row_in_status(repo, message_id, status, edit_time=edit_time, now=now)
+    before = await repo.get(message_id=message_id, enrichment_version=VERSION)
+    assert before is not None
+
+    await repo.claim(
+        message_id=message_id,
+        enrichment_version=VERSION,
+        owner="worker-old",
+        lease_seconds=300,
+        now=now,
+        current_edited_at=claimer_edited_at,
+    )
+    after = await repo.get(message_id=message_id, enrichment_version=VERSION)
+    assert after is not None
+    assert after == before, (
+        f"status={status} claimer={claimer_revision}: the newer"
+        " revision's row is never reclaimed by an older revision"
+    )

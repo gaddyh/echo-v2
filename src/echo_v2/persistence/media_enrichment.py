@@ -134,6 +134,14 @@ class InMemoryMessageEnrichmentRepository:
             )
             if stale:
                 current = None
+            elif current is not None and current.source_edited_at != current_edited_at:
+                # The row belongs to a NEWER revision (not stale — the
+                # claimer's revision is not strictly newer, and not the
+                # same): an older revision NEVER reclaims, regardless
+                # of the row's status (failed, pending, expired lease,
+                # completed, terminal) — the claim is refused and the
+                # newer revision's state survives untouched.
+                return None
             if current is not None:
                 if (
                     current.status is EnrichmentStatus.COMPLETED
@@ -352,6 +360,15 @@ class PostgresMessageEnrichmentRepository:  # pragma: no cover - exercised by Po
                 )
             )
             await session.execute(insert)
+            # The normal retry/lease branch requires REVISION EQUALITY:
+            # only the same revision advances the ladder (bounded
+            # retries, backoff, lease rules), and only a STRICTLY NEWER
+            # revision supersedes. An OLDER revision matches neither
+            # branch — rejected regardless of the row's status (failed,
+            # pending, expired lease, completed, terminal).
+            revision_match = MessageEnrichmentRow.source_edited_at.is_not_distinct_from(
+                current_edited_at
+            )
             claimable = or_(
                 MessageEnrichmentRow.status.in_(
                     [
@@ -373,7 +390,7 @@ class PostgresMessageEnrichmentRepository:  # pragma: no cover - exercised by Po
                 .where(
                     MessageEnrichmentRow.message_id == message_id,
                     MessageEnrichmentRow.enrichment_version == enrichment_version,
-                    or_(and_(claimable, retry_gate), stale),
+                    or_(and_(revision_match, claimable, retry_gate), stale),
                 )
                 .values(
                     status=EnrichmentStatus.PROCESSING.value,
