@@ -192,7 +192,11 @@ class PostgresWahaEventInboxRepository:
             }
 
     async def stored_data(
-        self, keys: Sequence[tuple[str, str]]
+        self,
+        keys: Sequence[tuple[str, str]],
+        *,
+        session: AsyncSession | None = None,
+        for_update: bool = False,
     ) -> dict[tuple[str, str], str]:
         """The stored sanitized ``data`` JSON for existing transport keys.
 
@@ -201,6 +205,13 @@ class PostgresWahaEventInboxRepository:
         a ciphertext redelivery of an edit event whose stored form is
         already the decrypted one). Missing keys are absent from the
         result; never raises on unknown keys.
+
+        With a caller-managed ``session`` the read joins the caller's
+        transaction; ``for_update`` takes ROW LOCKS on the matching
+        rows (the atomic no-downgrade re-check at commit time: the
+        lock serializes any concurrent upsert of the same keys until
+        the caller's transaction commits, closing the parse-time
+        read-then-drop race).
         """
         if not keys:
             return {}
@@ -210,12 +221,29 @@ class PostgresWahaEventInboxRepository:
         for i, (session_key, message_key) in enumerate(pairs):
             params[f"s_{i}"] = session_key
             params[f"m_{i}"] = message_key
-        async with self._session_factory() as session:
+        lock = " FOR UPDATE" if for_update else ""
+        if session is not None:
             rows = (
                 await session.execute(
                     text(
                         "SELECT session, message_id, data FROM waha_event_inbox"
                         f" WHERE (session, message_id) IN (VALUES {values_sql})"
+                        f"{lock}"
+                    ),
+                    params,
+                )
+            ).mappings()
+            return {
+                (str(row["session"]), str(row["message_id"])): str(row["data"])
+                for row in rows
+            }
+        async with self._session_factory() as own_session:
+            rows = (
+                await own_session.execute(
+                    text(
+                        "SELECT session, message_id, data FROM waha_event_inbox"
+                        f" WHERE (session, message_id) IN (VALUES {values_sql})"
+                        f"{lock}"
                     ),
                     params,
                 )

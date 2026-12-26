@@ -5545,3 +5545,93 @@ async def test_stable_applicable_redelivery_after_lost_ack(
         "a genuine newer edit revision still applies after the guard"
     )
     assert upgraded["edited_at"] is not None
+
+
+@pytest.mark.parametrize("redelivery", sorted(NONAPPLICABLE_REDELIVERIES))
+async def test_stable_concurrent_upgrade_vs_redelivery_race(
+    session_factory, clean_db, redelivery
+) -> None:
+    """The documented parse-time race, CLOSED: a concurrent producer
+    commits the APPLICABLE decrypted revision while a non-applicable
+    redelivery of the same event is between its parse-time guard read
+    and its commit. The atomic no-downgrade re-check (SELECT ...
+    FOR UPDATE inside the commit transaction) re-reads the stored
+    revision under the row lock and drops the non-applicable upsert -
+    the stored row is ALWAYS the applicable decrypted form, whatever
+    the interleaving. Both concurrent batches complete; the
+    redelivery is acknowledged as a duplicate."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    service = _build_service(
+        session_factory,
+        _upgrade_provider(),
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    await service.ingest_batch(
+        "race-1", [_upgrade_original_wire(1), _ciphertext_edit_wire(2)]
+    )
+    await _consume(session_factory, expected=2)
+
+    # The non-applicable redelivery starts, and the applicable upgrade
+    # lands CONCURRENTLY (truly simultaneous batches - the redelivery's
+    # parse-time guard sees only the pre-upgrade ciphertext row).
+    redelivery_batch = service.ingest_batch(
+        "race-redelivery", [NONAPPLICABLE_REDELIVERIES[redelivery](4)]
+    )
+    upgrade_batch = service.ingest_batch("race-upgrade", [_decrypted_edit_wire(3)])
+    await asyncio.gather(redelivery_batch, upgrade_batch)
+
+    # Whatever the interleaving: the stored revision is the applicable
+    # decrypted edit, never the non-applicable marker.
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    stored = json.loads(rows["wU2"]["data"])
+    assert "EchoStable" not in stored, (
+        f"the {redelivery} redelivery must never win the race - the"
+        " stored revision keeps the applicable decrypted form"
+    )
+    assert stored["Message"]["protocolMessage"]["key"]["id"] == "wU1"
+
+    # the consumer applies the decrypted content exactly once
+    await _consume(session_factory, expected=1)
+    upgraded = await _message_row(session_factory, "wU1")
+    assert upgraded is not None
+    assert upgraded["text"] == "edited group text"
+    assert upgraded["edited_at"] is not None
+    async with session_factory() as session:
+        count = (
+            await session.execute(
+                text("SELECT count(*) FROM messages WHERE provider_message_id = 'wU1'")
+            )
+        ).scalar_one()
+    assert count == 1, "exactly one message row"
+
+
+async def test_stable_race_recheck_reports_late_drop_as_duplicate(
+    session_factory, clean_db
+) -> None:
+    """The atomic re-check's late drop is ACKed as a DUPLICATE (the
+    producer stops re-sending) and never counted as persisted."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    service = _build_service(
+        session_factory,
+        _upgrade_provider(),
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    await service.ingest_batch(
+        "late-1", [_upgrade_original_wire(1), _ciphertext_edit_wire(2)]
+    )
+    await _consume(session_factory, expected=2)
+
+    # the upgrade commits FIRST (the stored row becomes applicable)
+    await service.ingest_batch("late-2", [_decrypted_edit_wire(3)])
+
+    # the non-applicable redelivery arrives AFTER: its parse-time
+    # guard already drops it (the stored row is applicable) - and the
+    # same-batch commit re-check path stays consistent
+    outcome = await service.ingest_batch("late-3", [_ciphertext_edit_wire(4)])
+    assert not outcome.held
+    assert [m.message_id for m in outcome.duplicates] == ["wU2"]
+    assert not outcome.persisted
