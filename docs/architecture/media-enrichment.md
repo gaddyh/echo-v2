@@ -18,13 +18,15 @@ transition:
   text/kind cleared), whatever its status, backoff or lease. The
   reverse ordering never supersedes: a worker holding a STALE message
   snapshot (an older revision, or a never-edited one against an edited
-  row — NULL is the oldest revision) cannot clobber a newer revision's
-  claim, retry counter or enrichment; its claim falls through to the
-  normal lease/ladder checks and is refused. A row for the SAME
-  revision follows the normal ladder: the attempt counter advances
-  across failures (retries are **bounded**, never reset to 1 by the
-  fence), the retry backoff is respected, and a concurrent claim for
-  the same revision **cannot steal an active lease**.
+  row — NULL is the oldest revision) is **rejected outright, regardless
+  of the newer row's status** (active or expired lease, failed with
+  elapsed or active backoff, pending, completed, terminal) — it can
+  never clobber a newer revision's claim, retry counter or enrichment.
+  A row for the SAME revision follows the normal ladder: the attempt
+  counter advances across failures (retries are **bounded**, never
+  reset to 1 by the fence), the retry backoff is respected, and a
+  concurrent claim for the same revision **cannot steal an active
+  lease**.
 - **Fail/defer**: preserve the claimed revision — the retry ladder and
   backoff stay bound to the revision they were earned for.
 - **Cache hit / terminal / backoff gate (service)**: the revision is
