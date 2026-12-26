@@ -141,6 +141,13 @@ class InMemoryMessageEnrichmentRepository:
                 next_retry_at=None,
                 enriched_at=current.enriched_at if current else None,
                 updated_at=now,
+                # The claim records the revision it is producing for:
+                # a failure/deferral keeps the ladder bound to THIS
+                # revision (bounded retries — a later claim for the same
+                # revision advances the same attempt counter), and a
+                # concurrent claim for the SAME revision sees a matching
+                # row (never stale) so the active lease is respected.
+                source_edited_at=current_edited_at,
             )
             self.records[key] = claimed
             return claimed
@@ -210,6 +217,7 @@ class InMemoryMessageEnrichmentRepository:
                 attempts=current.attempts,
                 next_retry_at=next_retry_at,
                 updated_at=now,
+                source_edited_at=current.source_edited_at,
             )
             return True
 
@@ -250,6 +258,7 @@ class InMemoryMessageEnrichmentRepository:
                 lease_expires_at=None,
                 next_retry_at=next_retry_at,
                 updated_at=now,
+                source_edited_at=current.source_edited_at,
             )
             return True
 
@@ -304,6 +313,7 @@ class PostgresMessageEnrichmentRepository:  # pragma: no cover - exercised by Po
                     lease_expires_at=expires,
                     attempts=1,
                     updated_at=now,
+                    source_edited_at=current_edited_at,
                 )
                 .on_conflict_do_nothing(
                     index_elements=["message_id", "enrichment_version"]
@@ -343,6 +353,16 @@ class PostgresMessageEnrichmentRepository:  # pragma: no cover - exercised by Po
                     text=case((stale, null()), else_=MessageEnrichmentRow.text),
                     kind=case((stale, null()), else_=MessageEnrichmentRow.kind),
                     updated_at=now,
+                    # The claim records the revision it is producing
+                    # for: failures keep the retry ladder bound to THIS
+                    # revision (bounded retries — a later claim for the
+                    # same revision advances the same counter), and a
+                    # concurrent claim for the SAME revision sees a
+                    # matching row (never stale) so the active lease is
+                    # respected. A claim for a DIFFERENT (newer)
+                    # revision legitimately supersedes the old
+                    # production.
+                    source_edited_at=current_edited_at,
                 )
             )
             await session.execute(stmt)

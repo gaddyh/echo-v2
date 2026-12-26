@@ -190,3 +190,160 @@ async def test_backed_off_stale_row_is_still_reclaimed(
     assert reclaimed is not None
     assert reclaimed.lease_owner == "owner-2"
     assert reclaimed.attempts == 1
+
+
+async def test_claim_records_the_revision_and_leases_are_respected(
+    session_factory, clean_db
+) -> None:
+    """Lifecycle regression (bug 1): the claim records the revision it
+    is producing for — a concurrent claim for the SAME revision never
+    steals the active lease, and a claim for a NEWER revision
+    legitimately supersedes (the old worker's completion is refused)."""
+    message_id, _ = await _seed_message(session_factory)
+    repo = PostgresMessageEnrichmentRepository(session_factory)
+    edit_time = NOW + timedelta(minutes=5)
+
+    first = await repo.claim(
+        message_id=message_id,
+        enrichment_version=VERSION,
+        owner="worker-a",
+        lease_seconds=300,
+        now=NOW,
+        current_edited_at=None,
+    )
+    assert first is not None and first.lease_owner == "worker-a"
+    assert first.source_edited_at is None, "the claim records the revision"
+
+    # Same revision, concurrent worker: the active lease is respected.
+    await repo.claim(
+        message_id=message_id,
+        enrichment_version=VERSION,
+        owner="worker-b",
+        lease_seconds=300,
+        now=NOW,
+        current_edited_at=None,
+    )
+    row = await repo.get(message_id=message_id, enrichment_version=VERSION)
+    assert row is not None
+    assert row.lease_owner == "worker-a", "the active lease is not stolen"
+    assert row.attempts == 1
+
+    # A newer revision supersedes: fresh budget, new owner, and the
+    # superseded worker's completion is refused.
+    superseded = await repo.claim(
+        message_id=message_id,
+        enrichment_version=VERSION,
+        owner="worker-c",
+        lease_seconds=300,
+        now=edit_time,
+        current_edited_at=edit_time,
+    )
+    assert superseded is not None
+    assert superseded.lease_owner == "worker-c"
+    assert superseded.source_edited_at == edit_time
+    assert not await repo.complete(
+        message_id=message_id,
+        enrichment_version=VERSION,
+        owner="worker-a",
+        kind=EnrichmentKind.MEDIA_SUMMARY,
+        text="obsolete production",
+        model="test",
+        now=edit_time,
+        source_edited_at=None,
+    ), "the superseded worker no longer owns the row"
+
+
+async def test_repeated_failures_for_the_same_revision_are_bounded(
+    session_factory, clean_db
+) -> None:
+    """Lifecycle regression (bug 1): after the revision is recorded on
+    the claim, repeated failures for the SAME revision advance the same
+    attempt ladder — the retries are bounded, never reset to 1."""
+    message_id, _ = await _seed_message(session_factory)
+    repo = PostgresMessageEnrichmentRepository(session_factory)
+
+    first = await repo.claim(
+        message_id=message_id,
+        enrichment_version=VERSION,
+        owner="worker-a",
+        lease_seconds=300,
+        now=NOW,
+        current_edited_at=None,
+    )
+    assert first is not None
+    assert await repo.fail(
+        message_id=message_id,
+        enrichment_version=VERSION,
+        owner="worker-a",
+        error="provider unavailable",
+        next_retry_at=None,
+        terminal=False,
+        now=NOW,
+    )
+    failed = await repo.get(message_id=message_id, enrichment_version=VERSION)
+    assert failed is not None
+    assert failed.source_edited_at is None, "the failure keeps the revision"
+
+    second = await repo.claim(
+        message_id=message_id,
+        enrichment_version=VERSION,
+        owner="worker-b",
+        lease_seconds=300,
+        now=NOW,
+        current_edited_at=None,
+    )
+    assert second is not None
+    assert second.attempts == 2, "the ladder advances for the same revision"
+
+
+async def test_stale_terminal_row_is_reclaimed(session_factory, clean_db) -> None:
+    """Lifecycle regression (bug 2): a TERMINAL row belonging to an
+    older revision is re-claimable — a replaced URL is never
+    permanently blocked by the old revision's terminal failure."""
+    message_id, _ = await _seed_message(session_factory)
+    repo = PostgresMessageEnrichmentRepository(session_factory)
+    edit_time = NOW + timedelta(minutes=5)
+
+    claim = await repo.claim(
+        message_id=message_id,
+        enrichment_version=VERSION,
+        owner="worker-a",
+        lease_seconds=300,
+        now=NOW,
+        current_edited_at=None,
+    )
+    assert claim is not None
+    assert await repo.fail(
+        message_id=message_id,
+        enrichment_version=VERSION,
+        owner="worker-a",
+        error="link unreachable",
+        next_retry_at=None,
+        terminal=True,
+        now=NOW,
+    )
+    terminal = await repo.get(message_id=message_id, enrichment_version=VERSION)
+    assert terminal is not None
+    assert terminal.status is EnrichmentStatus.TERMINAL
+
+    recovered = await repo.claim(
+        message_id=message_id,
+        enrichment_version=VERSION,
+        owner="worker-b",
+        lease_seconds=300,
+        now=edit_time,
+        current_edited_at=edit_time,
+    )
+    assert recovered is not None
+    assert recovered.lease_owner == "worker-b"
+    assert recovered.attempts == 1, "a fresh budget for the new revision"
+    assert await repo.complete(
+        message_id=message_id,
+        enrichment_version=VERSION,
+        owner="worker-b",
+        kind=EnrichmentKind.MEDIA_SUMMARY,
+        text="edited caption | summary",
+        model="test",
+        now=edit_time,
+        source_edited_at=edit_time,
+    )

@@ -349,26 +349,33 @@ class MediaEnrichmentService:
                 current.attempts,
                 current.next_retry_at,
             )
+        # Revision FIRST — the fence governs the whole lifecycle, not
+        # only the completed cache hit: a row (any status) that belongs
+        # to an older message revision is not state at all, so a stale
+        # TERMINAL row or a stale retry backoff can never block the
+        # edited content's enrichment (e.g. an unreachable URL replaced
+        # by a working one).
+        stale = current is not None and not _revision_matches(current, message)
+        if stale:
+            _logger.info(
+                "media enrichment stale revision message_id=%s"
+                " row_source_edited_at=%s message_edited_at=%s — re-producing",
+                message.id,
+                current.source_edited_at if current else None,
+                message.edited_at,
+            )
         if (
             current is not None
             and current.status is EnrichmentStatus.COMPLETED
-            and _revision_matches(current, message)
+            and not stale
         ):
             _logger.info("media enrichment cache hit message_id=%s", message.id)
             return EnrichedMessage(message, current, current.text or message.text or "")
         if (
             current is not None
-            and current.status is EnrichmentStatus.COMPLETED
-            and not _revision_matches(current, message)
+            and current.status is EnrichmentStatus.TERMINAL
+            and not stale
         ):
-            _logger.info(
-                "media enrichment stale revision message_id=%s"
-                " row_source_edited_at=%s message_edited_at=%s — re-producing",
-                message.id,
-                current.source_edited_at,
-                message.edited_at,
-            )
-        if current is not None and current.status is EnrichmentStatus.TERMINAL:
             _logger.warning(
                 "media enrichment terminal message_id=%s error=%s",
                 message.id,
@@ -378,6 +385,7 @@ class MediaEnrichmentService:
         now = datetime.now(timezone.utc)
         if (
             current is not None
+            and not stale
             and current.next_retry_at is not None
             and current.next_retry_at > now
         ):
@@ -638,13 +646,21 @@ class MediaEnrichmentService:
         # window budget: they are already-done work (cached), and
         # consuming budget for them would starve pending records that
         # still need processing.
+        # Revision FIRST (the primary target's fence): a stale row of
+        # ANY status is not state — a stale TERMINAL or backed-off row
+        # never blocks the edited content's link evidence.
+        stale = current is not None and not _revision_matches(current, message)
         if (
             current is not None
             and current.status is EnrichmentStatus.COMPLETED
-            and _revision_matches(current, message)
+            and not stale
         ):
             return current
-        if current is not None and current.status is EnrichmentStatus.TERMINAL:
+        if (
+            current is not None
+            and current.status is EnrichmentStatus.TERMINAL
+            and not stale
+        ):
             return current
         # Window budget gate BEFORE claiming: a deferred message
         # consumes no attempt and stays pending (automatically
@@ -655,6 +671,7 @@ class MediaEnrichmentService:
         now = datetime.now(timezone.utc)
         if (
             current is not None
+            and not stale
             and current.next_retry_at is not None
             and current.next_retry_at > now
         ):

@@ -6,31 +6,39 @@ versioning/caching, or the media download security boundaries (SSRF guard).
 
 ## Revision-aware enrichment (edited messages, Dec 2026)
 
-Enrichment is **revision-aware**: every `message_enrichments` row records
-the message's `edited_at` at production time (`source_edited_at`,
-migration `0100` — NULL = produced from a never-edited message), and a
-COMPLETED row is only a cache hit when its recorded revision matches the
-message's CURRENT `edited_at`. Editing a video caption or replacing a URL
-therefore never serves the stale enrichment to the analyzer:
+Enrichment is **revision-aware across its whole lifecycle**: every
+`message_enrichments` row carries the message revision it belongs to
+(`source_edited_at` — the message's `edited_at`; migration `0100`; NULL =
+a never-edited message), and the recorded revision governs every state
+transition:
 
-- A completed row with a different revision is **stale — never a cache
-  hit**; the claim path reclaims it fresh (attempt budget reset, previous
-  text/kind cleared — they describe different content), the producer
-  re-runs from the edited content, and the new row records the new
-  revision. This also fences the in-flight race: a producer that read
-  pre-edit content completes with the pre-edit revision and can never
-  satisfy the post-edit comparison.
-- TERMINAL rows keep the historical behavior for the primary target (the
-  analyzer receives the message's CURRENT text on that path — an edited
-  caption is served directly); the newsletter link-evidence rows are
-  Newsletter V2 only.
-- Never-edited messages keep the exact historical cache-hit behavior (the
-  fence only ever rejects rows whose recorded revision differs).
+- **Claim**: the claim RECORDS the revision it is producing for. A row
+  from a different revision (any status, backoff or lease) is stale —
+  reclaimed fresh (attempt budget reset, previous text/kind cleared).
+  A row for the SAME revision follows the normal ladder: the attempt
+  counter advances across failures (retries are **bounded**, never
+  reset to 1 by the fence), the retry backoff is respected, and a
+  concurrent claim for the same revision **cannot steal an active
+  lease**. A claim for a newer revision legitimately supersedes an
+  in-flight production (the superseded worker's completion is
+  refused — its revision can never satisfy the post-edit comparison).
+- **Fail/defer**: preserve the claimed revision — the retry ladder and
+  backoff stay bound to the revision they were earned for.
+- **Cache hit / terminal / backoff gate (service)**: the revision is
+  checked FIRST. A COMPLETED row is a cache hit only for its own
+  revision; a TERMINAL row or a retry backoff belonging to an OLDER
+  revision never blocks the edited content (e.g. an unreachable URL
+  replaced by a working one is re-enriched, not permanently blocked);
+  a TERMINAL row for the CURRENT revision keeps the historical
+  behavior (the primary path serves the message's CURRENT text).
+- Never-edited messages keep the exact historical behavior (NULL
+  revisions match NULL — the fence only ever rejects rows whose
+  recorded revision differs).
 - Scope by target: media messages whose caption is served directly
-  (image/document with caption — the analyzer input is the message text)
-  are inherently fresh; the fence matters for the summaries that EMBED
-  the caption (video summaries always include the caption) and for
-  replaced-URL link summaries.
+  (image/document with caption — the analyzer input is the message
+  text) are inherently fresh; the fence matters for the summaries that
+  EMBED the caption (video summaries always include the caption) and
+  for replaced-URL link summaries.
 
 ## Gemini Video Enrichment
 
