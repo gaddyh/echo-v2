@@ -21,10 +21,27 @@ Backend gates (mode-independent, preserved from the legacy processor):
   produces an operational null pair without any analyzer call; a negative
   decision with incomplete media is also nulled and retried when the
   enrichment completes (identical to the legacy security semantics).
+- **Content eligibility** (the 2026-12-25/26 production incident fix:
+  54 of 56 cognitive failures were repeated attempts to analyze
+  contentless ``other`` events, one chat 46 times on the 300 s backoff):
+  a pending message with no analyzable content — empty or
+  whitespace-only text, an unsupported event with no text, or media
+  whose enrichment completed without usable text — is handled without
+  analysis. When the entire pending selection is contentless the batch
+  is committed as the distinct ``skipped_no_analyzable_content``
+  operational outcome (no analyzer call, no assessment rows, never a
+  no_alert decision) through the same validated checkpoint; a mixed
+  batch analyzes the eligible messages only, with the contentless
+  pendings marked processed in the same atomic commit (no eligible
+  message or evidence is lost, and every original message stays in the
+  database). Media whose enrichment may still arrive is NEVER skipped —
+  it keeps the existing enrichment and retry workflow, and whenever
+  incomplete media evidence exists anywhere in the window the gate is
+  disabled entirely, preserving that workflow untouched.
 - **Integrity**: every selected pending message must appear in the
   ``latest_messages`` section of the actual analyzer input
   (:class:`GuardProcessingIntegrityError` otherwise — a message is never
-  marked processed without analysis).
+  marked processed without analysis or an explicit contentless skip).
 
 Operational failures (analyzer exceptions) propagate to the worker —
 nothing is persisted and the batch is retried with backoff.
@@ -73,8 +90,10 @@ from echo_v2.services.media_enrichment import MediaEnrichmentService
 __all__ = [
     "DEFAULT_UNIVERSAL_GUARD_MAX_NEW_MESSAGES",
     "DEFAULT_UNIVERSAL_GUARD_MESSAGE_CAP",
+    "SKIPPED_NO_ANALYZABLE_CONTENT",
     "GuardUniversalPreparedAnalysis",
     "GuardUniversalProcessor",
+    "GuardUniversalSkippedAnalysis",
 ]
 
 _logger = logging.getLogger("echo_v2.services.guard_universal_processor")
@@ -82,6 +101,22 @@ _logger = logging.getLogger("echo_v2.services.guard_universal_processor")
 DEFAULT_UNIVERSAL_GUARD_TIMEZONE = "Asia/Jerusalem"
 DEFAULT_UNIVERSAL_GUARD_MESSAGE_CAP = 50
 DEFAULT_UNIVERSAL_GUARD_MAX_NEW_MESSAGES = 40
+
+#: The distinct operational outcome recorded for a batch whose entire
+#: pending selection has no analyzable content (Echo production incident
+#: 2026-12-25/26: 54 of 56 cognitive failures were repeated attempts to
+#: analyze contentless ``other`` events — one chat retried 46 times on
+#: the fixed 300 s backoff). A skipped batch is NEVER recorded as a
+#: successful AI assessment or as a no_alert decision: no assessment
+#: rows are persisted, no analyzer call is made, and the contentless
+#: messages are marked Guard-processed through the same validated
+#: checkpoint as an analysis (nothing is lost or silently discarded).
+SKIPPED_NO_ANALYZABLE_CONTENT = "skipped_no_analyzable_content"
+
+#: Enrichment states whose media evidence may still arrive — messages in
+#: these states stay in the analyzer input and keep the existing
+#: enrichment and retry workflow (never a contentless skip).
+_AWAITING_ENRICHMENT_STATES = ("pending", "processing", "failed")
 
 
 class ChildTimezoneResolver(Protocol):
@@ -100,6 +135,59 @@ class GuardUniversalPreparedAnalysis:
     # judge jobs atomically with them. Empty for non-cognitive modes and
     # when the Cognitive Judge is disabled.
     judge_situations: tuple[dict[str, Any], ...] = ()
+    # Pending messages deterministically excluded from the analyzer input
+    # because they carry no analyzable content (empty/whitespace text,
+    # unsupported events with no text) while the remaining pendings were
+    # analyzed normally — a mixed batch. The commit marks them processed
+    # together with the analyzed selection in the same atomic checkpoint.
+    skipped_contentless_message_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class GuardUniversalSkippedAnalysis:
+    """A batch with no analyzable content — handled without any analyzer.
+
+    Every pending message in the batch is contentless (empty or
+    whitespace-only text with no enrichable media pending). The worker
+    commits the messages as handled through the normal validated
+    checkpoint and records the distinct ``skipped_no_analyzable_content``
+    operational outcome — never an assessment row, never a no_alert
+    decision, and zero analyzer/model calls.
+    """
+
+    conversation: SimpleConversation
+    skipped_message_ids: tuple[str, ...]
+    reason: str = SKIPPED_NO_ANALYZABLE_CONTENT
+
+
+def _partition_pending_by_content(
+    conversation: SimpleConversation,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Split the pending selection into (analyzable, contentless) ids.
+
+    A pending message is analyzable when its effective text (after the
+    builder's enrichment pass) contains at least one non-whitespace
+    character, OR its media enrichment may still produce text
+    (pending/processing/failed — the existing enrichment and retry
+    workflow owns it; it stays in the analyzer input). A message with
+    no analyzable content and no enrichable media pending — an empty or
+    whitespace-only text message, an unsupported ``other`` event with no
+    text, or media whose enrichment completed without usable text — is
+    contentless: handled without analysis, never discarded (the row
+    stays in the database and is marked Guard-processed).
+    """
+    by_id = {message.id: message for message in conversation.messages}
+    analyzable: list[str] = []
+    contentless: list[str] = []
+    for message_id in conversation.pending_message_ids:
+        message = by_id[message_id]
+        if message.text.strip() or message.enrichment_status in (
+            _AWAITING_ENRICHMENT_STATES
+        ):
+            analyzable.append(message_id)
+        else:
+            contentless.append(message_id)
+    return tuple(analyzable), tuple(contentless)
 
 
 def _media_diagnostics(conversation: SimpleConversation) -> dict[str, object]:
@@ -168,7 +256,7 @@ class GuardUniversalProcessor:
         as_of: datetime | None = None,
         target_version: int | None = None,
         chat_name: str | None = None,
-    ) -> GuardUniversalPreparedAnalysis | None:
+    ) -> GuardUniversalPreparedAnalysis | GuardUniversalSkippedAnalysis | None:
         observed_at = _aware_utc(as_of or datetime.now(timezone.utc))
         _logger.info(
             "universal processor start child_user_id=%s chat_id=%s as_of=%s",
@@ -224,8 +312,37 @@ class GuardUniversalProcessor:
                 reason="incomplete_media_evidence",
                 summary="Media evidence is not available yet.",
             )
+        eligible_ids, contentless_ids = _partition_pending_by_content(conversation)
+        if contentless_ids and not conversation.incomplete_media_evidence:
+            # Deterministic content-eligibility gate (Echo production
+            # incident 2026-12-25/26: 54 of 56 cognitive failures were
+            # repeated attempts to analyze contentless ``other`` events,
+            # one chat 46 times). A pending message with no analyzable
+            # content — empty/whitespace text, an unsupported event with
+            # no text, or media whose enrichment completed with no usable
+            # text — is handled without analysis. Media whose enrichment
+            # may still arrive is NEVER skipped here: it keeps the
+            # existing enrichment and retry workflow (and whenever any
+            # incomplete media evidence exists in the window the gate is
+            # disabled entirely, preserving that workflow untouched).
+            if not eligible_ids:
+                return GuardUniversalSkippedAnalysis(
+                    conversation=conversation,
+                    skipped_message_ids=contentless_ids,
+                )
+            # Mixed batch: analyze the eligible selection only — the
+            # analyzer input carries exactly the eligible pendings (the
+            # builder re-validates them), no eligible message or
+            # evidence is lost, and the contentless pendings are marked
+            # processed in the same atomic commit as the analysis.
+            analyzed_conversation = replace(
+                conversation, pending_message_ids=eligible_ids
+            )
+        else:
+            analyzed_conversation = conversation
+            contentless_ids = ()
         universal_input = build_universal_input(
-            conversation, identity_mode=self._identity_mode
+            analyzed_conversation, identity_mode=self._identity_mode
         )
         try:
             run = await self._analyzer.analyze_with_raw(universal_input)
@@ -293,6 +410,11 @@ class GuardUniversalProcessor:
         # records stage/call/token telemetry; the Universal analyzer sets
         # none) — merged ahead of the media-retry contract keys.
         batch = dict(run.batch_diagnostics or {})
+        if contentless_ids:
+            # Mixed batch: record the deterministic contentless skip as an
+            # operational dimension on the persisted assessments (never a
+            # decision input) — a count, never content.
+            batch["skipped_no_analyzable_content_messages"] = len(contentless_ids)
         security = replace(
             adapted.security,
             diagnostics={**adapted.security.diagnostics, **batch, **media},
@@ -310,6 +432,7 @@ class GuardUniversalProcessor:
             judge_situations=tuple(
                 dict(situation) for situation in run.judge_situations or ()
             ),
+            skipped_contentless_message_ids=contentless_ids,
         )
 
     def _operational_null(

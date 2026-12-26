@@ -416,6 +416,14 @@ surfaces. For AI-cost metric semantics, see
   events carry `analyzer=cognitive` plus `cognitive_*` metadata (or
   `cognitive_shadow_*` in shadow mode, where the Universal analyzer stays
   authoritative and no additional notifications are generated).
+  Contentless batches (empty or whitespace-only text, unsupported
+  events with no text) are handled without any analyzer call and are
+  NEVER recorded as assessments or no_alert decisions: they commit the
+  distinct `skipped_no_analyzable_content` outcome, and the Guard
+  section reports their windowed totals (batches and messages) from
+  `guard.analysis.skipped` events — aggregate counts only, never
+  message content. Genuine technical failures remain visible and
+  retried as before.
   Valid-but-unresolved `requires_review` outcomes persist as
   operational-null assessments with the existing `semantic_uncertainty`
   diagnostics marker — they surface in the Guard analysis section's

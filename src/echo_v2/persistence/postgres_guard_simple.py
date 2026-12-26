@@ -593,6 +593,65 @@ class PostgresGuardSimpleAssessmentRepository:
                 await session.rollback()
                 raise
 
+    async def commit_skipped_no_analyzable_content(
+        self,
+        *,
+        child_user_id: str,
+        chat_id: str,
+        processed_message_ids: list[str],
+        analyzed_at: datetime,
+    ) -> BatchCommitOutcome:
+        """Atomically mark a contentless batch as handled — no analysis.
+
+        A batch whose entire pending selection has no analyzable content
+        (empty/whitespace text, unsupported events with no text) is
+        handled without invoking any analyzer: NO assessment rows, NO
+        judge jobs and NO decision are persisted — only the processing
+        checkpoint (mark the selected pendings with the rowcount
+        validation, reschedule the remaining backlog or drain) advances,
+        in ONE transaction (a failure rolls back the marking).
+        Serialized by the per-(child, chat) advisory lock the worker
+        holds across processing.
+        """
+        async with self._session_factory() as session:
+            try:
+                state = (
+                    await session.execute(
+                        select(GuardChatStateRow)
+                        .where(
+                            GuardChatStateRow.child_user_id == child_user_id,
+                            GuardChatStateRow.chat_id == chat_id,
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if state is None:
+                    await session.rollback()
+                    return BatchCommitOutcome("missing", None, None, "missing", 0)
+                # A contentless skip is not a semantic decision: the last
+                # recorded parent_should_know is PRESERVED exactly (never
+                # reset to null by handling contentless events) — a skip
+                # following a positive assessment must not clear it.
+                checkpoint_status, remaining = await _advance_checkpoint_in_session(
+                    session,
+                    child_user_id=child_user_id,
+                    chat_id=chat_id,
+                    processed_message_ids=processed_message_ids,
+                    analyzed_at=analyzed_at,
+                    parent_should_know=state.last_parent_should_know,
+                )
+                await session.commit()
+                return BatchCommitOutcome(
+                    "skipped_no_analyzable_content",
+                    None,
+                    None,
+                    checkpoint_status,
+                    remaining,
+                )
+            except Exception:
+                await session.rollback()
+                raise
+
     async def commit_newsletter_outcome(
         self,
         *,

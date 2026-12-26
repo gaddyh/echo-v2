@@ -2954,6 +2954,21 @@ class OpsCenterService:
             """,
             {"since": since},
         )
+        skipped_contentless = await self._one(
+            session,
+            """
+            SELECT count(*) AS skipped_batches,
+                   coalesce(sum(CASE WHEN metadata->>'skipped_message_count'
+                                     ~ '^[0-9]+$'
+                                THEN (metadata->>'skipped_message_count')::bigint
+                                ELSE 0 END), 0) AS skipped_messages
+              FROM pipeline_events
+             WHERE pipeline = 'guard_analysis'
+               AND event_name = 'guard.analysis.skipped'
+               AND created_at >= :since
+            """,
+            {"since": since},
+        )
         return {
             "available": True,
             "security": security,
@@ -2970,6 +2985,7 @@ class OpsCenterService:
             "ai_call_attempts": ai_attempts,
             "ai_execution_metrics": ai_execution_metrics,
             "analysis_events": analysis_events,
+            "skipped_contentless": skipped_contentless,
             "unrecovered_analysis_failures": unrecovered_failures["unrecovered"],
             "scheduled": scheduled,
             "legacy_attempts": legacy_attempts,

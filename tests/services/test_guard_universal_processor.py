@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from echo_v2.domain.chat import Message
+from echo_v2.domain.media_enrichment import EnrichmentStatus
 from echo_v2.persistence.chat_repositories import InMemoryMessageRepository
 from echo_v2.persistence.guard_repositories import InMemoryGuardChatStateRepository
 from echo_v2.persistence.guard_simple_repositories import (
@@ -34,6 +35,7 @@ from echo_v2.services.guard_universal_analyzer import (
 from echo_v2.services.guard_universal_processor import (
     GuardUniversalPreparedAnalysis,
     GuardUniversalProcessor,
+    GuardUniversalSkippedAnalysis,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -695,3 +697,337 @@ async def test_legacy_delivery_failure_marks_and_propagates() -> None:
     harness.worker.set_delivery(delivery)
     assert await harness.worker.run_once() is True
     assert delivery.failures
+
+
+# --- Deterministic content-eligibility gate (production incident
+# 2026-12-25/26: 54 of 56 cognitive failures were repeated attempts to
+# analyze contentless `other` events, one chat 46 times) -------------------
+
+
+class StaticMediaEnrichment:
+    """Enriches only the contentless (media-shaped) messages with a fixed
+    status and effective text — plain text messages pass through."""
+
+    def __init__(self, *, status: EnrichmentStatus, text: str) -> None:
+        self.status = status
+        self.text = text
+
+    async def enrich(self, messages):
+        from echo_v2.domain.media_enrichment import (
+            MessageEnrichment,
+        )
+        from echo_v2.services.media_enrichment import EnrichedMessage
+
+        return [
+            EnrichedMessage(
+                message=item,
+                enrichment=MessageEnrichment(
+                    message_id=item.id,
+                    enrichment_version="test-media",
+                    status=self.status,
+                    next_retry_at=item.timestamp + timedelta(minutes=5)
+                    if self.status is EnrichmentStatus.PENDING and item.timestamp
+                    else None,
+                ),
+                effective_text=self.text,
+            )
+            for item in messages
+            if not (item.text or "").strip()
+        ]
+
+
+async def seed_production_incident_shape() -> InMemoryMessageRepository:
+    """The exact 46-failure batch shape: six ordinary, already-processed
+    context messages of the same day and ONE pending inbound `other`
+    event with no text."""
+    repo = InMemoryMessageRepository()
+    for i in range(6):
+        await repo.save(
+            message(f"c{i}", NOW - timedelta(minutes=59 - i), text=f"ordinary-{i}")
+        )
+    await repo.mark_guard_processed(
+        [f"c{i}" for i in range(6)], processed_at=NOW - timedelta(minutes=30)
+    )
+    await repo.save(message("e0", NOW - timedelta(minutes=1), text=""))
+    return repo
+
+
+async def test_production_contentless_other_event_skipped_zero_calls() -> None:
+    """The original 46-failure case: a single contentless `other` event
+    pending after ordinary context. The analyzer is NEVER invoked (zero
+    model calls) and the batch is returned as a distinct skip outcome —
+    never an assessment, never a no_alert decision."""
+    analyzer = StubUniversalAnalyzer()
+    messages = await seed_production_incident_shape()
+    processor = make_processor(analyzer, messages=messages)
+    prepared = await processor.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id="chat@c.us",
+        child_name="Noa",
+    )
+    assert isinstance(prepared, GuardUniversalSkippedAnalysis)
+    assert prepared.reason == "skipped_no_analyzable_content"
+    assert prepared.skipped_message_ids == ("e0",)
+    assert prepared.conversation.pending_message_ids == ("e0",)
+    assert analyzer.calls == []
+
+
+async def test_whitespace_only_text_is_skipped() -> None:
+    analyzer = StubUniversalAnalyzer()
+    messages = await seed_private_chat(count=2, text="   \n\t ")
+    processor = make_processor(analyzer, messages=messages)
+    prepared = await processor.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id="chat@c.us",
+        child_name="Noa",
+    )
+    assert isinstance(prepared, GuardUniversalSkippedAnalysis)
+    assert set(prepared.skipped_message_ids) == {"m0", "m1"}
+    assert analyzer.calls == []
+
+
+async def test_empty_unsupported_event_batch_is_skipped() -> None:
+    analyzer = StubUniversalAnalyzer()
+    messages = await seed_group_chat(count=3, text="")
+    processor = make_processor(analyzer, messages=messages)
+    prepared = await processor.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id="group@g.us",
+        child_name="Noa",
+    )
+    assert isinstance(prepared, GuardUniversalSkippedAnalysis)
+    assert set(prepared.skipped_message_ids) == {"m0", "m1", "m2"}
+    assert analyzer.calls == []
+
+
+async def test_media_awaiting_enrichment_preserves_the_existing_workflow() -> None:
+    """A pending media message whose enrichment may still arrive is
+    NEVER contentless-skipped: it keeps the existing enrichment and
+    retry workflow — here the pre-gate media deferral (incomplete
+    evidence with no usable text), byte-identical to the behavior
+    before the gate existed."""
+    analyzer = StubUniversalAnalyzer(parent_should_know=False)
+    messages = InMemoryMessageRepository()
+    await messages.save(message("media0", NOW - timedelta(minutes=2), text=""))
+    processor = make_processor(
+        analyzer, messages=messages, enrichment=PendingMediaEnrichment()
+    )
+    prepared = await processor.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id="chat@c.us",
+        child_name="Noa",
+    )
+    assert prepared is not None
+    assert not isinstance(prepared, GuardUniversalSkippedAnalysis)
+    assert prepared.security_assessment.reason == "incomplete_media_evidence"
+    assert prepared.security_assessment.diagnostics["retryable_media_evidence"]
+    assert analyzer.calls == []
+
+
+async def test_enriched_media_with_usable_content_is_analyzed_normally() -> None:
+    analyzer = StubUniversalAnalyzer()
+    messages = InMemoryMessageRepository()
+    await messages.save(message("media0", NOW - timedelta(minutes=2), text=""))
+    processor = make_processor(
+        analyzer,
+        messages=messages,
+        enrichment=StaticMediaEnrichment(
+            status=EnrichmentStatus.COMPLETED, text="תיאור המדיה"
+        ),
+    )
+    prepared = await processor.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id="chat@c.us",
+        child_name="Noa",
+    )
+    assert prepared is not None
+    assert not isinstance(prepared, GuardUniversalSkippedAnalysis)
+    assert len(analyzer.calls) == 1
+    assert "media0" in prepared.universal_input.latest_message_ids
+
+
+async def test_media_enrichment_completed_without_text_is_contentless() -> None:
+    """Terminal enrichment with no usable text: nothing more can arrive —
+    the message is contentless and skipped (the media workflow is done
+    with it, so the skip cannot lose evidence)."""
+    analyzer = StubUniversalAnalyzer()
+    messages = InMemoryMessageRepository()
+    await messages.save(message("media0", NOW - timedelta(minutes=2), text=""))
+    processor = make_processor(
+        analyzer,
+        messages=messages,
+        enrichment=StaticMediaEnrichment(status=EnrichmentStatus.COMPLETED, text=""),
+    )
+    prepared = await processor.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id="chat@c.us",
+        child_name="Noa",
+    )
+    assert isinstance(prepared, GuardUniversalSkippedAnalysis)
+    assert prepared.skipped_message_ids == ("media0",)
+    assert analyzer.calls == []
+
+
+async def test_mixed_batch_analyzes_eligible_and_carries_skip_ids() -> None:
+    """A mixed batch analyzes every eligible message (none lost) and
+    carries the contentless ids so the commit marks them handled in the
+    same atomic checkpoint."""
+    analyzer = StubUniversalAnalyzer()
+    messages = InMemoryMessageRepository()
+    await messages.save(message("t0", NOW - timedelta(minutes=3), text="משהו מדאיג"))
+    await messages.save(message("e0", NOW - timedelta(minutes=2), text=""))
+    await messages.save(message("t1", NOW - timedelta(minutes=1), text="עוד טקסט"))
+    processor = make_processor(analyzer, messages=messages)
+    prepared = await processor.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id="chat@c.us",
+        child_name="Noa",
+    )
+    assert prepared is not None
+    assert not isinstance(prepared, GuardUniversalSkippedAnalysis)
+    assert len(analyzer.calls) == 1
+    # The analyzer input carries exactly the eligible pendings.
+    assert prepared.universal_input.latest_message_ids == ("t0", "t1")
+    # The full pending selection is preserved for the marking commit.
+    assert set(prepared.conversation.pending_message_ids) == {"t0", "e0", "t1"}
+    assert prepared.skipped_contentless_message_ids == ("e0",)
+    # The persisted assessments record the skip as an operational count.
+    assert (
+        prepared.security_assessment.diagnostics[
+            "skipped_no_analyzable_content_messages"
+        ]
+        == 1
+    )
+    assert (
+        prepared.exposure_assessment.diagnostics[
+            "skipped_no_analyzable_content_messages"
+        ]
+        == 1
+    )
+
+
+async def test_incomplete_media_evidence_disables_the_gate() -> None:
+    """Whenever incomplete media evidence exists in the window the gate
+    is disabled: the existing enrichment and retry workflow owns the
+    batch (the analyzer runs exactly as before, contentless pendings
+    included)."""
+    analyzer = StubUniversalAnalyzer(parent_should_know=False)
+    messages = InMemoryMessageRepository()
+    await messages.save(message("t0", NOW - timedelta(minutes=3), text="הקשר רגיל"))
+    await messages.save(message("media0", NOW - timedelta(minutes=2), text=""))
+    processor = make_processor(
+        analyzer, messages=messages, enrichment=PendingMediaEnrichment()
+    )
+    prepared = await processor.process_with_context(
+        child_user_id="child",
+        connection_id="connection",
+        chat_id="chat@c.us",
+        child_name="Noa",
+    )
+    assert prepared is not None
+    assert not isinstance(prepared, GuardUniversalSkippedAnalysis)
+    assert len(analyzer.calls) == 1
+
+
+async def test_worker_skips_contentless_batch_zero_calls_no_assessments() -> None:
+    """End-to-end worker path for the original 46-failure case: the
+    messages are marked handled through the validated checkpoint, no
+    assessment rows exist, the schedule drains, and a second poll makes
+    no analyzer call."""
+    harness = WorkerHarness()
+    for i in range(6):
+        await harness.messages.save(
+            message(f"c{i}", NOW - timedelta(minutes=59 - i), text=f"ordinary-{i}")
+        )
+    await harness.messages.mark_guard_processed(
+        [f"c{i}" for i in range(6)], processed_at=NOW - timedelta(minutes=30)
+    )
+    await harness.messages.save(message("e0", NOW - timedelta(minutes=1), text=""))
+    await harness.states.upsert_on_message(
+        child_user_id="child",
+        chat_id="chat@c.us",
+        observed_at=NOW,
+        next_analysis_at=NOW,
+        pending_since=NOW,
+        connection_id="connection",
+        is_group=False,
+    )
+    assert await harness.worker.run_once() is True
+    assert harness.analyzer.calls == []
+    assert harness.assessments.assessments == []
+    assert harness.exposure_assessments.assessments == []
+    # The contentless message is marked handled and the schedule drains.
+    pending = await harness.messages.count_pending_for_guard(
+        user_id="child", chat_id="chat@c.us"
+    )
+    assert pending == 0
+    state = await harness.states.get("child", "chat@c.us")
+    assert state is not None
+    assert state.next_analysis_at is None
+    assert not await harness.worker.run_once()
+    assert harness.analyzer.calls == []
+
+
+async def test_worker_mixed_batch_marks_contentless_in_same_commit() -> None:
+    harness = WorkerHarness()
+    await harness.messages.save(
+        message("t0", NOW - timedelta(minutes=2), text="משהו מדאיג")
+    )
+    await harness.messages.save(message("e0", NOW - timedelta(minutes=1), text=""))
+    await harness.states.upsert_on_message(
+        child_user_id="child",
+        chat_id="chat@c.us",
+        observed_at=NOW,
+        next_analysis_at=NOW,
+        pending_since=NOW,
+        connection_id="connection",
+        is_group=False,
+    )
+    assert await harness.worker.run_once()
+    assert len(harness.analyzer.calls) == 1
+    assert len(harness.assessments.assessments) == 1
+    pending = await harness.messages.count_pending_for_guard(
+        user_id="child", chat_id="chat@c.us"
+    )
+    assert pending == 0
+
+
+async def test_skip_preserves_previous_positive_decision() -> None:
+    """A contentless skip is not a semantic decision: after a positive
+    assessment commits (last_parent_should_know=True), handling a later
+    contentless batch must preserve that value — never reset it to
+    null — so the Ops Center and downstream consumers keep seeing the
+    chat's last semantic decision."""
+    harness = WorkerHarness()
+    await harness.seed()
+    assert await harness.worker.run_once() is True
+    state = await harness.states.get("child", "chat@c.us")
+    assert state is not None
+    assert state.last_parent_should_know is True
+    calls_after_alert = len(harness.analyzer.calls)
+    # A later contentless event arrives and is handled without analysis.
+    await harness.messages.save(message("e0", NOW + timedelta(minutes=1), text=""))
+    await harness.states.upsert_on_message(
+        child_user_id="child",
+        chat_id="chat@c.us",
+        observed_at=NOW + timedelta(minutes=1),
+        next_analysis_at=NOW + timedelta(minutes=1),
+        pending_since=NOW + timedelta(minutes=1),
+        connection_id="connection",
+        is_group=False,
+    )
+    assert await harness.worker.run_once() is True
+    assert harness.analyzer.calls == harness.analyzer.calls[:calls_after_alert]
+    assert len(harness.analyzer.calls) == calls_after_alert
+    state = await harness.states.get("child", "chat@c.us")
+    assert state is not None
+    # PRESERVED — not reset to None by the contentless skip.
+    assert state.last_parent_should_know is True
+    assert state.last_decision is not None
