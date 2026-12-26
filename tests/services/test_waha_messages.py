@@ -850,3 +850,99 @@ def test_extract_media_returns_none_on_bad_json() -> None:
     row = _row({"Info": _info()})
     object.__setattr__(row, "data", "not json")
     assert extract_media(row) is None
+
+
+# --- Privacy-safe edit recovery fields ---------------------------------------
+
+
+def test_encrypted_edit_recovery_fields_are_extracted() -> None:
+    """An encrypted edit carries privacy-safe recovery fields (the
+    opaque target id, the protocol edit timestamp and the CIPHERTEXT
+    envelope) so a future authorized re-processing — a decryption
+    capability — has its source: the agent deletes its GOWS-side rows
+    after ACK, and in stable mode the sanitized row keeps exactly
+    these fields."""
+    from echo_v2.services.waha_messages import parse_envelope_fields
+
+    fields = parse_envelope_fields(_encrypted_edit_row().data)
+    assert fields.suppress_reason == "edit_encrypted"
+    assert fields.edit_recovery == {
+        "target": "3AF0",
+        "edited_at_ms": 1795718131000,
+        "secret_enc_type": "MESSAGE_EDIT",
+        "enc_payload": "aGVsbG8=",
+        "enc_iv": "AAAAAAAAAAAAAAAA",
+    }
+
+
+def test_encrypted_edit_recovery_falls_back_to_msg_bot_info_target() -> None:
+    """The marker-less encrypted form (no ``targetMessageKey``) resolves
+    the recovery target through ``MsgBotInfo.EditTargetID``."""
+    from echo_v2.services.waha_messages import parse_envelope_fields
+
+    row = _row(
+        {
+            "Info": _info(
+                Chat="120363430286107515@g.us",
+                Type="text",
+                Edit="1",
+                MsgBotInfo={
+                    "EditTargetID": "FALLBACK-1",
+                    "EditSenderTimestampMS": "1795718139000",
+                },
+            ),
+            "Message": {
+                "secretEncryptedMessage": {
+                    "secretEncType": "MESSAGE_EDIT",
+                    "encPayload": "Y2lwaGVydGV4dA==",
+                    "encIV": "AQIDBAUG",
+                }
+            },
+            "IsReal": False,
+        }
+    )
+    fields = parse_envelope_fields(row.data)
+    assert fields.suppress_reason == "edit_encrypted"
+    assert fields.edit_recovery is not None
+    assert fields.edit_recovery["target"] == "FALLBACK-1"
+    assert fields.edit_recovery["edited_at_ms"] == 1795718139000
+    assert fields.edit_recovery["enc_payload"] == "Y2lwaGVydGV4dA=="
+
+
+def test_unresolved_protocol_edit_recovery_has_no_content() -> None:
+    """A protocol edit with an outcome code carries ONLY the opaque
+    target id and protocol timestamp in its recovery fields — the
+    unvalidated replacement content is never retained."""
+    from echo_v2.services.waha_messages import parse_envelope_fields
+
+    fields = parse_envelope_fields(_edit_envelope({}).data)
+    assert fields.suppress_reason == "edit_unresolved"
+    assert fields.edit_recovery == {"target": "3AF0", "edited_at_ms": 1795718131000}
+
+
+def test_applicable_and_missing_target_edits_have_no_recovery() -> None:
+    """Only outcome-coded edits carry recovery fields: an applicable
+    edit needs none (it applied), and a missing-target edit has
+    nothing recoverable to retain."""
+    from echo_v2.services.waha_messages import parse_envelope_fields
+
+    applied = parse_envelope_fields(_edit_row().data)
+    assert applied.edit_target_id == "3AF0"
+    assert applied.edit_recovery is None
+
+    missing = parse_envelope_fields(
+        _row(
+            {
+                "Info": _bot_info(),
+                "Message": {
+                    "protocolMessage": {
+                        "type": "MESSAGE_EDIT",
+                        "editedMessage": {"conversation": "x"},
+                    }
+                },
+                "IsReal": False,
+            }
+        ).data
+    )
+    assert missing.suppress_reason == "edit_missing_target"
+    assert missing.edit_recovery is None

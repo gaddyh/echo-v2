@@ -460,10 +460,23 @@ WhatsApp chat ID stays the identity:
     audio, poll — or unrecognized keys) or `edit_malformed`
     (structurally invalid payload). Each outcome records one
     `waha.edit.outcome` pipeline event (dimensions only: outcome code
-    and chat namespace) and a structured log line; retrying is
-    pointless (the classification is deterministic for the stored
-    payload) and the raw envelope stays in the inbox row for any
-    future authorized re-processing. A `None` text reaching the
+    and chat namespace) and a structured log line, recorded BEFORE the
+    claim completes (durable-by-ordering: a crash or telemetry failure
+    between the two leaves the row retryable — the diagnostic is
+    replayed at-least-once, never lost); retrying is pointless (the
+    classification is deterministic for the stored payload). Recovery
+    sources differ BY MODE — the agent deletes its GOWS-side rows after
+    ACK, so Echo's inbox row is the only copy: legacy mode retains the
+    complete raw envelope in the inbox row (full re-processing
+    possible); stable mode retains only the privacy-safe
+    `EchoStable.edit_recovery` fields (opaque target id, protocol edit
+    timestamp and — for encrypted edits — the CIPHERTEXT envelope,
+    which is what a future decryption capability would need), so
+    encrypted edits are genuinely recoverable while the other
+    non-applicable classes are NOT (their unvalidated replacement
+    content is never retained — recovery would require a future
+    privacy-reviewed envelope-retention decision; documented
+    limitation). A `None` text reaching the
     application layer with a resolved target is a parser-contract
     violation that fails loudly (retried, visibly failed), never a
     silent `stale` no-op. Verified identical for private, group and

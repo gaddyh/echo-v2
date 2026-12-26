@@ -16,7 +16,10 @@ that can never be applied (an unresolvable target identifier,
 end-to-end-encrypted replacement content, an unsupported content
 format, a malformed payload) completes its claim with a distinct
 ``edit_*`` outcome code and a pipeline event — never counted as
-history-sync or contentless protocol traffic.
+history-sync or contentless protocol traffic. Every terminal edit
+outcome records its event BEFORE completing the claim (durable-by-
+ordering: a crash or telemetry failure leaves the row retryable, never
+a silently missing diagnostic).
 """
 
 from __future__ import annotations
@@ -100,6 +103,23 @@ class WahaMessageConsumer:
                 "waha edit telemetry failed event_name=%s", event.event_name
             )
 
+    async def _record_edit_outcome_event(self, event: PipelineEvent) -> None:
+        """Durably record an edit-outcome diagnostic.
+
+        Unlike best-effort telemetry, a FAILURE here propagates: the
+        claim is not completed, the row stays retryable and visibly
+        failed, so an unresolved edit can never silently disappear from
+        the operational counters (a crash between recording and
+        completion replays the event at-least-once — the retry may
+        then record a ``stale`` outcome instead of ``applied`` when the
+        edit's ordering guard makes the re-application a no-op).
+        A consumer without a telemetry sink (``pipeline_events=None``)
+        skips the event — there is nothing to make durable.
+        """
+        if self._pipeline_events is None:
+            return
+        await self._pipeline_events.record(event)
+
     async def _warn_on_stale_backlog(self, now: float) -> None:
         """Media CDN URLs expire (~hours): a growing pending age is urgent.
 
@@ -133,23 +153,25 @@ class WahaMessageConsumer:
         that explicit outcome, a structured log line and a diagnostic
         pipeline event — the row is never routed, never retried (the
         classification is deterministic for the stored payload) and
-        never counted as history-sync or contentless traffic.
+        never counted as history-sync or contentless traffic. The event
+        is recorded BEFORE the completion (durable-by-ordering): a
+        crash or telemetry failure between the two leaves the row
+        retryable instead of silently dropping the diagnostic.
         """
         outcome = event.suppress_reason
         assert outcome is not None
-        chat_id = event.chat_id
-        if not await self._repository.complete_claimed(item):
-            raise RuntimeError(
-                "WAHA message claim was lost or the revision advanced before completion"
-            )
-        await self._record_event(
+        await self._record_edit_outcome_event(
             PipelineEvent(
                 event_name="waha.edit.outcome",
                 pipeline="waha_ingestion",
                 status=outcome,
-                metadata={"chat_namespace": _chat_namespace(chat_id)},
+                metadata={"chat_namespace": _chat_namespace(event.chat_id)},
             )
         )
+        if not await self._repository.complete_claimed(item):
+            raise RuntimeError(
+                "WAHA message claim was lost or the revision advanced before completion"
+            )
         _logger.info(
             "waha message edit completed with diagnostic outcome "
             "session=%s message_id=%s outcome=%s",
@@ -184,8 +206,12 @@ class WahaMessageConsumer:
                     # event — never routed, never counted as history
                     # sync or contentless protocol traffic. Retrying is
                     # pointless (the classification is deterministic for
-                    # the stored payload); the raw envelope stays in the
-                    # inbox row for any future authorized re-processing.
+                    # the stored payload). Recovery sources: legacy mode
+                    # retains the complete raw envelope in the inbox
+                    # row; stable mode retains only the privacy-safe
+                    # ``EchoStable.edit_recovery`` fields (the agent
+                    # deletes its GOWS-side rows after ACK — Echo's
+                    # inbox row is the only copy).
                     await self._complete_edit_outcome(item, event)
                     processed += 1
                     continue
@@ -213,7 +239,11 @@ class WahaMessageConsumer:
                     # RETRIED through the claim/lease machinery — an
                     # edit is never silently dropped, and a permanently
                     # missing target surfaces as a visible failed row
-                    # plus a retry-exhausted diagnostic event.
+                    # plus a retry-exhausted diagnostic event. Every
+                    # terminal outcome (applied/stale) records its
+                    # structured outcome event BEFORE the claim
+                    # completes, so a crash or telemetry failure never
+                    # drops it from the operational counters.
                     connection = await self._connections.get_by_provider_id(
                         _PROVIDER, item.message.session
                     )
@@ -228,12 +258,12 @@ class WahaMessageConsumer:
                         connection_id=connection.id,
                     )
                     if status == "missing":
-                        await self._repository.mark_failed(
-                            item,
-                            "edit target not yet ingested — will retry",
-                        )
                         if item.attempt_count >= self._max_attempts:
-                            await self._record_event(
+                            # The exhaustion diagnostic is recorded
+                            # BEFORE the terminal failure marking —
+                            # durable-by-ordering, exactly like the
+                            # outcome events.
+                            await self._record_edit_outcome_event(
                                 PipelineEvent(
                                     event_name="waha.edit.retry_exhausted",
                                     pipeline="waha_ingestion",
@@ -254,7 +284,23 @@ class WahaMessageConsumer:
                                 item.message.message_id,
                                 item.attempt_count,
                             )
+                        await self._repository.mark_failed(
+                            item,
+                            "edit target not yet ingested — will retry",
+                        )
                         continue
+                    await self._record_edit_outcome_event(
+                        PipelineEvent(
+                            event_name="waha.edit.outcome",
+                            pipeline="waha_ingestion",
+                            status=status,
+                            metadata={
+                                "chat_namespace": _chat_namespace(event.chat_id),
+                                "empty_content": status == "applied"
+                                and event.text == "",
+                            },
+                        )
+                    )
                     if not await self._repository.complete_claimed(item):
                         raise RuntimeError(
                             "WAHA message claim was lost or the revision advanced "

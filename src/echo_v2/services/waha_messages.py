@@ -226,19 +226,28 @@ def _edited_message(message: dict[str, Any]) -> dict[str, Any] | None:
     return edited if isinstance(edited, dict) else None
 
 
-def _protocol_edit_timestamp(message: dict[str, Any]) -> datetime | None:
-    """The WhatsApp edit timestamp of a MESSAGE_EDIT (``timestampMs``,
-    epoch milliseconds — GOWS serializes int64 fields as digit strings,
-    coerced exactly like ``fileLength``). The authoritative ordering key
-    for edit application; ``None`` when absent (the caller falls back
-    to the row's own timestamp)."""
+def _protocol_edit_timestamp_ms(message: dict[str, Any]) -> int | None:
+    """The raw WhatsApp edit timestamp of a MESSAGE_EDIT
+    (``protocolMessage.timestampMs``, epoch milliseconds — GOWS
+    serializes int64 fields as digit strings, coerced exactly like
+    ``fileLength``); ``None`` when absent or invalid."""
     protocol = message.get("protocolMessage")
     if not isinstance(protocol, dict):
         return None
     raw = protocol.get("timestampMs")
     if isinstance(raw, str) and raw.isdigit():
         raw = int(raw)
-    if not isinstance(raw, int) or raw <= 0:
+    return raw if isinstance(raw, int) and raw > 0 else None
+
+
+def _protocol_edit_timestamp(message: dict[str, Any]) -> datetime | None:
+    """The WhatsApp edit timestamp of a MESSAGE_EDIT (``timestampMs``,
+    epoch milliseconds — GOWS serializes int64 fields as digit strings,
+    coerced exactly like ``fileLength``). The authoritative ordering key
+    for edit application; ``None`` when absent (the caller falls back
+    to the row's own timestamp)."""
+    raw = _protocol_edit_timestamp_ms(message)
+    if raw is None:
         return None
     try:
         return datetime.fromtimestamp(raw / 1000, tz=timezone.utc)
@@ -289,6 +298,78 @@ _EDIT_TEXT_KEYS = ("conversation", "extendedTextMessage", "richResponseMessage")
 
 #: The caption-bearing media fields of an edit's replacement message.
 _EDIT_MEDIA_KEYS = ("imageMessage", "videoMessage", "documentMessage")
+
+
+def _digit_ms(raw: Any) -> int | None:
+    """Coerce a GOWS int64-as-digit-string epoch-milliseconds value."""
+    if isinstance(raw, str) and raw.isdigit():
+        raw = int(raw)
+    return raw if isinstance(raw, int) and raw > 0 else None
+
+
+def _encrypted_edit_recovery(
+    info: dict[str, Any], message: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Privacy-safe recovery fields for an end-to-end-encrypted edit.
+
+    Retains exactly what a future authorized re-processing (a
+    decryption capability — whatsmeow implements it given the receiving
+    session's stored per-message secret) needs: the opaque target
+    message id, the edit's protocol timestamp and the CIPHERTEXT
+    envelope (``secretEncType``/``encPayload``/``encIV`` — encrypted by
+    construction, never readable content). No JIDs, no content, no
+    names; ``None`` when the payload carries nothing usable.
+    """
+    secret = message.get("secretEncryptedMessage")
+    if not isinstance(secret, dict):
+        return None
+    recovery: dict[str, Any] = {}
+    key = secret.get("targetMessageKey")
+    if isinstance(key, dict):
+        key_id = key.get("ID")
+        if isinstance(key_id, str) and key_id:
+            recovery["target"] = key_id
+    bot_info = info.get("MsgBotInfo")
+    if not isinstance(bot_info, dict):
+        bot_info = {}
+    if "target" not in recovery:
+        target = bot_info.get("EditTargetID")
+        if isinstance(target, str) and target:
+            recovery["target"] = target
+    timestamp_ms = _digit_ms(bot_info.get("EditSenderTimestampMS"))
+    if timestamp_ms is not None:
+        recovery["edited_at_ms"] = timestamp_ms
+    enc_type = secret.get("secretEncType")
+    if enc_type is not None:
+        recovery["secret_enc_type"] = enc_type
+    enc_payload = secret.get("encPayload")
+    if isinstance(enc_payload, str) and enc_payload:
+        recovery["enc_payload"] = enc_payload
+    enc_iv = secret.get("encIV")
+    if isinstance(enc_iv, str) and enc_iv:
+        recovery["enc_iv"] = enc_iv
+    return recovery or None
+
+
+def _protocol_edit_recovery(
+    info: dict[str, Any], message: dict[str, Any], target: str
+) -> dict[str, Any]:
+    """Privacy-safe recovery fields for a protocol edit that can never
+    be applied (unresolved/unsupported/malformed content).
+
+    Only the opaque target message id and the edit's protocol
+    timestamp — the replacement CONTENT is deliberately not retained
+    (its shape is unvalidated/unknown, so retaining it verbatim would
+    violate the privacy contract). This identifies WHICH message had an
+    unresolved edit; recovering its content would require a future
+    privacy-reviewed envelope-retention decision, documented as a
+    known limitation.
+    """
+    recovery: dict[str, Any] = {"target": target}
+    timestamp_ms = _protocol_edit_timestamp_ms(message)
+    if timestamp_ms is not None:
+        recovery["edited_at_ms"] = timestamp_ms
+    return recovery
 
 
 def _edit_content(
@@ -500,6 +581,15 @@ class WahaEnvelopeFields:
     # only overwrites a same-or-newer edit.
     edit_target_id: str | None = None
     edit_timestamp: datetime | None = None
+    # Privacy-safe recovery fields for an edit that can never be
+    # applied (the ``edit_*`` outcome codes): the opaque target message
+    # id, the edit's protocol timestamp and — for encrypted edits — the
+    # ciphertext envelope. Never content, never raw identifiers; the
+    # stable path persists exactly these under
+    # ``EchoStable.edit_recovery`` so a future authorized re-processing
+    # has its source (the agent deletes its GOWS-side rows after ACK —
+    # Echo's inbox row is the only copy).
+    edit_recovery: dict[str, Any] | None = None
 
 
 def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
@@ -556,6 +646,7 @@ def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
     # diagnostic outcome for each).
     edit_target_id: str | None = None
     edit_timestamp: datetime | None = None
+    edit_recovery: dict[str, Any] | None = None
     text = _text_of(content)
     if (
         content is not None
@@ -570,6 +661,9 @@ def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
                 outcome, edited_text = _edit_content(_edited_message(content))
                 if outcome is not None:
                     suppress_reason = outcome
+                    # Privacy-safe recovery fields: WHICH message had the
+                    # edit and when (never the unvalidated content).
+                    edit_recovery = _protocol_edit_recovery(info, content, target)
                 else:
                     assert edited_text is not None
                     edit_target_id = target
@@ -577,6 +671,9 @@ def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
                     text = edited_text
         elif _is_encrypted_edit(info, content):
             suppress_reason = _EDIT_OUTCOME_ENCRYPTED
+            # The ciphertext envelope is privacy-safe by construction —
+            # retaining it keeps a future decryption capability possible.
+            edit_recovery = _encrypted_edit_recovery(info, content)
 
     return WahaEnvelopeFields(
         chat_id=chat_id,
@@ -595,6 +692,7 @@ def parse_envelope_fields(data: str) -> WahaEnvelopeFields:
         suppress_reason=suppress_reason,
         edit_target_id=edit_target_id,
         edit_timestamp=edit_timestamp,
+        edit_recovery=edit_recovery,
     )
 
 

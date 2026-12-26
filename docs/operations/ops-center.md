@@ -343,19 +343,21 @@ surfaces. For AI-cost metric semantics, see
   Health rules raise `agent_delivery_parked` (critical, user/session
   scoped), `agent_delivery_retrying` and `agent_delivery_scan_error`
   (warnings) — never for recovered, idle or unknown states.
-- **WAHA edit outcomes** (System Health — inside the `ingestion`
-  section's `waha_inbox` block): windowed per-outcome totals for edit
-  processing (`edit_outcomes`) plus the retry-exhaustion count
-  (`edit_retry_exhausted`). `applied`/`stale` are normal outcomes;
-  every `edit_*` diagnostic code is an edit that can never be applied
-  to a target: `edit_encrypted` rows are UNRESOLVED EVIDENCE (the
-  replacement content is end-to-end encrypted — whether the provider
-  can ever supply it is under investigation in the WAHA/GOWS lab),
-  never successfully processed messages; `edit_unresolved` (absent
-  content is not proof of intentional removal), `edit_unsupported`
-  (non-text replacement formats) and `edit_missing_target` complete
-  with diagnostics. `edit_retry_exhausted` counts edits whose target
-  original never arrived after the full attempt budget.
+- **WAHA edit outcomes** (System Health — the "Edit outcomes (window)"
+  table in the Message ingestion and processing panel, data from the
+  `ingestion` section's `waha_inbox` block): windowed per-outcome
+  totals for edit processing (`edit_outcomes`) plus the
+  retry-exhaustion count (`edit_retry_exhausted`). `applied`/`stale`
+  are normal outcomes; every `edit_*` diagnostic code is an edit that
+  can never be applied to a target: `edit_encrypted` rows are
+  UNRESOLVED EVIDENCE (the replacement content is end-to-end
+  encrypted — whether the provider can ever supply it is under
+  investigation in the WAHA/GOWS lab), never successfully processed
+  messages; `edit_unresolved` (absent content is not proof of
+  intentional removal), `edit_unsupported` (non-text replacement
+  formats) and `edit_missing_target` complete with diagnostics.
+  `edit_retry_exhausted` counts edits whose target original never
+  arrived after the full attempt budget.
 - **WAHA session failures** (System Health — inside the "WAHA
   infrastructure" panel; data from `waha_session_failures`, written only
   while `WAHA_FAILURE_CLASSIFICATION_ENABLED` is on): active classified

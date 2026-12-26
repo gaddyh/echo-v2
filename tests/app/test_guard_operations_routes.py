@@ -787,6 +787,29 @@ def test_admin_dashboard_javascript_parses_when_node_is_available() -> None:
         !html.includes('waiting_for_me')) {
       throw new Error('native analyzer decision distributions did not render');
     }
+    renderIngestion({
+      available: true,
+      waha_inbox: {
+        period: {}, current: {}, batch_delivery: {}, latency: {}, rejected: {},
+        edit_outcomes: [
+          {outcome: 'applied', count: 3},
+          {outcome: 'edit_encrypted', count: 2}
+        ],
+        edit_retry_exhausted: 1,
+        notes: ''
+      },
+      baileys_inbox: {},
+      trends: {}
+    });
+    const ingestion = elements.get('ingestion').innerHTML;
+    if (!ingestion.includes('Edit outcomes (window)') ||
+        !ingestion.includes('edit_encrypted') ||
+        !ingestion.includes('UNRESOLVED EVIDENCE') ||
+        !ingestion.includes('Retry-exhausted edits') ||
+        !ingestion.includes('<b>1</b>') ||
+        !ingestion.includes('<td class="num">2</td>')) {
+      throw new Error('edit outcome diagnostics did not render in the ingestion panel');
+    }
     renderJudges({
       guards: {
         security: {config: {enabled: true, sampling_rate: 1, provider: 'openai', model: 'gpt-5.4'}, statistics: {eligible_assessments: 1, evaluated_assessments: 1, correct_count: 0, incorrect_count: 1, uncertain_count: 0, correct_percent: 0, incorrect_percent: 100, uncertain_percent: 0, potential_false_negatives: 1, potential_false_positives: 0, failure_categories: {potential_false_negative: 1}}, operations: {}},

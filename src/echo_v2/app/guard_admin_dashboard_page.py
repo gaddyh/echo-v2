@@ -740,6 +740,9 @@ function renderIngestion(i){
   ${table(['Ledger status','Total','Exhausted','Last updated','Claim→processed p50/p95'],
     (b.ledger||[]).map(x=>`<tr><td>${pill(x.status)}</td><td class="num">${num(x.total)}</td><td class="num">${num(x.exhausted)}</td><td>${fmt(x.last_updated_at)}</td><td class="num">${secs(x.claim_to_processed_p50_s)} / ${secs(x.claim_to_processed_p95_s)}</td></tr>`))}
   <p class="tiny">Canonical ingestion (device ts → Echo insert) p50 ${secs(b.receipt_to_canonical_p50_s)} / p95 ${secs(b.receipt_to_canonical_p95_s)} over ${num(b.receipt_to_canonical_samples)} samples.</p></div></div>
+  <div class="row"><div><h3>Edit outcomes (window)</h3>${table(['Outcome','Count'],
+    (w.edit_outcomes||[]).map(x=>`<tr><td class="mono">${esc(x.outcome)}</td><td class="num">${num(x.count)}</td></tr>`))}
+  <p class="tiny">Edit diagnostic outcomes: <b>edit_encrypted</b> rows are UNRESOLVED EVIDENCE (end-to-end-encrypted replacement content the provider cannot currently supply — under investigation in the WAHA/GOWS lab), never successfully processed messages; edit_unresolved / edit_unsupported / edit_malformed / edit_missing_target are edits that can never be applied to a target. Retry-exhausted edits (the target original never arrived after the full attempt budget): <b>${num(w.edit_retry_exhausted)}</b>.</p></div></div>
   <p class="tiny">${esc(w.notes||'')} ${esc(b.equivalence_notes||'')}</p>`;
   const tp={};(t.throughput||[]).forEach(x=>{const k=new Date(x.bucket).toLocaleString([], {month:'numeric',day:'numeric',hour:x.bucket&&String(x.bucket).length>13?'2-digit':undefined,minute:x.bucket&&String(x.bucket).length>13?'2-digit':undefined})||x.bucket;const p=x.provider;tp[k+' '+p]=(tp[k+' '+p]||0)+x.messages});
   barChart('chart-throughput',tp,{cls:l=>l.includes('baileys')?'green':l.includes('waha')?'amber':''});

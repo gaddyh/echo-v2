@@ -4728,3 +4728,93 @@ async def test_identical_edit_redelivery_never_reanalyzes(
     assert version_two == version_one, (
         "an identical edit redelivery never triggers reanalysis"
     )
+
+
+async def test_encrypted_edit_stable_row_retains_privacy_safe_recovery(
+    session_factory, clean_db
+) -> None:
+    """An end-to-end-encrypted edit through the real stable stack keeps
+    ONLY the privacy-safe recovery fields (opaque target id, protocol
+    timestamp, CIPHERTEXT envelope) under ``EchoStable.edit_recovery``:
+    the agent deletes its GOWS-side rows after ACK, so this sanitized
+    row is the only recovery source in stable mode for a future
+    authorized re-processing (a decryption capability). Never content,
+    never raw identifiers — and the consumer still completes the claim
+    with the explicit ``edit_encrypted`` unresolved-evidence outcome."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    group_chat = "120363430286107515@g.us"
+    wire = json.dumps(
+        {
+            "Info": {
+                "Chat": group_chat,
+                "IsFromMe": False,
+                "IsGroup": True,
+                "Type": "text",
+                "Edit": "1",
+                "MsgBotInfo": {
+                    "EditTargetID": "TARGET-1",
+                    "EditSenderTimestampMS": "1795718134000",
+                },
+            },
+            "Message": {
+                "secretEncryptedMessage": {
+                    "secretEncType": "MESSAGE_EDIT",
+                    "encPayload": "Y2lwaGVydGV4dC1iYXNlNjQ=",
+                    "encIV": "AAECAwQFBgcI",
+                    "targetMessageKey": {
+                        "remoteJID": group_chat,
+                        "fromMe": False,
+                        "ID": "TARGET-1",
+                    },
+                }
+            },
+            "IsReal": False,
+        },
+        ensure_ascii=False,
+    )
+    batch = [
+        _wire(
+            "wE1",
+            wire,
+            jid=group_chat,
+            timestamp=DAY1,
+            seq=1,
+        )
+    ]
+    service = _build_service(
+        session_factory,
+        ReferencePlansProvider({}),
+        child_id=child_id,
+        users=_Users(child_id, CHILD_NAME),
+    )
+    outcome = await service.ingest_batch("enc-1", batch)
+    assert not outcome.held
+    assert len(outcome.persisted) == 1
+    assert outcome.model_calls == 0, "an encrypted edit never reaches the model"
+
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    sanitized = json.loads(rows["wE1"]["data"])
+    assert sanitized["EchoStable"]["suppress"] == "edit_encrypted"
+    assert sanitized["EchoStable"]["edit_recovery"] == {
+        "target": "TARGET-1",
+        "edited_at_ms": 1795718134000,
+        "secret_enc_type": "MESSAGE_EDIT",
+        "enc_payload": "Y2lwaGVydGV4dC1iYXNlNjQ=",
+        "enc_iv": "AAECAwQFBgcI",
+    }
+    # No readable content, no raw participant identifiers beyond the
+    # already-pseudonymized chat, and no source envelope survives.
+    assert "secretEncryptedMessage" not in sanitized.get("Message", {})
+    assert group_chat not in sanitized["Info"]["Chat"]
+
+    # The consumer completes the claim with the explicit outcome and
+    # never routes the edit.
+    await _consume(session_factory, expected=1)
+    async with session_factory() as session:
+        routed = (
+            await session.execute(
+                text("SELECT count(*) FROM messages WHERE provider_message_id = 'wE1'")
+            )
+        ).scalar_one()
+    assert routed == 0, "an unresolved-evidence edit never persists a message"
