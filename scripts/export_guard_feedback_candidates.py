@@ -234,9 +234,10 @@ def _load_candidate_fragments() -> tuple[list[dict[str, Any]], list[str], list[s
         cur.execute(
             """
             SELECT s.id::text, s.guard_type, s.human_label, j.serialized_input,
-                   aux.ground_truth
+                   aux.ground_truth, ca.chat_type, ca.diagnostics->>'identity_mode'
             FROM guard_review_samples s
             LEFT JOIN guard_judge_evaluations j ON j.id = s.evaluation_id
+            LEFT JOIN guard_simple_assessments ca ON s.guard_type = 'cognitive' AND ca.id = s.assessment_id
             LEFT JOIN LATERAL (
                 SELECT e.ground_truth
                 FROM guard_judge_review_events e
@@ -254,6 +255,8 @@ def _load_candidate_fragments() -> tuple[list[dict[str, Any]], list[str], list[s
             human_label,
             serialized_input,
             auxiliary,
+            cognitive_chat_type,
+            identity_mode,
         ) in cur.fetchall():
             resolved = resolve_representative_ground_truth(
                 str(guard_type),
@@ -269,7 +272,18 @@ def _load_candidate_fragments() -> tuple[list[dict[str, Any]], list[str], list[s
                 representative_labels[str(sample_id)] = resolved
                 continue
             try:
-                snapshot = sanitize_conversation_snapshot(_json.loads(serialized_input))
+                if str(guard_type) == "cognitive":
+                    if cognitive_chat_type not in ("private", "group", "channel"):
+                        raise ValueError("missing cognitive assessment context")
+                    snapshot = cognitive_situation_snapshot(
+                        _json.loads(serialized_input),
+                        cognitive_chat_type,
+                        identity_mode=identity_mode or "legacy",
+                    )
+                else:
+                    snapshot = sanitize_conversation_snapshot(
+                        _json.loads(serialized_input)
+                    )
             except (TypeError, ValueError):
                 representative_labels[str(sample_id)] = resolved
                 continue
@@ -423,6 +437,14 @@ def _load_candidate_fragments() -> tuple[list[dict[str, Any]], list[str], list[s
                         )
                         continue
                     effective = current
+                if str(guard_type) == "cognitive":
+                    effective = replace(
+                        effective,
+                        stage_expectations=remap_stage_evidence(
+                            effective.stage_expectations,
+                            dict(fragment.get("evidence_id_map") or {}),
+                        ),
+                    )
                 if investigation_expectation(str(guard_type), effective) != (
                     fragment.get("expectation")
                 ):

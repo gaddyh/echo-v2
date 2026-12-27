@@ -469,6 +469,9 @@ class _FakeSessionFactory:
 class FakeReviewSamplingService:
     """Static representative-sampling service for route-level tests."""
 
+    async def record_cognitive_exposure(self, **kwargs):
+        self.exposure_calls = getattr(self, "exposure_calls", []) + [kwargs]
+
     def __init__(self) -> None:
         self.queue_calls: list[dict[str, object]] = []
         self.detail_calls: list[dict[str, object]] = []
@@ -2702,7 +2705,7 @@ async def test_review_sample_and_judge_route_guards() -> None:
         )
         bad_guard = await client.get(
             "/api/debug/guard/admin/review-samples",
-            params={"guard_type": "cognitive"},
+            params={"guard_type": "invalid"},
             cookies={"wls": admin_session},
         )
         bad_cursor = await client.get(

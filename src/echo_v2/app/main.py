@@ -1261,6 +1261,18 @@ def create_app() -> FastAPI:
     guard_review_sampling_ff_rate = _guard_judge_rate(
         "GUARD_REVIEW_SAMPLING_FF_RATE", 0.05
     )
+    cognitive_review_sampling_enabled = os.environ.get(
+        "GUARD_REVIEW_SAMPLING_COGNITIVE_ENABLED", "false"
+    ).strip().lower() in ("1", "true", "yes", "on")
+    cognitive_review_sampling_rate = _guard_judge_rate(
+        "GUARD_REVIEW_SAMPLING_COGNITIVE_NO_ALERT_RATE", 0.05
+    )
+    if cognitive_review_sampling_rate == 0.0:
+        _logger.error(
+            "Invalid Cognitive no-alert sampling rate; Cognitive review disabled"
+        )
+        cognitive_review_sampling_enabled = False
+        cognitive_review_sampling_rate = 0.05
     if judge_lease_seconds != configured_lease:
         _logger.warning(
             "Guard judge lease increased to %d seconds to cover timeout/retries",
@@ -2447,7 +2459,12 @@ def create_app() -> FastAPI:
 
     guard_review_sampling_service = GuardReviewSamplingService(
         session_factory=repos.session_factory,
-        policy=GuardReviewSamplingPolicy(ff_rate=guard_review_sampling_ff_rate),
+        policy=GuardReviewSamplingPolicy(
+            ff_rate=guard_review_sampling_ff_rate,
+            cognitive_no_alert_rate=cognitive_review_sampling_rate,
+        ),
+        cognitive_enabled=cognitive_review_sampling_enabled,
+        cognitive_retention_days=judge_retention_days,
         security_retention_days=judge_retention_days,
         exposure_retention_days=judge_retention_days,
     )

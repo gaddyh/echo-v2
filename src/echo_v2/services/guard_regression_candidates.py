@@ -103,7 +103,7 @@ _ASSESSMENT_IDENTITY_MODE_JOIN = """
 LEFT JOIN LATERAL (
     SELECT s.diagnostics->>'identity_mode' AS identity_mode
       FROM guard_simple_assessments s
-     WHERE j.guard_type = 'security' AND s.id = j.assessment_id
+     WHERE j.guard_type IN ('security', 'cognitive') AND s.id = j.assessment_id
     UNION ALL
     SELECT e.diagnostics->>'identity_mode'
       FROM guard_exposure_assessments e
@@ -623,11 +623,12 @@ class GuardRegressionCandidatesService:
                    s.reviewer_user_id::text AS reviewer_user_id,
                    s.reviewed_at,
                    j.child_user_id::text AS child_user_id,
-                   j.judge_result, j.serialized_input,
-                   ident.identity_mode,
+                   j.judge_result, j.serialized_input, j.situation_key,
+                   ident.identity_mode, cognitive_assessment.chat_type AS cognitive_chat_type,
                    aux.ground_truth AS auxiliary_labels
             FROM guard_review_samples s
             JOIN guard_judge_evaluations j ON j.id = s.evaluation_id
+            LEFT JOIN guard_simple_assessments cognitive_assessment ON j.guard_type = 'cognitive' AND cognitive_assessment.id = j.assessment_id
             """
                 + _ASSESSMENT_IDENTITY_MODE_JOIN
                 + """
@@ -823,13 +824,30 @@ class GuardRegressionCandidatesService:
             "source": "representative",
             "sample_id": str(row["sample_id"]),
         }
+        if guard_type == "cognitive":
+            common.update(
+                situation_key=str(row["situation_key"]),
+                analyzer_decision=None,
+                judge_decision=None,
+                analyzer_situation_decision=str(row["frame_analyzer_decision"]),
+                judge_situation_decision=str(row["frame_judge_decision"]),
+            )
         try:
             snapshot = json.loads(str(row["serialized_input"]))
             if not isinstance(snapshot, dict):
                 raise TypeError("serialized input is not an object")
-            sanitized = sanitize_conversation_snapshot(
-                snapshot, identity_mode=_row_identity_mode(row)
-            )
+            if guard_type == "cognitive":
+                context = snapshot.get("conversation", {}).get("context", {})
+                chat_type = row.get("cognitive_chat_type") or context.get("chat_type")
+                if chat_type not in ("private", "group", "channel"):
+                    raise ValueError("missing cognitive chat type")
+                sanitized = cognitive_situation_snapshot(
+                    snapshot, chat_type, identity_mode=_row_identity_mode(row)
+                )
+            else:
+                sanitized = sanitize_conversation_snapshot(
+                    snapshot, identity_mode=_row_identity_mode(row)
+                )
         except (TypeError, ValueError):
             return _Derived(
                 **common,

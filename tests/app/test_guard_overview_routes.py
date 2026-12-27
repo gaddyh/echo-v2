@@ -1150,6 +1150,8 @@ def test_guard_overview_page_javascript_parses_when_node_is_available() -> None:
         "$('judge-period').onchange=()=>{$('incident-browser').hidden=true;"
         "$('technical-failure-browser').hidden=true;$('incident-detail').hidden=true;"
         "loadAll()};\n"
+        "$('quality-guard-select').onchange=()=>{$('quality-version-select').value='';const stats=++statsSeq;loadQualityEstimates(stats)};\n"
+        "$('quality-version-select').onchange=()=>{const stats=++statsSeq;loadQualityEstimates(stats)};\n"
         "$('quality-period-select').onchange=()=>{const stats=++statsSeq;"
         "renderPeriodBadges();loadQualityEstimates(stats)};\n"
         "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"
@@ -2197,6 +2199,8 @@ def test_guard_overview_cognitive_discovery_renders_taxonomy_visualizations() ->
         "$('judge-period').onchange=()=>{$('incident-browser').hidden=true;"
         "$('technical-failure-browser').hidden=true;$('incident-detail').hidden=true;"
         "loadAll()};\n"
+        "$('quality-guard-select').onchange=()=>{$('quality-version-select').value='';const stats=++statsSeq;loadQualityEstimates(stats)};\n"
+        "$('quality-version-select').onchange=()=>{const stats=++statsSeq;loadQualityEstimates(stats)};\n"
         "$('quality-period-select').onchange=()=>{const stats=++statsSeq;"
         "renderPeriodBadges();loadQualityEstimates(stats)};\n"
         "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"
@@ -2378,7 +2382,7 @@ def test_guard_overview_cognitive_discovery_renders_taxonomy_visualizations() ->
         elements.get('judge-binary-toolbar').hidden !== true ||
         elements.get('judge-agreement').hidden !== true ||
         elements.get('cognitive-judge-agreement').hidden !== false ||
-        elements.get('quality').hidden !== true) {
+        elements.get('quality').hidden !== false) {
       throw new Error('cognitive mode must swap the legacy judge surface for the cognitive matrix');
     }
     renderOverviewDiscovery({analysis_mode: 'legacy', sections: {categories: {available: false}}});
@@ -2424,6 +2428,8 @@ def test_guard_overview_cognitive_summary_renders_reconciled_levels() -> None:
         "$('judge-period').onchange=()=>{$('incident-browser').hidden=true;"
         "$('technical-failure-browser').hidden=true;$('incident-detail').hidden=true;"
         "loadAll()};\n"
+        "$('quality-guard-select').onchange=()=>{$('quality-version-select').value='';const stats=++statsSeq;loadQualityEstimates(stats)};\n"
+        "$('quality-version-select').onchange=()=>{const stats=++statsSeq;loadQualityEstimates(stats)};\n"
         "$('quality-period-select').onchange=()=>{const stats=++statsSeq;"
         "renderPeriodBadges();loadQualityEstimates(stats)};\n"
         "$('candidate-guard-filter').onchange=()=>loadRegressionCandidates();\n"

@@ -100,8 +100,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from echo_v2.services.guard_judges_service import (
     _BINARY_ANALYZER_VERSION,
     _PAIRED_EVALUATIONS_CTE,
+    cognitive_evaluations_cte,
 )
 from echo_v2.services.guard_review_sampling import (
+    COGNITIVE_DECISIONS,
+    COGNITIVE_LABELS,
     GUARD_BOUNDED_WINDOW_CUTOVER,
     GuardReviewSamplingService,
 )
@@ -230,21 +233,21 @@ class GuardQualityEstimate:
 class _Cell:
     """One agreement cell prepared for estimation."""
 
-    analyzer_decision: bool
-    judge_decision: bool
+    analyzer_decision: bool | str
+    judge_decision: bool | str
     census: int
     reviewed: int  # blind labels used for estimation
-    labels: tuple[int, int, int]  # blind label counts
+    labels: tuple[int, ...]  # blind label counts
     # Jeffreys-smoothed proportions used ONLY for variances.
-    smoothed: tuple[float, float, float] = field(default=(0.0, 0.0, 0.0))
+    smoothed: tuple[float, ...] = field(default=(0.0, 0.0, 0.0))
     fpc: float = 0.0
 
     @property
-    def proportions(self) -> tuple[float, float, float] | None:
+    def proportions(self) -> tuple[float, ...] | None:
         if self.reviewed == 0:
             return None
         r = self.reviewed
-        return (self.labels[0] / r, self.labels[1] / r, self.labels[2] / r)
+        return tuple(label / r for label in self.labels)
 
     def covariance(self, first: int, second: int) -> float:
         """Multinomial covariance of two label proportions (FPC-scaled)."""
@@ -355,7 +358,7 @@ def _linear_value(
     gradient: dict[tuple[int, int], float] = {}
     for index, cell in enumerate(cells):
         proportions = cell.proportions
-        for label in range(3):
+        for label in range(len(cell.labels)):
             coefficient = functional.coeffs.get((index, label), 0.0)
             if coefficient == 0.0:
                 continue
@@ -565,6 +568,114 @@ def estimate_to_dict(estimate: Estimate) -> dict[str, Any]:
     }
 
 
+def estimate_cognitive_quality(strata: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Post-stratified situation-level three-class quality with 95% intervals.
+
+    Insufficient information is a fourth annotation category, not a policy
+    decision. Metrics condition on determinable human labels. Unknown cells
+    are never imputed, and the census correction is shared with binary PPI.
+    """
+    cells: list[_Cell] = []
+    for row in strata:
+        census = int(row["census"])
+        if not census:
+            continue
+        labels = tuple(int(row["blind_labels"][label]) for label in COGNITIVE_LABELS)
+        r = sum(labels)
+        if r > census or any(n < 0 for n in labels):
+            raise ValueError("invalid cognitive stratum")
+        cells.append(
+            _Cell(
+                analyzer_decision=row["analyzer_decision"],
+                judge_decision=row["judge_decision"],
+                census=census,
+                reviewed=r,
+                labels=labels,
+                smoothed=tuple(
+                    (n + _SMOOTHING) / (r + len(labels) * _SMOOTHING) for n in labels
+                ),
+                fpc=1 - r / census if r else 0.0,
+            )
+        )
+
+    def functional(predicate: Any) -> _Linear:
+        return _Linear(
+            coeffs={
+                (i, j): float(cell.census)
+                for i, cell in enumerate(cells)
+                for j, truth in enumerate(COGNITIVE_LABELS)
+                if predicate(cell, truth)
+            }
+        )
+
+    unavailable = estimate_to_dict(Estimate(None, None, None))
+
+    def ratio(num: _Linear, den: _Linear) -> dict[str, Any]:
+        return (
+            estimate_to_dict(_ratio_estimate(num, den, cells))
+            if cells and all(c.reviewed for c in cells)
+            else unavailable
+        )
+
+    def count(f: _Linear) -> dict[str, Any]:
+        return (
+            estimate_to_dict(_count_estimate(f, cells))
+            if cells and all(c.reviewed for c in cells)
+            else unavailable
+        )
+
+    determinable = functional(lambda c, t: t in COGNITIVE_DECISIONS)
+
+    def component(attr: str) -> dict[str, Any]:
+        classes = {}
+        for label in COGNITIVE_DECISIONS:
+            tp = functional(
+                lambda c, t, label=label: getattr(c, attr) == label and t == label
+            )
+            predicted = functional(
+                lambda c, t, label=label: (
+                    getattr(c, attr) == label and t in COGNITIVE_DECISIONS
+                )
+            )
+            actual = functional(lambda c, t, label=label: t == label)
+            classes[label] = {
+                "precision": ratio(tp, predicted),
+                "recall": ratio(tp, actual),
+            }
+        return {
+            "accuracy": ratio(
+                functional(lambda c, t: getattr(c, attr) == t), determinable
+            ),
+            "classes": classes,
+            "confusion_matrix": {
+                predicted: {
+                    truth: count(
+                        functional(
+                            lambda c, t, predicted=predicted, truth=truth: (
+                                getattr(c, attr) == predicted and t == truth
+                            )
+                        )
+                    )
+                    for truth in COGNITIVE_DECISIONS
+                }
+                for predicted in COGNITIVE_DECISIONS
+            },
+        }
+
+    return {
+        "analyzer": component("analyzer_decision"),
+        "judge": component("judge_decision"),
+        "insufficient_information": ratio(
+            functional(lambda c, t: t == "insufficient_information"),
+            _Linear(constant=float(sum(c.census for c in cells))),
+        ),
+        "blind_labels": sum(c.reviewed for c in cells),
+        "empty_cells": [
+            f"{c.analyzer_decision}/{c.judge_decision}" for c in cells if not c.reviewed
+        ],
+    }
+
+
 _GUARD_TYPES = ("security", "exposure", "newsletter")
 _ASSUMPTION_PRELIMINARY = (
     "Review incomplete or permanent non-response present (pending "
@@ -641,11 +752,13 @@ WHERE latest.guard_type = :guard_type
   AND latest.created_at >= :population_since
   AND (CAST(:until AS timestamptz) IS NULL OR latest.created_at < :until)
   AND latest.exclusion_reason IS NULL
+  AND (CAST(:analyzer_prompt_version AS text) IS NULL OR latest.analyzer_prompt_version = :analyzer_prompt_version)
+  AND (CAST(:judge_prompt_version AS text) IS NULL OR latest.judge_prompt_version = :judge_prompt_version)
 """
 
 _EXCLUDED_QUERY = """
 SELECT exclusion_reason, count(*) AS count FROM (
-    SELECT s.exclusion_reason,
+    SELECT s.exclusion_reason, s.analyzer_prompt_version, s.judge_prompt_version,
            row_number() OVER (
                PARTITION BY s.assessment_id
                ORDER BY s.evaluation_created_at DESC, s.id DESC
@@ -658,6 +771,8 @@ SELECT exclusion_reason, count(*) AS count FROM (
            OR s.evaluation_created_at < :until)
 ) ranked
 WHERE ranked.rn = 1 AND ranked.exclusion_reason IS NOT NULL
+  AND (CAST(:analyzer_prompt_version AS text) IS NULL OR ranked.analyzer_prompt_version = :analyzer_prompt_version)
+  AND (CAST(:judge_prompt_version AS text) IS NULL OR ranked.judge_prompt_version = :judge_prompt_version)
 GROUP BY exclusion_reason
 """
 
@@ -666,7 +781,7 @@ GROUP BY exclusion_reason
 # preserved in the frame — never deleted or resampled).
 _PRE_CUTOVER_QUERY = """
 SELECT count(*) AS count FROM (
-    SELECT s.status,
+    SELECT s.status, s.analyzer_prompt_version, s.judge_prompt_version,
            row_number() OVER (
                PARTITION BY s.assessment_id
                ORDER BY s.evaluation_created_at DESC, s.id DESC
@@ -679,6 +794,8 @@ SELECT count(*) AS count FROM (
            OR s.evaluation_created_at < :until)
 ) ranked
 WHERE ranked.rn = 1
+  AND (CAST(:analyzer_prompt_version AS text) IS NULL OR ranked.analyzer_prompt_version = :analyzer_prompt_version)
+  AND (CAST(:judge_prompt_version AS text) IS NULL OR ranked.judge_prompt_version = :judge_prompt_version)
   AND ranked.status IN ('selected', 'reviewed', 'expired')
 """
 
@@ -687,14 +804,17 @@ SELECT
     (SELECT count(*) FROM guard_simple_assessments
       WHERE created_at >= :since
         AND created_at >= :architecture_cutover
+        AND (CAST(:analyzer_prompt_version AS text) IS NULL OR prompt_version = :analyzer_prompt_version)
         AND (CAST(:until AS timestamptz) IS NULL OR created_at < :until)) AS security,
     (SELECT count(*) FROM guard_exposure_assessments
       WHERE created_at >= :since
         AND created_at >= :architecture_cutover
+        AND (CAST(:analyzer_prompt_version AS text) IS NULL OR prompt_version = :analyzer_prompt_version)
         AND (CAST(:until AS timestamptz) IS NULL OR created_at < :until)) AS exposure,
     (SELECT count(*) FROM guard_newsletter_assessments
       WHERE created_at >= :since
         AND created_at >= :architecture_cutover
+        AND (CAST(:analyzer_prompt_version AS text) IS NULL OR prompt_version = :analyzer_prompt_version)
         AND (CAST(:until AS timestamptz) IS NULL OR created_at < :until)) AS newsletter
 """
 
@@ -704,6 +824,8 @@ FROM guard_judge_evaluations j
 WHERE j.judge_result IS NOT NULL
   AND j.created_at >= :since
   AND j.created_at >= :architecture_cutover
+  AND (CAST(:analyzer_prompt_version AS text) IS NULL OR j.analyzer_prompt_version = :analyzer_prompt_version)
+  AND (CAST(:judge_prompt_version AS text) IS NULL OR j.judge_prompt_version = :judge_prompt_version)
   AND (CAST(:until AS timestamptz) IS NULL OR j.created_at < :until)
 GROUP BY j.guard_type
 """
@@ -736,7 +858,7 @@ class GuardQualityEstimationService:
         judge_prompt_version: str | None = None,
         until: datetime | None = None,
     ) -> dict[str, Any]:
-        if guard_type is not None and guard_type not in _GUARD_TYPES:
+        if guard_type is not None and guard_type not in (*_GUARD_TYPES, "cognitive"):
             raise ValueError(f"invalid guard type: {guard_type}")
         now = datetime.now(timezone.utc)
         since = period_since(period, now)
@@ -748,12 +870,30 @@ class GuardQualityEstimationService:
             "since": since,
             "until": until,
             "architecture_cutover": GUARD_BOUNDED_WINDOW_CUTOVER,
+            "analyzer_prompt_version": analyzer_prompt_version,
+            "judge_prompt_version": judge_prompt_version,
         }
         guard_types = [guard_type] if guard_type else list(_GUARD_TYPES)
         # Same frame maintenance the review queue performs on every read:
         # selected samples whose evaluation was deleted under retention
         # expire here too, so the estimator never counts them as pending.
         await self._sampling.expire_missing_evaluations()
+        if guard_type == "cognitive":
+            guard = await self._cognitive_estimate(
+                since=population_since,
+                until=until,
+                analyzer_prompt_version=analyzer_prompt_version,
+                judge_prompt_version=judge_prompt_version,
+            )
+            return {
+                "period": period,
+                "since": since.isoformat(),
+                "population_since": population_since.isoformat(),
+                "guard_type": guard_type,
+                "analyzer_prompt_version": analyzer_prompt_version,
+                "judge_prompt_version": judge_prompt_version,
+                "guards": [guard],
+            }
         async with self._session_factory() as session:
             assessments = (
                 (await session.execute(text(_ASSESSMENTS_QUERY), query_params))
@@ -788,6 +928,200 @@ class GuardQualityEstimationService:
             "analyzer_prompt_version": analyzer_prompt_version,
             "judge_prompt_version": judge_prompt_version,
             "guards": guards,
+        }
+
+    async def _cognitive_estimate(
+        self,
+        *,
+        since: datetime,
+        until: datetime | None,
+        analyzer_prompt_version: str | None,
+        judge_prompt_version: str | None,
+    ) -> dict[str, Any]:
+        params = {
+            "cognitive_since": since,
+            "until": until,
+            "analyzer_version": analyzer_prompt_version,
+            "judge_version": judge_prompt_version,
+        }
+        version_filter = """
+            AND (CAST(:until AS timestamptz) IS NULL OR l.created_at < :until)
+            AND (CAST(:analyzer_version AS text) IS NULL OR l.analyzer_prompt_version = :analyzer_version)
+            AND (CAST(:judge_version AS text) IS NULL OR l.judge_prompt_version = :judge_version)
+        """
+        # Reconcile the exact retained live population, not merely the
+        # newest frame rows (a newer unframed or ineligible judgment wins).
+        async with self._session_factory() as session:
+            rows = (
+                (
+                    await session.execute(
+                        text(
+                            cognitive_evaluations_cte()
+                            + """
+                SELECT l.id::text AS evaluation_id, l.assessment_id::text AS assessment_id,
+                       l.analyzer_decision, l.judge_decision, l.exclusion_reason
+                FROM latest l WHERE TRUE
+            """
+                            + version_filter
+                        ),
+                        params,
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            completed = (
+                (
+                    await session.execute(
+                        text("""
+                SELECT count(*) AS batches,
+                       coalesce(sum((diagnostics->>'cognitive_situation_count')::int), 0) AS situations
+                FROM guard_simple_assessments
+                WHERE created_at >= :cognitive_since
+                  AND (CAST(:until AS timestamptz) IS NULL OR created_at < :until)
+                  AND (CAST(:analyzer_version AS text) IS NULL OR prompt_version = :analyzer_version)
+                  AND diagnostics->>'cognitive_status' IN ('ready', 'requires_review')
+                  AND diagnostics ? 'cognitive_situation_count'
+            """),
+                        params,
+                    )
+                )
+                .mappings()
+                .one()
+            )
+        eligible = {
+            r["evaluation_id"]
+            for r in rows
+            if r["exclusion_reason"] is None
+            and r["analyzer_decision"] in COGNITIVE_DECISIONS
+            and r["judge_decision"] in COGNITIVE_DECISIONS
+        }
+        units = await self._sampling.population_projection(
+            guard_type="cognitive", since=since, until=until
+        )
+        units = [u for u in units if u["evaluation_id"] in eligible]
+        # Scope explicitly to retained eligible situations. Historical
+        # retained frame-only rows cannot be mistaken for current census.
+        missing = len(eligible - {u["evaluation_id"] for u in units})
+        reviewed = [u for u in units if u["status"] == "reviewed"]
+        initial = await self._initial_labels([u["sample_id"] for u in reviewed])
+        exposed = await self._exposed_sample_ids([u["sample_id"] for u in reviewed])
+        strata: dict[tuple[str, str], dict[str, Any]] = {}
+        policies: dict[tuple[str, str], set[str]] = {}
+        mix: dict[tuple[str, str], int] = {}
+        for u in units:
+            key = (u["analyzer_decision"], u["judge_decision"])
+            cell = strata.setdefault(
+                key,
+                {
+                    "analyzer_decision": key[0],
+                    "judge_decision": key[1],
+                    "census": 0,
+                    "selected": 0,
+                    "reviewed": 0,
+                    "blind_labels": dict.fromkeys(COGNITIVE_LABELS, 0),
+                },
+            )
+            cell["census"] += 1
+            cell["selected"] += int(u["status"] in ("selected", "reviewed", "expired"))
+            if u["status"] == "reviewed":
+                cell["reviewed"] += 1
+                label = initial.get(u["sample_id"])
+                if label in COGNITIVE_LABELS and u["sample_id"] not in exposed:
+                    cell["blind_labels"][label] += 1
+            policies.setdefault(key, set()).add(str(u["sampling_policy_version"]))
+            version = (
+                str(u["analyzer_prompt_version"]),
+                str(u["judge_prompt_version"]),
+            )
+            mix[version] = mix.get(version, 0) + 1
+        cells = list(strata.values())
+        estimate = estimate_cognitive_quality(cells)
+        blind = estimate["blind_labels"]
+        mixed = ["/".join(key) for key, values in policies.items() if len(values) > 1]
+        pending = sum(u["status"] == "selected" for u in units)
+        expired = sum(u["status"] == "expired" for u in units)
+        nonblind = len(reviewed) - blind
+        blocked = bool(missing or mixed or estimate["empty_cells"] or len(mix) > 1)
+        if blocked:
+            # Never publish metrics for an incomplete or mixed-version census.
+            unavailable = estimate_cognitive_quality([])
+            estimate.update(
+                {
+                    k: unavailable[k]
+                    for k in ("analyzer", "judge", "insufficient_information")
+                }
+            )
+        state = (
+            "unsupported"
+            if mixed or len(mix) > 1
+            else "unavailable"
+            if not blind or blocked
+            else "preliminary"
+            if pending or expired or nonblind
+            else "complete"
+        )
+        estimate.update(
+            {
+                "state": state,
+                "assumption": (
+                    "Estimates require a reconciled retained situation census, a single analyzer/judge prompt pair, "
+                    "one sampling policy per cell, and a blind label in every nonempty cell. "
+                    "The initial blind label is used; nonresponse requires within-stratum representativeness. "
+                    "Intervals are approximate stratified multinomial delta-method intervals."
+                ),
+                "mixed_policy_strata": mixed,
+            }
+        )
+        reasons: dict[str, int] = {}
+        for r in rows:
+            if r["evaluation_id"] not in eligible:
+                reason = r["exclusion_reason"] or "invalid_policy_decision"
+                reasons[reason] = reasons.get(reason, 0) + 1
+        return {
+            "guard_type": "cognitive",
+            "coverage": {
+                "assessments": int(completed["batches"]),
+                "completed_situations": int(completed["situations"]),
+                "enrolled_situations": len(rows),
+                "judged_assessments": len(
+                    {r["assessment_id"] for r in rows if r["evaluation_id"] in eligible}
+                ),
+                "eligible_pairs": len(units),
+                "eligible_population": len(eligible),
+                "frame_missing": missing,
+                "selected": sum(c["selected"] for c in cells),
+                "reviewed": len(reviewed),
+                "pending": pending,
+                "expired": expired,
+                "pre_cutover_selected": 0,
+                "not_selected": sum(u["status"] == "not_selected" for u in units),
+                "insufficient_information_labels": sum(
+                    u["human_label"] == "insufficient_information" for u in reviewed
+                ),
+                "corrected_labels": sum(
+                    initial.get(u["sample_id"]) is not None
+                    and initial[u["sample_id"]] != u["human_label"]
+                    for u in reviewed
+                ),
+                "prior_exposure_excluded": nonblind,
+                "exclusions_by_reason": reasons,
+                "strata": [
+                    {**c, "blind_labels": sum(c["blind_labels"].values())}
+                    for c in cells
+                ],
+                "version_mix": [
+                    {
+                        "analyzer_prompt_version": a,
+                        "judge_prompt_version": j,
+                        "count": n,
+                    }
+                    for (a, j), n in sorted(mix.items())
+                ],
+                "sampling_policy_versions": sorted(set().union(*policies.values())),
+                "state": state,
+            },
+            "estimate": estimate,
         }
 
     async def _guard_estimate(
@@ -916,7 +1250,11 @@ class GuardQualityEstimationService:
         blind_binary = estimate.blind_binary_labels
         blind_all = estimate.blind_labels
         reconciliation = await self._frame_reconciliation(
-            guard_type, population_since, until
+            guard_type,
+            population_since,
+            until,
+            analyzer_prompt_version,
+            judge_prompt_version,
         )
         frame_missing = reconciliation["frame_missing"]
         # Constant-within-stratum inclusion probability: mixed sampling
@@ -932,7 +1270,12 @@ class GuardQualityEstimationService:
             state = "unsupported"
         elif blind_all == 0:
             state = "unavailable"
-        elif pending == 0 and expired == 0 and frame_missing == 0:
+        elif (
+            pending == 0
+            and expired == 0
+            and frame_missing == 0
+            and len(reviewed) == blind_all
+        ):
             # Statistically complete: every selected unit is a reviewed
             # blind observation, no non-response (expired or
             # prior-exposure-excluded units keep the estimate out of this
@@ -940,9 +1283,11 @@ class GuardQualityEstimationService:
             state = "complete"
         else:
             state = "preliminary"
-        exclusions = await self._exclusion_reasons(guard_type, since, until)
+        exclusions = await self._exclusion_reasons(
+            guard_type, since, until, analyzer_prompt_version, judge_prompt_version
+        )
         pre_cutover_selected = await self._pre_cutover_selected(
-            guard_type, since, until
+            guard_type, since, until, analyzer_prompt_version, judge_prompt_version
         )
         cells = list(strata.values())
         selected_total = sum(cell["selected"] for cell in cells)
@@ -1077,7 +1422,12 @@ class GuardQualityEstimationService:
         return {str(row["sample_id"]): str(row["human_verdict"]) for row in rows}
 
     async def _frame_reconciliation(
-        self, guard_type: str, population_since: datetime, until: datetime | None
+        self,
+        guard_type: str,
+        population_since: datetime,
+        until: datetime | None,
+        analyzer_prompt_version: str | None,
+        judge_prompt_version: str | None,
     ) -> dict[str, int]:
         """Live eligible population vs the sampling frame.
 
@@ -1099,6 +1449,8 @@ class GuardQualityEstimationService:
             "guard_type": guard_type,
             "population_since": population_since,
             "until": until,
+            "analyzer_prompt_version": analyzer_prompt_version,
+            "judge_prompt_version": judge_prompt_version,
         }
         async with self._session_factory() as session:
             row = (
@@ -1117,7 +1469,12 @@ class GuardQualityEstimationService:
         }
 
     async def _exclusion_reasons(
-        self, guard_type: str, since: datetime, until: datetime | None
+        self,
+        guard_type: str,
+        since: datetime,
+        until: datetime | None,
+        analyzer_prompt_version: str | None,
+        judge_prompt_version: str | None,
     ) -> dict[str, int]:
         async with self._session_factory() as session:
             rows = (
@@ -1128,6 +1485,8 @@ class GuardQualityEstimationService:
                             "guard_type": guard_type,
                             "since": since,
                             "until": until,
+                            "analyzer_prompt_version": analyzer_prompt_version,
+                            "judge_prompt_version": judge_prompt_version,
                             "architecture_cutover": GUARD_BOUNDED_WINDOW_CUTOVER,
                         },
                     )
@@ -1138,7 +1497,12 @@ class GuardQualityEstimationService:
         return {str(row["exclusion_reason"]): int(row["count"]) for row in rows}
 
     async def _pre_cutover_selected(
-        self, guard_type: str, since: datetime, until: datetime | None
+        self,
+        guard_type: str,
+        since: datetime,
+        until: datetime | None,
+        analyzer_prompt_version: str | None,
+        judge_prompt_version: str | None,
     ) -> int:
         """Selected units inside the window but excluded by the
         architecture restriction (preserved in the frame, reported —
@@ -1151,6 +1515,8 @@ class GuardQualityEstimationService:
                         "guard_type": guard_type,
                         "since": since,
                         "until": until,
+                        "analyzer_prompt_version": analyzer_prompt_version,
+                        "judge_prompt_version": judge_prompt_version,
                         "architecture_cutover": GUARD_BOUNDED_WINDOW_CUTOVER,
                     },
                 )

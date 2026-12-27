@@ -172,7 +172,9 @@ class GuardReviewSampleLabelRequest(BaseModel):
     feed regression candidates only, never the quality estimates.
     """
 
-    label: Literal["true", "false", "insufficient_information"]
+    label: Literal[
+        "true", "false", "alert", "no_alert", "review", "insufficient_information"
+    ]
     category: str | None = None
     child_role: str | None = None
 
@@ -300,12 +302,21 @@ def build_guard_operations_router(
         wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
         incident_id: str = Path(max_length=64),
     ) -> JSONResponse:
-        await _require_admin(wls)
+        reviewer_user_id = await _require_admin(wls)
         if guard_overview_service is None:
             raise HTTPException(status_code=503, detail="guard overview unavailable")
         result = await guard_overview_service.incident_detail(incident_id=incident_id)
         if result is None:
             raise HTTPException(status_code=404, detail="incident not found")
+        if guard_review_sampling is not None:
+            await guard_review_sampling.record_cognitive_exposure(
+                assessment_ids=[
+                    str(item["id"])
+                    for item in result.get("assessments", [])
+                    if item.get("id")
+                ],
+                reviewer_user_id=reviewer_user_id,
+            )
         return JSONResponse(content=jsonable_encoder(result), headers=_headers())
 
     @router.post("/api/debug/guard/admin/overview/incidents/{incident_id}/review")
@@ -372,7 +383,7 @@ def build_guard_operations_router(
         limit: int = Query(default=50, ge=1, le=100),
         offset: int = Query(default=0, ge=0),
     ) -> JSONResponse:
-        await _require_admin(wls)
+        reviewer_user_id = await _require_admin(wls)
         if guard_overview_service is None:
             raise HTTPException(status_code=503, detail="guard overview unavailable")
         if (
@@ -390,6 +401,15 @@ def build_guard_operations_router(
             raise HTTPException(
                 status_code=422, detail="cognitive metric unavailable"
             ) from exc
+        if guard_review_sampling is not None:
+            await guard_review_sampling.record_cognitive_exposure(
+                assessment_ids=[
+                    str(item["assessment_id"])
+                    for item in result.get("items", [])
+                    if item.get("assessment_id")
+                ],
+                reviewer_user_id=reviewer_user_id,
+            )
         return JSONResponse(content=jsonable_encoder(result), headers=_headers())
 
     @router.get("/api/debug/guard/admin/overview/technical-failures")
@@ -666,7 +686,7 @@ def build_guard_operations_router(
         before_created_at: datetime | None = None,
         before_id: UUID | None = None,
     ) -> JSONResponse:
-        await _require_admin(wls)
+        reviewer_user_id = await _require_admin(wls)
         if guard_judges_service is None:
             raise HTTPException(status_code=503, detail="Guard judges unavailable")
         if period not in GUARD_JUDGE_PERIODS:
@@ -731,6 +751,15 @@ def build_guard_operations_router(
                 before_created_at=before_created_at,
                 before_id=str(before_id) if before_id is not None else None,
             )
+            if guard_review_sampling is not None:
+                await guard_review_sampling.record_cognitive_exposure(
+                    assessment_ids=[
+                        str(item["assessment_id"])
+                        for item in result.get("items", [])
+                        if item.get("assessment_id")
+                    ],
+                    reviewer_user_id=reviewer_user_id,
+                )
             return JSONResponse(content=jsonable_encoder(result), headers=_headers())
         if stage is not None:
             raise HTTPException(
@@ -943,6 +972,8 @@ def build_guard_operations_router(
         wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
         status: str | None = Query(default=None),
         guard_type: str | None = Query(default=None),
+        analyzer_prompt_version: str | None = Query(default=None, max_length=80),
+        judge_prompt_version: str | None = Query(default=None, max_length=80),
         limit: int = Query(default=50, ge=1, le=100),
         before_created_at: datetime | None = None,
         before_id: UUID | None = None,
@@ -959,11 +990,27 @@ def build_guard_operations_router(
             "excluded",
         ):
             raise HTTPException(status_code=422, detail="invalid sample status")
-        if guard_type not in (None, "security", "exposure", "newsletter"):
+        if guard_type not in (None, "security", "exposure", "newsletter", "cognitive"):
             raise HTTPException(status_code=422, detail="invalid guard type")
         if (before_created_at is None) != (before_id is None):
             raise HTTPException(status_code=422, detail="invalid sample cursor")
+        if guard_type == "newsletter" and analyzer_prompt_version == "current":
+            from echo_v2.services.guard_newsletter_v2 import (
+                NEWSLETTER_V2_PROMPT_VERSION,
+            )
+
+            analyzer_prompt_version = NEWSLETTER_V2_PROMPT_VERSION
         result = await guard_review_sampling.queue(
+            **(
+                {"judge_prompt_version": judge_prompt_version}
+                if judge_prompt_version
+                else {}
+            ),
+            **(
+                {"analyzer_prompt_version": analyzer_prompt_version}
+                if analyzer_prompt_version
+                else {}
+            ),
             status=status,
             guard_type=guard_type,
             limit=limit,
@@ -1061,8 +1108,14 @@ def build_guard_operations_router(
             )
         if period not in GUARD_OVERVIEW_PERIODS:
             raise HTTPException(status_code=422, detail="invalid period")
-        if guard_type not in (None, "security", "exposure", "newsletter"):
+        if guard_type not in (None, "security", "exposure", "newsletter", "cognitive"):
             raise HTTPException(status_code=422, detail="invalid guard type")
+        if guard_type == "newsletter" and analyzer_prompt_version == "current":
+            from echo_v2.services.guard_newsletter_v2 import (
+                NEWSLETTER_V2_PROMPT_VERSION,
+            )
+
+            analyzer_prompt_version = NEWSLETTER_V2_PROMPT_VERSION
         try:
             result = await guard_quality_estimation.estimates(
                 period=period,

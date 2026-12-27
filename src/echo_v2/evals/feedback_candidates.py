@@ -1076,6 +1076,14 @@ def resolve_representative_ground_truth(
     estimator reads the binary label only — auxiliary labels feed
     regression candidates and future category/role evaluation.
     """
+    if guard_type == "cognitive":
+        if label not in ("alert", "no_alert", "review") or auxiliary_labels:
+            return InvestigationRejection(
+                "Cognitive Gold requires a determinable policy label without binary auxiliary labels"
+            )
+        return ResolvedGroundTruth(
+            decision=None, source="representative", situation_decision=label
+        )
     if label not in ("true", "false", "insufficient_information"):
         return InvestigationRejection(f"unknown representative label {label!r}")
     if label == "insufficient_information":

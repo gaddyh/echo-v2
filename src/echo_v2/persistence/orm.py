@@ -1484,7 +1484,7 @@ class GuardJudgeReviewEventRow(Base):
             "('analyzer_correct', 'judge_correct', 'both_incorrect', "
             "'insufficient_information') AND sample_id IS NULL) OR "
             "(event_type = 'representative_review' AND human_verdict IS NOT NULL AND "
-            "human_verdict IN ('true', 'false', 'insufficient_information') AND "
+            "human_verdict IN ('true', 'false', 'alert', 'no_alert', 'review', 'insufficient_information') AND "
             "sample_id IS NOT NULL AND evaluation_id IS NULL)",
             name="guard_judge_review_events_payload_check",
         ),
@@ -1535,6 +1535,7 @@ class GuardReviewSampleRow(Base):
     evaluation_id: Mapped[str] = mapped_column(Uuid, nullable=False)
     assessment_id: Mapped[str] = mapped_column(Uuid, nullable=False)
     guard_type: Mapped[str] = mapped_column(Text, nullable=False)
+    situation_key: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
     analyzer_decision: Mapped[str | None] = mapped_column(Text, nullable=True)
     judge_decision: Mapped[str | None] = mapped_column(Text, nullable=True)
     analyzer_model: Mapped[str] = mapped_column(Text, nullable=False)
@@ -1573,15 +1574,19 @@ class GuardReviewSampleRow(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "guard_type IN ('security', 'exposure', 'newsletter')",
+            "guard_type IN ('security', 'exposure', 'newsletter', 'cognitive')",
             name="guard_review_samples_guard_type_check",
         ),
         CheckConstraint(
-            "analyzer_decision IS NULL OR analyzer_decision IN ('true', 'false')",
+            "analyzer_decision IS NULL OR "
+            "(guard_type = 'cognitive' AND analyzer_decision IN ('alert', 'no_alert', 'review')) OR "
+            "(guard_type <> 'cognitive' AND analyzer_decision IN ('true', 'false'))",
             name="guard_review_samples_analyzer_decision_check",
         ),
         CheckConstraint(
-            "judge_decision IS NULL OR judge_decision IN ('true', 'false')",
+            "judge_decision IS NULL OR "
+            "(guard_type = 'cognitive' AND judge_decision IN ('alert', 'no_alert', 'review')) OR "
+            "(guard_type <> 'cognitive' AND judge_decision IN ('true', 'false'))",
             name="guard_review_samples_judge_decision_check",
         ),
         CheckConstraint(
@@ -1595,7 +1600,8 @@ class GuardReviewSampleRow(Base):
         ),
         CheckConstraint(
             "human_label IS NULL OR "
-            "human_label IN ('true', 'false', 'insufficient_information')",
+            "(guard_type = 'cognitive' AND human_label IN ('alert', 'no_alert', 'review', 'insufficient_information')) OR "
+            "(guard_type <> 'cognitive' AND human_label IN ('true', 'false', 'insufficient_information'))",
             name="guard_review_samples_label_check",
         ),
         CheckConstraint(
@@ -1626,8 +1632,20 @@ class GuardReviewSampleRow(Base):
             "reviewer_user_id IS NOT NULL AND reviewed_at IS NOT NULL)",
             name="guard_review_samples_reviewed_check",
         ),
+        CheckConstraint(
+            "(guard_type = 'cognitive' AND situation_key <> '') OR "
+            "(guard_type <> 'cognitive' AND situation_key = '')",
+            name="guard_review_samples_situation_key_check",
+        ),
         UniqueConstraint(
             "evaluation_id", name="guard_review_samples_evaluation_id_key"
+        ),
+        Index(
+            "ix_guard_review_samples_population",
+            "guard_type",
+            "assessment_id",
+            "situation_key",
+            "evaluation_created_at",
         ),
         Index(
             "ix_guard_review_samples_status_eval_created",
