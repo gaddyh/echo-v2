@@ -28,10 +28,11 @@ identifier shapes (supported namespaces, ASCII-digit user parts, one
 valid ``:<digits>`` device suffix); malformed JIDs, invalid device
 suffixes, unsupported namespaces and display-name-shaped values are
 rejected explicitly — identifiers are never inferred from display
-names. Group (``@g.us``) and newsletter (``@newsletter``)
-identifiers are CHAT namespaces only: they are accepted for chat
-scope identities and refused for third-party participant identities
-(a group/channel is never a person). The bot namespace (``@bot``) is
+names. Group (``@g.us``), newsletter (``@newsletter``) and
+broadcast-list (``@broadcast``) identifiers are CHAT namespaces only:
+they are accepted for chat scope identities and refused for
+third-party participant identities (a group/channel/list is never a
+person). The bot namespace (``@bot``) is
 accepted for BOTH chats and participants — an AI-assistant JID is a
 legitimate 1:1 counterpart (whatsmeow ``types.ServerBot``; the Meta
 AI conversation verified live on waha-01, 2026-12-26) — and is never
@@ -112,15 +113,23 @@ _DIGITS_ONLY = re.compile(r"[0-9]+")
 # AI-assistant namespace; whatsmeow ``types.ServerBot``, verified
 # live against the waha-01 Meta AI conversation, 2026-12-26: a
 # digits-only user part, e.g. whatsmeow's published ``NewMetaAIJID``).
-# Group (``@g.us``) and newsletter (``@newsletter``) identifiers are
-# CHAT identities — a value in those namespaces is never a third-party
-# participant, so participant allocation refuses it loudly (never a
-# silent label for the group/channel itself). STRICT validation in
+# Group (``@g.us``), newsletter (``@newsletter``) and broadcast-list
+# (``@broadcast``) identifiers are CHAT identities — a value in those
+# namespaces is never a third-party participant, so participant
+# allocation refuses it loudly (never a silent label for the
+# group/channel/list itself). The broadcast namespace accepts the
+# INCOMING broadcast-list shape only: a digits-only user part — the
+# opaque per-list id (whatsmeow ``IsIncomingBroadcast``: the message
+# shows up in the direct chat with the sender; verified live on
+# waha-01, 2026-12-27 — the parked gaddy-test broadcast-list
+# message). ``status@broadcast`` (the account's own status posts)
+# carries a non-digit user part and stays rejected pending the
+# tracked G9 product decision. STRICT validation in
 # both directions: any other namespace is rejected; extending a set
 # requires live verification of the real identifier shape.
 _PHONE_SERVERS = frozenset({"s.whatsapp.net", "c.us"})
 _PARTICIPANT_SERVERS = _PHONE_SERVERS | {"lid", "bot"}
-_CHAT_SERVERS = _PHONE_SERVERS | {"lid", "bot", "g.us", "newsletter"}
+_CHAT_SERVERS = _PHONE_SERVERS | {"lid", "bot", "g.us", "newsletter", "broadcast"}
 
 #: WhatsApp's legacy group-JID user part: groups created before the
 #: ~November 2021 id-format change carry the CREATOR'S PHONE NUMBER, a
@@ -364,14 +373,15 @@ def canonicalize_participant_identity(raw: str | None) -> CanonicalParticipantId
     - malformed JIDs: non-digit user parts (``+``-prefixed numbers,
       letters), invalid device suffixes (``user:abc@…``,
       ``user:0:1@…``), empty user parts;
-    - unsupported namespaces (``@broadcast``, unknown servers) —
+    - unsupported namespaces (unknown servers) —
       extending the supported set requires live verification of the
       real identifier shape first;
-    - group and newsletter identifiers (``…@g.us``, ``…@newsletter``)
-      — those namespaces address CHATS, never third-party people, so
-      a participant identity in either namespace is refused before
-      any allocation (a label would silently stand for the group or
-      channel itself, not a person).
+    - group, newsletter and broadcast-list identifiers
+      (``…@g.us``, ``…@newsletter``, ``…@broadcast``) — those
+      namespaces address CHATS, never third-party people, so a
+      participant identity in any of them is refused before any
+      allocation (a label would silently stand for the group,
+      channel or broadcast list itself, not a person).
 
     Blank/absent identities resolve to ``missing``.
 
@@ -400,18 +410,27 @@ def canonicalize_chat_identity(raw: str | None) -> CanonicalParticipantIdentity:
     Chat JIDs live in the same person namespaces as senders
     (``@lid`` private chats, phone-JID private chats, ``@bot``
     AI-assistant chats — preserved verbatim, never converted to
-    ``@c.us``) PLUS the chat-only namespaces ``@g.us`` (groups) and
-    ``@newsletter`` (channels), so the authoritative equivalences of
+    ``@c.us``) PLUS the chat-only namespaces ``@g.us`` (groups),
+    ``@newsletter`` (channels) and ``@broadcast`` (incoming
+    broadcast-list messages), so the authoritative equivalences of
     :func:`canonicalize_participant_identity` apply unchanged and the
-    two chat-only namespaces are additionally accepted here (they are
-    rejected for participants — a group/channel identifier is never a
-    person). In the group namespace the LEGACY id shape is equally
+    chat-only namespaces are additionally accepted here (they are
+    rejected for participants — a group/channel/list identifier is
+    never a person). In the group namespace the LEGACY id shape is equally
     valid: ``<creator-phone>-<creation-timestamp>@g.us`` (groups
     created before WhatsApp's ~Nov-2021 format change; verified live
     against deployed ``gows_groups``/``gows_messages``) canonicalizes
     verbatim with its full composite user part — the id is opaque, so
     no equivalence is inferred between the creator phone and the
-    group. The same canonicalization must be used for a chat by
+    group. In the broadcast namespace only the digits-only user part
+    (the opaque per-list id of an incoming broadcast-list message —
+    whatsmeow ``IsIncomingBroadcast``: it shows up in the direct chat
+    with the sender; verified live on waha-01, 2026-12-27) resolves,
+    preserved verbatim — the list id is never mapped to the sender
+    and never merged with the phone namespaces. ``status@broadcast``
+    (the account's own status posts — non-digit user part) stays
+    rejected: that is the separate, still-open G9 product decision.
+    The same canonicalization must be used for a chat by
     every caller, or one physical chat could split into two registry
     scopes.
     """

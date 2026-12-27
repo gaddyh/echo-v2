@@ -53,6 +53,8 @@ def _chat_namespace(chat_id: str) -> str:
         return "group"
     if chat_id.endswith("@bot"):
         return "bot"
+    if chat_id.endswith("@broadcast"):
+        return "broadcast"
     if chat_id.endswith("@lid"):
         return "lid"
     return "private"

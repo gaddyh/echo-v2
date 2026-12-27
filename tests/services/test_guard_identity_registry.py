@@ -309,14 +309,16 @@ def test_canonical_participant_identity_missing(raw: Any) -> None:
         "123456789@server.example",  # unknown server
         "123456789@lid.",  # malformed server
         "someone@users.noreply.github.com",
-        # Group and newsletter identifiers address CHATS, never
-        # third-party people — participant allocation refuses them
+        # Group, newsletter and broadcast-list identifiers address CHATS,
+        # never third-party people — participant allocation refuses them
         # (Phase 2A gap closed in Phase 2B: a label would otherwise
-        # stand for the group/channel itself, not a person).
+        # stand for the group/channel/list itself, not a person).
         "169776148148341@g.us",
         "120363402083931628@newsletter",
         "169776148148341:0@g.us",
         "120363402083931628:7@newsletter",
+        "1234567890@broadcast",
+        "1234567890:0@broadcast",
     ],
 )
 def test_canonical_participant_identity_rejects_malformed_and_unsupported(
@@ -332,6 +334,10 @@ def test_canonical_participant_identity_rejects_malformed_and_unsupported(
 
 
 def test_canonical_chat_identity_rejects_unsupported_namespaces() -> None:
+    # status@broadcast keeps its non-digit user part rejected (the
+    # account's own status posts — the separate G9 product decision);
+    # the digits-only incoming-broadcast-list shape resolves (see the
+    # broadcast regression block below).
     assert canonicalize_chat_identity("status@broadcast") == (
         CanonicalParticipantIdentity("invalid", None)
     )
@@ -370,6 +376,9 @@ def test_canonical_chat_identity_shares_the_sender_rules() -> None:
     )
     assert canonicalize_chat_identity("120363402083931628@newsletter") == (
         CanonicalParticipantIdentity("resolved", "120363402083931628@newsletter")
+    )
+    assert canonicalize_chat_identity("1234567890:0@broadcast") == (
+        CanonicalParticipantIdentity("resolved", "1234567890@broadcast")
     )
     assert canonicalize_chat_identity("9876543210:0@lid") == (
         CanonicalParticipantIdentity("resolved", "9876543210@lid")
@@ -772,5 +781,97 @@ def test_bot_chat_and_participant_scope_fingerprints_are_distinct() -> None:
     )
     participant = participant_fingerprint(
         SECRET, scope_hash=chat_scope, canonical_participant_id=BOT_JID
+    )
+    assert chat_scope != participant
+
+
+# --- The broadcast (@broadcast) namespace: incoming broadcast lists ----------
+# whatsmeow types.BroadcastServer; verified live on waha-01 (2026-12-27,
+# the terminally parked gaddy-test message): a digits-only user part —
+# the opaque per-list id. whatsmeow's IsIncomingBroadcast documents
+# that such a message shows up in the direct chat with the sender.
+
+BROADCAST_JID = "1234567890@broadcast"
+
+
+@pytest.mark.parametrize(
+    "raw,canonical",
+    [
+        (BROADCAST_JID, BROADCAST_JID),
+        ("1234567890:0@broadcast", BROADCAST_JID),  # device suffix stripped
+        ("1234567890@BROADCAST", BROADCAST_JID),  # case folding
+        ("  1234567890@broadcast ", BROADCAST_JID),
+    ],
+)
+def test_broadcast_chat_identity_resolves_namespace_preserved(
+    raw: str, canonical: str
+) -> None:
+    """The broadcast namespace is a first-class CHAT namespace (incoming
+    broadcast-list messages — a real sender's message delivered via their
+    list; the legacy era ingested them as ordinary analyzable messages):
+    canonicalized with the namespace preserved verbatim, never converted
+    to the phone namespaces and never mapped to the sender (the list id
+    is opaque — collapsing it with any person's identity would fuse two
+    address spaces)."""
+    assert canonicalize_chat_identity(raw) == CanonicalParticipantIdentity(
+        "resolved", canonical
+    )
+
+
+def test_broadcast_participant_identity_stays_invalid() -> None:
+    """A broadcast-list identifier is never a person: participant
+    allocation refuses the namespace exactly like groups/newsletters
+    (the sender of a broadcast-list message arrives separately as
+    ``Info.Sender``)."""
+    assert canonicalize_participant_identity(BROADCAST_JID) == (
+        CanonicalParticipantIdentity("invalid", None)
+    )
+
+
+def test_broadcast_identity_never_merges_with_phone_namespaces() -> None:
+    """The namespace distinction is real: the same digits over
+    ``@broadcast`` and the phone namespace stay two distinct chat
+    identities (a broadcast-list chat scope must never fuse with a
+    phone-number chat scope)."""
+    broadcast = canonicalize_chat_identity(BROADCAST_JID)
+    phone = canonicalize_chat_identity("1234567890@c.us")
+    assert broadcast.value == BROADCAST_JID
+    assert phone.value == "1234567890@s.whatsapp.net"
+    assert broadcast.value != phone.value
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "status@broadcast",  # the account's own status posts (gap G9)
+        "user@broadcast",  # non-digit user part
+        "@broadcast",  # empty user part
+        "1234567890:abc@broadcast",  # invalid device suffix
+        "1234567890@broadcasts",  # unknown server
+        "1234567890@broadcast.example",
+    ],
+)
+def test_broadcast_identity_malformed_variants_stay_invalid(raw: str) -> None:
+    """Strict validation is preserved for the broadcast namespace exactly
+    as for every other: ``status@broadcast`` (non-digit user part — the
+    still-open G9 product decision) and malformed shapes never resolve,
+    never allocate."""
+    assert canonicalize_chat_identity(raw) == CanonicalParticipantIdentity(
+        "invalid", None
+    )
+    assert canonicalize_participant_identity(raw) == CanonicalParticipantIdentity(
+        "invalid", None
+    )
+
+
+def test_broadcast_chat_scope_fingerprint_is_domain_separated() -> None:
+    """The broadcast JID flows through the fingerprint formulas
+    unchanged: a broadcast chat scope and any participant identity
+    remain domain-separated (never collide under the same secret)."""
+    chat_scope = scope_fingerprint(
+        SECRET, monitored_child_id=CHILD, canonical_chat_id=BROADCAST_JID
+    )
+    participant = participant_fingerprint(
+        SECRET, scope_hash=chat_scope, canonical_participant_id=BROADCAST_JID
     )
     assert chat_scope != participant

@@ -5635,3 +5635,100 @@ async def test_stable_race_recheck_reports_late_drop_as_duplicate(
     assert not outcome.held
     assert [m.message_id for m in outcome.duplicates] == ["wU2"]
     assert not outcome.persisted
+
+
+# ---------------------------------------------------------------------------
+# The @broadcast namespace: incoming broadcast-list messages
+# (waha-01 incident, 2026-12-27 — the terminally parked gaddy-test
+# message, chat_identity_invalid under the pre-broadcast canonicalizer)
+# ---------------------------------------------------------------------------
+
+BROADCAST_CHAT = "1234567890@broadcast"
+
+
+def _broadcast_wire(
+    wire_id: str,
+    *,
+    timestamp: datetime,
+    seq: int,
+    sender: str | None = S1_JID,
+    push_name: str | None = S1_PUSH,
+    body: str = "כן, אני מגיע עם דני",
+) -> Any:
+    """The parked production shape: an incoming broadcast-list message —
+    a digits-only ``@broadcast`` chat (the opaque per-list id), the REAL
+    sender carried by ``Info.Sender`` (whatsmeow ``IsIncomingBroadcast``:
+    the message shows up in the direct chat with the sender)."""
+    return _wire(
+        wire_id,
+        _envelope(
+            jid=BROADCAST_CHAT,
+            sender=sender,
+            push_name=push_name,
+            body=body,
+            is_group=True,
+        ),
+        jid=BROADCAST_CHAT,
+        timestamp=timestamp,
+        seq=seq,
+    )
+
+
+async def test_broadcast_list_message_ingests_end_to_end(
+    session_factory, clean_db
+) -> None:
+    """An incoming broadcast-list message (the 2026-12-27 parked
+    production shape) ingests through the normal stable path: the chat
+    resolves under the ``@broadcast`` namespace (preserved verbatim,
+    never mapped to the sender or a phone chat), the sender identity
+    comes from ``Info.Sender`` (never from the list id — a list is not
+    a person), and the sanitized inbox row lands with the namespace
+    preserved. The legacy era ingested exactly this shape; this test
+    pins the restored behavior."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(_plans())
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    message = _broadcast_wire("wBC1", timestamp=DAY1, seq=1)
+    outcome = await service.ingest_batch("broadcast-1", [message])
+    assert not outcome.held
+    assert [m.message_id for m in outcome.persisted] == ["wBC1"]
+    assert outcome.model_calls == 1
+    # The list id (and the sender JID) never ride the model payload raw.
+    assert "1234567890" not in json.dumps(provider.payloads, ensure_ascii=False)
+    expected_chat = pseudonymized_chat_id(_scope(child_id, BROADCAST_CHAT), "broadcast")
+    assert expected_chat.endswith("@broadcast")
+    rows = {row["message_id"]: row for row in await _inbox_rows(session_factory)}
+    assert set(rows) == {"wBC1"}
+    assert rows["wBC1"]["chat_jid"] == expected_chat
+    # the incoming sender was pseudonymized inside the sanitized payload
+    assert json.loads(rows["wBC1"]["data"])["Info"]["Sender"] == "P1"
+    # a broadcast chat never merges with the same digits' phone chat
+    assert expected_chat != _scope(child_id, "1234567890@c.us") + "@s.whatsapp.net"
+
+
+async def test_terminal_broadcast_record_self_heals(session_factory, clean_db) -> None:
+    """Production state (2026-12-27): the terminal chat_identity_invalid
+    record written for the parked gaddy-test broadcast-list message
+    after 3 attempts. The gate re-validates the structural code on the
+    agent's parked-replay redelivery: the record is CLEARED and the
+    message ingests through the normal path — no operator database
+    surgery, exactly the documented recovery runbook."""
+    child_id = await _insert_child(session_factory, CHILD_NAME)
+    await _insert_waha_connection(session_factory, child_id, SESSION)
+    provider = ReferencePlansProvider(_plans())
+    service = _build_service(
+        session_factory, provider, child_id=child_id, users=_Users(child_id, CHILD_NAME)
+    )
+    message = _broadcast_wire("wBC2", timestamp=DAY1, seq=1)
+    await _seed_terminal_failure(
+        session_factory, message, code="chat_identity_invalid", attempts=3
+    )
+    outcome = await service.ingest_batch("broadcast-healed-1", [message])
+    assert not outcome.held
+    assert [m.message_id for m in outcome.persisted] == ["wBC2"]
+    assert await _failure_rows(session_factory) == [], (
+        "the stale terminal record must be cleared on self-heal"
+    )
