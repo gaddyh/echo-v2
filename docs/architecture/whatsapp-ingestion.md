@@ -605,7 +605,9 @@ WAHA batch → auth + SHA-256 verification (unchanged)
   → Phase 2B pseudonymization (NO transaction open; ≤40-message chunks;
     oversized groups partition without losing messages or identity
     consistency — each chunk's context chains the previous chunk's
-    transformed output)
+    transformed output; the shared pseudonymization adapter applies the
+    model-facing `GUARD_PSEUDONYMIZATION_CONTEXT_MESSAGES` limit,
+    default 10, or 0 to omit all prior messages)
   → TX-B per chunk: staged E state + sanitized inbox rows in ONE
     caller-managed transaction (`synchronous_commit = on`) — either
     both commit or neither does → ACK

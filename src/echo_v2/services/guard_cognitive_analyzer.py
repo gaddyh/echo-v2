@@ -181,7 +181,7 @@ _logger = logging.getLogger("echo_v2.services.guard_cognitive_analyzer")
 #: prompts, schemas and the deterministic policy are unchanged, and
 #: the Echo adapter's marker keys (cognitive_failure_codes /
 #: cognitive_failure_details) are now live.
-COGNITIVE_PACKAGE_REVISION = "81be93666c5fd15ddd35f679b9a70b21d7e5071d"
+COGNITIVE_PACKAGE_REVISION = "a80b46010d87ce5ad0b3f9abe16852022fcc00f5"
 
 #: The Echo adapter version — bumped when the adapter mapping changes.
 COGNITIVE_GUARD_ANALYZER_VERSION = "2026-12-21.1"
@@ -594,9 +594,11 @@ class _CognitiveTelemetryCollector:
         from echo_v2.services.reporting.ai_usage_recorder import (
             UsageContext,
             UsagePayload,
+            extract_cache_usage,
         )
 
         duration_ms = (time.perf_counter() - started) * 1000
+        cached_tokens, cache_details = extract_cache_usage(result)
         prompt_tokens = result.input_tokens if result is not None else None
         completion_tokens = result.output_tokens if result is not None else None
         self._call_index += 1
@@ -622,10 +624,9 @@ class _CognitiveTelemetryCollector:
                 if prompt_tokens is not None and completion_tokens is not None
                 else None
             ),
-            # The provider interface reports no cached-token telemetry —
-            # NULL means unknown, never zero.
-            cached_tokens=None,
+            cached_tokens=cached_tokens,
             usage_details={
+                **cache_details,
                 "stage": stage,
                 "schema_name": schema_name,
                 "parent_invocation_id": str(self._parent_invocation_id),

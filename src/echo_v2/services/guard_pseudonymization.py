@@ -129,8 +129,10 @@ from echo_v2.services.guard_identity_registry import (
 __all__ = [
     "DEFAULT_GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY",
     "DEFAULT_GUARD_PSEUDONYMIZATION_TIMEOUT_SECONDS",
+    "GUARD_PSEUDONYMIZATION_CONTEXT_MESSAGES_ENV",
     "GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY_ENV",
     "GUARD_PSEUDONYMIZATION_MODEL_ENV",
+    "GUARD_PSEUDONYMIZATION_PROMPT_CACHING_ENABLED_ENV",
     "GUARD_PSEUDONYMIZATION_SERVICE_VERSION",
     "GUARD_PSEUDONYMIZATION_TIMEOUT_SECONDS_ENV",
     "MONITORED_CHILD_SENDER",
@@ -148,7 +150,7 @@ _logger = logging.getLogger("echo_v2.services.guard_pseudonymization")
 #: Service (adapter) version — bumped when this module's mapping or
 #: contract changes. The detection prompt/plan semantics are the
 #: pinned package's own ``identity-pseudonymization-v3`` version.
-GUARD_PSEUDONYMIZATION_SERVICE_VERSION = "2026-12-23.3"
+GUARD_PSEUDONYMIZATION_SERVICE_VERSION = "2026-12-27.2"
 
 #: The monitored-child sender marker on request messages (mapped to
 #: the envelope form ``"<child name> (monitored child)"`` — the exact
@@ -183,6 +185,10 @@ _IDENTIFIER_SHAPED = re.compile(r"[0-9]{4,}|.*@.*")
 GUARD_PSEUDONYMIZATION_MODEL_ENV = "GUARD_PSEUDONYMIZATION_MODEL"
 GUARD_PSEUDONYMIZATION_TIMEOUT_SECONDS_ENV = "GUARD_PSEUDONYMIZATION_TIMEOUT_SECONDS"
 GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY_ENV = "GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY"
+GUARD_PSEUDONYMIZATION_CONTEXT_MESSAGES_ENV = "GUARD_PSEUDONYMIZATION_CONTEXT_MESSAGES"
+GUARD_PSEUDONYMIZATION_PROMPT_CACHING_ENABLED_ENV = (
+    "GUARD_PSEUDONYMIZATION_PROMPT_CACHING_ENABLED"
+)
 
 #: Defaults equal the pinned runtime's experimentally validated
 #: constructor defaults.
@@ -197,6 +203,8 @@ class GuardPseudonymizationSettings:
     model: str
     timeout_seconds: float = DEFAULT_GUARD_PSEUDONYMIZATION_TIMEOUT_SECONDS
     max_concurrency: int = DEFAULT_GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY
+    context_message_limit: int = MAX_CONTEXT_MESSAGES
+    prompt_caching: bool = False
 
 
 def load_guard_pseudonymization_settings(
@@ -244,8 +252,31 @@ def load_guard_pseudonymization_settings(
             "invalid pseudonymization resource limits: timeout and "
             "concurrency must be positive"
         )
+    context_raw = (
+        source.get(GUARD_PSEUDONYMIZATION_CONTEXT_MESSAGES_ENV) or ""
+    ).strip()
+    try:
+        context_message_limit = (
+            int(context_raw) if context_raw else MAX_CONTEXT_MESSAGES
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"invalid {GUARD_PSEUDONYMIZATION_CONTEXT_MESSAGES_ENV}: expected integer"
+        ) from exc
+    if not 0 <= context_message_limit <= MAX_CONTEXT_MESSAGES:
+        raise ValueError(
+            f"invalid {GUARD_PSEUDONYMIZATION_CONTEXT_MESSAGES_ENV}: expected 0 to "
+            f"{MAX_CONTEXT_MESSAGES}"
+        )
+    prompt_caching_raw = source.get(
+        GUARD_PSEUDONYMIZATION_PROMPT_CACHING_ENABLED_ENV, "false"
+    )
     return GuardPseudonymizationSettings(
-        model=model, timeout_seconds=timeout_seconds, max_concurrency=max_concurrency
+        model=model,
+        timeout_seconds=timeout_seconds,
+        max_concurrency=max_concurrency,
+        context_message_limit=context_message_limit,
+        prompt_caching=prompt_caching_raw.lower() in ("1", "true", "yes"),
     )
 
 
@@ -357,6 +388,8 @@ class GuardPseudonymizationResult:
     unresolved_name_mentions: int = 0
     refusal_reasons: Mapping[str, int] = field(default_factory=dict)
     unresolved_by_message: Mapping[str, int] = field(default_factory=dict)
+    cached_input_tokens: int | None = None
+    cache_write_tokens: int | None = None
 
 
 class PseudonymizationProvider(Protocol):
@@ -413,7 +446,11 @@ class GuardPseudonymizationService:
         timeout_seconds: float = DEFAULT_GUARD_PSEUDONYMIZATION_TIMEOUT_SECONDS,
         max_concurrency: int = DEFAULT_GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY,
         auto_resolve_ambiguities: bool = True,
+        context_message_limit: int = MAX_CONTEXT_MESSAGES,
     ) -> None:
+        if not 0 <= context_message_limit <= MAX_CONTEXT_MESSAGES:
+            raise ValueError("context_message_limit must be between 0 and 10")
+        self._context_message_limit = context_message_limit
         if not isinstance(hmac_secret, bytes) or len(hmac_secret) < 32:
             raise ValueError(
                 "the pseudonymization service requires the dedicated "
@@ -480,6 +517,10 @@ class GuardPseudonymizationService:
                 calls=(run.calls if run is not None else 0),
                 input_tokens=(run.input_tokens if run is not None else None),
                 output_tokens=(run.output_tokens if run is not None else None),
+                cached_input_tokens=(
+                    run.cached_input_tokens if run is not None else None
+                ),
+                cache_write_tokens=(run.cache_write_tokens if run is not None else None),
                 latency_ms=(time.monotonic() - started) * 1000.0,
                 failure_code=failure_code,
                 partial=partial,
@@ -494,6 +535,15 @@ class GuardPseudonymizationService:
             return result("unresolved", failure_code=failure)
         identity_state = request.identity_state
         assert identity_state is not None
+        if len(request.context_messages) > self._context_message_limit:
+            request = replace(
+                request,
+                context_messages=(
+                    request.context_messages[-self._context_message_limit :]
+                    if self._context_message_limit
+                    else ()
+                ),
+            )
 
         # -- 2. Build the envelope, roster and package registry ------
         child = request.monitored_child_name
@@ -1056,9 +1106,15 @@ def build_guard_pseudonymization_service(
     from guardmyteen_ai.providers.openai import OpenAIProvider
 
     return GuardPseudonymizationService(
-        OpenAIProvider(client, api_key=api_key, model=settings.model),
+        OpenAIProvider(
+            client,
+            api_key=api_key,
+            model=settings.model,
+            prompt_caching=settings.prompt_caching,
+        ),
         model=settings.model,
         hmac_secret=hmac_secret,
         timeout_seconds=settings.timeout_seconds,
         max_concurrency=settings.max_concurrency,
+        context_message_limit=settings.context_message_limit,
     )

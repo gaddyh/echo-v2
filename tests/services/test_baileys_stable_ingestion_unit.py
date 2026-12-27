@@ -165,6 +165,8 @@ def _ready_result(
         calls=1,
         input_tokens=3,
         output_tokens=2,
+        cached_input_tokens=1,
+        cache_write_tokens=0,
         latency_ms=5.0,
     )
 
@@ -353,6 +355,8 @@ async def test_ai_usage_ledger_recorded_and_best_effort() -> None:
     context, payload = recorder.rows[0]
     assert context.operation == "guard_pseudonymization"
     assert payload.usage_details["pseudonymization_status"] == "ready"
+    assert payload.cached_tokens == 1
+    assert payload.usage_details["cache_write_tokens"] == 0
 
     # A failing recorder never breaks ingestion (best-effort ledger).
     failing = _Recorder(fail=True)

@@ -655,9 +655,17 @@ surfaces. For AI-cost metric semantics, see
   Economics section adds fixed-calendar cards: total AI cost today
   (UTC) / month-to-date, projected monthly cost (the documented 7-day
   trailing run-rate ÷7 ×30, ≥3 active days — a projection, never an
-  expense), Guard AI cost today / month-to-date, monthly Guard cost per
-  active monitored teenager (month-to-date Guard cost ÷ distinct
-  children with attributed Guard usage in the month), analyzed batches,
+  expense), Guard pipeline AI cost today / month-to-date (including
+  pseudonymization, all Guard analyzers and judges, excluding WFM/media),
+  observed month-to-date attributed cost per active teen, plus projected
+  monthly cost per teen with and without attributed media. The projection
+  uses the same active-linked, provisioned cohort for numerator and
+  denominator: trailing 7-day known spend / elapsed enrolled child-days ×30,
+  at least 3 UTC days with pipeline activity. Quiet days count, new users
+  contribute partial days; connection creation approximates exposure rather
+  than historical uptime. Unpriced calls mean incomplete estimates; costs
+  with no child attribution (including some video rows) are shown separately.
+  The same projection appears in Ops Center. Analyzed batches,
   actual model calls and average cost per batch.
 - Judge operations (same admin auth): `GET
   /api/debug/guard/admin/judges`, `/judge-agreement` (analyzer–judge
