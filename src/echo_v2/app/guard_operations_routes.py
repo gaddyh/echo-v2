@@ -29,6 +29,7 @@ from echo_v2.services.guard_overview_service import (
 from echo_v2.services.guard_overview_service import (
     GUARD_OVERVIEW_CATEGORY_GROUPS,
     GUARD_OVERVIEW_CATEGORY_VALUES,
+    GUARD_OVERVIEW_COGNITIVE_METRICS,
     GUARD_OVERVIEW_FAILURE_STATUSES,
     GUARD_OVERVIEW_PERIODS,
     GuardOverviewService,
@@ -361,6 +362,34 @@ def build_guard_operations_router(
         )
         if result is None:
             raise HTTPException(status_code=404, detail="no review recorded")
+        return JSONResponse(content=jsonable_encoder(result), headers=_headers())
+
+    @router.get("/api/debug/guard/admin/overview/cognitive-metric")
+    async def admin_guard_overview_cognitive_metric(
+        metric: str,
+        wls: str | None = Cookie(default=None, alias=_SESSION_COOKIE),
+        window: str = Query(default="24h"),
+        limit: int = Query(default=50, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+    ) -> JSONResponse:
+        await _require_admin(wls)
+        if guard_overview_service is None:
+            raise HTTPException(status_code=503, detail="guard overview unavailable")
+        if (
+            metric not in GUARD_OVERVIEW_COGNITIVE_METRICS
+            or window not in GUARD_OVERVIEW_PERIODS
+        ):
+            raise HTTPException(
+                status_code=422, detail="invalid cognitive metric or window"
+            )
+        try:
+            result = await guard_overview_service.list_cognitive_metric(
+                metric=metric, window=window, limit=limit, offset=offset
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422, detail="cognitive metric unavailable"
+            ) from exc
         return JSONResponse(content=jsonable_encoder(result), headers=_headers())
 
     @router.get("/api/debug/guard/admin/overview/technical-failures")

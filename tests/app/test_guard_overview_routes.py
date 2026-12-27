@@ -278,6 +278,10 @@ class FakeGuardOverviewService:
         self.overview_calls.append(kwargs)
         return {**self.payload, "period": kwargs.get("period", "24h")}
 
+    async def list_cognitive_metric(self, **kwargs):
+        self.cognitive_metric_calls = kwargs
+        return {"metric": kwargs["metric"], "total_matching": 2, "items": []}
+
     async def list_technical_failures(self, **kwargs):
         self.failure_calls.append(kwargs)
         return {
@@ -764,6 +768,36 @@ async def test_guard_overview_incidents_drilldown_validates_and_filters() -> Non
     assert bad_window.status_code == 422
     assert bad_category.status_code == 422
     assert bad_group.status_code == 422
+
+
+async def test_guard_overview_cognitive_metric_requires_admin_and_validates() -> None:
+    tokens = WaitingListTokenService(InMemoryWaitingListSessionRepository())
+    admin_session = await _admin_session(tokens)
+    overview = FakeGuardOverviewService()
+    path = "/api/debug/guard/admin/overview/cognitive-metric"
+    async with _client(
+        FakeOperationsService(), tokens, {"admin"}, FakeOpsSnapshot(), overview=overview
+    ) as client:
+        params = {"metric": "situations_unknown", "window": "7d"}
+        unauthorized = await client.get(path, params=params)
+        ok = await client.get(path, params=params, cookies={"wls": admin_session})
+        invalid = await client.get(
+            path, params={**params, "metric": "bad"}, cookies={"wls": admin_session}
+        )
+        invalid_window = await client.get(
+            path, params={**params, "window": "bad"}, cookies={"wls": admin_session}
+        )
+    assert unauthorized.status_code == 401
+    assert ok.status_code == 200
+    assert ok.json()["total_matching"] == 2
+    assert overview.cognitive_metric_calls == {
+        "metric": "situations_unknown",
+        "window": "7d",
+        "limit": 50,
+        "offset": 0,
+    }
+    assert invalid.status_code == 422
+    assert invalid_window.status_code == 422
 
 
 async def test_guard_overview_technical_failures_drilldown_validates_and_filters() -> (
@@ -2475,6 +2509,14 @@ def test_guard_overview_cognitive_summary_renders_reconciled_levels() -> None:
                         'Harm status unknown', 'Total detected harms', 'Complete severity + likelihood',
                         'Incomplete assessments']) {
       if (!discovery.includes(chip)) throw new Error('summary chip missing: ' + chip);
+    }
+    for (const metric of ['batches_total', 'batches_successful', 'situations_total',
+                          'situations_with_harms', 'situations_without_harms', 'situations_unknown',
+                          'harms_total', 'harms_complete', 'harms_incomplete',
+                          'policy_alert', 'policy_no_alert', 'policy_review']) {
+      if (!discovery.includes('data-cognitive-metric="' + metric + '"')) {
+        throw new Error('missing cognitive drill-down: ' + metric);
+      }
     }
     if (!discovery.includes('Cognitive Analysis Summary')) {
       throw new Error('summary heading missing');

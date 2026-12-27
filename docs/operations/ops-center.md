@@ -619,10 +619,20 @@ surfaces. For AI-cost metric semantics, see
     history stays in the Operations Center). Below it: colored
     policy-outcome chips (requires review rendered exactly once, no
     attempt-level failure chips — those stay in the Operations Center
-    panel), the
-    severity × likelihood correlation as a heatmap (color intensity
+    panel). All analysis, situation, harm and policy chips are clickable via
+    the admin-only, read-only cognitive-metric endpoint. Drill-downs
+    group situations by their attempt or persisted analysis window and
+    list correlated harms individually. The historic unknown count is
+    extracted minus persisted situations; failed attempt markers provide
+    diagnostic evidence (including recovered attempts), not an invented
+    one-to-one linkage. Any evidence/count difference is displayed explicitly.
+    Where an exact retained judge evaluation or linked incident exists,
+    the drill-down opens the existing human feedback investigation and
+    regression-candidate workflow. Missing snapshots never produce fabricated
+    reviews or Gold candidates.
+    Below these chips is the severity × likelihood heatmap (color intensity
     tracks the count; the matrix, the severity distribution and the
-    likelihood distribution all sum to the harm total), and compact
+    likelihood distribution all sum to the harm total), followed by compact
     horizontal bar charts for the severity, likelihood, identity
     (event-role / conversation-role), reality and communication-mode
     distributions (every supported label renders, including zero
