@@ -397,3 +397,22 @@ async def test_bot_chat_identity_resolves_and_pseudonymizes() -> None:
     assert len(stored) == 1
     assert stored[0].chat_id.endswith("@bot")
     assert stored[0].sender_name == "P1"
+
+
+async def test_wfm_exempt_baileys_keeps_original_names() -> None:
+    pseudonymization = _Pseudonymization([])
+    stable, messages = _service(
+        pseudonymization=pseudonymization,
+        settings=WahaStableIngestionSettings(
+            wfm_exempt_user_ids=frozenset({"child-1"})
+        ),
+    )
+    item = _item()
+    result = await stable.process_batch([item])
+    assert result.completed == (item,)
+    assert not result.failed
+    assert pseudonymization.requests == []
+    stored = await messages.list_recent_for_chat(user_id="child-1", chat_id=CHAT)
+    assert len(stored) == 1
+    assert stored[0].sender_name == PUSH
+    assert stored[0].text == item.event.text
