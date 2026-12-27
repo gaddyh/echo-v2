@@ -32,12 +32,11 @@ for where these numbers are rendered).
     calculated cost; `parent_invocation_id` links the call to its batch;
     `execution_mode` and `channel` in `usage_details`). Rows persist
     independently as each call completes, so calls made before a batch
-    fails or times out stay in the ledger. `cached_tokens` is NULL on
-    every row — the package's `Completion` interface reports no
-    cached-token telemetry (missing, not zero; the exact missing
-    interface is a `cached_input_tokens` field on `Completion` — a
-    separate coordinated package change would be required, usage is
-    never inferred). Failed calls with unknown tokens are priced via the
+    fails or times out stay in the ledger. The shared package's
+    `Completion.cached_input_tokens` and `cache_write_tokens` are
+    recorded on each billable stage row when reported by the provider.
+    Historical rows and missing telemetry remain NULL, never inferred.
+    Failed calls with unknown tokens are priced via the
     standard fallback assumptions (`cost_source='fallback_estimate'`).
   - `guard_cognitive` — one **non-billable batch marker** per batch
     (`usage_details.ledger_role='batch_marker'`, `billable=False` → cost
@@ -134,6 +133,17 @@ for where these numbers are rendered).
   `cache_read_input_tokens`/`cache_creation_input_tokens`. Cached reads
   land in the `cached_tokens` column; cache writes in
   `usage_details.cache_write_tokens`.
+- Structured Responses calls (Cognitive stages, Newsletter V2, WAHA/Baileys
+  pseudonymization and media-derived text) record cache reads and writes
+  from the shared provider. Pseudonymization aggregates every repair
+  attempt; an incomplete aggregate stays NULL. Independent default-off
+  opt-ins: `GUARD_COGNITIVE_PROMPT_CACHING_ENABLED`,
+  `GUARD_NEWSLETTER_V2_PROMPT_CACHING_ENABLED`, and
+  `GUARD_PSEUDONYMIZATION_PROMPT_CACHING_ENABLED`. Explicit mode marks the
+  unchanged static developer instruction block only; user data follows
+  the breakpoint, with no implicit writes or cached-response behavior.
+  Probe eligibility, actual read/write cost and Gold behavior before
+  enabling; short or varying prefixes may not benefit.
 - `NULL cached_tokens` means the provider reported no cache telemetry —
   distinct from a reported `0` (cache miss). Keep the distinction
   end-to-end; missing telemetry renders N/A in reports, never zero.

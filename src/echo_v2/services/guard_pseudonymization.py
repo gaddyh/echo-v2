@@ -132,6 +132,7 @@ __all__ = [
     "GUARD_PSEUDONYMIZATION_CONTEXT_MESSAGES_ENV",
     "GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY_ENV",
     "GUARD_PSEUDONYMIZATION_MODEL_ENV",
+    "GUARD_PSEUDONYMIZATION_PROMPT_CACHING_ENABLED_ENV",
     "GUARD_PSEUDONYMIZATION_SERVICE_VERSION",
     "GUARD_PSEUDONYMIZATION_TIMEOUT_SECONDS_ENV",
     "MONITORED_CHILD_SENDER",
@@ -149,7 +150,7 @@ _logger = logging.getLogger("echo_v2.services.guard_pseudonymization")
 #: Service (adapter) version — bumped when this module's mapping or
 #: contract changes. The detection prompt/plan semantics are the
 #: pinned package's own ``identity-pseudonymization-v3`` version.
-GUARD_PSEUDONYMIZATION_SERVICE_VERSION = "2026-12-27.1"
+GUARD_PSEUDONYMIZATION_SERVICE_VERSION = "2026-12-27.2"
 
 #: The monitored-child sender marker on request messages (mapped to
 #: the envelope form ``"<child name> (monitored child)"`` — the exact
@@ -185,6 +186,9 @@ GUARD_PSEUDONYMIZATION_MODEL_ENV = "GUARD_PSEUDONYMIZATION_MODEL"
 GUARD_PSEUDONYMIZATION_TIMEOUT_SECONDS_ENV = "GUARD_PSEUDONYMIZATION_TIMEOUT_SECONDS"
 GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY_ENV = "GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY"
 GUARD_PSEUDONYMIZATION_CONTEXT_MESSAGES_ENV = "GUARD_PSEUDONYMIZATION_CONTEXT_MESSAGES"
+GUARD_PSEUDONYMIZATION_PROMPT_CACHING_ENABLED_ENV = (
+    "GUARD_PSEUDONYMIZATION_PROMPT_CACHING_ENABLED"
+)
 
 #: Defaults equal the pinned runtime's experimentally validated
 #: constructor defaults.
@@ -200,6 +204,7 @@ class GuardPseudonymizationSettings:
     timeout_seconds: float = DEFAULT_GUARD_PSEUDONYMIZATION_TIMEOUT_SECONDS
     max_concurrency: int = DEFAULT_GUARD_PSEUDONYMIZATION_MAX_CONCURRENCY
     context_message_limit: int = MAX_CONTEXT_MESSAGES
+    prompt_caching: bool = False
 
 
 def load_guard_pseudonymization_settings(
@@ -263,11 +268,15 @@ def load_guard_pseudonymization_settings(
             f"invalid {GUARD_PSEUDONYMIZATION_CONTEXT_MESSAGES_ENV}: expected 0 to "
             f"{MAX_CONTEXT_MESSAGES}"
         )
+    prompt_caching_raw = source.get(
+        GUARD_PSEUDONYMIZATION_PROMPT_CACHING_ENABLED_ENV, "false"
+    )
     return GuardPseudonymizationSettings(
         model=model,
         timeout_seconds=timeout_seconds,
         max_concurrency=max_concurrency,
         context_message_limit=context_message_limit,
+        prompt_caching=prompt_caching_raw.lower() in ("1", "true", "yes"),
     )
 
 
@@ -379,6 +388,8 @@ class GuardPseudonymizationResult:
     unresolved_name_mentions: int = 0
     refusal_reasons: Mapping[str, int] = field(default_factory=dict)
     unresolved_by_message: Mapping[str, int] = field(default_factory=dict)
+    cached_input_tokens: int | None = None
+    cache_write_tokens: int | None = None
 
 
 class PseudonymizationProvider(Protocol):
@@ -506,6 +517,10 @@ class GuardPseudonymizationService:
                 calls=(run.calls if run is not None else 0),
                 input_tokens=(run.input_tokens if run is not None else None),
                 output_tokens=(run.output_tokens if run is not None else None),
+                cached_input_tokens=(
+                    run.cached_input_tokens if run is not None else None
+                ),
+                cache_write_tokens=(run.cache_write_tokens if run is not None else None),
                 latency_ms=(time.monotonic() - started) * 1000.0,
                 failure_code=failure_code,
                 partial=partial,
@@ -1091,7 +1106,12 @@ def build_guard_pseudonymization_service(
     from guardmyteen_ai.providers.openai import OpenAIProvider
 
     return GuardPseudonymizationService(
-        OpenAIProvider(client, api_key=api_key, model=settings.model),
+        OpenAIProvider(
+            client,
+            api_key=api_key,
+            model=settings.model,
+            prompt_caching=settings.prompt_caching,
+        ),
         model=settings.model,
         hmac_secret=hmac_secret,
         timeout_seconds=settings.timeout_seconds,

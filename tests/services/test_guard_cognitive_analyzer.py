@@ -133,7 +133,11 @@ class FakeProvider:
         fail: str | None = None,
         draft: str = VALID_DRAFT,
         drop_mapping_rows: int = 0,
+        cached_input_tokens: int | None = None,
+        cache_write_tokens: int | None = None,
     ) -> None:
+        self.cached_input_tokens = cached_input_tokens
+        self.cache_write_tokens = cache_write_tokens
         self.severity = severity
         self.likelihood = likelihood
         self.fail = fail
@@ -222,7 +226,14 @@ class FakeProvider:
             result = {"parent_message": self.draft}
         else:
             raise AssertionError(schema_name)
-        return Completion(decision_type.model_validate(result), "mock", 2, 3)
+        return Completion(
+            decision_type.model_validate(result),
+            "mock",
+            2,
+            3,
+            cached_input_tokens=self.cached_input_tokens,
+            cache_write_tokens=self.cache_write_tokens,
+        )
 
 
 class SlowProvider(FakeProvider):
@@ -782,6 +793,24 @@ def test_taxonomy_matches_the_pinned_runtime_schemas() -> None:
         tax.COGNITIVE_STAGE_KEYS
     )
     assert len(tax.COGNITIVE_STAGE_SCHEMA_NAMES) == len(tax.COGNITIVE_STAGE_KEYS)
+
+
+async def test_cognitive_stage_rows_preserve_cache_telemetry() -> None:
+    recorder = RecordingRecorder()
+    analyzer = make_analyzer(
+        FakeProvider(cached_input_tokens=1, cache_write_tokens=0),
+        recorder=recorder,
+    )
+    await analyzer.analyze_with_raw(make_cognitive_input())
+    stages = [
+        p for c, p in recorder.records if c.operation == "guard_cognitive_stage"
+    ]
+    assert len(stages) == 10
+    assert all(p.cached_tokens == 1 for p in stages)
+    assert all(p.usage_details["cache_write_tokens"] == 0 for p in stages)
+    marker = next(p for c, p in recorder.records if c.operation == "guard_cognitive")
+    assert marker.cached_tokens is None
+    assert not marker.billable
 
 
 async def test_stage_rows_cover_every_canonical_stage() -> None:

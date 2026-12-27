@@ -888,6 +888,8 @@ async def test_recording_provider_wraps_calls_with_ledger_rows() -> None:
                 model = "gpt-6-luna"
                 input_tokens = 10
                 output_tokens = 5
+                cached_input_tokens = 8
+                cache_write_tokens = 0
 
             return _Completion()
 
@@ -901,6 +903,8 @@ async def test_recording_provider_wraps_calls_with_ledger_rows() -> None:
     assert context.operation == "guard_newsletter_v2"
     assert payload.prompt_tokens == 10
     assert payload.completion_tokens == 5
+    assert payload.cached_tokens == 8
+    assert payload.usage_details["cache_write_tokens"] == 0
 
 
 async def test_failed_row_with_partial_payload_reads_successes() -> None:
