@@ -181,7 +181,7 @@ _logger = logging.getLogger("echo_v2.services.guard_cognitive_analyzer")
 #: prompts, schemas and the deterministic policy are unchanged, and
 #: the Echo adapter's marker keys (cognitive_failure_codes /
 #: cognitive_failure_details) are now live.
-COGNITIVE_PACKAGE_REVISION = "a2c67a7c9a2f4d458c67da2fe4d7659d2b6f525f"
+COGNITIVE_PACKAGE_REVISION = "a80b46010d87ce5ad0b3f9abe16852022fcc00f5"
 
 #: The Echo adapter version — bumped when the adapter mapping changes.
 COGNITIVE_GUARD_ANALYZER_VERSION = "2026-12-21.1"

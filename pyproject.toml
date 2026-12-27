@@ -77,7 +77,7 @@ prod = [
     # dimensions only, never content. Remapping and automatic
     # no_alert conversion were removed before the merge; prompts,
     # schemas and the deterministic policy are unchanged.
-    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@a2c67a7c9a2f4d458c67da2fe4d7659d2b6f525f ; python_version >= '3.12'",
+    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@a80b46010d87ce5ad0b3f9abe16852022fcc00f5 ; python_version >= '3.12'",
 ]
 dev = [
     "pytest>=7.0",
@@ -100,7 +100,7 @@ dev = [
     "langsmith==0.16.7",
     "google-genai>=1.0.0",
     "pyyaml>=6.0",
-    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@a2c67a7c9a2f4d458c67da2fe4d7659d2b6f525f ; python_version >= '3.12'",
+    "guardmyteen-ai @ git+https://github.com/gaddyh/guardmyteen_ai.git@a80b46010d87ce5ad0b3f9abe16852022fcc00f5 ; python_version >= '3.12'",
 ]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
