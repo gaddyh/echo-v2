@@ -1005,6 +1005,25 @@ async def test_cognitive_taxonomy_reconciles_batches_situations_and_harms(
         "without_harms": 1,
         "unknown": 1,
     }
+    for level, keys in {
+        "batches": ("total", "successful"),
+        "situations": ("total", "with_harms", "without_harms", "unknown"),
+        "harms": ("total", "complete", "incomplete"),
+    }.items():
+        for key in keys:
+            detail = await service.list_cognitive_metric(
+                metric=f"{level}_{key}", window="30d"
+            )
+            assert detail["total_matching"] == summary[level][key]
+            assert detail["evidence_count"] == summary[level][key]
+    review = await service.list_cognitive_metric(metric="policy_review", window="30d")
+    assert review["total_matching"] == 1
+    unknown = await service.list_cognitive_metric(
+        metric="situations_unknown", window="30d"
+    )
+    # Recovered historical attempt is still inspectable, even when the
+    # unresolved technical failures count is zero.
+    assert unknown["items"][0]["ledger_status"] == "error"
     # Harm level: batch 1's split pair correlates into ONE complete harm
     # (single-situation batch); batch 2's complementary records stay two
     # incomplete harms (multi-situation batch — no fabricated pairing);

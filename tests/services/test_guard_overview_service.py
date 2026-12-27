@@ -2301,3 +2301,130 @@ async def test_learning_unit_dedup_and_missing_decisions() -> None:
     assert by_unit["assessment-x:S9"]["classification"] == "insufficient_information"
     assert by_unit["assessment-x:S9"]["analyzer_decision"] is None
     assert by_unit["incident-1:assessment-9"]["verdict"] == "false_positive"
+
+
+async def test_cognitive_metric_drilldown_counts_and_historical_unknowns() -> None:
+    service, _ = _service({}, analysis_mode="cognitive")
+    markers = [
+        {
+            "id": "error",
+            "ledger_status": "error",
+            "status": "unresolved",
+            "policy_decision": "unresolved",
+            "situations": 2,
+        },
+        {
+            "id": "review",
+            "ledger_status": "ok",
+            "status": "requires_review",
+            "policy_decision": "review",
+            "situations": 2,
+        },
+        {
+            "id": "alert",
+            "ledger_status": "ok",
+            "status": "ready",
+            "policy_decision": "alert",
+            "situations": 1,
+        },
+        {
+            "id": "no_alert",
+            "ledger_status": "ok",
+            "status": "ready",
+            "policy_decision": "no_alert",
+            "situations": 1,
+        },
+    ]
+    with (
+        patch.object(
+            service,
+            "_rows",
+            side_effect=lambda _session, sql, _params: (
+                markers if "FROM ai_usage_events" in sql else []
+            ),
+        ),
+        patch.object(service, "_one", return_value={"situations": 3}),
+    ):
+        counts = {
+            "batches_total": 4,
+            "batches_successful": 3,
+            "situations_total": 6,
+            "situations_unknown": 3,
+            "policy_review": 1,
+            "policy_alert": 1,
+            "policy_no_alert": 1,
+        }
+        for metric, count in counts.items():
+            result = await service.list_cognitive_metric(metric=metric, window="24h")
+            assert result["total_matching"] == count
+        unknown = await service.list_cognitive_metric(
+            metric="situations_unknown", window="24h"
+        )
+        assert unknown["evidence_count"] == 2
+        assert unknown["items"][0]["id"] == "error"
+        assert unknown["note"]
+        page = await service.list_cognitive_metric(
+            metric="batches_total", window="24h", limit=1, offset=1
+        )
+        assert page["total_matching"] == 4
+        assert page["items"][0]["id"] == "review"
+        assert page["next_offset"] == 2
+
+
+async def test_cognitive_metric_drilldown_uses_same_harm_correlation() -> None:
+    service, _ = _service({}, analysis_mode="cognitive")
+    assessments = [
+        {
+            "assessment_id": "a",
+            "situations": 1,
+            "harm_records": [
+                {"harm_id": "H1", "severity": "high", "likelihood": None},
+                {"harm_id": "H1", "severity": None, "likelihood": "evident"},
+            ],
+        },
+        {
+            "assessment_id": "b",
+            "situations": 2,
+            "harm_records": [
+                {"harm_id": "H1", "severity": "uncertain", "likelihood": None},
+            ],
+        },
+    ]
+    links = [
+        {
+            "assessment_id": "a",
+            "evaluation_id": "eval-1",
+            "situation_key": "S1",
+            "incident_id": None,
+        }
+    ]
+    with patch.object(
+        service,
+        "_rows",
+        side_effect=lambda _session, sql, _params: (
+            links if "latest_judges" in sql else assessments
+        ),
+    ):
+        for metric, count in {
+            "harms_total": 2,
+            "harms_complete": 1,
+            "harms_incomplete": 1,
+            "situations_with_harms": 2,
+            "situations_without_harms": 1,
+        }.items():
+            result = await service.list_cognitive_metric(metric=metric, window="24h")
+            assert result["total_matching"] == count
+        incomplete = await service.list_cognitive_metric(
+            metric="harms_incomplete", window="24h"
+        )
+        assert incomplete["items"][0]["severity"] == "uncertain"
+        assert incomplete["items"][0]["likelihood"] is None
+        assert incomplete["items"][0]["review_links"] == []
+        complete = await service.list_cognitive_metric(
+            metric="harms_complete", window="24h"
+        )
+        assert complete["items"][0]["review_links"] == links
+    with pytest.raises(ValueError, match="invalid cognitive metric"):
+        await service.list_cognitive_metric(metric="bad", window="24h")
+    with pytest.raises(ValueError, match="invalid cognitive window"):
+        await service.list_cognitive_metric(metric="harms_total", window="bad")

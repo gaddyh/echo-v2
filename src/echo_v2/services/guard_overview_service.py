@@ -112,6 +112,21 @@ _logger = logging.getLogger("echo_v2.services.guard_overview_service")
 # compatibility; an API call without an explicit period keeps "all").
 GUARD_OVERVIEW_PERIODS = ("today", "24h", "7d", "30d", "all")
 DEFAULT_PERIOD = "all"
+GUARD_OVERVIEW_COGNITIVE_METRICS = (
+    "batches_total",
+    "batches_successful",
+    "situations_total",
+    "situations_with_harms",
+    "situations_without_harms",
+    "situations_unknown",
+    "harms_total",
+    "harms_complete",
+    "harms_incomplete",
+    "policy_alert",
+    "policy_no_alert",
+    "policy_review",
+)
+
 
 _UNCLASSIFIED = "unclassified"
 _ANALYZERS = ("security", "exposure", "newsletter")
@@ -712,6 +727,266 @@ class GuardOverviewService:
             "total_matching": int(totals["total_matching"] or 0),
             "items": items,
             "next_cursor": next_cursor,
+        }
+
+    async def list_cognitive_metric(
+        self, *, metric: str, window: str, limit: int = 50, offset: int = 0
+    ) -> dict[str, Any]:
+        """Read-only evidence for a Cognitive Analysis Summary card.
+
+        Situations are counted as contributions per attempt or persisted
+        assessment, not invented situation IDs. Historical unknowns are a
+        difference between two populations; failure markers are evidence,
+        not a guaranteed one-to-one match with missing persisted results.
+        """
+        if metric not in GUARD_OVERVIEW_COGNITIVE_METRICS:
+            raise ValueError("invalid cognitive metric")
+        if window not in GUARD_OVERVIEW_PERIODS:
+            raise ValueError("invalid cognitive window")
+        if self._analysis_mode not in ("cognitive", "cognitive_shadow"):
+            raise ValueError("cognitive analysis unavailable")
+        now = self._clock()
+        since = period_since(window, now)
+        params = {"since": since}
+        items: list[dict[str, Any]] = []
+        total_matching: int | None = None
+        note = ""
+        async with self._session_factory() as session:
+            if metric in (
+                "batches_total",
+                "batches_successful",
+                "situations_total",
+                "situations_unknown",
+                "policy_alert",
+                "policy_no_alert",
+                "policy_review",
+            ):
+                markers = await self._rows(
+                    session,
+                    f"""
+                    SELECT e.id, e.created_at, e.child_user_id, u.first_name AS child_name,
+                           split_part(e.logical_ref, ':', 3) AS chat_id,
+                           e.status AS ledger_status,
+                           e.usage_details->>'cognitive_status' AS status,
+                           e.usage_details->>'cognitive_policy_decision' AS policy_decision,
+                           e.usage_details->>'cognitive_failure_code' AS failure_code,
+                           e.usage_details->'cognitive_failure_codes' AS failure_codes,
+                           e.usage_details->'cognitive_failure_details' AS failure_details,
+                           e.usage_details->'cognitive_calls_by_stage' AS stages,
+                           coalesce((e.usage_details->'cognitive_calls_by_stage'
+                             ->>'{COGNITIVE_SITUATION_STAGE}')::int, 0) AS situations
+                      FROM ai_usage_events e
+                      LEFT JOIN users u ON u.id = e.child_user_id
+                     WHERE e.operation = '{COGNITIVE_BATCH_OPERATION}'
+                       AND e.created_at >= :since
+                     ORDER BY e.created_at DESC, e.id DESC
+                    """,
+                    params,
+                )
+                for row in markers:
+                    count = 1
+                    if (
+                        metric == "batches_successful"
+                        and row["ledger_status"] == "error"
+                    ):
+                        continue
+                    if metric.startswith("situations_"):
+                        count = int(row["situations"])
+                        if not count:
+                            continue
+                        if (
+                            metric == "situations_unknown"
+                            and row["ledger_status"] != "error"
+                        ):
+                            continue
+                    if metric.startswith("policy_"):
+                        if row["status"] not in ("ready", "requires_review"):
+                            continue
+                        decision = metric.removeprefix("policy_")
+                        if decision == "review":
+                            if (
+                                row["policy_decision"] != "review"
+                                and row["status"] != "requires_review"
+                            ):
+                                continue
+                        elif row["policy_decision"] != decision:
+                            continue
+                    items.append({**row, "count": count, "source": "attempt"})
+                if metric.startswith("policy_"):
+                    review_context = await self._rows(
+                        session,
+                        """
+                        SELECT a.id AS assessment_id, a.created_at, a.child_user_id,
+                               u.first_name AS child_name, a.chat_id, a.summary, a.reason,
+                               a.diagnostics->>'cognitive_status' AS status,
+                               a.diagnostics->>'cognitive_policy_decision' AS policy_decision
+                          FROM guard_simple_assessments a
+                          LEFT JOIN users u ON u.id = a.child_user_id
+                         WHERE a.created_at >= :since
+                           AND a.diagnostics->>'cognitive_status' IN ('ready', 'requires_review')
+                           AND (a.diagnostics->>'cognitive_policy_decision' = :decision
+                                OR (:decision = 'review'
+                                    AND a.diagnostics->>'cognitive_status' = 'requires_review'))
+                         ORDER BY a.created_at DESC, a.id DESC
+                        """,
+                        {**params, "decision": metric.removeprefix("policy_")},
+                    )
+                    items = [
+                        {**row, "count": 0, "source": "review context"}
+                        for row in review_context
+                    ] + items
+                if metric == "situations_unknown":
+                    persisted = await self._one(
+                        session,
+                        f"""
+                        SELECT coalesce(sum((a.diagnostics->'cognitive_calls_by_stage'
+                                ->>'{COGNITIVE_SITUATION_STAGE}')::int), 0) AS situations
+                          FROM guard_simple_assessments a
+                         WHERE a.created_at >= :since
+                           AND a.diagnostics->>'cognitive_status' IS NOT NULL
+                        """,
+                        params,
+                    )
+                    total_matching = sum(int(r["situations"]) for r in markers) - int(
+                        persisted["situations"]
+                    )
+                    note = (
+                        "Unknown is extracted minus persisted situations. Failed attempts "
+                        "are diagnostic evidence, including attempts resolved later; "
+                        "historical telemetry cannot prove an exact attempt-to-assessment "
+                        "join. A difference below is not assigned to invented situations."
+                    )
+            else:
+                assessments = await self._rows(
+                    session,
+                    f"""
+                    SELECT a.id AS assessment_id, a.created_at, a.child_user_id,
+                           u.first_name AS child_name, a.chat_id, a.chat_type,
+                           a.window_start, a.window_end, a.summary, a.reason,
+                           a.diagnostics->>'cognitive_status' AS status,
+                           a.diagnostics->>'cognitive_policy_decision' AS policy_decision,
+                           coalesce((a.diagnostics->'cognitive_calls_by_stage'
+                             ->>'{COGNITIVE_SITUATION_STAGE}')::int, 0) AS situations,
+                           a.diagnostics->'cognitive_harm_assessments' AS harm_records
+                      FROM guard_simple_assessments a
+                      LEFT JOIN users u ON u.id = a.child_user_id
+                     WHERE a.created_at >= :since
+                       AND a.diagnostics->>'cognitive_status' IS NOT NULL
+                     ORDER BY a.created_at DESC, a.id DESC
+                    """,
+                    params,
+                )
+                for row in assessments:
+                    records = row.get("harm_records") or []
+                    row = {k: v for k, v in row.items() if k != "harm_records"}
+                    harms = _correlate_harm_records(
+                        [
+                            {
+                                "harm_id": record.get("harm_id"),
+                                "severity": record.get("severity"),
+                                "likelihood": record.get("likelihood"),
+                                "assessment_id": row["assessment_id"],
+                                "batch_situations": row["situations"],
+                            }
+                            for record in records
+                        ]
+                    )
+                    _validate_harm_labels(harms)
+                    if metric.startswith("situations_"):
+                        with_harms = sum(
+                            h["harm_id"] == COGNITIVE_SITUATION_FIRST_HARM_ID
+                            for h in harms
+                        )
+                        count = (
+                            with_harms
+                            if metric == "situations_with_harms"
+                            else int(row["situations"]) - with_harms
+                        )
+                        if count < 0:
+                            raise ValueError(
+                                "harm-bearing situations exceed persisted situations"
+                            )
+                        if count:
+                            items.append(
+                                {
+                                    **row,
+                                    "count": count,
+                                    "source": "assessment",
+                                    "harms": harms,
+                                }
+                            )
+                    else:
+                        for harm in harms:
+                            complete = (
+                                harm["severity"] is not None
+                                and harm["likelihood"] is not None
+                            )
+                            if metric == "harms_complete" and not complete:
+                                continue
+                            if metric == "harms_incomplete" and complete:
+                                continue
+                            items.append({**row, **harm, "count": 1, "source": "harm"})
+                if metric.startswith("situations_"):
+                    note = "Rows are persisted analysis windows; count is the number of matching situations, not the number of windows."
+        if metric.startswith("policy_"):
+            note = (
+                "Policy outcomes are batch markers, not incident records. "
+                "Detailed situation reasoning may not be retained for these attempts."
+            )
+            note += (
+                " Persisted review contexts are shown separately and do not "
+                "contribute to the marker count; no exact historical join is assumed."
+            )
+        evidence_count = sum(int(item["count"]) for item in items)
+        if total_matching is None:
+            total_matching = evidence_count
+        limit = min(max(limit, 1), 100)
+        offset = max(offset, 0)
+        page = items[offset : offset + limit]
+        ids = sorted(
+            {str(item["assessment_id"]) for item in page if item.get("assessment_id")}
+        )
+        if ids:
+            async with self._session_factory() as session:
+                links = await self._rows(
+                    session,
+                    """
+                    WITH latest_judges AS (
+                        SELECT DISTINCT ON (j.assessment_id, j.situation_key)
+                               j.assessment_id::text AS assessment_id,
+                               j.id::text AS evaluation_id, j.situation_key
+                          FROM guard_judge_evaluations j
+                         WHERE j.guard_type = 'cognitive'
+                           AND j.judge_result IS NOT NULL
+                           AND j.assessment_id::text = ANY(:ids)
+                         ORDER BY j.assessment_id, j.situation_key, j.created_at DESC, j.id DESC
+                    )
+                    SELECT assessment_id, evaluation_id, situation_key, NULL::text AS incident_id
+                      FROM latest_judges
+                    UNION ALL
+                    SELECT a.assessment_id, NULL::text, NULL::text, i.id::text
+                      FROM alerted_incidents i
+                      CROSS JOIN LATERAL jsonb_array_elements_text(i.assessment_ids) a(assessment_id)
+                     WHERE i.alert_type = 'security' AND a.assessment_id = ANY(:ids)
+                    """,
+                    {"ids": ids},
+                )
+            by_assessment: dict[str, list[dict[str, Any]]] = {}
+            for link in links:
+                by_assessment.setdefault(link["assessment_id"], []).append(link)
+            for item in page:
+                item["review_links"] = by_assessment.get(
+                    str(item.get("assessment_id")), []
+                )
+        return {
+            "generated_at": now,
+            "metric": metric,
+            "window": window,
+            "total_matching": total_matching,
+            "evidence_count": evidence_count,
+            "note": note,
+            "items": page,
+            "next_offset": offset + limit if offset + limit < len(items) else None,
         }
 
     async def list_technical_failures(

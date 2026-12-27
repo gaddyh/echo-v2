@@ -122,6 +122,8 @@ tr.clickable:hover td{background:#f3f8ff}
 .stackbar{display:flex;height:16px;border-radius:6px;overflow:hidden;margin:10px 0 4px}
 .stackbar span{height:100%}
 .cognitive-outcomes{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
+#cognitive-metric-list td:last-child{white-space:normal;overflow-wrap:anywhere;min-width:180px}
+.ochip[data-cognitive-metric],.ochip[data-failure-drill]{cursor:pointer;text-align:left;font-family:inherit}.ochip[data-cognitive-metric]:hover,.ochip[data-failure-drill]:not(:disabled):hover{outline:2px solid currentColor;outline-offset:1px}
 .ochip{border-radius:10px;padding:8px 14px;font-size:.78rem;display:flex;flex-direction:column;min-width:104px;border:1px solid transparent}
 .ochip b{font-size:1.25rem;font-variant-numeric:tabular-nums;line-height:1.2}
 .ochip span{font-size:.7rem;opacity:.85}
@@ -171,6 +173,7 @@ tr.clickable:hover td{background:#f3f8ff}
 <details class="metric-note"><summary>About incident counts</summary><p class="tiny">Unique incident records grouped by analyzer and the harm category recorded when each incident was created. Related categories share a presentation row; drill-downs preserve the original analyzer category. — marks categories an analyzer's contract does not define. Analyzer-detected records, not human-confirmed events.</p></details>
 <details class="detail" id="discovery-detail"><summary>Incident lifecycle detail</summary><div id="discovery-context"></div></details>
 </section>
+<section class="panel" id="cognitive-metric-browser" hidden><div class="section-head"><h3 id="cognitive-metric-title">Cognitive analysis detail</h3><div style="display:flex;gap:8px"><button type="button" class="btn" id="cognitive-metric-more" hidden>Load more</button><button type="button" class="btn" id="cognitive-metric-close">Close</button></div></div><p class="tiny" id="cognitive-metric-meta"></p><div id="cognitive-metric-list"></div></section>
 <section class="panel" id="incident-browser" hidden><div class="section-head"><h3 id="incident-title">Incidents</h3><div style="display:flex;gap:8px"><button type="button" class="btn" id="incident-more" hidden>Load more</button><button type="button" class="btn" id="incident-close">Close</button></div></div><div id="incident-list"></div><p class="tiny" id="incident-meta"></p></section>
 
 <section class="panel" id="technical-failure-browser" hidden><div class="section-head"><h3 id="failure-title">Technical failures</h3><div style="display:flex;gap:8px"><button type="button" class="btn" id="failure-more" hidden>Load more</button><button type="button" class="btn" id="failure-close">Close</button></div></div><div id="failure-list"></div><p class="tiny" id="failure-meta"></p></section>
@@ -282,10 +285,6 @@ function countLink(count,{alertType=null,category=null,group=null,window,status=
 // Unresolved technical failures drill into their own browser (the same
 // in-page pattern as incidents): terminal failures and pending retries
 // are separate populations behind the same classification.
-function failureLink(count,{window,status,title=null}={}){
-  const zero=count===0;
-  return `<button type="button" class="count-link${zero?' zero':''}"${zero?' disabled':''} data-failure-drill data-window="${esc(window)}" data-status="${esc(status)}" title="${zero?(status==='terminal'?'No unresolved terminal technical failures':status==='pending'?'No pending retries':'No unresolved technical failures'):esc(title||'List these failures')}">${count.toLocaleString()}</button>`;
-}
 function renderHero(overview,ops){
   const incidents=overview.sections?.incidents||{},notif=ops.sections?.notifications||{},monitoring=overview.sections?.monitoring||{};
   const window=$('judge-period').value;
@@ -413,27 +412,32 @@ function renderCognitiveTaxonomy(section,cognitiveMode){
   const reviewCount=outcomeSum(outcomes.filter(x=>readyLike(x)&&(x.policy_decision==='review'||x.status==='requires_review')));
   const policyTotal=alertCount+noAlertCount+reviewCount;
   const width=v=>policyTotal?Math.max(0,v/policyTotal*100):0;
-  const levelChips=(title,unit,chips,note)=>`<div class="cog-level"><h4>${esc(title)} <span class="tiny" style="font-weight:400">· ${esc(unit)}</span></h4><div class="cognitive-outcomes">${chips.map(([label,value,cls])=>`<div class="ochip ${cls||'oc-tech'}"><b>${value==null?'<span class="na">N/A</span>':(typeof value==='string'&&value.includes('<')?value:num(value))}</b><span>${esc(label)}</span></div>`).join('')}</div>${note?`<details class="metric-note" data-note-key="level-${esc(title)}"${metricNoteOpen(`level-${title}`)}><summary>About ${esc(title.toLowerCase())}</summary><p class="tiny">${esc(note)}</p></details>`:''}</div>`;
+  const metricChip=(label,value,cls,metric)=>metric&&metric.startsWith('failure_')&&value!=null
+    ?`<button type="button" class="ochip ${cls}" data-failure-drill data-window="${esc(window)}" data-status="${metric.slice(8)}" title="Inspect matching records"${value===0?' disabled':''}><b>${num(value)}</b><span>${esc(label)}</span></button>`
+    :metric&&value!=null
+    ?`<button type="button" class="ochip ${cls||'oc-tech'}" data-cognitive-metric="${metric}" data-window="${esc(window)}" title="Inspect matching records"><b>${num(value)}</b><span>${esc(label)}</span></button>`
+    :`<div class="ochip ${cls||'oc-tech'}"><b>${value==null?'<span class="na">N/A</span>':(typeof value==='string'&&value.includes('<')?value:num(value))}</b><span>${esc(label)}</span></div>`;
+  const levelChips=(title,unit,chips,note)=>`<div class="cog-level"><h4>${esc(title)} <span class="tiny" style="font-weight:400">· ${esc(unit)}</span></h4><div class="cognitive-outcomes">${chips.map(([label,value,cls,metric])=>metricChip(label,value,cls,metric)).join('')}</div>${note?`<details class="metric-note" data-note-key="level-${esc(title)}"${metricNoteOpen(`level-${title}`)}><summary>About ${esc(title.toLowerCase())}</summary><p class="tiny">${esc(note)}</p></details>`:''}</div>`;
   const sf=section.summary?(section.summary.failures||null):null;
   const summaryBlock=section.summary?`
 <h3 style="margin:14px 0 6px">Cognitive Analysis Summary</h3>
 <details class="metric-note" data-note-key="analysis-summary"${metricNoteOpen('analysis-summary')}><summary>About analysis counts</summary><p class="tiny">Analysis batches, situations and harms are distinct counting units: each batch analyzes a message window, extracts situations, and assessed harms carry one severity and one likelihood. All metrics share the selected time range. Technical failures and pending retries count unresolved logical operations (child + chat batches) — never attempts: a failure is resolved only when every message ingested before it was covered by committed analyses (a later successful run alone proves nothing — its result must have committed), and attempt-level history stays in the <a href="/debug/guard/admin">Operations Center</a>.</p></details>
 ${levelChips('Analysis level','one per analyzed window',[
-  ['Total analysis batches',sb.total,'oc-tech'],
-  ['Successful analyses',sb.successful,'oc-noalert'],
-  ['Technical failures · unresolved terminal',sf&&sf.terminal!=null?failureLink(sf.terminal,{window,status:'terminal'}):null,'oc-alert'],
-  ['Pending retries · retry scheduled',sf&&sf.pending_retry!=null?failureLink(sf.pending_retry,{window,status:'pending'}):null,'oc-review'],
+  ['Total analysis batches',sb.total,'oc-tech','batches_total'],
+  ['Successful analyses',sb.successful,'oc-noalert','batches_successful'],
+  ['Technical failures · unresolved terminal',sf&&sf.terminal!=null?sf.terminal:null,'oc-alert','failure_terminal'],
+  ['Pending retries · retry scheduled',sf&&sf.pending_retry!=null?sf.pending_retry:null,'oc-review','failure_pending'],
 ],sb.requires_review!=null&&sb.requires_review?`Includes ${num(sb.requires_review)} valid-but-unresolved batch(es) persisted for human review (semantic uncertainty).`:'')}
 ${levelChips('Situation level','one per extracted situation',[
-  ['Total extracted situations',ss.total,'oc-tech'],
-  ['Situations with harms',ss.with_harms,'oc-alert'],
-  ['Situations without harms',ss.without_harms,'oc-noalert'],
-  ['Harm status unknown',ss.unknown,'oc-review'],
+  ['Total extracted situations',ss.total,'oc-tech','situations_total'],
+  ['Situations with harms',ss.with_harms,'oc-alert','situations_with_harms'],
+  ['Situations without harms',ss.without_harms,'oc-noalert','situations_without_harms'],
+  ['Harm status unknown',ss.unknown,'oc-review','situations_unknown'],
 ],'Without-harms covers only persisted (completed) analyses. Unknown are situations inside technically-failed attempts — their harm status is unknown, never "no harms" (a later successful batch in the same chat may have re-analyzed the failed attempt\u2019s pending messages; the per-attempt situation total counts both).')}
 ${levelChips('Harm level','one per assessed harm',[
-  ['Total detected harms',sh.total,'oc-tech'],
-  ['Complete severity + likelihood',sh.complete,'oc-noalert'],
-  ['Incomplete assessments',sh.incomplete,'oc-review'],
+  ['Total detected harms',sh.total,'oc-tech','harms_total'],
+  ['Complete severity + likelihood',sh.complete,'oc-noalert','harms_complete'],
+  ['Incomplete assessments',sh.incomplete,'oc-review','harms_incomplete'],
 ],sh.incomplete!=null&&sh.incomplete?`${num(sh.missing_severity)} missing severity · ${num(sh.missing_likelihood)} missing likelihood — a side never observed is missing data (unknown), distinct from the analyzer's explicit 'uncertain' label. A split severity-only/likelihood-only pair is correlated into one harm only when its batch analyzed a single situation; otherwise one-sided records stay separate incomplete harms.`:'')}`:'';
   target.innerHTML=`<h3 style="margin:0 0 6px">Cognitive Analyzer harm taxonomy</h3>
 <details class="metric-note" data-note-key="harm-taxonomy"${metricNoteOpen('harm-taxonomy')}><summary>About the harm taxonomy</summary><p class="tiny">The active analyzer's actual category breakdown — per-harm severity and likelihood (correlated by harm identifier within each batch), per-situation identity, reality and communication-mode labels. Counts are deduplicated across the two mapped assessment rows per batch. The frozen deterministic policy combines severity and likelihood into the policy outcomes below; technical failures are reported separately from policy outcomes. ${esc(section.notes||'')}</p></details>
@@ -441,9 +445,9 @@ ${summaryBlock}
 <h3 style="margin:14px 0 6px">Policy outcomes <span class="muted" style="font-weight:400">· frozen deterministic policy</span></h3>
 <div class="stackbar">${policyTotal?`<span style="width:${width(alertCount)}%;background:#c23b3b" title="Alert ${num(alertCount)}"></span><span style="width:${width(noAlertCount)}%;background:#3aa56d" title="No alert ${num(noAlertCount)}"></span><span style="width:${width(reviewCount)}%;background:#e0a13c" title="Requires review ${num(reviewCount)}"></span>`:''}</div>
 <div class="cognitive-outcomes">
-<div class="ochip oc-alert"><b>${num(alertCount)}</b><span>Alert</span></div>
-<div class="ochip oc-noalert"><b>${num(noAlertCount)}</b><span>No alert</span></div>
-<div class="ochip oc-review"><b>${num(reviewCount)}</b><span>Requires review · semantic uncertainty</span></div>
+${metricChip('Alert',alertCount,'oc-alert','policy_alert')}
+${metricChip('No alert',noAlertCount,'oc-noalert','policy_no_alert')}
+${metricChip('Requires review · semantic uncertainty',reviewCount,'oc-review','policy_review')}
 </div>
 <details class="metric-note" data-note-key="policy-outcomes"${metricNoteOpen('policy-outcomes')}><summary>About policy outcomes</summary><p class="tiny">Policy outcomes (alert / no alert / requires review) are the frozen deterministic policy's decisions per batch; requires review is semantic uncertainty, never a negative and never a technical failure. Policy outcomes cover the Cognitive Analyzer's private/group conversation batches only — "Incident records detected" above counts every alert stream (security, exposure, newsletter), so the two need not match (newsletter channel incidents, for example, have no cognitive policy batch). Technical failures (unresolved operations) and their attempt-level history are reported separately — attempts stay in the <a href="/debug/guard/admin">Operations Center</a>. Batches: ${num((cb.batches||{}).batches)} · requires review: ${num((cb.batches||{}).requires_review_batches)}.</p></details>
 <h3 style="margin:14px 0 6px">Severity × likelihood <span class="muted" style="font-weight:400">· per harm, correlated by harm identifier · ${num(totalHarms)} harms</span></h3>
@@ -1129,6 +1133,35 @@ async function loadTechnicalFailures(filters,append=false){
   $('failure-meta').textContent=`${d.total_matching} unresolved technical failure(s); showing ${failureItems.length}. One row per logical operation (child + chat analysis batches), never per failed attempt — a failure is resolved only when every message ingested before it was covered by committed analyses; attempt-level history stays in the Operations Center.`;
   if(!append)$('technical-failure-browser').scrollIntoView({behavior:'smooth',block:'nearest'});
 }
+let cognitiveMetricActive=null,cognitiveMetricOffset=null,cognitiveMetricItems=[],cognitiveMetricSeq=0;
+async function loadCognitiveMetric(filters,append=false){
+  if(!append){cognitiveMetricActive=filters;cognitiveMetricOffset=null;cognitiveMetricItems=[]}
+  const active=cognitiveMetricActive;if(!active)return;
+  const seq=++cognitiveMetricSeq;
+  $('cognitive-metric-browser').hidden=false;
+  $('cognitive-metric-title').textContent=active.label;
+  $('cognitive-metric-more').hidden=true;
+  if(!append){$('cognitive-metric-meta').textContent='Loading…';$('cognitive-metric-list').innerHTML='';$('cognitive-metric-browser').scrollIntoView({behavior:'smooth',block:'nearest'})}
+  try{
+    const q=new URLSearchParams({metric:active.metric,window:active.window,limit:50,offset:append?cognitiveMetricOffset:0});
+    const r=await fetch('/api/debug/guard/admin/overview/cognitive-metric?'+q);
+    if(!r.ok)throw new Error('unavailable');
+    const d=await r.json();if(seq!==cognitiveMetricSeq)return;
+    cognitiveMetricItems=cognitiveMetricItems.concat(d.items||[]);cognitiveMetricOffset=d.next_offset;
+    const discrepancy=d.total_matching!==d.evidence_count?` · ${d.evidence_count} attributable to displayed evidence; count difference ${d.total_matching-d.evidence_count}`:'';
+    $('cognitive-metric-meta').textContent=`${d.total_matching} matching units · ${d.window} · showing ${cognitiveMetricItems.length} evidence rows${discrepancy}. ${d.note||''}`;
+    const rows=cognitiveMetricItems.map(x=>{
+      const detail=[x.reason,x.summary,x.failure_code,(x.failure_codes||[]).join(', '),x.stages?JSON.stringify(x.stages):null,x.failure_details?JSON.stringify(x.failure_details):null,x.harms?JSON.stringify(x.harms):null,x.harm_id?`${x.harm_id}: severity ${x.severity??'unknown'}, likelihood ${x.likelihood??'unknown'}`:null].filter(Boolean).map(t=>`<p>${esc(t)}</p>`).join('');
+      const review=(x.review_links||[]).map(link=>link.evaluation_id?`<button type="button" class="btn" data-judge-evaluation-id="${esc(link.evaluation_id)}">Review situation ${esc(link.situation_key||'')}</button>`:link.incident_id?`<button type="button" class="btn" data-incident-id="${esc(link.incident_id)}" data-assessment-id="${esc(link.assessment_id)}">Review incident</button>`:'').join('');
+      const reviewHint=review?`<div class="tiny">Give feedback using the existing review and Gold-candidate flow.</div><div class="judge-actions">${review}</div>`:'<p class="tiny">No linked review snapshot; Gold candidate unavailable from this row.</p>';
+      return `<tr><td>${fmt(x.created_at)}</td><td>${cell(x.child_name)}</td><td class="mono">${cell(x.chat_id)}</td><td>${cell(x.status)}</td><td>${cell(x.policy_decision)}</td><td>${esc(x.source)}</td><td class="num">${x.source==='review context'?'—':num(x.count)}</td><td><details><summary>Details</summary>${detail||'<p>Further details not retained.</p>'}<p class="tiny mono">${esc(x.assessment_id||x.id||'')}</p></details>${reviewHint}</td></tr>`;
+    });
+    $('cognitive-metric-list').innerHTML=rows.length?table(['Time','Child','Chat','Status','Policy','Source','Count','Details'],rows):'<p class="empty">No matching evidence rows.</p>';
+    $('cognitive-metric-more').hidden=cognitiveMetricOffset==null;
+  }catch{if(seq!==cognitiveMetricSeq)return;$('cognitive-metric-meta').textContent='Could not load cognitive metric details.'}
+}
+function closeCognitiveMetric(){cognitiveMetricSeq++;$('cognitive-metric-browser').hidden=true}
+document.addEventListener('change',e=>{if(e.target.id==='judge-period')closeCognitiveMetric()});
 async function loadAll(){
   const seq=++overviewSeq,stats=++statsSeq;
   renderPeriodBadges();
@@ -1167,6 +1200,10 @@ document.addEventListener('click',e=>{
   }
   const drill=e.target.closest('[data-incident-drill]');
   if(drill){loadIncidents({alert_type:drill.dataset.alertType||null,category:drill.dataset.category||null,category_group:drill.dataset.categoryGroup||null,window:drill.dataset.window,status:drill.dataset.status||null});return}
+  const cogMetric=e.target.closest('[data-cognitive-metric]');
+  if(cogMetric){loadCognitiveMetric({metric:cogMetric.dataset.cognitiveMetric,window:cogMetric.dataset.window,label:cogMetric.querySelector('span').textContent});return}
+  if(e.target.closest('#cognitive-metric-close')){closeCognitiveMetric();return}
+  if(e.target.closest('#cognitive-metric-more')){loadCognitiveMetric(null,true);return}
   const failureDrill=e.target.closest('[data-failure-drill]');
   if(failureDrill){loadTechnicalFailures({window:failureDrill.dataset.window,status:failureDrill.dataset.status||null});return}
   const incidentRow=e.target.closest('[data-incident-id]');
