@@ -110,7 +110,7 @@ _logger = logging.getLogger("echo_v2.services.guard_newsletter_v2")
 #: from the installed pin.
 #: f7b1019 layers the high-precision Newsletter V2 v0.3.2 prompt on
 #: d386fa7 without changing cognitive or identity runtime code.
-NEWSLETTER_V2_PACKAGE_REVISION = "a80b46010d87ce5ad0b3f9abe16852022fcc00f5"
+NEWSLETTER_V2_PACKAGE_REVISION = "d63c8a76329b3c6ca9c169573b19c22615102421"
 
 #: The Echo adapter version — bumped when the adapter mapping changes.
 NEWSLETTER_V2_ANALYZER_VERSION = "2026-12-24.1"

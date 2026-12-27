@@ -1422,6 +1422,9 @@ def create_app() -> FastAPI:
                     prompt_caching=_guard_judge_flag(
                         "GUARD_COGNITIVE_PROMPT_CACHING_ENABLED"
                     ),
+                    disable_automatic_cache=_guard_judge_flag(
+                        "GUARD_COGNITIVE_DISABLE_AUTOMATIC_CACHE"
+                    ),
                 ),
                 model=cognitive_model,
                 timeout_seconds=cognitive_timeout_seconds,
