@@ -561,7 +561,8 @@ async def test_full_guard_lifespan_wires_stable_ingestion_and_newsletter_v2(
         cognitive_provider = runtime.provider._provider
         assert cognitive_provider.disable_automatic_cache is True
         assert cognitive_provider.prompt_caching is False
-        assert [p for p in providers if p.disable_automatic_cache] == [cognitive_provider]
+        no_write_providers = [p for p in providers if p.disable_automatic_cache]
+        assert no_write_providers == [cognitive_provider]
         assert worker._universal_processor._identity_mode == "stable_pseudonymized"
         assert worker._incident_evaluator is not None
         assert worker._cognitive_judge is not None
