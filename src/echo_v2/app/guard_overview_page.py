@@ -743,6 +743,8 @@ function renderEconomics(overview,ops){
   const period=periodSub();
   const calendar=costs.available?(costs.calendar||{}):{};
   const today=calendar.today||{},mtd=calendar.month_to_date||{};
+  const ge=costs.guard_user_economics||{};
+  const projectionNote=`7-day window · ${num(ge.children)} children · ${num(ge.child_days)} child-days${ge.unknown_cost_calls?' · incomplete pricing':''}`;
   let issues;
   if(!health){
     issues={label:'Operational issues',value:null,cls:'',sub:'health monitoring unavailable — not reported as healthy'};
@@ -760,20 +762,23 @@ function renderEconomics(overview,ops){
   const cards=[
     {label:'Total AI cost — today (UTC)',value:costs.available?usd(today.total_cost_usd):null,sub:'list-price estimate · calendar day'},
     {label:'Total AI cost — month to date',value:costs.available?usd(mtd.total_cost_usd):null,sub:'list-price estimate · UTC month'},
-    {label:'Projected monthly cost',value:costs.available?usd(costs.monthly_run_rate_usd):null,sub:'projection — 7-day trailing run rate ×30, not an expense'},
+    {label:'Projected monthly AI cost — all accounts',value:costs.available?usd(costs.monthly_run_rate_usd):null,sub:'projection — 7-day trailing run rate ×30, not an expense'},
     {label:'Guard AI cost — today (UTC)',value:costs.available?usd(today.guard_cost_usd):null,sub:'Guard pipeline operations'},
     {label:'Guard AI cost — month to date',value:costs.available?usd(mtd.guard_cost_usd):null,sub:'Guard pipeline operations'},
-    {label:'Monthly Guard cost per active monitored teenager',value:costs.available?usd(mtd.guard_cost_per_active_child_usd):null,sub:costs.available?`month-to-date Guard cost ÷ ${num(mtd.active_guard_children)} teens with attributed Guard usage`:'unavailable'},
+    {label:'Projected monthly Guard AI cost per teenager',value:costs.available?usd(ge.projected_total_monthly_per_child_usd):null,sub:projectionNote+' · including attributed media'},
+    {label:'Projected monthly Guard pipeline cost per teenager',value:costs.available?usd(ge.projected_pipeline_monthly_per_child_usd):null,sub:projectionNote+' · excluding media'},
+    {label:'Guard pipeline cost per attributed account — month to date',value:costs.available?usd(mtd.guard_cost_per_active_child_usd):null,sub:costs.available?`attributed month-to-date cost ÷ ${num(mtd.active_guard_children)} attributed accounts`:'unavailable'},
+    {label:'Unattributed Guard and media cost — last 7 days',value:costs.available?usd(ge.unattributed_cost):null,sub:'not allocated to the per-teen projections'},
     {label:'Analyzed batches',value:costs.available?num(mtd.guard_batches):null,sub:costs.available?`month to date · today ${num(today.guard_batches)} · cognitive batch markers`:'unavailable'},
     {label:'Actual model calls',value:costs.available?num(mtd.guard_model_calls):null,sub:costs.available?`Guard pipeline · today ${num(today.guard_model_calls)}`:'unavailable'},
     {label:'Average cost per batch',value:costs.available?usd(mtd.guard_cost_per_batch_usd):null,sub:'month-to-date Guard pipeline cost ÷ analyzed batches'},
     {label:'Total AI cost',value:costs.available?usd(costs.overview?.total_cost_usd):null,sub:`list-price estimate · ${esc(period)}`},
-    {label:'AI cost per monitored child',value:costs.available?usd(costs.cost_per_monitored_user_usd):null,sub:costs.available?`total ÷ ${num(costs.monitored_users)} connected accounts`:'unavailable'},
+    
     issues,
     {label:'Current monitoring health',value:monitoring,sub:monitoring!=null?'connected Guard-enrolled children · current':'monitoring status unavailable'},
   ];
   $('economics-body').innerHTML=`<div class="metrics">${cards.map(c=>`<div class="metric${c.cls?' '+c.cls:''}"><span class="klabel">${esc(c.label)}</span><strong>${metricValue(c.value)}</strong><span class="ksub">${c.sub&&String(c.sub).includes('<')?c.sub:esc(c.sub)}</span></div>`).join('')}</div>
-<details class="metric-note" data-note-key="economics"${metricNoteOpen('economics')}><summary>About these costs</summary><p class="tiny">Costs are list-price estimates from the AI usage ledger, not provider invoices or extrapolated run rates. Calendar windows are UTC (today = UTC calendar day; month to date = UTC month start). Guard AI cost covers the Guard pipeline operations (analyzers, cognitive stages, incident matcher, judges, WFM) — media enrichment excluded. Per-active-teen denominator: distinct monitored children with attributed Guard AI usage in the month; per-batch averages divide the Guard pipeline cost by cognitive batch markers. Detailed diagnostics stay in the <a href="/debug/guard/admin">Operations Center</a>.</p></details>`;
+<details class="metric-note" data-note-key="economics"${metricNoteOpen('economics')}><summary>About these costs</summary><p class="tiny">Costs are list-price estimates from the AI usage ledger, not provider invoices or extrapolated run rates. Calendar windows are UTC (today = UTC calendar day; month to date = UTC month start). Guard pipeline costs include pseudonymization, analyzers, incident matcher and judges, not WFM or media. Monthly per-teen projections use the last 7 days of known attributed spend divided by enrolled and provisioned child-days ×30 (at least 3 UTC days with Guard activity). Quiet days count; new enrollments contribute partial exposure. Unpriced calls make the estimate incomplete; unattributed media is tracked separately, not silently allocated. The month-to-date per-active-teen card is an observed average, not a projection. Per-batch averages divide Guard pipeline cost by cognitive batch markers. Detailed diagnostics stay in the <a href="/debug/guard/admin">Operations Center</a>.</p></details>`;
 }
 // Stale-response guards: every loader captures the sequence of the load that
 // started it and discards its render when a newer period/filter/drill-down
